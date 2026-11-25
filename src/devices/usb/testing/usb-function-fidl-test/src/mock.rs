@@ -22,10 +22,14 @@ pub enum MockEvent {
     Deconfigure,
     ConfigureEndpoint { ep_addr: u8 },
     DisableEndpoint { ep_addr: u8 },
+    EndpointClearStall { ep_addr: u8 },
     SetConfiguredSend { configured: bool },
     SetConfiguredReply { configured: bool },
     SetInterfaceSend { interface: u8, alt_setting: u8 },
     SetInterfaceReply { interface: u8, alt_setting: u8 },
+    RegisterVmos { ep_addr: u8, count: usize },
+    UnregisterVmos { ep_addr: u8, count: usize },
+    QueueRequests { ep_addr: u8, count: usize },
     CancelAll { ep_addr: u8 },
 }
 
@@ -33,6 +37,9 @@ pub enum MockEvent {
 pub struct MockEndpointState {
     pub requests: Vec<fusb_request::Request>,
     pub vmos: HashMap<u64, Vmo>,
+    pub vmo_sizes: HashMap<u64, u64>,
+    pub queue_requests_calls: usize,
+    queue_requests_notifiers: Vec<oneshot::Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -54,6 +61,9 @@ impl MockEndpoint {
             state: Arc::new(Mutex::new(MockEndpointState {
                 requests: Vec::new(),
                 vmos: HashMap::new(),
+                vmo_sizes: HashMap::new(),
+                queue_requests_calls: 0,
+                queue_requests_notifiers: Vec::new(),
             })),
             completion_tx,
             completion_rx: Some(completion_rx),
@@ -98,31 +108,47 @@ impl MockEndpoint {
                     }
                     fusb_endpoint::EndpointRequest::RegisterVmos { vmo_ids, responder } => {
                         let mut vmos = Vec::new();
-                        let mut state_lock = state.lock();
-                        for info in vmo_ids {
-                            let id = info.id.unwrap();
-                            let size = info.size.unwrap();
-                            let vmo = zx::Vmo::create(size).unwrap();
-                            let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-                            state_lock.vmos.insert(id, vmo);
-                            vmos.push(fusb_endpoint::VmoHandle {
-                                id: Some(id),
-                                vmo: Some(dup),
-                                ..Default::default()
-                            });
+                        let count = vmo_ids.len();
+                        {
+                            let mut state_lock = state.lock();
+                            for info in vmo_ids {
+                                let id = info.id.unwrap();
+                                let size = info.size.unwrap();
+                                let vmo = zx::Vmo::create(size).unwrap();
+                                let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                state_lock.vmos.insert(id, vmo);
+                                state_lock.vmo_sizes.insert(id, size);
+                                vmos.push(fusb_endpoint::VmoHandle {
+                                    id: Some(id),
+                                    vmo: Some(dup),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if let Some(ref gs) = global_state {
+                            gs.lock().events.push(MockEvent::RegisterVmos { ep_addr, count });
                         }
                         let _ = responder.send(vmos);
                     }
                     fusb_endpoint::EndpointRequest::UnregisterVmos { vmo_ids, responder } => {
-                        let mut state_lock = state.lock();
-                        for id in vmo_ids {
-                            state_lock.vmos.remove(&id);
+                        let count = vmo_ids.len();
+                        {
+                            let mut state_lock = state.lock();
+                            for id in vmo_ids {
+                                state_lock.vmos.remove(&id);
+                                state_lock.vmo_sizes.remove(&id);
+                            }
+                        }
+                        if let Some(ref gs) = global_state {
+                            gs.lock().events.push(MockEvent::UnregisterVmos { ep_addr, count });
                         }
                         let _ = responder.send(&[], &[]);
                     }
                     fusb_endpoint::EndpointRequest::QueueRequests { req, control_handle: _ } => {
+                        let count = req.len();
                         let is_configured = if let Some(ref gs) = global_state {
-                            let gs_lock = gs.lock();
+                            let mut gs_lock = gs.lock();
+                            gs_lock.events.push(MockEvent::QueueRequests { ep_addr, count });
                             gs_lock.configured_endpoints.contains_key(&ep_addr)
                         } else {
                             true
@@ -143,7 +169,11 @@ impl MockEndpoint {
                         } else {
                             // Store in-flight requests for manual completion or cancellation
                             let mut state_lock = state.lock();
+                            state_lock.queue_requests_calls += 1;
                             state_lock.requests.extend(req);
+                            for tx in state_lock.queue_requests_notifiers.drain(..) {
+                                let _ = tx.send(());
+                            }
                         }
                     }
                     fusb_endpoint::EndpointRequest::CancelAll { responder } => {
@@ -190,7 +220,30 @@ impl MockEndpoint {
                     }
                 }
             }
+            state.lock().queue_requests_notifiers.clear();
         });
+    }
+
+    pub fn complete_next(&self, status: Result<(), Status>, transfer_size: u64) -> Option<u64> {
+        let req = {
+            let mut state_lock = self.state.lock();
+            if state_lock.requests.is_empty() {
+                return None;
+            }
+            state_lock.requests.remove(0)
+        };
+        let buf_size = req
+            .data
+            .as_ref()
+            .map(|regions| regions.iter().map(|r| r.size.unwrap_or(0)).sum())
+            .unwrap_or(0);
+        let _ = self.completion_tx.unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(req),
+            status: Some(Status::result_into_raw(status)),
+            transfer_size: Some(transfer_size),
+            ..Default::default()
+        }]);
+        Some(buf_size)
     }
 
     pub fn cancel_all(&self) {
@@ -366,6 +419,59 @@ impl MockUsbFunction {
             };
             let _ = rx.await;
         }
+    }
+
+    async fn wait_for_endpoint_queue_state(
+        &self,
+        ep_addr: u8,
+        wait_desc: &str,
+        ready: impl Fn(&MockEndpointState) -> bool,
+    ) {
+        let ep_state = {
+            let state = self.state.lock();
+            state
+                .endpoints
+                .get(&ep_addr)
+                .unwrap_or_else(|| panic!("Endpoint 0x{:02x} not found", ep_addr))
+                .state
+                .clone()
+        };
+        loop {
+            let rx = {
+                let mut state = ep_state.lock();
+                if ready(&state) {
+                    return;
+                }
+                let (tx, rx) = oneshot::channel();
+                state.queue_requests_notifiers.push(tx);
+                rx
+            };
+            rx.await.unwrap_or_else(|_| {
+                panic!("Endpoint 0x{:02x} channel closed while waiting for {}", ep_addr, wait_desc)
+            });
+        }
+    }
+
+    pub async fn wait_for_endpoint_queue_calls_above(&self, ep_addr: u8, prev_calls: usize) {
+        self.wait_for_endpoint_queue_state(ep_addr, "QueueRequests", |state| {
+            state.queue_requests_calls > prev_calls
+        })
+        .await;
+    }
+
+    pub async fn wait_for_endpoint_non_empty_queue(&self, ep_addr: u8) {
+        self.wait_for_endpoint_queue_state(ep_addr, "queued request", |state| {
+            !state.requests.is_empty()
+        })
+        .await;
+    }
+
+    pub async fn wait_for_endpoint_full_queue(&self, ep_addr: u8) {
+        self.wait_for_endpoint_queue_state(ep_addr, "full endpoint request pool", |state| {
+            !state.requests.is_empty()
+                && (state.vmos.is_empty() || state.requests.len() == state.vmos.len())
+        })
+        .await;
     }
 
     pub async fn wait_for_configure_attempt(&self) {
@@ -592,9 +698,13 @@ impl MockUsbFunction {
                         let _ = responder.send(Ok(()));
                     }
                     fusb_function::UsbFunctionRequest::EndpointClearStall {
-                        endpoint_address: _,
+                        endpoint_address,
                         responder,
                     } => {
+                        state
+                            .lock()
+                            .events
+                            .push(MockEvent::EndpointClearStall { ep_addr: endpoint_address });
                         let _ = responder.send(Ok(()));
                     }
                 }

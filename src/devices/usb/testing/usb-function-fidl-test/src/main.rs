@@ -20,7 +20,8 @@ use usb_function_fidl_test::{
     configure_and_activate_endpoints, fusb_descriptor, parsed_config,
     verify_cancel_all_teardown_and_error_tolerance, verify_control_latency,
     verify_control_unsupported, verify_endpoint_closure_resilience,
-    verify_endpoint_error_handling_and_rollback, verify_function_closure_resilience,
+    verify_endpoint_error_handling_and_rollback, verify_endpoint_ok_completion,
+    verify_endpoint_vmo_registration_and_teardown_order, verify_function_closure_resilience,
     verify_function_driver_inspect, verify_initialization, verify_overlapping_set_configured,
     verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
     verify_set_interface_lifecycle, verify_set_interface_unsupported,
@@ -154,7 +155,11 @@ async fn run_fidl_test() -> Result<()> {
     //      and verify_function_driver_inspect:
     //      Exercise CancelAll error tolerance and delayed drain, overlapping SetConfigured calls,
     //      and FunctionDriverInspect telemetry; each leaves driver unconfigured.
-    //   6. verify_function_closure_resilience and verify_endpoint_closure_resilience (must run
+    //   6. verify_endpoint_vmo_registration_and_teardown_order and verify_endpoint_ok_completion:
+    //      Exercise Endpoint.RegisterVmos, queued request buffer bounds/sizing, SetInterface(0, 0)
+    //      EndpointClearStall, CancelAll -> DisableEndpoint -> UnregisterVmos teardown ordering,
+    //      and OnCompletion(ZX_OK) re-queuing/buffering; each leaves driver unconfigured.
+    //   7. verify_function_closure_resilience and verify_endpoint_closure_resilience (must run
     //      last before teardown):
     //      Configures driver (and any alternate settings), closes the server-side UsbFunction
     //      channel to verify SetConfigured(false) and subsequent Stop()/PrepareStop() tolerate
@@ -256,6 +261,9 @@ async fn run_fidl_test() -> Result<()> {
     verify_cancel_all_teardown_and_error_tolerance(&mock, &interface_proxy, &parsed_config).await;
     verify_overlapping_set_configured(&mock, &interface_proxy, &parsed_config).await;
     verify_function_driver_inspect(&mock, &interface_proxy, &parsed_config).await;
+    verify_endpoint_vmo_registration_and_teardown_order(&mock, &interface_proxy, &parsed_config)
+        .await;
+    verify_endpoint_ok_completion(&mock, &interface_proxy, &parsed_config).await;
     verify_function_closure_resilience(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_closure_resilience(&mock, &interface_proxy).await;
 

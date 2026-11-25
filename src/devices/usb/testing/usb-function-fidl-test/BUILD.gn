@@ -11,6 +11,9 @@ rustc_library("usb-function-fidl-test") {
   edition = "2024"
   testonly = true
   sources = [
+    "src/endpoint.rs",
+    "src/function.rs",
+    "src/inspect.rs",
     "src/lib.rs",
     "src/mock.rs",
   ]
