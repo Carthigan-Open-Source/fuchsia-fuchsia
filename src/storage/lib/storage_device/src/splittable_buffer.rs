@@ -482,7 +482,7 @@ mod tests {
             4096,
             8192,
         ));
-        let owned = allocator.allocate_buffer_sync_owned(8192);
+        let owned = allocator.allocate_buffer_sync_owned(8192).unwrap();
         let expected_vmo_koid = owned.vmo().unwrap().koid().unwrap();
         let expected_paddrs: Vec<_> = owned.paddrs().unwrap().to_vec();
 
@@ -651,14 +651,14 @@ mod tests {
             page_size,
         ));
         // Hold chunk 0 full so every `parent` below allocates in dynamic chunk 1.
-        let _chunk0_guard = allocator.allocate_buffer_sync_owned(page_size);
+        let _chunk0_guard = allocator.allocate_buffer_sync_owned(page_size).unwrap();
         assert_eq!(fake_bti.info().unwrap().pmo_count, 1);
         let vmo = allocator.vmo().unwrap();
         let half = page_size / 2;
 
         // (a) `f` returns `Err` while `child0` is still in flight on chunk 1.
         {
-            let parent = allocator.allocate_buffer_sync_owned(page_size);
+            let parent = allocator.allocate_buffer_sync_owned(page_size).unwrap();
             assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
             let mut child0_opt = None;
             let mut sub0_opt = None;
@@ -693,7 +693,7 @@ mod tests {
 
         // (b) `Pending { failed: Some }` during `f` while `child0` is still in flight on chunk 1.
         {
-            let parent = allocator.allocate_buffer_sync_owned(page_size);
+            let parent = allocator.allocate_buffer_sync_owned(page_size).unwrap();
             assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
             let err_delivered = Arc::new(AtomicBool::new(false));
             let err_delivered_clone = err_delivered.clone();
@@ -738,7 +738,7 @@ mod tests {
 
         // (c) Async `SubHandle::merge(Err)` after `Dispatched` while `child0` is still in flight.
         {
-            let parent = allocator.allocate_buffer_sync_owned(page_size);
+            let parent = allocator.allocate_buffer_sync_owned(page_size).unwrap();
             assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
             let err_delivered = Arc::new(AtomicBool::new(false));
             let err_delivered_clone = err_delivered.clone();

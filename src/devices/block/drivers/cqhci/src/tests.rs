@@ -1413,7 +1413,7 @@ async fn test_submit_read_direct() {
         cq.bti().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
         cq.minimum_contiguity(),
     ));
-    let buffer = allocator.allocate_buffer_sync_owned(512);
+    let buffer = allocator.allocate_buffer_sync_owned(512).unwrap();
 
     let (tx, rx) = oneshot::channel();
     cq.submit_read_direct(
@@ -1440,7 +1440,7 @@ async fn test_submit_read_direct() {
             cq.bti().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             cq.minimum_contiguity(),
         ));
-    let unaligned_buffer = unaligned_allocator.allocate_buffer_sync_owned(256);
+    let unaligned_buffer = unaligned_allocator.allocate_buffer_sync_owned(256).unwrap();
     assert_eq!(
         cq.submit_read_direct(
             EmmcPartitionId::UserDataPartition,

@@ -271,16 +271,6 @@ pub trait TryAllocateBuffer<'a> {
     /// Attempts to allocate a buffer of `size` bytes. Returns an [`EventListener`] to wait on if
     /// memory is temporarily unavailable.
     fn try_allocate_buffer(&'a self, size: usize) -> Result<Self::Buffer, EventListener>;
-
-    /// Allocates a buffer synchronously, blocking the current thread until memory is available.
-    fn allocate_buffer_sync(&'a self, size: usize) -> Self::Buffer {
-        loop {
-            match self.try_allocate_buffer(size) {
-                Ok(buffer) => return buffer,
-                Err(listener) => listener.wait(),
-            }
-        }
-    }
 }
 
 /// A future which will resolve to an allocated buffer.
@@ -374,7 +364,12 @@ impl BufferAllocator {
     ///
     /// Panics if `size` exceeds the pool size (`self.buffer_source().size()`).
     pub fn allocate_buffer_sync(&self, size: usize) -> Buffer<'_> {
-        <Self as TryAllocateBuffer>::allocate_buffer_sync(self, size)
+        loop {
+            match self.try_allocate_buffer(size) {
+                Ok(buffer) => return buffer,
+                Err(listener) => listener.wait(),
+            }
+        }
     }
 
     /// Allocates an OwnedBuffer with capacity for `size` bytes synchronously. Blocks the current
@@ -402,14 +397,12 @@ impl BufferAllocator {
         self: &Arc<Self>,
         size: usize,
     ) -> Result<OwnedBuffer, EventListener> {
-        let buffer = self.try_allocate_buffer(size)?;
-        let range = buffer.range();
-        // SAFETY: `try_allocate_buffer` guarantees that `range` does not overlap with any other
+        let range = self.try_allocate_range(size)?;
+        // SAFETY: `try_allocate_range` guarantees that `range` does not overlap with any other
         // active allocations. We hold `Arc<Self>` (`self.clone()`), which guarantees that
         // `self.source` remains valid and mapped in memory for the entire `'static` existence of
         // `OwnedBuffer`.
         let slice = unsafe { self.source.subslice_ptr_unbounded(&range) };
-        std::mem::forget(buffer);
         Ok(OwnedBuffer::new(slice, range, self.clone() as Arc<dyn BufferAllocatorTrait>))
     }
 
@@ -420,6 +413,13 @@ impl BufferAllocator {
     ///
     /// Panics if `size` exceeds the maximum single allocation size of the pool.
     pub fn try_allocate_buffer(&self, size: usize) -> Result<Buffer<'_>, EventListener> {
+        let range = self.try_allocate_range(size)?;
+        // SAFETY: `try_allocate_range` guarantees that this range does not overlap with any other
+        // active allocations. `self` guarantees `self.source` remains valid for `'a`.
+        Ok(Buffer::new(unsafe { self.source.subslice_ptr(&range) }, range, self))
+    }
+
+    pub(crate) fn try_allocate_range(&self, size: usize) -> Result<Range<usize>, EventListener> {
         let (offset, bytes_used) = {
             let mut inner = self.inner.lock();
             if size > inner.max_allocation_size() {
@@ -436,10 +436,7 @@ impl BufferAllocator {
         };
         let range = offset..offset + size;
         log::debug!(range:?, bytes_used; "Allocated");
-
-        // SAFETY: The allocator guarantees that this range does not overlap with any other
-        // active allocations. `self` guarantees `self.source` remains valid for `'a`.
-        Ok(Buffer::new(unsafe { self.source.subslice_ptr(&range) }, range, self))
+        Ok(range)
     }
 }
 
@@ -479,6 +476,16 @@ impl BufferAllocator {
         self.event.notify(usize::MAX);
     }
 
+    #[cfg(target_os = "fuchsia")]
+    pub(crate) fn listen(&self) -> EventListener {
+        self.event.listen()
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    pub(crate) fn notify_waiters(&self) {
+        self.event.notify(usize::MAX);
+    }
+
     /// Zeroes out all unallocated ranges in the transfer buffer.
     pub fn clean_transfer_buffer(&self) {
         let inner = self.inner.lock();
@@ -491,7 +498,7 @@ impl BufferAllocator {
 
 #[cfg(target_os = "fuchsia")]
 pub use crate::pinned_buffer_allocator::{
-    DEFAULT_PIN_CHUNK_SIZE, PinnedBuffer, PinnedBufferAllocator, PinnedBufferFuture,
+    DEFAULT_PIN_CHUNK_SIZE, PinnedBuffer, PinnedBufferAllocator, PinnedBufferFuture, Quarantined,
 };
 
 #[cfg(test)]

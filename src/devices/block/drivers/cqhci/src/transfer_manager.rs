@@ -964,7 +964,7 @@ mod tests {
         let (manager, fake_bti) = setup();
         assert_eq!(manager.minimum_contiguity(), zx::system_get_page_size() as u64);
         let allocator = test_pinned_allocator(&fake_bti, &[4096]);
-        let buffer = allocator.allocate_buffer_sync_owned(512);
+        let buffer = allocator.allocate_buffer_sync_owned(512).unwrap();
         let transfer = manager
             .prepare_read_transfer_pre_pinned(0, &buffer, 0, TransferOptions::default())
             .expect("prepare_read_transfer_pre_pinned failed");
@@ -996,7 +996,7 @@ mod tests {
     fn pre_pinned_multi_buffer_transfer() {
         let (manager, fake_bti) = setup();
         let allocator = test_pinned_allocator(&fake_bti, &[4096, 16384, 32768]);
-        let buffer = allocator.allocate_buffer_sync_owned(16 * 512);
+        let buffer = allocator.allocate_buffer_sync_owned(16 * 512).unwrap();
         let transfer = manager
             .prepare_read_transfer_pre_pinned(0, &buffer, 10, TransferOptions::default())
             .expect("prepare_read_transfer_pre_pinned failed");
@@ -1044,8 +1044,8 @@ mod tests {
     fn pre_pinned_offset_buffer_transfer() {
         let (manager, fake_bti) = setup();
         let allocator = test_pinned_allocator(&fake_bti, &[4096]);
-        let _pad = allocator.allocate_buffer_sync_owned(512);
-        let buffer = allocator.allocate_buffer_sync_owned(512);
+        let _pad = allocator.allocate_buffer_sync_owned(512).unwrap();
+        let buffer = allocator.allocate_buffer_sync_owned(512).unwrap();
         assert_eq!(buffer.range().start, 512);
         let transfer = manager
             .prepare_read_transfer_pre_pinned(0, &buffer, 5, TransferOptions::default())
@@ -1103,7 +1103,7 @@ mod tests {
             fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             8192,
         ));
-        let buffer = pinned_allocator.allocate_buffer_sync_owned(512);
+        let buffer = pinned_allocator.allocate_buffer_sync_owned(512).unwrap();
         assert_eq!(
             manager
                 .prepare_read_transfer_pre_pinned(0, &buffer, 0, TransferOptions::default())
@@ -1119,7 +1119,7 @@ mod tests {
             fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             4096,
         ));
-        let unaligned_len_buf = unaligned_allocator.allocate_buffer_sync_owned(256);
+        let unaligned_len_buf = unaligned_allocator.allocate_buffer_sync_owned(256).unwrap();
         assert_eq!(
             manager
                 .prepare_read_transfer_pre_pinned(
@@ -1214,7 +1214,7 @@ mod tests {
             u64::MAX,
             page_size,
         ));
-        let buffer = allocator.allocate_buffer_sync_owned(page_size + 512);
+        let buffer = allocator.allocate_buffer_sync_owned(page_size + 512).unwrap();
         assert_eq!(buffer.range(), 0..(page_size + 512));
         let pre_pinned_transfer = manager
             .prepare_read_transfer_pre_pinned(1, &buffer, 20, TransferOptions::default())
@@ -1241,8 +1241,8 @@ mod tests {
         drop(buffer);
 
         // 3. Pre-pinned non-zero-offset transfer within a page-aligned chunk.
-        let _pad = allocator.allocate_buffer_sync_owned(512);
-        let offset_buffer = allocator.allocate_buffer_sync_owned(512);
+        let _pad = allocator.allocate_buffer_sync_owned(512).unwrap();
+        let offset_buffer = allocator.allocate_buffer_sync_owned(512).unwrap();
         assert_eq!(offset_buffer.range(), 512..1024);
         let offset_transfer = manager
             .prepare_read_transfer_pre_pinned(2, &offset_buffer, 30, TransferOptions::default())

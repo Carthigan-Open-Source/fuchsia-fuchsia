@@ -7,7 +7,7 @@ use crate::buffer_allocator::{BufferAllocator, BufferFuture, BufferSource, TryAl
 use event_listener::{EventListener, Listener as _};
 use fuchsia_sync::Mutex;
 use std::cell::UnsafeCell;
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 use std::ops::Range;
 use std::sync::Arc;
 use storage_units::BlockSize;
@@ -15,6 +15,28 @@ use zx::sys::zx_paddr_t;
 
 /// Default chunk size for pinning DMA buffers (1 MiB).
 pub const DEFAULT_PIN_CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Error returned when attempting to allocate from a quarantined [`PinnedBufferAllocator`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Quarantined;
+
+impl fmt::Display for Quarantined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PinnedBufferAllocator is quarantined")
+    }
+}
+
+impl std::error::Error for Quarantined {}
+
+/// Error returned by [`PinnedBufferAllocator::try_allocate_buffer_owned`].
+#[derive(Debug)]
+enum TryAllocatePinnedError {
+    /// The allocator has been quarantined; no further allocations can succeed.
+    Quarantined,
+
+    /// Pool capacity is temporarily unavailable; wait on the listener and retry.
+    Unavailable(EventListener),
+}
 
 #[derive(Debug)]
 struct Chunk {
@@ -26,6 +48,7 @@ struct Chunk {
 #[derive(Debug)]
 struct PinnedInner {
     chunks: Vec<Chunk>,
+    quarantined: bool,
 }
 
 /// A specialized buffer allocator that pins memory in coarse chunks (e.g. 1 MiB) for DMA.
@@ -38,6 +61,11 @@ struct PinnedInner {
 /// This allocator relies on [`BufferAllocator`]'s lowest-offset-first allocation strategy so that
 /// allocations pack into the permanently pinned first chunk before spilling over into dynamically
 /// pinned chunks.
+///
+/// Callers performing hardware DMA must ensure that DMA to a buffer's physical pages has completed
+/// before dropping that buffer (and before dropping the allocator), or call [`Self::quarantine`]
+/// first if hardware DMA could not be halted during teardown so that `zx::Pmt` handles are closed
+/// into Zircon BTI quarantine instead of unpinned and physical pages are never recycled.
 pub struct PinnedBufferAllocator {
     allocator: BufferAllocator,
     bti: zx::Bti,
@@ -48,19 +76,22 @@ pub struct PinnedBufferAllocator {
 }
 
 // SAFETY: Synchronization of writes to `paddrs` is guarded by `inner: Mutex<PinnedInner>`:
-// - A chunk's entries in `paddrs` are only written when `pmt.is_none()` under the lock.
-// - While `pmt.is_some()`, the chunk's entries are immutable and never modified or unpinned.
-// - Readers calling `paddrs()` hold a `Buffer` whose range is in that chunk, guaranteeing
-//   `pmt.is_some()` and exclusive immutable access to those entries for the buffer's lifetime.
+// - A chunk's entries in `paddrs` are only written when `!inner.quarantined && pmt.is_none()` under
+//   the lock.
+// - While `pmt.is_some()` (or after `inner.quarantined` is set), the chunk's entries are immutable
+//   and never modified.
+// - Readers calling `BufferAllocator::paddrs` hold a `Buffer` whose range is in that chunk,
+//   guaranteeing immutable access to those entries for the buffer's lifetime.
 unsafe impl Send for PinnedBufferAllocator {}
 unsafe impl Sync for PinnedBufferAllocator {}
 
 impl Debug for PinnedBufferAllocator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedBufferAllocator")
             .field("block_size", &self.block_size())
             .field("chunk_size", &self.chunk_size)
             .field("contiguity", &self.contiguity)
+            .field("quarantined", &self.is_quarantined())
             .finish_non_exhaustive()
     }
 }
@@ -81,7 +112,7 @@ impl PinnedBufferAllocator {
     /// Creates a new `PinnedBufferAllocator` with default chunk size (1 MiB).
     ///
     /// `contiguity` specifies the minimum physical address contiguity (in bytes) required by the
-    /// hardware/BTI, which determines the granularity of entries in [`paddrs`](Self::paddrs)
+    /// hardware/BTI, which determines the granularity of entries in [`BufferImpl::paddrs`]
     /// (clamped to `DEFAULT_PIN_CHUNK_SIZE` when `contiguity` exceeds the chunk size).
     pub fn new(block_size: BlockSize, source: BufferSource, bti: zx::Bti, contiguity: u64) -> Self {
         Self::with_chunk_size(block_size, source, bti, contiguity, DEFAULT_PIN_CHUNK_SIZE)
@@ -90,7 +121,7 @@ impl PinnedBufferAllocator {
     /// Creates a new `PinnedBufferAllocator` with a custom `chunk_size`.
     ///
     /// `contiguity` specifies the minimum physical address contiguity (in bytes) required by the
-    /// hardware/BTI, which determines the granularity of entries in [`paddrs`](Self::paddrs)
+    /// hardware/BTI, which determines the granularity of entries in [`BufferImpl::paddrs`]
     /// (clamped to `chunk_size` when `contiguity` exceeds `chunk_size`).
     pub fn with_chunk_size(
         block_size: BlockSize,
@@ -120,7 +151,7 @@ impl PinnedBufferAllocator {
             bti,
             contiguity,
             chunk_size,
-            inner: Mutex::new(PinnedInner { chunks }),
+            inner: Mutex::new(PinnedInner { chunks, quarantined: false }),
             paddrs: paddrs.into_boxed_slice(),
         };
         if num_chunks > 0 {
@@ -155,12 +186,42 @@ impl PinnedBufferAllocator {
         false
     }
 
+    /// Marks all chunks of this allocator as quarantined so subsequent `OwnedBuffer` drops and
+    /// `PinnedBufferAllocator::drop` close `zx::Pmt` handles into Zircon BTI quarantine rather
+    /// than calling `zx::Pmt::unpin` or zeroing pages while hardware DMA may still be active.
+    ///
+    /// Once quarantined, freed ranges are never returned to the underlying buddy pool, any
+    /// callers parked in [`Self::allocate_buffer_sync_owned`] wake immediately with
+    /// `Err(Quarantined)`, and any tasks awaiting [`Self::allocate_buffer`] stay `Pending` until
+    /// cancelled.
+    pub fn quarantine(&self) {
+        let newly_quarantined = {
+            // Serializing `inner.quarantined = true` under `self.inner` before `notify_waiters()`
+            // ensures any caller in `allocate_and_pin_range` either observed `inner.quarantined` or
+            // already registered its `EventListener` before `notify_waiters()` runs.
+            let mut inner = self.inner.lock();
+            !std::mem::replace(&mut inner.quarantined, true)
+        };
+        if newly_quarantined {
+            self.allocator.notify_waiters();
+        }
+    }
+
+    /// Returns `true` if [`Self::quarantine`] has been called.
+    pub fn is_quarantined(&self) -> bool {
+        self.inner.lock().quarantined
+    }
+
     /// Decommits unallocated pages in the buffer so the kernel can reclaim memory.
     pub fn clean_transfer_buffer(&self) {
-        self.allocator.clean_transfer_buffer();
+        let inner = self.inner.lock();
+        if !inner.quarantined {
+            self.allocator.clean_transfer_buffer();
+        }
     }
 
     fn pin_chunk_locked(&self, inner: &mut PinnedInner, chunk_idx: usize) {
+        debug_assert!(!inner.quarantined);
         let chunk = &mut inner.chunks[chunk_idx];
         if chunk.pmt.is_some() {
             return;
@@ -171,8 +232,8 @@ impl PinnedBufferAllocator {
         let contiguity_usize = self.contiguity as usize;
         let paddr_start = chunk_offset / contiguity_usize;
         let num_paddrs = chunk_len.div_ceil(contiguity_usize);
-        // SAFETY: We hold `inner` lock and `chunk.pmt.is_none()`, so no other thread is
-        // reading or writing to this slice of `paddrs`.
+        // SAFETY: We hold `inner` lock and `!inner.quarantined && chunk.pmt.is_none()`, so no other
+        // thread is reading or writing to this slice of `paddrs`.
         let paddr_slice = unsafe {
             let ptr = self.paddrs[paddr_start].get();
             std::slice::from_raw_parts_mut(ptr, num_paddrs)
@@ -189,102 +250,83 @@ impl PinnedBufferAllocator {
         chunk.pmt = Some(pmt);
     }
 
-    fn pin_range(&self, range: &Range<usize>) {
-        let start_chunk = range.start / self.chunk_size;
-        let end_chunk = (range.end + self.chunk_size - 1) / self.chunk_size;
+    fn allocate_and_pin_range(&self, size: usize) -> Result<Range<usize>, TryAllocatePinnedError> {
         let mut inner = self.inner.lock();
+        if inner.quarantined {
+            return Err(TryAllocatePinnedError::Quarantined);
+        }
+        let range =
+            self.allocator.try_allocate_range(size).map_err(TryAllocatePinnedError::Unavailable)?;
+        let start_chunk = range.start / self.chunk_size;
+        let end_chunk = range.end.div_ceil(self.chunk_size);
         for chunk_idx in start_chunk..end_chunk {
             self.pin_chunk_locked(&mut inner, chunk_idx);
             inner.chunks[chunk_idx].ref_count += 1;
         }
+        Ok(range)
     }
 
-    pub(crate) fn free_buffer(&self, range: Range<usize>) {
-        let start_chunk = range.start / self.chunk_size;
-        let end_chunk = (range.end + self.chunk_size - 1) / self.chunk_size;
-        let mut inner = self.inner.lock();
-        for chunk_idx in start_chunk..end_chunk {
-            let chunk = &mut inner.chunks[chunk_idx];
-            assert!(chunk.ref_count > 0);
-            chunk.ref_count -= 1;
-            // The first chunk (chunk 0) remains pinned for the lifetime of the allocator.
-            if chunk.ref_count == 0 && chunk_idx > 0 {
-                if let Some(pmt) = chunk.pmt.take() {
-                    // SAFETY: All buffers allocated in this chunk have been dropped.
-                    let _ = unsafe { pmt.unpin() };
-                }
-                let chunk_offset = chunk_idx * self.chunk_size;
-                let chunk_len = std::cmp::min(
-                    self.chunk_size,
-                    self.allocator.buffer_source().size() - chunk_offset,
-                );
-                // Zero/decommit the unpinned chunk so the kernel reclaims physical memory.
-                unsafe {
-                    self.allocator
-                        .buffer_source()
-                        .clean_range(chunk_offset..chunk_offset + chunk_len);
-                }
-            }
-        }
-        drop(inner);
-        self.allocator.free_buffer(range);
-    }
-
-    /// Returns a slice of physical addresses covering `range` and the contiguity granularity (in
-    /// bytes) represented by each address in the slice.
-    pub fn paddrs(&self, range: &Range<usize>) -> Option<(&[zx_paddr_t], u64)> {
-        let contiguity_usize = self.contiguity as usize;
-        let start_page = range.start / contiguity_usize;
-        let end_page = (range.end + contiguity_usize - 1) / contiguity_usize;
-        let num_paddrs = end_page - start_page;
-        // SAFETY: The caller holds an active Buffer for `range`, which guarantees that the
-        // chunks covering `range` have `ref_count > 0` (or `chunk_idx == 0`)
-        // and are pinned with immutable paddrs.
-        let slice = unsafe {
-            let ptr = self.paddrs[start_page].get();
-            std::slice::from_raw_parts(ptr, num_paddrs)
-        };
-        Some((slice, self.contiguity))
-    }
-
-    pub fn try_allocate_buffer(&self, size: usize) -> Result<PinnedBuffer<'_>, EventListener> {
-        let buffer = self.allocator.try_allocate_buffer(size)?;
-        let range = buffer.range();
-        self.pin_range(&range);
+    fn try_allocate_pinned(&self, size: usize) -> Result<PinnedBuffer<'_>, TryAllocatePinnedError> {
+        let range = self.allocate_and_pin_range(size)?;
+        // SAFETY: `allocate_and_pin_range` guarantees that `range` is in bounds and does not
+        // overlap with any other active allocations or `clean_range` calls, and `&self` keeps the
+        // `BufferSource` mapping valid for the returned buffer's lifetime.
         let slice = unsafe { self.allocator.buffer_source().subslice_ptr(&range) };
-        // Forget the inner buffer so its Drop doesn't free the allocation prematurely;
-        // ownership is transferred to the returned PinnedBuffer.
-        std::mem::forget(buffer);
         Ok(BufferImpl::new(slice, range, self))
     }
 
+    pub fn try_allocate_buffer(&self, size: usize) -> Result<PinnedBuffer<'_>, EventListener> {
+        match self.try_allocate_pinned(size) {
+            Ok(buffer) => Ok(buffer),
+            // Once quarantined, return an `EventListener` that will never be notified so async
+            // `allocate_buffer` futures stay `Pending` until their scope cancels them rather than
+            // panicking the driver host.
+            Err(TryAllocatePinnedError::Quarantined) => Err(self.allocator.listen()),
+            Err(TryAllocatePinnedError::Unavailable(listener)) => Err(listener),
+        }
+    }
+
+    #[cfg(test)]
     pub fn allocate_buffer_sync(&self, size: usize) -> PinnedBuffer<'_> {
-        <Self as TryAllocateBuffer>::allocate_buffer_sync(self, size)
+        loop {
+            match self.try_allocate_pinned(size) {
+                Ok(buffer) => return buffer,
+                Err(TryAllocatePinnedError::Quarantined) => {
+                    panic!("PinnedBufferAllocator is quarantined");
+                }
+                Err(TryAllocatePinnedError::Unavailable(listener)) => listener.wait(),
+            }
+        }
     }
 
     pub fn allocate_buffer(&self, size: usize) -> PinnedBufferFuture<'_> {
         BufferFuture::new(self, size)
     }
 
-    pub fn try_allocate_buffer_owned(
+    fn try_allocate_buffer_owned(
         self: &Arc<Self>,
         size: usize,
-    ) -> Result<OwnedBuffer, EventListener> {
-        let buffer = self.allocator.try_allocate_buffer(size)?;
-        let range = buffer.range();
-        self.pin_range(&range);
+    ) -> Result<OwnedBuffer, TryAllocatePinnedError> {
+        let range = self.allocate_and_pin_range(size)?;
+        // SAFETY: `allocate_and_pin_range` guarantees that `range` is in bounds and does not
+        // overlap with any other active allocations or `clean_range` calls. Returning a
+        // `BufferImpl` owning `self.clone()` (`Arc<Self>`) keeps `self.allocator`'s `BufferSource`
+        // valid and mapped for the entire lifetime of the returned `OwnedBuffer`.
         let slice = unsafe { self.allocator.buffer_source().subslice_ptr_unbounded(&range) };
-        // Forget the inner buffer so its Drop doesn't free the allocation prematurely;
-        // ownership is transferred to the returned PinnedBuffer.
-        std::mem::forget(buffer);
         Ok(BufferImpl::new(slice, range, self.clone()))
     }
 
-    pub fn allocate_buffer_sync_owned(self: &Arc<Self>, size: usize) -> OwnedBuffer {
+    /// Allocates an [`OwnedBuffer`] of `size` bytes, blocking until pool space is available or
+    /// returning `Err(Quarantined)` if [`Self::quarantine`] is called before or during the wait.
+    pub fn allocate_buffer_sync_owned(
+        self: &Arc<Self>,
+        size: usize,
+    ) -> Result<OwnedBuffer, Quarantined> {
         loop {
             match self.try_allocate_buffer_owned(size) {
-                Ok(buffer) => return buffer,
-                Err(listener) => listener.wait(),
+                Ok(buffer) => return Ok(buffer),
+                Err(TryAllocatePinnedError::Quarantined) => return Err(Quarantined),
+                Err(TryAllocatePinnedError::Unavailable(listener)) => listener.wait(),
             }
         }
     }
@@ -292,10 +334,18 @@ impl PinnedBufferAllocator {
 
 impl Drop for PinnedBufferAllocator {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock();
+        let inner = self.inner.get_mut();
+        let quarantined = inner.quarantined;
         for chunk in &mut inner.chunks {
-            if let Some(pmt) = chunk.pmt.take() {
-                // SAFETY: Allocator is being dropped, no DMA in flight.
+            // Always take `pmt`; when `quarantined` is true, dropping `pmt` without calling
+            // `unpin()` closes the handle into Zircon BTI quarantine.
+            if let Some(pmt) = chunk.pmt.take()
+                && !quarantined
+            {
+                // SAFETY: Every `PinnedBuffer` borrows `&self` and every `OwnedBuffer` holds an
+                // `Arc<Self>`, so all buffers allocated from `self` have already been dropped.
+                // `!quarantined` confirms the caller did not mark hardware DMA as still active
+                // before dropping the allocator.
                 let _ = unsafe { pmt.unpin() };
             }
         }
@@ -304,7 +354,55 @@ impl Drop for PinnedBufferAllocator {
 
 impl BufferAllocatorTrait for PinnedBufferAllocator {
     fn free_buffer(&self, range: Range<usize>) {
-        self.free_buffer(range);
+        let start_chunk = range.start / self.chunk_size;
+        let end_chunk = range.end.div_ceil(self.chunk_size);
+        let mut inner = self.inner.lock();
+        let quarantined = inner.quarantined;
+        // Never return freed ranges to `self.allocator` once quarantined: rogue hardware DMA may
+        // still write to those physical pages, and returning them would wake parked waiters or let
+        // a dynamic chunk (`chunk_idx > 0`) be re-pinned after quarantine. Freeing `range` first
+        // while holding `self.inner` (before any new `allocate_and_pin_range` can acquire
+        // `self.inner`) also ensures any chunk reaching `ref_count == 0` below is completely
+        // unallocated in `self.allocator` when `clean_range` runs.
+        if !quarantined {
+            self.allocator.free_buffer(range);
+        }
+        for (chunk_idx, chunk) in
+            inner.chunks.iter_mut().enumerate().take(end_chunk).skip(start_chunk)
+        {
+            assert!(chunk.ref_count > 0);
+            chunk.ref_count -= 1;
+            // The first chunk (chunk 0) remains pinned for the lifetime of the allocator.
+            if chunk.ref_count == 0 && chunk_idx > 0 {
+                // Always take `pmt` so dropping it closes the handle into Zircon BTI quarantine
+                // when `quarantined` is true.
+                let pmt = chunk.pmt.take();
+                if !quarantined {
+                    if let Some(pmt) = pmt {
+                        // SAFETY: `chunk.ref_count == 0` under `self.inner`, so all buffers
+                        // spanning this chunk have been dropped, and `!quarantined` confirms the
+                        // caller did not mark hardware DMA as still active before teardown.
+                        let _ = unsafe { pmt.unpin() };
+                    }
+                    let chunk_offset = chunk_idx * self.chunk_size;
+                    let chunk_len = std::cmp::min(
+                        self.chunk_size,
+                        self.allocator.buffer_source().size() - chunk_offset,
+                    );
+                    // Zero/decommit the unpinned chunk so the kernel reclaims physical memory.
+                    // SAFETY: `self.allocator.free_buffer(range)` above returned `range` to the
+                    // buddy pool and `chunk.ref_count == 0` under `self.inner` (which also gates
+                    // `allocate_and_pin_range`), so the entire chunk is unallocated and has no
+                    // active `Buffer` slices, and `!quarantined` confirms hardware DMA is no longer
+                    // accessing these pages.
+                    unsafe {
+                        self.allocator
+                            .buffer_source()
+                            .clean_range(chunk_offset..chunk_offset + chunk_len);
+                    }
+                }
+            }
+        }
     }
 
     fn identifier(&self) -> usize {
@@ -320,7 +418,18 @@ impl BufferAllocatorTrait for PinnedBufferAllocator {
     }
 
     fn paddrs(&self, range: &Range<usize>) -> Option<(&[zx_paddr_t], u64)> {
-        self.paddrs(range)
+        let contiguity_usize = self.contiguity as usize;
+        let start_page = range.start / contiguity_usize;
+        let end_page = range.end.div_ceil(contiguity_usize);
+        let num_paddrs = end_page - start_page;
+        // SAFETY: The caller holds an active Buffer for `range`, which guarantees that the
+        // chunks covering `range` have `ref_count > 0` (or `chunk_idx == 0`)
+        // and are pinned with immutable paddrs.
+        let slice = unsafe {
+            let ptr = self.paddrs[start_page].get();
+            std::slice::from_raw_parts(ptr, num_paddrs)
+        };
+        Some((slice, self.contiguity))
     }
 }
 
@@ -328,6 +437,10 @@ impl BufferAllocatorTrait for PinnedBufferAllocator {
 mod tests {
     use super::*;
     use fake_bti::FakeBti;
+    use futures::task::noop_waker_ref;
+    use std::future::Future;
+    use std::pin::{Pin, pin};
+    use std::task::Context;
     use zx::Rights;
 
     #[fuchsia::test]
@@ -363,7 +476,7 @@ mod tests {
         assert_eq!(buf2.paddrs(), Some(&[4096][..]));
 
         // Allocation in chunk 1 pins chunk 1 dynamically.
-        let buf_chunk1 = allocator.allocate_buffer_sync_owned(4096);
+        let buf_chunk1 = allocator.allocate_buffer_sync_owned(4096).unwrap();
         assert_eq!(buf_chunk1.range(), 4096..8192);
         assert_eq!(buf_chunk1.contiguity(), Some(4096));
         assert_eq!(buf_chunk1.paddrs(), Some(&[8192][..]));
@@ -556,5 +669,156 @@ mod tests {
         assert_eq!(buf.range(), 0..8192);
         assert_eq!(buf.contiguity(), Some(4096));
         assert_eq!(buf.paddrs(), Some(&[0x22_0000, 0x35_0000][..]));
+    }
+
+    #[fuchsia::test]
+    fn test_unquarantined_drop_unpins_all_chunks() {
+        let page_size = zx::system_get_page_size() as usize;
+        let fake_bti = FakeBti::create().expect("failed to create fake BTI");
+        fake_bti.set_paddrs(&[page_size, 2 * page_size]);
+        let source = BufferSource::new(2 * page_size);
+        let allocator = Arc::new(PinnedBufferAllocator::with_chunk_size(
+            BlockSize::SIZE_512B,
+            source,
+            fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
+            page_size as u64,
+            page_size,
+        ));
+        assert!(!allocator.is_quarantined());
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 1);
+
+        let buf0 = allocator.allocate_buffer_sync_owned(page_size).unwrap();
+        let mut buf1 = allocator.allocate_buffer_sync_owned(page_size).unwrap();
+        buf1.as_mut_ptr_slice().fill(0xab);
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
+
+        let vmo = allocator.vmo().unwrap();
+
+        // Dropping chunk 1's buffer unpins chunk 1 and zeroes its pages.
+        drop(buf1);
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 1);
+        let mut chunk1_bytes = vec![0xffu8; page_size];
+        vmo.read(&mut chunk1_bytes, page_size as u64).unwrap();
+        assert_eq!(chunk1_bytes, vec![0u8; page_size]);
+
+        // Dropping chunk 0's buffer and the allocator unpins chunk 0 as well.
+        drop(buf0);
+        drop(allocator);
+        let info = fake_bti.info().unwrap();
+        assert_eq!(info.pmo_count, 0);
+        assert_eq!(info.quarantine_count, 0);
+        let pinned = fake_bti.get_pinned_vmo();
+        assert!(pinned.find_phys(page_size).is_none());
+        assert!(pinned.find_phys(2 * page_size).is_none());
+    }
+
+    #[fuchsia::test]
+    fn test_quarantine_closes_pmts_without_unpin() {
+        let page_size = zx::system_get_page_size() as usize;
+        let fake_bti = FakeBti::create().expect("failed to create fake BTI");
+        fake_bti.set_paddrs(&[page_size, 2 * page_size]);
+        let source = BufferSource::new(2 * page_size);
+        let allocator = Arc::new(PinnedBufferAllocator::with_chunk_size(
+            BlockSize::SIZE_512B,
+            source,
+            fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
+            page_size as u64,
+            page_size,
+        ));
+        assert!(!allocator.is_quarantined());
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 1);
+
+        // Allocate buffers across chunk 0 and chunk 1 so both chunks are pinned.
+        let buf0 = allocator.allocate_buffer_sync_owned(page_size).unwrap();
+        let mut buf1 = allocator.allocate_buffer_sync_owned(page_size).unwrap();
+        buf1.as_mut_ptr_slice().fill(0xcd);
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
+
+        let vmo = allocator.vmo().unwrap();
+
+        allocator.quarantine();
+        assert!(allocator.is_quarantined());
+
+        // Dropping chunk 1's buffer closes its PMT without calling zx_pmt_unpin and skips zeroing
+        // chunk 1's pages while hardware DMA may still be active.
+        drop(buf1);
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
+        let mut chunk1_bytes = vec![0u8; page_size];
+        vmo.read(&mut chunk1_bytes, page_size as u64).unwrap();
+        assert_eq!(chunk1_bytes, vec![0xcdu8; page_size]);
+
+        // Even an explicit clean_transfer_buffer() is a no-op once quarantined.
+        allocator.clean_transfer_buffer();
+        vmo.read(&mut chunk1_bytes, page_size as u64).unwrap();
+        assert_eq!(chunk1_bytes, vec![0xcdu8; page_size]);
+
+        // Dropping chunk 0's buffer and the allocator closes chunk 0's PMT without calling
+        // zx_pmt_unpin, leaving both PMTs quarantined on the BTI (FakeBti retains pmo_count == 2
+        // when PMTs are closed without zx_pmt_unpin; a real Zircon BTI reports pmo_count == 2 and
+        // quarantine_count == 2).
+        drop(buf0);
+        drop(allocator);
+        let info = fake_bti.info().unwrap();
+        assert_eq!(info.pmo_count, 2);
+        let pinned = fake_bti.get_pinned_vmo();
+        assert!(pinned.find_phys(page_size).is_some());
+        assert!(pinned.find_phys(2 * page_size).is_some());
+    }
+
+    #[fuchsia::test]
+    fn test_quarantine_prevents_recycling_repinning_and_wakes_parked_waiter() {
+        let page_size = zx::system_get_page_size() as usize;
+        let fake_bti = FakeBti::create().expect("failed to create fake BTI");
+        // Provide exactly two addresses (chunk 0 + chunk 1); any post-quarantine re-pin attempt
+        // on chunk 1 would fail with ZX_ERR_OUT_OF_RANGE and panic.
+        fake_bti.set_paddrs(&[page_size, 2 * page_size]);
+        let source = BufferSource::new(2 * page_size);
+        let allocator = Arc::new(PinnedBufferAllocator::with_chunk_size(
+            BlockSize::SIZE_512B,
+            source,
+            fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
+            page_size as u64,
+            page_size,
+        ));
+
+        let buf0 = allocator.allocate_buffer_sync_owned(page_size).expect("chunk 0 alloc");
+        let half_page = page_size / 2;
+        let buf1a = allocator.allocate_buffer_sync_owned(half_page).expect("chunk 1a alloc");
+        let buf1b = allocator.allocate_buffer_sync_owned(half_page).expect("chunk 1b alloc");
+
+        // Deterministically register and park both an owned waiter and an async `allocate_buffer`
+        // future on the exhausted pool before quarantining.
+        let mut listener = match allocator.try_allocate_buffer_owned(half_page) {
+            Err(TryAllocatePinnedError::Unavailable(listener)) => listener,
+            other => panic!("expected Unavailable, got {other:?}"),
+        };
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut listener).poll(&mut cx).is_pending());
+        let mut async_fut = pin!(allocator.allocate_buffer(half_page));
+        assert!(async_fut.as_mut().poll(&mut cx).is_pending());
+
+        // Quarantining notifies `allocate_buffer_sync_owned` listeners immediately without
+        // recycling wedged pages, while async `allocate_buffer` futures stay `Pending` until
+        // cancelled rather than panicking.
+        allocator.quarantine();
+        assert!(Pin::new(&mut listener).poll(&mut cx).is_ready());
+        assert_eq!(allocator.allocate_buffer_sync_owned(half_page).unwrap_err(), Quarantined);
+        assert!(async_fut.as_mut().poll(&mut cx).is_pending());
+        allocator.quarantine();
+        assert!(async_fut.as_mut().poll(&mut cx).is_pending());
+
+        // Dropping multiple wedged buffers in chunk 1 (`ref_count` 2 -> 1 -> 0) and chunk 0 must
+        // NOT return their ranges to the buddy pool or re-pin chunk 1.
+        drop(buf1a);
+        drop(buf1b);
+        drop(buf0);
+        assert!(async_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(pin!(allocator.allocate_buffer(half_page)).poll(&mut cx).is_pending());
+        assert!(matches!(
+            allocator.try_allocate_buffer_owned(half_page),
+            Err(TryAllocatePinnedError::Quarantined)
+        ));
+        assert_eq!(allocator.allocate_buffer_sync_owned(half_page).unwrap_err(), Quarantined);
+        assert_eq!(fake_bti.info().unwrap().pmo_count, 2);
     }
 }

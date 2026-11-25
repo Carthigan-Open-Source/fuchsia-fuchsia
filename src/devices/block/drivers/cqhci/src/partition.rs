@@ -187,7 +187,9 @@ impl BlockService for PartitionBlockService {
             std::cmp::min(max_len, mapping::reader::MAX_READ_BUFFER_SIZE),
             self.allocator.buffer_source().size(),
         );
-        self.allocator.allocate_buffer_sync_owned(max_len)
+        self.allocator
+            .allocate_buffer_sync_owned(max_len)
+            .expect("PinnedBufferAllocator is quarantined")
     }
 
     fn read_blocks(
