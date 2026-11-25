@@ -144,6 +144,7 @@ fx_packaged_binary(
     binary = ":bin",
     binary_name = "sh",
     visibility = [
+        "//bundles/assembly:__subpackages__",
         "//src/developer/console/test:__pkg__",
         "//src/lib/process:__pkg__",
         "//src/sys/tools/debug-dash-launcher/integration_test:__pkg__",

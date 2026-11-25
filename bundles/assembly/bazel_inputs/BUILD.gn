@@ -271,6 +271,10 @@ group("embeddable_userdebug") {
   ]
 }
 
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
+# LINT.IfChange(embeddable_userdebug_bootfs)
 fuchsia_package("embeddable_userdebug.bootfs_files_package") {
   deps = [
     "//src/bringup/bin/debuglog:bootfs",
@@ -281,6 +285,8 @@ fuchsia_package("embeddable_userdebug.bootfs_files_package") {
     "//src/zircon/bin/kcounter:bootfs",
   ]
 }
+
+# LINT.ThenChange(//bundles/assembly/BUILD.bazel:embeddable_userdebug_bootfs)
 
 export_fuchsia_package_to_bazel(
     "embeddable_userdebug.bootfs_files_package.bazel_input") {

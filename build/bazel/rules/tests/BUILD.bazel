@@ -267,6 +267,10 @@ filegroup(
         "//tools/fidl/fidlgen_rust:goldens",
         "//tools/fidl/fidlgen_rust_next:goldens",
         "//tools/fidl/fidlgen_rust_next/convert:goldens",
+
+        # TODO(https://fxbug.dev/583936559): Remove once
+        # assembly_input_bundle("embeddable_userdebug") uses this target.
+        "//bundles/assembly:embeddable_userdebug.bootfs_files_package",
     ],
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host

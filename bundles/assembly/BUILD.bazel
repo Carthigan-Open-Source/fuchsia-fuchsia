@@ -11,6 +11,7 @@ load(
 load("//build/bazel/rules/assembly:platform_artifacts.bzl", "platform_artifacts")
 load("//build/bazel/rules/icu:icu_assembly_input_bundle.bzl", "icu_assembly_input_bundle")
 load("//build/bazel/rules/icu:icu_names.bzl", "icu_flavored_name")
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
 load("//third_party/sbase:binaries.bzl", "sbase_binaries")
 load(
     ":platform_aibs.bzl",
@@ -570,6 +571,24 @@ assembly_input_bundle(
         },
     ],
 )
+
+# Prepared for the switch from
+# //bundles/assembly/bazel_inputs:embeddable_userdebug.bootfs_files_package
+# (https://fxbug.dev/583936559).
+# LINT.IfChange(embeddable_userdebug_bootfs)
+fx_bootfs_files_package(
+    name = "embeddable_userdebug.bootfs_files_package",
+    resources = [
+        "//src/bringup/bin/debuglog:debuglog_packaged",
+        "//src/bringup/bin/dlog:dlog_packaged",
+        "//src/bringup/bin/waitfor:waitfor_packaged",
+        "//src/developer/forensics/crasher/cpp:crasher_exe_packaged",
+        "//src/developer/zxsh:sh",
+        "//src/zircon/bin/kcounter:kcounter_packaged",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+# LINT.ThenChange(//bundles/assembly/bazel_inputs/BUILD.gn:embeddable_userdebug_bootfs)
 
 # The most-common, most-basic, AIB that is included in all userdebug and eng
 # systems.

@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -13,4 +14,11 @@ fx_cc_binary(
         "//sdk/lib/fdio",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "debuglog_packaged",
+    binary = ":debuglog",
+    binary_name = "debuglog",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

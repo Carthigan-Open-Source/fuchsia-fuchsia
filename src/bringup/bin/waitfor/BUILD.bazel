@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -18,4 +19,11 @@ fx_cc_binary(
         "//src/lib/uuid",
         "//zircon/system/ulib/fbl",
     ],
+)
+
+fx_packaged_binary(
+    name = "waitfor_packaged",
+    binary = ":waitfor",
+    binary_name = "waitfor",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

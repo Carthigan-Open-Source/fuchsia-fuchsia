@@ -65,6 +65,7 @@ fx_packaged_binary(
     name = "crasher_exe_packaged",
     binary = ":crasher_exe",
     binary_name = "crasher",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_component_manifest(
