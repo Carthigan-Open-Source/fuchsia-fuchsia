@@ -39,8 +39,7 @@ def _dml_outputs_info_test_impl(ctx):
     asserts.equals(env, 1, len(groups.parser_hdrs.to_list()))
     asserts.equals(env, 1, len(groups.parser_srcs.to_list()))
     asserts.equals(env, 1, len(groups.parser_rs.to_list()))
-    validation_files = groups._validation.to_list() if hasattr(groups, "_validation") else []
-    asserts.equals(env, ctx.attr.expected_has_validation, len(validation_files) > 0)
+    asserts.false(env, hasattr(groups, "_validation"), "Expected no `_validation` output group.")
     return _end_or_fail_build(env)
 
 dml_outputs_info_test = analysistest.make(
@@ -50,10 +49,6 @@ dml_outputs_info_test = analysistest.make(
         "expected_has_bind": attr.bool(
             doc = "Whether `DriverDmlBindInfo.bind` is expected to be non-None.",
             mandatory = True,
-        ),
-        "expected_has_validation": attr.bool(
-            doc = "Whether the `_validation` output group is expected to be non-empty.",
-            default = True,
         ),
     },
 )

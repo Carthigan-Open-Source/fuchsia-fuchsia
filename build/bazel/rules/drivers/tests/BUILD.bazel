@@ -54,12 +54,11 @@ test_suite(
         ":cc_driver_binary_info_test",
         ":cc_driver_component_info_test",
         ":cm_label_driver_component_info_test",
+        ":dml_outputs_bind_filegroup_test",
+        ":dml_outputs_cml_filegroup_test",
+        ":dml_outputs_deprecated_golden_args_info_test",
         ":dml_outputs_disable_autobind_info_test",
         ":dml_outputs_info_test",
-        ":dml_outputs_no_goldens_bind_filegroup_test",
-        ":dml_outputs_no_goldens_cml_filegroup_test",
-        ":dml_outputs_no_goldens_disable_autobind_info_test",
-        ":dml_outputs_no_goldens_info_test",
         ":driver_bind_bytecode_deps_without_dml_bind_failure_test",
         ":driver_bind_bytecode_src_and_dml_failure_test",
         ":driver_component_rejects_legacy_driver_test",
@@ -95,25 +94,18 @@ dml_outputs(
     disable_autobind = True,
     dml = "meta/test-driver.dml",
     driver_name = "test_manual_bind_driver",
-    golden_cml = "meta/test_driver.cml",
     tags = ["manual"],
 )
 
+# TODO(https://fxbug.dev/584335219): Remove once deprecated golden parameters
+# are removed from `dml_outputs()`.
 dml_outputs(
-    name = "test_no_goldens_dml",
+    name = "test_deprecated_golden_args_dml",
     testonly = True,
     dml = "meta/test-driver.dml",
-    driver_name = "test_no_goldens_driver",
-    tags = ["manual"],
-    verify_goldens = False,
-)
-
-dml_outputs(
-    name = "test_no_goldens_manual_bind_dml",
-    testonly = True,
-    disable_autobind = True,
-    dml = "meta/test-driver.dml",
-    driver_name = "test_no_goldens_manual_bind_driver",
+    driver_name = "test_deprecated_golden_args_driver",
+    golden_bind = "meta/unused.bind",
+    golden_cml = "meta/unused.cml",
     tags = ["manual"],
     verify_goldens = False,
 )
@@ -131,29 +123,21 @@ dml_outputs_info_test(
 )
 
 dml_outputs_info_test(
-    name = "dml_outputs_no_goldens_info_test",
+    name = "dml_outputs_deprecated_golden_args_info_test",
     expected_has_bind = True,
-    expected_has_validation = False,
-    target_under_test = ":test_no_goldens_dml",
-)
-
-dml_outputs_info_test(
-    name = "dml_outputs_no_goldens_disable_autobind_info_test",
-    expected_has_bind = False,
-    expected_has_validation = False,
-    target_under_test = ":test_no_goldens_manual_bind_dml",
+    target_under_test = ":test_deprecated_golden_args_dml",
 )
 
 dml_outputs_filegroup_test(
-    name = "dml_outputs_no_goldens_bind_filegroup_test",
-    expected_basename = "test_no_goldens_driver.bind",
-    target_under_test = ":test_no_goldens_dml.bind",
+    name = "dml_outputs_bind_filegroup_test",
+    expected_basename = "test_driver.bind",
+    target_under_test = ":test_driver_dml.bind",
 )
 
 dml_outputs_filegroup_test(
-    name = "dml_outputs_no_goldens_cml_filegroup_test",
-    expected_basename = "test_no_goldens_driver.cml",
-    target_under_test = ":test_no_goldens_dml.cml",
+    name = "dml_outputs_cml_filegroup_test",
+    expected_basename = "test_driver.cml",
+    target_under_test = ":test_driver_dml.cml",
 )
 
 dml_parser_cc_library(
@@ -590,10 +574,10 @@ filegroup(
     testonly = True,
     srcs = [
         ":build_rust_driver_unittest_package",
+        ":test_driver_dml.bind",
+        ":test_driver_dml.cml",
         ":test_driver_package",
         ":test_legacy_dfv1_driver_package",
-        ":test_no_goldens_dml.bind",
-        ":test_no_goldens_dml.cml",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
