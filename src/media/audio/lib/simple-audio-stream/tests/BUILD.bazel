@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":audio_lib_simple_audio_stream_unittests"],
+    visibility = ["//src/media:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "sa-unittest-bin",
+    srcs = ["sas-test.cc"],
+    build_flags = ["//build/config:all_source"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/drivers/lib/audio-driver-proto",
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+        "//src/media/audio/drivers/lib/audio-utils",
+        "//src/media/audio/lib/simple-audio-stream",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "audio_lib_simple_audio_stream_unittests",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    parallel = 4,
+    unit_tests = [":sa-unittest-bin"],
+)

@@ -12,7 +12,6 @@ group("tests") {
     "format2:tests",
     "processing:tests",
     "rust:tests",
-    "simple-audio-stream:tests",
     "simple-codec:tests",
     "timeline:tests",
     "wav:tests",

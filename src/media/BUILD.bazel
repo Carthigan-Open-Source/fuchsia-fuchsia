@@ -24,6 +24,7 @@ test_suite(
         "//src/media/audio/lib/processing:tests",
         "//src/media/audio/lib/rust:fuchsia_audio_fdomain_tests",
         "//src/media/audio/lib/rust:fuchsia_audio_tests",
+        "//src/media/audio/lib/simple-audio-stream/tests",
         "//src/media/audio/lib/timeline:audio_lib_timeline_unittests",
         "//src/media/audio/lib/wav:audio_lib_wav_unittests",
         "//src/media/audio/services/ffxdaemon:tests",
