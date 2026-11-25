@@ -20,7 +20,9 @@ namespace fxt {
 class InternedString {
  public:
   static constexpr uint16_t kInvalidId = 0;
+  // LINT.IfChange(max_string_length)
   static constexpr size_t kMaxStringLength = 32000;
+  // LINT.ThenChange(//src/lib/kstring/src/interned_string.rs:max_string_length)
 
   constexpr explicit InternedString(const char* string) : string_{string} {}
 

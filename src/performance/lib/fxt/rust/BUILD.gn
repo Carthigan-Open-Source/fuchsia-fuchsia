@@ -51,6 +51,7 @@ rustc_library("fxt-layout") {
   visibility = [
     ":*",
     "//zircon/kernel/lib/ktrace:*",
+    "//zircon/kernel/lib/percpu_writer:*",
   ]
   with_unit_tests = true
   deps = [

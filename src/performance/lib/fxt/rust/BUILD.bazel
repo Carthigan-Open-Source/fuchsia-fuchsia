@@ -13,6 +13,7 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//zircon/kernel/lib/ktrace:__pkg__",
+        "//zircon/kernel/lib/percpu_writer:__pkg__",
     ],
     with_host_unit_tests = True,
     deps = [
