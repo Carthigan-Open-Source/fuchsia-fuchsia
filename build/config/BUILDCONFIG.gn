@@ -1565,7 +1565,10 @@ if (zircon_toolchain == false) {
   # configs for targets which do not need them. This cannot be done when the
   # configs are added transitively.
   if (current_os == "fuchsia") {
-    default_executable_configs += [ "//build/config/fuchsia:fdio_config" ]
+    default_executable_configs += [
+      "//build/config/fuchsia:fatal_linker_warnings",
+      "//build/config/fuchsia:fdio_config",
+    ]
 
     default_executable_deps +=
         [ "//build/config/fuchsia:maybe_scudo_default_options" ]

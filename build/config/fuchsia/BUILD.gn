@@ -207,6 +207,19 @@ config("executable_config") {
 
 # LINT.ThenChange(BUILD.bazel:executable_config)
 
+# LINT.IfChange(fatal_linker_warnings)
+# Treat linker warnings (such as missing `_start` entry symbols) as errors
+# when linking Fuchsia executables so broken startup objects fail at link time
+# rather than emitting hollow PIE binaries with `e_entry = 0x0`.
+compiler_config("fatal_linker_warnings") {
+  linker_flags = [ "--fatal-warnings" ]
+}
+
+# LINT.ThenChange(
+#   BUILD.bazel:fatal_linker_warnings,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:fatal_linker_warnings,
+# )
+
 # LINT.IfChange(zircon_asserts)
 config("enable_zircon_asserts") {
   defines = [ "ZX_ASSERT_LEVEL=2" ]

@@ -179,6 +179,17 @@ build_flags(
 )
 # LINT.ThenChange(BUILD.gn:executable_config)
 
+# LINT.IfChange(fatal_linker_warnings)
+compiler_build_flags(
+    name = "fatal_linker_warnings",
+    linker_flags = ["--fatal-warnings"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(
+#   BUILD.gn:fatal_linker_warnings,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:fatal_linker_warnings,
+# )
+
 # LINT.IfChange(zircon_asserts)
 build_flags(
     name = "enable_zircon_asserts",

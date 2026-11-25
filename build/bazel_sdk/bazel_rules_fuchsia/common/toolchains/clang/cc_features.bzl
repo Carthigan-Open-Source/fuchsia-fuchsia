@@ -259,6 +259,9 @@ _flag_configs = struct(
     symbol_no_undefined = _make_flag_config(
         ldflags = ["-Wl,--no-undefined"],
     ),
+    fatal_linker_warnings = _make_flag_config(
+        ldflags = ["-Wl,--fatal-warnings"],
+    ),
     lto = _make_flag_config(
         cflags = [
             "-flto",
@@ -591,6 +594,19 @@ def get_default_compile_flags_feature(
             # LINT.ThenChange(
             #   //build/config/BUILD.bazel:symbol_no_undefined,
             #   //build/config/BUILD.gn:symbol_no_undefined,
+            # )
+            # LINT.IfChange(fatal_linker_warnings)
+            flag_set(
+                actions = [ACTION_NAMES.cpp_link_executable],
+                flag_groups = _iter_ldflags(
+                    [] if (use_default_build_flags or target_os != "fuchsia") else [
+                        _flag_configs.fatal_linker_warnings,
+                    ],
+                ),
+            ),
+            # LINT.ThenChange(
+            #   //build/config/fuchsia/BUILD.bazel:fatal_linker_warnings,
+            #   //build/config/fuchsia/BUILD.gn:fatal_linker_warnings,
             # )
             # See https://fxbug.dev/542560456: Linking Rust binaries when
             # Asan is enabled fails surprisingly with undefined symbols
