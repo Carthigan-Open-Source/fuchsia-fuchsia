@@ -786,15 +786,18 @@ mod tests {
         .await;
 
         assert_eq!(reports.len(), 4, "expected 4 drained warning reports, got {reports:?}");
-        let expected_scopes = [
-            "filesystem".to_string(),
-            "filesystem".to_string(),
-            "volume:blob".to_string(),
-            format!("volume:{custom_store_id}"),
-        ];
-        for (report, expected_scope) in reports.iter().zip(expected_scopes.iter()) {
+        for report in &reports {
             assert_eq!(report.crash_signature.as_deref(), Some("fuchsia-fxfs-fsck-warning"));
-            assert_eq!(annotation_value(report, "fxfs.fsck.scope"), expected_scope);
         }
+        // Crash reports are filed concurrently in background tasks, so they may arrive in any
+        // order.
+        let mut actual_scopes: Vec<&str> =
+            reports.iter().map(|report| annotation_value(report, "fxfs.fsck.scope")).collect();
+        actual_scopes.sort_unstable();
+        let custom_scope = format!("volume:{custom_store_id}");
+        let mut expected_scopes =
+            vec!["filesystem", "filesystem", "volume:blob", custom_scope.as_str()];
+        expected_scopes.sort_unstable();
+        assert_eq!(actual_scopes, expected_scopes);
     }
 }
