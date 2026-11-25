@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fuchsia-runtime-tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "fuchsia-runtime",
@@ -22,4 +29,9 @@ rustc_library(
         "//third_party/rust_crates/vendor:num-traits",
         "//third_party/rust_crates/vendor:thiserror",
     ],
+)
+
+fx_unittest_package(
+    name = "fuchsia-runtime-tests",
+    unit_tests = [":fuchsia-runtime_test"],
 )

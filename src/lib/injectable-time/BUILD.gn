@@ -2,13 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
-fuchsia_unittest_package("injectable-time-test") {
-  deps = [ ":injectable-time_test" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -60,4 +53,10 @@ rustc_library("injectable-time") {
   if (is_fuchsia) {
     deps += [ "//sdk/rust/zx" ]
   }
+}
+
+fuchsia_unittest_package("injectable-time-test") {
+  package_name = "injectable-time-test-gn"
+  component_name = "injectable-time-test"
+  deps = [ ":injectable-time_test" ]
 }

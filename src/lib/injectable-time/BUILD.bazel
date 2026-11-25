@@ -2,9 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":injectable-time-test"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":injectable-time_host_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "injectable-time",
@@ -25,4 +39,14 @@ rustc_library(
         ],
         "//conditions:default": [],
     }),
+)
+
+wrap_host_rust_test(
+    name = "injectable-time_host_test",
+    binary_name = "injectable-time_test",
+)
+
+fx_unittest_package(
+    name = "injectable-time-test",
+    unit_tests = [":injectable-time_test"],
 )
