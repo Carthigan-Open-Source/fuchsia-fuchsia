@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <format>
 #include <memory>
+#include <span>
+#include <utility>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
@@ -651,7 +653,7 @@ std::vector<fuchsia_hardware_pinimpl::PinState> ConvertPinStates(
 }
 
 std::vector<fuchsia_hardware_pinimpl::DevicePinStates> ConvertDevicePinStates(
-    std::vector<gpio_metadata::DevicePinStates> gdps) {
+    std::vector<gpio_metadata::PinStatesService> gdps) {
   std::vector<fuchsia_hardware_pinimpl::DevicePinStates> dps;
   for (auto& gd : gdps) {
     fuchsia_hardware_pinimpl::DevicePinStates d;
@@ -665,80 +667,83 @@ std::vector<fuchsia_hardware_pinimpl::DevicePinStates> ConvertDevicePinStates(
   return dps;
 }
 
-std::optional<fuchsia_hardware_pinimpl::Metadata> ConvertMetadata(
-    gpio_metadata::GpioMetadata generic) {
+std::optional<fuchsia_hardware_pinimpl::Metadata> ConvertMetadata(gpio_metadata::Metadata generic) {
   fuchsia_hardware_pinimpl::Metadata metadata;
-  metadata.controller_id(generic.controller_id);
+  if (generic.controller_id) {
+    metadata.controller_id(*generic.controller_id);
+  }
 
   std::vector<fuchsia_hardware_pinimpl::Pin> pins;
   std::vector<fuchsia_hardware_pinimpl::InitStep> init_steps;
 
-  for (auto& p : generic.pins) {
-    fuchsia_hardware_pinimpl::Pin pin;
-    pin.pin(p.pin);
-    if (p.name) {
-      pin.name(std::move(*p.name));
-    }
-    if (p.id) {
-      pin.id(*p.id);
-    }
-    pins.push_back(std::move(pin));
+  if (generic.pins) {
+    for (auto& p : *generic.pins) {
+      fuchsia_hardware_pinimpl::Pin pin;
+      pin.pin(p.pin);
+      if (p.name) {
+        pin.name(std::move(*p.name));
+      }
+      if (p.id) {
+        pin.id(*p.id);
+      }
+      pins.push_back(std::move(pin));
 
-    // Generate InitSteps
-    fuchsia_hardware_pin::Configuration config;
-    bool has_config = false;
+      // Generate InitSteps
+      fuchsia_hardware_pin::Configuration config;
+      bool has_config = false;
 
-    if (p.function) {
-      config.function(*p.function);
-      has_config = true;
-    }
-    if (p.function_name) {
-      config.function_name(*p.function_name);
-      has_config = true;
-    }
-    if (p.drive_strength_ua) {
-      config.drive_strength_ua(*p.drive_strength_ua);
-      has_config = true;
-    }
-    if (auto pull = ConvertPull(p.pull)) {
-      config.pull(*pull);
-      has_config = true;
-    }
-    if (auto drive_type = ConvertDriveType(p.drive_type)) {
-      config.drive_type(*drive_type);
-      has_config = true;
-    }
-    if (p.power_source) {
-      config.power_source(*p.power_source);
-      has_config = true;
-    }
-    if (p.drive_strength) {
-      config.drive_strength(*p.drive_strength);
-      has_config = true;
-    }
-    if (p.wake_vector) {
-      config.wake_vector(*p.wake_vector);
-      has_config = true;
-    }
-    if (p.input_buffer_enabled) {
-      config.input_buffer_enabled(*p.input_buffer_enabled);
-      has_config = true;
-    }
+      if (p.function) {
+        config.function(*p.function);
+        has_config = true;
+      }
+      if (p.function_name) {
+        config.function_name(std::move(*p.function_name));
+        has_config = true;
+      }
+      if (p.drive_strength_ua) {
+        config.drive_strength_ua(*p.drive_strength_ua);
+        has_config = true;
+      }
+      if (auto pull = ConvertPull(p.pull)) {
+        config.pull(*pull);
+        has_config = true;
+      }
+      if (auto drive_type = ConvertDriveType(p.drive_type)) {
+        config.drive_type(*drive_type);
+        has_config = true;
+      }
+      if (p.power_source) {
+        config.power_source(*p.power_source);
+        has_config = true;
+      }
+      if (p.drive_strength) {
+        config.drive_strength(*p.drive_strength);
+        has_config = true;
+      }
+      if (p.wake_vector) {
+        config.wake_vector(*p.wake_vector);
+        has_config = true;
+      }
+      if (p.input_buffer_enabled) {
+        config.input_buffer_enabled(*p.input_buffer_enabled);
+        has_config = true;
+      }
 
-    if (has_config) {
-      fuchsia_hardware_pinimpl::InitCall init_call =
-          fuchsia_hardware_pinimpl::InitCall::WithPinConfig(std::move(config));
-      fuchsia_hardware_pinimpl::InitStep step = fuchsia_hardware_pinimpl::InitStep::WithCall(
-          fuchsia_hardware_pinimpl::Call(p.pin, std::move(init_call)));
-      init_steps.push_back(std::move(step));
-    }
+      if (has_config) {
+        fuchsia_hardware_pinimpl::InitCall init_call =
+            fuchsia_hardware_pinimpl::InitCall::WithPinConfig(std::move(config));
+        fuchsia_hardware_pinimpl::InitStep step = fuchsia_hardware_pinimpl::InitStep::WithCall(
+            fuchsia_hardware_pinimpl::Call(p.pin, std::move(init_call)));
+        init_steps.push_back(std::move(step));
+      }
 
-    if (auto mode = ConvertBufferMode(p.buffer_mode)) {
-      fuchsia_hardware_pinimpl::InitCall init_call =
-          fuchsia_hardware_pinimpl::InitCall::WithBufferMode(*mode);
-      fuchsia_hardware_pinimpl::InitStep step = fuchsia_hardware_pinimpl::InitStep::WithCall(
-          fuchsia_hardware_pinimpl::Call(p.pin, std::move(init_call)));
-      init_steps.push_back(std::move(step));
+      if (auto mode = ConvertBufferMode(p.buffer_mode)) {
+        fuchsia_hardware_pinimpl::InitCall init_call =
+            fuchsia_hardware_pinimpl::InitCall::WithBufferMode(*mode);
+        fuchsia_hardware_pinimpl::InitStep step = fuchsia_hardware_pinimpl::InitStep::WithCall(
+            fuchsia_hardware_pinimpl::Call(p.pin, std::move(init_call)));
+        init_steps.push_back(std::move(step));
+      }
     }
   }
 
@@ -746,7 +751,10 @@ std::optional<fuchsia_hardware_pinimpl::Metadata> ConvertMetadata(
   metadata.init_steps(std::move(init_steps));
 
   if (generic.device_pin_states) {
-    metadata.device_pin_states(ConvertDevicePinStates(std::move(*generic.device_pin_states)));
+    auto dps = ConvertDevicePinStates(std::move(*generic.device_pin_states));
+    if (!dps.empty()) {
+      metadata.device_pin_states(std::move(dps));
+    }
   }
 
   return metadata;
@@ -787,8 +795,8 @@ std::optional<fuchsia_hardware_pinimpl::Metadata> GpioRootDevice::GetGenericMeta
     return std::nullopt;
   }
 
-  auto parsed = gpio_metadata::GpioMetadata::Parse(dict);
-  if (!parsed) {
+  auto parsed = gpio_metadata::Metadata::Parse(dict);
+  if (!parsed || (!parsed->pins && !parsed->device_pin_states)) {
     logger().log(fdf::ERROR, "Failed to parse generic GPIO metadata");
     return std::nullopt;
   }

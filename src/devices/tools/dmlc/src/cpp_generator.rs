@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::parser::{Schema, StructDef, Type};
-use std::collections::HashSet;
+use crate::parser::{EnumDef, Schema, StructDef, Type};
+use std::collections::{HashMap, HashSet};
 
 /// Generates the C++ parser header and source. The source includes `header_name`, which must be the
 /// file name of the generated header.
@@ -60,6 +60,18 @@ namespace {normalized_namespace} {{
         }
     }
 
+    let mut all_enums: HashMap<String, &EnumDef> = HashMap::new();
+    let mut all_struct_names: HashSet<String> = HashSet::new();
+    for schema in schemas {
+        for (name, enum_def) in &schema.enums {
+            all_enums.entry(name.clone()).or_insert(enum_def);
+        }
+        for name in schema.structs.keys() {
+            all_struct_names.insert(name.clone());
+        }
+        all_struct_names.insert(schema.root_struct_name(&normalized_name, schemas.len()));
+    }
+
     // Forward declarations of structs
     let mut forward_declared_structs = HashSet::new();
     for schema in schemas {
@@ -71,16 +83,29 @@ namespace {normalized_namespace} {{
             }
             h_code.push_str(&format!("struct {name};\n"));
         }
+        let root_class_name = schema.root_struct_name(&normalized_name, schemas.len());
+        if forward_declared_structs.insert(root_class_name.clone()) {
+            h_code.push_str(&format!("struct {root_class_name};\n"));
+        }
     }
     h_code.push_str("\n");
 
-    let mut generated_structs = HashSet::new();
+    struct EmitStruct<'a> {
+        name: String,
+        fields: &'a [crate::parser::Field],
+        is_root: bool,
+        deps: HashSet<String>,
+    }
+
+    let mut generated_helpers = HashSet::new();
+    let mut generated_roots = HashSet::new();
+    let mut pending: Vec<EmitStruct<'_>> = Vec::new();
 
     for schema in schemas {
         // Validate struct dependencies
         for struct_def in schema.structs.values() {
             for dep in get_dependencies(struct_def) {
-                if !schema.structs.contains_key(&dep) {
+                if !all_struct_names.contains(&dep) {
                     anyhow::bail!(
                         "Struct '{}' references undefined type '{}'",
                         struct_def.name,
@@ -92,76 +117,82 @@ namespace {normalized_namespace} {{
 
         // Validate root layout dependencies
         for dep in get_dependencies(&schema.root_layout) {
-            if !schema.structs.contains_key(&dep) {
+            if !all_struct_names.contains(&dep) {
                 anyhow::bail!("Root layout references undefined type '{}'", dep);
             }
         }
 
-        // Sort structs topologically by dependency
-        let mut ordered_structs = Vec::new();
-        let mut ordered_names = HashSet::new();
-        let mut pending: Vec<&StructDef> = schema.structs.values().collect();
-        pending.sort_by_key(|s| &s.name);
-
-        while !pending.is_empty() {
-            let mut progress = false;
-            let mut i = 0;
-            while i < pending.len() {
-                let struct_def = pending[i];
-                let deps = get_dependencies(struct_def);
-                if deps.iter().all(|dep| ordered_names.contains(dep)) {
-                    ordered_names.insert(struct_def.name.clone());
-                    ordered_structs.push(struct_def);
-                    pending.remove(i);
-                    progress = true;
-                } else {
-                    i += 1;
-                }
+        let mut schema_structs: Vec<&StructDef> = schema.structs.values().collect();
+        schema_structs.sort_by_key(|s| &s.name);
+        for struct_def in schema_structs {
+            if generated_helpers.insert(struct_def.name.clone()) {
+                pending.push(EmitStruct {
+                    name: struct_def.name.clone(),
+                    fields: &struct_def.fields,
+                    is_root: false,
+                    deps: get_dependencies(struct_def),
+                });
             }
-            if !progress {
-                anyhow::bail!("Circular dependency detected in schema structs!");
-            }
-        }
-
-        // Generate Structs in dependency order
-        for struct_def in ordered_structs {
-            let name = &struct_def.name;
-            if !generated_structs.insert(name.clone()) {
-                continue;
-            }
-            h_code.push_str(&format!("struct {name} {{\n"));
-            let mut sorted_fields = struct_def.fields.clone();
-            sorted_fields.sort_by(|a, b| a.name.cmp(&b.name));
-            for field in &sorted_fields {
-                let cpp_type = to_cpp_type(&field.ty, field.optional);
-                h_code.push_str(&format!("    {} {};\n", cpp_type, field.name));
-            }
-            h_code.push_str("\n");
-            h_code.push_str(&format!(
-                "    static std::optional<{name}> Parse(const fuchsia_driver_metadata::Dictionary& dict, const std::string& prefix);\n"
-            ));
-            h_code.push_str("};\n\n");
         }
     }
 
-    // Root structs
     for schema in schemas {
         let root_class_name = schema.root_struct_name(&normalized_name, schemas.len());
+        if generated_roots.insert(root_class_name.clone()) {
+            pending.push(EmitStruct {
+                name: root_class_name,
+                fields: &schema.root_layout.fields,
+                is_root: true,
+                deps: get_dependencies(&schema.root_layout),
+            });
+        }
+    }
 
-        h_code.push_str(&format!("struct {root_class_name} {{\n"));
-        let mut sorted_root_fields = schema.root_layout.fields.clone();
-        sorted_root_fields.sort_by(|a, b| a.name.cmp(&b.name));
-        for field in &sorted_root_fields {
+    // Sort all structs (helper and root) topologically by dependency
+    let mut ordered_structs = Vec::new();
+    let mut ordered_names = HashSet::new();
+    while !pending.is_empty() {
+        let mut progress = false;
+        let mut i = 0;
+        while i < pending.len() {
+            let deps = &pending[i].deps;
+            if deps.iter().all(|dep| ordered_names.contains(dep)) {
+                let item = pending.remove(i);
+                ordered_names.insert(item.name.clone());
+                ordered_structs.push(item);
+                progress = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !progress {
+            anyhow::bail!("Circular dependency detected in schema structs!");
+        }
+    }
+
+    // Generate Structs and Roots in dependency order
+    for item in ordered_structs {
+        let name = &item.name;
+        h_code.push_str(&format!("struct {name} {{\n"));
+        let mut sorted_fields = item.fields.to_vec();
+        sorted_fields.sort_by(|a, b| a.name.cmp(&b.name));
+        for field in &sorted_fields {
             let cpp_type = to_cpp_type(&field.ty, field.optional);
             h_code.push_str(&format!("    {} {};\n", cpp_type, field.name));
         }
         h_code.push_str("\n");
-        h_code.push_str(&format!(
-            "    static std::optional<{root_class_name}> Parse(const std::vector<uint8_t>& bytes);\n"
-        ));
-        h_code.push_str(&format!(
-            "    static std::optional<{root_class_name}> Parse(const fuchsia_driver_metadata::Dictionary& dict, const std::string& prefix = \"\");\n"
-        ));
+        if item.is_root {
+            h_code.push_str(&format!(
+                "    static std::optional<{name}> Parse(const std::vector<uint8_t>& bytes);\n"
+            ));
+            h_code.push_str(&format!(
+                "    static std::optional<{name}> Parse(const fuchsia_driver_metadata::Dictionary& dict, const std::string& prefix = \"\");\n"
+            ));
+        } else {
+            h_code.push_str(&format!(
+                "    static std::optional<{name}> Parse(const fuchsia_driver_metadata::Dictionary& dict, const std::string& prefix);\n"
+            ));
+        }
         h_code.push_str("};\n\n");
     }
 
@@ -422,6 +453,7 @@ namespace {{
 
     // Implement Parse for Structs
     let mut implemented_structs = HashSet::new();
+    let mut implemented_roots = HashSet::new();
 
     for schema in schemas {
         let mut sorted_structs: Vec<_> = schema.structs.iter().collect();
@@ -446,7 +478,14 @@ namespace {{
 
             for field in &sorted_fields {
                 let key_expr = format!("prefix + \".{}\"", field.name);
-                let val_getter = get_value_getter(&field.ty, "dict", &key_expr, schema)?;
+                let val_getter = get_value_getter(
+                    &field.ty,
+                    "dict",
+                    &key_expr,
+                    schema,
+                    &all_enums,
+                    &all_struct_names,
+                )?;
                 if field.optional {
                     cc_code.push_str(&format!("    res.{} = {};\n", field.name, val_getter));
                     if all_optional {
@@ -471,6 +510,9 @@ namespace {{
 
         // Implement Parse for Roots
         let root_class_name = schema.root_struct_name(&normalized_name, schemas.len());
+        if !implemented_roots.insert(root_class_name.clone()) {
+            continue;
+        }
 
         cc_code.push_str(&format!(
             "std::optional<{root_class_name}> {root_class_name}::Parse(const std::vector<uint8_t>& bytes) {{\n"
@@ -495,7 +537,14 @@ namespace {{
                 "(prefix.empty() ? \"{field_name}\" : prefix + \".{field_name}\")",
                 field_name = field.name
             );
-            let val_getter = get_value_getter(&field.ty, "dict", &key_expr, schema)?;
+            let val_getter = get_value_getter(
+                &field.ty,
+                "dict",
+                &key_expr,
+                schema,
+                &all_enums,
+                &all_struct_names,
+            )?;
             if field.optional {
                 cc_code.push_str(&format!("    res.{} = {};\n", field.name, val_getter));
             } else {
@@ -567,6 +616,8 @@ fn get_value_getter(
     dict_expr: &str,
     key_expr: &str,
     schema: &Schema,
+    all_enums: &HashMap<String, &EnumDef>,
+    all_struct_names: &HashSet<String>,
 ) -> Result<String, anyhow::Error> {
     let expr = match ty {
         Type::Bool => format!("GetBool({}, {})", dict_expr, key_expr),
@@ -586,6 +637,7 @@ fn get_value_getter(
             let enum_def = schema
                 .enums
                 .get(name)
+                .or_else(|| all_enums.get(name).copied())
                 .ok_or_else(|| anyhow::anyhow!("Enum '{}' not found in schema", name))?;
             let num_variants = enum_def.variants.len();
             let mut str_checks = String::new();
@@ -616,6 +668,7 @@ fn get_value_getter(
                 let enum_def = schema
                     .enums
                     .get(name)
+                    .or_else(|| all_enums.get(name).copied())
                     .ok_or_else(|| anyhow::anyhow!("Enum '{}' not found in schema", name))?;
                 let num_variants = enum_def.variants.len();
                 let mut str_checks = String::new();
@@ -652,11 +705,9 @@ fn get_value_getter(
                 )
             }
             Type::Struct(name) => {
-                let struct_def = schema.structs.get(name).ok_or_else(|| {
-                    anyhow::anyhow!("Struct {} referenced in vector not found in schema", name)
-                })?;
-                let mut sorted_fields = struct_def.fields.clone();
-                sorted_fields.sort_by(|a, b| a.name.cmp(&b.name));
+                if !all_struct_names.contains(name) {
+                    anyhow::bail!("Struct {} referenced in vector not found in schema", name);
+                }
                 format!(
                     "[&]() -> std::optional<std::vector<{name}>> {{ \
                         if (auto count = GetUint64({dict_expr}, {key_expr} + \"._count\"); count) {{ \
@@ -1241,5 +1292,74 @@ mod tests {
             cc_code
                 .contains("if (*s == \"MIC_AND_CAM_MUTE\") return GpioButtonId::kMicAndCamMute;")
         );
+    }
+
+    #[test]
+    fn test_cross_schema_root_ordering_and_generation() {
+        let mut pull_enums = HashMap::new();
+        pull_enums.insert(
+            "Pull".to_string(),
+            EnumDef {
+                name: "Pull".to_string(),
+                variants: vec!["Down".to_string(), "Up".to_string()],
+            },
+        );
+
+        let metadata_schema = Schema {
+            id: "fuchsia.hardware.pinimpl.Metadata".to_string(),
+            enums: HashMap::new(),
+            structs: HashMap::new(),
+            root_layout: StructDef {
+                name: "Root".to_string(),
+                fields: vec![
+                    Field {
+                        name: "controller_id".to_string(),
+                        ty: Type::ProviderId,
+                        optional: true,
+                    },
+                    Field {
+                        name: "pins".to_string(),
+                        ty: Type::Vector(Box::new(Type::Struct("Service".to_string()))),
+                        optional: true,
+                    },
+                ],
+            },
+        };
+
+        let service_schema = Schema {
+            id: "fuchsia.hardware.gpio.Service".to_string(),
+            enums: pull_enums,
+            structs: HashMap::new(),
+            root_layout: StructDef {
+                name: "Root".to_string(),
+                fields: vec![
+                    Field { name: "pin".to_string(), ty: Type::Uint32, optional: false },
+                    Field {
+                        name: "pull".to_string(),
+                        ty: Type::Enum("Pull".to_string()),
+                        optional: true,
+                    },
+                ],
+            },
+        };
+
+        let (h_code, cc_code) = generate_cpp_parser(
+            &[metadata_schema, service_schema],
+            "gpio",
+            "gpio_metadata",
+            "gpio_parser.h",
+            "2026",
+        )
+        .unwrap();
+
+        let service_pos = h_code.find("struct Service {").unwrap();
+        let metadata_pos = h_code.find("struct Metadata {").unwrap();
+        assert!(
+            service_pos < metadata_pos,
+            "Service must be defined before Metadata in header:\n{h_code}"
+        );
+        assert!(h_code.contains("std::optional<std::vector<Service>> pins;"));
+        assert!(cc_code.contains("Service::Parse(dict, item_prefix)"));
+        assert!(cc_code.contains("GetUint32(dict, \"provider\")"));
     }
 }

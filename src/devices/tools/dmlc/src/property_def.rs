@@ -312,49 +312,94 @@ impl PropertyDef {
         };
 
         match type_str {
-            "bool" => {
+            "bool" | "provider_id" => {
                 if self.max_size.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'max_size'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'max_size'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.min_size.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'min_size'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'min_size'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.max_count.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'max_count'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'max_count'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.min_count.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'min_count'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'min_count'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.element.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'element'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'element'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.properties.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'properties'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'properties'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.pattern.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'pattern'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'pattern'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.underlying_type.is_some() {
                     anyhow::bail!(
-                        "Property '{}' of type 'bool' cannot specify 'underlying_type'",
-                        name
+                        "Property '{}' of type '{}' cannot specify 'underlying_type'",
+                        name,
+                        type_str
                     );
                 }
                 if self.bits.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'bits'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'bits'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.required.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'required'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'required'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.one_of.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify 'one_of'", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify 'one_of'",
+                        name,
+                        type_str
+                    );
                 }
                 if self.min_inclusive.is_some()
                     || self.max_inclusive.is_some()
                     || self.min_exclusive.is_some()
                     || self.max_exclusive.is_some()
                 {
-                    anyhow::bail!("Property '{}' of type 'bool' cannot specify range fields", name);
+                    anyhow::bail!(
+                        "Property '{}' of type '{}' cannot specify range fields",
+                        name,
+                        type_str
+                    );
                 }
             }
             "uint8" | "uint16" | "uint32" | "uint64" | "int8" | "int16" | "int32" | "int64" => {
@@ -1351,6 +1396,23 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("cannot specify 'required'")
+        );
+
+        let valid_provider_id =
+            PropertyDef { property_type: Some("provider_id".to_string()), ..Default::default() };
+        assert!(valid_provider_id.validate("controller_id").is_ok());
+
+        let provider_id_with_range = PropertyDef {
+            property_type: Some("provider_id".to_string()),
+            min_inclusive: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            provider_id_with_range
+                .validate("controller_id")
+                .unwrap_err()
+                .to_string()
+                .contains("cannot specify range fields")
         );
     }
 }

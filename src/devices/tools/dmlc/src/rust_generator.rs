@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::parser::{EnumDef, Schema, StructDef, Type};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub fn generate_rust_parser(
     schemas: &[Schema],
@@ -132,8 +132,30 @@ fn make_key(prefix: &str, field: &str) -> String {
 
 "#);
 
+    let mut all_enums: HashMap<String, &EnumDef> = HashMap::new();
+    let mut all_struct_names: HashSet<String> = HashSet::new();
+    for schema in schemas {
+        for (name, enum_def) in &schema.enums {
+            all_enums.entry(name.clone()).or_insert(enum_def);
+        }
+        for name in schema.structs.keys() {
+            all_struct_names.insert(name.clone());
+        }
+        all_struct_names.insert(schema.root_struct_name(&normalized_name, schemas.len()));
+    }
+
+    struct EmitStruct<'a> {
+        name: String,
+        fields: &'a [crate::parser::Field],
+        schema: &'a Schema,
+        is_root: bool,
+        deps: HashSet<String>,
+    }
+
     let mut generated_enums = HashSet::new();
-    let mut generated_structs = HashSet::new();
+    let mut generated_helpers = HashSet::new();
+    let mut generated_roots = HashSet::new();
+    let mut pending: Vec<EmitStruct<'_>> = Vec::new();
 
     for schema in schemas {
         // Generate Enums
@@ -180,7 +202,7 @@ pub enum {name} {{
         // Validate struct dependencies
         for struct_def in schema.structs.values() {
             for dep in get_dependencies(struct_def) {
-                if !schema.structs.contains_key(&dep) {
+                if !all_struct_names.contains(&dep) {
                     anyhow::bail!(
                         "Struct '{}' references undefined type '{}'",
                         struct_def.name,
@@ -192,113 +214,105 @@ pub enum {name} {{
 
         // Validate root layout dependencies
         for dep in get_dependencies(&schema.root_layout) {
-            if !schema.structs.contains_key(&dep) {
+            if !all_struct_names.contains(&dep) {
                 anyhow::bail!("Root layout references undefined type '{}'", dep);
             }
         }
 
-        // Sort structs topologically by dependency
-        let mut ordered_structs = Vec::new();
-        let mut ordered_names = HashSet::new();
-        let mut pending: Vec<&StructDef> = schema.structs.values().collect();
-        pending.sort_by_key(|s| &s.name);
-
-        while !pending.is_empty() {
-            let mut progress = false;
-            let mut i = 0;
-            while i < pending.len() {
-                let struct_def = pending[i];
-                let deps = get_dependencies(struct_def);
-                if deps.iter().all(|dep| ordered_names.contains(dep)) {
-                    ordered_names.insert(struct_def.name.clone());
-                    ordered_structs.push(struct_def);
-                    pending.remove(i);
-                    progress = true;
-                } else {
-                    i += 1;
-                }
-            }
-            if !progress {
-                anyhow::bail!("Circular dependency detected in schema structs!");
+        let mut schema_structs: Vec<&StructDef> = schema.structs.values().collect();
+        schema_structs.sort_by_key(|s| &s.name);
+        for struct_def in schema_structs {
+            if generated_helpers.insert(struct_def.name.clone()) {
+                pending.push(EmitStruct {
+                    name: struct_def.name.clone(),
+                    fields: &struct_def.fields,
+                    schema,
+                    is_root: false,
+                    deps: get_dependencies(struct_def),
+                });
             }
         }
+    }
 
-        // Generate Structs in dependency order
-        for struct_def in ordered_structs {
-            let name = &struct_def.name;
-            if !generated_structs.insert(name.clone()) {
-                continue;
+    for schema in schemas {
+        let root_class_name = schema.root_struct_name(&normalized_name, schemas.len());
+        if generated_roots.insert(root_class_name.clone()) {
+            pending.push(EmitStruct {
+                name: root_class_name,
+                fields: &schema.root_layout.fields,
+                schema,
+                is_root: true,
+                deps: get_dependencies(&schema.root_layout),
+            });
+        }
+    }
+
+    // Sort all structs (helper and root) topologically by dependency
+    let mut ordered_structs = Vec::new();
+    let mut ordered_names = HashSet::new();
+    while !pending.is_empty() {
+        let mut progress = false;
+        let mut i = 0;
+        while i < pending.len() {
+            let deps = &pending[i].deps;
+            if deps.iter().all(|dep| ordered_names.contains(dep)) {
+                let item = pending.remove(i);
+                ordered_names.insert(item.name.clone());
+                ordered_structs.push(item);
+                progress = true;
+            } else {
+                i += 1;
             }
-            rs_code.push_str(&format!(
-                "#[derive(Debug, Clone, PartialEq, Default)]
+        }
+        if !progress {
+            anyhow::bail!("Circular dependency detected in schema structs!");
+        }
+    }
+
+    // Generate Structs and Roots in dependency order
+    for item in ordered_structs {
+        let name = &item.name;
+        rs_code.push_str(&format!(
+            "#[derive(Debug, Clone, PartialEq, Default)]
 pub struct {name} {{
 "
-            ));
-            let mut sorted_fields = struct_def.fields.clone();
-            sorted_fields.sort_by(|a, b| a.name.cmp(&b.name));
-            for field in &sorted_fields {
-                let rust_type = to_rust_type(&field.ty, field.optional);
-                rs_code.push_str(&format!("    pub {}: {},\n", field.name, rust_type));
-            }
-            rs_code.push_str("}\n\n");
-
-            rs_code.push_str(&format!("impl {name} {{\n"));
-            rs_code.push_str(
-                "    pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self> {\n",
-            );
-            rs_code.push_str("        Some(Self {\n");
-            for field in &sorted_fields {
-                let val_getter = get_value_getter(&field.ty, &field.name, schema)?;
-                if field.optional {
-                    rs_code.push_str(&format!("            {}: {},\n", field.name, val_getter));
-                } else {
-                    rs_code.push_str(&format!("            {}: {}?,\n", field.name, val_getter));
-                }
-            }
-            rs_code.push_str("        })\n");
-            rs_code.push_str("    }\n");
-            rs_code.push_str("}\n\n");
+        ));
+        let mut sorted_fields = item.fields.to_vec();
+        sorted_fields.sort_by(|a, b| a.name.cmp(&b.name));
+        for field in &sorted_fields {
+            let rust_type = to_rust_type(&field.ty, field.optional);
+            rs_code.push_str(&format!("    pub {}: {},\n", field.name, rust_type));
         }
+        rs_code.push_str("}\n\n");
 
-        // Root struct
-        let root_class_name = schema.root_struct_name(&normalized_name, schemas.len());
-
-        if generated_structs.insert(root_class_name.clone()) {
-            rs_code.push_str(&format!(
-                "#[derive(Debug, Clone, PartialEq, Default)]
-pub struct {root_class_name} {{
-"
-            ));
-            let mut sorted_root_fields = schema.root_layout.fields.clone();
-            sorted_root_fields.sort_by(|a, b| a.name.cmp(&b.name));
-            for field in &sorted_root_fields {
-                let rust_type = to_rust_type(&field.ty, field.optional);
-                rs_code.push_str(&format!("    pub {}: {},\n", field.name, rust_type));
+        rs_code.push_str(&format!("impl {name} {{\n"));
+        rs_code
+            .push_str("    pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self> {\n");
+        rs_code.push_str("        Some(Self {\n");
+        for field in &sorted_fields {
+            let val_getter = get_value_getter(
+                &field.ty,
+                &field.name,
+                item.schema,
+                &all_enums,
+                &all_struct_names,
+            )?;
+            if field.optional {
+                rs_code.push_str(&format!("            {}: {},\n", field.name, val_getter));
+            } else {
+                rs_code.push_str(&format!("            {}: {}?,\n", field.name, val_getter));
             }
-            rs_code.push_str("}\n\n");
-
-            rs_code.push_str(&format!("impl {root_class_name} {{\n"));
-            rs_code.push_str(
-                "    pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self> {\n",
-            );
-            rs_code.push_str("        Some(Self {\n");
-            for field in &sorted_root_fields {
-                let val_getter = get_value_getter(&field.ty, &field.name, schema)?;
-                if field.optional {
-                    rs_code.push_str(&format!("            {}: {},\n", field.name, val_getter));
-                } else {
-                    rs_code.push_str(&format!("            {}: {}?,\n", field.name, val_getter));
-                }
-            }
-            rs_code.push_str("        })\n");
-            rs_code.push_str("    }\n\n");
-
+        }
+        rs_code.push_str("        })\n");
+        rs_code.push_str("    }\n");
+        if item.is_root {
+            rs_code.push_str("\n");
             rs_code.push_str("    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {\n");
             rs_code.push_str("        let dict: fdr::Dictionary = fidl::unpersist(bytes).ok()?;\n");
             rs_code.push_str("        Self::parse(&dict, \"\")\n");
             rs_code.push_str("    }\n");
-            rs_code.push_str("}\n\n");
         }
+        rs_code.push_str("}\n\n");
     }
 
     Ok(rs_code)
@@ -324,7 +338,13 @@ fn to_rust_type(ty: &Type, optional: bool) -> String {
     if optional { format!("Option<{}>", base) } else { base }
 }
 
-fn get_value_getter(ty: &Type, field_name: &str, schema: &Schema) -> Result<String, anyhow::Error> {
+fn get_value_getter(
+    ty: &Type,
+    field_name: &str,
+    schema: &Schema,
+    all_enums: &HashMap<String, &EnumDef>,
+    all_struct_names: &HashSet<String>,
+) -> Result<String, anyhow::Error> {
     let expr = match ty {
         Type::Bool => format!("get_bool(dict, &make_key(prefix, \"{field_name}\"))"),
         Type::Uint8 => format!("get_uint8(dict, &make_key(prefix, \"{field_name}\"))"),
@@ -343,7 +363,7 @@ fn get_value_getter(ty: &Type, field_name: &str, schema: &Schema) -> Result<Stri
             )
         }
         Type::Enum(name) => {
-            if !schema.enums.contains_key(name) {
+            if !schema.enums.contains_key(name) && !all_enums.contains_key(name) {
                 anyhow::bail!("Enum '{}' not found in schema", name);
             }
             format!(
@@ -355,7 +375,7 @@ fn get_value_getter(ty: &Type, field_name: &str, schema: &Schema) -> Result<Stri
         }
         Type::Vector(inner) => match &**inner {
             Type::Enum(name) => {
-                if !schema.enums.contains_key(name) {
+                if !schema.enums.contains_key(name) && !all_enums.contains_key(name) {
                     anyhow::bail!("Enum '{}' not found in schema", name);
                 }
                 format!(
@@ -366,7 +386,7 @@ fn get_value_getter(ty: &Type, field_name: &str, schema: &Schema) -> Result<Stri
                 )
             }
             Type::Struct(name) => {
-                if !schema.structs.contains_key(name) {
+                if !all_struct_names.contains(name) {
                     anyhow::bail!("Struct {} referenced in vector not found in schema", name);
                 }
                 format!(
@@ -705,5 +725,96 @@ mod tests {
         assert!(code.contains(
             "get_str_vec(dict, &make_key(prefix, \"items\")).and_then(|v| v.into_iter().map(|s| MyEnum::from_str(&s)).collect()).or_else(|| get_uint8_vec(dict, &make_key(prefix, \"items\")).and_then(|v| v.into_iter().map(MyEnum::from_u8).collect()))"
         ));
+    }
+
+    #[test]
+    fn test_cross_schema_root_rust_generation() {
+        let metadata_schema = Schema {
+            id: "fuchsia.hardware.pinimpl.Metadata".to_string(),
+            enums: HashMap::new(),
+            structs: HashMap::new(),
+            root_layout: StructDef {
+                name: "Root".to_string(),
+                fields: vec![Field {
+                    name: "pins".to_string(),
+                    ty: Type::Vector(Box::new(Type::Struct("Service".to_string()))),
+                    optional: true,
+                }],
+            },
+        };
+
+        let service_schema = Schema {
+            id: "fuchsia.hardware.gpio.Service".to_string(),
+            enums: HashMap::new(),
+            structs: HashMap::new(),
+            root_layout: StructDef {
+                name: "Root".to_string(),
+                fields: vec![Field { name: "pin".to_string(), ty: Type::Uint32, optional: false }],
+            },
+        };
+
+        let code =
+            generate_rust_parser(&[metadata_schema, service_schema], "gpio", "2026").unwrap();
+        assert!(code.contains("pub struct Metadata {"));
+        assert!(code.contains("pub pins: Option<Vec<Service>>,"));
+        assert!(code.contains("pub struct Service {"));
+        assert!(code.contains("Service::parse(dict, &item_prefix)?"));
+        let idx_service = code.find("pub struct Service {").unwrap();
+        let idx_metadata = code.find("pub struct Metadata {").unwrap();
+        assert!(idx_service < idx_metadata);
+    }
+
+    #[test]
+    fn test_cross_schema_circular_dependency() {
+        let schema1 = Schema {
+            id: "test.SchemaA".to_string(),
+            enums: HashMap::new(),
+            structs: HashMap::from([(
+                "StructA".to_string(),
+                StructDef {
+                    name: "StructA".to_string(),
+                    fields: vec![Field {
+                        name: "b".to_string(),
+                        ty: Type::Struct("StructB".to_string()),
+                        optional: false,
+                    }],
+                },
+            )]),
+            root_layout: StructDef {
+                name: "Root".to_string(),
+                fields: vec![Field {
+                    name: "a".to_string(),
+                    ty: Type::Struct("StructA".to_string()),
+                    optional: false,
+                }],
+            },
+        };
+
+        let schema2 = Schema {
+            id: "test.SchemaB".to_string(),
+            enums: HashMap::new(),
+            structs: HashMap::from([(
+                "StructB".to_string(),
+                StructDef {
+                    name: "StructB".to_string(),
+                    fields: vec![Field {
+                        name: "a".to_string(),
+                        ty: Type::Struct("StructA".to_string()),
+                        optional: false,
+                    }],
+                },
+            )]),
+            root_layout: StructDef {
+                name: "Root".to_string(),
+                fields: vec![Field {
+                    name: "b".to_string(),
+                    ty: Type::Struct("StructB".to_string()),
+                    optional: false,
+                }],
+            },
+        };
+
+        let err = generate_rust_parser(&[schema1, schema2], "test", "2026").unwrap_err();
+        assert!(err.to_string().contains("Circular dependency detected"));
     }
 }

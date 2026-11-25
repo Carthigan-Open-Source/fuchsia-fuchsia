@@ -616,12 +616,17 @@ fn parse_type(prop_val: &Value, enums: &HashMap<String, EnumDef>) -> Result<Type
     }
 }
 
-pub fn parse_driver_config_schema(config: &DriverConfigDef) -> Result<Schema, anyhow::Error> {
-    let mut enums = HashMap::new();
-    let mut structs = HashMap::new();
+struct PeerSchemaInfo<'a> {
+    enums: HashMap<String, EnumDef>,
+    defs: Option<&'a HashMap<String, PropertyDef>>,
+    root_struct_name: String,
+}
 
-    if let Some(defs) = &config.defs {
-        // Pass 1: Parse all enums from defs
+fn parse_enums_from_defs(
+    defs: Option<&HashMap<String, PropertyDef>>,
+) -> Result<HashMap<String, EnumDef>, anyhow::Error> {
+    let mut enums = HashMap::new();
+    if let Some(defs) = defs {
         for (name, def) in defs {
             if let Some(variants_val) = &def.enum_values {
                 if let Some(arr) = variants_val.as_array() {
@@ -637,10 +642,63 @@ pub fn parse_driver_config_schema(config: &DriverConfigDef) -> Result<Schema, an
                 }
             }
         }
-        // Pass 2: Parse all structs from defs (excluding enums and bits)
+    }
+    Ok(enums)
+}
+
+pub fn parse_driver_schemas(driver_dml: &DriverDml) -> Result<Vec<Schema>, anyhow::Error> {
+    let mut peers: HashMap<String, PeerSchemaInfo<'_>> = HashMap::new();
+
+    for config in &driver_dml.driver_configs {
+        let enums = parse_enums_from_defs(config.defs.as_ref())?;
+        let last_segment = config.driver_config.rsplit('.').next().unwrap_or("");
+        let pascal = to_pascal_case(last_segment);
+        let root_struct_name =
+            if pascal.is_empty() { DEFAULT_ROOT_STRUCT_NAME.to_string() } else { pascal };
+        peers.insert(
+            config.driver_config.clone(),
+            PeerSchemaInfo { enums, defs: config.defs.as_ref(), root_struct_name },
+        );
+    }
+
+    for constraint in &driver_dml.service_constraints {
+        let enums = parse_enums_from_defs(constraint.defs.as_ref())?;
+        let root_struct_name =
+            to_pascal_case(constraint.service.rsplit('.').next().unwrap_or(&constraint.service));
+        peers.insert(
+            constraint.service.clone(),
+            PeerSchemaInfo { enums, defs: constraint.defs.as_ref(), root_struct_name },
+        );
+    }
+
+    let mut schemas = Vec::new();
+    for config in &driver_dml.driver_configs {
+        schemas.push(parse_driver_config_schema_with_peers(config, Some(&peers))?);
+    }
+    for constraint in &driver_dml.service_constraints {
+        schemas.push(parse_service_constraint_schema_with_peers(constraint, Some(&peers))?);
+    }
+    Ok(schemas)
+}
+
+#[cfg(test)]
+pub fn parse_driver_config_schema(config: &DriverConfigDef) -> Result<Schema, anyhow::Error> {
+    parse_driver_config_schema_with_peers(config, None)
+}
+
+fn parse_driver_config_schema_with_peers(
+    config: &DriverConfigDef,
+    peers: Option<&HashMap<String, PeerSchemaInfo<'_>>>,
+) -> Result<Schema, anyhow::Error> {
+    let enums = parse_enums_from_defs(config.defs.as_ref())?;
+    let mut structs = HashMap::new();
+
+    if let Some(defs) = &config.defs {
+        // Parse all structs from defs (excluding enums and bits)
         for (name, def) in defs {
             if def.enum_values.is_none() && def.property_type.as_deref() != Some("bits") {
-                let fields = parse_property_def_fields(def, &enums, config.defs.as_ref())?;
+                let fields =
+                    parse_property_def_fields_with_peers(def, &enums, config.defs.as_ref(), peers)?;
                 structs.insert(name.clone(), StructDef { name: name.clone(), fields });
             }
         }
@@ -659,7 +717,7 @@ pub fn parse_driver_config_schema(config: &DriverConfigDef) -> Result<Schema, an
     let mut sorted_props: Vec<_> = config.properties.iter().collect();
     sorted_props.sort_by_key(|&(k, _)| k);
     for (name, prop) in sorted_props {
-        let ty = parse_property_def_type(prop, &enums, config.defs.as_ref())?;
+        let ty = parse_property_def_type_with_peers(prop, &enums, config.defs.as_ref(), peers)?;
         let optional = !required_set.contains(name.as_str());
         root_fields.push(Field { name: name.clone(), ty, optional });
     }
@@ -668,33 +726,23 @@ pub fn parse_driver_config_schema(config: &DriverConfigDef) -> Result<Schema, an
     Ok(Schema { id: config.driver_config.clone(), enums, structs, root_layout })
 }
 
-pub fn parse_service_constraint_schema(
+fn parse_service_constraint_schema_with_peers(
     constraint: &ServiceConstraintDef,
+    peers: Option<&HashMap<String, PeerSchemaInfo<'_>>>,
 ) -> Result<Schema, anyhow::Error> {
-    let mut enums = HashMap::new();
+    let enums = parse_enums_from_defs(constraint.defs.as_ref())?;
     let mut structs = HashMap::new();
 
     if let Some(defs) = &constraint.defs {
-        // Pass 1: Parse all enums from defs
-        for (name, def) in defs {
-            if let Some(variants_val) = &def.enum_values {
-                if let Some(arr) = variants_val.as_array() {
-                    let variants: Vec<String> = arr
-                        .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .ok_or_else(|| anyhow::anyhow!("Enum variant must be string"))
-                                .map(|s| s.to_string())
-                        })
-                        .collect::<Result<_, _>>()?;
-                    enums.insert(name.clone(), EnumDef { name: name.clone(), variants });
-                }
-            }
-        }
-        // Pass 2: Parse all structs from defs (excluding enums and bits)
+        // Parse all structs from defs (excluding enums and bits)
         for (name, def) in defs {
             if def.enum_values.is_none() && def.property_type.as_deref() != Some("bits") {
-                let fields = parse_property_def_fields(def, &enums, constraint.defs.as_ref())?;
+                let fields = parse_property_def_fields_with_peers(
+                    def,
+                    &enums,
+                    constraint.defs.as_ref(),
+                    peers,
+                )?;
                 structs.insert(name.clone(), StructDef { name: name.clone(), fields });
             }
         }
@@ -711,7 +759,7 @@ pub fn parse_service_constraint_schema(
     let mut sorted_props: Vec<_> = constraint.constraints.iter().collect();
     sorted_props.sort_by_key(|&(k, _)| k);
     for (name, prop) in sorted_props {
-        let ty = parse_property_def_type(prop, &enums, constraint.defs.as_ref())?;
+        let ty = parse_property_def_type_with_peers(prop, &enums, constraint.defs.as_ref(), peers)?;
         let optional = !required_set.contains(name.as_str());
         root_fields.push(Field { name: name.clone(), ty, optional });
     }
@@ -720,10 +768,11 @@ pub fn parse_service_constraint_schema(
     Ok(Schema { id: constraint.service.clone(), enums, structs, root_layout })
 }
 
-fn parse_property_def_fields(
+fn parse_property_def_fields_with_peers(
     def: &PropertyDef,
     enums: &HashMap<String, EnumDef>,
     defs: Option<&HashMap<String, PropertyDef>>,
+    peers: Option<&HashMap<String, PeerSchemaInfo<'_>>>,
 ) -> Result<Vec<Field>, anyhow::Error> {
     let mut fields = Vec::new();
     let required_set: HashSet<&str> =
@@ -733,7 +782,7 @@ fn parse_property_def_fields(
         let mut sorted_props: Vec<_> = props.iter().collect();
         sorted_props.sort_by_key(|&(k, _)| k);
         for (name, prop) in sorted_props {
-            let ty = parse_property_def_type(prop, enums, defs)?;
+            let ty = parse_property_def_type_with_peers(prop, enums, defs, peers)?;
             let optional = !required_set.contains(name.as_str());
             fields.push(Field { name: name.clone(), ty, optional });
         }
@@ -741,12 +790,55 @@ fn parse_property_def_fields(
     Ok(fields)
 }
 
-fn parse_property_def_type(
+fn resolve_bits_type(def: &PropertyDef) -> Type {
+    match def.underlying_type.as_deref() {
+        Some("uint8") => Type::Uint8,
+        Some("uint16") => Type::Uint16,
+        Some("uint64") => Type::Uint64,
+        _ => Type::Uint32,
+    }
+}
+
+fn parse_property_def_type_with_peers(
     prop: &PropertyDef,
     enums: &HashMap<String, EnumDef>,
     defs: Option<&HashMap<String, PropertyDef>>,
+    peers: Option<&HashMap<String, PeerSchemaInfo<'_>>>,
 ) -> Result<Type, anyhow::Error> {
     if let Some(ref_path) = &prop.reference {
+        if let Some(peers) = peers {
+            let trimmed = ref_path.trim_start_matches('#').trim_start_matches('/');
+            if let Some(peer) = peers.get(trimmed) {
+                return Ok(Type::Struct(peer.root_struct_name.clone()));
+            }
+            if let Some((schema_id, rest)) = trimmed.split_once('/') {
+                if let Some(peer) = peers.get(schema_id) {
+                    if rest.is_empty() || rest == "constraints" || rest == "properties" {
+                        return Ok(Type::Struct(peer.root_struct_name.clone()));
+                    }
+                    let target_name = rest
+                        .split('/')
+                        .next_back()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid ref: {}", ref_path))?;
+                    if peer.enums.contains_key(target_name) {
+                        return Ok(Type::Enum(target_name.to_string()));
+                    } else if let Some(target_def) = peer.defs.and_then(|d| d.get(target_name)) {
+                        if target_def.property_type.as_deref() == Some("bits") {
+                            return Ok(resolve_bits_type(target_def));
+                        } else {
+                            return Ok(Type::Struct(target_name.to_string()));
+                        }
+                    } else {
+                        anyhow::bail!(
+                            "Referenced definition '{}' not found in schema '{}'",
+                            target_name,
+                            schema_id
+                        );
+                    }
+                }
+            }
+        }
+
         let name = ref_path
             .split('/')
             .next_back()
@@ -755,12 +847,7 @@ fn parse_property_def_type(
             return Ok(Type::Enum(name.to_string()));
         } else if let Some(target_def) = defs.and_then(|d| d.get(name)) {
             if target_def.property_type.as_deref() == Some("bits") {
-                return match target_def.underlying_type.as_deref() {
-                    Some("uint8") => Ok(Type::Uint8),
-                    Some("uint16") => Ok(Type::Uint16),
-                    Some("uint64") => Ok(Type::Uint64),
-                    _ => Ok(Type::Uint32),
-                };
+                return Ok(resolve_bits_type(target_def));
             } else {
                 return Ok(Type::Struct(name.to_string()));
             }
@@ -786,18 +873,13 @@ fn parse_property_def_type(
         "int32" => Ok(Type::Int32),
         "int64" => Ok(Type::Int64),
         "provider_id" => Ok(Type::ProviderId),
-        "bits" => match prop.underlying_type.as_deref() {
-            Some("uint8") => Ok(Type::Uint8),
-            Some("uint16") => Ok(Type::Uint16),
-            Some("uint64") => Ok(Type::Uint64),
-            _ => Ok(Type::Uint32),
-        },
+        "bits" => Ok(resolve_bits_type(prop)),
         "vector" | "array" => {
             let elem = prop
                 .element
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Missing 'element' in vector property"))?;
-            let item_ty = parse_property_def_type(elem, enums, defs)?;
+            let item_ty = parse_property_def_type_with_peers(elem, enums, defs, peers)?;
             Ok(Type::Vector(Box::new(item_ty)))
         }
         "object" => Ok(Type::Struct("object".to_string())),
@@ -1572,5 +1654,96 @@ mod tests {
         };
         assert_eq!(multi_fallback_schema.root_struct_name("dw_spi", 2), "SomeMetadata");
         assert_eq!(multi_fallback_schema.root_struct_name("dw_spi", 1), "DwSpiMetadata");
+    }
+
+    #[test]
+    fn test_parse_driver_schemas_cross_schema_refs() {
+        let sample = r##"{
+  name: "gpio",
+  capabilities: [
+    {
+      service: "fuchsia.hardware.gpio.Service",
+      defs: {
+        Pull: {
+          type: "string",
+          enum: [ "Down", "None", "Up" ],
+        },
+      },
+      constraints: {
+        pin: { type: "uint32" },
+        pull: { ref: "#/defs/Pull" },
+      },
+      required: [ "pin" ],
+    },
+    {
+      service: "fuchsia.hardware.pin.PinStatesService",
+      defs: {
+        PinState: {
+          type: "object",
+          properties: {
+            name: { type: "string", max_size: 64 },
+            pull: { ref: "fuchsia.hardware.gpio.Service/defs/Pull" },
+          },
+          required: [ "name" ],
+        },
+      },
+      constraints: {
+        name: { type: "string", max_size: 64 },
+        states: {
+          type: "vector",
+          max_count: "MAX",
+          element: { ref: "#/defs/PinState" },
+        },
+      },
+    },
+    {
+      driver_config: "fuchsia.hardware.pinimpl.Metadata",
+      properties: {
+        controller_id: { type: "provider_id" },
+        pins: {
+          type: "vector",
+          max_count: "MAX",
+          element: { ref: "fuchsia.hardware.gpio.Service/constraints" },
+        },
+        device_pin_states: {
+          type: "vector",
+          max_count: "MAX",
+          element: { ref: "fuchsia.hardware.pin.PinStatesService/constraints" },
+        },
+      },
+    },
+  ],
+}"##;
+
+        let temp_dir = std::env::temp_dir().join("test_temp_cross_schema_refs");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("gpio.dml");
+        fs::write(&file_path, sample).unwrap();
+
+        let driver_dml = load_driver_dml(&file_path).unwrap();
+
+        let schemas = parse_driver_schemas(&driver_dml).unwrap();
+        assert_eq!(schemas.len(), 3);
+
+        let metadata_schema =
+            schemas.iter().find(|s| s.id == "fuchsia.hardware.pinimpl.Metadata").unwrap();
+        assert!(metadata_schema.root_layout.fields.contains(&Field {
+            name: "controller_id".to_string(),
+            ty: Type::ProviderId,
+            optional: true,
+        }));
+        assert!(metadata_schema.root_layout.fields.contains(&Field {
+            name: "pins".to_string(),
+            ty: Type::Vector(Box::new(Type::Struct("Service".to_string()))),
+            optional: true,
+        }));
+        assert!(metadata_schema.root_layout.fields.contains(&Field {
+            name: "device_pin_states".to_string(),
+            ty: Type::Vector(Box::new(Type::Struct("PinStatesService".to_string()))),
+            optional: true,
+        }));
+
+        let _ = fs::remove_file(&file_path);
+        let _ = fs::remove_dir(&temp_dir);
     }
 }

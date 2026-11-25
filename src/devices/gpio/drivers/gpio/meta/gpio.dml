@@ -20,174 +20,171 @@
     capabilities: [
         {
             service: "fuchsia.hardware.gpio.Service",
-            metadata: {
-                id: "fuchsia.hardware.pinimpl.Metadata",
-                schema: {
-                    $schema: "http://json-schema.org/draft-07/schema#",
+            defs: {
+                Pull: {
+                    type: "string",
+                    enum: [
+                        "Down",
+                        "None",
+                        "Up",
+                    ],
+                },
+                DriveType: {
+                    type: "string",
+                    enum: [
+                        "OpenDrain",
+                        "OpenSource",
+                        "PushPull",
+                    ],
+                },
+                BufferMode: {
+                    type: "string",
+                    enum: [
+                        "Input",
+                        "OutputHigh",
+                        "OutputLow",
+                    ],
+                },
+            },
+            constraints: {
+                pin: { type: "uint32" },
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                function: { type: "uint64" },
+                function_name: {
+                    type: "string",
+                    max_size: 32,
+                },
+                drive_strength_ua: { type: "uint64" },
+                drive_type: { ref: "#/defs/DriveType" },
+                pull: { ref: "#/defs/Pull" },
+                buffer_mode: { ref: "#/defs/BufferMode" },
+                power_source: { type: "uint64" },
+                drive_strength: { type: "uint64" },
+                wake_vector: { type: "bool" },
+                input_buffer_enabled: { type: "bool" },
+            },
+            required: [ "pin" ],
+        },
+        { service: "fuchsia.hardware.pin.Service" },
+        {
+            service: "fuchsia.hardware.pin.PinStatesService",
+            defs: {
+                Pull: {
+                    type: "string",
+                    enum: [
+                        "Down",
+                        "None",
+                        "Up",
+                    ],
+                },
+                DriveType: {
+                    type: "string",
+                    enum: [
+                        "OpenDrain",
+                        "OpenSource",
+                        "PushPull",
+                    ],
+                },
+                BufferMode: {
+                    type: "string",
+                    enum: [
+                        "Input",
+                        "OutputHigh",
+                        "OutputLow",
+                    ],
+                },
+                Configuration: {
                     type: "object",
                     properties: {
-                        controller_id: {
-                            type: "integer",
-                            fuchsia_type: "provider_id",
+                        pull: { ref: "#/defs/Pull" },
+                        function: { type: "uint64" },
+                        function_name: {
+                            type: "string",
+                            max_size: 32,
+                        },
+                        drive_strength_ua: { type: "uint64" },
+                        drive_type: { ref: "#/defs/DriveType" },
+                        power_source: { type: "uint64" },
+                        drive_strength: { type: "uint64" },
+                        wake_vector: { type: "bool" },
+                        input_buffer_enabled: { type: "bool" },
+                    },
+                },
+                InitCall: {
+                    type: "object",
+                    properties: {
+                        pin_config: { ref: "#/defs/Configuration" },
+                        buffer_mode: { ref: "#/defs/BufferMode" },
+                    },
+                },
+                PinConfiguration: {
+                    type: "object",
+                    properties: {
+                        pin: { type: "uint32" },
+                        call: { ref: "#/defs/InitCall" },
+                    },
+                    required: [
+                        "call",
+                        "pin",
+                    ],
+                },
+                PinState: {
+                    type: "object",
+                    properties: {
+                        name: {
+                            type: "string",
+                            max_size: 64,
                         },
                         pins: {
-                            type: "array",
-                            items: { $ref: "#/definitions/PinConfig" },
-                        },
-                        device_pin_states: {
-                            type: "array",
-                            items: { $ref: "#/definitions/DevicePinStates" },
+                            type: "vector",
+                            max_count: "MAX",
+                            element: { ref: "#/defs/PinConfiguration" },
                         },
                     },
-                    required: [ "pins" ],
-                    definitions: {
-                        Pull: {
-                            type: "string",
-                            enum: [
-                                "Down",
-                                "None",
-                                "Up",
-                            ],
-                        },
-                        DriveType: {
-                            type: "string",
-                            enum: [
-                                "OpenDrain",
-                                "OpenSource",
-                                "PushPull",
-                            ],
-                        },
-                        BufferMode: {
-                            type: "string",
-                            enum: [
-                                "Input",
-                                "OutputHigh",
-                                "OutputLow",
-                            ],
-                        },
-                        PinConfig: {
-                            type: "object",
-                            properties: {
-                                pin: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                id: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                name: { type: "string" },
-                                function: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                function_name: { type: "string" },
-                                drive_strength_ua: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                drive_type: { $ref: "#/definitions/DriveType" },
-                                drive_strength: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                wake_vector: { type: "boolean" },
-                                input_buffer_enabled: { type: "boolean" },
-                                pull: { $ref: "#/definitions/Pull" },
-                                buffer_mode: { $ref: "#/definitions/BufferMode" },
-                                power_source: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                            },
-                            required: [ "pin" ],
-                        },
-                        Configuration: {
-                            type: "object",
-                            properties: {
-                                pull: { $ref: "#/definitions/Pull" },
-                                function: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                function_name: { type: "string" },
-                                drive_strength_ua: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                drive_type: { $ref: "#/definitions/DriveType" },
-                                power_source: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                drive_strength: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                wake_vector: { type: "boolean" },
-                                input_buffer_enabled: { type: "boolean" },
-                            },
-                        },
-                        InitCall: {
-                            type: "object",
-                            properties: {
-                                pin_config: { $ref: "#/definitions/Configuration" },
-                                buffer_mode: { $ref: "#/definitions/BufferMode" },
-                            },
-                        },
-                        PinConfiguration: {
-                            type: "object",
-                            properties: {
-                                pin: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                call: { $ref: "#/definitions/InitCall" },
-                            },
-                            required: [
-                                "call",
-                                "pin",
-                            ],
-                        },
-                        PinState: {
-                            type: "object",
-                            properties: {
-                                name: { type: "string" },
-                                pins: {
-                                    type: "array",
-                                    items: { $ref: "#/definitions/PinConfiguration" },
-                                },
-                            },
-                            required: [
-                                "name",
-                                "pins",
-                            ],
-                        },
-                        DevicePinStates: {
-                            type: "object",
-                            properties: {
-                                name: { type: "string" },
-                                states: {
-                                    type: "array",
-                                    items: { $ref: "#/definitions/PinState" },
-                                },
-                                id: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                            },
-                            required: [
-                                "name",
-                                "states",
-                            ],
-                        },
-                    },
+                    required: [
+                        "name",
+                        "pins",
+                    ],
+                },
+            },
+            constraints: {
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                states: {
+                    type: "vector",
+                    max_count: "MAX",
+                    element: { ref: "#/defs/PinState" },
+                },
+            },
+            required: [
+                "name",
+                "states",
+            ],
+        },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+        {
+            driver_config: "fuchsia.hardware.pinimpl.Metadata",
+            properties: {
+                controller_id: { type: "provider_id" },
+                pins: {
+                    type: "vector",
+                    max_count: "MAX",
+                    element: { ref: "fuchsia.hardware.gpio.Service/constraints" },
+                },
+                device_pin_states: {
+                    type: "vector",
+                    max_count: "MAX",
+                    element: { ref: "fuchsia.hardware.pin.PinStatesService/constraints" },
                 },
             },
         },
-        { service: "fuchsia.hardware.pin.Service" },
-        { service: "fuchsia.hardware.pin.PinStatesService" },
-        { service: "fuchsia.hardware.power.PowerTokenService" },
     ],
     use: [
         {

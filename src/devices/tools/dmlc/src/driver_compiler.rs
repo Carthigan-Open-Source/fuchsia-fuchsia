@@ -47,17 +47,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
     let driver_dml = load_driver_dml(Path::new(&args.input_file))?;
     let driver_name = &driver_dml.name;
 
-    let mut parsed_schemas = Vec::new();
-
-    for config in &driver_dml.driver_configs {
-        let parsed_schema = parse_driver_config_schema(config)?;
-        parsed_schemas.push(parsed_schema);
-    }
-
-    for constraint in &driver_dml.service_constraints {
-        let parsed_schema = parse_service_constraint_schema(constraint)?;
-        parsed_schemas.push(parsed_schema);
-    }
+    let mut parsed_schemas = parse_driver_schemas(&driver_dml)?;
 
     // Find legacy schemas for this driver
     let mut schema_defs = Vec::new();
@@ -65,11 +55,11 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         let Some(obj) = cap_val.as_object() else {
             continue;
         };
-        if !obj.contains_key("constraints") && !obj.contains_key("metadata") {
+        if !obj.contains_key("metadata") {
             continue;
         }
         let cap: DriverCapability = serde_json::from_value(cap_val.clone()).context(
-            "Failed to deserialize DriverCapability from capability containing metadata or constraints",
+            "Failed to deserialize DriverCapability from capability containing metadata",
         )?;
         let Some(meta) = cap.constraints else {
             continue;
@@ -424,6 +414,9 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             if let Some(obj) = cap.as_object_mut() {
                 obj.remove("metadata");
                 obj.remove("constraints");
+                obj.remove("properties");
+                obj.remove("defs");
+                obj.remove("required");
             }
         }
 
