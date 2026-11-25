@@ -333,6 +333,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// sandbox. GN discovers includes via depfiles instead, and the GN templates
 	// do not accept `includes`.
 	"deprecated_do_not_use_legacy_dfv1_driver_component": {"includes": true},
+	"dml_outputs":                             {"includes": true},
 	"driver_component":                        {"includes": true},
 	"fx_component_manifest":                   {"includes": true},
 	"fx_component_manifest_with_expectations": {"includes": true},

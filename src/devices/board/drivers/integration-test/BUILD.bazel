@@ -28,6 +28,7 @@ dml_outputs(
     testonly = True,
     dml = "meta/integration-test.dml",
     driver_name = "integration-test",
+    includes = ["//sdk/lib/driver/compat:compat.shard"],
 )
 
 driver_bind_bytecode(

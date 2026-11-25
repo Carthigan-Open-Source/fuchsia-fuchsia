@@ -57,7 +57,6 @@ cc_driver(
 
 driver_component(
     name = "test",
-    component_name = "test",
     dml = ":test-dml",
     visibility = [
         "//build/bazel/rules/drivers:__pkg__",

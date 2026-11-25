@@ -51,7 +51,6 @@ fuchsia_cc_driver("test_parent_sys_driver") {
 }
 
 fuchsia_driver_component("test_parent_sys") {
-  component_name = "test-parent-sys"
   dml_label = ":test_parent_sys_dml"
   visibility = [
     ":*",
