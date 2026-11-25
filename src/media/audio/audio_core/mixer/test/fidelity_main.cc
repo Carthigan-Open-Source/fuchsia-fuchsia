@@ -2,13 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <gtest/gtest.h>
 
 #include "src/lib/fxl/command_line.h"
-#include "src/lib/fxl/test/test_settings.h"
+#include "src/lib/fxl/log_settings_command_line.h"
 #include "src/media/audio/audio_core/mixer/test/audio_result.h"
 #include "src/media/audio/audio_core/mixer/test/frequency_set.h"
 #include "src/media/audio/audio_core/mixer/test/mixer_tests_recap.h"
@@ -16,11 +15,9 @@
 int main(int argc, char** argv) {
   auto command_line = fxl::CommandLineFromArgcArgv(argc, argv);
 
-  if (!fxl::SetTestSettings(command_line)) {
+  if (!fxl::SetLogSettingsFromCommandLine(command_line, {"audio_fidelity_tests"})) {
     return EXIT_FAILURE;
   }
-
-  fuchsia_logging::SetTags({"audio_fidelity_tests"});
 
   // --subset  Measure only a small subset of frequencies.
   // --recap   Display summary fidelity results.
