@@ -11,10 +11,74 @@ import subprocess
 import sys
 import urllib.error
 import uuid
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import IO, Any
 
 from libc_rollers import constants, gerrit, luci, triage, utils
+
+_DEFAULT_UPSTREAM_REF = "refs/heads/main"
+
+
+def _gitiles_range_non_empty(remote: str, range_spec: str) -> bool:
+    """Return whether a Gitiles `+log` range has at least one commit."""
+    url = f"{remote}/+log/{range_spec}?format=JSON&n=1"
+    raw = utils.urlopen_bytes(url, timeout=15).decode("utf-8")
+    data = json.loads(utils.strip_json_xsrf_prefix(raw))
+    return bool(data.get("log"))
+
+
+def _verify_gitiles_revision_in_pending_range(
+    remote: str, pinned: str, revision: str
+) -> bool:
+    """Verify `pinned < revision <= refs/heads/main` via Gitiles range queries."""
+    try:
+        # `pinned..revision` non-empty proves `revision` is not an ancestor of `pinned`.
+        if not _gitiles_range_non_empty(remote, f"{pinned}..{revision}"):
+            return False
+        # `revision..pinned` empty proves `pinned` is an ancestor of `revision`.
+        if _gitiles_range_non_empty(remote, f"{revision}..{pinned}"):
+            return False
+        # `refs/heads/main..revision` empty proves `revision` is on main.
+        if _gitiles_range_non_empty(
+            remote, f"{_DEFAULT_UPSTREAM_REF}..{revision}"
+        ):
+            return False
+        return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
+
+
+def _validate_pending_revision(
+    roller_name: str,
+    remote: str,
+    pending_info: Mapping[str, Any],
+    revision: str,
+):
+    """Ensure `revision` is strictly within `pinned < revision <= refs/heads/main`."""
+    pinned = str(pending_info.get("pinned_revision", ""))
+    if revision == pinned:
+        raise ValueError(
+            f"--revision {revision} is already the pinned revision for "
+            f"{roller_name}; refusing no-op roll."
+        )
+    if any(
+        str(c.get("commit", "")) == revision
+        for c in pending_info.get("pending_commits", ())
+    ):
+        return
+    if pending_info.get("pending_truncated") and pinned:
+        effective_remote = str(pending_info.get("remote") or remote)
+        if _verify_gitiles_revision_in_pending_range(
+            effective_remote, pinned, revision
+        ):
+            return
+    raise ValueError(
+        f"--revision {revision} is not in {roller_name}'s "
+        f"pending commit range ({pinned[:12]}..{_DEFAULT_UPSTREAM_REF}); "
+        "refusing potential backward or off-branch roll."
+    )
 
 
 def evaluate_flake_retrigger_policy(
@@ -247,28 +311,111 @@ def save_monitor_state(
     utils.atomic_write_json(state_file, state)
 
 
+def validate_revision_sha(revision: str):
+    """Validate that `revision` is a full 40-character lowercase hex SHA."""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError(
+            f"Invalid --revision {revision!r}: must be a full 40-character "
+            "lowercase hex commit SHA."
+        )
+
+
 def retrigger_roller(
     fuchsia_root: pathlib.Path,
     rollers: Mapping[str, MutableMapping[str, Any]],
     roller_name: str,
     reason: str,
+    *,
+    revision: str | None = None,
+    pending_info: Mapping[str, Any] | None = None,
+    warn_stream: IO[str] | None = None,
 ) -> dict[str, Any]:
-    """Emit a Buildbucket trigger to LUCI Scheduler for `roller_name`."""
+    """Emit a Buildbucket or pinned Gitiles trigger to LUCI Scheduler.
+
+    When `revision` is set, validates that it is a full 40-character lowercase
+    hex SHA and (when `pending_info` is provided) that it belongs to the
+    roller's pending commit range (`pinned < revision <= refs/heads/main`)
+    before emitting a `gitiles` trigger. If the paginated pending log was
+    truncated, falls back to direct Gitiles range queries so older commits
+    right after `pinned` remain selectable. Emits a warning if an active
+    `SCHEDULED`/`STARTED` build is detected because `GREEDY_BATCHING` can
+    supersede a queued pinned trigger.
+    """
     if roller_name not in rollers:
         raise ValueError(
             f"Unknown roller {roller_name!r}. "
             f"Discovered rollers: {list(rollers)}"
         )
     info = rollers[roller_name]
-    if not re.search(r"-[0-9a-f]{6,}$", str(info["scheduler_job"])):
-        luci.update_scheduler_job_from_builds(
-            info,
-            luci.fetch_recent_builds(
-                fuchsia_root, str(info["builder"]), count=3
-            ),
+    if revision is not None:
+        validate_revision_sha(revision)
+        if pending_info is not None:
+            _validate_pending_revision(
+                roller_name, str(info["remote"]), pending_info, revision
+            )
+    needs_job_resolution = not re.search(
+        r"-[0-9a-f]{6,}$", str(info["scheduler_job"])
+    )
+    err_out = warn_stream if warn_stream is not None else sys.stderr
+    # Buildbucket sorts newest-first and libc rollers cap concurrency at 1, so
+    # fetching the 3 most recent builds suffices to spot active runs.
+    recent_builds: Sequence[Mapping[str, Any]]
+    if needs_job_resolution:
+        recent_builds = luci.fetch_recent_builds(
+            fuchsia_root, str(info["builder"]), count=3
         )
+        luci.update_scheduler_job_from_builds(info, recent_builds)
+    elif revision is not None:
+        try:
+            recent_builds = luci.fetch_recent_builds(
+                fuchsia_root, str(info["builder"]), count=3
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            print(
+                f"warning: unable to check active builds for {roller_name} "
+                f"before pinned trigger: {exc}",
+                file=err_out,
+            )
+            recent_builds = ()
+    else:
+        recent_builds = ()
+    if revision is not None:
+        active = tuple(
+            b
+            for b in recent_builds
+            if b.get("status") in ("SCHEDULED", "STARTED")
+        )
+        if active:
+            active_desc = ", ".join(
+                f"{b.get('id', 'unknown')} ({b.get('status')})" for b in active
+            )
+            print(
+                f"warning: {roller_name} has active build(s) [{active_desc}]; "
+                "because the roller uses GREEDY_BATCHING "
+                "(max_concurrent_invocations: 1), queued or newly arriving "
+                f"triggers may supersede --revision {revision[:12]} and roll "
+                "HEAD instead. Verify that the resulting roll CL ends at "
+                f"{revision[:12]}.",
+                file=err_out,
+            )
     token = luci.get_luci_token(fuchsia_root)
     trigger_id = f"manual-{uuid.uuid4()}"
+    if revision is not None:
+        trigger_body: dict[str, Any] = {
+            "id": trigger_id,
+            "title": reason,
+            "gitiles": {
+                "repo": str(info["remote"]),
+                "ref": _DEFAULT_UPSTREAM_REF,
+                "revision": revision,
+            },
+        }
+    else:
+        trigger_body = {
+            "id": trigger_id,
+            "title": reason,
+            "buildbucket": dict[str, Any](),
+        }
     payload = {
         "batches": [
             {
@@ -278,11 +425,7 @@ def retrigger_roller(
                         "job": info["scheduler_job"],
                     }
                 ],
-                "trigger": {
-                    "id": trigger_id,
-                    "title": reason,
-                    "buildbucket": dict[str, Any](),
-                },
+                "trigger": trigger_body,
             }
         ]
     }

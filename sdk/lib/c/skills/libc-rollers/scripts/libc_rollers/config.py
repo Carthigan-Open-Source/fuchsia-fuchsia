@@ -293,10 +293,31 @@ def discover_rollers_and_pending(
             "schedule": cfg_meta.get("schedule", fb_info["schedule"]),
         }
 
-        log_url = f"{remote}/+log/{rev}..refs/heads/main?format=JSON"
-        raw = utils.urlopen_bytes(log_url, timeout=15).decode("utf-8")
-        data = json.loads(utils.strip_json_xsrf_prefix(raw))
-        commits = data.get("log", ())
+        commits: list[dict[str, Any]] = []
+        next_cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(10):
+            if next_cursor is not None:
+                query = f"format=JSON&n=100&s={next_cursor}"
+            else:
+                query = "format=JSON&n=100"
+            log_url = f"{remote}/+log/{rev}..refs/heads/main?{query}"
+            raw = utils.urlopen_bytes(log_url, timeout=15).decode("utf-8")
+            data = json.loads(utils.strip_json_xsrf_prefix(raw))
+            page = data.get("log", ())
+            commits.extend(page)
+            raw_next = data.get("next")
+            if (
+                not isinstance(raw_next, str)
+                or not raw_next
+                or raw_next in seen_cursors
+            ):
+                pending_truncated = False
+                break
+            seen_cursors.add(raw_next)
+            next_cursor = raw_next
+        else:
+            pending_truncated = True
         head_rev = commits[0]["commit"] if commits else rev
         parsed_commits: list[dict[str, Any]] = []
         commit_epochs: list[float] = []
@@ -328,6 +349,7 @@ def discover_rollers_and_pending(
             "pinned_revision": rev,
             "upstream_head": head_rev,
             "pending_count": len(commits),
+            "pending_truncated": pending_truncated,
             "oldest_pending_epoch": (
                 commit_epochs[-1] if commit_epochs else None
             ),

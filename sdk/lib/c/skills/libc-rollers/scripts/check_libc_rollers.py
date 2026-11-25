@@ -365,6 +365,7 @@ def collect_rollers_snapshot(
                 "pinned_revision": pinned_rev[:12],
                 "head_revision": head_rev[:12],
                 "pending_count": pending_count,
+                "pending_truncated": bool(p_info.get("pending_truncated")),
                 "pending_commits": pending_commits,
                 "last_landed": last_landed,
                 "pending_attempt": pending_attempt,
@@ -509,6 +510,15 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--revision",
+        help=(
+            "Optional full 40-character upstream commit SHA to roll to when "
+            "used with a single --retrigger target (emits a LUCI Scheduler "
+            "gitiles trigger so the roller bot lands a clean prefix ahead of "
+            "a later breaking commit)."
+        ),
+    )
+    parser.add_argument(
         "--reason",
         default="Retrigger after unrelated Fuchsia flake",
         help="Reason string recorded when retriggering.",
@@ -620,14 +630,18 @@ def _print_human_report(
         pinned_short = p_info.get("pinned_revision", "unknown")[:12]
         head_short = p_info.get("upstream_head", "unknown")[:12]
         p_count = p_info.get("pending_count", 0)
+        p_truncated = bool(p_info.get("pending_truncated"))
+        p_label = f"{p_count}+" if p_truncated else str(p_count)
         lines.append(
             f"=== {name} ({data['manifest_project']}) | "
             f"job: {data['luci_project']}/{data['scheduler_job']} | "
             f"pinned: {pinned_short} | head: {head_short} | "
-            f"pending: {p_count} commit(s) ==="
+            f"pending: {p_label} commit(s) ==="
         )
         for commit in p_info.get("pending_commits", ()):
             lines.append(f"  {commit['short_sha']} {commit['subject']}")
+        if p_truncated:
+            lines.append(f"  ... (truncated at {p_count} commits)")
         if slo := data.get("slo"):
             st = slo.get("stats") or {}
             lines.append(
@@ -739,6 +753,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     history_path = args.history_file.expanduser().resolve()
 
     try:
+        if args.revision is not None:
+            if not args.retrigger:
+                raise ValueError("--revision requires --retrigger.")
+            if len(args.retrigger) != 1:
+                raise ValueError(
+                    "--revision may only be combined with a single --retrigger target."
+                )
+            monitor.validate_revision_sha(args.revision)
+
         if args.set_slo:
             updated_cfg = metrics.apply_slo_overrides(
                 history_path, args.set_slo
@@ -753,18 +776,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"breach > {cfg['breach_hours']:g}h",
                     file=slo_out,
                 )
-            if not args.table_only and not args.json and not args.monitor:
+            if (
+                not args.table_only
+                and not args.json
+                and not args.monitor
+                and not args.retrigger
+            ):
                 return 0
 
         if args.retrigger:
-            rollers, _ = config.discover_rollers_and_pending(fuchsia_root)
+            rollers, pending = config.discover_rollers_and_pending(fuchsia_root)
             for roller_name in args.retrigger:
                 resp = monitor.retrigger_roller(
-                    fuchsia_root, rollers, roller_name, args.reason
+                    fuchsia_root,
+                    rollers,
+                    roller_name,
+                    args.reason,
+                    revision=args.revision,
+                    pending_info=pending.get(roller_name),
                 )
                 r_info = rollers[roller_name]
+                rev_note = (
+                    f" @ {args.revision[:12]}"
+                    if args.revision is not None
+                    else ""
+                )
                 print(
-                    f"Triggered {roller_name} "
+                    f"Triggered {roller_name}{rev_note} "
                     f"({r_info['luci_project']}/{r_info['scheduler_job']}): "
                     f"{json.dumps(resp)}"
                 )

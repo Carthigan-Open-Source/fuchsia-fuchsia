@@ -3,6 +3,9 @@
 # found in the LICENSE file.
 """Unit tests for check_libc_rollers and the libc_rollers package."""
 
+import base64
+import contextlib
+import email.message
 import io
 import json
 import os
@@ -13,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from typing import Any
 from unittest import mock
 
@@ -576,6 +580,546 @@ class CheckLibcRollersTest(unittest.TestCase):
                 )
             self.assertEqual(rc_ok, 0)
             self.assertIn("target <= 10h", stdout_buf.getvalue())
+
+    @mock.patch.object(
+        luci, "fetch_recent_builds", autospec=True, return_value=[]
+    )
+    @mock.patch.object(luci, "scheduler_rpc", autospec=True)
+    @mock.patch.object(
+        luci, "get_luci_token", autospec=True, return_value="tok"
+    )
+    def test_retrigger_roller_default_and_pinned_revision(
+        self,
+        _mock_token: mock.MagicMock,
+        mock_rpc: mock.MagicMock,
+        mock_recent: mock.MagicMock,
+    ):
+        rollers = {
+            "llvm-libc-roller": {
+                "luci_project": "fuchsia",
+                "bucket": "global.roller",
+                "builder": "fuchsia/global.roller/llvm-libc-roller",
+                "scheduler_job": "global.roller-llvm-libc-roller-1234abcd",
+                "remote": "https://llvm.googlesource.com/llvm-project/libc",
+            }
+        }
+        sha = "a" * 40
+        pinned_sha = "0" * 40
+        non_pending_sha = "f" * 40
+        pending_info = {
+            "pinned_revision": pinned_sha,
+            "pending_commits": ({"commit": sha},),
+            "pending_truncated": False,
+        }
+        empty_rpc_resp: dict[str, Any] = {}
+        mock_rpc.return_value = empty_rpc_resp
+
+        # Default retrigger without --revision emits a buildbucket trigger.
+        monitor.retrigger_roller(
+            pathlib.Path("."),
+            rollers,
+            "llvm-libc-roller",
+            "Retry flake",
+            pending_info=pending_info,
+        )
+        # Pinned retrigger with --revision in pending range emits a gitiles trigger.
+        warn_buf = io.StringIO()
+        monitor.retrigger_roller(
+            pathlib.Path("."),
+            rollers,
+            "llvm-libc-roller",
+            "Roll clean prefix",
+            revision=sha,
+            pending_info=pending_info,
+            warn_stream=warn_buf,
+        )
+        self.assertEqual(warn_buf.getvalue(), "")
+
+        # Active STARTED build emits a GREEDY_BATCHING warning on pinned retrigger.
+        mock_recent.return_value = ({"id": "86640000001", "status": "STARTED"},)
+        active_warn_buf = io.StringIO()
+        monitor.retrigger_roller(
+            pathlib.Path("."),
+            rollers,
+            "llvm-libc-roller",
+            "Roll clean prefix while active",
+            revision=sha,
+            pending_info=pending_info,
+            warn_stream=active_warn_buf,
+        )
+        self.assertIn("GREEDY_BATCHING", active_warn_buf.getvalue())
+        self.assertIn("86640000001 (STARTED)", active_warn_buf.getvalue())
+
+        # Advisory active-build lookup failure warns and still emits the trigger.
+        mock_recent.side_effect = subprocess.CalledProcessError(1, ("bb",))
+        err_warn_buf = io.StringIO()
+        monitor.retrigger_roller(
+            pathlib.Path("."),
+            rollers,
+            "llvm-libc-roller",
+            "Roll despite bb error",
+            revision=sha,
+            pending_info=pending_info,
+            warn_stream=err_warn_buf,
+        )
+        self.assertIn("unable to check active builds", err_warn_buf.getvalue())
+        mock_recent.side_effect = None
+
+        with self.assertRaises(ValueError):
+            monitor.retrigger_roller(
+                pathlib.Path("."),
+                rollers,
+                "llvm-libc-roller",
+                "Bad sha",
+                revision="shortsha",
+                pending_info=pending_info,
+            )
+        with self.assertRaisesRegex(ValueError, "already the pinned revision"):
+            monitor.retrigger_roller(
+                pathlib.Path("."),
+                rollers,
+                "llvm-libc-roller",
+                "No-op pin",
+                revision=pinned_sha,
+                pending_info=pending_info,
+            )
+        with self.assertRaisesRegex(ValueError, "not in .* pending"):
+            monitor.retrigger_roller(
+                pathlib.Path("."),
+                rollers,
+                "llvm-libc-roller",
+                "Off-range sha",
+                revision=non_pending_sha,
+                pending_info=pending_info,
+            )
+
+        self.assertEqual(mock_rpc.call_count, 4)
+        default_call = mock_rpc.call_args_list[0].args
+        self.assertEqual(default_call[1], "EmitTriggers")
+        default_trig = default_call[2]["batches"][0]["trigger"]
+        self.assertIn("buildbucket", default_trig)
+        self.assertNotIn("gitiles", default_trig)
+
+        pinned_call = mock_rpc.call_args_list[1].args
+        self.assertEqual(pinned_call[1], "EmitTriggers")
+        pinned_trig = pinned_call[2]["batches"][0]["trigger"]
+        self.assertNotIn("buildbucket", pinned_trig)
+        self.assertEqual(
+            pinned_trig["gitiles"],
+            {
+                "repo": "https://llvm.googlesource.com/llvm-project/libc",
+                "ref": "refs/heads/main",
+                "revision": sha,
+            },
+        )
+
+    @mock.patch.object(utils, "urlopen_bytes", autospec=True)
+    @mock.patch.object(
+        luci, "fetch_recent_builds", autospec=True, return_value=[]
+    )
+    @mock.patch.object(luci, "scheduler_rpc", autospec=True)
+    @mock.patch.object(
+        luci, "get_luci_token", autospec=True, return_value="tok"
+    )
+    def test_retrigger_roller_truncated_log_gitiles_fallback(
+        self,
+        _mock_token: mock.MagicMock,
+        mock_rpc: mock.MagicMock,
+        _mock_recent: mock.MagicMock,
+        mock_urlopen: mock.MagicMock,
+    ):
+        remote = "https://llvm.googlesource.com/llvm-project/libc"
+        rollers = {
+            "llvm-libc-roller": {
+                "luci_project": "fuchsia",
+                "bucket": "global.roller",
+                "builder": "fuchsia/global.roller/llvm-libc-roller",
+                "scheduler_job": "global.roller-llvm-libc-roller-1234abcd",
+                "remote": remote,
+            }
+        }
+        pinned_sha = "0" * 40
+        older_valid_sha = "1" * 40
+        off_branch_sha = "2" * 40
+        missing_sha = "3" * 40
+        backward_sha = "4" * 40
+        diverged_sha = "5" * 40
+        pending_info = {
+            "remote": remote,
+            "pinned_revision": pinned_sha,
+            "pending_commits": ({"commit": "9" * 40},),
+            "pending_truncated": True,
+        }
+        empty_rpc_resp: dict[str, Any] = {}
+        mock_rpc.return_value = empty_rpc_resp
+
+        def fake_urlopen(url: str, timeout: int = 15) -> bytes:
+            if f"{pinned_sha}..{older_valid_sha}" in url:
+                return (
+                    b')]}\'\n{"log": [{"commit": "'
+                    + older_valid_sha.encode()
+                    + b'"}]}'
+                )
+            if f"{older_valid_sha}..{pinned_sha}" in url:
+                return b')]}\'\n{"log": []}'
+            if f"refs/heads/main..{older_valid_sha}" in url:
+                return b')]}\'\n{"log": []}'
+            if f"{pinned_sha}..{off_branch_sha}" in url:
+                return (
+                    b')]}\'\n{"log": [{"commit": "'
+                    + off_branch_sha.encode()
+                    + b'"}]}'
+                )
+            if f"{off_branch_sha}..{pinned_sha}" in url:
+                return b')]}\'\n{"log": []}'
+            if f"refs/heads/main..{off_branch_sha}" in url:
+                return (
+                    b')]}\'\n{"log": [{"commit": "'
+                    + off_branch_sha.encode()
+                    + b'"}]}'
+                )
+            if f"{pinned_sha}..{backward_sha}" in url:
+                return b')]}\'\n{"log": []}'
+            if f"{pinned_sha}..{diverged_sha}" in url:
+                return (
+                    b')]}\'\n{"log": [{"commit": "'
+                    + diverged_sha.encode()
+                    + b'"}]}'
+                )
+            if f"{diverged_sha}..{pinned_sha}" in url:
+                return (
+                    b')]}\'\n{"log": [{"commit": "'
+                    + pinned_sha.encode()
+                    + b'"}]}'
+                )
+            if missing_sha in url:
+                raise urllib.error.HTTPError(
+                    url, 404, "Not Found", hdrs=email.message.Message(), fp=None
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_urlopen.side_effect = fake_urlopen
+
+        # Older commit omitted from truncated pending_commits is accepted.
+        monitor.retrigger_roller(
+            pathlib.Path("."),
+            rollers,
+            "llvm-libc-roller",
+            "Roll older clean prefix",
+            revision=older_valid_sha,
+            pending_info=pending_info,
+        )
+        self.assertEqual(mock_rpc.call_count, 1)
+
+        for label, bad_sha in (
+            ("off-branch", off_branch_sha),
+            ("backward", backward_sha),
+            ("diverged", diverged_sha),
+            ("missing", missing_sha),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, "not in .* pending"):
+                    monitor.retrigger_roller(
+                        pathlib.Path("."),
+                        rollers,
+                        "llvm-libc-roller",
+                        label,
+                        revision=bad_sha,
+                        pending_info=pending_info,
+                    )
+        self.assertEqual(mock_rpc.call_count, 1)
+
+    @mock.patch.object(
+        config,
+        "discover_rollers_and_pending",
+        autospec=True,
+    )
+    @mock.patch.object(monitor, "retrigger_roller", autospec=True)
+    def test_cli_revision_validation_and_output(
+        self,
+        mock_retrigger: mock.MagicMock,
+        mock_discover: mock.MagicMock,
+    ):
+        sha = "c" * 40
+        rollers_map = {
+            "llvm-libc-roller": {
+                "luci_project": "fuchsia",
+                "scheduler_job": "global.roller-llvm-libc-roller-1234abcd",
+            }
+        }
+        pending_map = {
+            "llvm-libc-roller": {
+                "pinned_revision": "0" * 40,
+                "pending_commits": ({"commit": sha},),
+                "pending_truncated": False,
+            }
+        }
+        mock_discover.return_value = (rollers_map, pending_map)
+        mock_retrigger.return_value = {"ok": True}
+
+        for argv, expected_err in (
+            (("--revision", sha), "--revision requires --retrigger"),
+            (("--revision", ""), "--revision requires --retrigger"),
+            (
+                (
+                    "--retrigger",
+                    "llvm-libc-roller",
+                    "--retrigger",
+                    "scudo-roller",
+                    "--revision",
+                    sha,
+                ),
+                "single --retrigger target",
+            ),
+            (
+                ("--retrigger", "llvm-libc-roller", "--revision", "notasha"),
+                "40-character lowercase hex",
+            ),
+        ):
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+                    rc = check_libc_rollers.main(argv)
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_err, err_buf.getvalue())
+        mock_discover.assert_not_called()
+
+        # --set-slo must not silently bypass --revision validation or --retrigger.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            history_file = pathlib.Path(tmpdir) / "history.json"
+            with contextlib.redirect_stderr(io.StringIO()) as err_slo_rev:
+                rc = check_libc_rollers.main(
+                    (
+                        "--history-file",
+                        str(history_file),
+                        "--set-slo",
+                        "llvm-libc-roller=8:16",
+                        "--revision",
+                        sha,
+                    )
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                "--revision requires --retrigger", err_slo_rev.getvalue()
+            )
+            self.assertFalse(history_file.exists())
+
+            with contextlib.redirect_stdout(io.StringIO()) as out_slo_retrig:
+                rc = check_libc_rollers.main(
+                    (
+                        "--history-file",
+                        str(history_file),
+                        "--set-slo",
+                        "llvm-libc-roller=8:16",
+                        "--retrigger",
+                        "llvm-libc-roller",
+                        "--revision",
+                        sha,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(history_file.exists())
+            self.assertIn("target <= 8h", out_slo_retrig.getvalue())
+            self.assertIn(
+                f"llvm-libc-roller @ {sha[:12]}", out_slo_retrig.getvalue()
+            )
+            mock_retrigger.assert_called_once_with(
+                mock.ANY,
+                rollers_map,
+                "llvm-libc-roller",
+                "Retrigger after unrelated Fuchsia flake",
+                revision=sha,
+                pending_info=pending_map["llvm-libc-roller"],
+            )
+
+        mock_retrigger.reset_mock()
+        with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+            rc = check_libc_rollers.main(
+                ("--retrigger", "llvm-libc-roller", "--revision", sha)
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn(f"llvm-libc-roller @ {sha[:12]}", out_buf.getvalue())
+        mock_retrigger.assert_called_once_with(
+            mock.ANY,
+            rollers_map,
+            "llvm-libc-roller",
+            "Retrigger after unrelated Fuchsia flake",
+            revision=sha,
+            pending_info=pending_map["llvm-libc-roller"],
+        )
+
+    @mock.patch.object(config, "resolve_live_scheduler_jobs", autospec=True)
+    @mock.patch.object(
+        config,
+        "parse_default_luci_project",
+        autospec=True,
+        return_value="fuchsia",
+    )
+    @mock.patch.object(
+        config,
+        "parse_luci_scheduler_configs",
+        autospec=True,
+        return_value={},
+    )
+    @mock.patch.object(
+        config,
+        "parse_manual_roll_repos",
+        autospec=True,
+        return_value={"third_party/llvm-libc/src": "llvm-project/libc"},
+    )
+    @mock.patch.object(utils, "urlopen_bytes", autospec=True)
+    def test_discover_rollers_paginates_gitiles_log_beyond_100(
+        self,
+        mock_urlopen: mock.MagicMock,
+        _mock_manual: mock.MagicMock,
+        _mock_sched: mock.MagicMock,
+        _mock_proj: mock.MagicMock,
+        _mock_live: mock.MagicMock,
+    ) -> None:
+        manifest_xml = (
+            "<manifest><projects>"
+            '<project name="llvm-project/libc" '
+            'remote="https://llvm.googlesource.com/llvm-project/libc" '
+            'path="third_party/llvm-libc/src" revision="' + ("0" * 40) + '"/>'
+            "</projects></manifest>"
+        )
+        manifest_b64 = base64.b64encode(manifest_xml.encode("utf-8"))
+        page1 = {
+            "log": [
+                {
+                    "commit": f"{i:040x}",
+                    "message": f"commit {i}\n",
+                    "author": {"email": "dev@example.com"},
+                    "committer": {"time": "Tue Nov 24 10:00:00 2026 -0800"},
+                }
+                for i in range(1, 3)
+            ],
+            "next": "b" * 40,
+        }
+        page2 = {
+            "log": [
+                {
+                    "commit": "b" * 40,
+                    "message": "oldest commit\n",
+                    "author": {"email": "dev@example.com"},
+                    "committer": {"time": "Mon Nov 16 10:00:00 2026 -0800"},
+                }
+            ]
+        }
+
+        def fake_urlopen(url: str, timeout: int = 15) -> bytes:
+            if "manifests/third_party/all" in url:
+                return manifest_b64
+            if f"&s={'b' * 40}" in url and "refs/heads/main" in url:
+                return (")]}'\n" + json.dumps(page2)).encode("utf-8")
+            if "refs/heads/main" in url and "&s=" not in url:
+                return (")]}'\n" + json.dumps(page1)).encode("utf-8")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_urlopen.side_effect = fake_urlopen
+        _, pending = config.discover_rollers_and_pending(pathlib.Path("."))
+
+        self.assertEqual(pending["llvm-libc-roller"]["pending_count"], 3)
+        self.assertFalse(pending["llvm-libc-roller"]["pending_truncated"])
+        self.assertEqual(
+            pending["llvm-libc-roller"]["pending_commits"][-1]["subject"],
+            "oldest commit",
+        )
+
+    @mock.patch.object(config, "resolve_live_scheduler_jobs", autospec=True)
+    @mock.patch.object(
+        config,
+        "parse_default_luci_project",
+        autospec=True,
+        return_value="fuchsia",
+    )
+    @mock.patch.object(
+        config,
+        "parse_luci_scheduler_configs",
+        autospec=True,
+        return_value={},
+    )
+    @mock.patch.object(
+        config,
+        "parse_manual_roll_repos",
+        autospec=True,
+        return_value={"third_party/llvm-libc/src": "llvm-project/libc"},
+    )
+    @mock.patch.object(utils, "urlopen_bytes", autospec=True)
+    def test_discover_rollers_sets_pending_truncated_and_formats_plus(
+        self,
+        mock_urlopen: mock.MagicMock,
+        _mock_manual: mock.MagicMock,
+        _mock_sched: mock.MagicMock,
+        _mock_proj: mock.MagicMock,
+        _mock_live: mock.MagicMock,
+    ) -> None:
+        manifest_xml = (
+            "<manifest><projects>"
+            '<project name="llvm-project/libc" '
+            'remote="https://llvm.googlesource.com/llvm-project/libc" '
+            'path="third_party/llvm-libc/src" revision="' + ("0" * 40) + '"/>'
+            "</projects></manifest>"
+        )
+        manifest_b64 = base64.b64encode(manifest_xml.encode("utf-8"))
+        page_num = 0
+
+        def fake_urlopen(url: str, timeout: int = 15) -> bytes:
+            nonlocal page_num
+            if "manifests/third_party/all" in url:
+                return manifest_b64
+            if "refs/heads/main" in url:
+                page_num += 1
+                payload = {
+                    "log": [
+                        {
+                            "commit": f"{page_num:040x}",
+                            "message": f"commit page {page_num}\n",
+                            "author": {"email": "dev@example.com"},
+                            "committer": {
+                                "time": "Tue Nov 24 10:00:00 2026 -0800"
+                            },
+                        }
+                    ],
+                    "next": f"{page_num + 100:040x}",
+                }
+                return (")]}'\n" + json.dumps(payload)).encode("utf-8")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_urlopen.side_effect = fake_urlopen
+        _, pending = config.discover_rollers_and_pending(pathlib.Path("."))
+        p_info = pending["llvm-libc-roller"]
+        self.assertEqual(page_num, 10)
+        self.assertEqual(p_info["pending_count"], 10)
+        self.assertTrue(p_info["pending_truncated"])
+
+        table = formatting.render_markdown_status_table(
+            (
+                {
+                    "name": "llvm-libc-roller",
+                    "pinned_revision": "0" * 12,
+                    "head_revision": "1" * 12,
+                    "pending_count": 1000,
+                    "pending_truncated": True,
+                    "slo": {
+                        "icon": "🔴",
+                        "label": "SLO Breach",
+                        "summary_text": "Delayed",
+                        "oldest_pending_epoch": 1700000000.0,
+                    },
+                },
+            ),
+            now_sec=1700003600.0,
+        )
+        self.assertIn("**1000+ pending**", table)
+        self.assertIn("Oldest sampled pending:", table)
+        self.assertIn("(truncated at 1000)", table)
+
+    def test_sysroot_api_mismatch_classified_as_real_failure(self) -> None:
+        self.assertIsNotNone(
+            constants.REAL_FAILURE_PATTERNS.search(
+                "Golden file mismatch: zircon/public/sysroot_sdk/sysroot.api"
+            )
+        )
 
 
 if __name__ == "__main__":

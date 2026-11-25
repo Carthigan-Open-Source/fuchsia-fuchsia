@@ -111,6 +111,7 @@ REAL_FAILURE_PATTERNS = re.compile(
     r"elfldltl|"
     r"\.ifs\b|"
     r"ifs_shared_library|"
+    r"sysroot\.api|"
     r"golden.*(?:sdk/lib/c|libc)|"
     r"undefined symbol|"
     r"duplicate symbol|"
@@ -252,7 +253,8 @@ JSON Output Schema (--json):
         "scheduler_job": str,
         "pending": {
           "pinned_revision": str, "upstream_head": str,
-          "pending_count": int, "pending_commits": list
+          "pending_count": int, "pending_truncated": bool,
+          "pending_commits": list
         },
         "last_landed": {
           "commit": str | null, "epoch": float | null,

@@ -254,13 +254,22 @@ def render_markdown_status_table(
         pinned = row["pinned_revision"]
         head = row["head_revision"]
         p_count = row["pending_count"]
+        p_label = (
+            f"{p_count}+" if row.get("pending_truncated") else str(p_count)
+        )
         if p_count > 0:
-            rev_str = f"`{pinned}` → `{head}` (**{p_count} pending**)"
+            rev_str = f"`{pinned}` → `{head}` (**{p_label} pending**)"
             if slo.get("oldest_pending_epoch") is not None:
                 oldest_str = utils.format_time_pair(
                     slo["oldest_pending_epoch"], now
                 )
-                rev_str += f"<br>Oldest pending: {oldest_str}"
+                if row.get("pending_truncated"):
+                    rev_str += (
+                        f"<br>Oldest sampled pending: {oldest_str} "
+                        f"(truncated at {p_count})"
+                    )
+                else:
+                    rev_str += f"<br>Oldest pending: {oldest_str}"
         else:
             rev_str = f"`{pinned}` (**0 pending**, up to date)"
 
