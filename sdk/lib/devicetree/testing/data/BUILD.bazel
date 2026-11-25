@@ -305,6 +305,11 @@ dtb(
 )
 
 dtb(
+    name = "smmu_power",
+    srcs = ["synthetic/smmu_power.dts"],
+)
+
+dtb(
     name = "smmu_simple",
     srcs = ["synthetic/smmu_simple.dts"],
 )
@@ -390,6 +395,7 @@ host_test_data_files(
         ":smmu_defaults",
         ":smmu_multi",
         ":smmu_overflow",
+        ":smmu_power",
         ":smmu_simple",
     ],
     dest_dir = "test_data/devicetree",
@@ -467,6 +473,7 @@ resource(
         ":smmu_defaults",
         ":smmu_multi",
         ":smmu_overflow",
+        ":smmu_power",
         ":smmu_simple",
     ],
     outputs = ["data/{{source_file_part}}"],
