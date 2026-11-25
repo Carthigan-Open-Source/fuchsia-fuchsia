@@ -6193,6 +6193,7 @@ mod tests {
         assert!(child_files.is_loaded(child_key));
 
         service.wait_and_trigger_sync();
+        assert_eq!(rx.wait_for_commits(1), vec![(0, BLOCK_SIZE as usize)]);
         assert_eq!(rx.output(), expected);
     }
 
