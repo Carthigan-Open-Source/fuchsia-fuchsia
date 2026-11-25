@@ -12,7 +12,7 @@ use net_types::ip::{
 use netstack3_base::{
     DynamicNetworkPartialSerializer, DynamicNetworkSerializer, MalformedFlags,
     NetworkPartialSerializer, NetworkSerializationContext, NetworkSerializer, Options, PayloadLen,
-    SegmentHeader,
+    SegmentHeader, impl_not_segmentable_transport_serializer,
 };
 use packet::{
     Buf, Buffer, BufferMut, BufferProvider, BufferViewMut, ContiguousBuffer, DynPartialSerializer,
@@ -500,6 +500,12 @@ impl<'a, I: FilterIpExt> MaybeTransportPacketMut<I> for DynTransportSerializer<'
         (*self.0).dyn_transport_packet_mut()
     }
 }
+
+// Anything behind `DynTransportSerializer` has already acknowledged it can't be
+// segmented via `NotSegmentableTransportSerializer`.
+// TODO(https://fxbug.dev/578576724): Support GSO behind
+// `DynTransportSerializer`.
+impl_not_segmentable_transport_serializer!(['a, I: FilterIpExt] DynTransportSerializer<'a, I>);
 
 impl<T: ?Sized> MaybeTransportPacket for &T
 where
@@ -2523,6 +2529,10 @@ impl<I: IpExt, B: ParseBuffer> MaybeIcmpErrorPayload<I> for RawIpBody<I, B> {
         ParsedIcmpErrorPayload::parse_in_outer_ip_packet(self.protocol, Buf::new(&self.body, ..))
     }
 }
+
+// A raw IP body is an opaque, already serialized transport payload; its headers
+// can't be stamped onto segments.
+impl_not_segmentable_transport_serializer!([I: IpExt, B: ParseBuffer] RawIpBody<I, B>);
 
 impl<I: FilterIpExt, B: BufferMut> MaybeIcmpErrorMut<I> for RawIpBody<I, B> {
     type IcmpErrorMut<'a>

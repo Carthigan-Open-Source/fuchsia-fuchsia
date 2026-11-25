@@ -13,9 +13,10 @@ use net_types::{MulticastAddress, ScopeableAddress, SpecifiedAddr, Witness as _}
 use netstack3_base::socket::{SocketIpAddr, SocketIpAddrExt as _};
 use netstack3_base::{
     AnyDevice, CounterContext, DeviceIdContext, DeviceIdentifier, EitherDeviceId, GsoInfo,
-    InstantContext, InterfaceProperties, IpDeviceAddr, IpExt, Ipv4IdMode, Marks, Mms,
-    NetworkSerializationContext, PacketType, SendFrameErrorReason, StrongDeviceIdentifier,
-    TxMetadata, TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    InstantContext, InterfaceProperties, IpDeviceAddr, IpExt, Ipv4IdMode, Marks,
+    MaybeSegmentableTransportSerializer, Mms, NetworkSerializationContext, PacketType,
+    SendFrameErrorReason, StrongDeviceIdentifier, TxMetadata, TxMetadataBindingsTypes,
+    WeakDeviceIdentifier,
 };
 use netstack3_filter::{
     self as filter, DynTransportSerializer, DynamicTransportSerializer, FilterBindingsContext,
@@ -38,7 +39,6 @@ use crate::internal::base::{
 };
 use crate::internal::counters::IpCounters;
 use crate::internal::device::state::IpDeviceStateIpExt;
-use crate::internal::gso::MaybeSegmentableTransportSerializer;
 use crate::internal::routing::PacketOrigin;
 use crate::internal::routing::rules::RuleInput;
 use crate::internal::types::{InternalForwarding, ResolvedRoute, RoutableIpAddr};
@@ -133,8 +133,8 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// `gso_info`, when provided, instructs the IP layer to split `body`'s
     /// transport payload into multiple segments on egress. In that case,
     /// `body` must be segmentable, i.e. `S`'s implementation of
-    /// [`MaybeSegmentableTransportSerializer::try_as_segmentable`] must return
-    /// `Some`.
+    /// [`netstack3_base::MaybeSegmentableTransportSerializer::try_as_segmentable`]
+    /// must return `Some`.
     ///
     /// If the socket is currently unroutable, an error is returned.
     fn send_ip_packet<S, O>(

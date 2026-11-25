@@ -70,7 +70,7 @@ pub trait SendBuffer: Buffer {
     /// The payload type given to `peek_with`.
     ///
     /// `Copy` rather than `Clone`: software segmentation (see
-    /// [`netstack3_ip::MaybeSegmentableTransportSerializer`]) hands a copy of
+    /// [`netstack3_base::MaybeSegmentableTransportSerializer`]) hands a copy of
     /// the payload to every segment it emits, so the payload must be a handle
     /// to the buffered bytes (e.g. a [`netstack3_base::FragmentedPayload`]) and
     /// never the bytes themselves.

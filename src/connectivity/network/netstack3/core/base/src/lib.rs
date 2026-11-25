@@ -26,6 +26,7 @@ mod device;
 mod error;
 mod event;
 mod frame;
+mod gso;
 mod inspect;
 mod ip;
 mod map_deref;
@@ -70,6 +71,7 @@ pub use frame::{
     RecvIpFrameMeta, SendFrameContext, SendFrameError, SendFrameErrorReason, SendableFrameMeta,
     TxMetadata, TxMetadataBindingsTypes,
 };
+pub use gso::{MaybeSegmentableTransportSerializer, SegmentableTransportBuilder};
 pub use inspect::{Inspectable, InspectableValue, Inspector, InspectorDeviceExt, InspectorExt};
 pub use ip::{
     BroadcastIpExt, IcmpErrorCode, IcmpIpExt, Icmpv4ErrorCode, Icmpv6ErrorCode, IpExt,

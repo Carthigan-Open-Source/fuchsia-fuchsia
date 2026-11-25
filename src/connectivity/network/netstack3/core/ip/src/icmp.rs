@@ -2692,7 +2692,9 @@ mod tests {
         FakeBindingsCtx, FakeCoreCtx, FakeDeviceId, FakeInstant, FakeTxMetadata, FakeWeakDeviceId,
         TEST_ADDRS_V4, TEST_ADDRS_V6, TestIpExt, set_logger_for_test,
     };
-    use netstack3_base::{CtxPair, NetworkSerializationContext, Uninstantiable};
+    use netstack3_base::{
+        CtxPair, MaybeSegmentableTransportSerializer, NetworkSerializationContext, Uninstantiable,
+    };
     use netstack3_filter::TransportPacketSerializer;
     use packet::{Buf, EmptyBuf, NestableSerializer as _, Serializer as _};
     use packet_formats::icmp::mld::MldPacket;
@@ -2703,7 +2705,6 @@ mod tests {
     use crate::internal::base::{
         IpDeviceEgressStateContext, Ipv4PresentAddressStatus, RouterAdvertisementEvent,
     };
-    use crate::internal::gso::MaybeSegmentableTransportSerializer;
     use crate::internal::socket::testutil::{FakeDeviceConfig, FakeIpSocketCtx};
     use crate::internal::socket::{
         IpSock, IpSockCreationError, IpSockSendError, IpSocketHandler, SendOptions,

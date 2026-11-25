@@ -31,10 +31,11 @@ use netstack3_base::{
     DeviceIdContext, DeviceIdentifier as _, ErrorAndSerializer, EventContext, GsoInfo,
     HandleableTimer, InstantContext, InterfaceProperties, IpAddressId, IpDeviceAddr,
     IpDeviceAddressIdContext, IpExt, Ipv4IdMode, LocalFrameDestination, MarkDomain, Marks,
-    Matcher as _, MatcherBindingsTypes, NestedIntoCoreTimerCtx, NetworkParsingContext,
-    NetworkSerializationContext, NotFoundError, PacketType, ResourceCounterContext, RngContext,
-    SendFrameErrorReason, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext, TimerHandler,
-    TxMetadata as _, TxMetadataBindingsTypes, WeakIpAddressId, WrapBroadcastMarker,
+    Matcher as _, MatcherBindingsTypes, MaybeSegmentableTransportSerializer,
+    NestedIntoCoreTimerCtx, NetworkParsingContext, NetworkSerializationContext, NotFoundError,
+    PacketType, ResourceCounterContext, RngContext, SendFrameErrorReason, StrongDeviceIdentifier,
+    TimerBindingsTypes, TimerContext, TimerHandler, TxMetadata as _, TxMetadataBindingsTypes,
+    WeakIpAddressId, WrapBroadcastMarker,
 };
 use netstack3_filter::{
     self as filter, ConnectionDirection, ConntrackConnection, FilterBindingsContext,
@@ -70,9 +71,7 @@ use crate::internal::fragmentation::{FragmentableIpSerializer, FragmentationIpEx
 use crate::internal::gmp::GmpQueryHandler;
 use crate::internal::gmp::igmp::IgmpCounters;
 use crate::internal::gmp::mld::MldCounters;
-use crate::internal::gso::{
-    GsoError, GsoIpExt, MaybeSegmentableIpSerializer, MaybeSegmentableTransportSerializer,
-};
+use crate::internal::gso::{GsoError, GsoIpExt, MaybeSegmentableIpSerializer};
 use crate::internal::icmp::counters::IcmpCountersIpExt;
 use crate::internal::icmp::{
     IcmpBindingsTypes, IcmpError, IcmpErrorHandler, IcmpHandlerIpExt, Icmpv4Error, Icmpv4State,

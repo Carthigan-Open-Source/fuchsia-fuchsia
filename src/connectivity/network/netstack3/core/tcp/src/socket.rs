@@ -5968,9 +5968,9 @@ mod tests {
     use netstack3_base::{
         ContextProvider, CounterCollection, CounterContext, EffectiveMss, IcmpIpExt,
         Icmpv4ErrorCode, Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark,
-        MarkDomain, MatcherBindingsTypes, Mms, MssSizeLimiters, NetworkSerializationContext,
-        ReferenceNotifiers, ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable,
-        UninstantiableWrapper,
+        MarkDomain, MatcherBindingsTypes, MaybeSegmentableTransportSerializer, Mms,
+        MssSizeLimiters, NetworkSerializationContext, ReferenceNotifiers, ResourceCounterContext,
+        StrongDeviceIdentifier, Uninstantiable, UninstantiableWrapper,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
     use netstack3_filter::{SocketOpsFilter, TransportPacketSerializer, Tuple};
@@ -5984,7 +5984,7 @@ mod tests {
     use netstack3_ip::testutil::DualStackSendIpPacketMeta;
     use netstack3_ip::{
         BaseTransportIpContext, HopLimits, IpTransportContext, LocalDeliveryPacketInfo,
-        MaybeSegmentableTransportSerializer, PmtuDstAddr, PmtuSrcAddr,
+        PmtuDstAddr, PmtuSrcAddr,
     };
     use packet::{Buf, BufferMut, NestablePacketBuilder as _, ParseBuffer as _, Serializer as _};
     use packet_formats::icmp::{

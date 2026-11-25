@@ -32,9 +32,9 @@ use netstack3_base::{
     AnyDevice, BidirectionalConverter, ContextPair, CoreTxMetadataContext, DeviceIdContext,
     DeviceIdentifier, EitherDeviceId, IcmpErrorCode, Icmpv4ErrorCode, Icmpv6ErrorCode, Inspector,
     InspectorDeviceExt, InspectorExt as _, IpDeviceAddr, LocalAddressError, Mark, MarkDomain,
-    Marks, NotFoundError, OwnedOrRefsBidirectionalConverter, ReferenceNotifiers,
-    ReferenceNotifiersExt, RemoteAddressError, RemoveResourceResultWithContext, RngContext,
-    SocketError, StrongDeviceIdentifier, TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    Marks, MaybeSegmentableTransportSerializer, NotFoundError, OwnedOrRefsBidirectionalConverter,
+    ReferenceNotifiers, ReferenceNotifiersExt, RemoteAddressError, RemoveResourceResultWithContext,
+    RngContext, SocketError, StrongDeviceIdentifier, TxMetadataBindingsTypes, WeakDeviceIdentifier,
     ZonedAddressError,
 };
 use netstack3_filter::{FilterIpExt, TransportPacketSerializer};
@@ -45,8 +45,8 @@ use netstack3_ip::socket::{
     SendOneShotIpPacketError, SendOptions, SocketHopLimits,
 };
 use netstack3_ip::{
-    BaseTransportIpContext, HopLimits, IpLayerIpExt, MaybeSegmentableTransportSerializer,
-    MulticastMembershipHandler, ResolveRouteError, SocketMetadata, TransportIpContext,
+    BaseTransportIpContext, HopLimits, IpLayerIpExt, MulticastMembershipHandler, ResolveRouteError,
+    SocketMetadata, TransportIpContext,
 };
 use packet::BufferMut;
 use packet_formats::icmp::{Icmpv4DestUnreachableCode, Icmpv6DestUnreachableCode};

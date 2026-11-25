@@ -18,8 +18,9 @@ use netstack3_base::socket::{
 };
 use netstack3_base::{
     BidirectionalConverter as _, Control, CounterContext, CtxPair, EitherDeviceId, GsoInfo,
-    IpDeviceAddr, Marks, Mss, NotFoundError, PacketType, Payload, Segment, SegmentHeader, SeqNum,
-    StrongDeviceIdentifier, VerifiedTcpSegment, WeakDeviceIdentifier,
+    IpDeviceAddr, Marks, MaybeSegmentableTransportSerializer, Mss, NotFoundError, PacketType,
+    Payload, Segment, SegmentHeader, SeqNum, StrongDeviceIdentifier, VerifiedTcpSegment,
+    WeakDeviceIdentifier,
 };
 use netstack3_filter::{
     FilterIpExt, SocketIngressFilterResult, SocketOpsFilter, TransportPacketSerializer,
@@ -27,8 +28,8 @@ use netstack3_filter::{
 use netstack3_hashmap::hash_map;
 use netstack3_ip::socket::{IpSockCreationError, IpSocketArgs, MmsError};
 use netstack3_ip::{
-    IpHeaderInfo, IpTransportContext, LocalDeliveryPacketInfo, MaybeSegmentableTransportSerializer,
-    ReceiveIpPacketMeta, TransportIpContext,
+    IpHeaderInfo, IpTransportContext, LocalDeliveryPacketInfo, ReceiveIpPacketMeta,
+    TransportIpContext,
 };
 use netstack3_trace::trace_duration;
 use packet::{

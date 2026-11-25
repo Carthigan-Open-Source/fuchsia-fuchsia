@@ -49,6 +49,7 @@ _COMMON_SRCS = [
   "src/error.rs",
   "src/event.rs",
   "src/frame.rs",
+  "src/gso.rs",
   "src/inspect.rs",
   "src/ip.rs",
   "src/lib.rs",
