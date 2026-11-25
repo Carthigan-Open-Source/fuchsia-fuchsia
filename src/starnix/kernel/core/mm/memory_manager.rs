@@ -7120,17 +7120,30 @@ mod tests {
             let max_size = 2 * page_size as usize;
             let addr = (mm.base_addr + 10 * page_size).unwrap();
 
-            // Map a page at a fixed address and write an unterminated string at the end of it.
+            // Map a page at a fixed address, fill it with non-NUL bytes, and write an unterminated
+            // string at the end of it.
             assert_eq!(map_memory(&current_task, addr, page_size), addr);
+            ma.write_memory(addr, &vec![b'a'; page_size as usize])
+                .expect("failed to fill test page");
             let test_str = b"foo!";
             let test_addr =
                 addr.checked_add(page_size as usize).unwrap().checked_sub(test_str.len()).unwrap();
             ma.write_memory(test_addr, test_str).expect("failed to write test string");
 
-            // Expect error if the string is not terminated.
+            // Expect EFAULT if the string runs into an unmapped page before `max_size`.
             assert_eq!(
                 ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), max_size),
+                error!(EFAULT)
+            );
+            // Expect ENAMETOOLONG if `max_size` is reached right at the unmapped page boundary.
+            assert_eq!(
+                ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), test_str.len()),
                 error!(ENAMETOOLONG)
+            );
+            // Expect EFAULT if a multi-chunk read fills the first page and faults on the next.
+            assert_eq!(
+                ma.read_c_string_to_vec(UserCString::new(current_task, addr), max_size),
+                error!(EFAULT)
             );
 
             // Expect success if the string is terminated.
@@ -7257,9 +7270,17 @@ mod tests {
             let test_addr = (addr + (page_size - test_str.len() as u64)).unwrap();
             ma.write_memory(test_addr, test_str).expect("failed to write test string");
 
-            // Expect error if the string is not terminated.
+            // Expect EFAULT if the string runs into an unmapped page before `buf.len()`.
             assert_eq!(
                 ma.read_c_string(UserCString::new(current_task, test_addr), buf),
+                error!(EFAULT)
+            );
+            // Expect ENAMETOOLONG if `buffer` fills right up to the unmapped page boundary.
+            assert_eq!(
+                ma.read_c_string(
+                    UserCString::new(current_task, test_addr),
+                    &mut [MaybeUninit::uninit(); 4]
+                ),
                 error!(ENAMETOOLONG)
             );
 

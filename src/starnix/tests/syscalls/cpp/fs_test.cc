@@ -2995,4 +2995,25 @@ TEST(FsTest, Openat2ResolveBeneathAndInRootFailsWithEinval) {
   EXPECT_THAT(Openat2Call(-1, "", how), SyscallFailsWithErrno(EINVAL));
 }
 
+TEST(FsTest, OpenatUnterminatedPathAtUnreadableBoundary) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t readable_size = ((PATH_MAX + page_size - 1) / page_size) * page_size;
+  auto pages = test_helper::ScopedMMap::MMap(nullptr, readable_size + page_size,
+                                             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                                             /* fd = */ -1, /* offset = */ 0);
+  ASSERT_THAT(pages, SyscallResultIsOk());
+
+  char *base = static_cast<char *>(pages->mapping());
+  ASSERT_THAT(mprotect(base + readable_size, page_size, PROT_NONE), SyscallSucceeds());
+
+  char *limit_path = base + readable_size - PATH_MAX;
+  std::fill_n(limit_path, PATH_MAX, '/');
+  EXPECT_THAT(syscall(SYS_openat, AT_FDCWD, limit_path, O_RDONLY, 0),
+              SyscallFailsWithErrno(ENAMETOOLONG));
+
+  char *short_path = base + readable_size - 4;
+  EXPECT_THAT(syscall(SYS_openat, AT_FDCWD, short_path, O_RDONLY, 0),
+              SyscallFailsWithErrno(EFAULT));
+}
+
 }  // namespace

@@ -474,8 +474,11 @@ pub trait MemoryAccessorExt: MemoryAccessor {
         }
     }
 
-    /// Read up to `max_size` bytes from `string`, stopping at the first discovered null byte and
-    /// returning the results as a Vec.
+    /// Reads up to `max_size` bytes from `string`, stopping at the first discovered null byte and
+    /// returning the bytes before it as an `FsString`.
+    ///
+    /// Returns `ENAMETOOLONG` if no null byte is found within `max_size` bytes, or `EFAULT` if
+    /// reading faults before `max_size` bytes are read.
     fn read_c_string_to_vec(
         &self,
         string: UserCString,
@@ -507,9 +510,13 @@ pub trait MemoryAccessorExt: MemoryAccessor {
             }
             index += read_len;
 
-            if read_len < chunk_size || index >= max_size {
-                // There's no more for us to read.
+            if index >= max_size {
                 return error!(ENAMETOOLONG);
+            }
+            if read_len < chunk_size {
+                // The read stopped short before `max_size` without finding a null byte because
+                // the following page is unmapped or unreadable.
+                return error!(EFAULT);
             }
 
             // Trigger a capacity increase.
@@ -569,8 +576,11 @@ pub trait MemoryAccessorExt: MemoryAccessor {
         Ok(list)
     }
 
-    /// Read up to `buffer.len()` bytes from `string`, stopping at the first discovered null byte
-    /// and returning the result as a slice that ends before that null.
+    /// Reads up to `buffer.len()` bytes from `string`, stopping at the first discovered null byte
+    /// and returning the bytes before it as an `&FsStr`.
+    ///
+    /// Returns `ENAMETOOLONG` if no null byte is found within `buffer.len()` bytes, or `EFAULT` if
+    /// reading faults before `buffer.len()` bytes are read.
     ///
     /// Consider using `read_c_string_to_vec` if you do not require control over the allocation.
     fn read_c_string<'a>(
@@ -578,6 +588,7 @@ pub trait MemoryAccessorExt: MemoryAccessor {
         string: UserCString,
         buffer: &'a mut [MaybeUninit<u8>],
     ) -> Result<&'a FsStr, Errno> {
+        let max_len = buffer.len();
         let buffer = self.read_memory_partial_until_null_byte(string.addr(), buffer)?;
         // Make sure the last element holds the null byte.
         if let Some((null_byte, buffer)) = buffer.split_last() {
@@ -586,7 +597,7 @@ pub trait MemoryAccessorExt: MemoryAccessor {
             }
         }
 
-        error!(ENAMETOOLONG)
+        if buffer.len() < max_len { error!(EFAULT) } else { error!(ENAMETOOLONG) }
     }
 
     /// Returns a default initialized string if `addr` is null, otherwise
