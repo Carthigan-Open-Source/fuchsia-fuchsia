@@ -65,8 +65,15 @@ var dhcpv6ClientExpectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNu
 	{25, 2}: Pass,
 	{25, 3}: Pass,
 	// TODO(https://fxbug.dev/42067671): Root-cause and fix.
-	{25, 4}:  Flaky,
-	{25, 5}:  Pass,
+	{25, 4}: Flaky,
+	// ANVL asserts that no Rebinds arrive from the DHCPv6 client after lease
+	// expiration, with zero tolerance. It computes the cutoff based on when the
+	// DHCPv6 server *sent* the Reply message, whereas the client schedules its
+	// Rebind transmissions and lease expiration based on when it *received* the
+	// Reply message. These times may differ by a few milliseconds in infra,
+	// which can cause a final Rebind sent just before lease expiration on the
+	// client to arrive slightly after ANVL's cutoff.
+	{25, 5}:  Flaky,
 	{25, 6}:  Pass,
 	{26, 1}:  Fail,
 	{26, 2}:  Pass,
