@@ -88,6 +88,7 @@ test_suite(
         "//src/connectivity/network/tests/benchmarks/resource-usage:tests",
         "//src/connectivity/network/tests/benchmarks/socket-tun:tests",
         "//src/connectivity/network/tests/connect:tests",
+        "//src/connectivity/network/tun/examples:tests",
         "//src/connectivity/network/tun/network-tun:tests",
     ],
 )

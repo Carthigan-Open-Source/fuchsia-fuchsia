@@ -132,6 +132,7 @@ fx_package(
         "//src/connectivity/lib/network-device/cpp:__pkg__",
         "//src/connectivity/network/testing/netemul:__subpackages__",
         "//src/connectivity/network/tests/benchmarks/socket-tun:__pkg__",
+        "//src/connectivity/network/tun/examples:__pkg__",
     ],
 )
 

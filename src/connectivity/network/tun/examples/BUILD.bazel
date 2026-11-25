@@ -1,0 +1,90 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":network-tun-examples"],
+    visibility = ["//src/connectivity/network:__pkg__"],
+)
+
+rustc_test(
+    name = "tun_example",
+    srcs = ["src/lib.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+        "//sdk/fidl/fuchsia.net.tun:fuchsia.net.tun_rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/lib/net-declare",
+        "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
+        "//src/lib/network/packet",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tun_example_packaged",
+    testonly = True,
+    binary = ":tun_example",
+    binary_name = "tun_example",
+)
+
+fx_component_manifest(
+    name = "tun-rust-example_manifest",
+    testonly = True,
+    component_name = "tun-rust-example",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network/tun/network-tun:meta/network-tun-test.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/tun-rust-example.cml",
+)
+
+fx_test_component(
+    name = "tun-rust-example",
+    compiled_manifest = ":tun-rust-example_manifest",
+    deps = [":tun_example_packaged"],
+)
+
+fx_package(
+    name = "examples",
+    package_name = "network-tun-examples",
+    subpackages = [
+        "//src/connectivity/network/netstack3:package-debug",
+        "//src/connectivity/network/tun/network-tun",
+    ],
+    test_components = [":tun-rust-example"],
+)
+
+fx_test(
+    name = "network-tun-examples",
+    package = ":examples",
+)
