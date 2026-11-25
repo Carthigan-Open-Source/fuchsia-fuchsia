@@ -4,6 +4,7 @@
 
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
+load(":staticlib_shared_link_deps_test.bzl", "staticlib_shared_link_deps_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -15,11 +16,24 @@ dylib_link_boundary_test_suite(
     name = "dylib_link_boundary_tests",
 )
 
+staticlib_shared_link_deps_test_suite(
+    name = "staticlib_shared_link_deps_tests",
+)
+
+# Targets for which building (i.e. linking) successfully is the test.
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [":shlib_with_rust_staticlib"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
 test_suite(
     name = "tests",
     tests = [
         ":clippy_tests",
         ":dylib_link_boundary_tests",
+        ":staticlib_shared_link_deps_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

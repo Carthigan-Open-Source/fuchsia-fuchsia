@@ -164,6 +164,7 @@ filegroup(
         "//build/bazel/rules/devicetree/tests:analysis_tests",
         "//build/bazel/rules/python/tests:analysis_tests",
         "//build/bazel/rules/rust/tests",
+        "//build/bazel/rules/rust/tests:build_only_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
     ],

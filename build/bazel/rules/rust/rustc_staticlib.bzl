@@ -9,7 +9,11 @@ load(
     "BUILD_FLAGS_RUST_MACRO_ATTRS",
     "wrap_rust_macro_args_with_build_flags",
 )
+load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
+load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+load("@rules_cc//cc/common:cc_shared_library_hint_info.bzl", "CcSharedLibraryHintInfo")
 load("@rules_rust//rust:defs.bzl", "rust_static_library")
+load("@rules_rust//rust:rust_common.bzl", "rust_common")
 load(
     "//build/bazel/rules/rust:common.bzl",
     "with_fuchsia_rust_link_exec_properties",
@@ -19,6 +23,59 @@ load(
 )
 
 visibility(["//..."])
+
+def _rustc_staticlib_shared_link_deps_impl(ctx):
+    cc_infos = []
+    for dep in ctx.attr.crates:
+        if CcInfo in dep:
+            cc_infos.append(dep[CcInfo])
+        elif rust_common.crate_group_info in dep:
+            for variant in dep[rust_common.crate_group_info].dep_variant_infos.to_list():
+                if variant.cc_info:
+                    cc_infos.append(variant.cc_info)
+
+    # Static archives (C/C++ and rlibs) are bundled into the staticlib by
+    # rustc, so only shared libraries need to reach the final link.
+    linker_inputs = []
+    for linker_input in cc_common.merge_cc_infos(cc_infos = cc_infos).linking_context.linker_inputs.to_list():
+        dylibs = [
+            lib
+            for lib in linker_input.libraries
+            if not (lib.static_library or lib.pic_static_library)
+        ]
+        if dylibs:
+            linker_inputs.append(cc_common.create_linker_input(
+                owner = ctx.label,
+                libraries = depset(dylibs),
+            ))
+
+    return [
+        CcInfo(linking_context = cc_common.create_linking_context(
+            linker_inputs = depset(linker_inputs),
+        )),
+        # All linker inputs above are owned by this target, so
+        # cc_shared_library() does not need to traverse `crates`.
+        CcSharedLibraryHintInfo(attributes = []),
+    ]
+
+# `cc_shared_library()` only links the `CcInfo` linker inputs whose owner is
+# reachable through its `graph_structure_aspect`. That aspect only propagates
+# to targets advertising `CcInfo` or `CcSharedLibraryHintInfo`, which
+# `rust_library()` does not. So the shared libraries that Rust crates of a
+# `rust_static_library()` depend on (e.g. via `link_deps`) are dropped from
+# its link, causing undefined symbols. This rule re-exports them under its own
+# label and is added to the `link_deps` of the `rust_static_library()`, which
+# the aspect does traverse.
+_rustc_staticlib_shared_link_deps = rule(
+    implementation = _rustc_staticlib_shared_link_deps_impl,
+    doc = "Re-exports the shared libraries of Rust crates for cc_shared_library().",
+    attrs = {
+        "crates": attr.label_list(
+            doc = "The `deps` of the `rust_static_library()`.",
+        ),
+    },
+    provides = [CcInfo, CcSharedLibraryHintInfo],
+)
 
 def _rustc_staticlib_impl(
         name,
@@ -58,7 +115,18 @@ def _rustc_staticlib_impl(
         target_type = "rust_common",
     )
 
-    staticlib_link_deps = library_kwargs.get("link_deps") or []
+    shared_link_deps_name = name + ".shared_link_deps"
+    _rustc_staticlib_shared_link_deps(
+        name = shared_link_deps_name,
+        crates = library_kwargs.get("deps"),
+        tags = kwargs.get("tags"),
+        target_compatible_with = kwargs.get("target_compatible_with"),
+        testonly = kwargs.get("testonly"),
+        visibility = ["//visibility:private"],
+    )
+
+    link_deps = library_kwargs.get("link_deps")
+    staticlib_link_deps = [":" + shared_link_deps_name] if link_deps == None else link_deps + [":" + shared_link_deps_name]
     if dynamic_libstd:
         staticlib_link_deps = with_fuchsia_rust_stdlib_link_deps(staticlib_link_deps)
 
