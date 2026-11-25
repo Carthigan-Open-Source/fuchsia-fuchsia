@@ -132,7 +132,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/devices/tests/bind-fail-test",
     "//src/devices/tests/bind-test-v2",
     "//src/devices/tests/bindlib-codegen-test",
-    "//src/devices/tests/composite-test/drivers",
     "//src/devices/tests/ddk-environment-test",
     "//src/devices/tests/ddk-fallback-test",
     "//src/devices/tests/ddk-fallback-test-v2",

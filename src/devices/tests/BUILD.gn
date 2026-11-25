@@ -29,9 +29,6 @@ group("tests") {
     "hang-on-stop:tests",
     "isolateddevmgr:tests",
     "multibind-composite-test:tests",
-
-    # TODO(b/319724687): Re-enable once the flake is fixed.
-    # "composite-test:tests",
     "nonbindable:tests",
     "runtime-composite-test:tests",
     "v2:tests",
@@ -45,7 +42,6 @@ group("drivers") {
     "bind-fail-test:driver",
     "bindlib-codegen-test:child-driver",
     "bindlib-codegen-test:parent-driver",
-    "composite-test/drivers",
     "ctf:drivers",
     "ddk-fallback-test",
     "ddk-fallback-test:ddk-not-fallback-test",

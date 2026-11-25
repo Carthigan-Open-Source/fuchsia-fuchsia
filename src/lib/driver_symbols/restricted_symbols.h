@@ -58,8 +58,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/bt-transport-usb.cm",
     "#meta/bus-pci.cm",
     "#meta/buttons.cm",
-    "#meta/chromiumos-ec-core.cm",
-    "#meta/chromiumos-ec-lpc.cm",
     "#meta/compat.cm",
     "#meta/cr50-spi-driver.cm",
     "#meta/cypress.cm",
