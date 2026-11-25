@@ -536,6 +536,16 @@ impl FxDirectory {
         Ok(())
     }
 
+    async fn flush_cached_file_if_dirty(&self, object_id: u64) -> Result<(), zx::Status> {
+        if let Some(file) = self.volume().cache().get_file(object_id)
+            && file.needs_flush()
+            && let Some(opened) = file.into_opened_node()
+        {
+            FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+        }
+        Ok(())
+    }
+
     async fn link_impl(
         self: Arc<Self>,
         name: String,
@@ -544,13 +554,20 @@ impl FxDirectory {
     ) -> Result<(), zx::Status> {
         let source_dir = source_dir.downcast::<Self>().unwrap();
         let store = self.store();
-        let mut source_id =
+        let (mut source_id, mut locked) =
             match source_dir.directory.lookup(source_name).await.map_err(map_to_status)? {
-                Some((object_id, ObjectDescriptor::File, _)) => object_id,
+                Some((object_id, ObjectDescriptor::File, locked)) => (object_id, locked),
                 None => return Err(zx::Status::NOT_FOUND),
                 _ => return Err(zx::Status::NOT_SUPPORTED),
             };
         loop {
+            // Flush dirty data before linking so a write-and-link sequence cannot leave a
+            // zero-length destination after a power loss. Must happen before acquiring transaction
+            // locks because `PagedObjectHandle::flush` acquires `TruncateGuard` before
+            // `LockKey::object`.
+            if !locked {
+                source_dir.flush_cached_file_if_dirty(source_id).await?;
+            }
             // We don't need a lock on the source directory, as it will be unchanged (unless it is
             // the same as the destination directory). We just need a lock on the source object to
             // ensure that it hasn't been simultaneously unlinked. This may race with a rename of
@@ -571,14 +588,15 @@ impl FxDirectory {
             self.check_fscrypt_policy_equivalence(source_dir.directory().wrapping_key_id())?;
             // Ensure under lock that the file still exists there.
             match source_dir.directory.lookup(source_name).await.map_err(map_to_status)? {
-                Some((new_id, ObjectDescriptor::File, _)) => {
+                Some((new_id, ObjectDescriptor::File, new_locked)) => {
                     if new_id == source_id {
                         // We found the object that we got a lock on, it is still valid.
                         return self
                             .link_object(transaction, &name, source_id, ObjectDescriptor::File)
                             .await;
                     } else {
-                        source_id = new_id
+                        source_id = new_id;
+                        locked = new_locked;
                     }
                 }
                 None => return Err(zx::Status::NOT_FOUND),
@@ -606,6 +624,7 @@ impl FxDirectory {
         // stores since remote stores *must* delete via the external filesystem's graveyard (they
         // cannot directly interact with the allocator).
         let mut allow_purge = !self.store().filesystem().is_remote();
+        let mut flushed_src_id = None;
         loop {
             let borrow_metadata_space = src.is_none();
             // Acquire the transaction that locks |src_dir|, |src_name|, |self|, and |dst_name| if
@@ -620,7 +639,6 @@ impl FxDirectory {
                 )
                 .await
                 .map_err(map_to_status)?;
-            let mut transaction = replace_context.transaction;
 
             let (moved_node, actual_src_name) = if let Some((src_dir, src_name)) = src {
                 if self.is_deleted() {
@@ -664,6 +682,21 @@ impl FxDirectory {
                     .get_or_load_node(moved_id, moved_descriptor.clone(), Some(src_dir.clone()))
                     .await
                     .map_err(map_to_status)?;
+
+                if flushed_src_id != Some(moved_id)
+                    && let Ok(file) = moved_node.clone().into_any().downcast::<FxFile>()
+                    && file.needs_flush()
+                    && let Some(opened) = file.into_opened_node()
+                {
+                    // Flush dirty data before replacing so a rename-over-existing sequence cannot
+                    // leave a zero-length destination after a power loss. Drop `replace_context`
+                    // (transaction locks and `truncate_guard`) first because
+                    // `PagedObjectHandle::flush` acquires `TruncateGuard` before `LockKey::object`.
+                    drop(replace_context);
+                    FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+                    flushed_src_id = Some(moved_id);
+                    continue;
+                }
 
                 if let ObjectDescriptor::Directory = moved_descriptor {
                     // Lastly, ensure that self isn't a (transitive) child of the moved node.
@@ -709,6 +742,7 @@ impl FxDirectory {
                     _ => false,
                 };
 
+            let mut transaction = replace_context.transaction;
             let replace_result = directory::replace_child_with_purge(
                 &mut transaction,
                 src.map(|(dir, name)| (dir.directory(), name)),
@@ -1325,6 +1359,7 @@ mod tests {
     use fuchsia_fs::directory::{DirEntry, DirentKind, WatchEvent, WatchMessage, Watcher};
     use fuchsia_fs::file;
     use futures::{StreamExt, join};
+    use fxfs::filesystem::SyncOptions;
     use fxfs::lsm_tree::Query;
     use fxfs::lsm_tree::types::{ItemRef, LayerIterator};
     use fxfs::object_store::transaction::{LockKey, lock_keys};
@@ -6665,5 +6700,105 @@ mod tests {
         }
 
         fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_over_existing_power_loss_preserves_data() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+
+        let existing = open_file_checked(
+            &root,
+            "a",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        file::write(&existing, b"old").await.expect("write old failed");
+        close_file_checked(existing).await;
+
+        let tmp = open_file_checked(
+            &root,
+            "a.tmp",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        file::write(&tmp, b"new").await.expect("write new failed");
+
+        let dst_token =
+            root.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        root.rename("a.tmp", dst_token, "a")
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("rename failed");
+
+        // Flush only the journal (not dirty file caches) and snapshot the raw device to simulate
+        // power loss before clean shutdown.
+        fixture
+            .fs()
+            .sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("journal sync failed");
+        let snapshot = fixture.fs().device().snapshot().expect("snapshot failed");
+
+        close_file_checked(tmp).await;
+        fixture.close().await;
+
+        let reopened = TestFixture::new_with_device(snapshot).await;
+        let file =
+            open_file_checked(reopened.root(), "a", fio::PERM_READABLE, &Default::default()).await;
+        assert_eq!(file::read(&file).await.expect("read failed"), b"new");
+        close_file_checked(file).await;
+        reopened.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_link_power_loss_preserves_data() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+
+        let tmp = open_file_checked(
+            &root,
+            "a.tmp",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        file::write(&tmp, b"new").await.expect("write new failed");
+
+        let dst_token =
+            root.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        zx::Status::ok(root.link("a.tmp", dst_token.into(), "a").await.expect("FIDL call failed"))
+            .expect("link failed");
+
+        // Flush only the journal (not dirty file caches) and snapshot the raw device to simulate
+        // power loss before clean shutdown.
+        fixture
+            .fs()
+            .sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("journal sync failed");
+        let snapshot = fixture.fs().device().snapshot().expect("snapshot failed");
+
+        close_file_checked(tmp).await;
+        fixture.close().await;
+
+        let reopened = TestFixture::new_with_device(snapshot).await;
+        let file =
+            open_file_checked(reopened.root(), "a", fio::PERM_READABLE, &Default::default()).await;
+        assert_eq!(file::read(&file).await.expect("read failed"), b"new");
+        close_file_checked(file).await;
+        reopened.close().await;
     }
 }

@@ -324,6 +324,13 @@ impl NodeCache {
         upgrade_node(weak_node)
     }
 
+    /// Returns the cached `FxFile` for `object_id`, or `None` if it is absent, not an `FxFile`, or
+    /// still a `Placeholder`.
+    pub fn get_file(&self, object_id: u64) -> Option<Arc<FxFile>> {
+        let l = self.0.lock();
+        upgrade_and_downcast_node(l.map.get(&object_id)?)
+    }
+
     /// Returns true if an entry exists in the cache for the given `object_id`.
     ///
     /// Note that this returns true if the node is currently open, if it is being loaded (i.e. has
@@ -562,5 +569,14 @@ mod tests {
         .await;
         assert_eq!(*writes.lock(), vec![1u64; NUM_OBJECTS]);
         assert_eq!(*reads.lock(), vec![TASKS_PER_OBJECT as u64 - 1; NUM_OBJECTS]);
+    }
+
+    #[fuchsia::test]
+    async fn test_get_file_returns_none_for_placeholder() {
+        let cache = NodeCache::new();
+        let GetResult::Placeholder(_placeholder) = cache.get_or_reserve(42).await else {
+            panic!("Expected placeholder");
+        };
+        assert!(cache.get_file(42).is_none());
     }
 }

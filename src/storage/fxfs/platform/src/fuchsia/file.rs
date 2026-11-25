@@ -256,6 +256,10 @@ impl FxFile {
         this.handle.flush(flush_type).await.map(|_| ())
     }
 
+    pub(crate) fn needs_flush(&self) -> bool {
+        self.handle.needs_flush()
+    }
+
     pub fn get_block_size(&self) -> BlockSize {
         self.handle.block_size()
     }
@@ -630,6 +634,18 @@ impl vfs::node::Node for FxFile {
             .map_err(|_| zx::Status::INVALID_ARGS)?;
         let object_id = self.object_id();
         let wrapping_key_id = self.fscrypt_wrapping_key_id().await?;
+
+        // Fail fast before flushing if this non-temporary file is already doomed, while keeping
+        // the check inside the transaction locks below to guard against concurrent unlinks.
+        let state = self.load_state();
+        if !state.is_unnamed_temporary() && state.to_be_purged() {
+            return Err(zx::Status::NOT_FOUND);
+        }
+
+        // Flush dirty data before linking so an atomic write-and-link cannot leave a zero-length
+        // file after a power loss. Must happen before acquiring transaction locks because
+        // `PagedObjectHandle::flush` acquires `TruncateGuard` before `LockKey::object`.
+        self.handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
 
         if replace {
             let extra_keys = [LockKey::object(dir.store().store_object_id(), object_id)];
@@ -3456,6 +3472,14 @@ mod tests {
         )
         .await;
         file::write(&tmpfile, b"shared contents").await.expect("Failed to write to file");
+        // Flush before taking `txn` below so both `link_into` calls skip `flush()` and race at
+        // `link_into`'s transaction lock acquisition.
+        tmpfile
+            .sync()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("sync failed");
 
         let (_, immutable_attrs) = tmpfile
             .get_attributes(fio::NodeAttributesQuery::ID)
@@ -4010,6 +4034,20 @@ mod tests {
         file::write(&replaced_file, b"original").await.expect("write failed");
         let (replacer_file, replacer_id) = open_unnamed_temp_file_and_id(&root).await;
         file::write(&replacer_file, b"replacement").await.expect("write failed");
+        // Flush both files before taking `txn` below so `link_fut` and `replace_fut` skip
+        // `flush()` and queue in order on `replaced_id`'s transaction lock.
+        replaced_file
+            .sync()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("sync failed");
+        replacer_file
+            .sync()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("sync failed");
 
         let store = fixture.volume().volume().store();
         let replaced_node = cached_node::<FxFile>(&fixture, replaced_id);
@@ -5177,5 +5215,70 @@ mod tests {
 
         close_file_checked(file).await;
         fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_unnamed_temporary_power_loss_preserves_data() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+
+        let existing = open_file_checked(
+            &root,
+            "a",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        file::write(&existing, b"old").await.expect("write old failed");
+        close_file_checked(existing).await;
+
+        let tmp = open_file_checked(
+            &root,
+            ".",
+            fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        file::write(&tmp, b"new").await.expect("write new failed");
+
+        let dst_token =
+            root.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        tmp.link_into(
+            dst_token,
+            "a",
+            &fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("link_into failed");
+
+        // Flush only the journal (not dirty file caches) and snapshot the raw device to simulate
+        // power loss before clean shutdown.
+        fixture
+            .fs()
+            .sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("journal sync failed");
+        let snapshot = fixture.fs().device().snapshot().expect("snapshot failed");
+
+        close_file_checked(tmp).await;
+        fixture.close().await;
+
+        let reopened = TestFixture::new_with_device(snapshot).await;
+        let file =
+            open_file_checked(reopened.root(), "a", fio::PERM_READABLE, &Default::default()).await;
+        assert_eq!(file::read(&file).await.expect("read failed"), b"new");
+        close_file_checked(file).await;
+        reopened.close().await;
     }
 }
