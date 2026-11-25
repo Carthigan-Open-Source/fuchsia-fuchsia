@@ -19,6 +19,7 @@ Local Modifications:
   M	cube/BUILD.gn
   M	cube/cube.cpp
   M	cube/fuchsia/flatland_view.cpp
+  M	cube/fuchsia/flatland_view.h
   A	cube/fuchsia/meta/vkcube-skip-present.cml
   M	icd/generated/vk_typemap_helper.h
   M	vulkaninfo/BUILD.gn
