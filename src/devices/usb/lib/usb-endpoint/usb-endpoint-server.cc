@@ -324,6 +324,8 @@ std::map<frequest::VmoId, std::shared_ptr<EndpointServer::RegisteredVmo>>
 EndpointServer::TakeRegisteredVmosLocked() {
   PruneExpiredInFlightVmosLocked();
   for (const auto& [id, vmo] : registered_vmos_) {
+    ZX_DEBUG_ASSERT(total_pinned_bytes_ >= vmo->pinned_size);
+    total_pinned_bytes_ -= vmo->pinned_size;
     if (vmo.use_count() > 1) {
       unregistered_in_flight_vmos_.emplace_back(id, vmo);
     }
@@ -417,6 +419,24 @@ void EndpointServer::BindServerLocked(async_dispatcher_t* dispatcher,
                                         }));
 }
 
+uint64_t EndpointServer::GetTotalPinnedBytes() const {
+  std::scoped_lock lock(lock_);
+  return GetTotalPinnedBytesLocked();
+}
+
+uint64_t EndpointServer::GetTotalPinnedBytesLocked() const {
+  uint64_t total = total_pinned_bytes_;
+  auto it = unregistered_in_flight_vmos_.begin();
+  while (it != unregistered_in_flight_vmos_.end()) {
+    if (auto locked = it->second.lock()) {
+      total += locked->pinned_size;
+      ++it;
+    } else {
+      it = unregistered_in_flight_vmos_.erase(it);
+    }
+  }
+  return total;
+}
 void EndpointServer::Connect(async_dispatcher_t* dispatcher,
                              fidl::ServerEnd<fendpoint::Endpoint> server_end) {
   std::map<frequest::VmoId, std::shared_ptr<RegisteredVmo>> old_vmos;
@@ -508,13 +528,34 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
   {
     std::lock_guard<std::mutex> lock(lock_);
     for (const auto& info : request.vmo_ids()) {
-      ZX_ASSERT(info.id());
-      ZX_ASSERT(info.size());
+      if (!info.id().has_value() || !info.size().has_value()) {
+        zxlogf(ERROR, "VMO registration missing id or size");
+        continue;
+      }
       auto id = *info.id();
       auto size = *info.size();
+      if (size == 0 || size > kMaxRegisteredVmoSize) {
+        zxlogf(ERROR, "VMO ID %lu invalid size %lu", id, size);
+        continue;
+      }
+      if (registered_vmos_.size() >= kMaxRegisteredVmos) {
+        zxlogf(ERROR, "VMO ID %lu exceeds maximum registered VMO count (%zu)", id,
+               kMaxRegisteredVmos);
+        continue;
+      }
 
       if (registered_vmos_.find(id) != registered_vmos_.end()) {
         zxlogf(ERROR, "VMO ID %lu already registered", id);
+        continue;
+      }
+
+      const size_t num_addrs = USB_ROUNDUP(size, kPageSize) / kPageSize;
+      const uint64_t pinned_size = static_cast<uint64_t>(num_addrs) * kPageSize;
+      const uint64_t current_pinned = GetTotalPinnedBytesLocked();
+      if (pinned_size > kMaxTotalPinnedBytes ||
+          current_pinned > kMaxTotalPinnedBytes - pinned_size) {
+        zxlogf(ERROR, "VMO ID %lu size %lu exceeds total pinned bytes quota (%lu)", id, size,
+               kMaxTotalPinnedBytes);
         continue;
       }
 
@@ -541,7 +582,6 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
       }
 
       zx_vaddr_t virt_addr = 0;
-      const size_t kPageSize = zx_system_get_page_size();
       const size_t map_size = (size + kPageSize - 1) & ~(kPageSize - 1);
       if (map_size > 0) {
         status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, map_size,
@@ -556,9 +596,10 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
 
       // Save
       vmos.emplace_back(std::move(fendpoint::VmoHandle().id(id).vmo(std::move(vmo))));
+      total_pinned_bytes_ += pinned_size;
       registered_vmos_.emplace(
           id, std::make_shared<RegisteredVmo>(req.pmt, req.phys_list, req.phys_count, size,
-                                              virt_addr, map_size));
+                                              virt_addr, map_size, pinned_size));
     }
   }
 
@@ -592,6 +633,8 @@ void EndpointServer::UnregisterVmos(UnregisterVmosRequest& request,
         errors.emplace_back(ZX_ERR_NOT_FOUND);
         continue;
       }
+      ZX_DEBUG_ASSERT(total_pinned_bytes_ >= registered_vmo.mapped()->pinned_size);
+      total_pinned_bytes_ -= registered_vmo.mapped()->pinned_size;
       if (registered_vmo.mapped().use_count() > 1) {
         unregistered_in_flight_vmos_.emplace_back(id, registered_vmo.mapped());
       }
@@ -610,7 +653,7 @@ void EndpointServer::RequestComplete(zx_status_t status, size_t actual, RequestV
   }
   auto& req = std::get<usb::FidlRequest>(request);
 
-  auto defer_completion = *req->defer_completion();
+  const bool defer_completion = req->defer_completion().value_or(false);
   auto origin_active = req.origin_active();
   auto fidl_req = req.take_request();
 
@@ -671,6 +714,7 @@ EndpointServer::~EndpointServer() {
     bindings = TakeAllBindingsLocked(ZX_ERR_PEER_CLOSED);
     completions_.clear();
     vmos = std::exchange(registered_vmos_, {});
+    total_pinned_bytes_ = 0;
   }
   for (auto& binding : bindings) {
     binding.Unbind();

@@ -35,6 +35,13 @@ enum class ScatterGatherSupport {
 // requests, etc.
 class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint> {
  public:
+  // Per-endpoint VMO registration quotas. These cap BTI-pinned physical memory against unbounded
+  // client allocations while leaving headroom above high-throughput bulk endpoint rings (for
+  // example, 16 x 64 KiB = 1 MiB) up to the 64-VMO registration limit.
+  static constexpr size_t kMaxRegisteredVmos = 64;
+  static constexpr uint64_t kMaxRegisteredVmoSize = 4ULL * 1024 * 1024;
+  static constexpr uint64_t kMaxTotalPinnedBytes = 4ULL * 1024 * 1024;
+
   EndpointServer(const zx::bti& bti, uint8_t ep_addr, ScatterGatherSupport sg_support)
       : bti_(bti), ep_addr_(ep_addr), sg_support_(sg_support) {}
   virtual ~EndpointServer();
@@ -43,6 +50,8 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   // the protected ReplaceBinding() helper instead.
   void Connect(async_dispatcher_t* dispatcher,
                fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
+
+  uint64_t GetTotalPinnedBytes() const;
 
   // fuchsia_hardware_usb_new.Endpoint protocol implementation.
   void GetAlignmentInfo(GetAlignmentInfoCompleter::Sync& completer) override {
@@ -156,13 +165,14 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
 
   struct RegisteredVmo {
     RegisteredVmo(zx_handle_t pmt, uint64_t* phys_list, size_t phys_count, uint64_t size,
-                  zx_vaddr_t virt_addr, size_t mapped_size)
+                  zx_vaddr_t virt_addr, size_t mapped_size, uint64_t pinned_size)
         : pmt(pmt),
           phys_list(phys_list),
           phys_count(phys_count),
           size(size),
           virt_addr(virt_addr),
-          mapped_size(mapped_size) {}
+          mapped_size(mapped_size),
+          pinned_size(pinned_size) {}
     ~RegisteredVmo();
     RegisteredVmo(const RegisteredVmo&) = delete;
     RegisteredVmo& operator=(const RegisteredVmo&) = delete;
@@ -173,6 +183,7 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
     uint64_t size = 0;
     zx_vaddr_t virt_addr = 0;
     size_t mapped_size = 0;
+    uint64_t pinned_size = 0;
   };
   // registered_vmos_: All pre-registered VMOs registered through RegisterVmos(). Mapping from
   // vmo_id to RegisteredVmo.
@@ -180,6 +191,9 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
       __TA_GUARDED(lock_);
   mutable std::vector<std::pair<fuchsia_hardware_usb_request::VmoId, std::weak_ptr<RegisteredVmo>>>
       unregistered_in_flight_vmos_ __TA_GUARDED(lock_);
+  uint64_t total_pinned_bytes_ __TA_GUARDED(lock_) = 0;
+
+  uint64_t GetTotalPinnedBytesLocked() const __TA_REQUIRES(lock_);
 
   mutable std::mutex lock_;
 };

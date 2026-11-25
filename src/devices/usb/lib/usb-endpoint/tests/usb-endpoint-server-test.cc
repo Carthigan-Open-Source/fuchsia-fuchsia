@@ -402,7 +402,7 @@ class UsbEndpointServerTest : public zxtest::Test {
 
  protected:
   async::Loop client_loop_{&kAsyncLoopConfigNeverAttachToThread};
-  zx_paddr_t fake_bti_paddrs_[64];
+  zx_paddr_t fake_bti_paddrs_[256];
   zx::bti fake_bti_;
   std::unique_ptr<FakeEndpoint> ep_;
   fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client_;
@@ -2603,4 +2603,188 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
   ASSERT_NO_FATAL_FAILURE(check_foreign_mismatch(/*check_constructed=*/false));
 }
 
+TEST_F(UsbEndpointServerTest, RegisterVmosValidationAndQuotaTest) {
+  const size_t page_size = zx_system_get_page_size();
+
+  // Invalid entries (missing id, missing size, zero size, oversized VMO) must be skipped safely.
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> invalid_infos;
+  invalid_infos.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().size(page_size)));
+  invalid_infos.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(1)));
+  invalid_infos.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(2).size(0)));
+  invalid_infos.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(3).size(
+      usb::EndpointServer::kMaxRegisteredVmoSize + 1)));
+  sync_completion_t wait;
+  client_->RegisterVmos({std::move(invalid_infos)})
+      .Then([&](const fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_TRUE(result->vmos().empty());
+        sync_completion_signal(&wait);
+      });
+  sync_completion_wait(&wait, zx::time::infinite().get());
+  sync_completion_reset(&wait);
+  VerifyRegisteredVmos(0);
+
+  // Register 64 VMOs in call 1 (matching FIDL VMO_VECTOR_MAX = 64).
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> max_vmos;
+  max_vmos.reserve(usb::EndpointServer::kMaxRegisteredVmos);
+  for (uint64_t i = 0; i < usb::EndpointServer::kMaxRegisteredVmos; ++i) {
+    max_vmos.emplace_back(
+        std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(i).size(page_size)));
+  }
+  client_->RegisterVmos({std::move(max_vmos)})
+      .Then([&](const fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_EQ(result->vmos().size(), usb::EndpointServer::kMaxRegisteredVmos);
+        sync_completion_signal(&wait);
+      });
+  sync_completion_wait(&wait, zx::time::infinite().get());
+  sync_completion_reset(&wait);
+  VerifyRegisteredVmos(usb::EndpointServer::kMaxRegisteredVmos);
+
+  // Call 2 with a 65th VMO must be rejected by the server quota.
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> extra_vmo;
+  extra_vmo.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo()
+                                       .id(usb::EndpointServer::kMaxRegisteredVmos)
+                                       .size(page_size)));
+  client_->RegisterVmos({std::move(extra_vmo)})
+      .Then([&](const fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_TRUE(result->vmos().empty());
+        sync_completion_signal(&wait);
+      });
+  sync_completion_wait(&wait, zx::time::infinite().get());
+  VerifyRegisteredVmos(usb::EndpointServer::kMaxRegisteredVmos);
+}
+
+TEST_F(UsbEndpointServerTest, RegisterVmosTotalPinnedBytesQuotaTest) {
+  zx::bti unlimited_bti;
+  ASSERT_OK(fake_bti_create(unlimited_bti.reset_and_get_address()));
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto ep = std::make_unique<FakeEndpoint>(unlimited_bti, 2, std::move(endpoints.server));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client(std::move(endpoints.client));
+
+  auto register_one = [&](uint64_t id, uint64_t size) {
+    std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
+    vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(id).size(size)));
+    return client->RegisterVmos({std::move(vmo_info)});
+  };
+
+  {
+    auto result = register_one(1, usb::EndpointServer::kMaxTotalPinnedBytes);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->vmos().size(), 1u);
+  }
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), usb::EndpointServer::kMaxTotalPinnedBytes);
+
+  {
+    auto result = register_one(2, zx_system_get_page_size());
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_TRUE(result->vmos().empty());
+  }
+
+  {
+    auto result = client->UnregisterVmos(std::vector<uint64_t>{1});
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_TRUE(result->failed_vmo_ids().empty());
+  }
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), 0u);
+
+  // Unregistering a full-quota VMO while an in-flight request still holds a reference keeps the
+  // bytes counted against the quota until the request completes.
+  {
+    auto result = register_one(3, usb::EndpointServer::kMaxTotalPinnedBytes);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->vmos().size(), 1u);
+  }
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), usb::EndpointServer::kMaxTotalPinnedBytes);
+
+  frequest::Request in_flight_req;
+  in_flight_req.defer_completion(false);
+  in_flight_req.data()
+      .emplace()
+      .emplace_back()
+      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(3))
+      .offset(0)
+      .size(64);
+  auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(in_flight_req)));
+  ASSERT_OK(ep->get_iter(req_var, zx_system_get_page_size()));
+
+  {
+    auto result = client->UnregisterVmos(std::vector<uint64_t>{3});
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_TRUE(result->failed_vmo_ids().empty());
+  }
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), usb::EndpointServer::kMaxTotalPinnedBytes);
+
+  {
+    auto result = register_one(4, zx_system_get_page_size());
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_TRUE(result->vmos().empty());
+  }
+
+  ep->RequestComplete(ZX_OK, 64, std::move(req_var));
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), 0u);
+
+  {
+    auto result = register_one(4, zx_system_get_page_size());
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->vmos().size(), 1u);
+  }
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), zx_system_get_page_size());
+}
+
+TEST_F(UsbEndpointServerTest, UnpinnedDataAndAbsentDeferCompletionTest) {
+  auto data_req = fuchsia_hardware_usb_request::Request();
+  data_req.data()
+      .emplace()
+      .emplace_back()
+      .buffer(fuchsia_hardware_usb_request::Buffer::WithData(std::vector<uint8_t>(32, 0xAB)))
+      .offset(0)
+      .size(32);
+  auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(data_req)));
+  auto iters = ep_->get_iter(req_var, zx_system_get_page_size());
+  ASSERT_TRUE(iters.is_error());
+  EXPECT_STATUS(iters.status_value(), ZX_ERR_NOT_FOUND);
+
+  usb::FidlRequest empty_req;
+  EXPECT_EQ(empty_req.length(), 0u);
+
+  fuchsia_hardware_usb_request::Request missing_size_fidl;
+  missing_size_fidl.data()
+      .emplace()
+      .emplace_back()
+      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(1))
+      .offset(0);
+  usb::FidlRequest missing_size_req(std::move(missing_size_fidl));
+  EXPECT_EQ(missing_size_req.length(), 0u);
+
+  // Omitted defer_completion must default to false and dispatch OnCompletion immediately.
+  ep_->RequestComplete(ZX_OK, 0, usb::FidlRequest(fuchsia_hardware_usb_request::Request()));
+  ASSERT_OK(sync_completion_wait(&event_handler_.received_on_completion_, zx::sec(10).get()));
+  EXPECT_EQ(event_handler_.completion_count_.load(), 1u);
+}
+
+TEST_F(UsbEndpointServerTest, PhysMapBoundsAndRollbackTest) {
+  // Exceeding kMaxTransferSize on inline data must fail cleanly.
+  usb::FidlRequest over_max_req;
+  over_max_req.add_data(std::vector<uint8_t>(800, 0), 225, 800);
+  EXPECT_STATUS(over_max_req.PhysMap(fake_bti_), ZX_ERR_INVALID_ARGS);
+  VerifyRegisteredVmos(0);
+
+  // Multi-region PhysMap must roll back earlier pinned regions if a subsequent region fails.
+  usb::FidlRequest multi_req;
+  multi_req.add_data(std::vector<uint8_t>(64, 0x5A), 64, 0);
+  multi_req.add_data(std::vector<uint8_t>(64, 0x5A), 2048, 0);
+  EXPECT_STATUS(multi_req.PhysMap(fake_bti_), ZX_ERR_INVALID_ARGS);
+  VerifyRegisteredVmos(0);
+
+  // Valid inline data with non-zero offset maps, pins, and copies back within clamped bounds.
+  usb::FidlRequest valid_req;
+  valid_req.add_data(std::vector<uint8_t>(32, 0x11), 8, 16);
+  ASSERT_OK(valid_req.PhysMap(fake_bti_));
+  VerifyRegisteredVmos(1);
+  (*valid_req->data())[0].buffer()->data()->resize(20);
+  ASSERT_OK(valid_req.Unpin());
+  VerifyRegisteredVmos(0);
+}
 }  // namespace
