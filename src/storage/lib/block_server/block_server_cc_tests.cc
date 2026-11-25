@@ -1432,5 +1432,20 @@ TEST(BlockServer, RevokeKeySlotsDuringDestroyAsyncWaitsForActiveIo) {
   EXPECT_EQ(test_interface.threads_running(), 0);
 }
 
+TEST(BlockServerHelpersTest, IsBlockIoError) {
+  EXPECT_FALSE(IsBlockIoError(ZX_OK));
+  EXPECT_FALSE(IsBlockIoError(ZX_ERR_CANCELED));
+  EXPECT_FALSE(IsBlockIoError(ZX_ERR_NOT_SUPPORTED));
+  EXPECT_FALSE(IsBlockIoError(ZX_ERR_INVALID_ARGS));
+  EXPECT_FALSE(IsBlockIoError(ZX_ERR_OUT_OF_RANGE));
+  EXPECT_FALSE(IsBlockIoError(ZX_ERR_IO_NOT_PRESENT));
+  EXPECT_FALSE(IsBlockIoError(ZX_ERR_ACCESS_DENIED));
+
+  EXPECT_TRUE(IsBlockIoError(ZX_ERR_IO));
+  EXPECT_TRUE(IsBlockIoError(ZX_ERR_IO_DATA_INTEGRITY));
+  EXPECT_TRUE(IsBlockIoError(ZX_ERR_TIMED_OUT));
+  EXPECT_TRUE(IsBlockIoError(ZX_ERR_INTERNAL));
+}
+
 }  // namespace
 }  // namespace block_server

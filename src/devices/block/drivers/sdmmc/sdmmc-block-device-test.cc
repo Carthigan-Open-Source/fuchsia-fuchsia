@@ -2658,6 +2658,26 @@ TEST_P(SdmmcBlockDeviceTest, Inspect) {
   ASSERT_NOT_NULL(trim_kib);
   EXPECT_EQ(trim_kib->value(), 0);
 
+  const auto* read_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.read.errors");
+  ASSERT_NOT_NULL(read_errors);
+  EXPECT_EQ(read_errors->value(), 0);
+
+  const auto* write_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.write.errors");
+  ASSERT_NOT_NULL(write_errors);
+  EXPECT_EQ(write_errors->value(), 0);
+
+  const auto* flush_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.flush.errors");
+  ASSERT_NOT_NULL(flush_errors);
+  EXPECT_EQ(flush_errors->value(), 0);
+
+  const auto* trim_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.trim.errors");
+  ASSERT_NOT_NULL(trim_errors);
+  EXPECT_EQ(trim_errors->value(), 0);
+
   const auto* serial_number =
       root->node().get_property<inspect::UintPropertyValue>("serial_number");
   ASSERT_NOT_NULL(serial_number);
@@ -2863,6 +2883,90 @@ TEST_P(SdmmcBlockDeviceTest, Inspect) {
   write_kib = root->node().get_property<inspect::UintPropertyValue>("block.write.kib");
   ASSERT_NOT_NULL(write_kib);
   EXPECT_EQ(write_kib->value(), (5 * FakeSdmmcDevice::kBlockSize) / 1024);
+
+  read_errors = root->node().get_property<inspect::UintPropertyValue>("block.read.errors");
+  ASSERT_NOT_NULL(read_errors);
+  EXPECT_EQ(read_errors->value(), 0);
+
+  write_errors = root->node().get_property<inspect::UintPropertyValue>("block.write.errors");
+  ASSERT_NOT_NULL(write_errors);
+  EXPECT_EQ(write_errors->value(), 1);
+
+  flush_errors = root->node().get_property<inspect::UintPropertyValue>("block.flush.errors");
+  ASSERT_NOT_NULL(flush_errors);
+  EXPECT_EQ(flush_errors->value(), 0);
+
+  trim_errors = root->node().get_property<inspect::UintPropertyValue>("block.trim.errors");
+  ASSERT_NOT_NULL(trim_errors);
+  EXPECT_EQ(trim_errors->value(), 0);
+
+  // Failed read, flush, and trim should each increment their respective error counter.
+  sdmmc_.set_command_callback(SDMMC_READ_MULTIPLE_BLOCK,
+                              [](const sdmmc_req_t& req) -> zx_status_t { return ZX_ERR_IO; });
+  BlockFifoRequest fail_read = {
+      .command = {.opcode = BLOCK_OPCODE_READ},
+      .vmoid = vmoid,
+      .length = 3,
+      .dev_offset = 0x8000,
+  };
+  EXPECT_STATUS(client->FifoTransaction(&fail_read, 1), ZX_ERR_IO);
+
+  sdmmc_.set_command_callback(MMC_SWITCH,
+                              [](const sdmmc_req_t& req) -> zx_status_t { return ZX_ERR_IO; });
+  BlockFifoRequest fail_flush = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH},
+  };
+  EXPECT_STATUS(client->FifoTransaction(&fail_flush, 1), ZX_ERR_IO);
+
+  sdmmc_.set_command_callback(MMC_ERASE_GROUP_START,
+                              [](const sdmmc_req_t& req) -> zx_status_t { return ZX_ERR_IO; });
+  BlockFifoRequest fail_trim = {
+      .command = {.opcode = BLOCK_OPCODE_TRIM},
+      .length = 4,
+      .dev_offset = 0x8000,
+  };
+  EXPECT_STATUS(client->FifoTransaction(&fail_trim, 1), ZX_ERR_IO);
+
+  // Client range errors should not increment I/O error counters.
+  BlockFifoRequest oob_read = {
+      .command = {.opcode = BLOCK_OPCODE_READ},
+      .vmoid = vmoid,
+      .length = 1,
+      .dev_offset = FakeSdmmcDevice::kBlockCount,
+  };
+  EXPECT_STATUS(client->FifoTransaction(&oob_read, 1), ZX_ERR_OUT_OF_RANGE);
+
+  // Excluded statuses returned from the host controller (e.g. ZX_ERR_NOT_SUPPORTED,
+  // ZX_ERR_ACCESS_DENIED) should not increment I/O error counters.
+  sdmmc_.set_command_callback(SDMMC_READ_MULTIPLE_BLOCK, [](const sdmmc_req_t& req) -> zx_status_t {
+    return ZX_ERR_ACCESS_DENIED;
+  });
+  EXPECT_STATUS(client->FifoTransaction(&fail_read, 1), ZX_ERR_ACCESS_DENIED);
+
+  sdmmc_.set_command_callback(MMC_ERASE_GROUP_START, [](const sdmmc_req_t& req) -> zx_status_t {
+    return ZX_ERR_NOT_SUPPORTED;
+  });
+  EXPECT_STATUS(client->FifoTransaction(&fail_trim, 1), ZX_ERR_NOT_SUPPORTED);
+
+  inspector.ReadInspect(block_device_->inspect());
+  root = inspector.hierarchy().GetByPath({"sdmmc_core"});
+  ASSERT_NOT_NULL(root);
+
+  read_errors = root->node().get_property<inspect::UintPropertyValue>("block.read.errors");
+  ASSERT_NOT_NULL(read_errors);
+  EXPECT_EQ(read_errors->value(), 1);
+
+  write_errors = root->node().get_property<inspect::UintPropertyValue>("block.write.errors");
+  ASSERT_NOT_NULL(write_errors);
+  EXPECT_EQ(write_errors->value(), 1);
+
+  flush_errors = root->node().get_property<inspect::UintPropertyValue>("block.flush.errors");
+  ASSERT_NOT_NULL(flush_errors);
+  EXPECT_EQ(flush_errors->value(), 1);
+
+  trim_errors = root->node().get_property<inspect::UintPropertyValue>("block.trim.errors");
+  ASSERT_NOT_NULL(trim_errors);
+  EXPECT_EQ(trim_errors->value(), 1);
 }
 
 TEST_P(SdmmcBlockDeviceTest, InspectExtCsd) {
@@ -3741,6 +3845,20 @@ TEST_P(SdmmcBlockDeviceTest, PackedCommandWriteError) {
     // The same packed command should now fail.
     EXPECT_EQ(client->FifoTransaction(requests, 2), ZX_ERR_IO);
   });
+
+  inspect::InspectTestHelper inspector;
+  inspector.ReadInspect(block_device_->inspect());
+  const inspect::Hierarchy* root = inspector.hierarchy().GetByPath({"sdmmc_core"});
+  ASSERT_NOT_NULL(root);
+
+  const auto* io_errors = root->node().get_property<inspect::UintPropertyValue>("io_errors");
+  ASSERT_NOT_NULL(io_errors);
+  EXPECT_EQ(io_errors->value(), 1);
+
+  const auto* write_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.write.errors");
+  ASSERT_NOT_NULL(write_errors);
+  EXPECT_EQ(write_errors->value(), 2);
 }
 
 TEST_P(SdmmcBlockDeviceTest, PackedCommandReadError) {
@@ -3819,6 +3937,69 @@ TEST_P(SdmmcBlockDeviceTest, PackedCommandReadError) {
     // The same packed command should now fail.
     EXPECT_EQ(client->FifoTransaction(requests, 2), ZX_ERR_IO);
   });
+
+  inspect::InspectTestHelper inspector;
+  inspector.ReadInspect(block_device_->inspect());
+  const inspect::Hierarchy* root = inspector.hierarchy().GetByPath({"sdmmc_core"});
+  ASSERT_NOT_NULL(root);
+
+  const auto* io_errors = root->node().get_property<inspect::UintPropertyValue>("io_errors");
+  ASSERT_NOT_NULL(io_errors);
+  EXPECT_EQ(io_errors->value(), 1);
+
+  const auto* read_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.read.errors");
+  ASSERT_NOT_NULL(read_errors);
+  EXPECT_EQ(read_errors->value(), 2);
+}
+
+TEST_P(SdmmcBlockDeviceTest, PreBarrierWriteError) {
+  sdmmc_.set_command_callback(MMC_SEND_EXT_CSD, [](cpp20::span<uint8_t> out_data) {
+    SetDefaultMmcExtCsd(out_data);
+    // Disable FIFO cache flush policy so Barrier() issues an MMC_SWITCH barrier command.
+    out_data[MMC_EXT_CSD_CACHE_FLUSH_POLICY] = 0;
+  });
+
+  ASSERT_OK(StartDriverForMmc(/*speed_capabilities=*/{}, /*supply_power_framework=*/false));
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(FakeSdmmcDevice::kBlockSize, 0, &vmo));
+
+  sdmmc_.set_command_callback(MMC_SWITCH,
+                              [](const sdmmc_req_t& req) -> zx_status_t { return ZX_ERR_IO; });
+
+  driver_test_.runtime().PerformBlockingWork([&] {
+    auto client = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(client);
+
+    storage::Vmoid owned_vmoid;
+    EXPECT_OK(client->BlockAttachVmo(vmo, &owned_vmoid));
+    vmoid_t vmoid = owned_vmoid.TakeId();
+
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = BLOCK_IO_FLAG_PRE_BARRIER},
+        .vmoid = vmoid,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+    };
+    EXPECT_STATUS(client->FifoTransaction(&req, 1), ZX_ERR_IO);
+  });
+
+  inspect::InspectTestHelper inspector;
+  inspector.ReadInspect(block_device_->inspect());
+  const inspect::Hierarchy* root = inspector.hierarchy().GetByPath({"sdmmc_core"});
+  ASSERT_NOT_NULL(root);
+
+  const auto* write_ops =
+      root->node().get_property<inspect::UintPropertyValue>("block.write.count");
+  ASSERT_NOT_NULL(write_ops);
+  EXPECT_EQ(write_ops->value(), 0);
+
+  const auto* write_errors =
+      root->node().get_property<inspect::UintPropertyValue>("block.write.errors");
+  ASSERT_NOT_NULL(write_errors);
+  EXPECT_EQ(write_errors->value(), 1);
 }
 
 TEST_P(SdmmcBlockDeviceTest, NodeToken) {

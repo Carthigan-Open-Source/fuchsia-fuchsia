@@ -96,6 +96,10 @@ zx_status_t SdmmcBlockDevice::AddDevice() {
   properties_.write_kib_ = root_.CreateUint("block.write.kib", 0);
   properties_.flush_kib_ = root_.CreateUint("block.flush.kib", 0);
   properties_.trim_kib_ = root_.CreateUint("block.trim.kib", 0);
+  properties_.read_errors_ = root_.CreateUint("block.read.errors", 0);
+  properties_.write_errors_ = root_.CreateUint("block.write.errors", 0);
+  properties_.flush_errors_ = root_.CreateUint("block.flush.errors", 0);
+  properties_.trim_errors_ = root_.CreateUint("block.trim.errors", 0);
 
   fbl::AutoLock worker_lock(&worker_lock_);
   fbl::AutoLock lock(&queue_lock_);
@@ -1484,6 +1488,13 @@ void SdmmcBlockDevice::OnRequests(PartitionDevice& partition,
         }
       } else {
         pending_split_bytes_ = 0;
+        if (block_server::IsBlockIoError(result.error_value())) {
+          if (is_read) {
+            device_.properties_.read_errors_.Add(requests_.size());
+          } else {
+            device_.properties_.write_errors_.Add(requests_.size());
+          }
+        }
       }
       for (const block_server::Request& request : requests_) {
         partition_.SendReply(request.request_id, result);
@@ -1547,6 +1558,9 @@ void SdmmcBlockDevice::OnRequests(PartitionDevice& partition,
           TRACE_DURATION_BEGIN("sdmmc", "barrier");
 
           if (status = Barrier(); status != ZX_OK) {
+            if (block_server::IsBlockIoError(status)) {
+              properties_.write_errors_.Add(1);
+            }
             partition.SendReply(request.request_id, zx::make_result(status));
           }
           TRACE_DURATION_END("sdmmc", "barrier", "opcode",
@@ -1570,6 +1584,8 @@ void SdmmcBlockDevice::OnRequests(PartitionDevice& partition,
         status = Flush();
         if (status == ZX_OK) {
           properties_.flush_ops_.Add(1);
+        } else if (block_server::IsBlockIoError(status)) {
+          properties_.flush_errors_.Add(1);
         }
 
         partition.SendReply(request.request_id, zx::make_result(status));
@@ -1589,6 +1605,8 @@ void SdmmcBlockDevice::OnRequests(PartitionDevice& partition,
           properties_.total_trim_bytes_ +=
               uint64_t{request.operation.trim.block_count} * block_info_.block_size;
           properties_.trim_kib_.Set(properties_.total_trim_bytes_ / 1024);
+        } else if (block_server::IsBlockIoError(status)) {
+          properties_.trim_errors_.Add(1);
         }
         partition.SendReply(request.request_id, zx::make_result(status));
 

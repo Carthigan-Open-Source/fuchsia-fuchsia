@@ -340,6 +340,10 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci> {
     inspect::UintProperty write_kib_;                    // Only updated from the worker thread.
     inspect::UintProperty flush_kib_;                    // Only updated from the worker thread.
     inspect::UintProperty trim_kib_;                     // Only updated from the worker thread.
+    inspect::UintProperty read_errors_;                  // Only updated from the worker thread.
+    inspect::UintProperty write_errors_;                 // Only updated from the worker thread.
+    inspect::UintProperty flush_errors_;                 // Only updated from the worker thread.
+    inspect::UintProperty trim_errors_;                  // Only updated from the worker thread.
     uint64_t total_read_bytes_ = 0;                      // Only updated from the worker thread.
     uint64_t total_write_bytes_ = 0;                     // Only updated from the worker thread.
     uint64_t total_trim_bytes_ = 0;                      // Only updated from the worker thread.

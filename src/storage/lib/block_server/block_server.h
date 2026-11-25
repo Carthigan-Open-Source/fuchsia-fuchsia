@@ -254,6 +254,17 @@ Request SplitRequest(Request& request, uint32_t block_offset, uint32_t block_siz
 
 zx_status_t CheckIoRange(const Request& request, uint64_t total_block_count);
 
+// Returns true if `status` represents a hardware/driver block I/O error rather than success,
+// client argument/VMO validation failures, unsupported operations, or driver teardown
+// cancellations. Drivers whose underlying libraries map real device errors to one of the excluded
+// statuses (e.g., `lib/scsi` mapping `MEDIUM_ERROR` to `ZX_ERR_NOT_SUPPORTED`) should not use
+// this helper directly.
+constexpr bool IsBlockIoError(zx_status_t status) {
+  return status != ZX_OK && status != ZX_ERR_CANCELED && status != ZX_ERR_NOT_SUPPORTED &&
+         status != ZX_ERR_INVALID_ARGS && status != ZX_ERR_OUT_OF_RANGE &&
+         status != ZX_ERR_IO_NOT_PRESENT && status != ZX_ERR_ACCESS_DENIED;
+}
+
 }  // namespace block_server
 
 #endif  // SRC_STORAGE_LIB_BLOCK_SERVER_BLOCK_SERVER_H_
