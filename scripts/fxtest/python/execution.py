@@ -3,26 +3,12 @@
 # found in the LICENSE file.
 
 import asyncio
+from collections.abc import Sequence
 import ipaddress
 import math
 import os
-import re
 import tempfile
 import typing
-
-_MOBLY_CLASS_HEADER_REGEX = re.compile(
-    r"^==========> (?P<class_name>.*) <==========$"
-)
-
-_MOBLY_TEST_OUTPUT_TEMPLATE = (
-    'fx test --e2e {test_name} -- --test_cases="{test_case}"'
-)
-
-_PYTHON_HOST_TEST_OUTPUT_TEMPLATE = 'fx test {test_name} -- -k "{test_case}"'
-
-_DEFAULT_TEST_OUTPUT_TEMPLATE = (
-    'fx test {test_name} --test-filter "{test_case}"'
-)
 
 import async_utils.command as command
 import statusinfo
@@ -30,6 +16,7 @@ import statusinfo
 import args
 import environment
 import event
+import host_runner
 import package_repository
 import test_list_file
 
@@ -71,6 +58,10 @@ class TestCouldNotRun(TestExecutionError):
 
 class TestSkipped(TestExecutionError):
     """The test was skipped for some non-error reason"""
+
+
+class TestFilterUnsupported(TestSkipped):
+    """The test runner does not support --test-filter."""
 
 
 class TestFailed(TestExecutionError):
@@ -115,6 +106,8 @@ class TestExecution:
         self._flags = flags
         self._run_suffix = run_suffix
         self._device_env = device_env
+        self._cached_host_runner: host_runner.HostTestRunner | None = None
+        self._host_runner_resolved = False
         if self._flags.artifact_output_directory is not None:
             self._outdir: str | None = os.path.join(
                 self._flags.artifact_output_directory, str(UNIQUE_OUTPUT_SUFFIX)
@@ -122,6 +115,14 @@ class TestExecution:
             UNIQUE_OUTPUT_SUFFIX += 1
         else:
             self._outdir = None
+
+    def _get_host_test_runner(self) -> host_runner.HostTestRunner | None:
+        if not self._host_runner_resolved:
+            self._cached_host_runner = host_runner.detect_host_test_runner(
+                self._test, self._exec_env.out_dir
+            )
+            self._host_runner_resolved = True
+        return self._cached_host_runner
 
     def name(self) -> str:
         """Get the name of the test.
@@ -149,7 +150,10 @@ class TestExecution:
         """
         return bool(self._test.is_host_test())
 
-    def command_line(self, test_cases: list[str] | None = None) -> list[str]:
+    def command_line(
+        self,
+        extra_runner_args: Sequence[str] = (),
+    ) -> list[str]:
         """Format the command line required to execute this test.
 
         Raises:
@@ -308,16 +312,14 @@ class TestExecution:
         elif self._test.build.test.path:
             command_line = [self._test.build.test.path]
             if self._test.is_e2e_test() and self._device_env is not None:
-                if (
-                    self._test.build.test.list_cases_argument
-                    == "list_mobly_tests"
-                ):
+                runner = self._get_host_test_runner()
+                if runner is not None and runner.is_mobly:
                     command_line += [
                         "--ssh-key",
                         self._device_env.private_key_path,
                     ]
-            if test_cases:
-                command_line += ["--test_cases"] + test_cases
+            if extra_runner_args:
+                command_line += list(extra_runner_args)
             return command_line + self._flags.extra_args
         else:
             raise TestCouldNotRun(
@@ -337,16 +339,31 @@ class TestExecution:
 
         # If the test definition includes a `list_cases_argument` (e.g. "list_mobly_tests"),
         # we construct a command to execute the test binary with that argument.
-        # This is primarily used for host tests which support listing cases via a flag.
+        # Python host unittests are gated through `_get_host_test_runner()` so targets
+        # using a custom `main_callable` are not misclassified as filterable.
+        list_cases_arg = self._test.build.test.list_cases_argument
         if (
-            self._test.build.test.list_cases_argument
+            list_cases_arg
+            and list_cases_arg != "list_host_python_unittests"
             and self._test.build.test.path
         ):
-            arg = f"--{self._test.build.test.list_cases_argument}"
+            arg = f"--{list_cases_arg}"
             path = self._test.build.test.path
             if not os.path.isabs(path):
                 path = os.path.join(self._exec_env.out_dir, path)
             return [path, arg]
+
+        runner = self._get_host_test_runner()
+        if runner is not None and self._test.build.test.path:
+            path = self._test.build.test.path
+            if not os.path.isabs(path):
+                path = os.path.join(self._exec_env.out_dir, path)
+            return [
+                path,
+                *runner.enumerate_args(
+                    include_disabled=self._flags.also_run_disabled_tests
+                ),
+            ]
 
         execution = self._test.info.execution
         exec_env = self._exec_env
@@ -375,25 +392,25 @@ class TestExecution:
             str: The template string
         """
         # TODO(fxbug.dev/481539525): This behavior should ideally be in a script run by fx test
-        if self._test.build.test.list_cases_argument == "list_mobly_tests":
-            return _MOBLY_TEST_OUTPUT_TEMPLATE
-        if (
-            self._test.build.test.list_cases_argument
-            == "list_host_python_unittests"
-        ):
-            return _PYTHON_HOST_TEST_OUTPUT_TEMPLATE
-        return _DEFAULT_TEST_OUTPUT_TEMPLATE
+        runner = self._get_host_test_runner()
+        if runner is not None:
+            return runner.output_template()
+        return host_runner.DEFAULT_TEST_OUTPUT_TEMPLATE
 
     async def enumerate_mobly_test(
         self,
         recorder: event.EventRecorder,
         parent: event.Id | None = None,
+        timeout: float | None = None,
+        abort_signal: asyncio.Event | None = None,
     ) -> command.CommandOutput | None:
         """Enumerate test cases for this (Mobly) test.
 
         Args:
             recorder (event.EventRecorder): Recorder for events.
             parent (event.Id | None): Parent event ID.
+            timeout (float | None): Optional timeout in seconds.
+            abort_signal (asyncio.Event | None): Optional cancellation signal.
 
         Returns:
             command.CommandOutput | None: Command output if successful.
@@ -421,37 +438,16 @@ class TestExecution:
                 parent=parent,
                 env=env,
                 print_verbatim=False,
+                timeout=timeout,
+                abort_signal=abort_signal,
             )
 
             if output and output.stdout:
-                # Parse Mobly output to extract test cases.
-                # Format is:
-                # ==========> ClassName <==========
-                # test_name_1
-                # test_name_2
-                lines = output.stdout.splitlines()
-                clean_lines = []
-
-                # We discard all output lines until we match a class header.
-                # Once a header is found, subsequent lines are treated as test case names
-                # belonging to that class, until EOL.
-                current_class = None
-                for line in lines:
-                    line = line.strip()
-                    if not line:
-                        continue
-
-                    match = _MOBLY_CLASS_HEADER_REGEX.match(line)
-                    if match:
-                        current_class = match.group("class_name")
-                        continue
-
-                    # Capture tests under the current class header
-                    if current_class:
-                        clean_lines.append(line)
-
-                if clean_lines:
-                    output.stdout = "\n".join(clean_lines)
+                output.stdout = "\n".join(
+                    host_runner.MoblyRunner().parse_list_output(
+                        output.stdout, include_disabled=False
+                    )
+                )
 
             return output
 
@@ -459,6 +455,8 @@ class TestExecution:
         self,
         recorder: event.EventRecorder,
         parent: event.Id | None = None,
+        timeout: float | None = None,
+        abort_signal: asyncio.Event | None = None,
     ) -> command.CommandOutput | None:
         """Enumerate test cases for this test.
 
@@ -467,25 +465,48 @@ class TestExecution:
         Args:
             recorder (event.EventRecorder): Recorder for events.
             parent (event.Id | None): Parent event ID.
+            timeout (float | None): Optional timeout in seconds.
+            abort_signal (asyncio.Event | None): Optional cancellation signal.
 
         Returns:
             command.CommandOutput | None: Command output if successful.
         """
-        if self._test.build.test.list_cases_argument == "list_mobly_tests":
-            return await self.enumerate_mobly_test(recorder, parent)
+        runner = self._get_host_test_runner()
+        if runner is not None and runner.is_mobly:
+            return await self.enumerate_mobly_test(
+                recorder,
+                parent,
+                timeout=timeout,
+                abort_signal=abort_signal,
+            )
 
         cmd = self.enumerate_cases_command_line()
         if not cmd:
             return None
 
-        # Standard enumeration (e.g. device tests)
-        return await run_command(
+        # Standard enumeration (device tests and host runners).
+        output = await run_command(
             *cmd,
             recorder=recorder,
             parent=parent,
             print_verbatim=False,
             env=self.environment(),
+            timeout=timeout,
+            abort_signal=abort_signal,
         )
+        if (
+            runner is not None
+            and output is not None
+            and output.return_code == 0
+            and output.stdout
+        ):
+            output.stdout = "\n".join(
+                runner.parse_list_output(
+                    output.stdout,
+                    include_disabled=self._flags.also_run_disabled_tests,
+                )
+            )
+        return output
 
     def environment(self) -> dict[str, str] | None:
         """Format environment variables needed to run the test.
@@ -548,6 +569,77 @@ class TestExecution:
         """
         return self._test.info.execution is not None
 
+    async def _resolve_host_test_args(
+        self,
+        recorder: event.EventRecorder,
+        flags: args.Flags,
+        parent: event.Id,
+        *,
+        timeout: float | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> Sequence[str]:
+        """Resolve `--also-run-disabled-tests` and `--test-filter` args for host tests."""
+        if (
+            self._test.info.execution is not None
+            or not self._test.build.test.path
+            or (not flags.test_filter and not flags.also_run_disabled_tests)
+        ):
+            return ()
+
+        runner = self._get_host_test_runner()
+        extra_runner_args: list[str] = (
+            list(runner.disabled_test_args())
+            if flags.also_run_disabled_tests and runner is not None
+            else []
+        )
+        if not flags.test_filter:
+            return tuple(extra_runner_args)
+
+        if runner is None:
+            raw_path = self._test.build.test.path
+            entry_path = (
+                raw_path
+                if os.path.isabs(raw_path)
+                else os.path.join(self._exec_env.out_dir, raw_path)
+            )
+            if not os.path.isfile(entry_path):
+                raise TestCouldNotRun(
+                    f"Test binary {entry_path} does not exist; build the test or omit --no-build."
+                )
+            raise TestFilterUnsupported(
+                "Test does not support --test-filter; pass runner-specific arguments after '--' instead."
+            )
+
+        enumeration_output = await self.enumerate_test_cases(
+            recorder,
+            parent,
+            timeout=timeout,
+            abort_signal=abort_signal,
+        )
+        if enumeration_output is not None and enumeration_output.was_timeout:
+            raise TestTimeout(
+                "Timed out while enumerating test cases for filtering."
+            )
+        if enumeration_output is None or enumeration_output.return_code != 0:
+            raise TestCouldNotRun(
+                f"Failed to enumerate test cases for filtering. Output: "
+                f"{enumeration_output.stderr if enumeration_output else 'None'}"
+            )
+        all_cases = tuple(
+            stripped
+            for line in enumeration_output.stdout.splitlines()
+            if (stripped := line.strip())
+        )
+        try:
+            filter_args = runner.build_filter_args(all_cases, flags.test_filter)
+        except host_runner.UnsupportedFilterError as e:
+            raise TestFilterUnsupported(str(e)) from e
+        except host_runner.NoMatchingCasesError as e:
+            raise TestSkipped(str(e)) from e
+
+        extra_runner_args.extend(filter_args)
+        return tuple(extra_runner_args)
+
     async def run(
         self,
         recorder: event.EventRecorder,
@@ -587,32 +679,22 @@ class TestExecution:
         if self.should_symbolize():
             symbolizer_args = exec_env.fx_cmd_line("ffx", "debug", "symbolize")
 
-        resolved_test_cases = None
-        if (
-            self._test.build.test.list_cases_argument == "list_mobly_tests"
-            and flags.test_filter
-        ):
-            enumeration_output = await self.enumerate_test_cases(
-                recorder, parent
-            )
-            if enumeration_output and enumeration_output.return_code == 0:
-                all_cases = enumeration_output.stdout.splitlines()
-                resolved_test_cases = []
-                for case in all_cases:
-                    for filter_str in flags.test_filter:
-                        if filter_str in case:
-                            resolved_test_cases.append(case)
-                            break
-                if not resolved_test_cases:
-                    raise TestSkipped(
-                        f"No test cases matched filters: {flags.test_filter}"
-                    )
-            else:
-                raise TestCouldNotRun(
-                    f"Failed to enumerate test cases for filtering. Output: {enumeration_output.stderr if enumeration_output else 'None'}"
-                )
+        # We add a grace period when timing out in order to give the test itself time to time
+        # out first. If it fails to terminate before the grace period expires, we terminate the
+        # process.
+        timeout = self._calculate_timeout()
+        if timeout is not None:
+            timeout += self._flags.timeout_grace_period
 
-        command = self.command_line(test_cases=resolved_test_cases)
+        extra_runner_args = await self._resolve_host_test_args(
+            recorder,
+            flags,
+            parent,
+            timeout=timeout,
+            abort_signal=abort_signal,
+        )
+
+        command = self.command_line(extra_runner_args=extra_runner_args)
         env = self.environment() or {}
 
         outdir = self._outdir
@@ -633,13 +715,6 @@ class TestExecution:
                 "FUCHSIA_TEST_OUTDIR": outdir,
             }
         )
-
-        # We add a grace period when timing out in order to give the test itself time to time
-        # out first. If it fails to terminate before the grace period expires, we terminate the
-        # process.
-        timeout = self._calculate_timeout()
-        if timeout is not None:
-            timeout += self._flags.timeout_grace_period
 
         try:
             output = await run_command(

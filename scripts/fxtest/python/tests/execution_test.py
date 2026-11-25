@@ -5,6 +5,7 @@
 import asyncio
 import json
 import os
+import pathlib
 import tempfile
 import typing
 import unittest
@@ -1855,3 +1856,261 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(test.is_host_test())
         self.assertFalse(test.is_hermetic())
+
+
+class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
+    def _make_command_output(
+        self, stdout: str, return_code: int = 0
+    ) -> command.CommandOutput:
+        return command.CommandOutput(stdout, "", return_code, 0.1, None)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_python_unittest_host_filter_and_custom_callable(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        py_test = test_list_file.Test(
+            tests_json_file.TestEntry(
+                tests_json_file.TestSection(
+                    "host_x64/py_test.sh",
+                    "//foo:py_test",
+                    "linux",
+                    path="host_x64/py_test.sh",
+                    list_cases_argument="list_host_python_unittests",
+                )
+            ),
+            test_list_file.TestListEntry(
+                "host_x64/py_test.sh", [], execution=None
+            ),
+        )
+
+        # Matching filter runs only matching unittest cases before extra_args.
+        flags = args.parse_args(
+            ["--test-filter", "*alpha*", "--", "--extra-flag"]
+        )
+        test_exec = execution.TestExecution(py_test, exec_env, flags)
+        mock_run_command.side_effect = [
+            self._make_command_output(
+                "MySuite.test_alpha\nMySuite.test_beta\n"
+            ),
+            self._make_command_output("OK"),
+        ]
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        await test_exec.run(recorder, flags, event.GLOBAL_RUN_ID)
+        self.assertEqual(mock_run_command.call_count, 2)
+        self.assertSequenceEqual(
+            mock_run_command.call_args_list[0].args,
+            (
+                "/out/fuchsia/host_x64/py_test.sh",
+                "--list_host_python_unittests",
+            ),
+        )
+        self.assertSequenceEqual(
+            mock_run_command.call_args_list[1].args,
+            (
+                "host_x64/py_test.sh",
+                "MySuite.test_alpha",
+                "--extra-flag",
+            ),
+        )
+
+        # Empty unittest case list raises TestFilterUnsupported.
+        mock_run_command.reset_mock()
+        mock_run_command.side_effect = [self._make_command_output("")]
+        empty_exec = execution.TestExecution(py_test, exec_env, flags)
+        with self.assertRaises(execution.TestFilterUnsupported):
+            await empty_exec.run(recorder, flags, event.GLOBAL_RUN_ID)
+
+        # On-disk custom main_callable wrapper raises TestFilterUnsupported without running.
+        mock_run_command.reset_mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp)
+            (out_dir / "custom_main.py").write_text("def custom_main(): pass\n")
+            (out_dir / "custom_py.sh").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == "--list_host_python_unittests" ]]; then\n'
+                "  exec python3 lister.pyz --list_tests 'custom_main.py'\n"
+                "fi\n"
+                "exec python3 'custom_main.py' \"$@\"\n"
+            )
+            custom_test = test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "custom_py.sh",
+                        "//foo:custom_py",
+                        "linux",
+                        path="custom_py.sh",
+                        list_cases_argument="list_host_python_unittests",
+                    )
+                ),
+                test_list_file.TestListEntry(
+                    "custom_py.sh", [], execution=None
+                ),
+            )
+            custom_exec = execution.TestExecution(
+                custom_test, _make_exec_env("/fuchsia", tmp), flags
+            )
+            with self.assertRaises(execution.TestFilterUnsupported):
+                await custom_exec.run(recorder, flags, event.GLOBAL_RUN_ID)
+            mock_run_command.assert_not_called()
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_rust_go_and_gtest_host_filtering(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp)
+            (out_dir / "rust.sh").write_text(
+                "#!/bin/bash\nexec host_x64/rust_test_parser 'host_x64/rust_bin' \"$@\"\n"
+            )
+            (out_dir / "go.sh").write_text(
+                "#!/bin/bash\nexec host_x64/go_test_parser 'host_x64/go_bin' -test.v \"$@\"\n"
+            )
+            (out_dir / "gtest_bin").write_bytes(
+                b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00"
+            )
+            (out_dir / "gunit_bin").write_bytes(
+                b"\x7fELF\x02\x01\x01\x00--gunit_filter\x00"
+            )
+            (out_dir / "opaque.sh").write_text(
+                '#!/bin/bash\nexec ./custom_tool "$@"\n'
+            )
+
+            exec_env = _make_exec_env("/fuchsia", tmp)
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+
+            def make_exec(
+                rel_path: str, cli: list[str]
+            ) -> tuple[execution.TestExecution, args.Flags]:
+                parsed_flags = args.parse_args(cli)
+                t = test_list_file.Test(
+                    tests_json_file.TestEntry(
+                        tests_json_file.TestSection(
+                            rel_path, f"//{rel_path}", "linux", path=rel_path
+                        )
+                    ),
+                    test_list_file.TestListEntry(rel_path, [], execution=None),
+                )
+                return (
+                    execution.TestExecution(t, exec_env, parsed_flags),
+                    parsed_flags,
+                )
+
+            # 1. Rust host test with --test-filter and --also-run-disabled-tests
+            rust_exec, rust_flags = make_exec(
+                "rust.sh",
+                [
+                    "--test-filter",
+                    "tests::*match*",
+                    "--also-run-disabled-tests",
+                ],
+            )
+            mock_run_command.side_effect = [
+                self._make_command_output(
+                    "starting tool host_x64/rust_test_parser\n"
+                    "Running host_x64/rust_bin\n"
+                    "tests::test_matching: test\n"
+                    "tests::test_other: test\n"
+                ),
+                self._make_command_output("ok"),
+            ]
+            await rust_exec.run(recorder, rust_flags, event.GLOBAL_RUN_ID)
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[1].args,
+                (
+                    "rust.sh",
+                    "--include-ignored",
+                    "--exact",
+                    "tests::test_matching",
+                ),
+            )
+
+            # 2. Go host test with --test-filter
+            mock_run_command.reset_mock()
+            go_exec, go_flags = make_exec(
+                "go.sh", ["--test-filter", "TestQEMU*/sub_1"]
+            )
+            mock_run_command.side_effect = [
+                self._make_command_output(
+                    "starting tool host_x64/go_test_parser\n"
+                    "Running host_x64/go_bin\n"
+                    "TestAEMU\n"
+                    "TestQEMUBuilder\n"
+                ),
+                self._make_command_output("PASS"),
+            ]
+            await go_exec.run(recorder, go_flags, event.GLOBAL_RUN_ID)
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[1].args,
+                ("go.sh", "-test.run", "^TestQEMU.*$/sub_1"),
+            )
+
+            # 3. C++ GTest/zxtest host test with --test-filter
+            mock_run_command.reset_mock()
+            cc_exec, cc_flags = make_exec(
+                "gtest_bin", ["--test-filter", "Opt*"]
+            )
+            mock_run_command.side_effect = [
+                self._make_command_output(
+                    "ArgsParser\n  .General\n  .OptStruct\n"
+                ),
+                self._make_command_output("[ PASSED ]"),
+            ]
+            await cc_exec.run(recorder, cc_flags, event.GLOBAL_RUN_ID)
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[1].args,
+                ("gtest_bin", "--gtest_filter=ArgsParser.OptStruct"),
+            )
+
+            # 3b. C++ gunit host test with --test-filter and --also-run-disabled-tests
+            mock_run_command.reset_mock()
+            gunit_exec, gunit_flags = make_exec(
+                "gunit_bin",
+                ["--test-filter", "*Opt*", "--also-run-disabled-tests"],
+            )
+            mock_run_command.side_effect = [
+                self._make_command_output(
+                    "ArgsParser.\n  General\n  DISABLED_OptStruct\n"
+                ),
+                self._make_command_output("[ PASSED ]"),
+            ]
+            await gunit_exec.run(recorder, gunit_flags, event.GLOBAL_RUN_ID)
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[0].args,
+                (
+                    f"{tmp}/gunit_bin",
+                    "--gunit_list_tests",
+                    "--gunit_also_run_disabled_tests",
+                ),
+            )
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[1].args,
+                (
+                    "gunit_bin",
+                    "--gunit_also_run_disabled_tests",
+                    "--gunit_filter=ArgsParser.DISABLED_OptStruct",
+                ),
+            )
+
+            # 4. Opaque custom host_test raises TestFilterUnsupported
+            mock_run_command.reset_mock()
+            opaque_exec, opaque_flags = make_exec(
+                "opaque.sh", ["--test-filter", "anything"]
+            )
+            with self.assertRaises(execution.TestFilterUnsupported):
+                await opaque_exec.run(
+                    recorder, opaque_flags, event.GLOBAL_RUN_ID
+                )
+            mock_run_command.assert_not_called()
+
+            # 5. Missing host test binary (e.g. --no-build) raises TestCouldNotRun
+            missing_exec, missing_flags = make_exec(
+                "unbuilt_bin", ["--test-filter", "anything"]
+            )
+            with self.assertRaises(execution.TestCouldNotRun):
+                await missing_exec.run(
+                    recorder, missing_flags, event.GLOBAL_RUN_ID
+                )
+            mock_run_command.assert_not_called()

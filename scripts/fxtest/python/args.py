@@ -729,7 +729,7 @@ def parse_args(
         type=str,
         action="append",
         default=[],
-        help="Run specific test cases in a test suite. Can be specified multiple times.",
+        help="Run specific test cases in a test suite (supports `*`/`?` globs, substrings on host/E2E tests, and `--test-filter=-<pattern>` exclusions). Can be specified multiple times.",
     )
     execution.add_argument(
         "--count",

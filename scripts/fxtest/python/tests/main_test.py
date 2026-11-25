@@ -3379,7 +3379,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             events[0].command_template,
-            main.execution._DEFAULT_TEST_OUTPUT_TEMPLATE,
+            'fx test {test_name} --test-filter "{test_case}"',
         )
 
         call_prefixes = self._make_call_args_prefix_set(
@@ -3472,7 +3472,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(
             events[0].command_template,
-            main.execution._MOBLY_TEST_OUTPUT_TEMPLATE,
+            'fx test --e2e {test_name} --test-filter "{test_case}"',
         )
         self.assertEqual(
             events[0].test_case_names,
@@ -3587,7 +3587,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(
             events[0].command_template,
-            main.execution._PYTHON_HOST_TEST_OUTPUT_TEMPLATE,
+            'fx test {test_name} --test-filter "{test_case}"',
         )
         self.assertEqual(
             events[0].test_case_names,
@@ -3596,6 +3596,128 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                 "test_case_2",
                 "test_case_3",
             ],
+        )
+
+    async def test_run_unsupported_host_test_with_filter_fails(self) -> None:
+        """Selecting only host tests that do not support --test-filter exits with code 1."""
+        self._mock_run_command(0)
+        opaque_path = os.path.join(
+            self.out_dir,
+            "bazel_execroot/_main/bazel-out/k8-opt/bin/build/bazel/rules/host_tests/tests/cc/static_test",
+        )
+        os.makedirs(os.path.dirname(opaque_path), exist_ok=True)
+        with open(opaque_path, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        recorder = event.EventRecorder()
+
+        exit_code = await main.async_main_wrapper(
+            args.parse_args(
+                [
+                    "--simple",
+                    "--no-build",
+                    "--offset",
+                    "4",
+                    "--limit",
+                    "1",
+                    "--test-filter",
+                    "foo",
+                ]
+            ),
+            recorder=recorder,
+        )
+        self.assertEqual(exit_code, 1)
+
+        warnings = [
+            e.payload.user_message.value
+            async for e in recorder.iter()
+            if e.payload is not None
+            and e.payload.user_message is not None
+            and e.payload.user_message.level == event.MessageLevel.WARNING
+        ]
+        self.assertTrue(
+            any(
+                "None of the selected tests support --test-filter" in w
+                for w in warnings
+            ),
+            warnings,
+        )
+
+    async def test_run_mixed_host_tests_with_filter_skips_unsupported(
+        self,
+    ) -> None:
+        """Selecting a filterable Python host test alongside an opaque host_test runs the matching case and skips the opaque test."""
+        self._mock_enumerate_test_cases(
+            command.CommandOutput(
+                stdout="Suite.test_case_1\nSuite.test_case_2",
+                stderr="",
+                return_code=0,
+                runtime=1,
+                wrapper_return_code=None,
+            )
+        )
+        command_mock = self._mock_run_command(0)
+
+        baz_test = test_list_file.Test(
+            build=tests_json_file.TestEntry(
+                test=tests_json_file.TestSection(
+                    name="host_x64/baz_test",
+                    label="//src/sys:baz_test(//build/toolchain/host:x64)",
+                    path="host_x64/baz_test",
+                    os="linux",
+                    list_cases_argument="list_host_python_unittests",
+                )
+            )
+        )
+        opaque_test = test_list_file.Test(
+            build=tests_json_file.TestEntry(
+                test=tests_json_file.TestSection(
+                    name="host_cc_tests.static_test",
+                    label="@@//build/bazel/rules/host_tests/tests/cc:static_test",
+                    path="host_x64/static_test",
+                    os="linux",
+                )
+            )
+        )
+        opaque_path = os.path.join(self.out_dir, "host_x64/static_test")
+        os.makedirs(os.path.dirname(opaque_path), exist_ok=True)
+        with open(opaque_path, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+
+        mock_select = mock.AsyncMock(
+            return_value=selection_types.TestSelections(
+                selected=[baz_test, opaque_test],
+                selected_but_not_run=[],
+                best_score={baz_test.name(): 0, opaque_test.name(): 0},
+                group_matches=[],
+                fuzzy_distance_threshold=3,
+            )
+        )
+        patch = mock.patch("selection.select_tests", mock_select)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        recorder = event.EventRecorder()
+        exit_code = await main.async_main_wrapper(
+            args.parse_args(
+                [
+                    "--simple",
+                    "--no-build",
+                    "--test-filter",
+                    "*case_2",
+                    "baz_test",
+                ]
+            ),
+            recorder=recorder,
+        )
+        self.assertEqual(exit_code, 0)
+        executed_commands = [tuple(c[0]) for c in command_mock.call_args_list]
+        self.assertIn(
+            ("host_x64/baz_test", "Suite.test_case_2"),
+            executed_commands,
+        )
+        self.assertFalse(
+            any("static_test" in c[0] for c in executed_commands),
+            executed_commands,
         )
 
     @mock.patch("main.run_build", side_effect=[mock.MagicMock(return_code=0)])

@@ -2288,6 +2288,9 @@ class AsyncMain:
 
         abort_all_tests_event = asyncio.Event()
         test_failure_observed: bool = False
+        total_expected_executions = len(tests.selected) * flags.count
+        unsupported_filter_count = 0
+        skipped_count = 0
 
         async def test_cancellation_handler() -> None:
             await self._end_execution_request_event.wait()
@@ -2330,7 +2333,7 @@ class AsyncMain:
                 flags.timeout = 0
 
         async def test_executor() -> None:
-            nonlocal test_failure_observed
+            nonlocal test_failure_observed, unsupported_filter_count, skipped_count
             to_run: ExecEntry
             # Whether the current test was dequeued from serial_test_queue to
             # run serially (one at a time, not referring to a serial connection).
@@ -2442,9 +2445,17 @@ class AsyncMain:
                     to_run.abort_group.set()
                     if flags.fail:
                         abort_all_tests_event.set()
+                except execution.TestFilterUnsupported as e:
+                    status = event.TestSuiteStatus.SKIPPED
+                    message = str(e)
+                    unsupported_filter_count += 1
+                    recorder.emit_warning_message(
+                        f"\n{to_run.exec.name()}: {e}"
+                    )
                 except execution.TestSkipped as e:
                     status = event.TestSuiteStatus.SKIPPED
                     message = str(e)
+                    skipped_count += 1
                 except (execution.TestTimeout, execution.TestFailed) as e:
                     if isinstance(e, execution.TestTimeout):
                         status = event.TestSuiteStatus.TIMEOUT
@@ -2544,6 +2555,25 @@ class AsyncMain:
         recorder.emit_end(id=test_group)
 
         test_cancellation_handler_task.cancel()
+
+        if (
+            total_expected_executions > 0
+            and unsupported_filter_count > 0
+            and unsupported_filter_count + skipped_count
+            == total_expected_executions
+        ):
+            if unsupported_filter_count == total_expected_executions:
+                recorder.emit_warning_message(
+                    "\nNone of the selected tests support --test-filter. "
+                    "Pass runner-specific arguments after `--` instead."
+                )
+            else:
+                recorder.emit_warning_message(
+                    "\nNo matching test cases ran, and one or more selected "
+                    "tests do not support --test-filter. "
+                    "Pass runner-specific arguments after `--` instead."
+                )
+            test_failure_observed = True
 
         return (
             not test_failure_observed

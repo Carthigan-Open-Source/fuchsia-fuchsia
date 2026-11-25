@@ -247,8 +247,9 @@ any of them.
 **`--list`** runs `fx test` in "list mode." Rather than executing
 tests, this command lists all test *cases* within each test suite.
 It outputs the appropriate command line to run each individual case.
-Note that this does require access to a Fuchsia device or emulator
-because cases are enumerated by Test Manager on device.
+Enumerating on-device component tests and device-driven E2E tests requires
+access to a Fuchsia device or emulator, while pure host test suites enumerate
+cases directly on the host.
 
 **`-pr/--prev/--previous COMMAND`** will process the log file from
 a previous execution of `fx test`, and will print information
@@ -357,7 +358,10 @@ those tests is "non-hermetic" (as determined by `test-list.json`).**
   - Use `--no-fail-by-group` to continue running up to the limit specified
     by `--count`.
 - **All test cases are run from each test.**
-  - Use `--test-filter` to run only specifically named test cases.
+  - Use `--test-filter` to run matching test cases across device, host
+    (Python `unittest`, Rust, Go, and C++ GTest/`gunit`/`zxtest`), and Mobly E2E
+    tests. Supports `*`/`?` globs, substrings on host/E2E tests, and
+    `--test-filter=-<pattern>` exclusions.
 - **Failed tests are recorded and execution continues with the next selected test.**
   - Use `--fail` (`-f`) to terminate all tests following the first failure.
 - **Tests that specify a maximum log level in `tests.json` will fail
