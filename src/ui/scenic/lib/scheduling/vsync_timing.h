@@ -32,15 +32,19 @@ class VsyncTiming {
     return zx::duration(vsync_interval_ns_.load(std::memory_order_relaxed));
   }
 
-  // Set an authoritative display VSync interval directly and reset the empirical predictor history.
+  // Set an authoritative display VSync interval directly and seed the empirical median filter
+  // window with it so transient post-attach outliers cannot overwrite `vsync_interval()`.
   void set_vsync_interval(zx::duration vsync_interval) {
     FX_DCHECK(vsync_interval.get() > 0);
     vsync_interval_predictor_.Reset(vsync_interval);
+    for (size_t i = 0; i < kVsyncIntervalWindowSize; ++i) {
+      vsync_interval_predictor_.InsertNewMeasurement(vsync_interval);
+    }
     vsync_interval_ns_.store(vsync_interval.get(), std::memory_order_relaxed);
   }
 
-  // Feed an empirical inter-VSync measurement into the median filter (for fixed-rate and emulator
-  // displays).
+  // Feed a single-period empirical VSync interval estimate (normalized for any skipped VRR VSyncs)
+  // into the median filter.
   void AddVsyncInterval(zx::duration vsync_interval) {
     FX_DCHECK(vsync_interval.get() > 0);
     vsync_interval_predictor_.InsertNewMeasurement(vsync_interval);
@@ -51,10 +55,11 @@ class VsyncTiming {
  private:
   // Used as a default value before real timings arrive.
   static constexpr zx::duration kNsecsFor60fps = zx::nsec(16'666'667);  // 16.666667ms
+  static constexpr size_t kVsyncIntervalWindowSize = 5;
 
   std::atomic<zx_time_t> last_vsync_time_ns_{0};
   std::atomic<zx_duration_t> vsync_interval_ns_{kNsecsFor60fps.get()};
-  MedianDurationPredictor vsync_interval_predictor_{kNsecsFor60fps};
+  MedianDurationPredictor vsync_interval_predictor_{kNsecsFor60fps, kVsyncIntervalWindowSize};
 };
 
 }  // namespace scheduling

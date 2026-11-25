@@ -99,6 +99,8 @@ class Display {
   std::shared_ptr<scheduling::VsyncTiming> vsync_timing_;
 
  private:
+  void UpdateVsyncInterval(zx::time_monotonic timestamp);
+
   VsyncCallbackId next_vsync_callback_id_ = 0;
   std::unordered_map<VsyncCallbackId, VsyncCallback> vsync_callbacks_;
   DPRCallback dpr_callback_;

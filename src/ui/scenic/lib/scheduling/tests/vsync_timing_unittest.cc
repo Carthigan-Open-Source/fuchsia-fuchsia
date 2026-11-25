@@ -46,5 +46,30 @@ TEST(VsyncTimingTest, MedianFiltersEmpiricalMeasurementsOnFixedRateDisplays) {
   EXPECT_EQ(timing.vsync_interval(), kTrueOscillatorPeriod);
 }
 
+TEST(VsyncTimingTest, SetVsyncIntervalSeedsMedianWindowAgainstTwoOutliers) {
+  VsyncTiming timing;
+  constexpr zx::duration kInitialPeriod = zx::msec(5);
+  constexpr zx::duration kOutlierPeriod = zx::msec(6);
+  timing.set_vsync_interval(kInitialPeriod);
+
+  // Two same-direction outliers leave all 5 seeded slots intact as the median; a third updates it.
+  timing.AddVsyncInterval(kOutlierPeriod);
+  timing.AddVsyncInterval(kOutlierPeriod);
+  EXPECT_EQ(timing.vsync_interval(), kInitialPeriod);
+  timing.AddVsyncInterval(kOutlierPeriod);
+  EXPECT_EQ(timing.vsync_interval(), kOutlierPeriod);
+
+  // Calling `set_vsync_interval()` after prior `AddVsyncInterval()` drift re-seeds all 5 slots.
+  constexpr zx::duration kResetPeriod = zx::msec(4);
+  constexpr zx::duration kPostResetOutlier = zx::usec(4'500);
+  timing.set_vsync_interval(kResetPeriod);
+  EXPECT_EQ(timing.vsync_interval(), kResetPeriod);
+  timing.AddVsyncInterval(kPostResetOutlier);
+  timing.AddVsyncInterval(kPostResetOutlier);
+  EXPECT_EQ(timing.vsync_interval(), kResetPeriod);
+  timing.AddVsyncInterval(kPostResetOutlier);
+  EXPECT_EQ(timing.vsync_interval(), kPostResetOutlier);
+}
+
 }  // namespace
 }  // namespace scheduling::test

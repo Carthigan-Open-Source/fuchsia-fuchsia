@@ -42,6 +42,7 @@ class DisplayManagerMockTest : public gtest::TestLoopFixture {
 
   // `testing::Test`
   void TearDown() override {
+    vrr_mock_coordinator_.reset();
     display_manager_.reset();
     TestLoopFixture::TearDown();
   }
@@ -49,8 +50,77 @@ class DisplayManagerMockTest : public gtest::TestLoopFixture {
   DisplayManager* display_manager() { return display_manager_.get(); }
   Display* display() { return display_manager()->default_display(); }
 
+  const Display* BindVrrDisplay(uint32_t refresh_rate_millihertz, zx::duration vsync_period,
+                                std::optional<zx::duration> min_frame_interval = std::nullopt) {
+    vrr_modes_ = {WireDisplayMode{
+        .active_area = {.width = 1080, .height = 2410},
+        .refresh_rate_millihertz = refresh_rate_millihertz,
+        .flags = fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate,
+    }};
+    vrr_pixel_format_ = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+    auto vrr_builder = fuchsia_hardware_display_types::wire::VrrConfig::Builder(vrr_arena_)
+                           .vsync_period(vsync_period.get());
+    if (min_frame_interval.has_value()) {
+      vrr_builder.min_frame_interval(min_frame_interval->get());
+    }
+    vrr_configs_ = {vrr_builder.Build()};
+
+    auto [coordinator_client, coordinator_server] =
+        fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+    auto [listener_client, listener_server] =
+        fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+    display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                     std::move(listener_server));
+
+    const WireDisplayInfo display_info = {
+        .id = kVrrDisplayId,
+        .modes = fidl::VectorView<WireDisplayMode>::FromExternal(vrr_modes_),
+        .mode_vrr_configs =
+            fidl::VectorView<fuchsia_hardware_display_types::wire::VrrConfig>::FromExternal(
+                vrr_configs_),
+        .pixel_format = fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(
+            &vrr_pixel_format_, 1),
+        .manufacturer_name = "manufacturer",
+        .monitor_name = "model",
+        .monitor_serial = "0001",
+        .horizontal_size_mm = 70,
+        .vertical_size_mm = 155,
+        .using_fallback_size = false,
+    };
+
+    vrr_mock_coordinator_ = std::make_unique<MockDisplayCoordinator>(display_info);
+    vrr_mock_coordinator_->Bind(std::move(coordinator_server), std::move(listener_client));
+    vrr_mock_coordinator_->SendOnDisplayChangedRequest();
+    EXPECT_TRUE(RunLoopUntilIdle());
+    return display_manager()->default_display();
+  }
+
+  void SendVrrVsync(zx::time_monotonic timestamp) {
+    ASSERT_NE(vrr_mock_coordinator_, nullptr);
+    ASSERT_TRUE(vrr_mock_coordinator_->listener()
+                    .sync()
+                    ->OnVsync(kVrrDisplayId, timestamp, {1u}, {0})
+                    .ok());
+    EXPECT_TRUE(RunLoopUntilIdle());
+  }
+
+  void AdvanceVrrVsync(zx::time_monotonic& t, zx::duration delta, int count = 1) {
+    for (int i = 0; i < count; ++i) {
+      t += delta;
+      SendVrrVsync(t);
+    }
+  }
+
  private:
+  static constexpr display::WireDisplayId kVrrDisplayId = {.value = 1};
+
   std::unique_ptr<DisplayManager> display_manager_;
+  fidl::Arena<> vrr_arena_;
+  std::vector<WireDisplayMode> vrr_modes_;
+  std::vector<fuchsia_hardware_display_types::wire::VrrConfig> vrr_configs_;
+  fuchsia_images2::PixelFormat vrr_pixel_format_ = fuchsia_images2::PixelFormat::kR8G8B8A8;
+  std::unique_ptr<MockDisplayCoordinator> vrr_mock_coordinator_;
 };
 
 TEST_F(DisplayManagerMockTest, DisplayVsyncCallback) {
@@ -337,9 +407,8 @@ TEST_F(DisplayManagerMockTest, SelectPreferredModeWithVariableRefreshRate) {
   ASSERT_TRUE(default_display->vrr_config().has_value());
   EXPECT_EQ(default_display->vrr_config()->min_frame_interval(), 8'489'396);
 
-  // Simulate VRR self-refresh skipping VSync events (e.g. a 33ms 30fps cadence and a 500ms idle
-  // gap): `vsync_interval()` stays locked to the display's calibrated VSync period instead of
-  // drifting from timestamp deltas.
+  // Simulate VRR self-refresh skipping VSync events: an exact 4x (30fps) multiple normalizes back
+  // to the 8,489,396 ns VSync period while the 500ms (> 16x) idle gap is ignored.
   ASSERT_TRUE(mock_display_coordinator.listener()
                   .sync()
                   ->OnVsync(kDisplayId, zx::time_monotonic(10'000'000), {1u}, {0})
@@ -361,6 +430,152 @@ TEST_F(DisplayManagerMockTest, SelectPreferredModeWithVariableRefreshRate) {
   EXPECT_TRUE(RunLoopUntilIdle());
   EXPECT_EQ(default_display->vsync_timing()->last_vsync_time(), zx::time(543'957'584));
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(8'489'396));
+}
+
+TEST_F(DisplayManagerMockTest, VrrDisplayTracksDriftViaBoundedMultiplesAndMedianFiltersOutliers) {
+  constexpr zx::duration kNominalVsyncPeriod = zx::nsec(5'000'000);
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/120'000, kNominalVsyncPeriod, zx::msec(10));
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  zx::time_monotonic t(10'000'000);
+  SendVrrVsync(t);
+
+  // Cold-start protection: `set_vsync_interval()` pre-seeds all 5 slots of the median window with
+  // `kNominalVsyncPeriod`, so up to two transient in-band post-attach deltas cannot overwrite
+  // `vsync_interval()`.
+  AdvanceVrrVsync(t, zx::nsec(5'500'000), /*count=*/2);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Harmonic lock-in protection: sustained `T/2`-like (`2.6ms`) or `1.45*T` (`7.25ms`) outliers
+  // cannot drag `vsync_interval()` onto `T/2` or `2*T` (which would wedge `1*T` ticks at `k == 0`).
+  AdvanceVrrVsync(t, zx::usec(2'600), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+  AdvanceVrrVsync(t, zx::usec(7'250), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Ambiguous high-`k` step protection: `8 * 5.35ms = 42.8ms` (`8.56 * 5ms`) would alias to
+  // `k = 9 -> 4.756ms`, but is rejected by the `3/8 * reference_period` residual bound.
+  AdvanceVrrVsync(t, zx::usec(42'800), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Fill all 5 slots of `MedianDurationPredictor` with the nominal 5ms period.
+  AdvanceVrrVsync(t, kNominalVsyncPeriod, /*count=*/5);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Downward-drift step (-2% to `4,900,000 ns`) across `k = 16`, `k = 8`, and `k = 2` exercises
+  // rounding `delta / reference_period == k - 1` up to `k`.
+  constexpr zx::duration kDownwardStepPeriod = zx::nsec(4'900'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kDownwardStepPeriod * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kDownwardStepPeriod);
+
+  // Non-zero remainder rounding for `k = 16`: remainder `8 ns` rounds up by `1 ns`, while `7 ns`
+  // rounds down.
+  AdvanceVrrVsync(t, kDownwardStepPeriod * 16 + zx::nsec(8), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(4'900'001));
+  AdvanceVrrVsync(t, kDownwardStepPeriod * 16 + zx::nsec(7), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kDownwardStepPeriod);
+
+  // Return all 5 slots to the nominal 5ms period before testing upward drift steps.
+  AdvanceVrrVsync(t, kNominalVsyncPeriod, /*count=*/5);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Step +2% (`5,100,000 ns`) across `k = 16`, `k = 8`, and `k = 2`. All three multiples must be
+  // accepted without aliasing or dropping for the 5-sample median to flip from 5.0ms to 5.1ms.
+  constexpr zx::duration kStep1Period = zx::nsec(5'100'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kStep1Period * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kStep1Period);
+
+  // Track +10% (`5,500,000 ns`), then step to +12% (`5,600,000 ns`) across `k = 16`, `k = 8`, and
+  // `k = 2`. Because `k` is computed against the tracked `vsync_interval()` (`5.5ms`) rather than
+  // static `vsync_period_` (`5.0ms`), `k = 16` (`89.6ms`) is not dropped and `k = 8` (`44.8ms`)
+  // does not alias to `k = 9`.
+  constexpr zx::duration kStep2Period = zx::nsec(5'500'000);
+  AdvanceVrrVsync(t, kStep2Period * 2, /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kStep2Period);
+
+  constexpr zx::duration kShiftedVsyncPeriod = zx::nsec(5'600'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kShiftedVsyncPeriod * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kShiftedVsyncPeriod);
+
+  // A single 12ms interval (`12ms / 2 = 6ms`) outlier followed by a normal sample is filtered out
+  // by the 5-sample median window.
+  AdvanceVrrVsync(t, zx::msec(12));
+  AdvanceVrrVsync(t, kShiftedVsyncPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kShiftedVsyncPeriod);
+
+  // Sustained 12ms (`k = 2 -> 6ms`) intervals are tracked once they become the median.
+  AdvanceVrrVsync(t, zx::msec(12), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+
+  // Sustained `delta / reference_period` gaps that round up from `16` to `k == 17` (`101ms` at
+  // `6ms` reference -> residual `1ms`, normalized `5,941,176 ns` within +/-20%) are rejected by
+  // `kMaxVrrHarmonicMultiple`.
+  AdvanceVrrVsync(t, zx::msec(101), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+
+  // Sustained long self-refresh sleep gaps (`k = 100 > 16`, normalized `5,990,000 ns` within
+  // +/-20%) are ignored so `vsync_interval()` stays at 6ms while `last_vsync_time()` advances.
+  AdvanceVrrVsync(t, zx::msec(6) * 100 - zx::msec(1), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  EXPECT_EQ(default_display->vsync_timing()->last_vsync_time(), t);
+
+  // Zero, negative, sub-half-period (`k == 0`), and out-of-band (+/-20% of nominal `[4ms, 6ms]`)
+  // deltas are ignored without dividing by zero or polluting `vsync_interval()`.
+  SendVrrVsync(t);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  AdvanceVrrVsync(t, -zx::msec(1));
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  AdvanceVrrVsync(t, zx::msec(2), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  // Both `6.2ms` (residual `0.2ms <= 2.25ms`) and `3.8ms` (residual `2.2ms <= 2.25ms`) pass the
+  // residual check and exercise the `+20%` (`6ms`) and `-20%` (`4ms`) nominal bounds directly.
+  AdvanceVrrVsync(t, zx::usec(6'200), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  AdvanceVrrVsync(t, zx::usec(3'800), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+}
+
+TEST_F(DisplayManagerMockTest, Vrr240HzDisplayTracksDownwardDriftWithoutClamping) {
+  // 240Hz TE period (`4,166,666 ns`) is faster than the legacy fixed-rate 240Hz floor
+  // (`4,167,000 ns`). Downward drift below nominal must still be tracked without clamping.
+  constexpr zx::duration kNominal240HzPeriod = zx::nsec(4'166'666);
+  const Display* default_display = BindVrrDisplay(
+      /*refresh_rate_millihertz=*/120'000, kNominal240HzPeriod, zx::nsec(8'333'332));
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominal240HzPeriod);
+
+  zx::time_monotonic t(10'000'000);
+  SendVrrVsync(t);
+
+  constexpr zx::duration kFaster240HzPeriod = zx::nsec(4'100'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kFaster240HzPeriod * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kFaster240HzPeriod);
+
+  // Out-of-band fast glitches (< 80% of nominal) are ignored.
+  AdvanceVrrVsync(t, zx::nsec(3'000'000), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kFaster240HzPeriod);
+}
+
+TEST_F(DisplayManagerMockTest, VrrDisplayWithUnsetPeriodSkipsEmpiricalCalibration) {
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/0, zx::duration(0), zx::duration(0));
+  ASSERT_NE(default_display, nullptr);
+  const zx::duration initial_interval = default_display->vsync_timing()->vsync_interval();
+
+  zx::time_monotonic t(10'000'000);
+  SendVrrVsync(t);
+  AdvanceVrrVsync(t, zx::msec(15), /*count=*/5);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), initial_interval);
 }
 
 TEST_F(DisplayManagerMockTest, FixedRateDisplaySmoothsEmpiricalVsyncIntervals) {
