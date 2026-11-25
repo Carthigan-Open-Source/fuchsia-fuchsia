@@ -89,7 +89,6 @@ fuchsia_rust_driver("aml-saradc-driver") {
 }
 
 fuchsia_driver_component("aml-saradc-component") {
-  component_name = "aml-saradc"
   dml_label = ":aml-saradc-dml"
   deps = [
     ":aml-saradc-driver",

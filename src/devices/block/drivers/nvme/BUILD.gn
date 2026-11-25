@@ -106,7 +106,6 @@ fuchsia_rust_driver("nvme-driver") {
 }
 
 fuchsia_driver_component("nvme") {
-  component_name = "nvme"
   dml_label = ":nvme-dml"
   visibility = [
     ":*",

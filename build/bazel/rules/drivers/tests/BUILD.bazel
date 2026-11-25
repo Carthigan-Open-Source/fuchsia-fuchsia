@@ -11,6 +11,11 @@ load(
     "fx_component_manifest",
     "fx_test_component",
 )
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+    "fuchsia_structured_config_rust_lib",
+)
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load(
     "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
@@ -32,6 +37,7 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 load(
     ":driver_rules_test.bzl",
     "build_driver_unittest_package",
+    "dml_manifest_info_test",
     "dml_outputs_filegroup_test",
     "dml_outputs_info_test",
     "driver_assert_no_deps_failure_test",
@@ -54,11 +60,18 @@ test_suite(
         ":cc_driver_binary_info_test",
         ":cc_driver_component_info_test",
         ":cm_label_driver_component_info_test",
+        ":config_driver_component_info_test",
+        ":dml_includes_default_component_name_failure_test",
+        ":dml_manifest_custom_component_name_info_test",
+        ":dml_manifest_default_component_name_info_test",
+        ":dml_mismatched_component_name_failure_test",
         ":dml_outputs_bind_filegroup_test",
         ":dml_outputs_cml_filegroup_test",
         ":dml_outputs_deprecated_golden_args_info_test",
         ":dml_outputs_disable_autobind_info_test",
         ":dml_outputs_info_test",
+        ":dml_redundant_component_name_driver_component_info_test",
+        ":dml_redundant_includes_driver_component_info_test",
         ":driver_bind_bytecode_deps_without_dml_bind_failure_test",
         ":driver_bind_bytecode_src_and_dml_failure_test",
         ":driver_component_rejects_legacy_driver_test",
@@ -108,6 +121,47 @@ dml_outputs(
     golden_cml = "meta/unused.cml",
     tags = ["manual"],
     verify_goldens = False,
+)
+
+dml_outputs(
+    name = "test_config_driver_dml",
+    testonly = True,
+    component_name = "custom_config_driver",
+    disable_autobind = True,
+    dml = "meta/test-config-driver.dml",
+    driver_name = "test_config_driver",
+    includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "test_config_driver_config",
+    testonly = True,
+    cm_label = ":test_config_driver_dml_manifest",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "test_config_driver_rust_config",
+    testonly = True,
+    cm_label = ":test_config_driver_dml_manifest",
+)
+
+driver_bind_bytecode(
+    name = "test_config_driver_bind",
+    testonly = True,
+    bind_output = "test_config_driver.bindbc",
+    dml = ":test_config_driver_dml",
+)
+
+dml_manifest_info_test(
+    name = "dml_manifest_default_component_name_info_test",
+    expected_component_name = "test_driver",
+    target_under_test = ":test_driver_dml_manifest",
+)
+
+dml_manifest_info_test(
+    name = "dml_manifest_custom_component_name_info_test",
+    expected_component_name = "custom_config_driver",
+    target_under_test = ":test_config_driver_dml_manifest",
 )
 
 dml_outputs_info_test(
@@ -166,6 +220,7 @@ cc_driver(
     srcs = ["test_cc_driver.cc"],
     output_name = "test_driver",
     deps = [
+        ":test_config_driver_config",
         ":test_driver_dml_parser_cc",
         "//src/devices/lib/driver:driver_runtime",
     ],
@@ -174,11 +229,91 @@ cc_driver(
 driver_component(
     name = "test_cc_driver_component",
     testonly = True,
+    dml = ":test_driver_dml",
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+# Exercises `driver_component(dml = ...)` reusing `{dml}_manifest` (including
+# `component_name` and `includes`) from `dml_outputs()`.
+cc_driver(
+    name = "test_config_driver_bin",
+    testonly = True,
+    srcs = ["test_cc_driver.cc"],
+    output_name = "test_config_driver",
+    deps = [
+        ":test_config_driver_config",
+        ":test_driver_dml_parser_cc",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test_config_driver_component",
+    testonly = True,
+    dml = ":test_config_driver_dml",
+    deps = [
+        ":test_config_driver_bin",
+        ":test_config_driver_bind",
+    ],
+)
+
+# TODO(https://fxbug.dev/584335219): Remove the following redundant
+# `component_name` and `includes` cases (and turn the mismatch cases into
+# "cannot be set with `dml`" failures) once callers stop passing them.
+
+# A redundant `component_name` matching `{dml}_manifest` is tolerated, and the
+# component still reuses `{dml}_manifest`.
+driver_component(
+    name = "test_dml_redundant_component_name_component",
+    testonly = True,
     component_name = "test_driver",
     dml = ":test_driver_dml",
     deps = [
         ":test_cc_driver_bin",
         ":test_driver_bind",
+    ],
+)
+
+# Redundant `includes` (with a matching `component_name`) are tolerated by
+# compiling the generated `.cml` again with them.
+driver_component(
+    name = "test_dml_redundant_includes_component",
+    testonly = True,
+    component_name = "custom_config_driver",
+    dml = ":test_config_driver_dml",
+    includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    deps = [
+        ":test_config_driver_bin",
+        ":test_config_driver_bind",
+    ],
+)
+
+driver_component(
+    name = "bad_dml_mismatched_component_name_component",
+    testonly = True,
+    component_name = "not_test_driver",
+    dml = ":test_driver_dml",
+    tags = ["manual"],
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+# With `includes`, the component name defaults to `name` with `_` replaced by
+# `-`, as with `manifest`, which must also match `{dml}_manifest`.
+driver_component(
+    name = "bad_dml_includes_default_component_name_component",
+    testonly = True,
+    dml = ":test_config_driver_dml",
+    includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    tags = ["manual"],
+    deps = [
+        ":test_config_driver_bin",
+        ":test_config_driver_bind",
     ],
 )
 
@@ -190,7 +325,10 @@ rust_driver(
     crate_root = "test_rust_driver.rs",
     edition = "2024",
     output_name = "test_rust_driver",
-    deps = [":test_driver_dml_parser_rust"],
+    deps = [
+        ":test_config_driver_rust_config",
+        ":test_driver_dml_parser_rust",
+    ],
 )
 
 # The default component name is the target name with `_` replaced by `-`.
@@ -256,6 +394,7 @@ fx_package(
     components = [
         ":test_cc_driver_component",
         ":test_cm_label_driver_component",
+        ":test_config_driver_component",
         ":test_rust_driver",
     ],
     visibility = ["//build/bazel/rules/assembly/tests:__pkg__"],
@@ -330,6 +469,7 @@ driver_binary_info_test(
 driver_component_info_test(
     name = "cc_driver_component_info_test",
     expected_component_name = "test_driver",
+    expected_manifest_label = ":test_driver_dml_manifest",
     target_under_test = ":test_cc_driver_component",
 )
 
@@ -346,6 +486,38 @@ driver_component_info_test(
 )
 
 driver_component_info_test(
+    name = "config_driver_component_info_test",
+    expected_component_name = "custom_config_driver",
+    expected_manifest_label = ":test_config_driver_dml_manifest",
+    target_under_test = ":test_config_driver_component",
+)
+
+driver_component_info_test(
+    name = "dml_redundant_component_name_driver_component_info_test",
+    expected_component_name = "test_driver",
+    expected_manifest_label = ":test_driver_dml_manifest",
+    target_under_test = ":test_dml_redundant_component_name_component",
+)
+
+driver_component_info_test(
+    name = "dml_redundant_includes_driver_component_info_test",
+    expected_component_name = "custom_config_driver",
+    target_under_test = ":test_dml_redundant_includes_component",
+)
+
+analysis_failure_test(
+    name = "dml_mismatched_component_name_failure_test",
+    expected_message = "`component_name` \"not_test_driver\" does not match \"test_driver\", the component name of",
+    target_under_test = ":bad_dml_mismatched_component_name_component",
+)
+
+analysis_failure_test(
+    name = "dml_includes_default_component_name_failure_test",
+    expected_message = "`component_name` \"bad-dml-includes-default-component-name-component\" does not match \"custom_config_driver\", the component name of",
+    target_under_test = ":bad_dml_includes_default_component_name_component",
+)
+
+driver_component_info_test(
     name = "legacy_dfv1_driver_component_info_test",
     expected_component_name = "test_legacy_dfv1_driver",
     target_under_test = ":test_legacy_dfv1_driver_component",
@@ -355,9 +527,12 @@ driver_package_info_test(
     name = "driver_package_info_test",
     expected_package_name = "test-driver-package",
     expected_resource_dests = [
+        "driver/test_config_driver.so",
         "driver/test_driver.so",
         "driver/test_rust_driver.so",
+        "meta/bind/test_config_driver.bindbc",
         "meta/bind/test_driver.bindbc",
+        "meta/custom_config_driver.cm",
         "meta/precompiled-rust-driver.cm",
         "meta/test-rust-driver.cm",
         "meta/test_driver.cm",
@@ -386,6 +561,7 @@ cc_driver(
     srcs = ["test_cc_driver.cc"],
     tags = ["manual"],
     deps = [
+        ":test_config_driver_config",
         ":test_driver_dml_parser_cc",
         "//src/devices/bin/driver_runtime",
     ],
@@ -405,7 +581,10 @@ rust_driver(
     edition = "2024",
     link_deps = ["//src/devices/bin/driver_runtime"],
     tags = ["manual"],
-    deps = [":test_driver_dml_parser_rust"],
+    deps = [
+        ":test_config_driver_rust_config",
+        ":test_driver_dml_parser_rust",
+    ],
 )
 
 driver_assert_no_deps_failure_test(

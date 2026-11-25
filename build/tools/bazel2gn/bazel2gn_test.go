@@ -4341,7 +4341,6 @@ cc_driver(
 driver_component(
 	name = "adc",
 	dml = ":adc_dml",
-	includes = ["//sdk/lib/syslog:client.shard"],
 	deps = [
 		":adc_bind",
 		":adc_driver",
@@ -4434,6 +4433,82 @@ fuchsia_driver_component("explicit_name") {
 	deps = [
 		":rust_adc_driver",
 	]
+}`,
+		},
+		{
+			// TODO(https://fxbug.dev/584335219): Remove once
+			// `driver_component(dml = ...)` rejects `component_name`.
+			name: "Driver component with DML and redundant component_name",
+			bazel: `load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+dml_outputs(
+	name = "adc-dml",
+	dml = ":meta/adc.dml",
+	driver_name = "adc",
+)
+
+driver_component(
+	name = "adc-component",
+	component_name = "adc",
+	dml = ":adc-dml",
+	includes = ["//sdk/lib/syslog:client.shard"],
+	deps = [
+		":adc_bind",
+		":adc_driver",
+	],
+)`,
+			wantGN: `fuchsia_driver_dml("adc-dml") {
+	dml = "meta/adc.dml"
+	driver_name = "adc"
+}
+fuchsia_driver_component("adc-component") {
+	component_name = "adc"
+	dml_label = ":adc-dml"
+	deps = [
+		":adc_bind",
+		":adc_driver",
+	]
+}`,
+		},
+		{
+			name: "DML outputs with structured config and includes",
+			bazel: `load(
+	"//build/bazel/rules/components:structured_config.bzl",
+	"fuchsia_structured_config_cpp_elf_lib",
+	"fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+dml_outputs(
+	name = "platform_bus_dml",
+	component_name = "platform-bus",
+	disable_autobind = True,
+	dml = ":meta/platform-bus.dml",
+	driver_name = "platform-bus",
+	includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+)
+
+fuchsia_structured_config_rust_lib(
+	name = "platform_bus_rust_config",
+	cm_label = ":platform_bus_dml_manifest",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+	name = "platform_bus_config",
+	cm_label = ":platform_bus_dml_manifest",
+)`,
+			wantGN: `fuchsia_driver_dml("platform_bus_dml") {
+	component_name = "platform-bus"
+	disable_autobind = true
+	dml = "meta/platform-bus.dml"
+	driver_name = "platform-bus"
+}
+fuchsia_structured_config_rust_lib("platform_bus_rust_config") {
+	cm_label = ":platform_bus_dml_manifest"
+}
+fuchsia_structured_config_cpp_elf_lib("platform_bus_config") {
+	cm_label = ":platform_bus_dml_manifest"
 }`,
 		},
 		{

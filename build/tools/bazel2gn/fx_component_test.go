@@ -441,6 +441,99 @@ fuchsia_structured_config_cpp_elf_lib("cpp_config") {
 }`,
 		},
 		{
+			name: "dml_outputs referenced via _manifest by fuchsia_structured_config_cpp_elf_lib is hoisted",
+			bazel: `fuchsia_structured_config_cpp_elf_lib(
+	name = "platform_bus_config",
+	cm_label = ":platform_bus_dml_manifest",
+)
+
+dml_outputs(
+	name = "platform_bus_dml",
+	disable_autobind = True,
+	dml = ":meta/platform-bus.dml",
+	driver_name = "platform-bus",
+	includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+)`,
+			wantGN: `fuchsia_driver_dml("platform_bus_dml") {
+	disable_autobind = true
+	dml = "meta/platform-bus.dml"
+	driver_name = "platform-bus"
+}
+fuchsia_structured_config_cpp_elf_lib("platform_bus_config") {
+	cm_label = ":platform_bus_dml_manifest"
+}`,
+		},
+		{
+			name: "dml_outputs referenced via dml by driver_component, driver_bind_bytecode, and dml_parser_*_library is hoisted",
+			bazel: `driver_component(
+	name = "adc_component",
+	dml = ":adc_dml",
+	deps = [
+		":adc_bind",
+		":adc_driver",
+	],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+	name = "legacy_adc_component",
+	dml = ":adc_dml",
+	deps = [
+		":adc_bind",
+		":legacy_adc_driver",
+	],
+)
+
+driver_bind_bytecode(
+	name = "adc_bind",
+	bind_output = "adc.bindbc",
+	dml = ":adc_dml",
+)
+
+dml_parser_cc_library(
+	name = "adc_parser_cc",
+	dml = ":adc_dml",
+)
+
+dml_parser_rust_library(
+	name = "adc_parser_rust",
+	dml = ":adc_dml",
+)
+
+dml_outputs(
+	name = "adc_dml",
+	dml = ":meta/adc.dml",
+	driver_name = "adc",
+)`,
+			wantGN: `fuchsia_driver_dml("adc_dml") {
+	dml = "meta/adc.dml"
+	driver_name = "adc"
+}
+fuchsia_driver_component("adc_component") {
+	dml_label = ":adc_dml"
+	deps = [
+		":adc_bind",
+		":adc_driver",
+	]
+}
+fuchsia_driver_component("legacy_adc_component") {
+	dml_label = ":adc_dml"
+	deps = [
+		":adc_bind",
+		":legacy_adc_driver",
+	]
+}
+driver_bind_rules("adc_bind") {
+	bind_output = "adc.bindbc"
+	dml_label = ":adc_dml"
+}
+fuchsia_driver_dml_cpp_parser("adc_parser_cc") {
+	dml_label = ":adc_dml"
+}
+fuchsia_driver_dml_rust_parser("adc_parser_rust") {
+	dml_label = ":adc_dml"
+}`,
+		},
+		{
 			name: "fx_component_manifest with restricted_features",
 			bazel: `fx_component_manifest(
 	name = "manifest",

@@ -76,7 +76,6 @@ rust_driver(
 
 driver_component(
     name = "aml-saradc-component",
-    component_name = "aml-saradc",
     dml = ":aml-saradc-dml",
     deps = [
         ":aml-saradc-driver",

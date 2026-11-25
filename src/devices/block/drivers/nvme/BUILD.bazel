@@ -103,7 +103,6 @@ rust_driver(
 
 driver_component(
     name = "nvme",
-    component_name = "nvme",
     dml = ":nvme-dml",
     visibility = [
         "//bundles/drivers/pci:__pkg__",
