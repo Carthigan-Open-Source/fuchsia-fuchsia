@@ -10,9 +10,10 @@ use net_types::ip::{
     GenericOverIp, Ip, IpAddress, IpInvariant, IpVersionMarker, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr,
 };
 use netstack3_base::{
-    DynamicNetworkPartialSerializer, DynamicNetworkSerializer, MalformedFlags,
-    MaybeSegmentableTransportSerializer, NetworkPartialSerializer, NetworkSerializationContext,
-    NetworkSerializer, Options, PayloadLen, SegmentHeader,
+    DynamicMaybeSegmentableTransportSerializer, DynamicNetworkPartialSerializer,
+    DynamicNetworkSerializer, MalformedFlags, MaybeSegmentableTransportSerializer,
+    NetworkPartialSerializer, NetworkSerializationContext, NetworkSerializer, Options, PayloadLen,
+    SegmentHeader, SegmentablePayload, SegmentableTransportBuilder,
     impl_not_segmentable_transport_serializer,
 };
 use packet::{
@@ -345,21 +346,6 @@ pub trait DynamicMaybeIcmpErrorMut<I: IpExt> {
     fn dyn_icmp_error_mut(&mut self) -> Option<&mut dyn DynamicIcmpErrorMut<I>>;
 }
 
-/// A marker for transport serializers that never carry a payload that can be
-/// segmented in software (GSO).
-///
-/// Implementing this trait is an acknowledgement that packets built from the
-/// serializer can't be segmented and so must never be sent with GSO metadata
-/// attached. It is a prerequisite for [`DynamicTransportSerializer`], whose
-/// dyn-compatible API does not expose segmentation, so GSO is unsupported
-/// behind [`DynTransportSerializer`]. Serializers that *can* be segmented
-/// (e.g. TCP) must not implement it.
-///
-/// TODO(https://fxbug.dev/578576724): Support GSO behind
-/// `DynTransportSerializer` so segmentable serializers (TCP, and UDP once it
-/// supports GSO) can be dispatched dynamically; then remove this marker.
-pub trait NotSegmentableTransportSerializer {}
-
 /// A serializer that may also be a valid transport layer packet.
 pub trait TransportPacketSerializer<I: FilterIpExt>:
     NetworkSerializer
@@ -390,10 +376,6 @@ where
 /// This is dynamic-dispatch equivalent of [`TransportPacketSerializer`]. Used
 /// in conjunction with [`DynTransportSerializer`] it allows dynamic dispatch
 /// for slow-path protocols.
-///
-/// Only serializers that acknowledge they can't be segmented in software (via
-/// [`NotSegmentableTransportSerializer`]) may be used dynamically, since this
-/// API does not expose segmentation and so GSO is unsupported here.
 pub trait DynamicTransportSerializer<I: FilterIpExt>:
     DynamicNetworkSerializer
     + DynamicNetworkPartialSerializer
@@ -401,7 +383,7 @@ pub trait DynamicTransportSerializer<I: FilterIpExt>:
     + DynamicMaybeTransportPacketMut<I>
     + DynamicMaybeIcmpErrorMut<I>
     + MaybeIcmpErrorPayload<I>
-    + NotSegmentableTransportSerializer
+    + DynamicMaybeSegmentableTransportSerializer
 {
 }
 
@@ -409,17 +391,14 @@ impl<O, I> DynamicTransportSerializer<I> for O
 where
     I: FilterIpExt,
     O: TransportPacketSerializer<I>
-        + NotSegmentableTransportSerializer
         + DynamicMaybeTransportPacketMut<I>
-        + DynamicMaybeIcmpErrorMut<I>,
+        + DynamicMaybeIcmpErrorMut<I>
+        + DynamicMaybeSegmentableTransportSerializer,
 {
 }
 
 /// A concrete type around a dynamic reference to a
 /// [`DynamicTransportSerializer`].
-///
-/// This serializer is incompatible with GSO; it must not be used to construct
-/// oversized segments.
 pub struct DynTransportSerializer<'a, I: FilterIpExt>(&'a mut dyn DynamicTransportSerializer<I>);
 
 impl<'a, I: FilterIpExt> DynTransportSerializer<'a, I> {
@@ -504,11 +483,16 @@ impl<'a, I: FilterIpExt> MaybeTransportPacketMut<I> for DynTransportSerializer<'
     }
 }
 
-// Anything behind `DynTransportSerializer` has already acknowledged it can't be
-// segmented via `NotSegmentableTransportSerializer`.
-// TODO(https://fxbug.dev/578576724): Support GSO behind
-// `DynTransportSerializer`.
-impl_not_segmentable_transport_serializer!(['a, I: FilterIpExt] DynTransportSerializer<'a, I>);
+// NB: Any serializer sent with GSO metadata behind a `DynTransportSerializer`
+// must return `Some` from `DynamicMaybeSegmentableTransportSerializer`.
+impl<'a, I: FilterIpExt> MaybeSegmentableTransportSerializer for DynTransportSerializer<'a, I> {
+    type Builder = dyn SegmentableTransportBuilder + 'a;
+    type Payload = dyn SegmentablePayload + 'a;
+
+    fn try_as_segmentable(&self) -> Option<(&Self::Builder, &Self::Payload)> {
+        (*self.0).dyn_try_as_segmentable()
+    }
+}
 
 impl<T: ?Sized> MaybeTransportPacket for &T
 where
@@ -1875,6 +1859,22 @@ impl<A: IpAddress, I: FilterIpExt, Inner, O> MaybeIcmpErrorMut<I>
     }
 }
 
+impl<I: IpExt, Outer, Inner> DynamicMaybeTransportPacketMut<I>
+    for Nested<Inner, TcpSegmentBuilderWithOptions<I::Addr, Outer>>
+{
+    fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<I>> {
+        MaybeTransportPacketMut::<I>::transport_packet_mut(self).map(|x| x as _)
+    }
+}
+
+impl<A: IpAddress, I: FilterIpExt, Inner, O> DynamicMaybeIcmpErrorMut<I>
+    for Nested<Inner, TcpSegmentBuilderWithOptions<A, O>>
+{
+    fn dyn_icmp_error_mut(&mut self) -> Option<&mut dyn DynamicIcmpErrorMut<I>> {
+        MaybeIcmpErrorMut::<I>::icmp_error_mut(self).map(|x| match x {})
+    }
+}
+
 impl<I: IpExt, Inner, M: IcmpMessage<I>> MaybeTransportPacket
     for Nested<Inner, IcmpPacketBuilder<I, M>>
 {
@@ -1903,11 +1903,6 @@ impl<I: IpExt, Inner, M: IcmpMessage<I>> DynamicMaybeTransportPacketMut<I>
     fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<I>> {
         MaybeTransportPacketMut::transport_packet_mut(self).map(|x| x as _)
     }
-}
-
-impl<I: IpExt, Inner, M: IcmpMessage<I>> NotSegmentableTransportSerializer
-    for Nested<Inner, IcmpPacketBuilder<I, M>>
-{
 }
 
 impl<I: IpExt, M: IcmpMessage<I>> TransportPacketMut<I> for IcmpPacketBuilder<I, M> {
@@ -1961,11 +1956,6 @@ impl<I: IpExt, Inner> DynamicMaybeTransportPacketMut<I>
     fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<I>> {
         MaybeTransportPacketMut::transport_packet_mut(self).map(|x| x as _)
     }
-}
-
-impl<I: IpExt, Inner> NotSegmentableTransportSerializer
-    for Nested<Inner, IcmpSimpleErrorPacketBuilder<I>>
-{
 }
 
 impl<I: IpExt> TransportPacketMut<I> for IcmpSimpleErrorPacketBuilder<I> {
@@ -2370,11 +2360,6 @@ impl<M: igmp::MessageType<EmptyBuf>> DynamicMaybeTransportPacketMut<Ipv4>
     }
 }
 
-impl<M: igmp::MessageType<EmptyBuf>> NotSegmentableTransportSerializer
-    for InnerSerializer<IgmpPacketBuilder<EmptyBuf, M>, EmptyBuf>
-{
-}
-
 impl<M: igmp::MessageType<EmptyBuf>> MaybeTransportPacketMut<Ipv4>
     for InnerSerializer<IgmpPacketBuilder<EmptyBuf, M>, EmptyBuf>
 {
@@ -2421,11 +2406,6 @@ impl<I> DynamicMaybeTransportPacketMut<Ipv4>
     fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<Ipv4>> {
         self.transport_packet_mut().map(|x| match x {})
     }
-}
-
-impl<I> NotSegmentableTransportSerializer
-    for InnerSerializer<IgmpMembershipReportV3Builder<I>, EmptyBuf>
-{
 }
 
 impl<I: IpExt, II, B> MaybeIcmpErrorPayload<I>
@@ -2607,8 +2587,6 @@ impl<I: FilterIpExt, B: BufferMut> DynamicMaybeIcmpErrorMut<I> for RawIpBody<I, 
         if self.icmp_error_mut().is_some() { Some(self) } else { None }
     }
 }
-
-impl<I: IpExt, B: ParseBuffer> NotSegmentableTransportSerializer for RawIpBody<I, B> {}
 
 impl<I: IpExt, B: BufferMut + NetworkSerializer> Serializer<NetworkSerializationContext>
     for RawIpBody<I, B>
