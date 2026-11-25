@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import argparse
 import csv
 import io
 import itertools
@@ -40,6 +41,114 @@ class TempDirTestCase(unittest.TestCase):
 def WriteJsonFile(filename, json_data):
     with open(filename, "w") as fh:
         json.dump(json_data, fh)
+
+
+class FakeInfra:
+    """In-memory fake for LUCI Infra tools (bb and cas)."""
+
+    def __init__(self) -> None:
+        self.builds: Dict[str, Dict[str, Any]] = {}
+        self.cas_dirs: Dict[Tuple[str, str], Dict[str, str]] = {}
+
+    def patch_subprocess_run(self) -> Any:
+        return unittest.mock.patch.object(
+            subprocess, "run", autospec=True, side_effect=self._subprocess_run
+        )
+
+    def add_build(
+        self,
+        build_id: str,
+        perf_dataset: Dict[str, str],
+    ) -> None:
+        instance = "chromium_swarm"
+        digest = f"digest_{build_id}/82"
+        self.cas_dirs[(instance, digest)] = perf_dataset
+        self.builds[build_id] = {
+            "output": {
+                "properties": {
+                    "cas_instance": instance,
+                    "perf_dataset_digest": digest,
+                }
+            }
+        }
+
+    def _subprocess_run(
+        self, cmd: List[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        tool = os.path.basename(cmd[0])
+        if tool.startswith("bb"):
+            return self._handle_bb(cmd[1:])
+        if tool.startswith("cas"):
+            return self._handle_cas(cmd[1:])
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    def _handle_bb(self, argv: List[str]) -> subprocess.CompletedProcess[str]:
+        if not argv:
+            raise AssertionError("Missing bb subcommand")
+        subcommand = argv[0]
+        if subcommand == "auth-info":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="auth ok", stderr=""
+            )
+        if subcommand == "get":
+            return self._handle_bb_get(argv[1:])
+        raise AssertionError(f"Unexpected bb subcommand: {subcommand}")
+
+    def _handle_bb_get(
+        self, argv: List[str]
+    ) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(
+            exit_on_error=False, allow_abbrev=False
+        )
+        parser.add_argument("-json", action="store_true", required=True)
+        parser.add_argument(
+            "-fields", required=True, choices=("output.properties,steps",)
+        )
+        parser.add_argument("build_id")
+        args = parser.parse_args(argv)
+        if args.build_id.lower().startswith("b"):
+            raise AssertionError(
+                f"bb CLI rejects 'b' prefix in build ID: {args.build_id}"
+            )
+        if args.build_id not in self.builds:
+            raise AssertionError(
+                f"Build {args.build_id} not found in FakeInfra"
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps(self.builds[args.build_id]), stderr=""
+        )
+
+    def _handle_cas(self, argv: List[str]) -> subprocess.CompletedProcess[str]:
+        if not argv:
+            raise AssertionError("Missing cas subcommand")
+        subcommand = argv[0]
+        if subcommand == "download":
+            return self._handle_cas_download(argv[1:])
+        raise AssertionError(f"Unexpected cas subcommand: {subcommand}")
+
+    def _handle_cas_download(
+        self, argv: List[str]
+    ) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(
+            exit_on_error=False, allow_abbrev=False
+        )
+        parser.add_argument("-cas-instance", required=True)
+        parser.add_argument("-digest", required=True)
+        parser.add_argument("-dir", required=True)
+        args = parser.parse_args(argv)
+        key = (args.cas_instance, args.digest)
+        if key not in self.cas_dirs:
+            raise AssertionError(f"CAS dir {key} not found in FakeInfra")
+
+        os.makedirs(args.dir, exist_ok=True)
+        for rel_path, content in self.cas_dirs[key].items():
+            dest_path = os.path.join(args.dir, rel_path)
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with open(dest_path, "w") as f:
+                f.write(content)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="download ok", stderr=""
+        )
 
 
 class LocalWorkflowTest(TempDirTestCase):
@@ -197,29 +306,18 @@ class LocalWorkflowTest(TempDirTestCase):
         return files
 
     def test_download_metrics(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
+        )
+        self.enterContext(infra.patch_subprocess_run())
+
         # Use unittest.TestCase.subTest rather than third_party/parameterized
         # so these tests remain runnable directly via python3 without
         # requiring non-stdlib packages to be installed or packaged via GN.
         for build_id in ("1000", "b1000"):
-            with (
-                self.subTest(build_id=build_id),
-                unittest.mock.patch("subprocess.run") as mock_run,
-            ):
-                mock_run.side_effect = self._make_bb_cas_fake(
-                    {
-                        ("auth-info",): "auth ok",
-                        ("get", "-fields"): self._build_info(
-                            {
-                                "cas_instance": "chromium_swarm",
-                                "perf_dataset_digest": "123abc/82",
-                            }
-                        ),
-                        ("download", "-dir"): self._make_cas_download_fake(
-                            '{"metric": 1.0}'
-                        ),
-                    }
-                )
-
+            with self.subTest(build_id=build_id):
                 out_dir = self.MakeTempDir()
                 stdout = io.StringIO()
                 perfcompare.Main(
@@ -233,12 +331,6 @@ class LocalWorkflowTest(TempDirTestCase):
                 output = stdout.getvalue()
                 self.assertIn("Fetching build info for 1000 using bb", output)
                 self.assertIn("Downloading from cas to", output)
-                bb_get_cmd = [
-                    call[0][0]
-                    for call in mock_run.call_args_list
-                    if "get" in call[0][0]
-                ][0]
-                self.assertEqual(bb_get_cmd[-1], "1000")
 
     def test_normalize_build_id(self):
         self.assertEqual(local_workflow._normalize_build_id("1000"), "1000")
