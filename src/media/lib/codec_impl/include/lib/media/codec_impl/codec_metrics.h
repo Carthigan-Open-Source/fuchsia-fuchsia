@@ -13,8 +13,7 @@
 #include <unordered_map>
 
 #include "src/lib/metrics_buffer/metrics_buffer.h"
-
-#include <src/media/lib/metrics/metrics.cb.h>
+#include "src/media/lib/metrics/metrics.cb.h"
 
 // Methods of this class can be called on any thread.
 //

@@ -59,8 +59,8 @@ _CODEC_IMPL_INTERNAL_HDRS = [
 ]
 
 _CODEC_IMPL_INTERNAL_IMPLEMENTATION_DEPS = [
+    "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cc",
     "@fuchsia_sdk//pkg/memory_barriers",
-    "@fuchsia_sdk//bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cc",
 
     # Only for <ddk/debug.h>'s severity levels.
     "@fuchsia_sdk//pkg/driver_logging_cpp",

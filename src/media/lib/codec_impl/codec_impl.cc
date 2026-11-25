@@ -46,6 +46,45 @@
 
 namespace {
 
+// StreamBufferPartialSettings.sysmem_token is marked removed=NEXT in FIDL, so it is present in
+// PLATFORM builds and absent in SDK builds targeting NEXT/HEAD.
+//
+// These helpers intentionally key off whether the generated FIDL bindings have sysmem_token,
+// rather than using FUCHSIA_API_LEVEL_* preprocessor checks. The in-tree Bazel build compiles this
+// code with -ffuchsia-api-level=PLATFORM while using @fuchsia_sdk FIDL bindings generated for the
+// selected SDK API level (e.g. HEAD, which lacks sysmem_token), so the preprocessor API level
+// doesn't reliably indicate whether the field exists. In the GN build (PLATFORM bindings), the
+// field exists and legacy V1 sysmem_token support is retained.
+template <typename Settings>
+bool HasDeprecatedSysmemToken(const Settings& settings) {
+  if constexpr (requires { settings.sysmem_token(); }) {
+    return settings.sysmem_token().has_value();
+  }
+  return false;
+}
+
+template <typename Settings>
+bool HasValidDeprecatedSysmemToken(const Settings& settings) {
+  if constexpr (requires { settings.sysmem_token(); }) {
+    return settings.sysmem_token().has_value() && settings.sysmem_token()->is_valid();
+  }
+  return false;
+}
+
+template <typename Settings>
+fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> TakeDeprecatedSysmemTokenAsV2(
+    Settings& settings) {
+  if constexpr (requires { settings.sysmem_token(); }) {
+    if (settings.sysmem_token().has_value()) {
+      auto token = fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>(
+          settings.sysmem_token()->TakeChannel());
+      settings.sysmem_token().reset();
+      return token;
+    }
+  }
+  ZX_PANIC("unreachable");
+}
+
 constexpr bool kLogTimestampDelay = false;
 
 // The protocol does not permit an unbounded number of in-flight streams, as
@@ -3976,30 +4015,27 @@ void CodecImpl::SetBufferSettingsCommon(
     FailLocked("partial_settings do not have buffer constraints version ordinal");
     return;
   }
-  if ((!partial_settings->sysmem_token().has_value() ||
-       !partial_settings->sysmem_token()->is_valid()) &&
+  if (!HasValidDeprecatedSysmemToken(*partial_settings) &&
       (!partial_settings->sysmem2_token().has_value() ||
        !partial_settings->sysmem2_token()->is_valid())) {
     LogEvent(media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_ClientProtocolError);
     FailLocked("partial_settings missing valid sysmem2_token (sysmem_token also missing)");
     return;
   }
-  if (partial_settings->sysmem_token().has_value() &&
+  if (HasDeprecatedSysmemToken(*partial_settings) &&
       partial_settings->sysmem2_token().has_value()) {
     LogEvent(media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_ClientProtocolError);
     FailLocked(
         "partial_settings must have only sysmem2_token or sysmem_token, not both (prefer sysmem2_token)");
     return;
   }
-  if (partial_settings->sysmem_token().has_value() &&
+  if (HasDeprecatedSysmemToken(*partial_settings) &&
       !partial_settings->sysmem2_token().has_value()) {
     LOG(WARN,
         "client is using deprecated sysmem_token field; client should switch to sysmem2_token field");
     // Token channels served by sysmem serve both sysmem(1) and sysmem2 BufferCollectionToken on the
     // same channel.
-    partial_settings->sysmem2_token() = fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>(
-        partial_settings->sysmem_token()->TakeChannel());
-    partial_settings->sysmem_token().reset();
+    partial_settings->sysmem2_token() = TakeDeprecatedSysmemTokenAsV2(*partial_settings);
   }
 
   if (IsDynamicBuffersLocked(port)) {
@@ -4103,7 +4139,7 @@ void CodecImpl::SetBufferSettingsCommon(
   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token = port_settings_[port]->TakeToken();
   // We intentionally don't want to hand the sysmem token directly to the core
   // codec, at least for now (maybe later it'll be necessary).
-  ZX_DEBUG_ASSERT(!port_settings_[port]->partial_settings().sysmem_token().has_value());
+  ZX_DEBUG_ASSERT(!HasDeprecatedSysmemToken(port_settings_[port]->partial_settings()));
   ZX_DEBUG_ASSERT(!port_settings_[port]->partial_settings().sysmem2_token().has_value());
 
   std::optional<fuchsia_sysmem2::BufferCollectionConstraints> maybe_buffer_collection_constraints =
@@ -8568,7 +8604,7 @@ const fuchsia_media::StreamBufferPartialSettings& CodecImpl::PortSettings::parti
 }
 
 fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> CodecImpl::PortSettings::TakeToken() {
-  ZX_DEBUG_ASSERT(!partial_settings_->sysmem_token().has_value());
+  ZX_DEBUG_ASSERT(!HasDeprecatedSysmemToken(*partial_settings_));
   ZX_DEBUG_ASSERT(partial_settings_->sysmem2_token().has_value());
   auto token = std::move(*partial_settings_->sysmem2_token());
   partial_settings_->sysmem2_token().reset();
