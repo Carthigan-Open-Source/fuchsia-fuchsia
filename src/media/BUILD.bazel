@@ -15,6 +15,7 @@ test_suite(
         "//src/media/audio/audio_core/mixer:tests",
         "//src/media/audio/consumer:tests",
         "//src/media/audio/drivers/lib/audio-proto-utils:audio-proto-utils-tests",
+        "//src/media/audio/examples/effects:tests",
         "//src/media/audio/lib/analysis:tests",
         "//src/media/audio/lib/clock:tests",
         "//src/media/audio/lib/effects_loader:tests",

@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":audio_effects_example_tests"],
+    visibility = ["//src/media:__pkg__"],
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether headers should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "headers",
+    testonly = True,
+    hdrs = [
+        "delay_effect.h",
+        "effect_base.h",
+        "rechannel_effect.h",
+        "swap_effect.h",
+    ],
+    # Uses Fuchsia-only Zircon headers (<zircon/compiler.h>, <zircon/types.h>).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/media/audio/effects"],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "audio_effects_example",
+    testonly = True,
+    srcs = [
+        "delay_effect.cc",
+        "effect_base.cc",
+        "lib_audio_effects.cc",
+    ],
+    linkshared = True,
+    # Uses Fuchsia-only Zircon headers and strlcpy().
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":headers",
+        "//sdk/lib/media/audio/effects",
+        "//third_party/rapidjson",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test_bin",
+    srcs = ["test/audio_effects_example_test.cc"],
+    gn_output_name = "audio_effects_example_tests",
+    # Depends on Fuchsia-only //src/media/audio/lib/effects_loader and
+    # //src/zircon/lib/zircon.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":headers",
+        "//sdk/lib/media/audio/effects",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/audio/lib/effects_loader",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# bazel2gn does not translate fx_packaged_binary() or
+# fx_unittest_package(resources = ...); the GN test package is defined above
+# the sentinel in BUILD.gn while GN groups still reference this package.
+# @bazel2gn:skip
+fx_packaged_binary(
+    name = "audio_effects_example_packaged",
+    testonly = True,
+    binary = ":audio_effects_example",
+    binary_name = "audio_effects_example.so",
+    install_root = "lib/",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# @bazel2gn:skip
+fx_unittest_package(
+    name = "audio_effects_example_tests",
+    parallel = 4,
+    resources = [":audio_effects_example_packaged"],
+    unit_tests = [":test_bin"],
+)
