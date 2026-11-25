@@ -3,6 +3,11 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -16,4 +21,17 @@ fx_cc_binary(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/fdio",
     ],
+)
+
+fx_packaged_binary(
+    name = "lsdev_packaged_bin",
+    binary = ":lsdev",
+    binary_name = "lsdev",
+)
+
+fx_package(
+    name = "package",
+    package_name = "lsdev",
+    resources = [":lsdev_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
