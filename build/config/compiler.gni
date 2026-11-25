@@ -45,16 +45,21 @@ if (toolchain_environment == "kernel") {
   if (optimize != false) {
     # but only with the following optimize modes
     if (optimize == "size_lto" || optimize == "size_thinlto" ||
-        optimize == "minimal" ||
-        # When an uninstrumented variant is selected for user.basic, don't
-        # let the optimize override meant for instrumentation take effect.
-        ((optimize == "sanitizer" || optimize == "profile") &&
-         toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] !=
-         toolchain_variant.tags)) {
+        optimize == "minimal" || optimize == "sanitizer" ||
+        optimize == "profile") {
       _optimize = optimize
     } else {
       _optimize = "moderate"
     }
+  }
+
+  # When an uninstrumented variant is selected for user.basic or user.libc,
+  # don't let an optimize mode meant for instrumentation take effect (whether
+  # from compilation_mode or an explicit optimize override).
+  if ((_optimize == "sanitizer" || _optimize == "profile") &&
+      toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] ==
+      toolchain_variant.tags) {
+    _optimize = "moderate"
   }
 
   # Host and linux toolchains
