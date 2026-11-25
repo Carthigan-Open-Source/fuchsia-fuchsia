@@ -91,6 +91,7 @@ impl FilterCursor {
         loop {
             if this.end_msg_id.is_some_and(|end_msg_id| *this.message_id >= end_msg_id) {
                 *this.message_id = u64::MAX;
+                this.decompressed.reset();
                 return Poll::Ready(None);
             }
 
@@ -101,9 +102,11 @@ impl FilterCursor {
                     this.decompressed.load(&inner, *this.message_id);
                     (&this.decompressed.bytes[..], this.decompressed.msg_ids.start, false)
                 } else if *this.message_id < inner.active_msg_ids.end {
+                    this.decompressed.reset();
                     (&inner.active_chunk[..], inner.active_msg_ids.start, true)
                 } else {
                     // Caught up to the end of all buffered messages.
+                    this.decompressed.reset();
                     break;
                 };
 
@@ -144,6 +147,7 @@ struct DecompressedChunk {
 
 impl DecompressedChunk {
     fn reset(&mut self) {
+        self.bytes = Vec::new();
         self.msg_ids = 0..0;
     }
 
@@ -697,6 +701,7 @@ mod tests {
 
             decompressed.reset();
             assert_eq!(decompressed.msg_ids, 0..0);
+            assert_eq!(decompressed.bytes.capacity(), 0);
         }
         buffer.terminate();
     }
@@ -732,7 +737,37 @@ mod tests {
         container.push_back(make_message("m4", None, zx::BootInstant::from_nanos(5)).bytes());
 
         assert_eq!(stream.next().await.unwrap().msg().unwrap(), "m3");
+        assert!(stream.cursor.decompressed.bytes.capacity() > 0);
         assert_eq!(stream.next().await.unwrap().msg().unwrap(), "m4");
+        assert_eq!(stream.cursor.decompressed.bytes.capacity(), 0);
         assert!(poll!(stream.next()).is_pending());
+    }
+
+    #[fuchsia::test]
+    async fn snapshot_cursor_releases_decompressed_on_end_msg_id() {
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(65536),
+            Box::new(|_| {}),
+            Default::default(),
+            &Node::default(),
+        );
+        let container = buffer.new_container_buffer(Arc::new(vec!["a"].into()), test_stats());
+
+        container.push_back(make_message("m0", None, zx::BootInstant::from_nanos(1)).bytes());
+        container.push_back(make_message("m1", None, zx::BootInstant::from_nanos(2)).bytes());
+
+        // Snapshot cursor captures `end_msg_id == 2`, then concurrent writes seal the chunk so
+        // `end_msg_id <= active_msg_ids.start` when the snapshot finishes.
+        let mut stream =
+            pin!(FilterCursorStream::<LogsData>::from(buffer.cursor(StreamMode::Snapshot, vec![])));
+        buffer.inner.lock().seal_active_chunk();
+
+        assert_eq!(stream.next().await.unwrap().msg().unwrap(), "m0");
+        assert!(stream.cursor.decompressed.bytes.capacity() > 0);
+        assert_eq!(stream.next().await.unwrap().msg().unwrap(), "m1");
+        assert_eq!(stream.next().await, None);
+        assert_eq!(stream.cursor.decompressed.bytes.capacity(), 0);
+        assert!(stream.is_terminated());
+        buffer.terminate();
     }
 }
