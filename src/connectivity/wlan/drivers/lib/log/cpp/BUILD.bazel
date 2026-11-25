@@ -1,0 +1,94 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "cpp",
+    srcs = [
+        "common.cc",
+        "internal/dfv1/log_funcs.cc",
+        "internal/hexdump.cc",
+        "internal/log_instance.cc",
+        "internal/throttle_counter.cc",
+    ],
+    hdrs = [
+        "include/common/wlan/drivers/internal/hexdump.h",
+        "include/common/wlan/drivers/internal/macro_helpers.h",
+        "include/common/wlan/drivers/internal/throttle_counter.h",
+        "include/common/wlan/drivers/log.h",
+        "include/common/wlan/drivers/log_instance.h",
+        "include/dfv1/wlan/drivers/internal/log_severity.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_hlcpp",
+    ],
+    includes = [
+        "include/common",
+        "include/dfv1",
+    ],
+    public_configs = [
+        ":common_config",
+        ":dfv1_config",
+    ],
+    visibility = [
+        "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp:__pkg__",
+        "//src/connectivity/wlan/drivers/lib/fuzzing/cpp/test:__pkg__",
+        "//src/connectivity/wlan/drivers/lib/log/c:__pkg__",
+        "//src/connectivity/wlan/drivers/lib/log/cpp/test:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/stdcompat",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+# Unused by this library (and //sdk/lib/driver/compat/cpp still uses legacy
+# @fuchsia_sdk deps), but preserved in GN public_deps for parity until
+# downstream GN callers stop relying on the transitive dep.
+# TODO(https://fxbug.dev/570694755): Remove once //sdk/lib/driver/compat/cpp
+# is migrated or no longer needed transitively by GN callers.
+# @bazel2gn:raw_attribute:public_deps += [ "//sdk/lib/driver/compat/cpp" ]
+fx_cc_library(
+    name = "dfv2",
+    srcs = [
+        "common.cc",
+        "internal/dfv2/log_funcs.cc",
+        "internal/hexdump.cc",
+        "internal/log_instance.cc",
+        "internal/throttle_counter.cc",
+    ],
+    hdrs = [
+        "include/common/wlan/drivers/internal/hexdump.h",
+        "include/common/wlan/drivers/internal/macro_helpers.h",
+        "include/common/wlan/drivers/internal/throttle_counter.h",
+        "include/common/wlan/drivers/log.h",
+        "include/common/wlan/drivers/log_instance.h",
+        "include/dfv2/wlan/drivers/internal/log_severity.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_hlcpp",
+    ],
+    includes = [
+        "include/common",
+        "include/dfv2",
+    ],
+    public_configs = [
+        ":common_config",
+        ":dfv2_config",
+    ],
+    visibility = [
+        "//src/connectivity/wlan:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/stdcompat",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
