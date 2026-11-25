@@ -1,18 +1,30 @@
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
-# Use of this source code is governed by a BSD_style license that can be
+# Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "unique-id",
-    srcs = [
+    hdrs = [
         "unique-id.h",
     ],
-    visibility = ["//visibility:public"],
-    deps = [
-        "@fuchsia_sdk//fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/media/audio/drivers:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
 )

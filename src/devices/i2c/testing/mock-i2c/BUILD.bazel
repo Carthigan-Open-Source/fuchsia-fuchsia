@@ -2,22 +2,58 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "mock-i2c-headers",
+    hdrs = ["include/lib/mock-i2c/mock-i2c.h"],
+    visibility = ["//visibility:private"],
 )
 
-cc_library(
+fx_cc_library(
+    name = "mock-i2c",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":mock-i2c-headers",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library_headers(
+    name = "mock-i2c-gtest-headers",
+    hdrs = ["include/lib/mock-i2c/mock-i2c-gtest.h"],
+    visibility = ["//visibility:private"],
+)
+
+fx_cc_library(
     name = "mock-i2c-gtest",
     testonly = True,
-    hdrs = ["include/lib/mock-i2c/mock-i2c-gtest.h"],
-    strip_include_prefix = "include",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
+        ":mock-i2c-gtest-headers",
         "@com_google_googletest//:gtest",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
-        "@fuchsia_sdk//pkg/zx",
-    ],
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
 )

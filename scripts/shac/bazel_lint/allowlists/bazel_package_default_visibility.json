@@ -150,10 +150,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "sdk/lib/inspect/testing/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/camera/drivers/bus/aml_mipicsi/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -519,10 +515,6 @@
         },
         {
             "path": "src/devices/i2c/drivers/intel-i2c/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/i2c/testing/mock-i2c/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {

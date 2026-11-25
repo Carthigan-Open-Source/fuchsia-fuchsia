@@ -137,13 +137,6 @@
             ]
         },
         {
-            "path": "sdk/lib/inspect/testing/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "cpp"
-            ]
-        },
-        {
             "path": "sdk/lib/syslog/structured_backend/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [
@@ -401,13 +394,6 @@
             "bug": "https://fxbug.dev/570203009",
             "targets": [
                 "fake-i2c"
-            ]
-        },
-        {
-            "path": "src/devices/i2c/testing/mock-i2c/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "mock-i2c-gtest"
             ]
         },
         {
@@ -718,13 +704,6 @@
             "bug": "https://fxbug.dev/570203009",
             "targets": [
                 "recorder"
-            ]
-        },
-        {
-            "path": "src/media/audio/drivers/lib/unique-id/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "unique-id"
             ]
         },
         {

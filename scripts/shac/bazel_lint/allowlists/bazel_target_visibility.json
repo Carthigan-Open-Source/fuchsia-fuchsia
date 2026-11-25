@@ -959,13 +959,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/media/audio/drivers/lib/unique-id/BUILD.bazel",
-            "targets": [
-                "unique-id"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/media/lib/codec_impl/BUILD.bazel",
             "targets": [
                 "codec_impl",

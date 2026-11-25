@@ -4,24 +4,54 @@
 
 # inspect testing library
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "cpp",
+    testonly = True,
     srcs = [
         "inspect.cc",
     ],
     hdrs = [
         "inspect.h",
     ],
+    # @bazel2gn:skip
     include_prefix = "lib/inspect/testing/cpp",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
-        "@com_google_googletest//:gtest_main",
-        "@fuchsia_sdk//pkg/inspect",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//zircon/system/ulib/inspect",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/inspect",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "zxtest",
+    srcs = [
+        "zxtest/inspect.cc",
     ],
+    hdrs = [
+        "zxtest/inspect.h",
+    ],
+    # @bazel2gn:skip
+    include_prefix = "lib/inspect/testing/cpp",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zxtest",
+    ],
+    alwayslink = True,
 )
