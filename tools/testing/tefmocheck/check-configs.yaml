@@ -43,6 +43,34 @@ failure_mode_checks:
   category: "infra"
   only_on_states: ["BOT_DIED"]
 
+# For https://fxbug.dev/519274961.
+- kind: "string_in_log"
+  name: "cas_symlink_conflict"
+  string: "cas: failed to create symlink:"
+  log_types: ["swarmingOutputType"]
+  category: "system_or_test"
+  only_on_states: ["BOT_DIED"]
+
+# For https://fxbug.dev/519274961.
+- kind: "string_in_log"
+  name: "cas_download_rpc_unavailable"
+  string: "cas: failed to download files: rpc error: code = Unavailable"
+  log_types: ["swarmingOutputType"]
+  category: "infra"
+  infra_domain: "environment"
+  only_on_states: ["BOT_DIED"]
+
+# For https://fxbug.dev/519274961.
+- kind: "string_in_log"
+  name: "cas_download_timeout"
+  string: 'internal failure: timedout after \d+ seconds \(cmd=\S+/cas download'
+  is_regex: true
+  prefilter_prefix: "internal failure: timedout after "
+  log_types: ["swarmingOutputType"]
+  category: "infra"
+  infra_domain: "environment"
+  only_on_states: ["BOT_DIED"]
+
 # ==============================================================================
 # CATEGORY 2: Fuchsia OS / Target Logs (formerly fuchsiaLogChecks)
 # Checks for logs emitted by the target Fuchsia device (kernel panics, OOM, etc.).
@@ -1067,7 +1095,7 @@ failure_mode_checks:
   # Match "panic: " followed within a few lines (allowing blank, signal, or
   # interleaved lines and log prefixes) by a Go goroutine stack header so we
   # catch all Go panics without matching device or non-Go logs.
-  string: '(?m)(?:^|[^-\w\n])panic: .*\n(?:.*\n){0,8}.*goroutine \d+ \['
+  string: '(?m)(?:^|[^-\w\n])panic: .*\n(?:.*\n){0,8}.*goroutine \d+ [^\n]*\['
   is_regex: true
   prefilter_prefix: "panic: "
   log_types: ["swarmingOutputType"]
@@ -1079,7 +1107,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   name: "go_fatal_error"
   # Same as go_panic, also matching "runtime stack:" for throws on the system stack (g0).
-  string: '(?m)(?:^|[^-\w\n])fatal error: .*\n(?:.*\n){0,8}.*(?:goroutine \d+ \[|runtime stack:)'
+  string: '(?m)(?:^|[^-\w\n])fatal error: .*\n(?:.*\n){0,8}.*(?:goroutine \d+ [^\n]*\[|runtime stack:)'
   is_regex: true
   prefilter_prefix: "fatal error: "
   log_types: ["swarmingOutputType"]

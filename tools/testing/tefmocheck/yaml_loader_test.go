@@ -488,6 +488,20 @@ func TestGoCrashChecks(t *testing.T) {
 			wantFailureReason: "fatal error: runtime: out of memory",
 		},
 		{
+			name:              "Go 1.22+ gp/m/mp goroutine header fatal error",
+			log:               "fatal error: fault\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x200000 pc=0x40e670]\n\ngoroutine 62 gp=0xc0004a9880 m=11 mp=0xc000680008 [running]:\nruntime.throw({0xce010c?, 0x861456?})\n",
+			failed:            true,
+			wantName:          fatalCheckName,
+			wantFailureReason: "fatal error: fault",
+		},
+		{
+			name:              "Go 1.22+ gp/m/mp goroutine header panic",
+			log:               "panic: runtime error: index out of range [0] with length 0\n\ngoroutine 12 gp=0xc000102000 m=3 mp=0xc000050008 [running]:\nmain.main()\n",
+			failed:            true,
+			wantName:          panicCheckName,
+			wantFailureReason: "panic: runtime error: index out of range [0] with length 0",
+		},
+		{
 			name: "per-test panic attributes tag to running test",
 			log:  "panic: slice bounds out of range\n\ngoroutine 3 [running]:\n",
 			perTest: []TestLog{
@@ -763,6 +777,91 @@ func TestSerialSocketBrokenPipeCheck(t *testing.T) {
 			}
 			if len(got) != 1 || got[0].Name != tc.wantName {
 				t.Errorf("RunChecks() = %+v, want single check %q", got, tc.wantName)
+			}
+		})
+	}
+}
+
+func TestCasDownloadChecks(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %s", err)
+	}
+
+	tests := []struct {
+		name         string
+		log          string
+		state        string
+		wantName     string
+		wantCategory runtests.FailureCategory
+		wantDomain   runtests.InfraDomain
+	}{
+		{
+			name:         "cas_symlink_conflict matches on BOT_DIED",
+			log:          "cas: failed to create symlink: symlink ../../../../../../tools /b/s/w/ir/out/not-default/gen/build/bazel/workspace/tools: file exists\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
+			wantCategory: runtests.CategorySystemOrTest,
+		},
+		{
+			name:         "cas_download_rpc_unavailable matches on BOT_DIED",
+			log:          "cas: failed to download files: rpc error: code = Unavailable desc = connection reset by peer\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_download_rpc_unavailable",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_download_timeout matches on BOT_DIED",
+			log:          "8948 2026-11-18 19:00:00.000 E: internal failure: timedout after 3000 seconds (cmd=/b/s/w/cczdnhum_6/cas download -digest abc/123)\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_download_timeout",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:     "cas checks do not match on COMPLETED",
+			log:      "cas: failed to create symlink: file exists\ncas: failed to download files: rpc error: code = Unavailable\ninternal failure: timedout after 3000 seconds (cmd=/b/s/w/cas download)\n",
+			state:    "COMPLETED",
+			wantName: "",
+		},
+		{
+			name:     "cas_download_timeout does not match non-cas command on BOT_DIED",
+			log:      "8948 2026-11-18 19:00:00.000 E: internal failure: timedout after 3000 seconds (cmd=/b/s/w/cipd ensure -root /b/s/w/ir)\n",
+			state:    "BOT_DIED",
+			wantName: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			to := TestingOutputs{
+				SwarmingOutput: []byte(tc.log),
+				SwarmingSummary: &SwarmingTaskSummary{
+					Results: &SwarmingRpcsTaskResult{
+						State:   tc.state,
+						Failure: true,
+					},
+				},
+			}
+			got, fm, err := RunChecks(checks, &to, "")
+			if err != nil {
+				t.Fatalf("RunChecks failed: %s", err)
+			}
+			if tc.wantName == "" {
+				if len(got) != 0 {
+					t.Errorf("RunChecks returned %d results, want 0: %+v", len(got), got)
+				}
+				return
+			}
+			if len(got) == 0 || got[0].Name != tc.wantName {
+				t.Fatalf("RunChecks = %+v, want first check %q", got, tc.wantName)
+			}
+			if fm.Category != tc.wantCategory {
+				t.Errorf("failure_mode.Category = %q, want %q", fm.Category, tc.wantCategory)
+			}
+			if tc.wantDomain != "" && (fm.Infra == nil || fm.Infra.Domain != tc.wantDomain) {
+				t.Errorf("failure_mode.Infra = %+v, want Domain=%q", fm.Infra, tc.wantDomain)
 			}
 		})
 	}
