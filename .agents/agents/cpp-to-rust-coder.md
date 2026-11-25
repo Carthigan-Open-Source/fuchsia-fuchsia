@@ -56,7 +56,8 @@ When tasked with implementing or updating a port:
        (`.cc` and `.h`) documenting behavior in the corresponding `.rs` functions during
        implementation, updating identifiers that have changed names so comments make sense with the
        Rust code. Convert C++ declaration comments above functions, types, fields, and constants
-       (including `pub(crate)` and private items) to `///` doc comments. Automated linters cannot
+       (including `pub(crate)` and private items) to `///` doc comments (except plain `// Safety
+       invariant:` comments placed below any `///` docs on private fields). Automated linters cannot
        detect missing inline comments or plain `//` comments above non-`pub` items; conduct a
        side-by-side audit of C++ source and header files (`.cc` and `.h`) against the
        corresponding `.rs` files.
@@ -66,8 +67,13 @@ When tasked with implementing or updating a port:
        `core::hint::spin_loop()`, and preserve cache-line alignment and padding on cross-CPU data
        structures to avoid false sharing.
      - Preemption disabling via `AutoPreemptDisabler` matching C++ `AutoPreemptDisabler`.
-     - Explicit `# Safety` docs on `unsafe fn` and `// SAFETY:` explanations on every `unsafe`
-       block.
+     - Explicit, complete `# Safety` docs on `unsafe fn`/`unsafe trait` (including temporal scope,
+       single allocation, no wraparound, and initialized padding bytes for `&[u8]` views, updating
+       every call site across the tree when `# Safety` is tightened) and `// SAFETY:` proofs on
+       every `unsafe` block/`unsafe impl` (citing `#[repr(transparent)]`/`#[repr(C)]` or
+       std/Reference layout guarantees rather than size/align alone, covering all fields, `Drop`,
+       and `Default` on `Send`/`Sync`, proving external `LazyInit::init` serialization, and backing
+       safe validation helpers with release checks or `/// # Safety-usable invariant`).
      - Preserve write provenance on mutable raw pointers (`*mut T`) by deriving them from `&mut T`,
        `UnsafeCell::get()`, `addr_of_mut!`, or existing `*mut T` pointers rather than casting from
        shared references (`&T as *const T as *mut T`).
