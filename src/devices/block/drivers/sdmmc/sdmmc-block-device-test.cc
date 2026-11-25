@@ -7,6 +7,8 @@
 #include <endian.h>
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.block.volume/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.inlineencryption/cpp/driver/wire.h>
+#include <fidl/fuchsia.hardware.inlineencryption/cpp/wire.h>
 #include <fidl/fuchsia.hardware.power/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.sdmmc/cpp/fidl.h>
 #include <fidl/fuchsia.power.broker/cpp/fidl.h>
@@ -32,11 +34,15 @@
 #include <lib/fzl/vmo-mapper.h>
 #include <lib/inspect/testing/cpp/zxtest/inspect.h>
 #include <lib/sdmmc/hw.h>
+#include <lib/sync/cpp/completion.h>
 #include <zircon/errors.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <set>
+#include <vector>
 
 #include <fbl/algorithm.h>
 #include <fbl/unique_fd.h>
@@ -172,12 +178,198 @@ class FakePowerBroker {
   std::vector<fidl::ServerBindingRef<fuchsia_power_broker::ElementControl>> servers_;
 };
 
+class FakeInlineEncryptionServer {
+ public:
+  void Configure(uint8_t max_slots, bool evict_key_slot_supported) {
+    max_slots_ = max_slots;
+    evict_key_slot_supported_ = evict_key_slot_supported;
+    program_key_slot_status_ = ZX_OK;
+    derive_raw_secret_status_ = ZX_OK;
+    fail_evict_slot_.reset();
+    fail_evict_status_ = ZX_OK;
+    total_connections_ = 0;
+    closed_connections_ = 0;
+    occupied_slots_.clear();
+    evicted_slots_.clear();
+    occupied_slot_count_.store(0, std::memory_order_relaxed);
+    evicted_count_.store(0, std::memory_order_relaxed);
+    on_connection_closed_ = {};
+    connections_.clear();
+  }
+
+  void set_program_key_slot_status(zx_status_t status) { program_key_slot_status_ = status; }
+  void set_derive_raw_secret_status(zx_status_t status) { derive_raw_secret_status_ = status; }
+  void set_fail_evict_slot(uint8_t slot, zx_status_t status) {
+    fail_evict_slot_ = slot;
+    fail_evict_status_ = status;
+  }
+
+  void SetOnConnectionClosed(fit::callback<void()> callback) {
+    on_connection_closed_ = std::move(callback);
+  }
+
+  void BindConnection(fdf::ServerEnd<fuchsia_hardware_inlineencryption::DriverDevice> server_end) {
+    total_connections_++;
+    connections_.emplace_back(std::make_unique<Connection>(*this, std::move(server_end)));
+  }
+
+  size_t total_connections() const { return total_connections_; }
+  size_t active_connection_count() const { return connections_.size(); }
+  size_t closed_connections() const { return closed_connections_; }
+  size_t occupied_slot_count() const {
+    return occupied_slot_count_.load(std::memory_order_acquire);
+  }
+  size_t evicted_slot_count() const { return evicted_count_.load(std::memory_order_acquire); }
+  bool is_slot_occupied(uint8_t slot) const { return occupied_slots_.contains(slot); }
+  const std::vector<uint8_t>& evicted_slots() const { return evicted_slots_; }
+
+ private:
+  class Connection : public fdf::WireServer<fuchsia_hardware_inlineencryption::DriverDevice> {
+   public:
+    Connection(FakeInlineEncryptionServer& parent,
+               fdf::ServerEnd<fuchsia_hardware_inlineencryption::DriverDevice> server_end)
+        : parent_(parent),
+          binding_(fdf::Dispatcher::GetCurrent()->get(), std::move(server_end), this,
+                   std::mem_fn(&Connection::OnFidlClosed)) {}
+
+    void GetProperties(fdf::Arena& arena, GetPropertiesCompleter::Sync& completer) override {
+      completer.buffer(arena).Reply(
+          fuchsia_hardware_inlineencryption::wire::ControllerProperties::Builder(arena).Build());
+    }
+
+    void ProgramKeySlot(ProgramKeySlotRequestView request, fdf::Arena& arena,
+                        ProgramKeySlotCompleter::Sync& completer) override {
+      if (parent_.program_key_slot_status_ != ZX_OK) {
+        completer.buffer(arena).ReplyError(parent_.program_key_slot_status_);
+        return;
+      }
+      for (uint8_t slot = 0; slot < parent_.max_slots_; ++slot) {
+        if (!parent_.occupied_slots_.contains(slot)) {
+          parent_.occupied_slots_.insert(slot);
+          parent_.occupied_slot_count_.store(parent_.occupied_slots_.size(),
+                                             std::memory_order_release);
+          used_slots_.insert(slot);
+          completer.buffer(arena).ReplySuccess(slot);
+          return;
+        }
+      }
+      completer.buffer(arena).ReplyError(ZX_ERR_NO_RESOURCES);
+    }
+
+    void DeriveRawSecret(DeriveRawSecretRequestView request, fdf::Arena& arena,
+                         DeriveRawSecretCompleter::Sync& completer) override {
+      if (parent_.derive_raw_secret_status_ != ZX_OK) {
+        completer.buffer(arena).ReplyError(parent_.derive_raw_secret_status_);
+        return;
+      }
+      std::vector<uint8_t> secret(request->wrapped_key.size());
+      for (size_t i = 0; i < request->wrapped_key.size(); ++i) {
+        secret[i] = static_cast<uint8_t>(request->wrapped_key[i] ^ 0x5a);
+      }
+      completer.buffer(arena).ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(secret));
+    }
+
+    void EvictKeySlot(EvictKeySlotRequestView request, fdf::Arena& arena,
+                      EvictKeySlotCompleter::Sync& completer) override {
+      if (!parent_.evict_key_slot_supported_) {
+        completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
+        return;
+      }
+      if (parent_.fail_evict_slot_.has_value() && *parent_.fail_evict_slot_ == request->slot) {
+        completer.buffer(arena).ReplyError(parent_.fail_evict_status_);
+        return;
+      }
+      if (used_slots_.erase(request->slot) == 0) {
+        completer.buffer(arena).ReplyError(ZX_ERR_INVALID_ARGS);
+        return;
+      }
+      ZX_ASSERT(parent_.occupied_slots_.erase(request->slot) == 1);
+      parent_.occupied_slot_count_.store(parent_.occupied_slots_.size(), std::memory_order_release);
+      parent_.evicted_slots_.push_back(request->slot);
+      parent_.evicted_count_.store(parent_.evicted_slots_.size(), std::memory_order_release);
+      completer.buffer(arena).ReplySuccess();
+    }
+
+    void RestoreKeys(fdf::Arena& arena, RestoreKeysCompleter::Sync& completer) override {
+      completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
+    }
+
+    const std::set<uint8_t>& used_slots() const { return used_slots_; }
+
+   private:
+    void OnFidlClosed(fidl::UnbindInfo) { parent_.OnConnectionClosed(this); }
+
+    FakeInlineEncryptionServer& parent_;
+    std::set<uint8_t> used_slots_;
+    fdf::ServerBinding<fuchsia_hardware_inlineencryption::DriverDevice> binding_;
+  };
+
+  void OnConnectionClosed(Connection* connection) {
+    if (!evict_key_slot_supported_) {
+      for (uint8_t slot : connection->used_slots()) {
+        occupied_slots_.erase(slot);
+      }
+      occupied_slot_count_.store(occupied_slots_.size(), std::memory_order_release);
+    }
+    closed_connections_++;
+    std::erase_if(connections_,
+                  [connection](const auto& entry) { return entry.get() == connection; });
+    if (auto cb = std::move(on_connection_closed_)) {
+      cb();
+    }
+  }
+
+  uint8_t max_slots_ = 4;
+  bool evict_key_slot_supported_ = false;
+  zx_status_t program_key_slot_status_ = ZX_OK;
+  zx_status_t derive_raw_secret_status_ = ZX_OK;
+  std::optional<uint8_t> fail_evict_slot_;
+  zx_status_t fail_evict_status_ = ZX_OK;
+  size_t total_connections_ = 0;
+  size_t closed_connections_ = 0;
+  std::set<uint8_t> occupied_slots_;
+  std::vector<uint8_t> evicted_slots_;
+  std::atomic<size_t> occupied_slot_count_{0};
+  std::atomic<size_t> evicted_count_{0};
+  fit::callback<void()> on_connection_closed_;
+  std::vector<std::unique_ptr<Connection>> connections_;
+};
+
 class TestEnvironment : public fdf_testing::Environment {
  public:
+  enum class InlineCryptoMode {
+    kNone,
+    kServiceWithoutMember,
+    kEnabled,
+  };
+
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     if (metadata_.has_value()) {
       zx::result result = metadata_server.Serve(
           to_driver_vfs, fdf::Dispatcher::GetCurrent()->async_dispatcher(), metadata_.value());
+      if (result.is_error()) {
+        return result.take_error();
+      }
+    }
+
+    if (inline_crypto_mode_ == InlineCryptoMode::kServiceWithoutMember) {
+      fuchsia_hardware_sdmmc::SdmmcService::InstanceHandler handler({
+          .sdmmc = [](fdf::ServerEnd<fuchsia_hardware_sdmmc::Sdmmc>) {},
+      });
+      zx::result result =
+          to_driver_vfs.AddService<fuchsia_hardware_sdmmc::SdmmcService>(std::move(handler));
+      if (result.is_error()) {
+        return result.take_error();
+      }
+    } else if (inline_crypto_mode_ == InlineCryptoMode::kEnabled) {
+      fuchsia_hardware_sdmmc::SdmmcService::InstanceHandler handler({
+          .inline_crypto =
+              [this](fdf::ServerEnd<fuchsia_hardware_inlineencryption::DriverDevice> server_end) {
+                inline_encryption_server.BindConnection(std::move(server_end));
+              },
+      });
+      zx::result result =
+          to_driver_vfs.AddService<fuchsia_hardware_sdmmc::SdmmcService>(std::move(handler));
       if (result.is_error()) {
         return result.take_error();
       }
@@ -217,12 +409,23 @@ class TestEnvironment : public fdf_testing::Environment {
     }};
   }
 
+  void ConfigureInlineEncryption(uint8_t max_slots, bool evict_key_slot_supported) {
+    inline_crypto_mode_ = InlineCryptoMode::kEnabled;
+    inline_encryption_server.Configure(max_slots, evict_key_slot_supported);
+  }
+
+  void ConfigureSdmmcServiceWithoutInlineEncryption() {
+    inline_crypto_mode_ = InlineCryptoMode::kServiceWithoutMember;
+  }
+
   fdf_metadata::MetadataServer<fuchsia_hardware_sdmmc::SdmmcMetadata> metadata_server;
   FakePowerBroker power_broker;
   FakeCpuElementManager cpu_element_manager;
+  FakeInlineEncryptionServer inline_encryption_server;
 
  private:
   std::optional<fuchsia_hardware_sdmmc::SdmmcMetadata> metadata_;
+  InlineCryptoMode inline_crypto_mode_ = InlineCryptoMode::kNone;
 };
 
 class TestConfig final {
@@ -463,6 +666,8 @@ class SdmmcBlockDeviceTest : public zxtest::TestWithParam<bool> {
       EXPECT_EQ(data[i], 0xffff'ffff);
     }
   }
+
+  void RunInlineEncryptionTeardownWithActiveEncryptedIoTest(bool evict_key_slot_supported);
 
   FakeSdmmcDevice& sdmmc_ = TestSdmmcRootDevice::sdmmc_;
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
@@ -3723,6 +3928,809 @@ TEST_P(SdmmcBlockDeviceTest, DisableCqhciDiscardsTaskQueue) {
 
   EXPECT_FALSE(in_data_state);
   EXPECT_TRUE(task_queue_discarded);
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionNotExposedWhenUnsupported) {
+  ASSERT_OK(StartDriverForMmc());
+  EXPECT_FALSE(block_device_->SupportsInlineEncryption());
+
+  uint8_t key[] = {1, 2, 3, 4};
+  for (const char* partition : {"user", "boot1", "boot2"}) {
+    zx::result client_end =
+        driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>(partition);
+    ASSERT_OK(client_end);
+    fidl::WireSyncClient client(std::move(*client_end));
+    auto result = client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(key));
+    EXPECT_EQ(result.status(), ZX_ERR_PEER_CLOSED, "partition=%s", partition);
+  }
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionNotExposedWhenServiceMemberAbsent) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.ConfigureSdmmcServiceWithoutInlineEncryption(); });
+  ASSERT_OK(StartDriverForMmc());
+  EXPECT_FALSE(block_device_->SupportsInlineEncryption());
+
+  uint8_t key[] = {1, 2, 3, 4};
+  for (const char* partition : {"user", "boot1", "boot2"}) {
+    zx::result client_end =
+        driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>(partition);
+    ASSERT_OK(client_end);
+    fidl::WireSyncClient client(std::move(*client_end));
+    auto result = client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(key));
+    EXPECT_EQ(result.status(), ZX_ERR_PEER_CLOSED, "partition=%s", partition);
+  }
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionOnlyExposedOnUserPartition) {
+  if (!GetParam()) {
+    // Inline encryption is only supported over FIDL SDMMC.
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/4, /*evict_key_slot_supported=*/false);
+  });
+  ASSERT_OK(StartDriverForMmc());
+  EXPECT_TRUE(block_device_->SupportsInlineEncryption());
+
+  uint8_t wrapped_key[] = {0x10, 0x20, 0x30, 0x40};
+
+  // Boot partitions must not expose inline_encryption or trigger upstream connections.
+  for (const char* partition : {"boot1", "boot2"}) {
+    zx::result client_end =
+        driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>(partition);
+    ASSERT_OK(client_end);
+    fidl::WireSyncClient client(std::move(*client_end));
+
+    auto derive_result =
+        client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(wrapped_key));
+    EXPECT_EQ(derive_result.status(), ZX_ERR_PEER_CLOSED, "partition=%s", partition);
+
+    auto program_result =
+        client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    EXPECT_EQ(program_result.status(), ZX_ERR_PEER_CLOSED, "partition=%s", partition);
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.total_connections(), 0u);
+  });
+
+  // The user data partition exposes working inline_encryption.
+  zx::result user_client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(user_client_end);
+  fidl::WireSyncClient user_client(std::move(*user_client_end));
+
+  auto derive_result =
+      user_client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(wrapped_key));
+  ASSERT_OK(derive_result.status());
+  ASSERT_TRUE(derive_result->is_ok());
+  const auto& secret = derive_result->value()->secret;
+  ASSERT_EQ(secret.size(), sizeof(wrapped_key));
+  for (size_t i = 0; i < sizeof(wrapped_key); ++i) {
+    EXPECT_EQ(secret[i], static_cast<uint8_t>(wrapped_key[i] ^ 0x5a));
+  }
+
+  auto program_result =
+      user_client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(program_result.status());
+  ASSERT_TRUE(program_result->is_ok());
+  zx::eventpair key_token = std::move(program_result->value()->key_token);
+  ASSERT_TRUE(key_token.is_valid());
+
+  zx::eventpair boot_token_copy;
+  ASSERT_OK(key_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &boot_token_copy));
+
+  driver_test_.runtime().PerformBlockingWork([&] {
+    auto user_block = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(user_block);
+    zx::result slot = user_block->RegisterKey(std::move(key_token));
+    ASSERT_OK(slot);
+    EXPECT_EQ(*slot, 0u);
+
+    auto boot1_block = GetRemoteBlockDeviceForBlockServer("boot1");
+    ASSERT_OK(boot1_block);
+    zx::result boot_slot = boot1_block->RegisterKey(std::move(boot_token_copy));
+    EXPECT_EQ(boot_slot.status_value(), ZX_ERR_ACCESS_DENIED);
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.total_connections(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 1u);
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionEvictsSlotsOnCloseViaUpstreamTeardown) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/false);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client1_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client1_end);
+  fidl::WireSyncClient client1(std::move(*client1_end));
+
+  zx::result client2_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client2_end);
+  fidl::WireSyncClient client2(std::move(*client2_end));
+
+  uint8_t wrapped_key[] = {0xaa, 0xbb, 0xcc, 0xdd};
+
+  // Exhaust the 2-slot key table via client1.
+  for (int i = 0; i < 2; ++i) {
+    auto result = client1->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  // Client2 sees ZX_ERR_NO_RESOURCES while client1 holds both slots.
+  {
+    auto result = client2->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_NO_RESOURCES);
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.total_connections(), 2u);
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 2u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 2u);
+  });
+
+  // Closing client1 must close its dedicated upstream DriverDevice connection, allowing the
+  // upstream controller to evict client1's slots while keeping client2 active.
+  libsync::Completion client1_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { client1_closed.Signal(); });
+  });
+  client1 = {};
+  client1_closed.Wait();
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+  });
+
+  // Client2 can now allocate both slots.
+  for (int i = 0; i < 2; ++i) {
+    auto result = client2->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  libsync::Completion client2_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { client2_closed.Signal(); });
+  });
+  client2 = {};
+  client2_closed.Wait();
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 0u);
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 2u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionEvictsSlotsOnCloseViaEvictKeySlot) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/true);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client1_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client1_end);
+  fidl::WireSyncClient client1(std::move(*client1_end));
+
+  zx::result client2_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client2_end);
+  fidl::WireSyncClient client2(std::move(*client2_end));
+
+  uint8_t wrapped_key[] = {0x11, 0x22, 0x33, 0x44};
+
+  // Client1 gets slot 0, client2 gets slot 1.
+  {
+    auto result = client1->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+  {
+    auto result = client2->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+  {
+    auto result = client2->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_NO_RESOURCES);
+  }
+
+  // Closing client1 must explicitly call EvictKeySlot only for slot 0, leaving client2's slot 1
+  // untouched.
+  libsync::Completion client1_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { client1_closed.Signal(); });
+  });
+  client1 = {};
+  client1_closed.Wait();
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 1u);
+    EXPECT_FALSE(env.inline_encryption_server.is_slot_occupied(0));
+    EXPECT_TRUE(env.inline_encryption_server.is_slot_occupied(1));
+    ASSERT_EQ(env.inline_encryption_server.evicted_slots().size(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.evicted_slots()[0], 0u);
+  });
+
+  // Client2 can now reclaim slot 0.
+  {
+    auto result = client2->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  // Closing client2 must evict both slots programmed on client2 (slots 0 and 1).
+  libsync::Completion client2_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { client2_closed.Signal(); });
+  });
+  client2 = {};
+  client2_closed.Wait();
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 0u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+    const auto& evicted = env.inline_encryption_server.evicted_slots();
+    ASSERT_EQ(evicted.size(), 3u);
+    EXPECT_EQ((std::set<uint8_t>{evicted[1], evicted[2]}), (std::set<uint8_t>{0u, 1u}));
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionErrorsDoNotRecordSlots) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/true);
+    env.inline_encryption_server.set_program_key_slot_status(ZX_ERR_INVALID_ARGS);
+    env.inline_encryption_server.set_derive_raw_secret_status(ZX_ERR_TIMED_OUT);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client_end);
+  fidl::WireSyncClient client(std::move(*client_end));
+
+  uint8_t wrapped_key[] = {0x01, 0x02};
+  {
+    auto result = client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+  {
+    auto result = client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(wrapped_key));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_TIMED_OUT);
+  }
+
+  libsync::Completion closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { closed.Signal(); });
+  });
+  client = {};
+  closed.Wait();
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    EXPECT_TRUE(env.inline_encryption_server.evicted_slots().empty());
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionTeardownWithActiveClient) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/false);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client_end);
+  fidl::WireSyncClient client(std::move(*client_end));
+
+  uint8_t wrapped_key[] = {0xde, 0xad, 0xbe, 0xef};
+  auto program_result =
+      client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(program_result.status());
+  ASSERT_TRUE(program_result->is_ok());
+
+  libsync::Completion upstream_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { upstream_closed.Signal(); });
+  });
+
+  // Stop the driver while the client connection is still open.
+  EXPECT_OK(driver_test_.StopDriver());
+  dut_ = nullptr;
+
+  upstream_closed.Wait();
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 0u);
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+  });
+
+  auto result = client->DeriveRawSecret(fidl::VectorView<uint8_t>::FromExternal(wrapped_key));
+  EXPECT_EQ(result.status(), ZX_ERR_PEER_CLOSED);
+}
+
+void SdmmcBlockDeviceTest::RunInlineEncryptionTeardownWithActiveEncryptedIoTest(
+    bool evict_key_slot_supported) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, evict_key_slot_supported);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client_end);
+  fidl::WireSyncClient ice_client(std::move(*client_end));
+
+  uint8_t wrapped_key[] = {0xca, 0xfe, 0xba, 0xbe};
+  auto program_result =
+      ice_client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(program_result.status());
+  ASSERT_TRUE(program_result->is_ok());
+  zx::eventpair key_token = std::move(program_result->value()->key_token);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(FakeSdmmcDevice::kBlockSize, 0, &vmo));
+
+  std::unique_ptr<block_client::RemoteBlockDevice> block_client;
+  vmoid_t vmoid = BLOCK_VMOID_INVALID;
+  uint8_t registered_slot = 0;
+  storage::Vmoid owned_vmoid;
+  driver_test_.runtime().PerformBlockingWork([&] {
+    zx::result remote = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(remote);
+    block_client = std::move(*remote);
+    ASSERT_OK(block_client->BlockAttachVmo(vmo, &owned_vmoid));
+    vmoid = owned_vmoid.TakeId();
+    zx::result slot = block_client->RegisterKey(std::move(key_token));
+    ASSERT_OK(slot);
+    registered_slot = *slot;
+  });
+
+  libsync::Completion io_in_flight;
+  libsync::Completion begin_stop_completed;
+  std::atomic<size_t> occupied_slots_during_io{0};
+  std::atomic<size_t> evicted_slots_during_io{0};
+  FakeInlineEncryptionServer* server_ptr = nullptr;
+  driver_test_.RunInEnvironmentTypeContext(
+      [&](TestEnvironment& env) { server_ptr = &env.inline_encryption_server; });
+  driver_test_.RunInDriverContext([&](TestSdmmcRootDevice&) {
+    block_device_->SetOnBeginStopInlineEncryptionForTesting([&] { begin_stop_completed.Signal(); });
+  });
+
+  sdmmc_.set_command_callback(SDMMC_READ_MULTIPLE_BLOCK, [&](const sdmmc_req_t&) {
+    io_in_flight.Signal();
+    begin_stop_completed.Wait();
+    occupied_slots_during_io.store(server_ptr->occupied_slot_count(), std::memory_order_relaxed);
+    evicted_slots_during_io.store(server_ptr->evicted_slot_count(), std::memory_order_relaxed);
+  });
+
+  zx_status_t io_status = ZX_ERR_INTERNAL;
+  std::thread io_thread([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_READ, .flags = BLOCK_IO_FLAG_INLINE_ENCRYPTION_ENABLED},
+        .vmoid = vmoid,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+        .dun = 0,
+        .slot = registered_slot,
+    };
+    io_status = block_client->FifoTransaction(&req, 1);
+  });
+
+  io_in_flight.Wait();
+
+  libsync::Completion upstream_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { upstream_closed.Signal(); });
+  });
+
+  EXPECT_OK(driver_test_.StopDriver());
+  dut_ = nullptr;
+  io_thread.join();
+
+  EXPECT_OK(io_status);
+  EXPECT_EQ(occupied_slots_during_io.load(std::memory_order_relaxed), 1u);
+  EXPECT_EQ(evicted_slots_during_io.load(std::memory_order_relaxed), 0u);
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(ice_client.client_end().channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                                       &observed));
+
+  upstream_closed.Wait();
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 0u);
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+    if (evict_key_slot_supported) {
+      ASSERT_EQ(env.inline_encryption_server.evicted_slots().size(), 1u);
+      EXPECT_EQ(env.inline_encryption_server.evicted_slots()[0], 0u);
+    }
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionTeardownWithActiveEncryptedIo) {
+  RunInlineEncryptionTeardownWithActiveEncryptedIoTest(/*evict_key_slot_supported=*/false);
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionTeardownWithActiveEncryptedIoEvictsSlot) {
+  RunInlineEncryptionTeardownWithActiveEncryptedIoTest(/*evict_key_slot_supported=*/true);
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionProgramKeyRollsBackOnRegisterFailure) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/true);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client_end);
+  fidl::WireSyncClient client(std::move(*client_end));
+
+  libsync::Completion block_server_stopped;
+  driver_test_.RunInDriverContext([&](TestSdmmcRootDevice&) {
+    block_device_->child_partition_devices()[0]->StopBlockServer(
+        [&] { block_server_stopped.Signal(); });
+  });
+  block_server_stopped.Wait();
+
+  uint8_t wrapped_key[] = {0x01, 0x02, 0x03, 0x04};
+  auto result = client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_error());
+  EXPECT_EQ(result->error_value(), ZX_ERR_BAD_STATE);
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+    ASSERT_EQ(env.inline_encryption_server.evicted_slots().size(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.evicted_slots()[0], 0u);
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionEvictsRemainingSlotsOnPartialEvictError) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/true);
+    env.inline_encryption_server.set_fail_evict_slot(0, ZX_ERR_IO);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client_end);
+  fidl::WireSyncClient client(std::move(*client_end));
+
+  uint8_t wrapped_key[] = {0x55, 0x66, 0x77, 0x88};
+  for (int i = 0; i < 2; ++i) {
+    auto result = client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  libsync::Completion closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { closed.Signal(); });
+  });
+  client = {};
+  closed.Wait();
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    EXPECT_TRUE(env.inline_encryption_server.is_slot_occupied(0));
+    EXPECT_FALSE(env.inline_encryption_server.is_slot_occupied(1));
+    ASSERT_EQ(env.inline_encryption_server.evicted_slots().size(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.evicted_slots()[0], 1u);
+  });
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionCloseRevokesOpenBlockSessionAndWaitsForInFlightIo) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/1, /*evict_key_slot_supported=*/true);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client1_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client1_end);
+  fidl::WireSyncClient ice_client1(std::move(*client1_end));
+
+  uint8_t wrapped_key[] = {0xde, 0xad, 0xbe, 0xef};
+  auto program1_result =
+      ice_client1->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(program1_result.status());
+  ASSERT_TRUE(program1_result->is_ok());
+  zx::eventpair key_token1 = std::move(program1_result->value()->key_token);
+  zx::eventpair key_token1_dup;
+  ASSERT_OK(key_token1.duplicate(ZX_RIGHT_SAME_RIGHTS, &key_token1_dup));
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(FakeSdmmcDevice::kBlockSize, 0, &vmo));
+
+  std::unique_ptr<block_client::RemoteBlockDevice> block_client1;
+  std::unique_ptr<block_client::RemoteBlockDevice> block_client2;
+  vmoid_t vmoid1 = BLOCK_VMOID_INVALID;
+  uint8_t registered_slot1 = 0;
+  storage::Vmoid owned_vmoid1;
+  driver_test_.runtime().PerformBlockingWork([&] {
+    zx::result remote1 = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(remote1);
+    block_client1 = std::move(*remote1);
+    ASSERT_OK(block_client1->BlockAttachVmo(vmo, &owned_vmoid1));
+    vmoid1 = owned_vmoid1.TakeId();
+    zx::result slot = block_client1->RegisterKey(std::move(key_token1));
+    ASSERT_OK(slot);
+    registered_slot1 = *slot;
+
+    zx::result remote2 = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(remote2);
+    block_client2 = std::move(*remote2);
+  });
+
+  libsync::Completion io_in_flight;
+  libsync::Completion allow_io_finish;
+  sdmmc_.set_command_callback(SDMMC_READ_MULTIPLE_BLOCK, [&](const sdmmc_req_t&) {
+    io_in_flight.Signal();
+    allow_io_finish.Wait();
+  });
+
+  zx_status_t io_status = ZX_ERR_INTERNAL;
+  std::thread io_thread([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_READ, .flags = BLOCK_IO_FLAG_INLINE_ENCRYPTION_ENABLED},
+        .vmoid = vmoid1,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+        .dun = 0,
+        .slot = registered_slot1,
+    };
+    io_status = block_client1->FifoTransaction(&req, 1);
+  });
+
+  io_in_flight.Wait();
+
+  libsync::Completion upstream_closed;
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment& env) {
+    env.inline_encryption_server.SetOnConnectionClosed([&] { upstream_closed.Signal(); });
+  });
+
+  // Drop ice_client1 while `block_client1` has an encrypted read paused inside the hardware
+  // callback and keep `block_client1` open afterward.
+  ice_client1 = {};
+
+  // Wait deterministically for `KeyRegistry` revocation (`ZX_EVENTPAIR_PEER_CLOSED` on the token)
+  // while the read is paused in flight, then verify `RegisterKey` is rejected on another session.
+  driver_test_.runtime().PerformBlockingWork([&] {
+    zx_signals_t observed = 0;
+    ASSERT_OK(key_token1_dup.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed));
+    zx::result probe_slot = block_client2->RegisterKey(std::move(key_token1_dup));
+    ASSERT_TRUE(probe_slot.is_error());
+    EXPECT_EQ(probe_slot.status_value(), ZX_ERR_ACCESS_DENIED);
+  });
+  driver_test_.RunInDriverContext([](TestSdmmcRootDevice&) {});
+
+  // Hardware keyslot eviction and upstream close must wait until the in-flight read drains.
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 1u);
+    EXPECT_TRUE(env.inline_encryption_server.evicted_slots().empty());
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 0u);
+  });
+
+  allow_io_finish.Signal();
+  io_thread.join();
+  EXPECT_OK(io_status);
+
+  // The still-open first block session must no longer be authorized to issue encrypted I/O
+  // even before the hardware slot is evicted or re-programmed.
+  driver_test_.runtime().PerformBlockingWork([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_READ, .flags = BLOCK_IO_FLAG_INLINE_ENCRYPTION_ENABLED},
+        .vmoid = vmoid1,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+        .dun = 0,
+        .slot = registered_slot1,
+    };
+    EXPECT_EQ(block_client1->FifoTransaction(&req, 1), ZX_ERR_ACCESS_DENIED);
+    block_client1.reset();
+    block_client2.reset();
+  });
+
+  upstream_closed.Wait();
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    ASSERT_EQ(env.inline_encryption_server.evicted_slots().size(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.evicted_slots()[0], 0u);
+  });
+
+  // Another client can now reclaim hardware slot 0.
+  zx::result client2_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client2_end);
+  fidl::WireSyncClient ice_client2(std::move(*client2_end));
+  auto program2_result =
+      ice_client2->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(program2_result.status());
+  ASSERT_TRUE(program2_result->is_ok());
+}
+
+TEST_P(SdmmcBlockDeviceTest, InlineEncryptionClientCloseDuringActiveIoFollowedByImmediateStop) {
+  if (!GetParam()) {
+    return;
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ConfigureInlineEncryption(/*max_slots=*/2, /*evict_key_slot_supported=*/true);
+  });
+  ASSERT_OK(StartDriverForMmc());
+
+  zx::result client_end =
+      driver_test_.Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>("user");
+  ASSERT_OK(client_end);
+  fidl::WireSyncClient ice_client(std::move(*client_end));
+
+  uint8_t wrapped_key[] = {0x11, 0x22, 0x33, 0x44};
+  auto program_result =
+      ice_client->ProgramKey(fidl::VectorView<uint8_t>::FromExternal(wrapped_key), 4096);
+  ASSERT_OK(program_result.status());
+  ASSERT_TRUE(program_result->is_ok());
+  zx::eventpair key_token = std::move(program_result->value()->key_token);
+  zx::eventpair key_token_dup;
+  ASSERT_OK(key_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &key_token_dup));
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(FakeSdmmcDevice::kBlockSize, 0, &vmo));
+
+  std::unique_ptr<block_client::RemoteBlockDevice> block_client1;
+  std::unique_ptr<block_client::RemoteBlockDevice> block_client2;
+  vmoid_t vmoid1 = BLOCK_VMOID_INVALID;
+  uint8_t registered_slot = 0;
+  storage::Vmoid owned_vmoid1;
+  driver_test_.runtime().PerformBlockingWork([&] {
+    zx::result remote1 = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(remote1);
+    block_client1 = std::move(*remote1);
+    ASSERT_OK(block_client1->BlockAttachVmo(vmo, &owned_vmoid1));
+    vmoid1 = owned_vmoid1.TakeId();
+    zx::result slot = block_client1->RegisterKey(std::move(key_token));
+    ASSERT_OK(slot);
+    registered_slot = *slot;
+
+    zx::result remote2 = GetRemoteBlockDeviceForBlockServer("user");
+    ASSERT_OK(remote2);
+    block_client2 = std::move(*remote2);
+  });
+
+  libsync::Completion io_in_flight;
+  libsync::Completion begin_stop_entered;
+  std::atomic<size_t> occupied_slots_during_io{0};
+  std::atomic<size_t> evicted_slots_during_io{0};
+  FakeInlineEncryptionServer* server_ptr = nullptr;
+  driver_test_.RunInEnvironmentTypeContext(
+      [&](TestEnvironment& env) { server_ptr = &env.inline_encryption_server; });
+  driver_test_.RunInDriverContext([&](TestSdmmcRootDevice&) {
+    block_device_->SetOnBeginStopInlineEncryptionForTesting([&] { begin_stop_entered.Signal(); });
+  });
+
+  sdmmc_.set_command_callback(SDMMC_READ_MULTIPLE_BLOCK, [&](const sdmmc_req_t&) {
+    io_in_flight.Signal();
+    begin_stop_entered.Wait();
+    occupied_slots_during_io.store(server_ptr->occupied_slot_count(), std::memory_order_relaxed);
+    evicted_slots_during_io.store(server_ptr->evicted_slot_count(), std::memory_order_relaxed);
+  });
+
+  zx_status_t io_status = ZX_ERR_INTERNAL;
+  std::thread io_thread([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_READ, .flags = BLOCK_IO_FLAG_INLINE_ENCRYPTION_ENABLED},
+        .vmoid = vmoid1,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+        .dun = 0,
+        .slot = registered_slot,
+    };
+    io_status = block_client1->FifoTransaction(&req, 1);
+  });
+
+  io_in_flight.Wait();
+
+  // Close `ice_client` while encrypted I/O is paused in flight so `OnFidlClosed` removes the
+  // connection from `inline_encryption_connections_` and registers a pending eviction with
+  // `eviction_gate_`.
+  ice_client = {};
+  driver_test_.runtime().PerformBlockingWork([&] {
+    zx_signals_t observed = 0;
+    ASSERT_OK(key_token_dup.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed));
+    zx::result probe_slot = block_client2->RegisterKey(std::move(key_token_dup));
+    ASSERT_TRUE(probe_slot.is_error());
+    EXPECT_EQ(probe_slot.status_value(), ZX_ERR_ACCESS_DENIED);
+  });
+  driver_test_.RunInDriverContext([](TestSdmmcRootDevice&) {});
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 1u);
+    EXPECT_TRUE(env.inline_encryption_server.evicted_slots().empty());
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 0u);
+  });
+
+  // Immediately stop the driver while the pending eviction is queued on `Epoch::global()`.
+  // `CloseInlineEncryptionConnections()` must claim and evict it before `StopDriver()` returns.
+  EXPECT_OK(driver_test_.StopDriver());
+  dut_ = nullptr;
+  io_thread.join();
+
+  EXPECT_OK(io_status);
+  EXPECT_EQ(occupied_slots_during_io.load(std::memory_order_relaxed), 1u);
+  EXPECT_EQ(evicted_slots_during_io.load(std::memory_order_relaxed), 0u);
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.inline_encryption_server.active_connection_count(), 0u);
+    EXPECT_EQ(env.inline_encryption_server.closed_connections(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.occupied_slot_count(), 0u);
+    ASSERT_EQ(env.inline_encryption_server.evicted_slots().size(), 1u);
+    EXPECT_EQ(env.inline_encryption_server.evicted_slots()[0], 0u);
+  });
 }
 
 INSTANTIATE_TEST_SUITE_P(SdmmcProtocolUsingFidlTest, SdmmcBlockDeviceTest, zxtest::Bool());

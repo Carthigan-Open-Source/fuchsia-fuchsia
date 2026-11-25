@@ -50,8 +50,10 @@ source_set("sdhci-driver-source") {
   deps = [
     ":sdhci-bind",
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
     "//sdk/lib/async:async-cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/ulib/fbl",
@@ -99,7 +101,10 @@ test("sdhci-test-bin") {
   sources = [ "sdhci-test.cc" ]
   deps = [
     ":sdhci-driver-source",
+    "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/async-default",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/mmio/testing/cpp",

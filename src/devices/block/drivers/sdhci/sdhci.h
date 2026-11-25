@@ -225,6 +225,7 @@ class Sdhci : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_s
                          TransferMode* transfer_mode, Command* command);
 
   zx_status_t Init();
+  bool ProbeInlineEncryptionSupport() const;
 
   bool SupportsAdma2() const {
     return (info_.caps & fuchsia_hardware_sdmmc::SdmmcHostCap::kDma) &&

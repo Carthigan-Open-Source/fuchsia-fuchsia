@@ -4,8 +4,11 @@
 
 #include "sdhci.h"
 
+#include <fidl/fuchsia.hardware.inlineencryption/cpp/driver/wire.h>
+#include <fidl/fuchsia.io/cpp/wire.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
+#include <lib/component/incoming/cpp/service.h>
 #include <lib/driver/component/cpp/driver_export.h>
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/driver/mmio/testing/cpp/test-helper.h>
@@ -269,10 +272,18 @@ class FakeSdhci : public fdf::WireServer<fuchsia_hardware_sdhci::Device> {
   }
 
   fuchsia_hardware_sdhci::Service::InstanceHandler GetInstanceHandler() {
-    return fuchsia_hardware_sdhci::Service::InstanceHandler({
+    fuchsia_hardware_sdhci::Service::InstanceHandler handler({
         .device = binding_group_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->get(),
                                                fidl::kIgnoreBindingClosure),
     });
+    if (expose_inline_crypto_) {
+      zx::result result = handler.add_inline_crypto(
+          [this](fdf::ServerEnd<fuchsia_hardware_inlineencryption::DriverDevice> server_end) {
+            inline_crypto_connections_.fetch_add(1);
+          });
+      ZX_ASSERT(result.is_ok());
+    }
+    return handler;
   }
 
   void set_dma_paddrs(std::vector<zx_paddr_t> dma_paddrs) {
@@ -291,7 +302,9 @@ class FakeSdhci : public fdf::WireServer<fuchsia_hardware_sdhci::Device> {
   bool hw_reset_invoked() const { return hw_reset_invoked_; }
   void set_supports_set_bus_clock() { supports_set_bus_clock_ = true; }
   void set_supports_perform_tuning() { supports_perform_tuning_ = true; }
-  void set_supports_inline_crypto() { supports_inline_crypto_ = true; }
+  void set_supports_inline_crypto(bool supports = true) { supports_inline_crypto_ = supports; }
+  void set_expose_inline_crypto(bool expose = true) { expose_inline_crypto_ = expose; }
+  size_t inline_crypto_connections() const { return inline_crypto_connections_.load(); }
 
   std::vector<zx_paddr_t> dma_paddrs_;
   zx::unowned_bti unowned_bti_;
@@ -302,6 +315,8 @@ class FakeSdhci : public fdf::WireServer<fuchsia_hardware_sdhci::Device> {
   bool supports_set_bus_clock_ = false;
   bool supports_perform_tuning_ = false;
   bool supports_inline_crypto_ = false;
+  bool expose_inline_crypto_ = false;
+  std::atomic<size_t> inline_crypto_connections_ = 0;
   zx::interrupt irq_;
 
   fdf::ServerBindingGroup<fuchsia_hardware_sdhci::Device> binding_group_;
@@ -388,6 +403,25 @@ class SdhciTest : public ::testing::Test {
                                                     nullptr, nullptr));
     });
     EXPECT_EQ(bti_info.pmo_count, count);
+  }
+
+  bool ProbeOutgoingInlineCrypto() {
+    bool supported = false;
+    driver_test().runtime().PerformBlockingWork([&] {
+      fidl::ClientEnd<fuchsia_io::Directory> svc_dir = driver_test().ConnectToDriverSvcDir();
+      auto [client, server] = fidl::Endpoints<fuchsia_io::Node>::Create();
+      const std::string path =
+          component::MakeServiceMemberPath<fuchsia_hardware_sdmmc::SdmmcService::InlineCrypto>(
+              component::kDefaultInstance);
+      const fidl::Status open_status = fidl::WireCall(svc_dir)->Open(
+          fidl::StringView::FromExternal(path), fuchsia_io::wire::Flags::kProtocolNode, {},
+          server.TakeChannel());
+      if (!open_status.ok()) {
+        return;
+      }
+      supported = fidl::WireCall(client)->Query().ok();
+    });
+    return supported;
   }
 
   fdf_testing::ForegroundDriverTest<TestConfig> driver_test_;
@@ -2560,6 +2594,49 @@ TEST_F(SdhciTest, TransferCryptoError) {
   EXPECT_EQ(driver_test().driver()->last_interrupt_signal_enable().cqhci_interrupt(), 0u);
   EXPECT_EQ(driver_test().driver()->last_interrupt_status_enable().cqhci_interrupt(), 0u);
 
+  ASSERT_OK(StopDriver());
+}
+
+TEST_F(SdhciTest, InlineCryptoServiceNotExposedWithoutHardwareSupport) {
+  driver_test().RunInEnvironmentTypeContext([](Environment& env) {
+    env.sdhci().set_supports_inline_crypto(false);
+    env.sdhci().set_expose_inline_crypto(true);
+  });
+  ASSERT_OK(StartDriver());
+  EXPECT_FALSE(ProbeOutgoingInlineCrypto());
+  driver_test().RunInEnvironmentTypeContext(
+      [](Environment& env) { EXPECT_EQ(env.sdhci().inline_crypto_connections(), 0u); });
+  ASSERT_OK(StopDriver());
+}
+
+TEST_F(SdhciTest, InlineCryptoServiceNotExposedWithoutParentService) {
+  driver_test().RunInEnvironmentTypeContext([](Environment& env) {
+    env.sdhci().set_supports_inline_crypto(true);
+    env.sdhci().set_expose_inline_crypto(false);
+  });
+  ASSERT_OK(StartDriver());
+  EXPECT_FALSE(ProbeOutgoingInlineCrypto());
+  driver_test().RunInEnvironmentTypeContext(
+      [](Environment& env) { EXPECT_EQ(env.sdhci().inline_crypto_connections(), 0u); });
+  ASSERT_OK(StopDriver());
+}
+
+TEST_F(SdhciTest, InlineCryptoServiceExposedWhenSupported) {
+  driver_test().RunInEnvironmentTypeContext([](Environment& env) {
+    env.sdhci().set_supports_inline_crypto(true);
+    env.sdhci().set_expose_inline_crypto(true);
+  });
+  ASSERT_OK(StartDriver());
+  EXPECT_TRUE(ProbeOutgoingInlineCrypto());
+  driver_test().RunInEnvironmentTypeContext(
+      [](Environment& env) { EXPECT_EQ(env.sdhci().inline_crypto_connections(), 0u); });
+
+  zx::result client = driver_test().Connect<fuchsia_hardware_sdmmc::SdmmcService::InlineCrypto>();
+  ASSERT_OK(client);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](Environment& env) { return env.sdhci().inline_crypto_connections() == 1u; });
+  });
   ASSERT_OK(StopDriver());
 }
 

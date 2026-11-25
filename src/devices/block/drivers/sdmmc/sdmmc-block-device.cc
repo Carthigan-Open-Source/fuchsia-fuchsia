@@ -10,6 +10,7 @@
 #include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
 #include <fuchsia/hardware/sdmmc/cpp/banjo.h>
+#include <lib/component/incoming/cpp/service.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/logging/cpp/structured_logger.h>
 #include <lib/driver/power/cpp/element-description-builder.h>
@@ -191,11 +192,7 @@ zx_status_t SdmmcBlockDevice::AddDevice() {
     }
   }
 
-  auto inline_crypto_client =
-      parent_->driver_incoming()->Connect<fuchsia_hardware_sdmmc::SdmmcService::InlineCrypto>();
-  if (inline_crypto_client.is_ok()) {
-    inline_encryption_client_ = fdf::WireSyncClient(std::move(*inline_crypto_client));
-  }
+  supports_inline_encryption_ = ProbeInlineEncryptionSupport();
 
   if (cq_enabled) {
     // With command queueing, the child CQHCI driver handles fuchsia.storage.block.*.
@@ -297,7 +294,7 @@ zx_status_t SdmmcBlockDevice::AddCqhciDevice() {
                                                   fdf::Dispatcher::GetCurrent()->get(),
                                                   fidl::kIgnoreBindingClosure),
   });
-  if (inline_encryption_client_.is_valid()) {
+  if (supports_inline_encryption_) {
     auto result = handler.add_inline_crypto(
         [this](fdf::ServerEnd<fuchsia_hardware_inlineencryption::DriverDevice> server_end) {
           auto result = parent_->driver_incoming()
@@ -564,13 +561,55 @@ void SdmmcBlockDevice::StopWorkerDispatcher(std::optional<fdf::StopCompleter> co
   auto ctx = std::make_shared<Context>(child_partition_devices_.size(), std::move(completer));
 
   for (auto& device : child_partition_devices_) {
-    device->StopBlockServer([ctx]() {
+    device->StopBlockServer([this, ctx]() {
       if (ctx->pending_count.fetch_sub(1) == 1) {
-        if (ctx->completer.has_value()) {
+        // Evict hardware keyslots and close upstream DriverDevice channels on the driver's
+        // synchronized default dispatcher only after all BlockServer sessions and in-flight I/O
+        // have finished.
+        async_dispatcher_t* const driver_dispatcher = parent_->driver_async_dispatcher();
+        auto complete_stop = [this, ctx]() {
+          CloseInlineEncryptionConnections();
+          if (ctx->completer.has_value()) {
+            ctx->completer.value()(zx::ok());
+          }
+        };
+        if (fdf::Dispatcher::GetCurrent()->async_dispatcher() == driver_dispatcher) {
+          complete_stop();
+          return;
+        }
+        if (!ctx->completer.has_value()) {
+          // Without a StopCompleter, nothing awaits an async task before `this` may be destroyed;
+          // `~PartitionDevice()` will still drain and close any remaining connections.
+          return;
+        }
+        zx_status_t status = async::PostTask(driver_dispatcher, std::move(complete_stop));
+        if (status != ZX_OK) {
+          // `driver_dispatcher` is already shutting down; `~PartitionDevice()` will still drain
+          // and evict any remaining connections during driver teardown.
+          fdf::warn("Failed to post inline encryption teardown task: {}",
+                    zx_status_get_string(status));
           ctx->completer.value()(zx::ok());
         }
       }
     });
+  }
+}
+
+void SdmmcBlockDevice::BeginStopInlineEncryption() {
+  for (auto& device : child_partition_devices_) {
+    device->BeginStopInlineEncryption();
+  }
+  // `fidl::ServerBinding::reset()` posts final channel teardown asynchronously onto the driver
+  // dispatcher, which `StopWorkerDispatcher()` blocks while draining worker I/O. Notify tests
+  // synchronously here instead.
+  if (auto cb = std::move(on_begin_stop_inline_encryption_for_testing_)) {
+    cb();
+  }
+}
+
+void SdmmcBlockDevice::CloseInlineEncryptionConnections() {
+  for (auto& device : child_partition_devices_) {
+    device->CloseInlineEncryptionConnections();
   }
 }
 
@@ -1570,55 +1609,30 @@ void SdmmcBlockDevice::OnRequests(PartitionDevice& partition,
   unused_result = write_packer.Flush();
 }
 
-void SdmmcBlockDevice::ProgramKey(ProgramKeyRequestView request,
-                                  ProgramKeyCompleter::Sync& completer) {
-  PartitionDevice* user_data_partition = nullptr;
-  for (const auto& partition : child_partition_devices_) {
-    if (partition->partition() == USER_DATA_PARTITION) {
-      user_data_partition = partition.get();
-      break;
-    }
+// Probes service member presence synchronously via kProtocolNode + Node.Query() rather than
+// calling driver_incoming()->Connect<SdmmcService::InlineCrypto>(), which would pipeline and open
+// an upstream DriverDevice connection even when the optional inline_crypto member is absent.
+bool SdmmcBlockDevice::ProbeInlineEncryptionSupport() const {
+  if (!sdmmc_->using_fidl() || !parent_->driver_incoming()->svc_dir().is_valid()) {
+    return false;
   }
-  if (!user_data_partition) {
-    completer.ReplyError(ZX_ERR_BAD_STATE);
-    return;
+  auto [client, server] = fidl::Endpoints<fuchsia_io::Node>::Create();
+  const std::string path =
+      component::MakeServiceMemberPath<fuchsia_hardware_sdmmc::SdmmcService::InlineCrypto>(
+          component::kDefaultInstance);
+  const fidl::Status open_status =
+      fidl::WireCall(parent_->driver_incoming()->svc_dir())
+          ->Open(fidl::StringView::FromExternal(path), fuchsia_io::wire::Flags::kProtocolNode, {},
+                 server.TakeChannel());
+  if (!open_status.ok()) {
+    return false;
   }
-
-  fdf::Arena arena(kArenaTag);
-  auto result = inline_encryption_client_.buffer(arena)->ProgramKeySlot(request->wrapped_key,
-                                                                        request->data_unit_size);
-  if (!result.ok()) {
-    fdf::error("Transport error when sending ProgramKeySlot: {}", result.status_string());
-    completer.ReplyError(result.status());
-    return;
-  }
-  if (result->is_error()) {
-    fdf::error("ProgramKeySlot failed: {}", zx_status_get_string(result->error_value()));
-    completer.ReplyError(result->error_value());
-    return;
-  }
-  zx::result<zx::eventpair> key_token = user_data_partition->RegisterKeySlot(result->value()->slot);
-  if (key_token.is_error()) {
-    completer.ReplyError(key_token.error_value());
-  } else {
-    completer.ReplySuccess(std::move(key_token.value()));
-  }
+  return fidl::WireCall(client)->Query().ok();
 }
-void SdmmcBlockDevice::DeriveRawSecret(DeriveRawSecretRequestView request,
-                                       DeriveRawSecretCompleter::Sync& completer) {
-  fdf::Arena arena(kArenaTag);
-  auto result = inline_encryption_client_.buffer(arena)->DeriveRawSecret(request->wrapped_key);
-  if (!result.ok()) {
-    fdf::error("Transport error when sending DeriveRawSecret: {}", result.status_string());
-    completer.ReplyError(result.status());
-    return;
-  }
-  if (result->is_error()) {
-    fdf::error("DeriveRawSecret failed: {}", zx_status_get_string(result->error_value()));
-    completer.ReplyError(result->error_value());
-    return;
-  }
-  completer.ReplySuccess(result->value()->secret);
+
+zx::result<fdf::ClientEnd<fuchsia_hardware_inlineencryption::DriverDevice>>
+SdmmcBlockDevice::ConnectInlineEncryption() const {
+  return parent_->driver_incoming()->Connect<fuchsia_hardware_sdmmc::SdmmcService::InlineCrypto>();
 }
 
 }  // namespace sdmmc

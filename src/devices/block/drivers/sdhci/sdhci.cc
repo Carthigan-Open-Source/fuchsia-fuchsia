@@ -10,7 +10,9 @@
 #include "sdhci.h"
 
 #include <fidl/fuchsia.hardware.power/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
+#include <lib/component/incoming/cpp/service.h>
 #include <lib/driver/component/cpp/driver_base.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/trace/event.h>
@@ -1730,6 +1732,27 @@ zx_status_t Sdhci::InitCqhciMmio() {
   return ZX_OK;
 }
 
+// `IncomingNamespace::Connect` pipelines channel open and succeeds even when the optional
+// `InlineCrypto` member is absent (and would open an unused upstream connection), so probe via
+// `kProtocolNode` + `Node.Query()` instead.
+bool Sdhci::ProbeInlineEncryptionSupport() const {
+  if (!incoming_ || !incoming_->svc_dir().is_valid()) {
+    return false;
+  }
+  auto [client, server] = fidl::Endpoints<fuchsia_io::Node>::Create();
+  const std::string path =
+      component::MakeServiceMemberPath<fuchsia_hardware_sdhci::Service::InlineCrypto>(
+          component::kDefaultInstance);
+  const fidl::Status open_status =
+      fidl::WireCall(incoming_->svc_dir())
+          ->Open(fidl::StringView::FromExternal(path), fuchsia_io::wire::Flags::kProtocolNode, {},
+                 server.TakeChannel());
+  if (!open_status.ok()) {
+    return false;
+  }
+  return fidl::WireCall(client)->Query().ok();
+}
+
 zx::result<> Sdhci::Start(fdf::DriverContext context) {
   incoming_ = std::shared_ptr<fdf::Namespace>(context.take_incoming());
   {
@@ -1806,7 +1829,10 @@ zx::result<> Sdhci::Start(fdf::DriverContext context) {
   fuchsia_hardware_sdmmc::SdmmcService::InstanceHandler handler({
       .sdmmc = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->get(),
                                        fidl::kIgnoreBindingClosure),
-      .inline_crypto =
+  });
+  if (supports_inline_crypto_) {
+    if (ProbeInlineEncryptionSupport()) {
+      zx::result result = handler.add_inline_crypto(
           [this](fdf::ServerEnd<fuchsia_hardware_sdhci::Service::InlineCrypto::ProtocolType>
                      server_end) {
             zx::result result = incoming_->Connect<fuchsia_hardware_sdhci::Service::InlineCrypto>(
@@ -1814,8 +1840,14 @@ zx::result<> Sdhci::Start(fdf::DriverContext context) {
             if (result.is_error()) {
               fdf::warn("Failed to connect to inline encryption service: {}", result);
             }
-          },
-  });
+          });
+      ZX_ASSERT(result.is_ok());
+    } else {
+      fdf::warn(
+          "Controller supports inline encryption, but failed to probe parent inline crypto "
+          "service");
+    }
+  }
 
   if (zx::result<> result =
           outgoing()->AddService<fuchsia_hardware_sdmmc::SdmmcService>(std::move(handler));

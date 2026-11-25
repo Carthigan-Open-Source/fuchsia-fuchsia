@@ -7,7 +7,7 @@
 
 #include <fidl/fuchsia.hardware.cqhci/cpp/driver/fidl.h>
 #include <fidl/fuchsia.hardware.cqhci/cpp/driver/wire.h>
-#include <fidl/fuchsia.hardware.inlineencryption/cpp/wire.h>
+#include <fidl/fuchsia.hardware.inlineencryption/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.sdmmc/cpp/wire.h>
 #include <fidl/fuchsia.power.broker/cpp/fidl.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
@@ -15,6 +15,7 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/power/cpp/power-support.h>
 #include <lib/driver/power/cpp/suspend.h>
+#include <lib/fit/function.h>
 #include <lib/fzl/vmo-mapper.h>
 #include <lib/inspect/component/cpp/component.h>
 #include <lib/inspect/cpp/inspect.h>
@@ -100,8 +101,7 @@ struct ReadWriteMetadata {
   PackedCommand* packed_command_header_data;
 };
 
-class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci>,
-                         public fidl::WireServer<fuchsia_hardware_inlineencryption::Device> {
+class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci> {
  public:
   static constexpr char kHardwarePowerElementName[] = "sdmmc-hardware";
 
@@ -156,6 +156,8 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci>,
 
   void StopWorkerDispatcher(std::optional<fdf::StopCompleter> completer = std::nullopt)
       TA_EXCL(queue_lock_);
+  void BeginStopInlineEncryption();
+  void CloseInlineEncryptionConnections();
   void SendPowerOffNotification();
 
   void SetPowerSuspendedForTest(bool suspended) TA_EXCL(worker_lock_) {
@@ -173,7 +175,9 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci>,
   const char* block_name() const { return is_sd_ ? "sdmmc-sd" : "sdmmc-mmc"; }
   SdmmcRootDevice* parent() { return parent_; }
   void OnRequests(PartitionDevice& partition, cpp20::span<block_server::Request> requests);
-  bool SupportsInlineEncryption() const { return inline_encryption_client_.is_valid(); }
+  bool SupportsInlineEncryption() const { return supports_inline_encryption_; }
+  zx::result<fdf::ClientEnd<fuchsia_hardware_inlineencryption::DriverDevice>>
+  ConnectInlineEncryption() const;
 
   // Visible for testing.
   void SetBlockInfo(uint32_t block_size, uint64_t block_count);
@@ -183,16 +187,13 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci>,
     return child_partition_devices_;
   }
   const std::unique_ptr<RpmbDevice>& child_rpmb_device() const { return child_rpmb_device_; }
+  void SetOnBeginStopInlineEncryptionForTesting(fit::callback<void()> callback) {
+    on_begin_stop_inline_encryption_for_testing_ = std::move(callback);
+  }
 
   fdf::Logger& logger() const;
 
-  // fuchsia.hardware.inlineencryption.Device
-  void ProgramKey(ProgramKeyRequestView request, ProgramKeyCompleter::Sync& completer) override;
-  void DeriveRawSecret(DeriveRawSecretRequestView request,
-                       DeriveRawSecretCompleter::Sync& completer) override;
-
  private:
-  static constexpr fdf_arena_tag_t kArenaTag = 'SBLK';
   // An arbitrary limit to prevent RPMB clients from flooding us with requests.
   static constexpr size_t kMaxOutstandingRpmbRequests = 16;
 
@@ -216,6 +217,7 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci>,
   zx_status_t MmcTryHs() TA_REQ(worker_lock_);
 
   zx_status_t AddCqhciDevice() TA_REQ(worker_lock_, queue_lock_);
+  bool ProbeInlineEncryptionSupport() const;
 
   zx_status_t ReadWriteWithRetries(std::vector<block_server::Request>& requests,
                                    EmmcPartition partition) TA_REQ(worker_lock_);
@@ -383,8 +385,9 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci>,
   bool vccq_off_with_controller_off_ = false;
 
   fuchsia_hardware_sdmmc::SdmmcMetadata metadata_;
-  fdf::WireSyncClient<fuchsia_hardware_inlineencryption::DriverDevice> inline_encryption_client_;
+  bool supports_inline_encryption_ = false;
   bool suspend_supported_ = false;
+  fit::callback<void()> on_begin_stop_inline_encryption_for_testing_;
 };
 
 }  // namespace sdmmc

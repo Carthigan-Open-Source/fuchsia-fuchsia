@@ -73,6 +73,7 @@ zx::result<> SdmmcRootDevice::Start(fdf::DriverContext context) {
 void SdmmcRootDevice::Stop(fdf::StopCompleter completer) {
   const auto* block_device = std::get_if<std::unique_ptr<SdmmcBlockDevice>>(&child_device_);
   if (block_device) {
+    block_device->get()->BeginStopInlineEncryption();
     block_device->get()->StopWorkerDispatcher(std::move(completer));
     block_device->get()->SendPowerOffNotification();
     return;
