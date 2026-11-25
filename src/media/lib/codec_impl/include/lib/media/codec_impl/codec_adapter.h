@@ -8,9 +8,8 @@
 #include <fidl/fuchsia.media/cpp/fidl.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
-#include <fuchsia/media/cpp/fidl.h>
-#include <fuchsia/mediacodec/cpp/fidl.h>
 #include <lib/sysmem-version/sysmem-version.h>
+#include <lib/zx/bti.h>
 #include <lib/zx/thread.h>
 
 #include <list>
@@ -159,10 +158,7 @@ class CodecAdapter {
   // The core codec may retain the shared_ptr without copying the underlying
   // FormatDetails.
   virtual void CoreCodecInit(
-      std::shared_ptr<const fuchsia_media::FormatDetails> initial_input_format_details);
-  // Deprecated HLCPP soft-transition overload; prefer the natural overload above.
-  // Override exactly one of this pair; overriding neither panics at runtime.
-  virtual void CoreCodecInit(const fuchsia::media::FormatDetails& initial_input_format_details);
+      std::shared_ptr<const fuchsia_media::FormatDetails> initial_input_format_details) = 0;
 
   // The default implementation silently accepts OFF.  On any other value, the
   // default implementation fails the codec.
@@ -175,19 +171,14 @@ class CodecAdapter {
   // during codec creation.
   virtual void CoreCodecSetSecureMemoryMode(
       CodecPort port, fuchsia_mediacodec::SecureMemoryMode secure_memory_mode);
-  // Deprecated HLCPP soft-transition overload; prefer the natural overload above.
-  virtual void CoreCodecSetSecureMemoryMode(
-      CodecPort port, fuchsia::mediacodec::SecureMemoryMode secure_memory_mode);
 
   virtual void CoreCodecSetForceNewBuffersOnNewDimensions(bool force) {
     ZX_PANIC("must be overriden when IsSupportsDynamicBuffers() true");
   }
 
-  // All codecs must implement this (or deprecated
-  // CoreCodecGetBufferCollectionConstraints2) for both ports. The returned
-  // structure will be sent to sysmem in a SetConstraints() call. This method
-  // can be called on the FIDL thread or the StreamControl domain (thread for
-  // now).
+  // All codecs must implement this for both ports. The returned structure will
+  // be sent to sysmem in a SetConstraints() call. This method can be called on
+  // the FIDL thread or the StreamControl domain (thread for now).
   //
   // For codecs with DetailedCodecDescription.supports_dynamic_buffers true,
   // this call is also used for ParticipateInBufferAllocation. There is
@@ -283,12 +274,9 @@ class CodecAdapter {
   // sent to the StreamProcessor client in StreamBufferConstraints.pixel_format.
   // See doc comments on that field for more.
   //
-  // CodecImpl will try this method before falling back to
-  // CoreCodecGetBufferCollectionConstraints2 if !result.has_value().
-  //
-  // CodecAdapter(s) with IsSupportsDynamicBuffers() true must override this
-  // method and CoreCodecGetConstraintsVersion, and must not return
-  // std::nullopt.
+  // CodecAdapter(s) must override this method and must not return std::nullopt.
+  // CodecAdapter(s) with IsSupportsDynamicBuffers() true must also override
+  // CoreCodecGetConstraintsVersion.
   struct CoreCodecGetBufferCollectionConstraints3Result {
     fuchsia_sysmem2::BufferCollectionConstraints constraints;
     // Not the same thing as buffer_constraints_version_ordinal in CodecImpl. For output, must
@@ -302,23 +290,7 @@ class CodecAdapter {
     uint64_t constraints_version = 0;
   };
   virtual std::optional<CoreCodecGetBufferCollectionConstraints3Result>
-  CoreCodecGetBufferCollectionConstraints3(CodecPort port) {
-    return std::nullopt;
-  }
-  // Deprecated; prefer to override CoreCodecGetBufferCollectionConstraints3
-  // instead. Don't override both.
-  //
-  // The returned constraints should not depend on the stream_buffer_constraints
-  // or partial_settings passed into this call. Those parameters should be
-  // completely ignored. See CoreCodecGetBufferCollectionConstraints3 for the
-  // new revision of this method that removes these params.
-  //
-  // See comments for CoreCodecGetBufferCollectionConstraints3 for more.
-  virtual fuchsia_sysmem2::BufferCollectionConstraints CoreCodecGetBufferCollectionConstraints2(
-      CodecPort port, const fuchsia::media::StreamBufferConstraints& stream_buffer_constraints,
-      const fuchsia::media::StreamBufferPartialSettings& partial_settings) {
-    return {};
-  }
+  CoreCodecGetBufferCollectionConstraints3(CodecPort port) = 0;
 
   // The return value is in the same sequence as the CoreCodecGetBufferCollectionConstraints3Result
   // constraints_version field.
@@ -393,7 +365,7 @@ class CodecAdapter {
   //
   // The buffer_collection_info and its SingleBufferSettings are guaranteed to
   // conform to at least one BufferCollectionConstraints previously returned
-  // from a previous call to CoreCodecGetBufferCollectionConstraints3/2. In
+  // from a previous call to CoreCodecGetBufferCollectionConstraints3. In
   // other words, the CodecAdapter only needs to check aspects of the settings
   // here which the CodecAdapter didn't fully constrain already, and doesn't
   // need to worry about ever seeing a completely-arbitrary BufferCollectionInfo
@@ -454,11 +426,7 @@ class CodecAdapter {
   //
   // Only permitted between CoreCodecStartStream() and CoreCodecStopStream().
   virtual void CoreCodecQueueInputFormatDetails(
-      std::shared_ptr<const fuchsia_media::FormatDetails> per_stream_override_format_details);
-  // Deprecated HLCPP soft-transition overload; prefer the natural overload above.
-  // Override exactly one of this pair; overriding neither panics at runtime.
-  virtual void CoreCodecQueueInputFormatDetails(
-      const fuchsia::media::FormatDetails& per_stream_override_format_details);
+      std::shared_ptr<const fuchsia_media::FormatDetails> per_stream_override_format_details) = 0;
 
   // Only permitted between CoreCodecStartStream() and CoreCodecStopStream().
   virtual void CoreCodecQueueInputPacket(const CodecPacket* packet) = 0;
@@ -719,18 +687,6 @@ class CodecAdapter {
   // tracking/cleanup of old packets.
   virtual void CoreCodecEnsureBuffersNotConfigured(CodecPort port) = 0;
 
-  // This call is deprecated, never called, and will be removed. Sub-classes
-  // should not override this.
-  virtual std::unique_ptr<const fuchsia::media::StreamBufferConstraints>
-  CoreCodecBuildNewInputConstraints();
-
-  // This call is deprecated, never called, and will be removed. Sub-classes
-  // should not override this.
-  virtual std::unique_ptr<const fuchsia::media::StreamOutputConstraints>
-  CoreCodecBuildNewOutputConstraints(uint64_t stream_lifetime_ordinal,
-                                     uint64_t new_output_buffer_constraints_version_ordinal,
-                                     bool buffer_constraints_action_required = true);
-
   // This will be called on the InputData domain, during the core codec's call
   // to onCoreCodecOutputPacket(), so that the format will be delivered at most
   // once before any packet which needs a new format to be indicated.  The core
@@ -741,11 +697,7 @@ class CodecAdapter {
   // unless the format change is mid-stream (but calling before the first packet
   // is allowed and not harmful).
   virtual fuchsia_media::StreamOutputFormat CoreCodecGetOutputFormat2(
-      uint64_t stream_lifetime_ordinal, uint64_t new_output_format_details_version_ordinal);
-  // Deprecated HLCPP soft-transition method; prefer CoreCodecGetOutputFormat2 above.
-  // Override exactly one of this pair; overriding neither panics at runtime.
-  virtual fuchsia::media::StreamOutputFormat CoreCodecGetOutputFormat(
-      uint64_t stream_lifetime_ordinal, uint64_t new_output_format_details_version_ordinal);
+      uint64_t stream_lifetime_ordinal, uint64_t new_output_format_details_version_ordinal) = 0;
 
   // CoreCodecMidStreamOutputBufferReConfigPrepare()
   //

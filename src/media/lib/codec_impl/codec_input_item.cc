@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fidl/fuchsia.media/cpp/hlcpp_conversion.h>
-#include <lib/fidl/cpp/clone.h>
 #include <lib/media/codec_impl/codec_input_item.h>
 #include <zircon/assert.h>
 
@@ -25,11 +23,6 @@ CodecInputItem CodecInputItem::Invalid() { return CodecInputItem(); }
 CodecInputItem CodecInputItem::FormatDetails(
     std::shared_ptr<const fuchsia_media::FormatDetails> format_details) {
   return CodecInputItem(std::move(format_details));
-}
-
-CodecInputItem CodecInputItem::FormatDetails(const fuchsia::media::FormatDetails& format_details) {
-  return CodecInputItem(std::make_shared<const fuchsia_media::FormatDetails>(
-      fidl::HLCPPToNatural(fidl::Clone(format_details))));
 }
 
 CodecInputItem CodecInputItem::Packet(const CodecPacket* packet) {
@@ -56,15 +49,6 @@ const std::shared_ptr<const fuchsia_media::FormatDetails>& CodecInputItem::forma
     const {
   ZX_DEBUG_ASSERT(is_format_details());
   return format_details_;
-}
-
-const fuchsia::media::FormatDetails& CodecInputItem::format_details() {
-  ZX_DEBUG_ASSERT(is_format_details());
-  if (!hlcpp_format_details_) {
-    hlcpp_format_details_ = std::make_unique<fuchsia::media::FormatDetails>(
-        fidl::NaturalToHLCPP(fuchsia_media::FormatDetails(*format_details_)));
-  }
-  return *hlcpp_format_details_;
 }
 
 const CodecPacket* CodecInputItem::packet() const {

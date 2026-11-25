@@ -9,12 +9,9 @@
 #include <fidl/fuchsia.media/cpp/fidl.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
-#include <fuchsia/media/drm/cpp/fidl.h>
-#include <fuchsia/mediacodec/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/closure-queue/closure_queue.h>
-#include <lib/fidl/cpp/interface_request.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/media/codec_impl/codec_adapter.h>
@@ -161,13 +158,9 @@ class CodecImpl final : public fidl::Server<fuchsia_media::StreamProcessor>,
                         public CodecAdapterEvents,
                         private CodecAdapter {
  public:
-  using NaturalStreamProcessorParams =
+  using StreamProcessorParams =
       std::variant<fuchsia_mediacodec::CreateDecoderParams, fuchsia_mediacodec::CreateEncoderParams,
                    fuchsia_media_drm::DecryptorParams>;
-  // Deprecated HLCPP soft-transition alias; prefer passing natural params directly.
-  using StreamProcessorParams =
-      std::variant<fuchsia::mediacodec::CreateDecoder_Params,
-                   fuchsia::mediacodec::CreateEncoder_Params, fuchsia::media::drm::DecryptorParams>;
 
   // The CodecImpl will take care of doing set_error_handler() on the sysmem
   // connection.  The sysmem connection should be set up to use the
@@ -188,14 +181,8 @@ class CodecImpl final : public fidl::Server<fuchsia_media::StreamProcessor>,
   // (sequence/thread).
   CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
             std::unique_ptr<CodecAdmission> codec_admission,
-            async_dispatcher_t* shared_fidl_dispatcher, NaturalStreamProcessorParams params,
-            fidl::ServerEnd<fuchsia_media::StreamProcessor> server_end);
-
-  // Deprecated HLCPP soft-transition constructor; prefer the natural constructor above.
-  CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
-            std::unique_ptr<CodecAdmission> codec_admission,
             async_dispatcher_t* shared_fidl_dispatcher, StreamProcessorParams params,
-            fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request);
+            fidl::ServerEnd<fuchsia_media::StreamProcessor> server_end);
 
   // If the client code calls SetSharingFidlDomainForCoreCodec or returns true from
   // IsSupportsDynamicBuffers, ~CodecImpl must not be called until CodecImpl has called the
@@ -425,9 +412,6 @@ class CodecImpl final : public fidl::Server<fuchsia_media::StreamProcessor>,
 
   static void EnsureInputFormatDetailsNormalizedForTesting(
       fuchsia_media::FormatDetails* format_details, bool is_decryptor = false);
-  // Temporary HLCPP soft-transition overload; removed once in-tree tests migrate.
-  static void EnsureInputFormatDetailsNormalizedForTesting(
-      fuchsia::media::FormatDetails* format_details, bool is_decryptor = false);
   static void EnsureFormatDetailsBridgedForTesting(fuchsia_media::FormatDetails* format_details);
 
  private:
@@ -1132,7 +1116,7 @@ class CodecImpl final : public fidl::Server<fuchsia_media::StreamProcessor>,
   bool is_supports_dynamic_buffers_ = false;
   bool is_supports_mid_stream_output_constraints_change_ = true;
 
-  NaturalStreamProcessorParams params_;
+  StreamProcessorParams params_;
 
   // Regardless of which type of codec was created, these track the input
   // FormatDetails.
@@ -1962,8 +1946,6 @@ class CodecImpl final : public fidl::Server<fuchsia_media::StreamProcessor>,
   // The core codec should only call this method at times when there is a
   // current stream, not between streams.
   void onCoreCodecFailStream(fuchsia_media::StreamError error) override;
-  // Deprecated HLCPP soft-transition override; delegates to natural overload above.
-  void onCoreCodecFailStream(fuchsia::media::StreamError error) override;
 
   void onCoreCodecResetStreamAfterCurrentFrame() override;
 
@@ -2033,10 +2015,6 @@ class CodecImpl final : public fidl::Server<fuchsia_media::StreamProcessor>,
 
   std::optional<CoreCodecGetBufferCollectionConstraints3Result>
   CoreCodecGetBufferCollectionConstraints3(CodecPort port) __TA_EXCLUDES(lock_) override;
-  fuchsia_sysmem2::BufferCollectionConstraints CoreCodecGetBufferCollectionConstraints2(
-      CodecPort port, const fuchsia::media::StreamBufferConstraints& stream_buffer_constraints,
-      const fuchsia::media::StreamBufferPartialSettings& partial_settings)
-      __TA_EXCLUDES(lock_) override;
 
   [[nodiscard]] uint64_t CoreCodecGetConstraintsVersion(CodecPort port)
       __TA_EXCLUDES(lock_) override;

@@ -6,7 +6,6 @@
 #define SRC_MEDIA_LIB_CODEC_IMPL_INCLUDE_LIB_MEDIA_CODEC_IMPL_CODEC_INPUT_ITEM_H_
 
 #include <fidl/fuchsia.media/cpp/fidl.h>
-#include <fuchsia/media/cpp/fidl.h>
 
 #include <memory>
 
@@ -24,8 +23,6 @@ class CodecInputItem {
   static CodecInputItem Invalid();
   static CodecInputItem FormatDetails(
       std::shared_ptr<const fuchsia_media::FormatDetails> format_details);
-  // Deprecated HLCPP soft-transition overload; prefer the natural overload above.
-  static CodecInputItem FormatDetails(const fuchsia::media::FormatDetails& format_details);
   static CodecInputItem Packet(const CodecPacket* packet);
   static CodecInputItem EndOfStream();
 
@@ -36,8 +33,6 @@ class CodecInputItem {
 
   const fuchsia_media::FormatDetails& format_details2() const;
   const std::shared_ptr<const fuchsia_media::FormatDetails>& format_details_ptr() const;
-  // Deprecated HLCPP soft-transition accessor; prefer format_details2() above.
-  const fuchsia::media::FormatDetails& format_details();
   const CodecPacket* packet() const;
 
  private:
@@ -50,8 +45,6 @@ class CodecInputItem {
 
   bool is_valid_ = true;
   std::shared_ptr<const fuchsia_media::FormatDetails> format_details_;
-  // Lazily populated only for callers still using deprecated HLCPP format_details().
-  mutable std::unique_ptr<fuchsia::media::FormatDetails> hlcpp_format_details_;
   // If nullptr, is_end_of_stream() is true.
   const CodecPacket* packet_ = nullptr;
 

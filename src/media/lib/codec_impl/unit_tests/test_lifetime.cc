@@ -70,7 +70,7 @@ class CodecImplLifetime : public gtest::RealLoopFixture {
   }
 
   void Create(bool bind = true, bool delete_async = false,
-              CodecImpl::NaturalStreamProcessorParams params = CreateDecoderParams()) {
+              CodecImpl::StreamProcessorParams params = CreateDecoderParams()) {
     // Just hold onto the server end and never connect it to anything, for now.
     auto sysmem_endpoints = fidl::CreateEndpoints<fuchsia_sysmem2::Allocator>();
     ZX_ASSERT(sysmem_endpoints.is_ok());

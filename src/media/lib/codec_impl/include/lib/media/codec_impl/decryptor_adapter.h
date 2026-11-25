@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.media/cpp/fidl.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
-#include <fuchsia/media/drm/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/inspect/cpp/inspect.h>
@@ -31,15 +30,6 @@ class DecryptorAdapter : public CodecAdapter {
     std::vector<uint8_t> init_vector;
     std::optional<fuchsia_media::EncryptionPattern> pattern;
     std::vector<fuchsia_media::SubsampleEntry> subsamples;
-  };
-
-  // Deprecated HLCPP soft-transition struct; prefer EncryptionParams2 above.
-  struct EncryptionParams {
-    std::string scheme;
-    std::vector<uint8_t> key_id;
-    std::vector<uint8_t> init_vector;
-    std::optional<fuchsia::media::EncryptionPattern> pattern;
-    std::vector<fuchsia::media::SubsampleEntry> subsamples;
   };
 
   struct InputBuffer {
@@ -107,13 +97,7 @@ class DecryptorAdapter : public CodecAdapter {
   virtual std::optional<fuchsia_media::StreamError> Decrypt(const EncryptionParams2& params,
                                                             const InputBuffer& input,
                                                             const OutputBuffer& output,
-                                                            CodecPacket* output_packet);
-  // Deprecated HLCPP soft-transition overload; prefer the natural overload above.
-  // Override exactly one of this pair; overriding neither panics at runtime.
-  virtual std::optional<fuchsia::media::StreamError> Decrypt(const EncryptionParams& params,
-                                                             const InputBuffer& input,
-                                                             const OutputBuffer& output,
-                                                             CodecPacket* output_packet);
+                                                            CodecPacket* output_packet) = 0;
 
  protected:
   // GetSecureOutputMemoryConstraints2

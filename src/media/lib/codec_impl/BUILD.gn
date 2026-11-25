@@ -27,7 +27,6 @@ config("codec_impl_dynamic_config") {
 
 _codec_impl_internal_sources = [
   "codec_adapter.cc",
-  "codec_adapter_events.cc",
   "codec_admission_control.cc",
   "codec_buffer.cc",
   "codec_diagnostics.cc",
@@ -67,16 +66,10 @@ _codec_impl_internal_public_deps = [
   "//sdk/fidl/fuchsia.media.drm:fuchsia.media.drm_cpp",
   "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_cpp",
   "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-
-  # Temporary soft-transition HLCPP deps until all out-of-repo consumers
-  # migrate to natural FIDL.
-  "//sdk/fidl/fuchsia.media:fuchsia.media_hlcpp",
-  "//sdk/fidl/fuchsia.media.drm:fuchsia.media.drm_hlcpp",
-  "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_hlcpp",
   "//sdk/lib/async:async-cpp",
+  "//sdk/lib/async-default",
   "//sdk/lib/async-loop:async-loop-cpp",
   "//sdk/lib/async-loop:async-loop-default",
-  "//sdk/lib/fidl/cpp:hlcpp_conversion",
   "//sdk/lib/fit",
   "//sdk/lib/inspect/component/cpp",
   "//src/lib/ddk",
@@ -91,14 +84,11 @@ _codec_impl_internal_public_deps = [
   "//zircon/system/ulib/thread-safe-deleter",
   "//zircon/system/ulib/trace",
   "//zircon/system/ulib/trace-vthread",
+  "//zircon/system/ulib/zx",
   "//zircon/third_party/ulib/safemath",
 ]
 
 _codec_impl_internal_deps = [
-  # Temporary soft-transition HLCPP conversion deps.
-  "//sdk/fidl/fuchsia.media:fuchsia.media_cpp_hlcpp_conversion",
-  "//sdk/fidl/fuchsia.media.drm:fuchsia.media.drm_cpp_hlcpp_conversion",
-  "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_cpp_hlcpp_conversion",
   "//sdk/lib/memory_barriers",
   "//sdk/lib/syslog/cpp",
   "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",

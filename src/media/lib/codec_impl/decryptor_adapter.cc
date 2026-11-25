@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.media/cpp/fidl.h>
-#include <fidl/fuchsia.media/cpp/hlcpp_conversion.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/media/codec_impl/codec_impl.h>
@@ -335,35 +334,6 @@ void DecryptorAdapter::CoreCodecMidStreamOutputBufferReConfigPrepare() {
 
 void DecryptorAdapter::CoreCodecMidStreamOutputBufferReConfigFinish() {
   // For this adapter, nothing to do here.
-}
-
-std::optional<fuchsia_media::StreamError> DecryptorAdapter::Decrypt(const EncryptionParams2& params,
-                                                                    const InputBuffer& input,
-                                                                    const OutputBuffer& output,
-                                                                    CodecPacket* output_packet) {
-  EncryptionParams hlcpp_params;
-  hlcpp_params.scheme = params.scheme;
-  hlcpp_params.key_id = params.key_id;
-  hlcpp_params.init_vector = params.init_vector;
-  if (params.pattern.has_value()) {
-    hlcpp_params.pattern = fidl::NaturalToHLCPP(fuchsia_media::EncryptionPattern(*params.pattern));
-  }
-  hlcpp_params.subsamples.reserve(params.subsamples.size());
-  for (const auto& entry : params.subsamples) {
-    hlcpp_params.subsamples.push_back(fidl::NaturalToHLCPP(fuchsia_media::SubsampleEntry(entry)));
-  }
-  auto hlcpp_result = Decrypt(hlcpp_params, input, output, output_packet);
-  if (!hlcpp_result.has_value()) {
-    return std::nullopt;
-  }
-  return fidl::HLCPPToNatural(std::move(*hlcpp_result));
-}
-
-std::optional<fuchsia::media::StreamError> DecryptorAdapter::Decrypt(const EncryptionParams& params,
-                                                                     const InputBuffer& input,
-                                                                     const OutputBuffer& output,
-                                                                     CodecPacket* output_packet) {
-  ZX_PANIC("DecryptorAdapter subclass must override Decrypt");
 }
 
 fuchsia_sysmem2::BufferMemoryConstraints DecryptorAdapter::GetSecureOutputMemoryConstraints2()

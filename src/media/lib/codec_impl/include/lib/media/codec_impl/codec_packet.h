@@ -16,7 +16,7 @@
 class CodecImpl;
 class CodecPacketForTest;
 
-// Instances of this class are 1:1 with fuchsia::media::Packet.
+// Instances of this class are 1:1 with fuchsia_media::Packet.
 class CodecPacket {
  public:
   ~CodecPacket();

@@ -94,7 +94,7 @@ class CodecBuffer {
   // This is the same value as buffer_lifetime_ordinal in StreamProcessor FIDL.
   uint64_t lifetime_ordinal() const { return buffer_info_.lifetime_ordinal; }
 
-  // This matches the buffer_index field of fuchsia::media::Packet when the packet refers to this
+  // This matches the buffer_index field of fuchsia_media::Packet when the packet refers to this
   // buffer.
   uint32_t index() const { return buffer_info_.index; }
 

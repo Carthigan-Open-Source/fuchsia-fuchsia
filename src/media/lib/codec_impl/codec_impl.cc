@@ -3,11 +3,8 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.media.drm/cpp/fidl.h>
-#include <fidl/fuchsia.media.drm/cpp/hlcpp_conversion.h>
 #include <fidl/fuchsia.media/cpp/fidl.h>
-#include <fidl/fuchsia.media/cpp/hlcpp_conversion.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
-#include <fidl/fuchsia.mediacodec/cpp/hlcpp_conversion.h>
 #include <inttypes.h>
 #include <lib/async/cpp/task.h>
 #include <lib/closure-queue/closure_queue.h>
@@ -141,8 +138,8 @@ std::optional<CodecPort> CodecPortFromFidlPort(fuchsia_media::Port port) {
 
 void NormalizeInputFormatDetails(fuchsia_media::FormatDetails* format_details, bool is_decryptor);
 
-CodecImpl::NaturalStreamProcessorParams EnsureInitialInputFormatDetailsVersionOrdinal(
-    CodecImpl::NaturalStreamProcessorParams params) {
+CodecImpl::StreamProcessorParams EnsureInitialInputFormatDetailsVersionOrdinal(
+    CodecImpl::StreamProcessorParams params) {
   fuchsia_media::FormatDetails* input_details = std::visit(
       [](auto& p) {
         if (!p.input_details().has_value()) {
@@ -157,15 +154,6 @@ CodecImpl::NaturalStreamProcessorParams EnsureInitialInputFormatDetailsVersionOr
   const bool is_decryptor = std::holds_alternative<fuchsia_media_drm::DecryptorParams>(params);
   NormalizeInputFormatDetails(input_details, is_decryptor);
   return params;
-}
-
-CodecImpl::NaturalStreamProcessorParams ToNaturalStreamProcessorParams(
-    CodecImpl::StreamProcessorParams params) {
-  return std::visit(
-      [](auto&& p) -> CodecImpl::NaturalStreamProcessorParams {
-        return fidl::HLCPPToNatural(std::move(p));
-      },
-      std::move(params));
 }
 
 constexpr uint32_t kIntelYTiledHeightAlignment = 32u;
@@ -790,14 +778,6 @@ void CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(
 }
 
 // static
-void CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(
-    fuchsia::media::FormatDetails* format_details, bool is_decryptor) {
-  fuchsia_media::FormatDetails natural = fidl::HLCPPToNatural(std::move(*format_details));
-  EnsureInputFormatDetailsNormalized(&natural, is_decryptor);
-  *format_details = fidl::NaturalToHLCPP(std::move(natural));
-}
-
-// static
 void CodecImpl::EnsureFormatDetailsBridgedForTesting(fuchsia_media::FormatDetails* format_details) {
   EnsureFormatDetailsBridged(format_details);
 }
@@ -871,8 +851,7 @@ class __TA_SCOPED_CAPABILITY ScopedLock {
 
 CodecImpl::CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
                      std::unique_ptr<CodecAdmission> codec_admission,
-                     async_dispatcher_t* shared_fidl_dispatcher,
-                     NaturalStreamProcessorParams params,
+                     async_dispatcher_t* shared_fidl_dispatcher, StreamProcessorParams params,
                      fidl::ServerEnd<fuchsia_media::StreamProcessor> server_end)
     // The parameters to CodecAdapter constructor here aren't important.
     : CodecAdapter(lock_, this),
@@ -897,14 +876,6 @@ CodecImpl::CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
       },
       params_);
 }
-
-CodecImpl::CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
-                     std::unique_ptr<CodecAdmission> codec_admission,
-                     async_dispatcher_t* shared_fidl_dispatcher, StreamProcessorParams params,
-                     fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request)
-    : CodecImpl(std::move(sysmem), std::move(codec_admission), shared_fidl_dispatcher,
-                ToNaturalStreamProcessorParams(std::move(params)),
-                fidl::ServerEnd<fuchsia_media::StreamProcessor>(request.TakeChannel())) {}
 
 CodecImpl::~CodecImpl() {
   // We need ~binding_ref_ to run on fidl_thread() else it's not safe to
@@ -1163,7 +1134,7 @@ void CodecImpl::BindAsync(fit::closure error_handler) {
       if (IsStopping()) {
         return;
       }
-      // If the fuchsia::sysmem2::Allocator connection dies, so does this CodecImpl.
+      // If the fuchsia_sysmem2::Allocator connection dies, so does this CodecImpl.
       //
       // In case of client code calling ~CodecImpl, this error handler is prevented from running by
       // synchronously unbinding in ~CodecImpl.
@@ -2501,9 +2472,12 @@ CodecImpl::GetBufferConstraintsForDynamic(ScopedLock& lock, CodecPort port,
   // ~ScopedUnlock.
   lock.AssertHeld(lock_);
 
-  // CodecAdapter(s) with IsSupportsDynamicBuffers() true are required to override
-  // CoreCodecGetBufferCollectionConstraints3 and fill out the constraints field.
-  ZX_DEBUG_ASSERT(maybe_result.has_value());
+  // CodecAdapter(s) are required to override CoreCodecGetBufferCollectionConstraints3 and not
+  // return std::nullopt.
+  if (!maybe_result.has_value()) {
+    FailLocked("CoreCodecGetBufferCollectionConstraints3() returned std::nullopt");
+    return std::nullopt;
+  }
   auto& result = *maybe_result;
   *out_codec_adapter_constraints_version = result.constraints_version;
   auto& constraints = maybe_result->constraints;
@@ -3916,7 +3890,7 @@ void CodecImpl::EnsureUnbindCompleted() {
     ZX_DEBUG_ASSERT(!port_settings_[kInputPort]);
     ZX_DEBUG_ASSERT(!port_settings_[kOutputPort]);
 
-    // Unbind the sysmem_ fuchsia::sysmem2::Allocator connection - this also ensures that any
+    // Unbind the sysmem_ fuchsia_sysmem2::Allocator connection - this also ensures that any
     // in-flight requests' completions will not run.
     //
     // We check sysmem_.is_valid() here because the current fidl_thread work item can be be running
@@ -4132,50 +4106,32 @@ void CodecImpl::SetBufferSettingsCommon(
   ZX_DEBUG_ASSERT(!port_settings_[port]->partial_settings().sysmem_token().has_value());
   ZX_DEBUG_ASSERT(!port_settings_[port]->partial_settings().sysmem2_token().has_value());
 
-  fuchsia_sysmem2::BufferCollectionConstraints buffer_collection_constraints =
-      [this, port, &lock, &stream_constraints]() {
-        // port_settings_[port] can only change on this thread so are safe to
-        // read outside the lock.
-        lock.AssertHeld(lock_);
-        ScopedUnlock unlock(*this);
-        // The constraints returned here won't depend on buffer_constraints_version_ordinal or
-        // buffer_lifetime_ordinal, but for output port, can depend on the output requirements of
-        // the current position in an active stream.
-        auto result = CoreCodecGetBufferCollectionConstraints3(port);
-        if (result.has_value()) {
-          return std::move(result->constraints);
-        }
-        // CodecAdapters with IsSupportsDynamicBuffers() true must override
-        // CoreCodecGetBufferCollectionConstraints3 and fill out the result's constraints field.
-        ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_);
-        // fall back to CoreCodecGetBufferCollectionConstraints2
-        fuchsia::media::StreamBufferPartialSettings hlcpp_partial_settings;
-        const auto& ps = port_settings_[port]->partial_settings();
-        if (ps.buffer_lifetime_ordinal().has_value()) {
-          hlcpp_partial_settings.set_buffer_lifetime_ordinal(*ps.buffer_lifetime_ordinal());
-        }
-        if (ps.buffer_constraints_version_ordinal().has_value()) {
-          hlcpp_partial_settings.set_buffer_constraints_version_ordinal(
-              *ps.buffer_constraints_version_ordinal());
-        }
-        if (ps.single_buffer_mode().has_value()) {
-          hlcpp_partial_settings.set_single_buffer_mode(*ps.single_buffer_mode());
-        }
-        if (ps.packet_count_for_server().has_value()) {
-          hlcpp_partial_settings.set_packet_count_for_server(*ps.packet_count_for_server());
-        }
-        if (ps.packet_count_for_client().has_value()) {
-          hlcpp_partial_settings.set_packet_count_for_client(*ps.packet_count_for_client());
-        }
-        return CoreCodecGetBufferCollectionConstraints2(
-            port, fidl::NaturalToHLCPP(fuchsia_media::StreamBufferConstraints(stream_constraints)),
-            hlcpp_partial_settings);
-      }();
+  std::optional<fuchsia_sysmem2::BufferCollectionConstraints> maybe_buffer_collection_constraints =
+      [this, port, &lock]() -> std::optional<fuchsia_sysmem2::BufferCollectionConstraints> {
+    lock.AssertHeld(lock_);
+    ScopedUnlock unlock(*this);
+    // The constraints returned here won't depend on buffer_constraints_version_ordinal or
+    // buffer_lifetime_ordinal, but for output port, can depend on the output requirements of
+    // the current position in an active stream.
+    auto result = CoreCodecGetBufferCollectionConstraints3(port);
+    if (!result.has_value()) {
+      return std::nullopt;
+    }
+    return std::move(result->constraints);
+  }();
   // TA analysis doesn't pick up on the fact that we're running a lambda above, so doesn't
   // erroneously complain about lock_ not being held here (as it would without the lambda), but
   // regardless, we want to AssertHeld here to verify that lock_ is held here, for consistency with
   // other usages of ScopedUnlock.
   lock.AssertHeld(lock_);
+  // CodecAdapter(s) are required to override CoreCodecGetBufferCollectionConstraints3 and not
+  // return std::nullopt.
+  if (!maybe_buffer_collection_constraints.has_value()) {
+    FailLocked("CoreCodecGetBufferCollectionConstraints3() returned std::nullopt");
+    return;
+  }
+  fuchsia_sysmem2::BufferCollectionConstraints buffer_collection_constraints =
+      std::move(maybe_buffer_collection_constraints.value());
   // The core codec doesn't fill out usage directly.  Instead we fill it out
   // here.
   if (!FixupBufferCollectionConstraintsLocked(port, &buffer_collection_constraints)) {
@@ -6466,60 +6422,56 @@ void CodecImpl::StartIgnoringClientOldOutputConfig(ScopedLock& lock) {
 
 void CodecImpl::TryFillDynamicStreamBufferConstraintsFields(
     CodecPort port, fuchsia_media::StreamBufferConstraints& stream_buffer_constraints) {
-  // We may not get constraints this way, and we prefer not to fall back to
-  // CoreCodecGetBufferCollectionConstraints2 here because that'd be checken-and-egg between
-  // StreamBufferConstraints and a parameter to CoreCodecGetBufferCollectionConstraints2. The fields
-  // we're filling out using this info only need to be filled out if supports_dynamic_buffers, and
-  // supports_dynamic_buffers implies the CodecAdapter implements
-  // CoreCodecGetBufferCollectionConstraints3, so when we need to fill out the fields we'll get the
-  // info we need. As more CodecAdapters implement CoreCodecGetBufferCollectionConstraints3 we'll
-  // fill out the fields in more cases (supports_dynamic_buffers or not).
+  // The fields we're filling out using this info are required when supports_dynamic_buffers, and
+  // are filled out when available for non-dynamic codecs as well.
   auto maybe_constraints_and_version = CoreCodecGetBufferCollectionConstraints3(port);
-  ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ || maybe_constraints_and_version.has_value());
-  if (maybe_constraints_and_version.has_value()) {
-    auto& buffer_collection_constraints = maybe_constraints_and_version->constraints;
+  // CodecAdapter(s) are required to override CoreCodecGetBufferCollectionConstraints3 and not
+  // return std::nullopt.
+  if (!maybe_constraints_and_version.has_value()) {
+    Fail("CoreCodecGetBufferCollectionConstraints3() returned std::nullopt");
+    return;
+  }
+  auto& buffer_collection_constraints = maybe_constraints_and_version->constraints;
+  ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ ||
+                  buffer_collection_constraints.min_buffer_count_for_camping().has_value());
+  if (buffer_collection_constraints.min_buffer_count_for_camping().has_value()) {
+    stream_buffer_constraints.buffer_count_for_server_current() =
+        std::max(*buffer_collection_constraints.min_buffer_count_for_camping(),
+                 buffer_collection_constraints.min_buffer_count().has_value()
+                     ? *buffer_collection_constraints.min_buffer_count()
+                     : 1) +
+        (buffer_collection_constraints.min_buffer_count_for_dedicated_slack().has_value()
+             ? *buffer_collection_constraints.min_buffer_count_for_dedicated_slack()
+             : 0);
+  }
+  if (buffer_collection_constraints.image_format_constraints().has_value()) {
     ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ ||
-                    buffer_collection_constraints.min_buffer_count_for_camping().has_value());
-    if (buffer_collection_constraints.min_buffer_count_for_camping().has_value()) {
-      stream_buffer_constraints.buffer_count_for_server_current() =
-          std::max(*buffer_collection_constraints.min_buffer_count_for_camping(),
-                   buffer_collection_constraints.min_buffer_count().has_value()
-                       ? *buffer_collection_constraints.min_buffer_count()
-                       : 1) +
-          (buffer_collection_constraints.min_buffer_count_for_dedicated_slack().has_value()
-               ? *buffer_collection_constraints.min_buffer_count_for_dedicated_slack()
-               : 0);
-    }
-    if (buffer_collection_constraints.image_format_constraints().has_value()) {
-      ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ ||
-                      !buffer_collection_constraints.image_format_constraints()->empty());
-      if (!buffer_collection_constraints.image_format_constraints()->empty()) {
-        auto& format_zero = buffer_collection_constraints.image_format_constraints()->at(0);
-        ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ ||
-                        format_zero.required_min_size().has_value());
-        if (format_zero.required_min_size().has_value()) {
-          // intentional clone, just for clarity
-          auto min_size = *format_zero.required_min_size();
-          if (format_zero.size_alignment().has_value()) {
-            // This increases the chance that stream_buffer_constraints.size will match the 2d size
-            // sysmem ends up allocating, though this isn't sufficient to guarantee they'll match in
-            // all potential situations, depending on other fields and other participants. The
-            // CodecAdapter should not rely on sysmem to necessarily allocate buffer(s) with `size`
-            // equal to the `min_size` computed here.
-            auto& size_alignment = *format_zero.size_alignment();
-            if (size_alignment.width() != 0) {
-              min_size.width() = fbl::round_up(min_size.width(), size_alignment.width());
-            }
-            if (size_alignment.height() != 0) {
-              min_size.height() = fbl::round_up(min_size.height(), size_alignment.height());
-            }
+                    !buffer_collection_constraints.image_format_constraints()->empty());
+    if (!buffer_collection_constraints.image_format_constraints()->empty()) {
+      auto& format_zero = buffer_collection_constraints.image_format_constraints()->at(0);
+      ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ || format_zero.required_min_size().has_value());
+      if (format_zero.required_min_size().has_value()) {
+        // intentional clone, just for clarity
+        auto min_size = *format_zero.required_min_size();
+        if (format_zero.size_alignment().has_value()) {
+          // This increases the chance that stream_buffer_constraints.size will match the 2d size
+          // sysmem ends up allocating, though this isn't sufficient to guarantee they'll match in
+          // all potential situations, depending on other fields and other participants. The
+          // CodecAdapter should not rely on sysmem to necessarily allocate buffer(s) with `size`
+          // equal to the `min_size` computed here.
+          auto& size_alignment = *format_zero.size_alignment();
+          if (size_alignment.width() != 0) {
+            min_size.width() = fbl::round_up(min_size.width(), size_alignment.width());
           }
-          stream_buffer_constraints.size() = min_size;
+          if (size_alignment.height() != 0) {
+            min_size.height() = fbl::round_up(min_size.height(), size_alignment.height());
+          }
         }
-        ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ || format_zero.pixel_format().has_value());
-        if (format_zero.pixel_format().has_value()) {
-          stream_buffer_constraints.pixel_format() = *format_zero.pixel_format();
-        }
+        stream_buffer_constraints.size() = min_size;
+      }
+      ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ || format_zero.pixel_format().has_value());
+      if (format_zero.pixel_format().has_value()) {
+        stream_buffer_constraints.pixel_format() = *format_zero.pixel_format();
       }
     }
   }
@@ -7497,10 +7449,6 @@ void CodecImpl::onCoreCodecFailCodec(const char* format, ...) {
   vFail(false, local_format.c_str(), args);
   // "this" can be deallocated by this point (as soon as ~lock above).
   va_end(args);
-}
-
-void CodecImpl::onCoreCodecFailStream(fuchsia::media::StreamError error) {
-  onCoreCodecFailStream(fidl::HLCPPToNatural(error));
 }
 
 void CodecImpl::onCoreCodecFailStream(fuchsia_media::StreamError error) {
@@ -8752,25 +8700,8 @@ void CodecImpl::CoreCodecSetForceNewBuffersOnNewDimensions(bool force) {
 std::optional<CodecAdapter::CoreCodecGetBufferCollectionConstraints3Result>
 CodecImpl::CoreCodecGetBufferCollectionConstraints3(CodecPort port) {
   ZX_DEBUG_ASSERT(port == kInputPort && IsStreamControl() || port == kOutputPort && IsFidl());
-  auto result = codec_adapter_->CoreCodecGetBufferCollectionConstraints3(port);
-  // When is_supports_dynamic_buffers_, must has_value(). When !is_supports_dynamic_buffers_, may
-  // has_value().
-  ZX_DEBUG_ASSERT(!is_supports_dynamic_buffers_ || result.has_value());
-  return result;
-}
-
-fuchsia_sysmem2::BufferCollectionConstraints CodecImpl::CoreCodecGetBufferCollectionConstraints2(
-    CodecPort port, const fuchsia::media::StreamBufferConstraints& stream_buffer_constraints,
-    const fuchsia::media::StreamBufferPartialSettings& partial_settings) {
-  ZX_DEBUG_ASSERT(port == kInputPort && IsStreamControl() || port == kOutputPort && IsFidl());
-  // We don't intend to send the sysmem token to the core codec directly, just
-  // because it doesn't really need to participate directly that way, and this
-  // lets us keep direct interaction with sysmem in CodecImpl instead of each
-  // core codec.
-  ZX_DEBUG_ASSERT(!partial_settings.has_sysmem2_token());
-  ZX_DEBUG_ASSERT(!partial_settings.has_sysmem_token());
-  return codec_adapter_->CoreCodecGetBufferCollectionConstraints2(port, stream_buffer_constraints,
-                                                                  partial_settings);
+  // Callers fail the CodecImpl if the result is std::nullopt.
+  return codec_adapter_->CoreCodecGetBufferCollectionConstraints3(port);
 }
 
 uint64_t CodecImpl::CoreCodecGetConstraintsVersion(CodecPort port) {
