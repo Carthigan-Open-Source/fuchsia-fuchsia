@@ -21,13 +21,16 @@ use fidl_fuchsia_time_alarms as ftalarms;
 use fidl_fuchsia_usb_policy as usb_policy;
 use fuchsia_component::client::Service;
 
+use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_hardware_usb_policy::DeviceState;
 use fuchsia_async::TimeoutExt as _;
 
 use futures::channel::mpsc as fmpsc;
+use futures::future::{Fuse, FusedFuture as _};
 use futures::{FutureExt, StreamExt};
 
-use log::warn;
+use log::{info, warn};
+use std::collections::VecDeque;
 use std::sync::Arc;
 mod controller;
 
@@ -73,6 +76,9 @@ struct UsbPolicySharedStateInner {
 
     /// Optional injected `fcharger::DebugProxy` for testing.
     charger_debug_override: Option<fcharger::DebugProxy>,
+
+    #[cfg(test)]
+    install_count: usize,
 }
 
 /// A thread-safe wrapper around `UsbPolicySharedStateInner` that encapsulates locking.
@@ -100,6 +106,8 @@ impl UsbPolicySharedState {
                 sag_override: None,
                 usb_power_debug_override: None,
                 charger_debug_override: None,
+                #[cfg(test)]
+                install_count: 0,
             }),
             cable_op_lock: futures::lock::Mutex::new(()),
             serial_number,
@@ -114,20 +122,49 @@ impl UsbPolicySharedState {
         self.serial_number.clone()
     }
 
+    /// Installs `state` as the current controller, closing any previously installed controller.
+    ///
+    /// Lock order: `UsbPolicySharedState::inner`, then the `ControllerState` lock, then the
+    /// `SharedInspectHistory` lock.
     pub fn set_controller(&self, state: Arc<controller::ControllerState>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = inner.controller.take() {
+        #[cfg(test)]
+        {
+            inner.install_count += 1;
+        }
+        let old = inner.controller.replace(state.clone());
+        if let Some(old) = old
+            && !Arc::ptr_eq(&old, &state)
+        {
             old.close();
         }
-        inner.controller = Some(state);
+        state.record_current_state();
         for sender in inner.waiters.drain(..) {
             let _ = sender.send(());
         }
     }
 
+    #[cfg(test)]
     pub fn clear_controller(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = inner.controller.take() {
+            old.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn install_count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).install_count
+    }
+
+    #[cfg(test)]
+    pub fn waiter_count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiters.len()
+    }
+
+    pub fn clear_controller_if_current(&self, expected: &Arc<controller::ControllerState>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = inner.controller.take_if(|current| Arc::ptr_eq(current, expected)) {
             old.close();
         }
     }
@@ -215,13 +252,23 @@ impl UsbPolicySharedState {
         inner.charger_debug_override = Some(proxy);
     }
 
-    pub async fn wait_for_controller(&self) -> Arc<controller::ControllerState> {
+    /// Waits for an open controller and subscribes to it without returning an `Arc` handle to the
+    /// caller, so long-lived `PolicyProvider` tasks cannot pin stale `ControllerState` instances.
+    pub async fn subscribe_to_controller(
+        &self,
+    ) -> (controller::UsbState, fmpsc::UnboundedReceiver<controller::UsbState>) {
         loop {
             let rx = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(controller) = &inner.controller {
-                    return controller.clone();
+                    if let Some(subscription) = controller.try_subscribe() {
+                        return subscription;
+                    }
+                    // The controller closed before `clear_controller_if_current()` removed it;
+                    // drop the stale reference.
+                    inner.controller = None;
                 }
+                inner.waiters.retain(|w| !w.is_canceled());
                 let (sender, receiver) = futures::channel::oneshot::channel();
                 inner.waiters.push(sender);
                 receiver
@@ -694,8 +741,7 @@ async fn wait_for_state_change(
                     );
                 }
                 // Already NotAttached or notified; wait for the next controller.
-                let state = shared_state.wait_for_controller().await;
-                let (new_initial, new_rx) = state.subscribe();
+                let (new_initial, new_rx) = shared_state.subscribe_to_controller().await;
                 rx = new_rx;
                 if new_initial != current_state {
                     return (new_initial, rx);
@@ -709,9 +755,7 @@ async fn run_provider_server(
     mut stream: usb_policy::PolicyProviderRequestStream,
     shared_state: Arc<UsbPolicySharedState>,
 ) {
-    let state = shared_state.wait_for_controller().await;
-    let (initial_state, mut rx) = state.subscribe();
-    let mut current_state = initial_state;
+    let (mut current_state, mut rx) = shared_state.subscribe_to_controller().await;
     // We haven't sent anything to the client yet, so the first WatchDeviceState
     // should get `current_state`.
     let mut is_first_call = true;
@@ -905,39 +949,197 @@ async fn run_health_server(
     }
 }
 
+struct ControllerClearGuard<'a> {
+    shared_state: &'a Arc<UsbPolicySharedState>,
+    controller_state: Arc<controller::ControllerState>,
+}
+
+impl Drop for ControllerClearGuard<'_> {
+    fn drop(&mut self) {
+        self.shared_state.clear_controller_if_current(&self.controller_state);
+    }
+}
+
+async fn monitor_controller_instance(
+    controller: fpolicy::ControllerProxy,
+    shared_state: &Arc<UsbPolicySharedState>,
+    inspect_history: controller::SharedInspectHistory,
+) -> Result<(), Error> {
+    // Install the controller immediately rather than waiting for the first WatchDeviceState reply:
+    // if usb-policy restarts while a peripheral controller is already bound, WatchDeviceState may
+    // hang until the next physical USB event.
+    let controller_state = Arc::new(controller::ControllerState::with_inspect_history(
+        controller,
+        DeviceState::NotAttached,
+        0,
+        inspect_history,
+    ));
+    shared_state.set_controller(controller_state.clone());
+    let _clear_guard =
+        ControllerClearGuard { shared_state, controller_state: controller_state.clone() };
+    controller_state.monitor_device_state().await
+}
+
+#[derive(Debug)]
+struct DiscoveryOutcome {
+    deferred: bool,
+    result: Result<(), Error>,
+}
+
+fn log_discovery_restart(outcome: DiscoveryOutcome) {
+    match outcome {
+        DiscoveryOutcome { deferred: true, result: Err(e) } => info!(
+            "Active controller exited after background discovery failure ({e:?}); restarting discovery"
+        ),
+        DiscoveryOutcome { deferred: true, result: Ok(()) } => info!(
+            "Active controller exited after controller service directory watcher ended; restarting discovery"
+        ),
+        DiscoveryOutcome { deferred: false, result: Err(e) } => {
+            warn!("Background discovery failed ({e:?}); restarting discovery");
+        }
+        DiscoveryOutcome { deferred: false, result: Ok(()) } => {
+            warn!("Controller service directory watcher ended; restarting discovery");
+        }
+    }
+}
+
+/// Watches `service` on a single directory-watcher stream while concurrently monitoring the active
+/// controller instance.
+///
+/// Using `ServiceInstanceStream::with_idle_signal` lets initial `EXISTING` instances be drained
+/// immediately from the directory watcher without letting a dying `EXISTING` entry in arbitrary
+/// directory order preempt an active controller (closed `EXISTING` channels are skipped via
+/// `is_closed()` before promotion to active). Any new instance published after `WatchEvent::IDLE`
+/// (`ADDED`) immediately supersedes the active controller and clears older `EXISTING` fallbacks so
+/// a wedged `WatchDeviceState` retry loop cannot stall recovery. If the directory watcher stream
+/// ends or fails while a controller is active, the active controller remains running until it exits
+/// on its own before restarting discovery.
+async fn monitor_service_instances(
+    service: Service<fpolicy::ServiceMarker>,
+    shared_state: &Arc<UsbPolicySharedState>,
+    inspect_history: &controller::SharedInspectHistory,
+) -> DiscoveryOutcome {
+    let (idle_tx, idle_rx) = futures::channel::oneshot::channel();
+    let instance_stream = match service.watch().await {
+        Ok(stream) => stream.with_idle_signal(idle_tx),
+        Err(e) => return DiscoveryOutcome { deferred: false, result: Err(e) },
+    };
+    monitor_instance_stream(instance_stream, idle_rx, shared_state, inspect_history).await
+}
+
+async fn monitor_instance_stream<S>(
+    instance_stream: S,
+    mut idle_rx: futures::channel::oneshot::Receiver<()>,
+    shared_state: &Arc<UsbPolicySharedState>,
+    inspect_history: &controller::SharedInspectHistory,
+) -> DiscoveryOutcome
+where
+    S: futures::Stream<Item = Result<fpolicy::ServiceProxy, Error>> + Unpin,
+{
+    let mut instance_stream = Some(instance_stream);
+    let mut is_idle = false;
+    let mut pending_existing: VecDeque<fpolicy::ControllerProxy> = VecDeque::new();
+    let mut active_monitor = Fuse::terminated();
+    let mut watcher_exit: Option<DiscoveryOutcome> = None;
+
+    let start_monitor = |proxy: fpolicy::ControllerProxy| {
+        monitor_controller_instance(proxy, shared_state, inspect_history.clone()).boxed().fuse()
+    };
+
+    loop {
+        if active_monitor.is_terminated() {
+            while let Some(next) = pending_existing.pop_front() {
+                if !next.is_closed() {
+                    active_monitor = start_monitor(next);
+                    break;
+                }
+            }
+            if active_monitor.is_terminated()
+                && let Some(outcome) = watcher_exit.take()
+            {
+                return outcome;
+            }
+        }
+
+        futures::select_biased! {
+            res = active_monitor => {
+                if let Err(e) = res {
+                    return DiscoveryOutcome { deferred: false, result: Err(e) };
+                }
+            }
+            maybe_instance = async {
+                match instance_stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
+                let result = match maybe_instance {
+                    Some(Ok(instance)) => {
+                        let controller = match instance.connect_to_controller() {
+                            Ok(controller) => controller,
+                            Err(e) => {
+                                warn!("Failed to connect to controller service instance: {e:?}");
+                                continue;
+                            }
+                        };
+                        if !is_idle && matches!(idle_rx.try_recv(), Ok(Some(()))) {
+                            is_idle = true;
+                        }
+                        if is_idle {
+                            // A newly published instance after IDLE supersedes any active or queued
+                            // earlier controller immediately.
+                            pending_existing.clear();
+                            active_monitor = start_monitor(controller);
+                        } else if active_monitor.is_terminated() {
+                            active_monitor = start_monitor(controller);
+                        } else {
+                            pending_existing.push_back(controller);
+                        }
+                        continue;
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(()),
+                };
+                instance_stream = None;
+                let deferred = !active_monitor.is_terminated();
+                if deferred {
+                    match &result {
+                        Err(err) => warn!(
+                            "Controller service directory watcher failed while controller active ({err:?}); keeping active controller running"
+                        ),
+                        Ok(()) => warn!(
+                            "Controller service directory watcher ended while controller active; keeping active controller running"
+                        ),
+                    }
+                }
+                watcher_exit = Some(DiscoveryOutcome { deferred, result });
+            }
+        }
+    }
+}
+
 async fn run_usb_policy_service() -> Result<(), Error> {
     let serial_number = fetch_serial_number().await;
     let shared_state = Arc::new(UsbPolicySharedState::new_with_serial(serial_number));
+    let inspect_history = controller::SharedInspectHistory::new(
+        fuchsia_inspect::component::inspector().root().clone_weak(),
+    );
 
     let shared_state_clone = shared_state.clone();
     let scope = fuchsia_async::Scope::new();
     let _task = scope.spawn(async move {
         loop {
-            let result = async {
-                let client = Service::open(fpolicy::ServiceMarker)?;
-                let instance = client.watch_for_any().await?;
-                let controller = instance.connect_to_controller()?;
-                let inspector = fuchsia_inspect::component::inspector();
-                let inspect_node = inspector.root().create_child("usb_state_history");
-                let controller_state = Arc::new(controller::ControllerState::new(
-                    controller,
-                    DeviceState::NotAttached,
-                    0,
-                    inspect_node,
-                ));
-                shared_state_clone.set_controller(controller_state.clone());
-                let monitor_res = controller_state.monitor_device_state().await;
-                shared_state_clone.clear_controller();
-                monitor_res
-            }
+            let outcome = match Service::open(fpolicy::ServiceMarker) {
+                Ok(client) => {
+                    monitor_service_instances(client, &shared_state_clone, &inspect_history).await
+                }
+                Err(e) => DiscoveryOutcome { deferred: false, result: Err(e) },
+            };
+            log_discovery_restart(outcome);
+            fuchsia_async::Timer::new(zx::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(500),
+            ))
             .await;
-            if let Err(e) = result {
-                warn!("Background discovery failed: {:?}", e);
-                fuchsia_async::Timer::new(zx::MonotonicInstant::after(
-                    zx::MonotonicDuration::from_millis(500),
-                ))
-                .await;
-            }
         }
     });
 
@@ -983,8 +1185,10 @@ async fn main() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl::endpoints::create_proxy_and_stream;
+    use diagnostics_assertions::{AnyProperty, assert_data_tree};
+    use fidl::endpoints::{ServiceProxy as _, create_proxy_and_stream};
     use fuchsia_async as fasync;
+    use std::task::Poll;
 
     #[fuchsia::test]
     async fn test_health_report() -> Result<(), anyhow::Error> {
@@ -2508,6 +2712,927 @@ mod tests {
         assert_eq!(update_3.state, Some(DeviceState::Attached));
         assert_eq!(update_3.address, Some(42));
 
+        Ok(())
+    }
+
+    async fn spawn_configured_controller(
+        shared_state: &Arc<UsbPolicySharedState>,
+        inspect_history: &controller::SharedInspectHistory,
+        address: u8,
+    ) -> Result<(fpolicy::ControllerRequestStream, fasync::Task<Result<(), Error>>), anyhow::Error>
+    {
+        let (proxy, mut stream) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let monitor_shared = shared_state.clone();
+        let monitor_history = inspect_history.clone();
+        let monitor_task = fasync::Task::spawn(async move {
+            monitor_controller_instance(proxy, &monitor_shared, monitor_history).await
+        });
+
+        match stream.next().await {
+            Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                responder.send(Ok(&fpolicy::DeviceStateUpdate {
+                    state: Some(DeviceState::Configured),
+                    address: Some(address),
+                    ..Default::default()
+                }))?;
+            }
+            other => {
+                return Err(format_err!(
+                    "Unexpected controller request for address {address}: {other:?}"
+                ));
+            }
+        }
+        Ok((stream, monitor_task))
+    }
+
+    async fn wait_for_configured_state(
+        provider_proxy: &usb_policy::PolicyProviderProxy,
+    ) -> Result<fpolicy::DeviceStateUpdate, anyhow::Error> {
+        loop {
+            let update = provider_proxy
+                .watch_device_state()
+                .await?
+                .map_err(|e| format_err!("watch failed: {e:?}"))?;
+            if update.state == Some(DeviceState::Configured) {
+                return Ok(update);
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_provider_server_drops_initial_controller_and_updates_inspect_across_lifecycle()
+    -> Result<(), anyhow::Error> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let inspect_history = controller::SharedInspectHistory::new(inspector.root().clone_weak());
+        assert_data_tree!(inspector, root: {});
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let (provider_proxy, provider_stream) =
+            create_proxy_and_stream::<usb_policy::PolicyProviderMarker>();
+
+        let scope = fasync::Scope::new();
+        scope.spawn(run_provider_server(provider_stream, shared_state.clone()));
+
+        // 1. First controller binds and transitions to Configured(7).
+        let (mut stream_1, monitor_task_1) =
+            spawn_configured_controller(&shared_state, &inspect_history, 7).await?;
+
+        // Wait until the provider client receives Configured(7), confirming run_provider_server
+        // has subscribed to controller 1.
+        let update = wait_for_configured_state(&provider_proxy).await?;
+        assert_eq!(update.address, Some(7));
+
+        let weak_controller_1 = {
+            let active = shared_state
+                .get_controller()
+                .ok_or_else(|| format_err!("Expected controller 1 to be active"))?;
+            Arc::downgrade(&active)
+        };
+
+        // 2. Wait for the follow-up WatchDeviceState so Configured(7) is committed to Inspect,
+        // then close controller 1 (e.g. role switch to Host mode).
+        assert!(matches!(
+            stream_1.next().await,
+            Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { .. }))
+        ));
+        drop(stream_1);
+        monitor_task_1.await?;
+
+        // Client receives NotAttached, controller 1 has no remaining strong references pinned by
+        // the long-lived PolicyProvider server task, and Inspect immediately reflects NotAttached.
+        let disconnect_update = provider_proxy
+            .watch_device_state()
+            .await?
+            .map_err(|e| format_err!("watch failed: {:?}", e))?;
+        assert_eq!(disconnect_update.state, Some(DeviceState::NotAttached));
+        assert_eq!(disconnect_update.address, Some(0));
+        assert!(
+            weak_controller_1.upgrade().is_none(),
+            "run_provider_server leaked strong reference to initial ControllerState"
+        );
+        assert_data_tree!(inspector, root: {
+            usb_state_history: {
+                "0": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+                "1": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 7u64,
+                },
+                "2": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+            }
+        });
+
+        // 3. Replacement controller 2 binds (return to Peripheral mode) and reaches Configured(8).
+        let (mut stream_2, monitor_task_2) =
+            spawn_configured_controller(&shared_state, &inspect_history, 8).await?;
+
+        let reconnect_update = provider_proxy
+            .watch_device_state()
+            .await?
+            .map_err(|e| format_err!("watch failed: {:?}", e))?;
+        assert_eq!(reconnect_update.state, Some(DeviceState::Configured));
+        assert_eq!(reconnect_update.address, Some(8));
+
+        // Ensure monitor_task_2 has recorded Configured(8) before dropping the responder & stream
+        // to close the channel and let monitor_task_2 exit cleanly.
+        assert!(matches!(
+            stream_2.next().await,
+            Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { .. }))
+        ));
+        drop(stream_2);
+        monitor_task_2.await?;
+
+        assert_data_tree!(inspector, root: {
+            usb_state_history: {
+                "0": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+                "1": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 7u64,
+                },
+                "2": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+                "3": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 8u64,
+                },
+                "4": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+            }
+        });
+
+        drop(provider_proxy);
+        scope.join().await;
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_monitor_controller_instance_clears_state_when_cancelled()
+    -> Result<(), anyhow::Error> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let inspect_history = controller::SharedInspectHistory::new(inspector.root().clone_weak());
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+
+        let (mut stream, monitor_task) =
+            spawn_configured_controller(&shared_state, &inspect_history, 9).await?;
+        // Wait for the follow-up WatchDeviceState so Configured(9) is deterministically applied
+        // before cancelling monitor_task.
+        let _pending_req = match stream.next().await {
+            Some(Ok(req @ fpolicy::ControllerRequest::WatchDeviceState { .. })) => req,
+            other => return Err(format_err!("Unexpected follow-up controller request: {other:?}")),
+        };
+        let active = shared_state
+            .get_controller()
+            .ok_or_else(|| format_err!("Expected controller to be active"))?;
+        let (_state, mut sub_rx) =
+            active.try_subscribe().ok_or_else(|| format_err!("Expected open controller"))?;
+        let weak_controller = Arc::downgrade(&active);
+
+        // Cancel the monitoring task mid-await; the drop guard must clear and close the controller
+        // even while another strong reference (`active`) is temporarily held.
+        assert!(monitor_task.abort().await.is_none());
+        assert!(shared_state.get_controller().is_none());
+        assert_eq!(sub_rx.next().now_or_never(), Some(None));
+        assert!(active.try_subscribe().is_none());
+        assert_data_tree!(inspector, root: {
+            usb_state_history: {
+                "0": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+                "1": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 9u64,
+                },
+                "2": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+            }
+        });
+
+        drop(active);
+        assert!(weak_controller.upgrade().is_none());
+        drop(stream);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_shared_state_controller_replacement_and_stale_recovery()
+    -> Result<(), anyhow::Error> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let inspect_history = controller::SharedInspectHistory::new(inspector.root().clone_weak());
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+
+        let (proxy_1, _stream_1) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let controller_1 = Arc::new(controller::ControllerState::with_inspect_history(
+            proxy_1,
+            DeviceState::Configured,
+            7,
+            inspect_history.clone(),
+        ));
+        shared_state.set_controller(controller_1.clone());
+        // Re-installing the exact same controller Arc must not close it.
+        shared_state.set_controller(controller_1.clone());
+        let (_s1, mut rx_1) =
+            controller_1.try_subscribe().ok_or_else(|| format_err!("Expected c1 open"))?;
+
+        // Replacing an open attached controller must close the old controller before recording the
+        // new controller's initial state so Inspect reflects
+        // Configured(7) -> NotAttached -> Configured(8).
+        let (proxy_2, _stream_2) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let controller_2 = Arc::new(controller::ControllerState::with_inspect_history(
+            proxy_2,
+            DeviceState::Configured,
+            8,
+            inspect_history.clone(),
+        ));
+        shared_state.set_controller(controller_2.clone());
+        assert_eq!(rx_1.next().now_or_never(), Some(None));
+        assert!(controller_1.try_subscribe().is_none());
+
+        // Clearing with a stale controller pointer must leave the newer replacement intact.
+        shared_state.clear_controller_if_current(&controller_1);
+        let current = shared_state
+            .get_controller()
+            .ok_or_else(|| format_err!("Expected controller_2 to remain installed"))?;
+        assert!(Arc::ptr_eq(&current, &controller_2));
+        assert!(controller_2.try_subscribe().is_some());
+
+        // If the installed controller is closed before clear runs, subscribe_to_controller must
+        // drop the stale reference, prune canceled waiters, and wait for a fresh open controller.
+        controller_2.close();
+        {
+            let canceled_sub_fut = shared_state.subscribe_to_controller();
+            futures::pin_mut!(canceled_sub_fut);
+            assert!(canceled_sub_fut.as_mut().now_or_never().is_none());
+            assert_eq!(shared_state.waiter_count(), 1);
+        }
+        let sub_fut = shared_state.subscribe_to_controller();
+        futures::pin_mut!(sub_fut);
+        assert!(sub_fut.as_mut().now_or_never().is_none());
+        assert_eq!(shared_state.waiter_count(), 1);
+        let sub_fut_2 = shared_state.subscribe_to_controller();
+        futures::pin_mut!(sub_fut_2);
+        assert!(sub_fut_2.as_mut().now_or_never().is_none());
+        assert_eq!(shared_state.waiter_count(), 2);
+        assert!(shared_state.get_controller().is_none());
+
+        let (proxy_3, _stream_3) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let controller_3 = Arc::new(controller::ControllerState::with_inspect_history(
+            proxy_3,
+            DeviceState::Configured,
+            9,
+            inspect_history,
+        ));
+        shared_state.set_controller(controller_3);
+        let (initial_state, _rx_3) = sub_fut.await;
+        assert_eq!(initial_state.device_state, DeviceState::Configured);
+        assert_eq!(initial_state.address, 9);
+        let (initial_state_2, _rx_3b) = sub_fut_2.await;
+        assert_eq!(initial_state_2.device_state, DeviceState::Configured);
+        assert_eq!(initial_state_2.address, 9);
+
+        assert_data_tree!(inspector, root: {
+            usb_state_history: {
+                "0": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 7u64,
+                },
+                "1": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+                "2": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 8u64,
+                },
+                "3": {
+                    "@time": AnyProperty,
+                    state: "NotAttached",
+                    address: 0u64,
+                },
+                "4": {
+                    "@time": AnyProperty,
+                    state: "Configured",
+                    address: 9u64,
+                },
+            }
+        });
+        Ok(())
+    }
+
+    struct DiscoveryTestRig {
+        inspector: fuchsia_inspect::Inspector,
+        _inspect_history: controller::SharedInspectHistory,
+        shared_state: Arc<UsbPolicySharedState>,
+        provider_proxy: usb_policy::PolicyProviderProxy,
+        scope: fasync::Scope,
+        conn_rx: fmpsc::UnboundedReceiver<(u8, fpolicy::ControllerRequestStream)>,
+        add_tx: fmpsc::UnboundedSender<(&'static str, u8)>,
+        fs_task: fasync::Task<()>,
+        discovery_task: fasync::Task<DiscoveryOutcome>,
+    }
+
+    impl DiscoveryTestRig {
+        fn new(initial_instances: &[(&'static str, u8)]) -> Result<Self, anyhow::Error> {
+            let inspector = fuchsia_inspect::Inspector::default();
+            let inspect_history =
+                controller::SharedInspectHistory::new(inspector.root().clone_weak());
+            let shared_state = Arc::new(UsbPolicySharedState::new());
+            let (provider_proxy, provider_stream) =
+                create_proxy_and_stream::<usb_policy::PolicyProviderMarker>();
+
+            let scope = fasync::Scope::new();
+            scope.spawn(run_provider_server(provider_stream, shared_state.clone()));
+
+            let mut fs = ServiceFs::new_local();
+            let (dir_proxy, dir_server) = fidl::endpoints::create_proxy();
+            let (conn_tx, conn_rx) = fmpsc::unbounded::<(u8, fpolicy::ControllerRequestStream)>();
+            {
+                let mut svc = fs.dir("svc");
+                for &(name, id) in initial_instances {
+                    let tx = conn_tx.clone();
+                    svc.add_fidl_service_instance(name, move |req: fpolicy::ServiceRequest| {
+                        match req {
+                            fpolicy::ServiceRequest::Controller(stream) => {
+                                let _ = tx.unbounded_send((id, stream));
+                            }
+                        }
+                    });
+                }
+            }
+            fs.serve_connection(dir_server)?;
+            let (add_tx, mut add_rx) = fmpsc::unbounded::<(&'static str, u8)>();
+            let fs_task = fasync::Task::local(async move {
+                let mut fs = fs.fuse();
+                loop {
+                    futures::select! {
+                        _ = fs.next() => {}
+                        msg = add_rx.next() => match msg {
+                            Some((name, id)) => {
+                                let tx = conn_tx.clone();
+                                fs.get_mut().dir("svc").add_fidl_service_instance(
+                                    name,
+                                    move |req: fpolicy::ServiceRequest| match req {
+                                        fpolicy::ServiceRequest::Controller(stream) => {
+                                            let _ = tx.unbounded_send((id, stream));
+                                        }
+                                    },
+                                );
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            });
+
+            let service = Service::open_from_dir_prefix(&dir_proxy, "svc", fpolicy::ServiceMarker)?;
+            let discovery_shared = shared_state.clone();
+            let discovery_history = inspect_history.clone();
+            let discovery_task = fasync::Task::spawn(async move {
+                monitor_service_instances(service, &discovery_shared, &discovery_history).await
+            });
+
+            Ok(Self {
+                inspector,
+                _inspect_history: inspect_history,
+                shared_state,
+                provider_proxy,
+                scope,
+                conn_rx,
+                add_tx,
+                fs_task,
+                discovery_task,
+            })
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_service_instances_advances_without_reconnecting_stale_entry()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let mut rig = DiscoveryTestRig::new(&[("inst_1", 1), ("inst_2", 2)])?;
+        exec.run_singlethreaded(async {
+            assert_data_tree!(rig.inspector, root: {});
+        });
+
+        let mut seen_instances = Vec::new();
+        for expected_address in [7u8, 8u8] {
+            let (instance_id, mut stream) = exec.run_singlethreaded(async {
+                rig.conn_rx
+                    .next()
+                    .await
+                    .ok_or_else(|| format_err!("ServiceFs did not receive expected connection"))
+            })?;
+            seen_instances.push(instance_id);
+
+            // Mirror real Dwc3 behavior: initial WatchDeviceState reports NotAttached(0) before
+            // the device transitions to Configured(expected_address).
+            exec.run_singlethreaded(async {
+                for (state, addr) in
+                    [(DeviceState::NotAttached, 0u8), (DeviceState::Configured, expected_address)]
+                {
+                    match stream.next().await {
+                        Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                            responder.send(Ok(&fpolicy::DeviceStateUpdate {
+                                state: Some(state),
+                                address: Some(addr),
+                                ..Default::default()
+                            }))?;
+                        }
+                        other => {
+                            return Err(format_err!("Unexpected controller request: {other:?}"));
+                        }
+                    }
+                }
+
+                let update = wait_for_configured_state(&rig.provider_proxy).await?;
+                assert_eq!(update.address, Some(expected_address));
+
+                // Confirm Configured was committed to Inspect, then close this instance's stream
+                // while leaving its directory entry present in ServiceFs. A single watch() stream
+                // must not reconnect to the closed instance.
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { .. }))
+                ));
+                drop(stream);
+
+                let disconnect = rig
+                    .provider_proxy
+                    .watch_device_state()
+                    .await?
+                    .map_err(|e| format_err!("watch failed: {:?}", e))?;
+                assert_eq!(disconnect.state, Some(DeviceState::NotAttached));
+                assert_eq!(disconnect.address, Some(0));
+                Ok::<(), anyhow::Error>(())
+            })?;
+        }
+
+        // Drive all executor tasks (discovery_task, fs_task, VFS directory tasks) until stalled to
+        // establish a deterministic barrier before asserting no spurious reconnect occurred.
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+
+        // Both distinct instances were visited exactly once despite remaining in the directory,
+        // and discovery_task stays cleanly parked waiting for future instances.
+        seen_instances.sort_unstable();
+        assert_eq!(seen_instances, vec![1, 2]);
+        assert!(rig.shared_state.get_controller().is_none());
+        assert!(rig.conn_rx.next().now_or_never().is_none());
+
+        exec.run_singlethreaded(async {
+            assert!(rig.discovery_task.abort().await.is_none());
+            drop(rig.add_tx);
+            assert!(rig.fs_task.abort().await.is_none());
+
+            assert_data_tree!(rig.inspector, root: {
+                usb_state_history: {
+                    "0": {
+                        "@time": AnyProperty,
+                        state: "NotAttached",
+                        address: 0u64,
+                    },
+                    "1": {
+                        "@time": AnyProperty,
+                        state: "Configured",
+                        address: 7u64,
+                    },
+                    "2": {
+                        "@time": AnyProperty,
+                        state: "NotAttached",
+                        address: 0u64,
+                    },
+                    "3": {
+                        "@time": AnyProperty,
+                        state: "Configured",
+                        address: 8u64,
+                    },
+                    "4": {
+                        "@time": AnyProperty,
+                        state: "NotAttached",
+                        address: 0u64,
+                    },
+                }
+            });
+
+            drop(rig.provider_proxy);
+            rig.scope.join().await;
+        });
+        Ok(())
+    }
+
+    fn run_stalled_ready<T>(
+        exec: &mut fasync::TestExecutor,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, anyhow::Error> {
+        let mut fut = std::pin::pin!(fut);
+        match exec.run_until_stalled(&mut fut) {
+            Poll::Ready(val) => Ok(val),
+            Poll::Pending => {
+                Err(format_err!("Expected future to complete before executor stalled"))
+            }
+        }
+    }
+
+    // Intentionally exercises `error!` retry logging in `monitor_device_state()`, which would fail
+    // `max_severity_logs = "WARN"` if logging were initialized.
+    #[fuchsia::test(logging = false)]
+    fn test_monitor_service_instances_supersedes_wedged_controller_on_new_instance()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let mut rig = DiscoveryTestRig::new(&[("inst_1a", 1), ("inst_1b", 2)])?;
+
+        let (_id_1, mut stream_1) = run_stalled_ready(&mut exec, async {
+            rig.conn_rx
+                .next()
+                .await
+                .ok_or_else(|| format_err!("Expected first EXISTING connection"))
+        })??;
+        let (_id_pending, stream_pending) = run_stalled_ready(&mut exec, async {
+            rig.conn_rx
+                .next()
+                .await
+                .ok_or_else(|| format_err!("Expected second EXISTING connection"))
+        })??;
+
+        // Return a non-is_closed() error so the active controller enters its 1s backoff retry
+        // sleep while staying open (wedged), and keep fake time frozen so it stays in the timer.
+        run_stalled_ready(&mut exec, async {
+            match stream_1.next().await {
+                Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                    responder.send(Err(zx::Status::INTERNAL.into_raw()))?;
+                }
+                other => {
+                    return Err(format_err!("Unexpected request on wedged instance: {other:?}"));
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })??;
+
+        // Ensure WatchEvent::IDLE is observed before inst_2 is added.
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+
+        // Publish inst_2 while wedged inst_1 is still open and the other EXISTING instance is queued
+        // in pending_existing; discovery must supersede inst_1 and clear pending_existing.
+        rig.add_tx.unbounded_send(("inst_2", 3))?;
+        let (id_2, mut stream_2) = run_stalled_ready(&mut exec, async {
+            rig.conn_rx.next().await.ok_or_else(|| format_err!("Expected connection to inst_2"))
+        })??;
+        assert_eq!(id_2, 3);
+
+        run_stalled_ready(&mut exec, async {
+            assert!(stream_1.next().await.is_none());
+            match stream_2.next().await {
+                Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                    responder.send(Ok(&fpolicy::DeviceStateUpdate {
+                        state: Some(DeviceState::Configured),
+                        address: Some(9),
+                        ..Default::default()
+                    }))?;
+                }
+                other => return Err(format_err!("Unexpected request on inst_2: {other:?}")),
+            }
+            let update = wait_for_configured_state(&rig.provider_proxy).await?;
+            assert_eq!(update.address, Some(9));
+
+            // Dropping inst_2 must report NotAttached(0) and NOT fall back to the cleared
+            // pre-IDLE controller.
+            drop(stream_2);
+            let disconnect = rig
+                .provider_proxy
+                .watch_device_state()
+                .await?
+                .map_err(|e| format_err!("watch failed: {e:?}"))?;
+            assert_eq!(disconnect.state, Some(DeviceState::NotAttached));
+            assert_eq!(disconnect.address, Some(0));
+            Ok::<(), anyhow::Error>(())
+        })??;
+
+        let mut follow_up_watch = rig.provider_proxy.watch_device_state();
+        assert!(exec.run_until_stalled(&mut follow_up_watch).is_pending());
+        assert!(rig.shared_state.get_controller().is_none());
+        assert_eq!(rig.shared_state.install_count(), 2);
+
+        run_stalled_ready(&mut exec, async {
+            assert!(rig.discovery_task.abort().await.is_none());
+            drop(rig.add_tx);
+            assert!(rig.fs_task.abort().await.is_none());
+            drop(follow_up_watch);
+            drop(rig.provider_proxy);
+            drop(stream_pending);
+            rig.scope.cancel().await;
+            assert_data_tree!(rig.inspector, root: {
+                usb_state_history: {
+                    "0": {
+                        "@time": AnyProperty,
+                        state: "NotAttached",
+                        address: 0u64,
+                    },
+                    "1": {
+                        "@time": AnyProperty,
+                        state: "Configured",
+                        address: 9u64,
+                    },
+                    "2": {
+                        "@time": AnyProperty,
+                        state: "NotAttached",
+                        address: 0u64,
+                    },
+                }
+            });
+            Ok::<(), anyhow::Error>(())
+        })?
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_service_instances_prunes_dying_existing_entry_while_active_runs()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let mut rig = DiscoveryTestRig::new(&[("inst_1", 1), ("inst_2", 2)])?;
+
+        // Both EXISTING instances are opened immediately from the directory watcher so neither sits
+        // buffered behind the active controller.
+        let (_id_1, mut stream_1) = exec.run_singlethreaded(async {
+            rig.conn_rx
+                .next()
+                .await
+                .ok_or_else(|| format_err!("Expected connection to first EXISTING instance"))
+        })?;
+        let (_id_2, stream_2) = exec.run_singlethreaded(async {
+            rig.conn_rx
+                .next()
+                .await
+                .ok_or_else(|| format_err!("Expected connection to second EXISTING instance"))
+        })?;
+
+        // Drive the active instance to Configured(7), then drop the queued second EXISTING stream
+        // before the active instance closes.
+        exec.run_singlethreaded(async {
+            match stream_1.next().await {
+                Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                    responder.send(Ok(&fpolicy::DeviceStateUpdate {
+                        state: Some(DeviceState::Configured),
+                        address: Some(7),
+                        ..Default::default()
+                    }))?;
+                }
+                other => {
+                    return Err(format_err!("Unexpected request on active instance: {other:?}"));
+                }
+            }
+            let update = wait_for_configured_state(&rig.provider_proxy).await?;
+            assert_eq!(update.address, Some(7));
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        drop(stream_2);
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+
+        // Close the active instance: PolicyProvider sees NotAttached(0) once, and a follow-up
+        // watch remains parked with no controller installed because the closed second EXISTING
+        // instance was pruned before it could ever be passed to set_controller().
+        drop(stream_1);
+        exec.run_singlethreaded(async {
+            let disconnect = rig
+                .provider_proxy
+                .watch_device_state()
+                .await?
+                .map_err(|e| format_err!("watch failed: {e:?}"))?;
+            assert_eq!(disconnect.state, Some(DeviceState::NotAttached));
+            assert_eq!(disconnect.address, Some(0));
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        let mut follow_up_watch = rig.provider_proxy.watch_device_state();
+        assert!(exec.run_until_stalled(&mut follow_up_watch).is_pending());
+        assert!(rig.shared_state.get_controller().is_none());
+        assert_eq!(rig.shared_state.install_count(), 1);
+
+        exec.run_singlethreaded(async {
+            assert!(rig.discovery_task.abort().await.is_none());
+            drop(rig.add_tx);
+            assert!(rig.fs_task.abort().await.is_none());
+            drop(follow_up_watch);
+            drop(rig.provider_proxy);
+            rig.scope.cancel().await;
+        });
+        Ok(())
+    }
+
+    struct FailingControllerOpener;
+
+    impl fidl::endpoints::MemberOpener for FailingControllerOpener {
+        fn open_member(&self, _member: &str, _server_end: zx::Channel) -> Result<(), fidl::Error> {
+            Err(fidl::Error::Invalid)
+        }
+
+        fn instance_name(&self) -> &str {
+            "failing"
+        }
+    }
+
+    struct ChannelControllerOpener {
+        tx: fmpsc::UnboundedSender<fpolicy::ControllerRequestStream>,
+    }
+
+    impl fidl::endpoints::MemberOpener for ChannelControllerOpener {
+        fn open_member(&self, _member: &str, server_end: zx::Channel) -> Result<(), fidl::Error> {
+            let server_end =
+                fidl::endpoints::ServerEnd::<fpolicy::ControllerMarker>::new(server_end);
+            let _ = self.tx.unbounded_send(server_end.into_stream());
+            Ok(())
+        }
+
+        fn instance_name(&self) -> &str {
+            "channel"
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_monitor_service_instances_keeps_active_controller_when_watcher_ends_or_errors()
+    -> Result<(), anyhow::Error> {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = fuchsia_inspect::Inspector::default();
+        let inspect_history = controller::SharedInspectHistory::new(inspector.root().clone_weak());
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let (provider_proxy, provider_stream) =
+            create_proxy_and_stream::<usb_policy::PolicyProviderMarker>();
+
+        let scope = fasync::Scope::new();
+        scope.spawn(run_provider_server(provider_stream, shared_state.clone()));
+
+        let (conn_tx, mut conn_rx) = fmpsc::unbounded::<fpolicy::ControllerRequestStream>();
+        let (instance_tx, instance_rx) = fmpsc::unbounded::<Result<fpolicy::ServiceProxy, Error>>();
+        let (_idle_tx, idle_rx) = futures::channel::oneshot::channel();
+
+        let discovery_shared = shared_state.clone();
+        let mut discovery_task = fasync::Task::spawn(async move {
+            monitor_instance_stream(instance_rx, idle_rx, &discovery_shared, &inspect_history).await
+        });
+
+        // A valid instance becomes active and delivers Configured(7).
+        instance_tx.unbounded_send(Ok(fpolicy::ServiceProxy::from_member_opener(Box::new(
+            ChannelControllerOpener { tx: conn_tx },
+        ))))?;
+
+        let mut stream_1 = exec.run_singlethreaded(async {
+            conn_rx.next().await.ok_or_else(|| format_err!("Expected connection for stream_1"))
+        })?;
+
+        exec.run_singlethreaded(async {
+            match stream_1.next().await {
+                Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                    responder.send(Ok(&fpolicy::DeviceStateUpdate {
+                        state: Some(DeviceState::Configured),
+                        address: Some(7),
+                        ..Default::default()
+                    }))?;
+                }
+                other => return Err(format_err!("Unexpected request on stream_1: {other:?}")),
+            }
+            let update = wait_for_configured_state(&provider_proxy).await?;
+            assert_eq!(update.address, Some(7));
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        // A single failing connect_to_controller() must warn and keep both the watcher and active
+        // controller alive.
+        instance_tx.unbounded_send(Ok(fpolicy::ServiceProxy::from_member_opener(Box::new(
+            FailingControllerOpener,
+        ))))?;
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+        assert!(shared_state.get_controller().is_some());
+
+        // Watcher stream termination (None) while active controller runs must keep the active
+        // controller delivering subsequent updates.
+        drop(instance_tx);
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+        assert!(shared_state.get_controller().is_some());
+
+        exec.run_singlethreaded(async {
+            match stream_1.next().await {
+                Some(Ok(fpolicy::ControllerRequest::WatchDeviceState { responder })) => {
+                    responder.send(Ok(&fpolicy::DeviceStateUpdate {
+                        state: Some(DeviceState::Configured),
+                        address: Some(11),
+                        ..Default::default()
+                    }))?;
+                }
+                other => {
+                    return Err(format_err!("Unexpected follow-up request on stream_1: {other:?}"));
+                }
+            }
+            let update = provider_proxy
+                .watch_device_state()
+                .await?
+                .map_err(|e| format_err!("watch failed: {e:?}"))?;
+            assert_eq!(update.state, Some(DeviceState::Configured));
+            assert_eq!(update.address, Some(11));
+
+            // Once the active controller itself closes, discovery exits cleanly.
+            drop(stream_1);
+            let disconnect = provider_proxy
+                .watch_device_state()
+                .await?
+                .map_err(|e| format_err!("watch failed: {e:?}"))?;
+            assert_eq!(disconnect.state, Some(DeviceState::NotAttached));
+            assert_eq!(disconnect.address, Some(0));
+            let outcome = discovery_task.await;
+            assert!(outcome.deferred);
+            outcome.result?;
+            drop(provider_proxy);
+            scope.cancel().await;
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        // Also verify watcher stream Err(_) keeps an active controller alive and returns a
+        // deferred Err once the active controller later exits.
+        let inspector_err = fuchsia_inspect::Inspector::default();
+        let history_err = controller::SharedInspectHistory::new(inspector_err.root().clone_weak());
+        let shared_err = Arc::new(UsbPolicySharedState::new());
+        let (err_tx, err_rx) = fmpsc::unbounded::<Result<fpolicy::ServiceProxy, Error>>();
+        let (_err_idle_tx, err_idle_rx) = futures::channel::oneshot::channel();
+        let (conn_err_tx, mut conn_err_rx) = fmpsc::unbounded::<fpolicy::ControllerRequestStream>();
+        discovery_task = fasync::Task::spawn(async move {
+            monitor_instance_stream(err_rx, err_idle_rx, &shared_err, &history_err).await
+        });
+
+        err_tx.unbounded_send(Ok(fpolicy::ServiceProxy::from_member_opener(Box::new(
+            ChannelControllerOpener { tx: conn_err_tx },
+        ))))?;
+        let stream_err = exec.run_singlethreaded(async {
+            conn_err_rx.next().await.ok_or_else(|| format_err!("Expected stream_err connection"))
+        })?;
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+
+        err_tx.unbounded_send(Err(format_err!("simulated watcher failure")))?;
+        drop(err_tx);
+        assert!(exec.run_until_stalled(&mut futures::future::pending::<()>()).is_pending());
+        assert!(exec.run_until_stalled(&mut discovery_task).is_pending());
+
+        drop(stream_err);
+        let outcome = exec.run_singlethreaded(discovery_task);
+        assert!(outcome.deferred);
+        assert!(outcome.result.is_err());
+
+        // Verify immediate watcher end and error with no active controller set deferred = false.
+        let (imm_end_tx, imm_end_rx) = fmpsc::unbounded::<Result<fpolicy::ServiceProxy, Error>>();
+        let (_imm_end_idle_tx, imm_end_idle_rx) = futures::channel::oneshot::channel();
+        let imm_end_history = controller::SharedInspectHistory::new(
+            fuchsia_inspect::Inspector::default().root().clone_weak(),
+        );
+        let imm_end_shared = Arc::new(UsbPolicySharedState::new());
+        drop(imm_end_tx);
+        let imm_end_outcome = exec.run_singlethreaded(monitor_instance_stream(
+            imm_end_rx,
+            imm_end_idle_rx,
+            &imm_end_shared,
+            &imm_end_history,
+        ));
+        assert!(!imm_end_outcome.deferred);
+        imm_end_outcome.result?;
+
+        let (imm_err_tx, imm_err_rx) = fmpsc::unbounded::<Result<fpolicy::ServiceProxy, Error>>();
+        let (_imm_err_idle_tx, imm_err_idle_rx) = futures::channel::oneshot::channel();
+        let imm_err_history = controller::SharedInspectHistory::new(
+            fuchsia_inspect::Inspector::default().root().clone_weak(),
+        );
+        let imm_err_shared = Arc::new(UsbPolicySharedState::new());
+        imm_err_tx.unbounded_send(Err(format_err!("immediate watcher failure")))?;
+        drop(imm_err_tx);
+        let imm_err_outcome = exec.run_singlethreaded(monitor_instance_stream(
+            imm_err_rx,
+            imm_err_idle_rx,
+            &imm_err_shared,
+            &imm_err_history,
+        ));
+        assert!(!imm_err_outcome.deferred);
+        assert!(imm_err_outcome.result.is_err());
         Ok(())
     }
 }

@@ -63,6 +63,7 @@ rustc_binary(
         "//src/lib/diagnostics/inspect/contrib/rust",
         "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
@@ -82,7 +83,6 @@ rustc_test(
     deps = [
         "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source_rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
-        "//src/lib/fidl/rust/fidl",
     ],
 )
 
