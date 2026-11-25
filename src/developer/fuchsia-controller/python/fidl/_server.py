@@ -149,7 +149,7 @@ class ServerBase(
         if res is not None:
             payload_bytes, handles = res.encode()
         else:
-            payload_bytes, handles = b"", []
+            payload_bytes, handles = b"", list[Any]()
 
         header = struct.pack("<IHBBQ", txid, 0x02, 0x00, 0x01, ordinal)
         encoded_msg = header + payload_bytes
@@ -204,7 +204,7 @@ class ServerBase(
         if msg_obj is not None:
             payload_bytes, handles = msg_obj.encode()
         else:
-            payload_bytes, handles = b"", []
+            payload_bytes, handles = b"", list[Any]()
 
         header = struct.pack("<IHBBQ", 0, 0x02, 0x00, 0x01, ordinal)
         encoded_msg = header + payload_bytes

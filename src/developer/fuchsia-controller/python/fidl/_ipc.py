@@ -99,8 +99,8 @@ class GlobalHandleWaker(HandleWaker):
         self._handle_ready_queues = HANDLE_READY_QUEUES
         self._handle_refcounts = HANDLE_REFCOUNTS
 
-    def _register(self, h: fc.BaseHandle, *, name: str) -> None:
-        h_id = h.as_int()
+    def _register(self, channel: fc.BaseHandle, *, name: str) -> None:
+        h_id = channel.as_int()
         if h_id not in self._handle_ready_queues:
             self._handle_ready_queues[h_id] = asyncio.Queue()
             self._handle_refcounts[h_id] = 0
@@ -127,21 +127,21 @@ class GlobalHandleWaker(HandleWaker):
                 logger.debug(f"-- {line}")
             logger.debug("[[ TRACE END ]]")
 
-    def _unregister(self, h: fc.BaseHandle) -> None:
-        h_id = h.as_int()
+    def _unregister(self, channel: fc.BaseHandle) -> None:
+        h_id = channel.as_int()
         if h_id in self._handle_ready_queues:
             self._handle_refcounts[h_id] -= 1
             if self._handle_refcounts[h_id] <= 0:
                 self._handle_ready_queues.pop(h_id)
                 self._handle_refcounts.pop(h_id)
 
-    def post_ready(self, h: fc.BaseHandle) -> None:
-        logger.debug(f"Re-notifying for channel: {h.as_int()}")
-        self._handle_ready_queues[h.as_int()].put_nowait(h.as_int())
+    def post_ready(self, channel: fc.BaseHandle) -> None:
+        logger.debug(f"Re-notifying for channel: {channel.as_int()}")
+        self._handle_ready_queues[channel.as_int()].put_nowait(channel.as_int())
 
-    async def wait_ready(self, h: fc.BaseHandle) -> int:
-        res = await self._handle_ready_queues[h.as_int()].get()
-        self._handle_ready_queues[h.as_int()].task_done()
+    async def wait_ready(self, channel: fc.BaseHandle) -> int:
+        res = await self._handle_ready_queues[channel.as_int()].get()
+        self._handle_ready_queues[channel.as_int()].task_done()
         return res
 
     def _reset_for_testing(self) -> None:

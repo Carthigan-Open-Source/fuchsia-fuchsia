@@ -50,10 +50,6 @@ py_library(
         "python/fidl/_server.py",
     ],
     imports = ["python"],
-    # TODO(https://fxbug.dev/575968075): Fix the Pyrefly errors about
-    # inconsistent method overrides in python/fidl/_ipc.py, and remove
-    # "no-pyrefly". GN still type checks this library with mypy.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
     deps = [":fuchsia_controller_py"],
