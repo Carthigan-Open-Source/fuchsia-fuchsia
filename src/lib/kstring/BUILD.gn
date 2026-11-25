@@ -50,6 +50,9 @@ rustc_library("kstring") {
     "//src/lib/lockdep/rust:*",
     "//zircon/kernel/*",
   ]
+  if (toolchain_environment == "kernel") {
+    features = [ "kernel" ]
+  }
 }
 
 rustc_test("kstring_test") {

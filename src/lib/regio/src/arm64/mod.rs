@@ -133,6 +133,10 @@ mod arm64_only {
     where
         Spec::Access: Readable,
     {
+        // TODO(https://fxbug.dev/581987928): Remove
+        // `#[cfg_attr(feature = "kernel", coverage(off))]` once compiler options can control
+        // atomic coverage counter updates.
+        #[cfg_attr(feature = "kernel", coverage(off))]
         #[inline]
         unsafe fn read_raw(&self) -> u64 {
             let value: u64;
@@ -156,6 +160,10 @@ mod arm64_only {
     where
         Spec::Access: Writable,
     {
+        // TODO(https://fxbug.dev/581987928): Remove
+        // `#[cfg_attr(feature = "kernel", coverage(off))]` once compiler options can control
+        // atomic coverage counter updates.
+        #[cfg_attr(feature = "kernel", coverage(off))]
         #[inline]
         unsafe fn write_raw(&self, value: u64) {
             unsafe {

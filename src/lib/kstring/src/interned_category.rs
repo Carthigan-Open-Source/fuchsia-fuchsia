@@ -45,6 +45,9 @@ impl InternedCategory {
     }
 
     /// Returns the index associated with the category.
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     #[inline]
     pub fn index(&self) -> u32 {
         self.index.load(core::sync::atomic::Ordering::Acquire)

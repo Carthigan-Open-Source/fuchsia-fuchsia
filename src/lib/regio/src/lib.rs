@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 #![cfg_attr(not(any(test, feature = "testing")), no_std)]
+// TODO(https://fxbug.dev/581987928): Remove `#![cfg_attr(feature = "kernel", ...)]` once compiler
+// options can control atomic coverage counter updates.
+#![cfg_attr(feature = "kernel", feature(coverage_attribute))]
 
 pub mod arm64;
 mod mmio;
@@ -261,6 +264,9 @@ where
     }
 
     /// Reads from the register, if the backend and register permit it.
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     #[inline]
     pub fn read(&self) -> Layout
     where
@@ -279,6 +285,9 @@ where
     //
     // The caller must guarantee that the particular value will not cause
     // undefined behaviour when written.
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     #[inline(always)]
     unsafe fn write_impl(&self, value: Layout)
     where
@@ -387,6 +396,10 @@ macro_rules! impl_writable {
         {
             /// Writes to the register, if the backend and register permit it.
             $($(#[$safety_doc])*)?
+            // TODO(https://fxbug.dev/581987928): Remove
+            // `#[cfg_attr(feature = "kernel", coverage(off))]` once compiler options can control
+            // atomic coverage counter updates.
+            #[cfg_attr(feature = "kernel", coverage(off))]
             #[inline]
             pub $($unsafe)? fn write(&self, value: Layout) {
                 // Safety: In the case of unsafe-writability, this method is

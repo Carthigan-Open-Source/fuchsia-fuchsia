@@ -60,6 +60,11 @@ rustc_library("ksync") {
                scheduler_lock_spin_tracing_enabled) {
       features += [ "lock_metadata_only" ]
     }
+
+    # TODO(https://fxbug.dev/581987928): Remove once compiler options can control
+    # atomic coverage counter updates without `#![feature(coverage_attribute)]`.
+    configs += [ "//build/config/rust:no_features" ]
+    configs -= [ "//build/config/rust:no_features" ]
   } else {
     deps += [
       "//src/lib/fuchsia-sync",
