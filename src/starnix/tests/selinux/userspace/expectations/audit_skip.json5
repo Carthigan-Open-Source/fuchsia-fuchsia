@@ -4,6 +4,7 @@
         "InheritTest.UnauthorizedFdDenialLogsPostExecComm",
 
         // These tests do not produce any useful audit logs.
+        "NetlinkAuditTest.AuditResponseNotifiesEpoll",
         "NetlinkAuditTest.AvcHexEscapesComm",
         "NetlinkAuditTest.ChildDaemonReadsParentsMessageFromNewSocket",
         "NetlinkAuditTest.DeregisterInexistentAuditDaemon",

@@ -6,6 +6,7 @@
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
+#include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -334,6 +335,45 @@ std::string ReadNextAvcMessage(int fd) {
       }
     }
   }
+}
+
+TEST(NetlinkAuditTest, AuditResponseNotifiesEpoll) {
+  fbl::unique_fd audit_fd = OpenNetlinkAuditSocket();
+  ASSERT_TRUE(audit_fd.is_valid());
+
+  fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+
+  struct epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = audit_fd.get();
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, audit_fd.get(), &ev), SyscallSucceeds());
+
+  // Initially no response or audit message is readable.
+  struct epoll_event ready{};
+  ASSERT_THAT(epoll_wait(epfd.get(), &ready, /*maxevents=*/1, /*timeout=*/0),
+              SyscallSucceedsWithValue(0));
+
+  // Sending `AUDIT_GET` queues a reply on the socket, which must wake epoll waiters.
+  struct nlmsghdr req{};
+  req.nlmsg_len = NLMSG_LENGTH(0);
+  req.nlmsg_flags = NLM_F_REQUEST;
+  req.nlmsg_seq = 1;
+  req.nlmsg_type = AUDIT_GET;
+  ASSERT_THAT(SendNetlinkMessage(audit_fd.get(), &req, req.nlmsg_len), SyscallResultIsOk());
+
+  constexpr int kEpollTimeoutMs = 1000;
+  ASSERT_THAT(epoll_wait(epfd.get(), &ready, /*maxevents=*/1, /*timeout=*/kEpollTimeoutMs),
+              SyscallSucceedsWithValue(1));
+  EXPECT_NE(ready.events & EPOLLIN, 0u);
+
+  char buf[NETLINK_BUF_SIZE]{};
+  auto recv_res = ReceiveNetlinkMessage(audit_fd.get(), buf, sizeof(buf));
+  ASSERT_THAT(recv_res, SyscallResultIsOk());
+  ASSERT_GE(recv_res.value(), static_cast<ssize_t>(sizeof(struct nlmsghdr)));
+  struct nlmsghdr nlh{};
+  memcpy(&nlh, buf, sizeof(nlh));
+  EXPECT_EQ(nlh.nlmsg_type, AUDIT_GET);
 }
 
 TEST(NetlinkAuditTest, AvcHexEscapesComm) {

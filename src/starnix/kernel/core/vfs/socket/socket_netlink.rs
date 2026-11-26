@@ -1821,6 +1821,8 @@ impl SocketOps for AuditNetlinkSocket {
                     .map_err(|e| AuditNetlinkClient::build_audit_ack(Err(e), header))
                     .unwrap_or_else(|nlerr| nlerr);
                 *self.audit_client.audit_response.lock() = Some(audit_ack);
+                // Wake readers waiting for the queued response or ACK.
+                self.audit_client.notify();
                 data.drain();
                 Ok(header.length as usize)
             }
