@@ -75,7 +75,10 @@ def _default_decoder(cls: type, field_type: Any) -> Callable[[Any], Any]:
             f"Class {field_type} does not have 'from_dict'. "
             "Did you annotated with `@dataclass_json()`"
         )
-        return field_type.from_dict
+        assert callable(field_type.from_dict)
+        # TODO(nathaniel): Drop this oughtn't-be-necessary
+        # cast after mypy is decommissioned.
+        return typing.cast(Callable[[Any], Any], field_type.from_dict)
     elif isinstance(field_type, ForwardRef):
         resolved_decoder: Callable[[Any], Any] | None = None
 

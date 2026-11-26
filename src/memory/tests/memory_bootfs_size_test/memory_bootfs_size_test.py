@@ -38,7 +38,15 @@ parser.add_argument(
 )
 parser.add_argument("--far_tool", help="Path to the far binary.", required=True)
 
-ARGS, sys.argv = parser.parse_known_args(sys.argv)
+
+class _Args(argparse.Namespace):
+    zbi_tool: str
+    zbi_image: str | None
+    zbi_image_fallback: str
+    far_tool: str
+
+
+ARGS, sys.argv = parser.parse_known_args(sys.argv, namespace=_Args())
 
 
 @dataclasses.dataclass
