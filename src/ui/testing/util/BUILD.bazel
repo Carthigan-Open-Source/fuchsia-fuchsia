@@ -41,3 +41,41 @@ fx_cc_library(
     visibility = ["//src/ui:__subpackages__"],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "screenshot_helper",
+    testonly = True,
+    srcs = ["screenshot_helper.cc"],
+    hdrs = ["screenshot_helper.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/scenic/lib/utils:pixel",
+        "//third_party/libpng",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "buffers_helper",
+    testonly = True,
+    srcs = ["buffers_helper.cc"],
+    hdrs = ["buffers_helper.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

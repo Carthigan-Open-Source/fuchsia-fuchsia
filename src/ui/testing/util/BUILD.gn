@@ -106,41 +106,6 @@ source_set("portable_ui_test") {
   ]
 }
 
-source_set("screenshot_helper") {
-  testonly = true
-  sources = [
-    "screenshot_helper.cc",
-    "screenshot_helper.h",
-  ]
-
-  deps = [ "//src/ui/scenic/lib/utils" ]
-
-  public_deps = [
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
-    "//sdk/lib/syslog/cpp",
-    "//third_party/libpng",
-    "//zircon/system/ulib/zx",
-
-    # TODO(https://fxbug.dev/355738783): remove after all test changed to new c++ bindings
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
-  ]
-}
-
-source_set("buffers_helper") {
-  testonly = true
-  sources = [
-    "buffers_helper.cc",
-    "buffers_helper.h",
-  ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -202,6 +167,44 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//src/ui/*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("screenshot_helper") {
+    testonly = true
+    sources = [ "screenshot_helper.cc" ]
+    public = [ "screenshot_helper.h" ]
+    deps = [ "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp" ]
+    visibility = [
+      ":*",
+      "//src/ui/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
+      "//sdk/lib/syslog/cpp",
+      "//src/ui/scenic/lib/utils:pixel",
+      "//third_party/libpng",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("buffers_helper") {
+    testonly = true
+    sources = [ "buffers_helper.cc" ]
+    public = [ "buffers_helper.h" ]
+    visibility = [
+      ":*",
+      "//src/ui/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//zircon/system/ulib/zx",
     ]
   }
 }

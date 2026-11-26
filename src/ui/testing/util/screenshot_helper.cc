@@ -26,7 +26,6 @@ namespace {
 using fuchsia::ui::composition::ScreenshotFormat;
 
 constexpr uint64_t kBytesPerPixel = 4;
-constexpr uint8_t kPNGHeaderBytes = 8;
 
 // Needed for |png_set_read_fn| so that libpng can read from a zx::vmo in a stream-like fashion.
 struct libpng_vmo {
