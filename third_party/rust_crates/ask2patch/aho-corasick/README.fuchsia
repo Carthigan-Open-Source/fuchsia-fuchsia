@@ -1,0 +1,16 @@
+Name: aho-corasick
+URL: https://github.com/BurntSushi/aho-corasick
+Version: 1.1.5
+Revision: 5178060ce73d91938f8582d0360e3be031380440
+Security Critical: yes
+
+License: Dual_Unlicense_MIT, MIT, Unlicense
+License File: COPYING
+License File: LICENSE-MIT
+License File: UNLICENSE
+
+Description:
+  Fast multiple substring searching.
+
+  Dual-licensed under Unlicense OR MIT; placed in ask2patch/ per Google's
+  upstream patching policy.

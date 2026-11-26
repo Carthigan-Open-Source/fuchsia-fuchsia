@@ -3184,16 +3184,16 @@ rustc_library("ahash-v0_8_12") {
   applicable_licenses = [ ":ahash-v0_8_12.license" ]
 }
 
-license("aho-corasick-v1_1_4.license") {
+license("aho-corasick-v1_1_5.license") {
   public_package_name = "aho_corasick"
   license_files =
       [ "//third_party/rust_crates/ask2patch/aho-corasick/LICENSE-MIT" ]
 }
 
-rustc_library("aho-corasick-v1_1_4") {
+rustc_library("aho-corasick-v1_1_5") {
   crate_name = "aho_corasick"
   source_root = "//third_party/rust_crates/ask2patch/aho-corasick/src/lib.rs"
-  output_name = "aho_corasick-fbd28df6fc1eba00"
+  output_name = "aho_corasick-62a41f02277c2d2e"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -3206,15 +3206,15 @@ rustc_library("aho-corasick-v1_1_4") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=fbd28df6fc1eba00",
-    "-Cextra-filename=-fbd28df6fc1eba00",
+    "-Cmetadata=62a41f02277c2d2e",
+    "-Cextra-filename=-62a41f02277c2d2e",
     "--cfg=feature=\"perf-literal\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":aho-corasick-v1_1_4.license" ]
+  applicable_licenses = [ ":aho-corasick-v1_1_5.license" ]
 }
 
 license("alloca-v0_4_0.license") {
@@ -18174,7 +18174,7 @@ rustc_library("regex-v1_13_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":aho-corasick-v1_1_4" ]
+  deps += [ ":aho-corasick-v1_1_5" ]
   deps += [ ":memchr-v2_8_3" ]
   deps += [ ":regex-automata-v0_4_18" ]
   deps += [ ":regex-syntax-v0_8_11" ]
@@ -18228,7 +18228,7 @@ rustc_library("regex-automata-v0_4_18") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":aho-corasick-v1_1_4" ]
+  deps += [ ":aho-corasick-v1_1_5" ]
   deps += [ ":memchr-v2_8_3" ]
   deps += [ ":regex-syntax-v0_8_11" ]
 
