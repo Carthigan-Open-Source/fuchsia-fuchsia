@@ -15,8 +15,8 @@
 #include <variant>
 #include <vector>
 
+#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
-#include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
 #include "src/ui/scenic/lib/flatland/uber_struct.h"
 #include "src/ui/scenic/lib/types/id_type.h"
 #include "src/ui/scenic/lib/types/rectangle.h"
@@ -166,11 +166,11 @@ struct LayerObject {
   int32_t ref_count = 0;
 };
 
-// A GPU/display image imported through `ImageImporter`, as a session-owned
-// resource. Keyed in `Flatland::image_objects_` by its never-reused
-// `GlobalImageId`.
+// A GPU/display image imported through the buffer collection importers, as a
+// session-owned resource.  Keyed in Flatland::image_objects_ by its
+// never-reused GlobalImageId.
 struct ImageObject {
-  std::shared_ptr<ImportedImage> image;
+  allocation::ImageMetadata metadata;
   // Number of live LayerObjects whose image_mode binds this image, plus one
   // while a Flatland2 client ImageId refers to it (client ids arrive with
   // CreateImage2; the Flatland1 facade holds none, so its images have exactly

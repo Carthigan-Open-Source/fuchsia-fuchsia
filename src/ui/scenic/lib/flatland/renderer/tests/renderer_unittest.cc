@@ -168,125 +168,10 @@ allocation::GlobalBufferCollectionId SetupBufferCollection(
   return collection_id;
 }
 
-// RAII helper for client-image collections and images in renderer unit tests.
-// Clears `ImportedImage` and `ImportedCollection` slots before destruction so
-// `~ImportedImage()` and `~ImportedCollection()` invariants hold.
-struct ScopedClientCollection {
-  std::unique_ptr<utils::ScopedThreadDispatcherSetter> dispatcher_setter;
-  allocation::GlobalBufferCollectionId collection_id = allocation::kInvalidId;
-  fuchsia_sysmem2::BufferCollectionInfo collection_info;
-  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
-  std::shared_ptr<ImportedCollection> imported_collection;
-  std::vector<std::shared_ptr<ImportedImage>> imported_images;
-
-  ScopedClientCollection() = default;
-  ScopedClientCollection(const ScopedClientCollection&) = delete;
-  ScopedClientCollection& operator=(const ScopedClientCollection&) = delete;
-  ScopedClientCollection(ScopedClientCollection&&) = default;
-  ScopedClientCollection& operator=(ScopedClientCollection&&) = default;
-
-  ~ScopedClientCollection() {
-    for (auto& img : imported_images) {
-      if (img) {
-        ImageImportTestPeer::ClearForDestruction(*img);
-      }
-    }
-    if (imported_collection) {
-      ImageImportTestPeer::ClearCollectionForDestruction(*imported_collection);
-    }
-  }
-
-  static ScopedClientCollection CreateFromAllocated(
-      allocation::GlobalBufferCollectionId id,
-      std::unique_ptr<Renderer::GpuCollection> gpu_collection, uint64_t per_buffer_bytes,
-      uint32_t num_buffers = 1) {
-    ScopedClientCollection out;
-    if (!utils::IsOnMainThread() && async_get_default_dispatcher() != nullptr) {
-      out.dispatcher_setter = std::make_unique<utils::ScopedThreadDispatcherSetter>(
-          async_get_default_dispatcher(), async_get_default_dispatcher());
-    }
-    out.collection_id = id;
-    out.imported_collection = std::make_shared<ImportedCollection>(id);
-    if (gpu_collection) {
-      ImageImportTestPeer::SetGpuCollection(*out.imported_collection, std::move(gpu_collection));
-    }
-    ImageImportTestPeer::SetCollectionState(
-        *out.imported_collection, ImportedCollection::State::kGpuOnly,
-        fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, per_buffer_bytes,
-        num_buffers);
-    return out;
-  }
-
-  static ScopedClientCollection Create(
-      Renderer* renderer, fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-      uint32_t num_buffers, uint32_t image_width, uint32_t image_height,
-      allocation::GlobalBufferCollectionId id = allocation::GenerateUniqueBufferCollectionId()) {
-    auto [dup_token, local_token] = flatland::SysmemTokens::Create(sysmem_allocator);
-    EXPECT_TRUE(dup_token.is_valid());
-    EXPECT_TRUE(local_token.is_valid());
-
-    auto gpu_col = renderer->CreateGpuCollection(id, std::move(dup_token));
-    EXPECT_TRUE(gpu_col.is_ok());
-
-    auto [buffer_usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();
-    auto collection_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
-        sysmem_allocator, std::move(local_token), num_buffers, image_width, image_height,
-        std::move(buffer_usage), fuchsia_images2::PixelFormat::kR8G8B8A8,
-        std::make_optional(std::move(memory_constraints)),
-        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
-    EXPECT_TRUE(collection_ptr.is_valid());
-
-    auto wait_result = collection_ptr->WaitForAllBuffersAllocated();
-    EXPECT_TRUE(wait_result.is_ok());
-    fuchsia_sysmem2::BufferCollectionInfo info =
-        std::move(wait_result->buffer_collection_info().value());
-    const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-        info.settings()->buffer_settings()->size_bytes().value());
-
-    ScopedClientCollection out = CreateFromAllocated(
-        id, gpu_col.is_ok() ? std::move(gpu_col.value()) : nullptr, per_buffer_bytes, num_buffers);
-    out.collection_info = std::move(info);
-    out.collection_ptr = std::move(collection_ptr);
-    return out;
-  }
-
-  ImportedImage* ImportImage(Renderer* renderer, const allocation::ImageMetadata& metadata) {
-    auto gpu_img = renderer->CreateGpuImage(metadata, *imported_collection->gpu_collection(),
-                                            imported_collection->per_buffer_bytes());
-    EXPECT_TRUE(gpu_img.is_ok());
-    auto img = std::make_shared<ImportedImage>(metadata, ImageReadinessPolicy::kWaitForImports,
-                                               nullptr, nullptr);
-    ImageImportTestPeer::SetCollection(*img, imported_collection);
-    if (gpu_img.is_ok()) {
-      ImageImportTestPeer::SetReadyGpuImage(*img, std::move(gpu_img.value()));
-    } else {
-      ImageImportTestPeer::SetGpuFailed(*img, gpu_img.error_value());
-    }
-    imported_images.push_back(img);
-    return img.get();
-  }
-
-  void ReleaseCollection() {
-    if (imported_collection) {
-      ImageImportTestPeer::ClearCollectionForDestruction(*imported_collection);
-      imported_collection.reset();
-    }
-  }
-
-  void ReleaseImage(allocation::GlobalImageId id) {
-    for (auto& img : imported_images) {
-      if (img && img->id() == id) {
-        ImageImportTestPeer::ClearForDestruction(*img);
-      }
-    }
-  }
-};
-
 // Test-local bundle of the per-layer visual params that ImageMetadata used to carry,
 // which MakeLayers() maps onto ResolvedLayer.
 struct TestLayerInfo {
   allocation::ImageMetadata metadata;
-  ImportedImage* image = nullptr;
   BlendMode blend_mode = BlendMode::kReplace();
   std::array<float, 4> multiply_color = {1.f, 1.f, 1.f, 1.f};
 };
@@ -313,12 +198,21 @@ std::vector<ResolvedLayer> MakeLayers(const std::vector<SrcToDest>& rects,
           .image_id = meta.metadata.identifier,
           .width = meta.metadata.width,
           .height = meta.metadata.height,
-          .image = meta.image,
       };
     }
     output.push_back(layer);
   }
   return output;
+}
+
+std::vector<ResolvedLayer> MakeLayers(const std::vector<SrcToDest>& rects,
+                                      const std::vector<allocation::ImageMetadata>& images) {
+  std::vector<TestLayerInfo> info_list;
+  info_list.reserve(images.size());
+  for (const auto& img : images) {
+    info_list.push_back(TestLayerInfo{.metadata = img});
+  }
+  return MakeLayers(rects, info_list);
 }
 
 }  // anonymous namespace
@@ -554,8 +448,8 @@ void DeregistrationTest(async::TestLoop& loop, Renderer* renderer,
   EXPECT_FALSE(RunPromise(loop, std::move(promise4)));
 }
 
-// Test that destroys the client GpuCollection slot before rendering and makes sure that
-// an already-imported client GpuImage can still be rendered.
+// Test that calls ReleaseBufferCollection() before ReleaseBufferImage() and makes sure that
+// imported Image can still be rendered.
 void RenderImageAfterBufferCollectionReleasedTest(
     async::TestLoop& loop, Renderer* renderer,
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator, bool use_vulkan) {
@@ -564,9 +458,10 @@ void RenderImageAfterBufferCollectionReleasedTest(
 
   auto texture_collection_id = allocation::GenerateUniqueBufferCollectionId();
   auto target_collection_id = allocation::GenerateUniqueBufferCollectionId();
-  auto gpu_collection_res =
-      renderer->CreateGpuCollection(texture_collection_id, std::move(texture_tokens.dup_token));
-  ASSERT_TRUE(gpu_collection_res.is_ok());
+  auto promise1 = renderer->ImportBufferCollection(
+      texture_collection_id, sysmem_allocator, std::move(texture_tokens.dup_token),
+      BufferCollectionUsage::kClientImage, std::nullopt);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
 
   auto promise2 = renderer->ImportBufferCollection(
       target_collection_id, sysmem_allocator, std::move(target_tokens.dup_token),
@@ -600,18 +495,17 @@ void RenderImageAfterBufferCollectionReleasedTest(
   auto promise3 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise3)));
 
-  // Import client image.
-  ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
-      texture_collection_id, std::move(gpu_collection_res.value()), UINT64_MAX);
+  // Import image.
   ImageMetadata image = {.collection_id = texture_collection_id,
                          .identifier = allocation::GenerateUniqueImageId(),
                          .vmo_index = 0,
                          .width = kWidth,
                          .height = kHeight};
-  ImportedImage* imported_image = client_collection.ImportImage(renderer, image);
+  auto promise4 = renderer->ImportBufferImage(image, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise4)));
 
-  // Release both collections before rendering.
-  client_collection.ReleaseCollection();
+  // Now release the collection.
+  renderer->ReleaseBufferCollection(texture_collection_id, BufferCollectionUsage::kClientImage);
   renderer->ReleaseBufferCollection(target_collection_id, BufferCollectionUsage::kRenderTarget);
 
   // We should still be able to render this image.
@@ -621,7 +515,7 @@ void RenderImageAfterBufferCollectionReleasedTest(
                                                .y = 0,
                                                .width = static_cast<float>(kWidth),
                                                .height = static_cast<float>(kHeight)}))},
-                 {TestLayerInfo{.metadata = image, .image = imported_image}}),
+                 {image}),
       {});
   if (use_vulkan) {
     auto vk_renderer = static_cast<VkRenderer*>(renderer);
@@ -637,9 +531,10 @@ void RenderAfterImageReleasedTest(async::TestLoop& loop, Renderer* renderer,
 
   auto texture_collection_id = allocation::GenerateUniqueBufferCollectionId();
   auto target_collection_id = allocation::GenerateUniqueBufferCollectionId();
-  auto gpu_collection_res =
-      renderer->CreateGpuCollection(texture_collection_id, std::move(texture_tokens.dup_token));
-  ASSERT_TRUE(gpu_collection_res.is_ok());
+  auto promise1 = renderer->ImportBufferCollection(
+      texture_collection_id, sysmem_allocator, std::move(texture_tokens.dup_token),
+      BufferCollectionUsage::kClientImage, std::nullopt);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
 
   auto promise2 = renderer->ImportBufferCollection(
       target_collection_id, sysmem_allocator, std::move(target_tokens.dup_token),
@@ -673,23 +568,24 @@ void RenderAfterImageReleasedTest(async::TestLoop& loop, Renderer* renderer,
   auto promise3 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise3)));
 
-  // Import client image, then release its GPU slot before sending an empty render.
-  ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
-      texture_collection_id, std::move(gpu_collection_res.value()), UINT64_MAX);
+  // Import image.
   ImageMetadata image = {.collection_id = texture_collection_id,
                          .identifier = allocation::GenerateUniqueImageId(),
                          .vmo_index = 0,
                          .width = kWidth,
                          .height = kHeight};
-  client_collection.ImportImage(renderer, image);
-  client_collection.ReleaseImage(image.identifier);
+  auto promise4 = renderer->ImportBufferImage(image, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise4)));
+
+  // Now release the collection.
+  renderer->ReleaseBufferImage(image.identifier);
 
   // Send an empty render.
   renderer->Render(render_target, {}, {});
 }
 
-// Test to make sure we can import `kRenderTarget` collections and call
-// `ImportBufferImage()` simultaneously from multiple threads and have it work.
+// Test to make sure we can call the functions import kRenderTarget and kClientImage collections
+// and ImportBufferImage() simultaneously from multiple threads and have it work.
 void MultithreadingTest(Renderer* renderer, bool use_vulkan) {
   const uint32_t kNumThreads = 50;
 
@@ -736,7 +632,8 @@ void MultithreadingTest(Renderer* renderer, bool use_vulkan) {
     EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
   };
 
-  // Run threads that import render target collections and images concurrently.
+  // Run a bunch of threads, alternating between threads that import texture collections
+  // and threads that import render target collections.
   std::vector<std::thread> threads;
   for (uint32_t i = 0; i < kNumThreads; i++) {
     threads.push_back(std::thread(register_and_import_function));
@@ -1009,6 +906,11 @@ VK_TEST_F(VulkanRendererTest, RenderAfterImageReleasedTest) {
   RenderAfterImageReleasedTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
 
+VK_TEST_F(VulkanRendererTest, DISABLED_MultithreadingTest) {
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  MultithreadingTest(renderer.get(), /*use_vulkan*/ true);
+}
+
 VK_TEST_F(VulkanRendererTest, AsyncEventSignalTest) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
   async::TestLoop loop;
@@ -1050,10 +952,11 @@ VK_TEST_F(VulkanRendererTest, RenderTest) {
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
   // Setup renderable texture collection.
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(renderer.get(), sysmem_allocator, 1, 60, 40);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 1, 60, 40, BufferCollectionUsage::kClientImage, renderer.get(),
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   fuchsia_sysmem2::BufferCollectionInfo client_target_info;
@@ -1077,19 +980,18 @@ VK_TEST_F(VulkanRendererTest, RenderTest) {
   const uint32_t kTextureHeight = 2;
 
   // Create the image meta data for the renderable.
-  TestLayerInfo renderable_texture = {
-      .metadata = {.collection_id = collection_id,
-                   .identifier = allocation::GenerateUniqueImageId(),
-                   .vmo_index = 0,
-                   .width = static_cast<uint32_t>(kTextureWidth),
-                   .height = static_cast<uint32_t>(kTextureHeight)},
-  };
+  ImageMetadata renderable_texture = {.collection_id = collection_id,
+                                      .identifier = allocation::GenerateUniqueImageId(),
+                                      .vmo_index = 0,
+                                      .width = static_cast<uint32_t>(kTextureWidth),
+                                      .height = static_cast<uint32_t>(kTextureHeight)};
 
   auto promise1 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
 
-  renderable_texture.image =
-      client_collection.ImportImage(renderer.get(), renderable_texture.metadata);
+  auto promise2 =
+      renderer->ImportBufferImage(renderable_texture, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
 
   // Create a renderable where the upper-left hand corner should be at position (6,3) with a
   // width/height of (4,2).
@@ -1105,8 +1007,8 @@ VK_TEST_F(VulkanRendererTest, RenderTest) {
 
   // Have the client write pixel values to the renderable's texture.
   MapHostPointer(
-      client_collection_info, renderable_texture.metadata.vmo_index,
-      HostPointerAccessMode::kWriteOnly, [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
+      client_collection_info, renderable_texture.vmo_index, HostPointerAccessMode::kWriteOnly,
+      [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
         EXPECT_EQ(kBytesPerRGBAPixel,
                   utils::GetBytesPerPixel(client_collection_info.settings().value()));
         const uint32_t pixels_per_row =
@@ -1222,21 +1124,21 @@ VK_TEST_F(VulkanRendererTest, FullScreenRenderTest) {
   EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
 
   // Setup renderable texture collection.
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(renderer.get(), sysmem_allocator, 1, kWidth, kHeight);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id = SetupBufferCollection(
+      loop, 1, kWidth, kHeight, BufferCollectionUsage::kClientImage, renderer.get(),
+      sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Create the image meta data for the renderable.
-  TestLayerInfo renderable_texture = {
-      .metadata = {.collection_id = collection_id,
-                   .identifier = allocation::GenerateUniqueImageId(),
-                   .vmo_index = 0,
-                   .width = static_cast<uint32_t>(kWidth),
-                   .height = static_cast<uint32_t>(kHeight)},
-  };
-  renderable_texture.image =
-      client_collection.ImportImage(renderer.get(), renderable_texture.metadata);
+  ImageMetadata renderable_texture = {.collection_id = collection_id,
+                                      .identifier = allocation::GenerateUniqueImageId(),
+                                      .vmo_index = 0,
+                                      .width = static_cast<uint32_t>(kWidth),
+                                      .height = static_cast<uint32_t>(kHeight)};
+  auto promise2 =
+      renderer->ImportBufferImage(renderable_texture, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
 
   SrcToDest renderable(types::RectangleF({.x = 0,
                                           .y = 0,
@@ -1250,8 +1152,8 @@ VK_TEST_F(VulkanRendererTest, FullScreenRenderTest) {
 
   // Have the client write pixel values to the renderable's texture.
   MapHostPointer(
-      client_collection_info, renderable_texture.metadata.vmo_index,
-      HostPointerAccessMode::kWriteOnly, [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
+      client_collection_info, renderable_texture.vmo_index, HostPointerAccessMode::kWriteOnly,
+      [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
         EXPECT_EQ(kBytesPerRGBAPixel,
                   utils::GetBytesPerPixel(client_collection_info.settings().value()));
         const uint32_t pixels_per_row =
@@ -1359,10 +1261,11 @@ VK_TEST_F(VulkanRendererTest, RotationRenderTest) {
   auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(renderer.get(), sysmem_allocator, 1, 60, 40);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 1, 60, 40, BufferCollectionUsage::kClientImage, renderer.get(),
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   fuchsia_sysmem2::BufferCollectionInfo client_target_info;
@@ -1396,21 +1299,20 @@ VK_TEST_F(VulkanRendererTest, RotationRenderTest) {
   const uint32_t kTextureHeight = 2;
 
   // Create the image meta data for the renderable.
-  TestLayerInfo renderable_texture = {
-      .metadata = {.collection_id = collection_id,
-                   .identifier = allocation::GenerateUniqueImageId(),
-                   .vmo_index = 0,
-                   .width = static_cast<uint32_t>(kTextureWidth),
-                   .height = static_cast<uint32_t>(kTextureHeight)},
-  };
+  ImageMetadata renderable_texture = {.collection_id = collection_id,
+                                      .identifier = allocation::GenerateUniqueImageId(),
+                                      .vmo_index = 0,
+                                      .width = static_cast<uint32_t>(kTextureWidth),
+                                      .height = static_cast<uint32_t>(kTextureHeight)};
 
   auto promise1 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
   auto promise2 =
       renderer->ImportBufferImage(render_target_flipped, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
-  renderable_texture.image =
-      client_collection.ImportImage(renderer.get(), renderable_texture.metadata);
+  auto promise3 =
+      renderer->ImportBufferImage(renderable_texture, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise3)));
 
   // Create a renderable where the upper-left hand corner should be at position (5,3)
   // with a width/height of (6,2).
@@ -1426,8 +1328,8 @@ VK_TEST_F(VulkanRendererTest, RotationRenderTest) {
 
   // Have the client write pixel values to the renderable's texture.
   MapHostPointer(
-      client_collection_info, renderable_texture.metadata.vmo_index,
-      HostPointerAccessMode::kWriteOnly, [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
+      client_collection_info, renderable_texture.vmo_index, HostPointerAccessMode::kWriteOnly,
+      [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
         EXPECT_EQ(kBytesPerRGBAPixel,
                   utils::GetBytesPerPixel(client_collection_info.settings().value()));
         const uint32_t pixels_per_row =
@@ -1632,10 +1534,11 @@ VK_TEST_F(VulkanRendererTest, FlipLeftRightAndRotate90RenderTest) {
   VkRenderer renderer(unique_escher->GetWeakPtr());
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(&renderer, sysmem_allocator, 1, 60, 40);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 1, 60, 40, BufferCollectionUsage::kClientImage, &renderer,
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   fuchsia_sysmem2::BufferCollectionInfo client_target_info;
@@ -1682,7 +1585,9 @@ VK_TEST_F(VulkanRendererTest, FlipLeftRightAndRotate90RenderTest) {
   auto promise2 =
       renderer.ImportBufferImage(render_target_flipped, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
-  renderable_texture.image = client_collection.ImportImage(&renderer, renderable_texture.metadata);
+  auto promise3 =
+      renderer.ImportBufferImage(renderable_texture.metadata, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise3)));
 
   // Create a renderable where the upper-left hand corner should be at position (5,3)
   // with a width/height of (6,2).
@@ -1817,10 +1722,11 @@ VK_TEST_F(VulkanRendererTest, FlipUpDownAndRotate90RenderTest) {
   VkRenderer renderer(unique_escher->GetWeakPtr());
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(&renderer, sysmem_allocator, 1, 60, 40);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 1, 60, 40, BufferCollectionUsage::kClientImage, &renderer,
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   fuchsia_sysmem2::BufferCollectionInfo client_target_info;
@@ -1867,7 +1773,9 @@ VK_TEST_F(VulkanRendererTest, FlipUpDownAndRotate90RenderTest) {
   auto promise2 =
       renderer.ImportBufferImage(render_target_flipped, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
-  renderable_texture.image = client_collection.ImportImage(&renderer, renderable_texture.metadata);
+  auto promise3 =
+      renderer.ImportBufferImage(renderable_texture.metadata, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise3)));
 
   // Create a renderable where the upper-left hand corner should be at position (0, 0)
   // with a width/height of (2,6).
@@ -2216,10 +2124,11 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
   // Both renderables should be the same size.
   const uint32_t kRenderableWidth = 93;
   const uint32_t kRenderableHeight = 78;
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(renderer.get(), sysmem_allocator, 1, 100, 100);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 1, 100, 100, BufferCollectionUsage::kClientImage, renderer.get(),
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   const uint32_t kTargetWidth = 200;
@@ -2268,8 +2177,9 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
                    memcpy(vmo_host, writeValues, sizeof(writeValues));
                  });
 
-  renderable_image_data_2.image =
-      client_collection.ImportImage(renderer.get(), renderable_image_data_2.metadata);
+  auto promise1 = renderer->ImportBufferImage(renderable_image_data_2.metadata,
+                                              BufferCollectionUsage::kClientImage);
+  ASSERT_TRUE(RunPromise(loop, std::move(promise1)));
   auto promise2 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   ASSERT_TRUE(RunPromise(loop, std::move(promise2)));
 
@@ -2334,10 +2244,11 @@ VK_TEST_F(VulkanRendererColorTest, TransparencyTest) {
   auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(renderer.get(), sysmem_allocator, 2, 60, 40);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 2, 60, 40, BufferCollectionUsage::kClientImage, renderer.get(),
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   fuchsia_sysmem2::BufferCollectionInfo client_target_info;
@@ -2378,10 +2289,12 @@ VK_TEST_F(VulkanRendererColorTest, TransparencyTest) {
   // Import all the images.
   auto promise1 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   ASSERT_TRUE(RunPromise(loop, std::move(promise1)));
-  renderable_texture.image =
-      client_collection.ImportImage(renderer.get(), renderable_texture.metadata);
-  transparent_texture.image =
-      client_collection.ImportImage(renderer.get(), transparent_texture.metadata);
+  auto promise2 =
+      renderer->ImportBufferImage(renderable_texture.metadata, BufferCollectionUsage::kClientImage);
+  ASSERT_TRUE(RunPromise(loop, std::move(promise2)));
+  auto promise3 = renderer->ImportBufferImage(transparent_texture.metadata,
+                                              BufferCollectionUsage::kClientImage);
+  ASSERT_TRUE(RunPromise(loop, std::move(promise3)));
 
   // Create the two renderables.
   const uint32_t kRenderableWidth = 4;
@@ -2480,10 +2393,11 @@ VK_TEST_P(VulkanRendererParameterizedMultiplyColorTest, MultiplyColorTest) {
   auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
-  ScopedClientCollection client_collection =
-      ScopedClientCollection::Create(renderer.get(), sysmem_allocator, 1, 1, 1);
-  auto& client_collection_info = client_collection.collection_info;
-  auto collection_id = client_collection.collection_id;
+  fuchsia_sysmem2::BufferCollectionInfo client_collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  auto collection_id =
+      SetupBufferCollection(loop, 1, 1, 1, BufferCollectionUsage::kClientImage, renderer.get(),
+                            sysmem_allocator, &client_collection_info, collection_ptr);
 
   // Setup the render target collection.
   fuchsia_sysmem2::BufferCollectionInfo client_target_info;
@@ -2540,10 +2454,12 @@ VK_TEST_P(VulkanRendererParameterizedMultiplyColorTest, MultiplyColorTest) {
   // Import all the images.
   auto promise1 = renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget);
   ASSERT_TRUE(RunPromise(loop, std::move(promise1)));
-  renderable_texture.image =
-      client_collection.ImportImage(renderer.get(), renderable_texture.metadata);
-  transparent_texture.image =
-      client_collection.ImportImage(renderer.get(), transparent_texture.metadata);
+  auto promise2 =
+      renderer->ImportBufferImage(renderable_texture.metadata, BufferCollectionUsage::kClientImage);
+  ASSERT_TRUE(RunPromise(loop, std::move(promise2)));
+  auto promise3 = renderer->ImportBufferImage(transparent_texture.metadata,
+                                              BufferCollectionUsage::kClientImage);
+  ASSERT_TRUE(RunPromise(loop, std::move(promise3)));
 
   // Create the two renderables.
   const uint32_t kRenderableWidth = 4;
@@ -2644,9 +2560,10 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
 
   // Register the Image token with the renderer.
   auto image_collection_id = allocation::GenerateUniqueBufferCollectionId();
-  auto gpu_col =
-      renderer->CreateGpuCollection(image_collection_id, std::move(image_tokens.dup_token));
-  ASSERT_TRUE(gpu_col.is_ok());
+  auto promise1 = renderer->ImportBufferCollection(
+      image_collection_id, sysmem_allocator, std::move(image_tokens.dup_token),
+      BufferCollectionUsage::kClientImage, std::nullopt);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
 
   const uint32_t kTargetWidth = 32;
   const uint32_t kTargetHeight = 32;
@@ -2675,10 +2592,6 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
                   .value(),
               pixel_format);
   }
-  const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-      image_collection_info.settings()->buffer_settings()->size_bytes().value());
-  ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
-      image_collection_id, std::move(gpu_col.value()), per_buffer_bytes);
 
   // Create the image meta data for the Image and import.
   ImageMetadata image_metadata = {.collection_id = image_collection_id,
@@ -2686,7 +2599,8 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
                                   .vmo_index = 0,
                                   .width = kTargetWidth,
                                   .height = kTargetHeight};
-  ImportedImage* imported_yuv_image = client_collection.ImportImage(renderer.get(), image_metadata);
+  auto promise2 = renderer->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
 
   // Create a pair of tokens for the render target allocation.
   auto render_target_tokens = SysmemTokens::Create(sysmem_allocator);
@@ -2765,10 +2679,7 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
                  });
 
   // Render the renderable to the render target.
-  renderer->Render(render_target_metadata,
-                   MakeLayers({image_renderable}, {TestLayerInfo{.metadata = image_metadata,
-                                                                 .image = imported_yuv_image}}),
-                   {});
+  renderer->Render(render_target_metadata, MakeLayers({image_renderable}, {image_metadata}), {});
   renderer->WaitIdle();
 
   // Get a raw pointer from the client collection's vmo that represents the render target and read
@@ -2808,9 +2719,10 @@ VK_TEST_F(VulkanRendererTest, ProtectedMemoryTest) {
 
   // Register the Image token with the renderer.
   auto image_collection_id = allocation::GenerateUniqueBufferCollectionId();
-  auto gpu_col =
-      renderer->CreateGpuCollection(image_collection_id, std::move(image_tokens.dup_token));
-  ASSERT_TRUE(gpu_col.is_ok());
+  auto promise1 = renderer->ImportBufferCollection(
+      image_collection_id, sysmem_allocator, std::move(image_tokens.dup_token),
+      BufferCollectionUsage::kClientImage, std::nullopt);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise1)));
 
   const uint32_t kTargetWidth = 32;
   const uint32_t kTargetHeight = 32;
@@ -2853,10 +2765,6 @@ VK_TEST_F(VulkanRendererTest, ProtectedMemoryTest) {
     EXPECT_TRUE(
         image_collection_info.settings().value().buffer_settings().value().is_secure().value());
   }
-  const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-      image_collection_info.settings()->buffer_settings()->size_bytes().value());
-  ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
-      image_collection_id, std::move(gpu_col.value()), per_buffer_bytes);
 
   // Create the image meta data for the Image and import.
   ImageMetadata image_metadata = {.collection_id = image_collection_id,
@@ -2864,8 +2772,8 @@ VK_TEST_F(VulkanRendererTest, ProtectedMemoryTest) {
                                   .vmo_index = 0,
                                   .width = kTargetWidth,
                                   .height = kTargetHeight};
-  ImportedImage* imported_protected_image =
-      client_collection.ImportImage(renderer.get(), image_metadata);
+  auto promise2 = renderer->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage);
+  EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
 
   // Create a pair of tokens for the render target allocation.
   auto render_target_tokens = SysmemTokens::Create(sysmem_allocator);
@@ -2918,11 +2826,7 @@ VK_TEST_F(VulkanRendererTest, ProtectedMemoryTest) {
                                                 .width = static_cast<float>(kTargetWidth),
                                                 .height = static_cast<float>(kTargetHeight)}));
   // Render the renderable to the render target.
-  renderer->Render(
-      render_target_metadata,
-      MakeLayers({image_renderable},
-                 {TestLayerInfo{.metadata = image_metadata, .image = imported_protected_image}}),
-      {});
+  renderer->Render(render_target_metadata, MakeLayers({image_renderable}, {image_metadata}), {});
   renderer->WaitIdle();
 
   // Note that we cannot read pixel values from either buffer because protected memory does not
@@ -3023,12 +2927,11 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
                  });
 }
 
-// Check that rendering a list of layers that includes an image layer with a failed GPU import
-// (`ImportState::kFailed`) does not cause vector size mismatch crashes in
-// `RectangleCompositor::DrawBatch` and omits the failed layer without drawing it.
+// Check that rendering a list of layers that includes an unresolvable / missing image ID
+// does not cause vector size mismatch crashes in RectangleCompositor::DrawBatch and
+// filters out the missing layer without drawing it.
 VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
   async::TestLoop loop;
-  utils::ScopedThreadDispatcherSetter dispatcher_setter(loop.dispatcher(), loop.dispatcher());
   auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
@@ -3092,7 +2995,7 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
       .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
   };
 
-  // Layer 2: Image content layer with a failed GPU import, covering full screen.
+  // Layer 2: Image content layer pointing to an unknown/missing image ID, covering full screen.
   SrcToDest rect2(types::RectangleF({.x = 0,
                                      .y = 0,
                                      .width = static_cast<float>(kTargetWidth),
@@ -3101,9 +3004,6 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
                                  .identifier = allocation::GenerateUniqueImageId(),
                                  .width = kTargetWidth,
                                  .height = kTargetHeight};
-  auto failed_imported_image = std::make_shared<ImportedImage>(
-      missing_image, ImageReadinessPolicy::kWaitForImports, nullptr, nullptr);
-  ImageImportTestPeer::SetGpuFailed(*failed_imported_image);
   ResolvedLayer layer2 = {
       .geometry = rect2,
       .multiply_color = {1.f, 1.f, 1.f, 1.f},
@@ -3113,7 +3013,6 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
               .image_id = missing_image.identifier,
               .width = missing_image.width,
               .height = missing_image.height,
-              .image = failed_imported_image.get(),
           },
   };
 
@@ -3122,7 +3021,7 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
   renderer->Render(render_target, std::span<const ResolvedLayer>(layers, 2), {});
   renderer->WaitIdle();
 
-  // Read back pixels and verify layer2 (failed image) was completely filtered out,
+  // Read back pixels and verify layer2 (missing image) was completely filtered out,
   // leaving layer1 (solid red) intact across the entire render target.
   MapHostPointer(readback_info, 0, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
@@ -3135,7 +3034,6 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
                      }
                    }
                  });
-  ImageImportTestPeer::ClearForDestruction(*failed_imported_image);
 }
 
 class VulkanRendererParameterizedAFBCTest
@@ -3167,17 +3065,10 @@ VK_TEST_P(VulkanRendererParameterizedAFBCTest, EnablesAFBC) {
   const uint32_t kTargetWidth = 1024;
   const uint32_t kTargetHeight = 600;
   const allocation::BufferCollectionUsage usage = GetParam();
-  std::unique_ptr<Renderer::GpuCollection> client_gpu_collection;
-  if (usage == allocation::BufferCollectionUsage::kClientImage) {
-    auto gpu_col = renderer.CreateGpuCollection(render_target_collection_id, std::move(dup_token));
-    ASSERT_TRUE(gpu_col.is_ok());
-    client_gpu_collection = std::move(gpu_col.value());
-  } else {
-    auto promise = renderer.ImportBufferCollection(
-        render_target_collection_id, sysmem_allocator, std::move(dup_token), usage,
-        std::optional<fuchsia_math::SizeU>({{kTargetWidth, kTargetHeight}}));
-    ASSERT_TRUE(RunPromise(loop, std::move(promise)));
-  }
+  auto promise = renderer.ImportBufferCollection(
+      render_target_collection_id, sysmem_allocator, std::move(dup_token), usage,
+      std::optional<fuchsia_math::SizeU>({{kTargetWidth, kTargetHeight}}));
+  ASSERT_TRUE(RunPromise(loop, std::move(promise)));
 
   // Create a client-side handle to the render target's buffer collection and set the client
   // constraints.
@@ -3667,6 +3558,35 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageValidatesBoundsAndDestroysUnwrapp
       renderer_->CreateGpuImage(valid_meta, *client_col.gpu_collection, /*per_buffer_bytes=*/0);
   ASSERT_TRUE(zero_bytes_res.is_error());
   EXPECT_EQ(zero_bytes_res.error_value(), ImportImageError::kImageTooLarge);
+
+  // `per_buffer_bytes` smaller than `vkGetImageMemoryRequirements()` is rejected before allocation.
+  // Find exact memory requirement boundary.
+  uint64_t low = 1;
+  uint64_t high = client_col.per_buffer_bytes;
+  while (low < high) {
+    const uint64_t mid = low + (high - low) / 2;
+    auto probe = renderer_->CreateGpuImage(valid_meta, *client_col.gpu_collection, mid);
+    if (probe.is_error() && probe.error_value() == ImportImageError::kImageTooLarge) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  const uint64_t exact_required_bytes = low;
+  ASSERT_GT(exact_required_bytes, 1u);
+
+  // Exact required bytes minus 1 fails with `kImageTooLarge`.
+  auto too_large_boundary =
+      renderer_->CreateGpuImage(valid_meta, *client_col.gpu_collection, exact_required_bytes - 1);
+  ASSERT_TRUE(too_large_boundary.is_error());
+  EXPECT_EQ(too_large_boundary.error_value(), ImportImageError::kImageTooLarge);
+
+  // Exactly matching size succeeds.
+  auto exact_fit =
+      renderer_->CreateGpuImage(valid_meta, *client_col.gpu_collection, exact_required_bytes);
+  ASSERT_TRUE(exact_fit.is_ok());
+  EXPECT_NE(exact_fit.value(), nullptr);
+  exact_fit.value().reset();
 
   // Valid `CreateGpuImage()` destroyed on main without ever calling `Render()` exercises the
   // `!WasSampled()` raw-Vulkan cleanup path under validation layers.

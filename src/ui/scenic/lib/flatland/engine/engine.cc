@@ -286,7 +286,9 @@ view_tree::GeneratedSubtreeSnapshot Engine::GenerateViewTreeSnapshot(
       global_matrices, link_child_to_parent_transform_map);
 }
 
-Renderables Engine::ResolveAndCullLayers(const FlatlandDisplay& display) {
+// TODO(https://fxbug.dev/42162342) If we put Screenshot on its own thread, we should make this
+// call thread safe.
+Renderables Engine::GetRenderables(const FlatlandDisplay& display) {
   utils::CheckIsOnMainThread();
 
   TransformHandle root = display.root_transform();
@@ -303,31 +305,8 @@ Renderables Engine::ResolveAndCullLayers(const FlatlandDisplay& display) {
       ComputeGlobalResolvedLayers(scene_state.resolved_layer_stacks, scene_state.snapshot.map);
 
   CullLayersInPlace(&resolved_layers, hw_display->width_in_px(), hw_display->height_in_px());
-  return resolved_layers;
-}
 
-bool Engine::HasRenderables(const FlatlandDisplay& display) {
-  auto resolved_layers = ResolveAndCullLayers(display);
-
-  for (const auto& layer : resolved_layers) {
-    if (const auto* img = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
-      FX_CHECK(img->image != nullptr);
-      if (!img->image->released()) {
-        return true;
-      }
-    } else {
-      return true;
-    }
-  }
-  return false;
-}
-
-// TODO(https://fxbug.dev/42162342) If we put Screenshot on its own thread, we should make this
-// call thread safe.
-Renderables Engine::PrepareRenderablesForGpuComposition(const FlatlandDisplay& display) {
-  auto resolved_layers = ResolveAndCullLayers(display);
-
-  flatland_compositor_->PrepareLayersForGpuComposition(resolved_layers);
+  flatland_compositor_->EnsureGpuImagesImported(resolved_layers);
 
   return resolved_layers;
 }

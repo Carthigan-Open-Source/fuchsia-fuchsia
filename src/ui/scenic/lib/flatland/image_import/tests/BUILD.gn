@@ -35,7 +35,6 @@ cc_test_executable("unittests") {
     "//src/ui/scenic/lib/display/tests:mocks",
     "//src/ui/scenic/lib/flatland/image_import",
     "//src/ui/scenic/lib/flatland/image_import:impl",
-    "//src/ui/scenic/lib/flatland/image_import:impl_testing",
     "//src/ui/scenic/lib/flatland/image_import:testing",
     "//src/ui/scenic/lib/flatland/renderer",
     "//src/ui/scenic/lib/utils",

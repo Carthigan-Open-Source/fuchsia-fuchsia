@@ -7,31 +7,25 @@
 #include <fidl/fuchsia.hardware.display.types/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.display/cpp/fidl.h>
 #include <fidl/fuchsia.math/cpp/fidl.h>
-#include <fidl/fuchsia.sysmem2/cpp/test_base.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.views/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/async/cpp/task.h>
-#include <lib/async/cpp/time.h>
 #include <lib/async/default.h>
+#include <lib/fpromise/bridge.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
-#include <lib/zx/clock.h>
 #include <lib/zx/time.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <string>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -45,17 +39,12 @@
 #include "src/ui/scenic/lib/flatland/flatland_display.h"
 #include "src/ui/scenic/lib/flatland/flatland_presenter_impl.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
-#include "src/ui/scenic/lib/flatland/image_import/image_importer_impl.h"
-#include "src/ui/scenic/lib/flatland/image_import/testing/image_import_test_peer.h"
-#include "src/ui/scenic/lib/flatland/image_import/testing/image_importer_impl_test_peer.h"
 #include "src/ui/scenic/lib/flatland/link_system.h"
 #include "src/ui/scenic/lib/flatland/renderer/mock_renderer.h"
 #include "src/ui/scenic/lib/flatland/uber_struct_system.h"
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
-#include "src/ui/scenic/lib/utils/dispatcher_holder.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
-#include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
 #include <glm/gtx/matrix_transform_2d.hpp>
@@ -150,6 +139,19 @@ void SetConstraintsAndClose(fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem
   ASSERT_TRUE(release_result.ok());
 }
 
+bool RunWithTimeoutOrUntil(fit::function<bool()> condition, zx::duration timeout,
+                           zx::duration step) {
+  zx::duration wait_time = zx::msec(0);
+  while (wait_time <= timeout) {
+    if (condition())
+      return true;
+    zx::nanosleep(zx::deadline_after(step));
+    wait_time += step;
+  }
+
+  return condition();
+}
+
 class FakeFrameScheduler : public scheduling::FrameScheduler {
  public:
   void SetRenderContinuously(bool render_continuously) override {}
@@ -163,61 +165,6 @@ class FakeFrameScheduler : public scheduling::FrameScheduler {
     return {};
   }
   void RemoveSession(scheduling::SessionId session_id) override {}
-};
-
-class DummyGpuCollection final : public ImportedCollection::GpuCollection {};
-
-class DummyGpuImage final : public ImportedImage::GpuImage {};
-
-// Self-contained `ImportedImage` + `ImportedCollection` pair configured with terminal states via
-// `ImageImportTestPeer` for tests that inspect scene/layer handling without sysmem round-trips.
-struct StubClientImage {
-  std::shared_ptr<ImportedCollection> collection;
-  std::shared_ptr<ImportedImage> image;
-
-  static StubClientImage MakeDisplayReady(
-      ImageMetadata metadata = {.collection_id = allocation::GenerateUniqueBufferCollectionId(),
-                                .identifier = allocation::GenerateUniqueImageId(),
-                                .vmo_index = 0,
-                                .width = 128,
-                                .height = 256}) {
-    StubClientImage stub;
-    stub.collection = std::make_shared<ImportedCollection>(metadata.collection_id);
-    ImageImportTestPeer::SetCollectionState(
-        *stub.collection, ImportedCollection::State::kDisplayCapable,
-        fuchsia_hardware_display_types::kImageTilingTypeLinear, /*per_buffer_bytes=*/4096,
-        /*buffer_count=*/2);
-    ImageImportTestPeer::SetGpuCollection(*stub.collection, std::make_unique<DummyGpuCollection>());
-    ImageImportTestPeer::SetCollectionLiveImages(*stub.collection, 1);
-
-    stub.image = std::make_shared<ImportedImage>(metadata, ImageReadinessPolicy::kOptimistic,
-                                                 /*reply_dispatcher=*/nullptr,
-                                                 /*on_failure=*/nullptr);
-    ImageImportTestPeer::SetCollection(*stub.image, stub.collection);
-    ImageImportTestPeer::SetReadyGpuImage(*stub.image, std::make_unique<DummyGpuImage>());
-    ImageImportTestPeer::SetWord(*stub.image, ImportWord{
-                                                  .display = ImportState::kReady,
-                                                  .gpu = ImportState::kReady,
-                                                  .released = false,
-                                                  .allocated = true,
-                                              });
-    return stub;
-  }
-
-  StubClientImage() = default;
-  StubClientImage(const StubClientImage&) = delete;
-  StubClientImage& operator=(const StubClientImage&) = delete;
-  StubClientImage(StubClientImage&&) noexcept = default;
-  StubClientImage& operator=(StubClientImage&&) noexcept = default;
-
-  ~StubClientImage() {
-    if (image) {
-      ImageImportTestPeer::ClearForDestruction(*image);
-    }
-    if (collection) {
-      ImageImportTestPeer::ClearCollectionForDestruction(*collection);
-    }
-  }
 };
 
 }  // namespace
@@ -254,24 +201,22 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
     display_coordinator_loop_.StartThread("display-coordinator-loop");
     completion.Wait();
 
-    coordinator_proxy_ = std::make_shared<display::CoordinatorProxy>(std::move(coordinator_client),
-                                                                     reply_loop_.dispatcher());
-    RebuildCompositor();
+    auto coordinator_proxy =
+        std::make_shared<display::CoordinatorProxy>(std::move(coordinator_client), dispatcher());
+
+    display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
+        dispatcher(), std::move(coordinator_proxy), renderer_,
+        utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_unittest"),
+        flatland::DisplayCompositorConfig{}, inspector_.GetRoot().CreateChild("DisplayCompositor"));
   }
 
   void TearDown() override {
-    display_compositor_.reset();
-    if (image_importer_) {
-      image_importer_->StopOnMain();
-      image_importer_.reset();
-    }
     renderer_.reset();
-    coordinator_proxy_.reset();
+    display_compositor_.reset();
 
-    // Ensure main, reply, and coordinator loops finish handling all pending tasks before
-    // destroying `mock_display_coordinator_`.
+    // This is to make sure that the display coordinator loop has finished
+    // handling all its pending tasks.
     RunLoopUntilIdle();
-    reply_loop_.RunUntilIdle();
     libsync::Completion completion;
     async::PostTask(display_coordinator_loop_.dispatcher(), [this, &completion]() mutable {
       display_coordinator_loop_.RunUntilIdle();
@@ -284,43 +229,6 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
 
     dispatcher_setter_.reset();
     gtest::RealLoopFixture::TearDown();
-  }
-
-  void RebuildCompositor(ImageImporterImpl::Config importer_config = {.worker_pool_size = 0},
-                         DisplayCompositorConfig compositor_config = {}) {
-    if (display_compositor_) {
-      EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
-      display_compositor_.reset();
-    }
-    if (image_importer_) {
-      image_importer_->StopOnMain();
-      image_importer_.reset();
-    }
-    inspector_ = inspect::Inspector();
-    image_importer_ = flatland::ImageImporterImpl::New(
-        importer_config, dispatcher(), coordinator_proxy_, reply_loop_, renderer_,
-        []() -> std::optional<zx::time> { return std::nullopt; },
-        inspector_.GetRoot().CreateChild("ImageImporter"), "");
-    display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
-        dispatcher(), coordinator_proxy_, renderer_,
-        utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_unittest"),
-        image_importer_, compositor_config);
-  }
-
-  void FlushCoordinatorLoop() {
-    libsync::Completion completion;
-    async::PostTask(display_coordinator_loop_.dispatcher(),
-                    [&completion]() { completion.Signal(); });
-    completion.Wait();
-  }
-
-  void PumpLoops() {
-    for (int i = 0; i < 4; ++i) {
-      FlushCoordinatorLoop();
-      reply_loop_.RunUntilIdle();
-      RunLoopUntilIdle();
-    }
-    reply_loop_.RunUntilIdle();
   }
 
   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> CreateToken() {
@@ -337,216 +245,129 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
     return std::move(client_end);
   }
 
-  void SendOnVsyncEvent(display::WireConfigStamp stamp) {
-    SendOnVsyncEventAt(stamp, zx::time_monotonic());
+  using DisplayBufferCollectionMetadata = DisplayCompositor::DisplayBufferCollectionMetadata;
+
+  void SetDisplaySupported(allocation::GlobalBufferCollectionId id, bool is_supported,
+                           std::optional<DisplayBufferCollectionMetadata> metadata = std::nullopt) {
+    std::scoped_lock lock(display_compositor_->lock_);
+    display_compositor_->buffer_collection_supports_display_[id] = is_supported;
+    display_compositor_->buffer_collection_tiling_type_map_[id] =
+        fuchsia_hardware_display_types::kImageTilingTypeLinear;
+    if (metadata.has_value()) {
+      display_compositor_->buffer_collection_metadata_map_[id] = *metadata;
+    } else {
+      display_compositor_->buffer_collection_metadata_map_.erase(id);
+    }
   }
 
-  void SendOnVsyncEventAt(display::WireConfigStamp stamp, zx::time_monotonic timestamp) {
-    display_compositor_->OnVsync(display::DisplayId(1), timestamp, stamp);
+  void ForceRendererOnlyMode(bool force_renderer_only) {
+    const_cast<bool&>(display_compositor_->config_.enable_direct_to_display) = !force_renderer_only;
+  }
+
+  void SendOnVsyncEvent(display::WireConfigStamp stamp) {
+    display_compositor_->OnVsync(display::DisplayId(1), zx::time_monotonic(), stamp);
   }
 
   std::deque<DisplayCompositor::ApplyConfigInfo> GetPendingApplyConfigs() {
     return display_compositor_->pending_apply_configs_;
   }
 
-  bool TryDirectToDisplay(std::span<const RenderData> render_data_list) {
-    utils::PmrStackArena<32 * sizeof(ImportedImage*)> arena;
-    std::pmr::vector<ImportedImage*> raw_images(arena.resource());
-    for (const auto& data : render_data_list) {
-      for (const auto& layer : data.layers) {
-        if (const auto* img = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
-          FX_CHECK(img->image != nullptr);
-          raw_images.push_back(img->image);
-        }
-      }
-    }
-    std::pmr::vector<ImportedImage*> unique_images(arena.resource());
-    DeduplicateImages(raw_images, unique_images);
-    return display_compositor_
-               ->TryDirectToDisplay(render_data_list, unique_images, /*frame_number=*/1,
-                                    /*trace_flow_id=*/1)
-               .outcome == FrameOutcome::kDirect;
+  bool BufferCollectionSupportsDisplay(allocation::GlobalBufferCollectionId id) {
+    std::scoped_lock lock(display_compositor_->lock_);
+    return display_compositor_->IsDisplaySupported(id);
   }
 
-  fpromise::promise<> ImportRenderTargetImage(const ImageMetadata& metadata, uint32_t tiling_type) {
-    return display_compositor_->ImportRenderTargetImage(metadata, tiling_type);
+  bool HasDisplaySupportEntry(allocation::GlobalBufferCollectionId id) {
+    std::scoped_lock lock(display_compositor_->lock_);
+    return display_compositor_->buffer_collection_supports_display_.contains(id);
+  }
+
+  bool TryDirectToDisplay(std::span<const RenderData> render_data_list) {
+    std::scoped_lock lock(display_compositor_->lock_);
+    return display_compositor_->TryDirectToDisplay(render_data_list, /* frame_number= */ 1,
+                                                   /* trace_flow_id= */ 1);
   }
 
   // Populates `display_engine_data_map_[display_id]` with a synthetic render target and wait
   // event so `PerformGpuComposition()` can run without going through `AddDisplay()` sysmem
   // allocation.
   void AddSyntheticRenderTarget(display::DisplayId display_id, const ImageMetadata& render_target) {
+    std::scoped_lock lock(display_compositor_->lock_);
     auto& display_engine_data = display_compositor_->display_engine_data_map_.at(display_id);
-    display_engine_data.vmo_count += 1;
+    display_engine_data.vmo_count = 1;
     display_engine_data.render_targets.push_back(render_target);
-    display_engine_data.render_target_tiling_type =
-        fuchsia_hardware_display_types::kImageTilingTypeLinear;
+    display_compositor_->image_import_map_[render_target.identifier] =
+        DisplayCompositor::ImageImportData{
+            .metadata = render_target,
+            .imported_to_display = true,
+            .tiling_type = fuchsia_hardware_display_types::kImageTilingTypeLinear,
+    };
     zx::event wait_event;
     FX_CHECK(zx::event::create(0, &wait_event) == ZX_OK);
     display_engine_data.frame_event_datas.push_back({
-        .wait_id = display::EventId(display_engine_data.vmo_count),
+        .wait_id = display::EventId(1),
         .wait_event = std::move(wait_event),
     });
   }
 
-  // Clears the synthetic render target added by `AddSyntheticRenderTarget()` before teardown so
-  // `~DisplayCompositor()` does not call `ReleaseEvent()` on the synthetic wait event.
+  // Clears the synthetic render target added by `AddSyntheticRenderTarget()`. Call before test
+  // teardown so cleanup does not treat the synthetic render target as a real imported image.
   void ClearSyntheticRenderTargets(display::DisplayId display_id) {
+    std::scoped_lock lock(display_compositor_->lock_);
     auto& display_engine_data = display_compositor_->display_engine_data_map_.at(display_id);
+    for (const auto& target : display_engine_data.render_targets) {
+      display_compositor_->image_import_map_.erase(target.identifier);
+    }
     display_engine_data.frame_event_datas.clear();
     display_engine_data.render_targets.clear();
     display_engine_data.vmo_count = 0;
   }
 
-  void SetDisplayVsyncTiming(display::DisplayId display_id,
-                             std::shared_ptr<const scheduling::VsyncTiming> vsync_timing) {
-    display_compositor_->display_engine_data_map_.at(display_id).vsync_timing =
-        std::move(vsync_timing);
-  }
-
-  // Registers and allocates a sysmem2 client collection through `image_importer_`. When
-  // `display_capable` is false, the coordinator token sets incompatible constraints so sysmem2
-  // prunes the display child branch and the collection finishes as `kGpuOnly`.
-  void ImportClientCollectionForTest(allocation::GlobalBufferCollectionId collection_id,
-                                     bool display_capable = true, uint32_t buffer_count = 2) {
-    auto compositor_token = CreateToken();
-    auto client_token = DuplicateToken(compositor_token);
-
-    EXPECT_CALL(*renderer_, CreateGpuCollection(collection_id, _))
-        .Times(1)
-        .WillOnce([this](allocation::GlobalBufferCollectionId,
-                         fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> gpu_token)
-                      -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuCollection>> {
-          fuchsia_sysmem2::BufferCollectionConstraints gpu_constraints;
-          fuchsia_sysmem2::BufferUsage gpu_usage;
-          gpu_usage.none(fuchsia_sysmem2::kNoneUsage);
-          gpu_constraints.usage(std::move(gpu_usage));
-          gpu_constraints.min_buffer_count_for_camping(1);
-          SetConstraintsAndClose(sysmem_allocator_, std::move(gpu_token),
-                                 std::move(gpu_constraints));
-          return fit::ok(std::make_unique<DummyGpuCollection>());
-        });
-
-    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> captured_display_token;
-    if (image_importer_->config().enable_direct_to_display) {
-      const display::WireBufferCollectionId display_collection_id =
-          display::ToDisplayFidlBufferCollectionId(collection_id);
-      EXPECT_CALL(
-          *mock_display_coordinator_,
-          ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
-                                                   Eq(display_collection_id)),
-                                 _))
-          .Times(1)
-          .WillOnce(testing::Invoke(
-              [&captured_display_token](
-                  fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
-                  MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
-                captured_display_token = std::move(request->buffer_collection_token);
-                completer.Reply(fit::ok());
-              }));
-      EXPECT_CALL(*mock_display_coordinator_,
-                  SetBufferCollectionConstraints(
-                      MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
-                                        Eq(display_collection_id)),
-                      _))
-          .Times(1)
-          .WillOnce(testing::Invoke(
-              [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
-                 MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
-                completer.Reply(fit::ok());
-              }));
-      EXPECT_CALL(
-          *mock_display_coordinator_,
-          ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
-                                                    Eq(display_collection_id)),
-                                  _))
-          .Times(1)
-          .WillOnce(Return());
-    }
-
-    EXPECT_TRUE(RunPromise(image_importer_->ImportBufferCollection(
-        collection_id, sysmem_allocator_, std::move(compositor_token),
-        BufferCollectionUsage::kClientImage, std::nullopt)));
-
-    fuchsia_sysmem2::BufferCollectionConstraints client_constraints;
-    fuchsia_sysmem2::BufferUsage client_usage;
-    client_usage.cpu(fuchsia_sysmem2::kCpuUsageWriteOften);
-    client_constraints.usage(std::move(client_usage));
-    client_constraints.min_buffer_count(buffer_count);
-    fuchsia_sysmem2::BufferMemoryConstraints bmc;
-    bmc.cpu_domain_supported(true);
-    bmc.ram_domain_supported(true);
-    client_constraints.buffer_memory_constraints(std::move(bmc));
-    fuchsia_sysmem2::ImageFormatConstraints ifc;
-    ifc.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
-    ifc.pixel_format_modifier(fuchsia_images2::PixelFormatModifier::kLinear);
-    ifc.color_spaces(std::vector{fuchsia_images2::ColorSpace::kSrgb});
-    ifc.min_size(fuchsia_math::SizeU{{.width = 1, .height = 1}});
-    ifc.max_size(fuchsia_math::SizeU{{.width = 1024, .height = 1024}});
-    client_constraints.image_format_constraints(std::vector{std::move(ifc)});
-    SetConstraintsAndClose(sysmem_allocator_, std::move(client_token),
-                           std::move(client_constraints));
-
-    if (captured_display_token.is_valid()) {
-      fuchsia_sysmem2::BufferCollectionConstraints disp_constraints;
-      fuchsia_sysmem2::BufferUsage disp_usage;
-      disp_usage.none(fuchsia_sysmem2::kNoneUsage);
-      disp_constraints.usage(std::move(disp_usage));
-      disp_constraints.min_buffer_count_for_camping(1);
-      if (!display_capable) {
-        fuchsia_sysmem2::ImageFormatConstraints disp_ifc;
-        disp_ifc.pixel_format(fuchsia_images2::PixelFormat::kR8G8B8A8);
-        disp_ifc.pixel_format_modifier(fuchsia_images2::PixelFormatModifier::kLinear);
-        disp_ifc.color_spaces(std::vector{fuchsia_images2::ColorSpace::kSrgb});
-        disp_ifc.min_size(fuchsia_math::SizeU{{.width = 2048, .height = 2048}});
-        disp_ifc.max_size(fuchsia_math::SizeU{{.width = 4096, .height = 4096}});
-        disp_constraints.image_format_constraints(std::vector{std::move(disp_ifc)});
-      }
-      SetConstraintsAndClose(sysmem_allocator_, std::move(captured_display_token),
-                             std::move(disp_constraints));
-    }
-  }
-
-  std::shared_ptr<ImportedImage> ImportClientImageForTest(
-      ImageMetadata& metadata, ImageReadinessPolicy policy = ImageReadinessPolicy::kOptimistic) {
-    metadata.identifier = allocation::kInvalidImageId;
-    auto img = image_importer_->ImportImage(
-        metadata, policy, std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()),
-        /*on_failure=*/nullptr);
-    FX_CHECK(img != nullptr);
-    metadata.identifier = img->id();
-    RunLoopUntil([this, &img] {
-      reply_loop_.RunUntilIdle();
-      return img->word().allocated;
-    });
-    return img;
-  }
-
-  void ExpectDisplayImportAndRelease(display::WireBufferCollectionId collection_id,
-                                     uint32_t buffer_index, display::WireImageId image_id) {
+  // Imports `collection_id` as a display-supported client buffer collection and returns the
+  // renderer token to keep it alive for the duration of the test.
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> ImportDisplaySupportedClientCollection(
+      allocation::GlobalBufferCollectionId collection_id,
+      std::optional<DisplayCompositor::DisplayBufferCollectionMetadata> metadata = std::nullopt) {
+    const display::WireBufferCollectionId display_collection_id =
+        display::ToDisplayFidlBufferCollectionId(collection_id);
     EXPECT_CALL(
         *mock_display_coordinator_,
-        ImportImage(
-            testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id, Eq(collection_id)),
-                           MatchRequestField(ImportImage, buffer_index, Eq(buffer_index)),
-                           MatchRequestField(ImportImage, image_id, Eq(image_id))),
-            _))
+        ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                 Eq(display_collection_id)),
+                               _))
         .Times(1)
-        .WillOnce(
-            testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
-                               MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        .WillOnce(testing::Invoke(
+            [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest*,
+               MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
               completer.Reply(fit::ok());
             }));
     EXPECT_CALL(*mock_display_coordinator_,
-                ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(image_id)), _))
+                SetBufferCollectionConstraints(
+                    MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                      Eq(display_collection_id)),
+                    _))
         .Times(1)
-        .WillOnce(Return());
+        .WillOnce(testing::Invoke(
+            [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+               MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+              completer.Reply(fit::ok());
+            }));
+
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+    EXPECT_CALL(*renderer_, ImportBufferCollection(collection_id, _, _, _, _))
+        .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+          token_ref = std::move(token);
+          return fpromise::make_ok_promise();
+        });
+    EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+        collection_id, sysmem_allocator_, CreateToken(), BufferCollectionUsage::kClientImage,
+        std::nullopt)));
+    SetDisplaySupported(collection_id, true, metadata);
+    return token_ref;
   }
 
-  // Builds a full-image `ResolvedLayer` for `image`.
-  static ResolvedLayer MakeImageLayer(ImportedImage* image) {
-    FX_CHECK(image != nullptr);
-    const auto& metadata = image->metadata();
+  // Builds a full-image `ResolvedLayer` for `metadata`.
+  static ResolvedLayer MakeImageLayer(const ImageMetadata& metadata) {
     return ResolvedLayer{
         .geometry = SrcToDest(types::RectangleF({.x = 0,
                                                  .y = 0,
@@ -564,7 +385,6 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
                 .image_id = metadata.identifier,
                 .width = metadata.width,
                 .height = metadata.height,
-                .image = image,
             },
     };
   }
@@ -600,15 +420,42 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
     EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
   }
 
-  uint64_t ReadImageImporterUintProperty(const std::string& name) {
+  struct ClientImageUsageCounts {
+    uint64_t total_imported = 0;
+    uint64_t active = 0;
+    uint64_t direct_to_display_only = 0;
+    uint64_t gpu_composition_total = 0;
+    uint64_t gpu_composition_only = 0;
+    uint64_t both_d2d_and_gpu = 0;
+    uint64_t unused = 0;
+
+    bool operator==(const ClientImageUsageCounts&) const = default;
+  };
+
+  ClientImageUsageCounts ReadClientImageUsageCounts() {
     auto result = fpromise::run_single_threaded(inspect::ReadFromInspector(inspector_));
     FX_CHECK(result.is_ok());
     const auto hierarchy = result.take_value();
-    const auto* importer_node = hierarchy.GetByPath({"ImageImporter"});
-    FX_CHECK(importer_node);
-    const auto* prop = importer_node->node().get_property<inspect::UintPropertyValue>(name);
-    FX_CHECK(prop) << "Missing ImageImporter Inspect property: " << name;
-    return prop->value();
+    const auto* compositor_node = hierarchy.GetByPath({"DisplayCompositor"});
+    FX_CHECK(compositor_node);
+    const auto* usage_node = compositor_node->GetByPath({"Client image usage counts"});
+    FX_CHECK(usage_node);
+
+    auto get_uint = [&](const std::string& name) -> uint64_t {
+      const auto* prop = usage_node->node().get_property<inspect::UintPropertyValue>(name);
+      FX_CHECK(prop) << "Missing property: " << name;
+      return prop->value();
+    };
+
+    return ClientImageUsageCounts{
+        .total_imported = get_uint("Total imported"),
+        .active = get_uint("Active"),
+        .direct_to_display_only = get_uint("Direct to display only"),
+        .gpu_composition_total = get_uint("GPU composition (total)"),
+        .gpu_composition_only = get_uint("GPU composition only"),
+        .both_d2d_and_gpu = get_uint("Both direct to display and GPU"),
+        .unused = get_uint("Unused"),
+    };
   }
 
   // One `SetDisplayPowerMode()` call on the mock, replying `reply`. Set this up right
@@ -634,18 +481,8 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
   uint64_t next_layer_id_ = 1;
 
   bool RunPromise(fpromise::promise<> promise) {
-    async::Executor executor(dispatcher());
-    bool done = false;
-    bool success = false;
-    executor.schedule_task(promise.then([&done, &success](fpromise::result<>& result) {
-      done = true;
-      success = result.is_ok();
-    }));
-    RunLoopUntil([this, &done] {
-      reply_loop_.RunUntilIdle();
-      return done;
-    });
-    return success;
+    return integration_tests::RunPromise(
+        dispatcher(), [this] { RunLoopUntilIdle(); }, std::move(promise));
   }
 
   static constexpr fuchsia_images2::PixelFormat kPixelFormat =
@@ -653,11 +490,8 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
 
   async::Loop display_coordinator_loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::unique_ptr<flatland::MockDisplayCoordinator> mock_display_coordinator_;
-  async::Loop reply_loop_{&kAsyncLoopConfigNeverAttachToThread};
-  std::shared_ptr<display::CoordinatorProxy> coordinator_proxy_;
   std::shared_ptr<flatland::MockRenderer> renderer_;
   inspect::Inspector inspector_;
-  std::shared_ptr<flatland::ImageImporterImpl> image_importer_;
   std::shared_ptr<flatland::DisplayCompositor> display_compositor_;
 
   // Only for use on the main thread. Establish a new connection when on the
@@ -668,9 +502,807 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
   FakeFrameScheduler fake_frame_scheduler_;
 
   void HardwareFrameCorrectnessWithRotationTester(
-      fuchsia_math::wire::RectU expected_dst,
+      Orientation orientation, ImageFlip image_flip, fuchsia_math::wire::RectU expected_dst,
       display::WireCoordinateTransformation expected_transform);
 };
+
+// TODO(https://fxbug.dev/324688770): Dispatch all `DisplayCompositor` methods
+// to the test loop.
+
+TEST_F(DisplayCompositorTest, ImportAndReleaseBufferCollectionTest) {
+  constexpr allocation::GlobalBufferCollectionId kGlobalBufferCollectionId = 15;
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest*,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+
+  // Save token to avoid early token failure.
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](allocation::GlobalBufferCollectionId,
+                             fidl::WireClient<fuchsia_sysmem2::Allocator>&,
+                             fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> renderer_token,
+                             BufferCollectionUsage, std::optional<fuchsia_math::SizeU>) {
+        token_ref = std::move(renderer_token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_,
+      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>{CreateToken()},
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(Return());
+
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).WillOnce(Return());
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+// This test makes sure the buffer negotiations work as intended.
+// There are three participants: the client, the display and the renderer.
+// Each participant sets `{min_buffer_count, max_buffer_count}` constraints like so:
+// Client: {1, 3}
+// Display: {2, 3}
+// Renderer: {1, 2}
+// Since 2 is the only valid overlap between all of them we expect 2 buffers to be allocated.
+TEST_F(DisplayCompositorTest,
+       SysmemNegotiationTest_WhenDisplayConstraintsCompatible_TheyShouldBeIncluded) {
+  // Create two tokens: one for acting as the "client" and inspecting allocation results with, and
+  // one to send to the display compositor.
+  auto client_token = CreateToken();
+  auto compositor_token = DuplicateToken(client_token);
+
+  // Set "client" constraints.
+  auto [client_collection_client_end, client_collection_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  fidl::OneWayStatus result = sysmem_allocator_->BindSharedCollection(
+      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+          .token(std::move(client_token))
+          .buffer_collection_request(std::move(client_collection_server_end))
+          .Build());
+  ASSERT_TRUE(result.ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> client_collection(
+      std::move(client_collection_client_end));
+
+  fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+  fuchsia_sysmem2::BufferCollectionConstraints constraints;
+  fuchsia_sysmem2::BufferUsage usage;
+  usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+  constraints.usage(std::move(usage));
+  constraints.min_buffer_count(1);
+  constraints.max_buffer_count(3);
+  fuchsia_sysmem2::BufferMemoryConstraints bmc;
+  bmc.min_size_bytes(1);
+  bmc.max_size_bytes(20);
+  constraints.buffer_memory_constraints(std::move(bmc));
+  fuchsia_sysmem2::ImageFormatConstraints ifc;
+  ifc.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
+  ifc.color_spaces({{fuchsia_images2::ColorSpace::kSrgb}});
+  ifc.min_size(fuchsia_math::SizeU(1, 1));
+  constraints.image_format_constraints({{std::move(ifc)}});
+  set_constraints_request.constraints(std::move(constraints));
+  auto set_constraints_result =
+      client_collection->SetConstraints(std::move(set_constraints_request));
+  ASSERT_TRUE(set_constraints_result.is_ok());
+
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_token;
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_token](
+              fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
+              MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            display_token = std::move(request->buffer_collection_token);
+            completer.Reply(fit::ok());
+          }));
+
+  // Set display constraints.
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [this, &display_token](
+              fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+              MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            fuchsia_sysmem2::BufferCollectionConstraints constraints;
+            fuchsia_sysmem2::BufferUsage usage;
+            usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+            constraints.usage(std::move(usage));
+            constraints.min_buffer_count(2);
+            constraints.max_buffer_count(3);
+
+            async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+            auto sysmem_allocator =
+                utils::CreateSysmemAllocatorClient(dispatcher(), "MockDisplayCoordinator");
+            SetConstraintsAndClose(sysmem_allocator, std::move(display_token),
+                                   std::move(constraints));
+            loop.RunUntilIdle();
+            completer.Reply(fit::ok());
+          }));
+
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                           Eq(kDisplayBufferCollectionId)),
+                                         MatchRequestField(ImportImage, buffer_index, Eq(0))),
+                          _))
+      .Times(0);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+
+  // Set renderer constraints.
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([this](auto id, auto& client, auto renderer_token, auto usage, auto size) {
+        fuchsia_sysmem2::BufferCollectionConstraints constraints;
+        fuchsia_sysmem2::BufferUsage buf_usage;
+        buf_usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+        constraints.usage(std::move(buf_usage));
+        constraints.min_buffer_count(1);
+        constraints.max_buffer_count(2);
+        SetConstraintsAndClose(sysmem_allocator_, std::move(renderer_token),
+                               std::move(constraints));
+        return fpromise::make_ok_promise();
+      });
+
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, std::move(compositor_token),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  {
+    auto wait_result = client_collection->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    EXPECT_EQ(wait_result->buffer_collection_info().value().buffers().value().size(), 2u);
+  }
+
+  // `ImportBufferImage()` to confirm that the allocation was handled correctly.
+  // Because display composition is enabled and the collection supports display, the actual
+  // display and GPU image imports are deferred until the image is used.
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).Times(0);
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      ImageMetadata{.collection_id = kGlobalBufferCollectionId,
+                    .identifier = display::ImageId(1),
+                    .vmo_index = 0,
+                    .width = 1,
+                    .height = 1},
+      BufferCollectionUsage::kClientImage)));
+  EXPECT_TRUE(BufferCollectionSupportsDisplay(kGlobalBufferCollectionId));
+
+  // `ImportBufferImage()` synchronously validates `vmo_index` against the sysmem-allocated buffer
+  // count (2 buffers allocated above).
+  EXPECT_FALSE(RunPromise(display_compositor_->ImportBufferImage(
+      ImageMetadata{.collection_id = kGlobalBufferCollectionId,
+                    .identifier = display::ImageId(2),
+                    .vmo_index = 2,
+                    .width = 1,
+                    .height = 1},
+      BufferCollectionUsage::kClientImage)));
+}
+
+// Verifies that if `ImportBufferImage()` is called before sysmem finishes allocating buffers for a
+// collection (`CheckAllBuffersAllocated()` returns `Error::kPending`), the call fails without
+// consuming the display token or caching `false` in `buffer_collection_supports_display_`, so a
+// subsequent `ImportBufferImage()` after allocation completes still takes the lazy display path.
+TEST_F(DisplayCompositorTest,
+       SysmemNegotiationTest_ImportImageBeforeAllocationCompleteDoesNotCacheDisplayUnsupported) {
+  auto client_token = CreateToken();
+  auto compositor_token = DuplicateToken(client_token);
+
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_token;
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_token](
+              fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
+              MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            display_token = std::move(request->buffer_collection_token);
+            completer.Reply(fit::ok());
+          }));
+
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [this, &display_token](
+              fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+              MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            fuchsia_sysmem2::BufferCollectionConstraints constraints;
+            fuchsia_sysmem2::BufferUsage usage;
+            usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+            constraints.usage(std::move(usage));
+            constraints.min_buffer_count(2);
+            constraints.max_buffer_count(3);
+
+            async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+            auto sysmem_allocator =
+                utils::CreateSysmemAllocatorClient(dispatcher(), "MockDisplayCoordinator");
+            SetConstraintsAndClose(sysmem_allocator, std::move(display_token),
+                                   std::move(constraints));
+            loop.RunUntilIdle();
+            completer.Reply(fit::ok());
+          }));
+
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([this](auto id, auto& client, auto renderer_token, auto usage, auto size) {
+        fuchsia_sysmem2::BufferCollectionConstraints constraints;
+        fuchsia_sysmem2::BufferUsage buf_usage;
+        buf_usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+        constraints.usage(std::move(buf_usage));
+        constraints.min_buffer_count(1);
+        constraints.max_buffer_count(2);
+        SetConstraintsAndClose(sysmem_allocator_, std::move(renderer_token),
+                               std::move(constraints));
+        return fpromise::make_ok_promise();
+      });
+
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, std::move(compositor_token),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  const ImageMetadata image_metadata{
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = display::ImageId(1),
+      .vmo_index = 0,
+      .width = 1,
+      .height = 1,
+  };
+
+  // Client constraints have not been set yet, so buffers are not allocated (`Error::kPending`).
+  // `ImportBufferImage()` must fail without calling `renderer_->ImportBufferImage()` or caching
+  // `false` in `buffer_collection_supports_display_`.
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  EXPECT_FALSE(HasDisplaySupportEntry(kGlobalBufferCollectionId));
+
+  // Now bind `client_token`, set compatible client constraints, and wait for allocation.
+  auto [client_collection_client_end, client_collection_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  fidl::OneWayStatus bind_result = sysmem_allocator_->BindSharedCollection(
+      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+          .token(std::move(client_token))
+          .buffer_collection_request(std::move(client_collection_server_end))
+          .Build());
+  ASSERT_TRUE(bind_result.ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> client_collection(
+      std::move(client_collection_client_end));
+
+  fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+  fuchsia_sysmem2::BufferCollectionConstraints constraints;
+  fuchsia_sysmem2::BufferUsage usage;
+  usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+  constraints.usage(std::move(usage));
+  constraints.min_buffer_count(1);
+  constraints.max_buffer_count(3);
+  fuchsia_sysmem2::BufferMemoryConstraints bmc;
+  bmc.min_size_bytes(1);
+  bmc.max_size_bytes(20);
+  constraints.buffer_memory_constraints(std::move(bmc));
+  fuchsia_sysmem2::ImageFormatConstraints ifc;
+  ifc.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
+  ifc.color_spaces({{fuchsia_images2::ColorSpace::kSrgb}});
+  ifc.min_size(fuchsia_math::SizeU(1, 1));
+  constraints.image_format_constraints({{std::move(ifc)}});
+  set_constraints_request.constraints(std::move(constraints));
+  ASSERT_TRUE(client_collection->SetConstraints(std::move(set_constraints_request)).is_ok());
+  ASSERT_TRUE(client_collection->WaitForAllBuffersAllocated().is_ok());
+
+  // Retry `ImportBufferImage()` now that allocation has succeeded: it must take the lazy display
+  // path without calling `renderer_->ImportBufferImage()`.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  EXPECT_TRUE(BufferCollectionSupportsDisplay(kGlobalBufferCollectionId));
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+// This test makes sure the buffer negotiations work as intended.
+// There are three participants: the client, the display and the renderer.
+// Each participant sets `{min_buffer_count, max_buffer_count}` constraints like so:
+// Client: {1, 2}
+// Display: {1, 1}
+// Renderer: {2, 2}
+// Since there is no valid overlap between all participants the display should drop out and we
+// expect 2 buffers to be allocated (the only valid overlap between client and renderer).
+TEST_F(DisplayCompositorTest,
+       SysmemNegotiationTest_WhenDisplayConstraintsIncompatible_TheyShouldBeExcluded) {
+  // Create two tokens: one for acting as the "client" and inspecting allocation results with, and
+  // one to send to the display compositor.
+  auto client_token = CreateToken();
+  auto compositor_token = DuplicateToken(client_token);
+
+  // Set "client" constraints.
+  auto [client_collection_client_end, client_collection_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  fidl::OneWayStatus result = sysmem_allocator_->BindSharedCollection(
+      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+          .token(std::move(client_token))
+          .buffer_collection_request(std::move(client_collection_server_end))
+          .Build());
+  ASSERT_TRUE(result.ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> client_collection(
+      std::move(client_collection_client_end));
+
+  fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+  fuchsia_sysmem2::BufferCollectionConstraints constraints;
+  fuchsia_sysmem2::BufferUsage usage;
+  usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+  constraints.usage(std::move(usage));
+  constraints.min_buffer_count(1);
+  constraints.max_buffer_count(2);
+  fuchsia_sysmem2::BufferMemoryConstraints bmc;
+  bmc.min_size_bytes(1);
+  bmc.max_size_bytes(20);
+  constraints.buffer_memory_constraints(std::move(bmc));
+  fuchsia_sysmem2::ImageFormatConstraints ifc;
+  ifc.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
+  ifc.color_spaces({{fuchsia_images2::ColorSpace::kSrgb}});
+  ifc.min_size(fuchsia_math::SizeU(1, 1));
+  constraints.image_format_constraints({{std::move(ifc)}});
+  set_constraints_request.constraints(std::move(constraints));
+  auto set_constraints_result =
+      client_collection->SetConstraints(std::move(set_constraints_request));
+  ASSERT_TRUE(set_constraints_result.is_ok());
+
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_token;
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_token](
+              fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
+              MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            display_token = std::move(request->buffer_collection_token);
+            completer.Reply(fit::ok());
+          }));
+
+  // Set display constraints.
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [this, &display_token](
+              fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+              MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            fuchsia_sysmem2::BufferCollectionConstraints constraints;
+            fuchsia_sysmem2::BufferUsage usage;
+            usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+            constraints.usage(std::move(usage));
+            constraints.min_buffer_count(1);
+            constraints.max_buffer_count(1);
+
+            async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+            auto sysmem_allocator =
+                utils::CreateSysmemAllocatorClient(dispatcher(), "MockDisplayCoordinator");
+            SetConstraintsAndClose(sysmem_allocator, std::move(display_token),
+                                   std::move(constraints));
+            loop.RunUntilIdle();
+            completer.Reply(fit::ok());
+          }));
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+
+  // Set renderer constraints.
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([this](auto id, auto& client, auto renderer_token, auto usage, auto size) {
+        fuchsia_sysmem2::BufferCollectionConstraints constraints;
+        fuchsia_sysmem2::BufferUsage buf_usage;
+        buf_usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+        constraints.usage(std::move(buf_usage));
+        constraints.min_buffer_count(2);
+        constraints.max_buffer_count(2);
+        SetConstraintsAndClose(sysmem_allocator_, std::move(renderer_token),
+                               std::move(constraints));
+        return fpromise::make_ok_promise();
+      });
+
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, std::move(compositor_token),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  {
+    auto wait_result = client_collection->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    EXPECT_EQ(wait_result->buffer_collection_info().value().buffers().value().size(), 2u);
+  }
+
+  // `ImportBufferImage()` to confirm that the allocation was handled correctly.
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      ImageMetadata{.collection_id = kGlobalBufferCollectionId,
+                    .identifier = display::ImageId(1),
+                    .vmo_index = 0,
+                    .width = 1,
+                    .height = 1},
+      BufferCollectionUsage::kClientImage)));
+  EXPECT_FALSE(BufferCollectionSupportsDisplay(kGlobalBufferCollectionId));
+}
+
+TEST_F(DisplayCompositorTest, SysmemNegotiationTest_InRendererOnlyMode_DisplayShouldExcludeItself) {
+  ForceRendererOnlyMode(true);
+
+  // Create two tokens: one for acting as the "client" and inspecting allocation results with, and
+  // one to send to the display compositor.
+  auto client_token = CreateToken();
+  auto compositor_token = DuplicateToken(client_token);
+
+  // Set "client" constraints.
+  auto [client_collection_client_end, client_collection_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  fidl::OneWayStatus result = sysmem_allocator_->BindSharedCollection(
+      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+          .token(std::move(client_token))
+          .buffer_collection_request(std::move(client_collection_server_end))
+          .Build());
+  ASSERT_TRUE(result.ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> client_collection(
+      std::move(client_collection_client_end));
+
+  fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+  fuchsia_sysmem2::BufferCollectionConstraints constraints;
+  fuchsia_sysmem2::BufferUsage usage;
+  usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+  constraints.usage(std::move(usage));
+  fuchsia_sysmem2::BufferMemoryConstraints bmc;
+  bmc.min_size_bytes(1);
+  bmc.max_size_bytes(20);
+  constraints.buffer_memory_constraints(std::move(bmc));
+  fuchsia_sysmem2::ImageFormatConstraints ifc;
+  ifc.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
+  ifc.color_spaces({{fuchsia_images2::ColorSpace::kSrgb}});
+  ifc.min_size(fuchsia_math::SizeU(1, 1));
+  constraints.image_format_constraints({{std::move(ifc)}});
+  set_constraints_request.constraints(std::move(constraints));
+  auto set_constraints_result =
+      client_collection->SetConstraints(std::move(set_constraints_request));
+  ASSERT_TRUE(set_constraints_result.is_ok());
+
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+
+  // Set renderer constraints.
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([this](auto id, auto& client, auto renderer_token, auto usage, auto size) {
+        fuchsia_sysmem2::BufferCollectionConstraints constraints;
+        fuchsia_sysmem2::BufferUsage buf_usage;
+        buf_usage.cpu(fuchsia_sysmem2::kCpuUsageWrite);
+        constraints.usage(std::move(buf_usage));
+        constraints.min_buffer_count(2);
+        constraints.max_buffer_count(2);
+        SetConstraintsAndClose(sysmem_allocator_, std::move(renderer_token),
+                               std::move(constraints));
+        return fpromise::make_ok_promise();
+      });
+
+  // Import `BufferCollection` and image to trigger constraint setting and handling of allocations.
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, std::move(compositor_token),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  {
+    auto wait_result = client_collection->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    EXPECT_EQ(wait_result->buffer_collection_info().value().buffers().value().size(), 2u);
+  }
+
+  // `ImportBufferImage()` to confirm that the allocation was handled correctly.
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).WillOnce(ReturnPromise(fpromise::ok()));
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      ImageMetadata{.collection_id = kGlobalBufferCollectionId,
+                    .identifier = display::ImageId(1),
+                    .vmo_index = 0,
+                    .width = 1,
+                    .height = 1},
+      BufferCollectionUsage::kClientImage)));
+  EXPECT_FALSE(BufferCollectionSupportsDisplay(kGlobalBufferCollectionId));
+}
+
+TEST_F(DisplayCompositorTest, ClientDropSysmemToken) {
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> dup_token;
+  // Let client drop token.
+  {
+    auto token = CreateToken();
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> sync_token(std::move(token));
+    fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncRequest dup_request;
+    dup_request.rights_attenuation_masks({{ZX_RIGHT_SAME_RIGHTS}});
+    auto dup_result = sync_token->DuplicateSync(std::move(dup_request));
+    ASSERT_TRUE(dup_result.is_ok());
+    ASSERT_TRUE(dup_result->tokens().has_value());
+    ASSERT_EQ(dup_result->tokens()->size(), 1u);
+
+    dup_token = std::move(dup_result->tokens()->at(0));
+  }
+
+  EXPECT_TRUE(RunWithTimeoutOrUntil(
+      [&] {
+        zx_status_t status = fidl::WireCall(dup_token)->Sync().status();
+        return (status != ZX_OK || status == ZX_ERR_PEER_CLOSED);
+      },
+      zx::duration::infinite(), zx::msec(50)));
+
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _)).Times(0);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+
+  EXPECT_CALL(*mock_display_coordinator_, ImportBufferCollection(_, _)).Times(0);
+
+  EXPECT_FALSE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, std::move(dup_token),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+}
+
+TEST_F(DisplayCompositorTest, ImageIsValidAfterReleaseBufferCollection) {
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  // Import image. With lazy import enabled for display-supported collections, neither
+  // `ImportImage()` nor `renderer_->ImportBufferImage()` is called during `ImportBufferImage()`.
+  ImageMetadata image_metadata = ImageMetadata{
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  testing::Mock::VerifyAndClearExpectations(mock_display_coordinator_.get());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Release buffer collection. `ReleaseBufferCollection()` must not synchronously import the image
+  // or release the collection while lazy imports are still pending for `image_metadata`.
+  const display::WireImageId kFidlImageId = image_metadata.identifier.ToFidl();
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(kFidlImageId)), _))
+      .Times(0);
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+  testing::Mock::VerifyAndClearExpectations(mock_display_coordinator_.get());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // The image remains valid after `ReleaseBufferCollection()`: realizing its GPU import succeeds
+  // and immediately releases the collection from the GPU renderer now that no GPU imports remain.
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Releasing the image drops its unexecuted display import and releases the collection from the
+  // display coordinator without ever importing the image on the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(kFidlImageId)), _))
+      .Times(0);
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, ImportImageErrorCases) {
+  const allocation::GlobalBufferCollectionId kGlobalBufferCollectionId =
+      allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  const allocation::GlobalImageId kImageId = allocation::GenerateUniqueImageId();
+  const display::WireImageId kFidlImageId = kImageId.ToFidl();
+  const uint32_t kVmoCount = 2;
+  const uint32_t kVmoIdx = 1;
+  const uint32_t kMaxWidth = 100;
+  const uint32_t kMaxHeight = 200;
+  const DisplayBufferCollectionMetadata kCollectionMetadata = {
+      .vmo_count = kVmoCount,
+      .min_size = {1, 1},
+      .max_size = {kMaxWidth, kMaxHeight},
+  };
+  auto token_ref =
+      ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId, kCollectionMetadata);
+
+  ImageMetadata metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = kImageId,
+      .vmo_index = kVmoIdx,
+      .width = 20,
+      .height = 30,
+  };
+
+  // With lazy import enabled for display-supported collections, `ImportBufferImage()` defers
+  // importing until the image is rendered. Releasing it before rendering should not invoke
+  // `ReleaseImage()` or `ReleaseBufferImage()`.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(metadata, _)).Times(0);
+
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(metadata, BufferCollectionUsage::kClientImage)));
+
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(kFidlImageId)), _))
+      .Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(metadata.identifier)).Times(0);
+
+  display_compositor_->ReleaseBufferImage(metadata.identifier);
+
+  // Calling `ReleaseBufferImage()` again on an already-released or unknown image is a no-op.
+  display_compositor_->ReleaseBufferImage(metadata.identifier);
+
+  // Out-of-bounds `vmo_index` (`>= kVmoCount`) on a display-supported collection must fail
+  // synchronously in `ImportBufferImage()` without calling the display coordinator or renderer.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).Times(0);
+  auto copy_metadata = metadata;
+  copy_metadata.vmo_index = kVmoCount;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Out-of-bounds dimensions (`> kMaxWidth` or `> kMaxHeight`) on a display-supported collection
+  // must fail synchronously in `ImportBufferImage()`.
+  copy_metadata = metadata;
+  copy_metadata.width = kMaxWidth + 1;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+  copy_metadata = metadata;
+  copy_metadata.height = kMaxHeight + 1;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+
+  // When the collection does not support display, `ImportBufferImage()` imports on the GPU
+  // immediately and propagates any GPU import error.
+  SetDisplaySupported(kGlobalBufferCollectionId, false);
+  EXPECT_CALL(*renderer_, ImportBufferImage(metadata, _))
+      .WillOnce(ReturnPromise(fpromise::error()));
+
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(metadata, BufferCollectionUsage::kClientImage)));
+  SetDisplaySupported(kGlobalBufferCollectionId, true, kCollectionMetadata);
+
+  // Collection ID can't be invalid. This shouldn't reach the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                           Eq(kDisplayBufferCollectionId)),
+                                         MatchRequestField(ImportImage, buffer_index, Eq(kVmoIdx))),
+                          _))
+      .Times(0);
+  copy_metadata = metadata;
+  copy_metadata.collection_id = allocation::kInvalidId;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Image Id can't be 0. This shouldn't reach the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                           Eq(kDisplayBufferCollectionId)),
+                                         MatchRequestField(ImportImage, buffer_index, Eq(kVmoIdx))),
+                          _))
+      .Times(0);
+  copy_metadata = metadata;
+  copy_metadata.identifier = display::kInvalidImageId;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Width can't be 0. This shouldn't reach the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                           Eq(kDisplayBufferCollectionId)),
+                                         MatchRequestField(ImportImage, buffer_index, Eq(kVmoIdx))),
+                          _))
+      .Times(0);
+  copy_metadata = metadata;
+  copy_metadata.width = 0;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Height can't be 0. This shouldn't reach the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                           Eq(kDisplayBufferCollectionId)),
+                                         MatchRequestField(ImportImage, buffer_index, Eq(kVmoIdx))),
+                          _))
+      .Times(0);
+  copy_metadata = metadata;
+  copy_metadata.height = 0;
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(copy_metadata, BufferCollectionUsage::kClientImage)));
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
 
 // This test checks that `DisplayCompositor` properly processes `ConfigStamp` from Vsync.
 TEST_F(DisplayCompositorTest, VsyncConfigStampAreProcessed) {
@@ -759,20 +1391,77 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessTest) {
                      types::RotateFlip::kIdentity());
   };
 
-  ImportClientCollectionForTest(kGlobalBufferCollectionId, /*display_capable=*/true,
-                                /*buffer_count=*/2);
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  // Save token to avoid early token failure.
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+        token_ref = std::move(token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, CreateToken(),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+  SetDisplaySupported(kGlobalBufferCollectionId, true);
 
-  auto parent_image = ImportClientImageForTest(parent_image_metadata);
   const display::WireImageId fidl_parent_image_id = parent_image_metadata.identifier.ToFidl();
-  EXPECT_CALL(*renderer_, CreateGpuImage(parent_image_metadata, _, _)).Times(0);
-  ExpectDisplayImportAndRelease(kDisplayBufferCollectionId, /*buffer_index=*/0,
-                                fidl_parent_image_id);
+  // `ImportImage()` on the display coordinator fires lazily during `RenderFrame()` below.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(
+                              MatchRequestField(ImportImage, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              MatchRequestField(ImportImage, buffer_index, Eq(0)),
+                              MatchRequestField(ImportImage, image_id, Eq(fidl_parent_image_id))),
+                          _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(parent_image_metadata, _)).Times(0);
 
-  auto child_image = ImportClientImageForTest(child_image_metadata);
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      parent_image_metadata, BufferCollectionUsage::kClientImage)));
+
   const display::WireImageId fidl_child_image_id = child_image_metadata.identifier.ToFidl();
-  EXPECT_CALL(*renderer_, CreateGpuImage(child_image_metadata, _, _)).Times(0);
-  ExpectDisplayImportAndRelease(kDisplayBufferCollectionId, /*buffer_index=*/1,
-                                fidl_child_image_id);
+
+  // `ImportImage()` on the display coordinator fires lazily during `RenderFrame()` below.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, buffer_index, Eq(1)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_child_image_id))),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+
+  EXPECT_CALL(*renderer_, ImportBufferImage(child_image_metadata, _)).Times(0);
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      child_image_metadata, BufferCollectionUsage::kClientImage)));
 
   EXPECT_CALL(*renderer_, SetColorConversionValues(_, _, _)).WillOnce(Return());
   display_compositor_->SetColorConversionValues({1, 0, 0, 0, 1, 0, 0, 0, 1}, {0.1f, 0.2f, 0.3f},
@@ -872,8 +1561,7 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessTest) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = child_image_metadata.identifier,
                                              .width = child_image_metadata.width,
-                                             .height = child_image_metadata.height,
-                                             .image = child_image.get()},
+                                             .height = child_image_metadata.height},
   };
   ResolvedLayer parent_layer = {
       .geometry = MakeRect(kExpectedSources[1], kExpectedDestinations[1]),
@@ -881,8 +1569,7 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessTest) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = parent_image_metadata.identifier,
                                              .width = parent_image_metadata.width,
-                                             .height = parent_image_metadata.height,
-                                             .image = parent_image.get()},
+                                             .height = parent_image_metadata.height},
   };
   std::array resolved_layers = {child_layer, parent_layer};
   RenderData render_data = {.display_id = kDisplayId, .layers = resolved_layers};
@@ -906,7 +1593,7 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessTest) {
 // the layer draws a 128×256 image (full sample region) into a 10×20 destination rect
 // at the origin; each test below varies only the rotation/flip.
 void DisplayCompositorTest::HardwareFrameCorrectnessWithRotationTester(
-    const fuchsia_math::wire::RectU expected_dst,
+    Orientation orientation, ImageFlip image_flip, const fuchsia_math::wire::RectU expected_dst,
     display::WireCoordinateTransformation expected_transform) {
   const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
   const display::WireBufferCollectionId kDisplayBufferCollectionId =
@@ -929,14 +1616,58 @@ void DisplayCompositorTest::HardwareFrameCorrectnessWithRotationTester(
   const fuchsia_math::wire::RectU kExpectedSource = {
       .x = 0u, .y = 0u, .width = 128u, .height = 256u};
 
-  ImportClientCollectionForTest(kGlobalBufferCollectionId, /*display_capable=*/true,
-                                /*buffer_count=*/1);
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  // Save token to avoid early token failure.
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+        token_ref = std::move(token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, CreateToken(),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+  SetDisplaySupported(kGlobalBufferCollectionId, true);
 
-  auto parent_image = ImportClientImageForTest(parent_image_metadata);
   const display::WireImageId fidl_parent_image_id = parent_image_metadata.identifier.ToFidl();
-  EXPECT_CALL(*renderer_, CreateGpuImage(parent_image_metadata, _, _)).Times(0);
-  ExpectDisplayImportAndRelease(kDisplayBufferCollectionId, /*buffer_index=*/0,
-                                fidl_parent_image_id);
+  // `ImportImage()` on the display coordinator fires lazily during `RenderFrame()` below.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportImage(testing::AllOf(
+                              MatchRequestField(ImportImage, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              MatchRequestField(ImportImage, buffer_index, Eq(0)),
+                              MatchRequestField(ImportImage, image_id, Eq(fidl_parent_image_id))),
+                          _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+
+  EXPECT_CALL(*renderer_, ImportBufferImage(parent_image_metadata, _)).Times(0);
+
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      parent_image_metadata, BufferCollectionUsage::kClientImage)));
 
   EXPECT_CALL(*renderer_, SetColorConversionValues(_, _, _)).WillOnce(Return());
 
@@ -1036,8 +1767,7 @@ void DisplayCompositorTest::HardwareFrameCorrectnessWithRotationTester(
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = parent_image_metadata.identifier,
                                              .width = parent_image_metadata.width,
-                                             .height = parent_image_metadata.height,
-                                             .image = parent_image.get()},
+                                             .height = parent_image_metadata.height},
   };
   RenderData render_data = {.display_id = kDisplayId,
                             .layers = std::span<const ResolvedLayer>(&layer, 1)};
@@ -1063,7 +1793,8 @@ void DisplayCompositorTest::HardwareFrameCorrectnessWithRotationTester(
 //   Display transform: rotate CCW 90°.
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWith90DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 20u, .height = 10u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw90Degrees, ImageFlip::kNone,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kRotateCcw90);
 }
 
@@ -1072,7 +1803,8 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWith90DegreeRotationTest) 
 //   Display transform: rotate CCW 180°.
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWith180DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 10u, .height = 20u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw180Degrees, ImageFlip::kNone,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kRotateCcw180);
 }
 
@@ -1081,7 +1813,8 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWith180DegreeRotationTest)
 //   Display transform: rotate CCW 270°.
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWith270DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 20u, .height = 10u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw270Degrees, ImageFlip::kNone,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kRotateCcw270);
 }
 
@@ -1090,7 +1823,8 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWith270DegreeRotationTest)
 //   reflection across the Y axis (`kReflectY`); the flip rides `ImageFlip`.
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithLeftRightFlipTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 10u, .height = 20u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw0Degrees, ImageFlip::kLeftRight,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kReflectY);
 }
 
@@ -1099,7 +1833,8 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithLeftRightFlipTest) {
 //   across the X axis (`kReflectX`); the flip rides `ImageFlip`.
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithUpDownFlipTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 10u, .height = 20u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw0Degrees, ImageFlip::kUpDown,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kReflectX);
 }
 
@@ -1113,7 +1848,8 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithUpDownFlipTest) {
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithLeftRightFlip90DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 20u, .height = 10u};
   HardwareFrameCorrectnessWithRotationTester(
-      kExpectedDest, display::WireCoordinateTransformation::kRotateCcw90ReflectX);
+      Orientation::kCcw90Degrees, ImageFlip::kLeftRight, kExpectedDest,
+      display::WireCoordinateTransformation::kRotateCcw90ReflectX);
 }
 
 // WithUpDownFlip90DegreeRotationTest
@@ -1123,31 +1859,75 @@ TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithLeftRightFlip90DegreeR
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithUpDownFlip90DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 20u, .height = 10u};
   HardwareFrameCorrectnessWithRotationTester(
-      kExpectedDest, display::WireCoordinateTransformation::kRotateCcw90ReflectY);
+      Orientation::kCcw90Degrees, ImageFlip::kUpDown, kExpectedDest,
+      display::WireCoordinateTransformation::kRotateCcw90ReflectY);
 }
 
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithLeftRightFlip180DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 10u, .height = 20u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw180Degrees, ImageFlip::kLeftRight,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kReflectX);
 }
 
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithUpDownFlip180DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 10u, .height = 20u};
-  HardwareFrameCorrectnessWithRotationTester(kExpectedDest,
+  HardwareFrameCorrectnessWithRotationTester(Orientation::kCcw180Degrees, ImageFlip::kUpDown,
+                                             kExpectedDest,
                                              display::WireCoordinateTransformation::kReflectY);
 }
 
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithLeftRightFlip270DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 20u, .height = 10u};
   HardwareFrameCorrectnessWithRotationTester(
-      kExpectedDest, display::WireCoordinateTransformation::kRotateCcw90ReflectY);
+      Orientation::kCcw270Degrees, ImageFlip::kLeftRight, kExpectedDest,
+      display::WireCoordinateTransformation::kRotateCcw90ReflectY);
 }
 
 TEST_F(DisplayCompositorTest, HardwareFrameCorrectnessWithUpDownFlip270DegreeRotationTest) {
   const fuchsia_math::wire::RectU kExpectedDest = {.x = 0u, .y = 0u, .width = 20u, .height = 10u};
   HardwareFrameCorrectnessWithRotationTester(
-      kExpectedDest, display::WireCoordinateTransformation::kRotateCcw90ReflectX);
+      Orientation::kCcw270Degrees, ImageFlip::kUpDown, kExpectedDest,
+      display::WireCoordinateTransformation::kRotateCcw90ReflectX);
+}
+
+// Tests that RenderOnly mode does not attempt to `ImportBufferCollection()` to display.
+TEST_F(DisplayCompositorTest, RendererOnly_ImportAndReleaseBufferCollectionTest) {
+  ForceRendererOnlyMode(true);
+
+  const allocation::GlobalBufferCollectionId kGlobalBufferCollectionId = 15;
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(0);
+  // Save token to avoid early token failure.
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+        token_ref = std::move(token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, CreateToken(),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(Return());
+
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).WillOnce(Return());
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
 }
 
 TEST_F(DisplayCompositorTest, SetDisplayLayers_WithNoImages_UsesEmptySceneLayer) {
@@ -1199,7 +1979,7 @@ TEST_F(DisplayCompositorTest, SetDisplayLayers_WithNoImages_UsesEmptySceneLayer)
   EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
 
   // `RenderFrame` with empty render data list for the display.
-  // This triggers `SetRenderDataOnDisplay()` with 0 images.
+  // This triggers `SetRenderDataOnDisplay` with 0 images.
   RenderData render_data = {.display_id = kDisplayId, .layers = {}};
   std::span<const RenderData> render_data_list(&render_data, 1);
   display_compositor_->RenderFrame(1, zx::time_monotonic(1), render_data_list, {}, {}, {},
@@ -1281,56 +2061,30 @@ TEST_F(DisplayCompositorTest, TryDirectToDisplayExceedsHardwareLayerLimitFallbac
           testing::Invoke([&](auto, MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
             completer.Reply(fit::ok());
           }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_));
 
   display::Display display({kDisplayId.ToFidl()}, resolution.x, resolution.y,
                            kMaxDisplayLayersCount);
   display_compositor_->AddDisplay(&display, display_info, /* num_vmos= */ 0,
                                   /* out_buffer_collection= */ nullptr);
 
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = resolution.x,
-      .height = resolution.y,
+  auto root_image_id = allocation::GenerateUniqueImageId();
+  auto child_image_id = allocation::GenerateUniqueImageId();
+
+  ResolvedLayer layer1 = {
+      .content = ResolvedLayer::ImageContent{.image_id = root_image_id},
   };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  auto stub1 = StubClientImage::MakeDisplayReady();
-  auto stub2 = StubClientImage::MakeDisplayReady();
-
-  ResolvedLayer layer1 = MakeImageLayer(stub1.image.get());
-  ResolvedLayer layer2 = MakeImageLayer(stub2.image.get());
+  ResolvedLayer layer2 = {
+      .content = ResolvedLayer::ImageContent{.image_id = child_image_id},
+  };
   std::array layers = {layer1, layer2};
   RenderData render_data = {.display_id = kDisplayId, .layers = layers};
   std::span<const RenderData> render_data_list(&render_data, 1);
 
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-  // `SetDisplayLayers()` runs only once (for the GPU render target), never for direct-to-display.
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(0);
 
   ASSERT_EQ(render_data_list[0].layers.size(), 2u);
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1), render_data_list, {}, {}, {},
-                                             [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_fallback_too_many_layers"), 1u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
+  bool result = TryDirectToDisplay(render_data_list);
+  EXPECT_FALSE(result);
 
   // Cleanup: All layers (`kMaxDisplayLayersCount` + 1 empty scene layer) should be destroyed.
   for (uint64_t i = 1; i <= kMaxDisplayLayersCount + 1; ++i) {
@@ -1472,8 +2226,40 @@ TEST_F(DisplayCompositorTest, ImageContentTakesImageLayerPath) {
   display_compositor_->AddDisplay(&display, display_info, /*num_vmos*/ 0,
                                   /*out_buffer_collection*/ nullptr);
 
-  ImportClientCollectionForTest(kGlobalBufferCollectionId, /*display_capable=*/true,
-                                /*buffer_count=*/1);
+  // Import buffer collection and image.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ImportBufferCollection(MatchRequestField(ImportBufferCollection, buffer_collection_id,
+                                                       Eq(kDisplayBufferCollectionId)),
+                                     _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest* request,
+             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*mock_display_coordinator_,
+              SetBufferCollectionConstraints(
+                  MatchRequestField(SetBufferCollectionConstraints, buffer_collection_id,
+                                    Eq(kDisplayBufferCollectionId)),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
+             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+            completer.Reply(fit::ok());
+          }));
+
+  // Save token to avoid early token failure.
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+        token_ref = std::move(token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, CreateToken(),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+  SetDisplaySupported(kGlobalBufferCollectionId, true);
 
   ImageMetadata image_metadata = ImageMetadata{
       .collection_id = kGlobalBufferCollectionId,
@@ -1483,10 +2269,24 @@ TEST_F(DisplayCompositorTest, ImageContentTakesImageLayerPath) {
       .height = 256,
   };
 
-  auto imported_image = ImportClientImageForTest(image_metadata);
   const display::WireImageId fidl_image_id = image_metadata.identifier.ToFidl();
-  EXPECT_CALL(*renderer_, CreateGpuImage(image_metadata, _, _)).Times(0);
-  ExpectDisplayImportAndRelease(kDisplayBufferCollectionId, /*buffer_index=*/0, fidl_image_id);
+  // `ImportImage()` on the display coordinator fires lazily during `TryDirectToDisplay()` below.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, buffer_index, Eq(0)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_image_id))),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
 
   ResolvedLayer layer = {
       .geometry = SrcToDest(types::RectangleF({.x = 0, .y = 0, .width = 128.f, .height = 256.f}),
@@ -1499,7 +2299,6 @@ TEST_F(DisplayCompositorTest, ImageContentTakesImageLayerPath) {
               .image_id = image_metadata.identifier,
               .width = image_metadata.width,
               .height = image_metadata.height,
-              .image = imported_image.get(),
           },
   };
   RenderData render_data = {
@@ -1862,13 +2661,6 @@ TEST_F(DisplayCompositorTest, RenderScheduledFrameWithoutDisplayLeavesViewTreeEm
 
 TEST_F(DisplayCompositorTest,
        RenderScheduledFrameWhenDisplayIsDarkSkipsRenderAndPreservesViewTree) {
-  auto stub_image = StubClientImage::MakeDisplayReady({
-      .collection_id = 1,
-      .identifier = allocation::GlobalImageId(1),
-      .vmo_index = 0,
-      .width = 100,
-      .height = 100,
-  });
   auto flatland_presenter =
       std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
   auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
@@ -1935,7 +2727,6 @@ TEST_F(DisplayCompositorTest,
       .image_id = allocation::GlobalImageId(1),
       .image_width = 100,
       .image_height = 100,
-      .image = stub_image.image,
   };
   uber_struct->layers[layer_handle] = layer;
 
@@ -2540,516 +3331,62 @@ TEST_F(DisplayCompositorTest, ViewTreeRegeneratesForLinkChangeAfterRender) {
   ExpectDisplayCleanup();
 }
 
-TEST_F(DisplayCompositorTest,
-       EnginePrepareRenderablesForGpuComposition_PreparesGpuImagesAndDropsReleasedLayers) {
-  RebuildCompositor(ImageImporterImpl::Config{
-      .never_shown_imports = NeverShownImports::kNever,
-      .worker_pool_size = 0,
-  });
-
-  auto flatland_presenter =
-      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
-  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
-  auto link_system =
-      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
-
-  flatland::Engine engine(display_compositor_, flatland_presenter, uber_struct_system, link_system,
-                          inspect::Node(),
-                          /*get_root_transform=*/[]() -> std::optional<flatland::TransformHandle> {
-                            return std::nullopt;
-                          });
+TEST_F(DisplayCompositorTest, LazyImageImport_DirectToDisplayOnlyImportsToDisplay) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
 
   const display::DisplayId kDisplayId(1);
   glm::uvec2 resolution(1024, 768);
-  auto display =
-      std::make_shared<display::Display>(display::WireDisplayId{.value = kDisplayId.value()},
-                                         resolution.x, resolution.y, kMaxDisplayLayersCount);
+  DisplayInfo display_info = {resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, resolution.x, resolution.y,
+                           kMaxDisplayLayersCount);
+  AddDisplayWithExpectations(&display, display_info);
 
-  next_layer_id_ = 1;
-  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
-      .Times(kMaxDisplayLayersCount + 1)
-      .WillRepeatedly(testing::Invoke(
-          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
-                     request,
-                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
-            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
-      .WillRepeatedly(Return(kPixelFormat));
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
 
-  engine.AddDisplay(*display, /*num_vmos=*/0);
-  RunLoopUntilIdle();
-
-  const uint64_t kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/2);
-
-  ImageMetadata live_metadata = {
-      .collection_id = kCollectionId,
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
       .identifier = allocation::GenerateUniqueImageId(),
       .vmo_index = 0,
-      .width = 100,
-      .height = 100,
+      .width = 128,
+      .height = 256,
   };
-  ImageMetadata released_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 1,
-      .width = 100,
-      .height = 100,
-  };
-  auto live_image = ImportClientImageForTest(live_metadata);
-  auto released_image = ImportClientImageForTest(released_metadata);
+  const display::WireImageId fidl_image_id = image_metadata.identifier.ToFidl();
 
-  const auto session_id = scheduling::GetNextSessionId();
-  auto [client_end, server_end] =
-      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
-  auto uber_struct_queue = uber_struct_system->AllocateQueueForSession(session_id);
-  auto flatland_display = FlatlandDisplay::New(
-      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
-      session_id, display,
-      /*destroy_display_function=*/[] {}, flatland_presenter, link_system, uber_struct_queue);
-
-  auto uber_struct = std::make_unique<flatland::UberStruct>();
-  uber_struct->local_topology = {{flatland_display->root_transform(), 0}};
-  flatland::LayerHandle live_handle(session_id, 1);
-  flatland::LayerHandle released_handle(session_id, 2);
-  uber_struct->layer_stacks[flatland_display->root_transform()] =
-      std::pmr::vector<flatland::LayerHandle>({live_handle, released_handle},
-                                              uber_struct->resource());
-
-  flatland::UberStructLayer live_layer;
-  live_layer.common.display_rect = types::Rectangle::From(
-      types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
-  live_layer.content = flatland::UberStructLayer::ImageModeProperties{
-      .sample_rect = types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
-                                             types::Extent2F({.width = 100.f, .height = 100.f})),
-      .image_id = live_metadata.identifier,
-      .image_width = live_metadata.width,
-      .image_height = live_metadata.height,
-      .image = live_image,
-  };
-  uber_struct->layers[live_handle] = live_layer;
-
-  flatland::UberStructLayer released_layer;
-  released_layer.common.display_rect = types::Rectangle::From(
-      types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
-  released_layer.content = flatland::UberStructLayer::ImageModeProperties{
-      .sample_rect = types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
-                                             types::Extent2F({.width = 100.f, .height = 100.f})),
-      .image_id = released_metadata.identifier,
-      .image_width = released_metadata.width,
-      .image_height = released_metadata.height,
-      .image = released_image,
-  };
-  uber_struct->layers[released_handle] = released_layer;
-
-  uber_struct_queue->Push(/*present_id=*/1, std::move(uber_struct), /*recompute_view_tree=*/false,
-                          /*recompute_scene_state=*/true);
-  uber_struct_system->ForceUpdateAllSessions();
-
-  // Simulate an unfenced trusted release after the snapshot was published.
-  image_importer_->ReleaseImage(released_image);
-  PumpLoops();
-
-  // `Engine::PrepareRenderablesForGpuComposition()` must drop the released layer and realize the
-  // GPU import on the remaining live image without importing it to the display coordinator.
+  // `ImportBufferImage()` must not eagerly import to either display or GPU.
   EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
-  EXPECT_CALL(*renderer_, CreateGpuImage(released_metadata, _, _)).Times(0);
-  EXPECT_CALL(*renderer_, CreateGpuImage(live_metadata, _, _))
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  testing::Mock::VerifyAndClearExpectations(mock_display_coordinator_.get());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Rendering via direct-to-display lazily imports the image to the display coordinator once, and
+  // never imports it to the GPU renderer.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, buffer_index, Eq(0)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_image_id))),
+                  _))
       .Times(1)
-      .WillOnce([](const ImageMetadata&, Renderer::GpuCollection&,
-                   uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-        return fit::ok(std::make_unique<DummyGpuImage>());
-      });
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
 
-  Renderables renderables = engine.PrepareRenderablesForGpuComposition(*flatland_display);
-  ASSERT_EQ(renderables.size(), 1u);
-  const auto* content = std::get_if<ResolvedLayer::ImageContent>(&renderables[0].content);
-  ASSERT_NE(content, nullptr);
-  EXPECT_EQ(content->image_id, live_metadata.identifier);
-  EXPECT_EQ(live_image->gpu_state(), ImportState::kReady);
-
-  flatland_display.reset();
-  PumpLoops();
-
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, EngineHasRenderables_NonReleasedLayersAndGpuImports) {
-  RebuildCompositor(ImageImporterImpl::Config{
-      .never_shown_imports = NeverShownImports::kNever,
-      .worker_pool_size = 0,
-  });
-
-  auto flatland_presenter =
-      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
-  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
-  auto link_system =
-      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
-
-  flatland::Engine engine(display_compositor_, flatland_presenter, uber_struct_system, link_system,
-                          inspect::Node(),
-                          /*get_root_transform=*/[]() -> std::optional<flatland::TransformHandle> {
-                            return std::nullopt;
-                          });
-
-  const display::DisplayId kDisplayId(1);
-  glm::uvec2 resolution(1024, 768);
-  auto display =
-      std::make_shared<display::Display>(display::WireDisplayId{.value = kDisplayId.value()},
-                                         resolution.x, resolution.y, kMaxDisplayLayersCount);
-
-  next_layer_id_ = 1;
-  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
-      .Times(kMaxDisplayLayersCount + 1)
-      .WillRepeatedly(testing::Invoke(
-          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
-                     request,
-                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
-            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
-      .WillRepeatedly(Return(kPixelFormat));
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
-
-  engine.AddDisplay(*display, /*num_vmos=*/0);
-  RunLoopUntilIdle();
-
-  const uint64_t kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/2);
-
-  ImageMetadata live_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 100,
-      .height = 100,
-  };
-  ImageMetadata released_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 1,
-      .width = 100,
-      .height = 100,
-  };
-  auto live_image = ImportClientImageForTest(live_metadata);
-  auto released_image = ImportClientImageForTest(released_metadata);
-
-  const auto session_id = scheduling::GetNextSessionId();
-  auto [client_end, server_end] =
-      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
-  auto uber_struct_queue = uber_struct_system->AllocateQueueForSession(session_id);
-  auto flatland_display = FlatlandDisplay::New(
-      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
-      session_id, display,
-      /*destroy_display_function=*/[] {}, flatland_presenter, link_system, uber_struct_queue);
-
-  // 1. Empty scene (no published `UberStruct`): `HasRenderables()` returns `false`.
-  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
-  EXPECT_CALL(*renderer_, CreateGpuImage(_, _, _)).Times(0);
-  EXPECT_FALSE(engine.HasRenderables(*flatland_display));
-
-  // 2. Scene where all layers have zero/offscreen destination regions: `HasRenderables()` returns
-  // `false`.
-  {
-    auto culled_us = std::make_unique<flatland::UberStruct>();
-    culled_us->local_topology = {{flatland_display->root_transform(), 0}};
-    flatland::LayerHandle zero_handle(session_id, 10);
-    flatland::LayerHandle offscreen_handle(session_id, 11);
-    culled_us->layer_stacks[flatland_display->root_transform()] =
-        std::pmr::vector<flatland::LayerHandle>({zero_handle, offscreen_handle},
-                                                culled_us->resource());
-
-    flatland::UberStructLayer zero_layer;
-    zero_layer.common.display_rect = types::Rectangle::From(
-        types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 0, .height = 100}));
-    zero_layer.content = flatland::UberStructLayer::SolidColorModeProperties{
-        .color = {1.f, 0.f, 0.f, 1.f},
-    };
-    culled_us->layers[zero_handle] = zero_layer;
-
-    flatland::UberStructLayer offscreen_layer;
-    offscreen_layer.common.display_rect = types::Rectangle::From(
-        types::Point2({.x = 2000, .y = 2000}), types::Extent2({.width = 100, .height = 100}));
-    offscreen_layer.content = flatland::UberStructLayer::SolidColorModeProperties{
-        .color = {0.f, 1.f, 0.f, 1.f},
-    };
-    culled_us->layers[offscreen_handle] = offscreen_layer;
-    culled_us->local_clip_regions[flatland_display->root_transform()] =
-        types::Rectangle::From(types::Point2({.x = 0, .y = 0}),
-                               types::Extent2({.width = static_cast<int32_t>(resolution.x),
-                                               .height = static_cast<int32_t>(resolution.y)}));
-
-    uber_struct_queue->Push(/*present_id=*/1, std::move(culled_us), /*recompute_view_tree=*/false,
-                            /*recompute_scene_state=*/true);
-    uber_struct_system->ForceUpdateAllSessions();
-    EXPECT_FALSE(engine.HasRenderables(*flatland_display));
-  }
-
-  // 3. Visible `SolidColorModeProperties` layer alone: `HasRenderables()` returns `true`.
-  {
-    auto solid_us = std::make_unique<flatland::UberStruct>();
-    solid_us->local_topology = {{flatland_display->root_transform(), 0}};
-    flatland::LayerHandle solid_handle(session_id, 12);
-    solid_us->layer_stacks[flatland_display->root_transform()] =
-        std::pmr::vector<flatland::LayerHandle>({solid_handle}, solid_us->resource());
-
-    flatland::UberStructLayer solid_layer;
-    solid_layer.common.display_rect = types::Rectangle::From(
-        types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
-    solid_layer.content = flatland::UberStructLayer::SolidColorModeProperties{
-        .color = {1.f, 0.f, 0.f, 1.f},
-    };
-    solid_us->layers[solid_handle] = solid_layer;
-
-    uber_struct_queue->Push(/*present_id=*/2, std::move(solid_us), /*recompute_view_tree=*/false,
-                            /*recompute_scene_state=*/true);
-    uber_struct_system->ForceUpdateAllSessions();
-    EXPECT_TRUE(engine.HasRenderables(*flatland_display));
-  }
-
-  auto uber_struct = std::make_unique<flatland::UberStruct>();
-  uber_struct->local_topology = {{flatland_display->root_transform(), 0}};
-  flatland::LayerHandle live_handle(session_id, 1);
-  flatland::LayerHandle released_handle(session_id, 2);
-  uber_struct->layer_stacks[flatland_display->root_transform()] =
-      std::pmr::vector<flatland::LayerHandle>({live_handle, released_handle},
-                                              uber_struct->resource());
-
-  flatland::UberStructLayer live_layer;
-  live_layer.common.display_rect = types::Rectangle::From(
-      types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
-  live_layer.content = flatland::UberStructLayer::ImageModeProperties{
-      .sample_rect = types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
-                                             types::Extent2F({.width = 100.f, .height = 100.f})),
-      .image_id = live_metadata.identifier,
-      .image_width = live_metadata.width,
-      .image_height = live_metadata.height,
-      .image = live_image,
-  };
-  uber_struct->layers[live_handle] = live_layer;
-
-  flatland::UberStructLayer released_layer;
-  released_layer.common.display_rect = types::Rectangle::From(
-      types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
-  released_layer.content = flatland::UberStructLayer::ImageModeProperties{
-      .sample_rect = types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
-                                             types::Extent2F({.width = 100.f, .height = 100.f})),
-      .image_id = released_metadata.identifier,
-      .image_width = released_metadata.width,
-      .image_height = released_metadata.height,
-      .image = released_image,
-  };
-  uber_struct->layers[released_handle] = released_layer;
-
-  uber_struct_queue->Push(/*present_id=*/3, std::move(uber_struct), /*recompute_view_tree=*/false,
-                          /*recompute_scene_state=*/true);
-  uber_struct_system->ForceUpdateAllSessions();
-
-  // Engine::HasRenderables() must return true without invoking CreateGpuImage() or
-  // importing to the coordinator.
-  EXPECT_TRUE(engine.HasRenderables(*flatland_display));
-
-  // Release the first image. The second image is still live, so HasRenderables() is still true.
-  image_importer_->ReleaseImage(released_image);
-  PumpLoops();
-  EXPECT_TRUE(engine.HasRenderables(*flatland_display));
-
-  // Release the second image. Now all layers are released, so HasRenderables() must return false.
-  image_importer_->ReleaseImage(live_image);
-  PumpLoops();
-  EXPECT_FALSE(engine.HasRenderables(*flatland_display));
-
-  // 4. Visible `SolidColorModeProperties` layer alongside a released image layer:
-  // `HasRenderables()` returns `true`.
-  {
-    auto mixed_us = std::make_unique<flatland::UberStruct>();
-    mixed_us->local_topology = {{flatland_display->root_transform(), 0}};
-    flatland::LayerHandle solid_handle(session_id, 13);
-    mixed_us->layer_stacks[flatland_display->root_transform()] =
-        std::pmr::vector<flatland::LayerHandle>({released_handle, solid_handle},
-                                                mixed_us->resource());
-    mixed_us->layers[released_handle] = released_layer;
-    flatland::UberStructLayer solid_layer;
-    solid_layer.common.display_rect = types::Rectangle::From(
-        types::Point2({.x = 0, .y = 0}), types::Extent2({.width = 100, .height = 100}));
-    solid_layer.content = flatland::UberStructLayer::SolidColorModeProperties{
-        .color = {0.f, 0.f, 1.f, 1.f},
-    };
-    mixed_us->layers[solid_handle] = solid_layer;
-
-    uber_struct_queue->Push(/*present_id=*/4, std::move(mixed_us), /*recompute_view_tree=*/false,
-                            /*recompute_scene_state=*/true);
-    uber_struct_system->ForceUpdateAllSessions();
-    EXPECT_TRUE(engine.HasRenderables(*flatland_display));
-  }
-
-  flatland_display.reset();
-  PumpLoops();
-
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, EngineFullScreenReleasedLayerDoesNotCullUnderlyingLiveLayer) {
-  RebuildCompositor(ImageImporterImpl::Config{
-      .never_shown_imports = NeverShownImports::kNever,
-      .worker_pool_size = 0,
-  });
-
-  auto flatland_presenter =
-      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
-  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
-  auto link_system =
-      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
-
-  flatland::Engine engine(display_compositor_, flatland_presenter, uber_struct_system, link_system,
-                          inspect::Node(),
-                          /*get_root_transform=*/[]() -> std::optional<flatland::TransformHandle> {
-                            return std::nullopt;
-                          });
-
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  auto display =
-      std::make_shared<display::Display>(display::WireDisplayId{.value = kDisplayId.value()},
-                                         kResolution.x, kResolution.y, kMaxDisplayLayersCount);
-
-  next_layer_id_ = 1;
-  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
-      .Times(kMaxDisplayLayersCount + 1)
-      .WillRepeatedly(testing::Invoke(
-          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
-                     request,
-                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
-            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
-      .WillRepeatedly(Return(kPixelFormat));
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
-
-  engine.AddDisplay(*display, /*num_vmos=*/0);
-  RunLoopUntilIdle();
-
-  const uint64_t kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/2);
-
-  ImageMetadata live_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  ImageMetadata released_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 1,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  auto live_image = ImportClientImageForTest(live_metadata);
-  auto released_image = ImportClientImageForTest(released_metadata);
-
-  image_importer_->ReleaseImage(released_image);
-  PumpLoops();
-  ASSERT_TRUE(released_image->released());
-
-  const auto session_id = scheduling::GetNextSessionId();
-  auto [client_end, server_end] =
-      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
-  auto uber_struct_queue = uber_struct_system->AllocateQueueForSession(session_id);
-  auto flatland_display = FlatlandDisplay::New(
-      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
-      session_id, display,
-      /*destroy_display_function=*/[] {}, flatland_presenter, link_system, uber_struct_queue);
-
-  auto make_fullscreen_replace = [&](const ImageMetadata& md,
-                                     const std::shared_ptr<ImportedImage>& img) {
-    flatland::UberStructLayer layer;
-    layer.common.display_rect =
-        types::Rectangle::From(types::Point2({.x = 0, .y = 0}),
-                               types::Extent2({.width = static_cast<int32_t>(kResolution.x),
-                                               .height = static_cast<int32_t>(kResolution.y)}));
-    layer.common.opacity = 1.f;
-    layer.common.blend_mode = BlendMode::kReplace();
-    layer.content = flatland::UberStructLayer::ImageModeProperties{
-        .sample_rect =
-            types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
-                                    types::Extent2F({.width = static_cast<float>(kResolution.x),
-                                                     .height = static_cast<float>(kResolution.y)})),
-        .image_id = md.identifier,
-        .image_width = md.width,
-        .image_height = md.height,
-        .image = img,
-    };
-    return layer;
-  };
-
-  // Startup scene with ONLY a full-screen released image layer must skip `RenderFrame()` and keep
-  // `first_frame_with_image_is_rendered_` false.
-  {
-    auto startup_us = std::make_unique<flatland::UberStruct>();
-    startup_us->local_topology = {{flatland_display->root_transform(), 0}};
-    flatland::LayerHandle released_handle(session_id, 2);
-    startup_us->layer_stacks[flatland_display->root_transform()] =
-        std::pmr::vector<flatland::LayerHandle>({released_handle}, startup_us->resource());
-    startup_us->layers[released_handle] =
-        make_fullscreen_replace(released_metadata, released_image);
-    uber_struct_queue->Push(/*present_id=*/1, std::move(startup_us), /*recompute_view_tree=*/false,
-                            /*recompute_scene_state=*/true);
-    uber_struct_system->ForceUpdateAllSessions();
-
-    EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_)).Times(0);
-    EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(0);
-    bool callback_invoked = false;
-    engine.RenderScheduledFrame(/*frame_number=*/1, zx::time(1), flatland_display.get(),
-                                [&](const scheduling::Timestamps&) { callback_invoked = true; });
-    RunLoopUntilIdle();
-    EXPECT_TRUE(callback_invoked);
-  }
-
-  // Scene with a full-screen `BlendMode::kReplace()` released foreground layer on top of a
-  // full-screen live background layer must NOT cull the live background layer.
-  {
-    auto stacked_us = std::make_unique<flatland::UberStruct>();
-    stacked_us->local_topology = {{flatland_display->root_transform(), 0}};
-    flatland::LayerHandle live_handle(session_id, 1);
-    flatland::LayerHandle released_handle(session_id, 2);
-    stacked_us->layer_stacks[flatland_display->root_transform()] =
-        std::pmr::vector<flatland::LayerHandle>({live_handle, released_handle},
-                                                stacked_us->resource());
-    stacked_us->layers[live_handle] = make_fullscreen_replace(live_metadata, live_image);
-    stacked_us->layers[released_handle] =
-        make_fullscreen_replace(released_metadata, released_image);
-    uber_struct_queue->Push(/*present_id=*/2, std::move(stacked_us), /*recompute_view_tree=*/false,
-                            /*recompute_scene_state=*/true);
-    uber_struct_system->ForceUpdateAllSessions();
-  }
-
-  // 1. `HasRenderables()` returns `true` without importing GPU state on `live_image`.
-  EXPECT_CALL(*renderer_, CreateGpuImage(_, _, _)).Times(0);
-  EXPECT_TRUE(engine.HasRenderables(*flatland_display));
-  EXPECT_EQ(live_image->gpu_state(), ImportState::kQueued);
-
-  // 2. `RenderScheduledFrame()` forwards `live_image` to `DisplayCompositor` for D2D scanout.
-  ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kCollectionId),
-                                /*buffer_index=*/0, live_metadata.identifier.ToFidl());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  // The empty-scene layer is not displayed, so the proxy does not send its color config.
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
       .Times(1)
       .WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(
-      *mock_display_coordinator_,
-      SetLayerImage2(
-          MatchRequestField(SetLayerImage2, image_id, Eq(live_metadata.identifier.ToFidl())), _))
-      .Times(1)
-      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
       .Times(1)
@@ -3057,75 +3394,468 @@ TEST_F(DisplayCompositorTest, EngineFullScreenReleasedLayerDoesNotCullUnderlying
         completer.Reply(display::WireConfigResult::kOk);
       }));
   EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-  engine.RenderScheduledFrame(/*frame_number=*/2, zx::time(2), flatland_display.get(),
-                              [](const scheduling::Timestamps&) {});
 
-  // 3. `PrepareRenderablesForGpuComposition()` returns `live_image` ready for GPU composition.
-  EXPECT_CALL(*renderer_, CreateGpuImage(live_metadata, _, _))
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  RenderData render_data = {
+      .display_id = kDisplayId,
+      .layers = std::span<const ResolvedLayer>(&layer, 1),
+  };
+
+  EXPECT_TRUE(TryDirectToDisplay(std::span<const RenderData>(&render_data, 1)));
+
+  // Releasing the image only releases it from the display coordinator, not the GPU renderer.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(fidl_image_id)), _))
       .Times(1)
-      .WillOnce([](const ImageMetadata&, Renderer::GpuCollection&,
-                   uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-        return fit::ok(std::make_unique<DummyGpuImage>());
-      });
-  Renderables renderables = engine.PrepareRenderablesForGpuComposition(*flatland_display);
-  ASSERT_EQ(renderables.size(), 1u);
-  const auto* content = std::get_if<ResolvedLayer::ImageContent>(&renderables[0].content);
-  ASSERT_NE(content, nullptr);
-  EXPECT_EQ(content->image_id, live_metadata.identifier);
-  EXPECT_EQ(live_image->gpu_state(), ImportState::kReady);
-
-  flatland_display.reset();
-  PumpLoops();
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier)).Times(0);
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
 
   ExpectDisplayCleanup();
 }
 
-TEST_F(DisplayCompositorTest, RenderFrame_BeginFrameResetsWaitAccumulatorsFromPriorCalls) {
-  // Directly verify that BeginFrame() zeroes any wait accumulators accumulated from
-  // prior off-frame calls (or failed RenderFrame calls).
-  flatland::ImageImporterImplTestPeer::SetCurrentFrameWaitsForTest(*image_importer_, zx::usec(100),
-                                                                   zx::usec(200), zx::usec(300));
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameGpuWait(*image_importer_),
-            zx::usec(100));
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplaySentWait(*image_importer_),
-            zx::usec(200));
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplayInflightWait(*image_importer_),
-            zx::usec(300));
+TEST_F(DisplayCompositorTest, LazyImageImport_ImportedToBothDisplayAndGpuReleasesFromBoth) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
 
-  image_importer_->BeginFrame();
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameGpuWait(*image_importer_),
-            zx::duration{0});
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplaySentWait(*image_importer_),
-            zx::duration{0});
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplayInflightWait(*image_importer_),
-            zx::duration{0});
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  DisplayInfo display_info = {resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, resolution.x, resolution.y,
+                           kMaxDisplayLayersCount);
+  AddDisplayWithExpectations(&display, display_info);
 
-  // Verify RenderFrame() also resets them at frame entry (before OnFrameCommitted() runs).
-  flatland::ImageImporterImplTestPeer::SetCurrentFrameWaitsForTest(*image_importer_, zx::usec(50),
-                                                                   zx::usec(60), zx::usec(70));
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  const display::WireImageId fidl_image_id = image_metadata.identifier.ToFidl();
+
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  // First frame uses direct-to-display, importing the image to the display coordinator.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, buffer_index, Eq(0)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_image_id))),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  // The empty-scene layer is not displayed, so the proxy does not send its color config.
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .WillOnce(
-          testing::Invoke([this](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-            EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameGpuWait(*image_importer_),
-                      zx::duration{0});
-            EXPECT_EQ(
-                flatland::ImageImporterImplTestPeer::CurrentFrameDisplaySentWait(*image_importer_),
-                zx::duration{0});
-            EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplayInflightWait(
-                          *image_importer_),
-                      zx::duration{0});
-            completer.Reply(display::WireConfigResult::kOk);
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  RenderData render_data = {
+      .display_id = kDisplayId,
+      .layers = std::span<const ResolvedLayer>(&layer, 1),
+  };
+  EXPECT_TRUE(TryDirectToDisplay(std::span<const RenderData>(&render_data, 1)));
+
+  // Next, GPU composition (or `EnsureGpuImagesImported()`) imports the same image to the GPU
+  // renderer.
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Releasing the image now releases it from both the display coordinator and the GPU renderer.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(fidl_image_id)), _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, LazyImageImport_RendererOnlyModeImportsToGpuImmediately) {
+  ForceRendererOnlyMode(true);
+
+  const allocation::GlobalBufferCollectionId kGlobalBufferCollectionId =
+      allocation::GenerateUniqueBufferCollectionId();
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+        token_ref = std::move(token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, CreateToken(),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+
+  // When `enable_direct_to_display` is false, `ImportBufferImage()` immediately imports on the GPU
+  // without populating `buffer_collection_supports_display_`.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  EXPECT_FALSE(HasDisplaySupportEntry(kGlobalBufferCollectionId));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, RendererOnly_UnregisteredCollectionDoesNotPopulateDisplaySupportMap) {
+  ForceRendererOnlyMode(true);
+
+  const allocation::GlobalBufferCollectionId kUnregisteredCollectionId =
+      allocation::GenerateUniqueBufferCollectionId();
+  const ImageMetadata image_metadata = {
+      .collection_id = kUnregisteredCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::error()));
+  EXPECT_FALSE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  EXPECT_FALSE(HasDisplaySupportEntry(kUnregisteredCollectionId));
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, LazyImageImport_EnsureGpuImagesImportedRealizesPendingGpuImport) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+
+  // `EnsureGpuImagesImported()` (used by `Engine::GetRenderables()` for screenshots/screen-capture)
+  // realizes the pending GPU import without importing to the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Subsequent calls are a no-op since the pending GPU import has already been consumed.
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+
+  // Releasing the image releases it from the GPU renderer and not the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, LazyImageImport_EngineGetRenderablesImportsGpuImages) {
+  auto flatland_presenter =
+      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
+  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
+  auto link_system =
+      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
+
+  flatland::Engine engine(display_compositor_, flatland_presenter, uber_struct_system, link_system,
+                          inspect::Node(),
+                          /*get_root_transform=*/[]() -> std::optional<flatland::TransformHandle> {
+                            return std::nullopt;
+                          });
+
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  auto display =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = kDisplayId.value()},
+                                         resolution.x, resolution.y, kMaxDisplayLayersCount);
+
+  next_layer_id_ = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                     request,
+                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
+            completer.Reply(fit::ok());
           }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(testing::AnyNumber());
-  display_compositor_->RenderFrame(/*frame_number=*/1, zx::time(1), {}, {}, {}, {},
-                                   [](const auto&) {});
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameGpuWait(*image_importer_),
-            zx::duration{0});
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplaySentWait(*image_importer_),
-            zx::duration{0});
-  EXPECT_EQ(flatland::ImageImporterImplTestPeer::CurrentFrameDisplayInflightWait(*image_importer_),
-            zx::duration{0});
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
+      .WillRepeatedly(Return(kPixelFormat));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+
+  engine.AddDisplay(*display, /*num_vmos=*/0);
+  RunLoopUntilIdle();
+
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 100,
+      .height = 100,
+  };
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  const auto session_id = scheduling::GetNextSessionId();
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  auto uber_struct_queue = uber_struct_system->AllocateQueueForSession(session_id);
+  auto flatland_display = FlatlandDisplay::New(
+      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+      session_id, display,
+      /*destroy_display_function=*/[] {}, flatland_presenter, link_system, uber_struct_queue);
+
+  auto uber_struct = std::make_unique<flatland::UberStruct>();
+  uber_struct->local_topology = {{flatland_display->root_transform(), 0}};
+  flatland::LayerHandle layer_handle(session_id, 1);
+  uber_struct->layer_stacks[flatland_display->root_transform()] =
+      std::pmr::vector<flatland::LayerHandle>({layer_handle}, uber_struct->resource());
+  flatland::UberStructLayer layer;
+  layer.common.display_rect = types::Rectangle::From(types::Point2({.x = 0, .y = 0}),
+                                                     types::Extent2({.width = 100, .height = 100}));
+  layer.content = flatland::UberStructLayer::ImageModeProperties{
+      .sample_rect = types::RectangleF::From(types::Point2F({.x = 0.f, .y = 0.f}),
+                                             types::Extent2F({.width = 100.f, .height = 100.f})),
+      .image_id = image_metadata.identifier,
+      .image_width = image_metadata.width,
+      .image_height = image_metadata.height,
+  };
+  uber_struct->layers[layer_handle] = layer;
+  uber_struct_queue->Push(/*present_id=*/1, std::move(uber_struct), /*recompute_view_tree=*/false,
+                          /*recompute_scene_state=*/true);
+  uber_struct_system->ForceUpdateAllSessions();
+
+  // `Engine::GetRenderables()` must realize the pending lazy GPU import for `image_metadata`.
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  Renderables renderables = engine.GetRenderables(*flatland_display);
+  EXPECT_EQ(renderables.size(), 1u);
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  flatland_display.reset();
+  RunLoopUntilIdle();
+
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, LazyImageImport_GpuImportFailure) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Defer `ReleaseBufferCollection()` while both display and GPU imports are pending.
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseBufferCollection(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+  testing::Mock::VerifyAndClearExpectations(mock_display_coordinator_.get());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+
+  // When the lazy GPU import fails during `EnsureGpuImagesImported()`, the pending GPU import count
+  // still resolves and triggers the deferred `renderer_->ReleaseBufferCollection()`.
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::error()));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Subsequent `EnsureGpuImagesImported()` calls do not retry the failed import.
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _)).Times(0);
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+
+  // Because GPU import failed, `ReleaseBufferImage()` must not call
+  // `renderer_->ReleaseBufferImage()` and must release the collection from the display coordinator.
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier)).Times(0);
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, LazyImageImport_DisplayImportFailureFallsBackToGpu) {
+  const allocation::GlobalBufferCollectionId kGlobalBufferCollectionId =
+      allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  DisplayInfo display_info = {resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, resolution.x, resolution.y,
+                           kMaxDisplayLayersCount);
+  // The empty-scene layer is not displayed, so the proxy does not send its color config.
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
+  AddDisplayWithExpectations(&display, display_info);
+
+  // Set up a synthetic render target on the display so `PerformGpuComposition()` can run.
+  const ImageMetadata render_target = {
+      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = resolution.x,
+      .height = resolution.y,
+  };
+  AddSyntheticRenderTarget(kDisplayId, render_target);
+
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  const display::WireImageId fidl_image_id = image_metadata.identifier.ToFidl();
+
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  // When `RenderFrame()` attempts direct-to-display, `mock_display_coordinator_->ImportImage()`
+  // fails. `RenderFrame()` then falls back to `PerformGpuComposition()`, which lazily imports the
+  // image on the GPU via `renderer_->ImportBufferImage()` and renders it.
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, buffer_index, Eq(0)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_image_id))),
+                  _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::error(ZX_ERR_INVALID_ARGS));
+      }));
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
+  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  RenderData render_data = {
+      .display_id = kDisplayId,
+      .layers = std::span<const ResolvedLayer>(&layer, 1),
+  };
+
+  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
+                                             std::span<const RenderData>(&render_data, 1), {}, {},
+                                             {}, [](const scheduling::Timestamps&) {}),
+            DisplayCompositor::RenderFrameResult::kGpuComposition);
+
+  // Because display import failed and GPU import succeeded, releasing the image only releases it
+  // from the GPU renderer, not the display coordinator.
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  ClearSyntheticRenderTargets(kDisplayId);
+  ExpectDisplayCleanup();
 }
 
 TEST_F(DisplayCompositorTest, ImportRenderTargetImage_EagerImportAndRollbackOnDisplayFailure) {
@@ -3133,6 +3863,7 @@ TEST_F(DisplayCompositorTest, ImportRenderTargetImage_EagerImportAndRollbackOnDi
       allocation::GenerateUniqueBufferCollectionId();
   const display::WireBufferCollectionId kDisplayBufferCollectionId =
       display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
 
   const ImageMetadata render_target_metadata = {
       .collection_id = kGlobalBufferCollectionId,
@@ -3142,26 +3873,19 @@ TEST_F(DisplayCompositorTest, ImportRenderTargetImage_EagerImportAndRollbackOnDi
       .height = 256,
   };
   const display::WireImageId fidl_image_id = render_target_metadata.identifier.ToFidl();
-  constexpr uint32_t kNonLinearTilingType = 2u;
 
-  // Case 1: Display coordinator `ImportImage()` fails for `kRenderTarget`;
-  // `ImportRenderTargetImage()` must roll back the renderer import via
-  // `renderer_->ReleaseBufferImage()` and return an error.
+  // Case 1: Display coordinator `ImportImage()` fails for `kRenderTarget`; `ImportBufferImage()`
+  // must roll back the renderer import via `renderer_->ReleaseBufferImage()` and return an error.
   EXPECT_CALL(*renderer_,
               ImportBufferImage(render_target_metadata, BufferCollectionUsage::kRenderTarget))
       .Times(1)
       .WillOnce(ReturnPromise(fpromise::ok()));
   EXPECT_CALL(
       *mock_display_coordinator_,
-      ImportImage(
-          testing::AllOf(
-              MatchRequestField(ImportImage, buffer_collection_id, Eq(kDisplayBufferCollectionId)),
-              MatchRequestField(ImportImage, image_id, Eq(fidl_image_id)),
-              MatchRequestField(
-                  ImportImage, image_metadata,
-                  testing::Field(&fuchsia_hardware_display_types::wire::ImageMetadata::tiling_type,
-                                 Eq(kNonLinearTilingType)))),
-          _))
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_image_id))),
+                  _))
       .Times(1)
       .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
                                    MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
@@ -3170,1324 +3894,757 @@ TEST_F(DisplayCompositorTest, ImportRenderTargetImage_EagerImportAndRollbackOnDi
   EXPECT_CALL(*renderer_, ReleaseBufferImage(render_target_metadata.identifier))
       .Times(1)
       .WillOnce(Return());
-  EXPECT_FALSE(RunPromise(ImportRenderTargetImage(render_target_metadata, kNonLinearTilingType)));
+  EXPECT_FALSE(RunPromise(display_compositor_->ImportBufferImage(
+      render_target_metadata, BufferCollectionUsage::kRenderTarget)));
   testing::Mock::VerifyAndClearExpectations(mock_display_coordinator_.get());
   testing::Mock::VerifyAndClearExpectations(renderer_.get());
 
-  // Case 2: Both renderer and display coordinator imports succeed eagerly for `kRenderTarget`.
+  // Case 2: Both renderer and display coordinator imports succeed eagerly for `kRenderTarget`;
+  // `ReleaseBufferImage()` releases from both.
   EXPECT_CALL(*renderer_,
               ImportBufferImage(render_target_metadata, BufferCollectionUsage::kRenderTarget))
       .Times(1)
       .WillOnce(ReturnPromise(fpromise::ok()));
   EXPECT_CALL(
       *mock_display_coordinator_,
-      ImportImage(
-          testing::AllOf(
-              MatchRequestField(ImportImage, buffer_collection_id, Eq(kDisplayBufferCollectionId)),
-              MatchRequestField(ImportImage, image_id, Eq(fidl_image_id)),
-              MatchRequestField(
-                  ImportImage, image_metadata,
-                  testing::Field(&fuchsia_hardware_display_types::wire::ImageMetadata::tiling_type,
-                                 Eq(kNonLinearTilingType)))),
-          _))
+      ImportImage(testing::AllOf(MatchRequestField(ImportImage, buffer_collection_id,
+                                                   Eq(kDisplayBufferCollectionId)),
+                                 MatchRequestField(ImportImage, image_id, Eq(fidl_image_id))),
+                  _))
       .Times(1)
       .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
                                    MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
         completer.Reply(fit::ok());
       }));
-  EXPECT_TRUE(RunPromise(ImportRenderTargetImage(render_target_metadata, kNonLinearTilingType)));
-
-  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
-}
-
-namespace {
-
-class FakeRenderTargetToken final
-    : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollectionToken> {
- public:
-  explicit FakeRenderTargetToken(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
-
-  void Bind(fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> server_end) {
-    bindings_.AddBinding(dispatcher_, std::move(server_end), this, fidl::kIgnoreBindingClosure);
-  }
-
-  void DuplicateSync(DuplicateSyncRequest& request,
-                     DuplicateSyncCompleter::Sync& completer) override {
-    const size_t n =
-        request.rights_attenuation_masks() ? request.rights_attenuation_masks()->size() : 0u;
-    std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> out;
-    out.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-      auto [c, s] = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
-      Bind(std::move(s));
-      out.push_back(std::move(c));
-    }
-    fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncResponse resp;
-    resp.tokens(std::move(out));
-    completer.Reply(std::move(resp));
-  }
-
-  void SetDebugClientInfo(SetDebugClientInfoRequest&, SetDebugClientInfoCompleter::Sync&) override {
-  }
-  void Release(ReleaseCompleter::Sync& completer) override { completer.Close(ZX_OK); }
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionToken>,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
-    ADD_FAILURE() << "Unexpected Token call: " << name;
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-
- private:
-  async_dispatcher_t* dispatcher_;
-  fidl::ServerBindingGroup<fuchsia_sysmem2::BufferCollectionToken> bindings_;
-};
-
-class FakeRenderTargetCollection final
-    : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollection> {
- public:
-  void SetName(SetNameRequest&, SetNameCompleter::Sync&) override {}
-
-  void SetConstraints(SetConstraintsRequest& request, SetConstraintsCompleter::Sync&) override {
-    if (request.constraints() && request.constraints()->buffer_memory_constraints() &&
-        request.constraints()->buffer_memory_constraints()->secure_required().value_or(false)) {
-      secure_required_ = true;
-    }
-  }
-
-  void WaitForAllBuffersAllocated(WaitForAllBuffersAllocatedCompleter::Sync& completer) override {
-    fuchsia_sysmem2::ImageFormatConstraints ifc;
-    ifc.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
-    // Return distinct non-linear modifiers for unprotected (`tiling_type == 1`) vs. protected
-    // (`tiling_type == 2`) render target collections.
-    ifc.pixel_format_modifier(secure_required_
-                                  ? fuchsia_images2::PixelFormatModifier::kIntelI915YTiled
-                                  : fuchsia_images2::PixelFormatModifier::kIntelI915XTiled);
-    fuchsia_sysmem2::SingleBufferSettings settings;
-    settings.image_format_constraints(std::move(ifc));
-    fuchsia_sysmem2::BufferCollectionInfo info;
-    info.settings(std::move(settings));
-    std::vector<fuchsia_sysmem2::VmoBuffer> buffers(1);
-    info.buffers(std::move(buffers));
-
-    fuchsia_sysmem2::BufferCollectionWaitForAllBuffersAllocatedResponse resp;
-    resp.buffer_collection_info(std::move(info));
-    completer.Reply(fit::ok(std::move(resp)));
-  }
-
-  void Release(ReleaseCompleter::Sync& completer) override { completer.Close(ZX_OK); }
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollection>,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
-    ADD_FAILURE() << "Unexpected BufferCollection call: " << name;
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-
- private:
-  bool secure_required_ = false;
-};
-
-class FakeRenderTargetSysmem final : public fidl::testing::TestBase<fuchsia_sysmem2::Allocator> {
- public:
-  explicit FakeRenderTargetSysmem(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
-
-  void Bind(fidl::ServerEnd<fuchsia_sysmem2::Allocator> server_end) {
-    bindings_.AddBinding(dispatcher_, std::move(server_end), this, fidl::kIgnoreBindingClosure);
-  }
-
-  void AllocateSharedCollection(AllocateSharedCollectionRequest& request,
-                                AllocateSharedCollectionCompleter::Sync&) override {
-    auto token = std::make_unique<FakeRenderTargetToken>(dispatcher_);
-    token->Bind(std::move(*request.token_request()));
-    tokens_.push_back(std::move(token));
-  }
-
-  void BindSharedCollection(BindSharedCollectionRequest& request,
-                            BindSharedCollectionCompleter::Sync&) override {
-    auto collection = std::make_unique<FakeRenderTargetCollection>();
-    collection_bindings_.AddBinding(dispatcher_, std::move(*request.buffer_collection_request()),
-                                    collection.get(), fidl::kIgnoreBindingClosure);
-    collections_.push_back(std::move(collection));
-  }
-
-  void SetDebugClientInfo(SetDebugClientInfoRequest&, SetDebugClientInfoCompleter::Sync&) override {
-  }
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_sysmem2::Allocator>,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
-    ADD_FAILURE() << "Unexpected Allocator call: " << name;
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-
- private:
-  async_dispatcher_t* dispatcher_;
-  fidl::ServerBindingGroup<fuchsia_sysmem2::Allocator> bindings_;
-  fidl::ServerBindingGroup<fuchsia_sysmem2::BufferCollection> collection_bindings_;
-  std::vector<std::unique_ptr<FakeRenderTargetToken>> tokens_;
-  std::vector<std::unique_ptr<FakeRenderTargetCollection>> collections_;
-};
-
-}  // namespace
-
-TEST_F(DisplayCompositorTest, RenderTargetTilingType_ForwardsNormalAndProtectedTilingTypes) {
-  constexpr uint32_t kNormalTilingType = 1u;     // kIntelI915XTiled
-  constexpr uint32_t kProtectedTilingType = 2u;  // kIntelI915YTiled
-
-  std::unique_ptr<FakeRenderTargetSysmem> fake_rt_sysmem;
-  auto [sysmem_client_end, sysmem_server_end] =
-      fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
-  {
-    libsync::Completion bound;
-    async::PostTask(display_coordinator_loop_.dispatcher(),
-                    [&, server_end = std::move(sysmem_server_end)]() mutable {
-                      fake_rt_sysmem = std::make_unique<FakeRenderTargetSysmem>(
-                          display_coordinator_loop_.dispatcher());
-                      fake_rt_sysmem->Bind(std::move(server_end));
-                      bound.Signal();
-                    });
-    bound.Wait();
-  }
-  fidl::WireClient<fuchsia_sysmem2::Allocator> fake_sysmem_client(std::move(sysmem_client_end),
-                                                                  dispatcher());
-
-  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
-  display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), coordinator_proxy_, renderer_, std::move(fake_sysmem_client), image_importer_,
-      DisplayCompositorConfig{});
-
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-
-  next_layer_id_ = 1;
-  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
-      .Times(kMaxDisplayLayersCount + 1)
-      .WillRepeatedly(testing::Invoke(
-          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
-                     request,
-                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
-            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).WillOnce(Return(kPixelFormat));
-  EXPECT_CALL(*renderer_, SupportsRenderInProtected()).WillOnce(Return(true));
-  EXPECT_CALL(*renderer_, ImportBufferCollection(_, _, _, BufferCollectionUsage::kRenderTarget, _))
-      .Times(2)
-      .WillRepeatedly(ReturnPromise(fpromise::ok()));
-  EXPECT_CALL(*mock_display_coordinator_, ImportBufferCollection(_, _))
-      .Times(2)
-      .WillRepeatedly(testing::Invoke(
-          [](fuchsia_hardware_display::wire::CoordinatorImportBufferCollectionRequest*,
-             MockDisplayCoordinator::ImportBufferCollectionCompleter::Sync& completer) {
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*mock_display_coordinator_, SetBufferCollectionConstraints(_, _))
-      .Times(2)
-      .WillRepeatedly(testing::Invoke(
-          [](fuchsia_hardware_display::wire::CoordinatorSetBufferCollectionConstraintsRequest*,
-             MockDisplayCoordinator::SetBufferCollectionConstraintsCompleter::Sync& completer) {
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
-      .Times(2)
-      .WillRepeatedly(ReturnPromise(fpromise::ok()));
-
-  std::vector<uint32_t> imported_tiling_types;
-  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
-      .Times(2)
-      .WillRepeatedly(testing::Invoke(
-          [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest* request,
-              MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
-            imported_tiling_types.push_back(request->image_metadata.tiling_type);
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*mock_display_coordinator_, ImportEvent(_, _)).Times(1).WillOnce(Return());
-
-  EXPECT_TRUE(RunPromise(display_compositor_->AddDisplay(&display, kDisplayInfo, /*num_vmos=*/1,
-                                                         /*out_info=*/nullptr)));
-  EXPECT_THAT(imported_tiling_types,
-              testing::UnorderedElementsAre(kNormalTilingType, kProtectedTilingType));
-
-  RenderData empty_render_data = {.display_id = kDisplayId, .layers = {}};
-
-  // 1. Unprotected GPU composition forwards `kNormalTilingType` to `SetLayerPrimaryConfig()`.
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(
-      *mock_display_coordinator_,
-      SetLayerPrimaryConfig(
-          MatchRequestField(
-              SetLayerPrimaryConfig, image_metadata,
-              testing::Field(&fuchsia_hardware_display_types::wire::ImageMetadata::tiling_type,
-                             Eq(kNormalTilingType))),
-          _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(testing::AtLeast(1))
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
-      .Times(testing::AtLeast(1))
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_EQ(display_compositor_->RenderFrame(
-                1, zx::time(1), std::span<const RenderData>(&empty_render_data, 1), {}, {}, {},
-                [](const scheduling::Timestamps&) {},
-                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  // `SetLayerImage2()` and `CommitConfig()` are one-way calls, so make a two-way call to ensure the
-  // mock has handled frame 1's calls before frame 2's expectations are set.
-  EXPECT_CALL(*mock_display_coordinator_, GetLatestCommittedConfigStamp(_))
-      .WillOnce(testing::Invoke(
-          [](MockDisplayCoordinator::GetLatestCommittedConfigStampCompleter::Sync& completer) {
-            completer.Reply({.value = 1});
-          }));
-  ASSERT_TRUE(coordinator_proxy_->raw().sync()->GetLatestCommittedConfigStamp().ok());
-
-  // 2. Protected GPU composition forwards `kProtectedTilingType` to `SetLayerPrimaryConfig()`.
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(true));
-  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(
-      *mock_display_coordinator_,
-      SetLayerPrimaryConfig(
-          MatchRequestField(
-              SetLayerPrimaryConfig, image_metadata,
-              testing::Field(&fuchsia_hardware_display_types::wire::ImageMetadata::tiling_type,
-                             Eq(kProtectedTilingType))),
-          _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_EQ(display_compositor_->RenderFrame(
-                2, zx::time(2), std::span<const RenderData>(&empty_render_data, 1), {}, {}, {},
-                [](const scheduling::Timestamps&) {},
-                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-  display_compositor_.reset();
-  FlushCoordinatorLoop();
-
-  libsync::Completion destroyed;
-  async::PostTask(display_coordinator_loop_.dispatcher(), [&]() {
-    fake_rt_sysmem.reset();
-    destroyed.Signal();
-  });
-  destroyed.Wait();
-}
-
-TEST_F(DisplayCompositorTest,
-       FiveStepDirectToDisplay_GpuOnlyImageSkipsLayoutCheckAndFallsBackToGpu) {
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  const auto kGpuOnlyCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kGpuOnlyCollectionId, /*display_capable=*/false,
-                                /*buffer_count=*/1);
-  ImageMetadata client_metadata = {
-      .collection_id = kGpuOnlyCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  auto gpu_only_image = ImportClientImageForTest(client_metadata);
-  ASSERT_EQ(gpu_only_image->display_state(), ImportState::kUnsupported);
-
-  // `CheckDisplayStates()` rejects the GPU-only image before `ValidateDraftLayout()`, so
-  // `ImportImage()` is never sent for the client image and `CheckConfig()` runs only once (for the
-  // GPU render target).
-  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
-  EXPECT_CALL(*renderer_, CreateGpuImage(client_metadata, _, _))
-      .Times(1)
-      .WillOnce([](const ImageMetadata&, Renderer::GpuCollection&,
-                   uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-        return fit::ok(std::make_unique<DummyGpuImage>());
-      });
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  ResolvedLayer layer = MakeImageLayer(gpu_only_image.get());
-  RenderData render_data = {
-      .display_id = kDisplayId,
-      .layers = std::span<const ResolvedLayer>(&layer, 1),
-  };
-
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&render_data, 1), {}, {},
-                                             {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_fallback_gpu_only_image"), 1u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest,
-       FiveStepDirectToDisplay_LayoutRejectionSkipsDisplayImportAndFallsBackToGpu) {
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImageMetadata client_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  auto client_image = ImportClientImageForTest(client_metadata);
-  ASSERT_EQ(client_image->display_state(), ImportState::kQueued);
-
-  // `ValidateDraftLayout()` rejects the direct-to-display layout before
-  // `PrepareForDirectToDisplay()` runs, so `ImportImage()` is never sent for `client_image`.
-  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _)).Times(0);
-  EXPECT_CALL(*renderer_, CreateGpuImage(client_metadata, _, _))
-      .Times(1)
-      .WillOnce([](const ImageMetadata&, Renderer::GpuCollection&,
-                   uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-        return fit::ok(std::make_unique<DummyGpuImage>());
-      });
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(2).WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
-
-  {
-    testing::InSequence seq;
-    EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-        .Times(1)
-        .WillOnce(
-            testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-              completer.Reply(display::WireConfigResult::kUnsupportedConfig);
-            }));
-    EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
-    EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-        .Times(1)
-        .WillOnce(
-            testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-              completer.Reply(display::WireConfigResult::kOk);
-            }));
-    EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-    EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-  }
-
-  ResolvedLayer layer = MakeImageLayer(client_image.get());
-  RenderData render_data = {
-      .display_id = kDisplayId,
-      .layers = std::span<const ResolvedLayer>(&layer, 1),
-  };
-
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&render_data, 1), {}, {},
-                                             {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  EXPECT_EQ(client_image->display_state(), ImportState::kQueued);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_fallback_config_rejected"), 1u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest,
-       FiveStepDirectToDisplay_DisplayImportFailureDiscardsValidatedLayoutAndFallsBackToGpu) {
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImageMetadata client_metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  auto client_image = ImportClientImageForTest(client_metadata);
-
-  EXPECT_CALL(*renderer_, CreateGpuImage(client_metadata, _, _))
-      .Times(1)
-      .WillOnce([](const ImageMetadata&, Renderer::GpuCollection&,
-                   uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-        return fit::ok(std::make_unique<DummyGpuImage>());
-      });
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(2).WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(2).WillRepeatedly(Return());
-
-  // `ValidateDraftLayout()` validates the client layout first; when `PrepareForDirectToDisplay()`
-  // fails `ImportImage()`, `DiscardValidatedLayout()` must send `DiscardConfig()` before
-  // `PerformGpuComposition()` stages and commits the GPU render target.
-  {
-    testing::InSequence seq;
-    EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-        .Times(1)
-        .WillOnce(
-            testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-              completer.Reply(display::WireConfigResult::kOk);
-            }));
-    EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
-        .Times(1)
-        .WillOnce(
-            testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
-                               MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
-              completer.Reply(fit::error(ZX_ERR_INVALID_ARGS));
-            }));
-    EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
-    EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-        .Times(1)
-        .WillOnce(
-            testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-              completer.Reply(display::WireConfigResult::kOk);
-            }));
-    EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-    EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-  }
-
-  ResolvedLayer layer = MakeImageLayer(client_image.get());
-  RenderData render_data = {
-      .display_id = kDisplayId,
-      .layers = std::span<const ResolvedLayer>(&layer, 1),
-  };
-
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&render_data, 1), {}, {},
-                                             {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  EXPECT_EQ(client_image->display_state(), ImportState::kFailed);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_fallback_display_import_failed"), 1u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, RenderFrame_DropsReleasedLayersBeforeDirectToDisplayChoice) {
-  static constexpr display::DisplayId kDisplayId(1);
-  static constexpr glm::uvec2 kResolution(1024, 768);
-  static constexpr uint32_t kSingleLayerLimit = 1;
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kSingleLayerLimit};
-
-  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
-      .Times(kSingleLayerLimit + 1)
-      .WillRepeatedly(
-          testing::Invoke([](auto, MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
-            completer.Reply(fit::ok());
-          }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_));
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y, kSingleLayerLimit);
-  display_compositor_->AddDisplay(&display, kDisplayInfo, /*num_vmos=*/0,
-                                  /*out_buffer_collection=*/nullptr);
-
-  const auto kDisplayCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  const auto kGpuOnlyCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kDisplayCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImportClientCollectionForTest(kGpuOnlyCollectionId, /*display_capable=*/false,
-                                /*buffer_count=*/1);
-
-  ImageMetadata live_metadata = {
-      .collection_id = kDisplayCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  ImageMetadata released_gpu_only_metadata = {
-      .collection_id = kGpuOnlyCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  auto live_image = ImportClientImageForTest(live_metadata);
-  auto released_gpu_only_image = ImportClientImageForTest(released_gpu_only_metadata);
-
-  // Release the GPU-only image before `RenderFrame()`. Without dropping released layers at the top
-  // of `RenderFrame()`, both the 1-layer hardware limit and the GPU-only state would force GPU
-  // fallback (which would fail because the display has 0 render targets).
-  image_importer_->ReleaseImage(released_gpu_only_image);
-  PumpLoops();
-
-  ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kDisplayCollectionId),
-                                /*buffer_index=*/0, live_metadata.identifier.ToFidl());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  std::array layers = {MakeImageLayer(live_image.get()),
-                       MakeImageLayer(released_gpu_only_image.get())};
-  RenderData render_data = {.display_id = kDisplayId, .layers = layers};
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&render_data, 1), {}, {},
-                                             {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
-
-  for (uint64_t i = 1; i <= kSingleLayerLimit + 1; ++i) {
-    EXPECT_CALL(
-        *mock_display_coordinator_,
-        DestroyLayer(
-            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
-        .Times(1)
-        .WillOnce(Return());
-  }
-  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
-}
-
-TEST_F(DisplayCompositorTest, RenderFrame_DeduplicatesRepeatedImageAcrossLayers) {
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImageMetadata metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  auto shared_image = ImportClientImageForTest(metadata);
-
-  // When two layers reference the same `ImportedImage*`, `RenderFrame()` deduplicates once so
-  // `ImportImage()` runs once while both hardware layers bind `metadata.identifier`. The importer's
-  // frame methods `FX_DCHECK` unique input, so in a debug build this test fails if `RenderFrame()`
-  // stops deduplicating.
-  ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kCollectionId),
-                                /*buffer_index=*/0, metadata.identifier.ToFidl());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_,
-              SetLayerImage2(
-                  MatchRequestField(SetLayerImage2, image_id, Eq(metadata.identifier.ToFidl())), _))
-      .Times(2)
-      .WillRepeatedly(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  std::array layers = {MakeImageLayer(shared_image.get()), MakeImageLayer(shared_image.get())};
-  RenderData render_data = {.display_id = kDisplayId, .layers = layers};
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&render_data, 1), {}, {},
-                                             {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_direct"), 1u);
-
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest,
-       OnVsync_ForwardsRepeatedConfigStampsToImageImporterForIdleTransition) {
-  RebuildCompositor(ImageImporterImpl::Config{
-      .never_shown_imports = NeverShownImports::kWhenIdle,
-      .idle_after = zx::msec(100),
-      .worker_pool_size = 0,
-  });
-
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  RenderData empty_render_data = {.display_id = kDisplayId, .layers = {}};
-  const zx::time_monotonic t0 = async::Now(dispatcher());
-  EXPECT_EQ(
-      display_compositor_->RenderFrame(1, t0, std::span<const RenderData>(&empty_render_data, 1),
-                                       {}, {}, {}, [](const scheduling::Timestamps&) {}),
-      DisplayCompositor::RenderFrameResult::kDirectToDisplay);
-  image_importer_->OnCpuWorkDone();
-
-  // First vsync for `kConfigStamp1` marks the config presented while `idle_after` has not elapsed.
-  static constexpr display::WireConfigStamp kConfigStamp1(1);
-  SendOnVsyncEventAt(kConfigStamp1, t0);
-  PumpLoops();
-
-  // Import a never-shown client image (`frame_stamp == 0`). Under `kWhenIdle`, its display import
-  // stays queued while Scenic is not yet idle.
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImageMetadata metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = 128,
-      .height = 256,
-  };
-  auto never_shown_image = ImportClientImageForTest(metadata);
-  PumpLoops();
-  EXPECT_EQ(never_shown_image->display_state(), ImportState::kQueued);
-
-  // A repeated vsync with the same `kConfigStamp1` after `idle_after` must still reach
-  // `image_importer_->OnVsync()` before `DisplayCompositor::OnVsync()`'s repeated-stamp early
-  // return so `ImageImporterImpl` enters idle and dispatches the stamp-0 import.
-  EXPECT_CALL(*renderer_, CreateGpuImage(metadata, _, _))
-      .WillRepeatedly(
-          [](const ImageMetadata&, Renderer::GpuCollection&,
-             uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-            return fit::ok(std::make_unique<DummyGpuImage>());
-          });
-  ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kCollectionId),
-                                /*buffer_index=*/0, metadata.identifier.ToFidl());
-  SendOnVsyncEventAt(kConfigStamp1, t0 + zx::msec(200));
-  PumpLoops();
-  EXPECT_EQ(never_shown_image->display_state(), ImportState::kReady);
-
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, OmittedLayerTracking_RecordsGpuOmissionsAndRecoversOnDirectFrames) {
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  // Frame 1 falls back to GPU via a display-unsupported image; `MockRenderer::Render()` reports
-  // 2 omitted layers for `kGpuImportFailed`.
-  StubClientImage gpu_failed_stub = StubClientImage::MakeDisplayReady();
-  ImageImportTestPeer::SetWord(*gpu_failed_stub.image, ImportWord{
-                                                           .display = ImportState::kUnsupported,
-                                                           .gpu = ImportState::kFailed,
-                                                           .released = false,
-                                                           .allocated = true,
-                                                       });
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _))
-      .Times(1)
-      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
-                                   const Renderer::RenderArgs& render_args) {
-        ASSERT_NE(render_args.omitted_layer_counts, nullptr);
-        (*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
-            OmittedLayerReason::kGpuImportFailed)] += 2;
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  libsync::Completion frame1_commit_completion;
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _))
-      .Times(1)
-      .WillOnce(testing::Invoke(
-          [&frame1_commit_completion](auto*, auto&) { frame1_commit_completion.Signal(); }));
-
-  ResolvedLayer failed_layer = MakeImageLayer(gpu_failed_stub.image.get());
-  RenderData gpu_render_data = {
-      .display_id = kDisplayId,
-      .layers = std::span<const ResolvedLayer>(&failed_layer, 1),
-  };
-  const zx::time_monotonic t_before = async::Now(dispatcher());
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&gpu_render_data, 1), {},
-                                             {}, {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  const zx::time_monotonic t_after = async::Now(dispatcher());
-
-  // Wait for frame 1's one-way CommitConfig to arrive on `display_coordinator_loop_` before
-  // registering expectations for subsequent frames.
-  frame1_commit_completion.Wait();
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      render_target_metadata, BufferCollectionUsage::kRenderTarget)));
   testing::Mock::VerifyAndClearExpectations(mock_display_coordinator_.get());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
 
-  const OmittedLayerTracker& tracker = display_compositor_->omitted_layer_tracker();
-  EXPECT_EQ(tracker.RecentFramesWithOmittedLayers(), 1u);
-  EXPECT_EQ(tracker.RecentOmittedLayers(OmittedLayerReason::kGpuImportFailed), 2u);
-  EXPECT_EQ(tracker.total_frames_with_omitted_layers(), 1u);
-  EXPECT_EQ(tracker.TotalOmittedLayers(OmittedLayerReason::kGpuImportFailed), 2u);
-  EXPECT_GE(tracker.last_omitted_frame_time(), t_before);
-  EXPECT_LE(tracker.last_omitted_frame_time(), t_after);
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(fidl_image_id)), _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(render_target_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(render_target_metadata.identifier);
 
-  // Follow with `kWindowSize` clean direct-to-display frames so the 10-frame ring rotates clean.
-  // `CoordinatorProxy` deduplicates unchanged draft state after the first empty-scene frame, so
-  // layout/layer diff calls and `CheckConfig()` happen once while `CommitConfig()` runs every
-  // frame.
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, ImportBufferImage_EagerGpuImportReleasedBeforePromiseResolves) {
+  ForceRendererOnlyMode(true);
+
+  const allocation::GlobalBufferCollectionId kGlobalBufferCollectionId =
+      allocation::GenerateUniqueBufferCollectionId();
+  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_ref;
+  EXPECT_CALL(*renderer_, ImportBufferCollection(kGlobalBufferCollectionId, _, _, _, _))
+      .WillOnce([&token_ref](auto id, auto& client, auto token, auto usage, auto size) {
+        token_ref = std::move(token);
+        return fpromise::make_ok_promise();
+      });
+  EXPECT_TRUE(RunPromise(display_compositor_->ImportBufferCollection(
+      kGlobalBufferCollectionId, sysmem_allocator_, CreateToken(),
+      BufferCollectionUsage::kClientImage, std::nullopt)));
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+
+  fpromise::bridge<> bridge;
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([&bridge](const ImageMetadata&, BufferCollectionUsage) {
+        return bridge.consumer.promise();
+      }));
+
+  async::Executor executor(dispatcher());
+  bool promise_completed = false;
+  executor.schedule_task(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)
+          .then([&promise_completed](fpromise::result<>&) { promise_completed = true; }));
+  RunLoopUntilIdle();
+  EXPECT_FALSE(promise_completed);
+
+  // Release the image before `bridge` resolves.
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Resolve the import promise and verify that no stale entry remains in `image_import_map_`.
+  bridge.completer.complete_ok();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(promise_completed);
+
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier)).Times(0);
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest,
+       ReleaseBufferCollection_AfterDisplayImportRealized_ReleasesDisplayImmediatelyAndDefersGpu) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  DisplayInfo display_info = {resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, resolution.x, resolution.y,
+                           kMaxDisplayLayersCount);
+  // The empty-scene layer is not displayed, so the proxy does not send its color config.
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
+  AddDisplayWithExpectations(&display, display_info);
+
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  const display::WireImageId fidl_image_id = image_metadata.identifier.ToFidl();
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Realize display import via `TryDirectToDisplay()`.
+  libsync::Completion commit_done;
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
       .Times(1)
       .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
         completer.Reply(display::WireConfigResult::kOk);
       }));
   EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _))
-      .Times(OmittedLayerTracker::kWindowSize)
-      .WillRepeatedly(Return());
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&commit_done](fuchsia_hardware_display::wire::CoordinatorCommitConfigRequest*,
+                         MockDisplayCoordinator::CommitConfigCompleter::Sync&) {
+            commit_done.Signal();
+          }));
 
-  RenderData direct_render_data = {.display_id = kDisplayId, .layers = {}};
-  for (size_t i = 0; i < OmittedLayerTracker::kWindowSize; ++i) {
-    const uint64_t frame_num = 2 + i;
-    EXPECT_EQ(display_compositor_->RenderFrame(frame_num, zx::time_monotonic(frame_num),
-                                               std::span<const RenderData>(&direct_render_data, 1),
-                                               {}, {}, {}, [](const scheduling::Timestamps&) {}),
-              DisplayCompositor::RenderFrameResult::kDirectToDisplay);
-  }
-  EXPECT_EQ(tracker.RecentFramesWithOmittedLayers(), 0u);
-  EXPECT_EQ(tracker.RecentOmittedLayers(OmittedLayerReason::kGpuImportFailed), 0u);
-  EXPECT_EQ(tracker.TotalOmittedLayers(OmittedLayerReason::kGpuImportFailed), 2u);
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  RenderData render_data = {
+      .display_id = kDisplayId,
+      .layers = std::span<const ResolvedLayer>(&layer, 1),
+  };
+  EXPECT_TRUE(TryDirectToDisplay(std::span<const RenderData>(&render_data, 1)));
+  commit_done.Wait();
 
-  ClearSyntheticRenderTargets(kDisplayId);
+  // Now `ReleaseBufferCollection()` releases the display collection immediately (no pending display
+  // imports remain) and defers the GPU collection release (GPU import is still pending).
+  libsync::Completion display_collection_released;
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_collection_released](
+              fuchsia_hardware_display::wire::CoordinatorReleaseBufferCollectionRequest*,
+              MockDisplayCoordinator::ReleaseBufferCollectionCompleter::Sync&) {
+            display_collection_released.Signal();
+          }));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+  display_collection_released.Wait();
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // `ReleaseBufferImage()` releases the display image and drops the pending GPU import, triggering
+  // the deferred `renderer_->ReleaseBufferCollection()`.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(fidl_image_id)), _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
   ExpectDisplayCleanup();
 }
 
-TEST_F(DisplayCompositorTest, OmittedLayerTracking_AccumulatesCountsAcrossMultipleRenderPasses) {
-  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
+TEST_F(DisplayCompositorTest,
+       ReleaseBufferCollection_AfterGpuImportRealized_ReleasesGpuImmediatelyAndDefersDisplay) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
 
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target1 = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
       .identifier = allocation::GenerateUniqueImageId(),
       .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
+      .width = 128,
+      .height = 256,
   };
-  const ImageMetadata render_target2 = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Realize GPU import first via `EnsureGpuImagesImported()`.
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image_metadata, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer, 1));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // `ReleaseBufferCollection()` releases the GPU collection immediately and defers the display
+  // collection release.
+  libsync::Completion display_collection_released;
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_collection_released](
+              fuchsia_hardware_display::wire::CoordinatorReleaseBufferCollectionRequest*,
+              MockDisplayCoordinator::ReleaseBufferCollectionCompleter::Sync&) {
+            display_collection_released.Signal();
+          }));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+  EXPECT_FALSE(display_collection_released.signaled());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // `ReleaseBufferImage()` releases the GPU image and triggers the deferred display collection
+  // release.
+  EXPECT_CALL(*mock_display_coordinator_, ReleaseImage(_, _)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image_metadata.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+  display_collection_released.Wait();
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest,
+       ReleaseBufferCollection_WhileBothPending_ThenDirectToDisplayRealizesDisplayRelease) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  DisplayInfo display_info = {resolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  display::Display display({kDisplayId.ToFidl()}, resolution.x, resolution.y,
+                           kMaxDisplayLayersCount);
+  // The empty-scene layer is not displayed, so the proxy does not send its color config.
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(0);
+  AddDisplayWithExpectations(&display, display_info);
+
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  const display::WireImageId fidl_image_id = image_metadata.identifier.ToFidl();
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+
+  // Call `ReleaseBufferCollection()` while both display and GPU imports are pending.
+  libsync::Completion display_collection_released;
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_collection_released](
+              fuchsia_hardware_display::wire::CoordinatorReleaseBufferCollectionRequest*,
+              MockDisplayCoordinator::ReleaseBufferCollectionCompleter::Sync&) {
+            display_collection_released.Signal();
+          }));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+  EXPECT_FALSE(display_collection_released.signaled());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Direct-to-display render imports the image to the display coordinator and immediately releases
+  // the display buffer collection.
+  libsync::Completion commit_done;
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                                   MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
+        completer.Reply(fit::ok());
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&commit_done](fuchsia_hardware_display::wire::CoordinatorCommitConfigRequest*,
+                         MockDisplayCoordinator::CommitConfigCompleter::Sync&) {
+            commit_done.Signal();
+          }));
+
+  ResolvedLayer layer = MakeImageLayer(image_metadata);
+  RenderData render_data = {
+      .display_id = kDisplayId,
+      .layers = std::span<const ResolvedLayer>(&layer, 1),
+  };
+  EXPECT_TRUE(TryDirectToDisplay(std::span<const RenderData>(&render_data, 1)));
+  display_collection_released.Wait();
+  commit_done.Wait();
+
+  // Releasing the image releases the display image and triggers the deferred GPU collection
+  // release.
+  EXPECT_CALL(*mock_display_coordinator_,
+              ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(fidl_image_id)), _))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image_metadata.identifier);
+
+  ExpectDisplayCleanup();
+}
+
+TEST_F(
+    DisplayCompositorTest,
+    ReleaseBufferCollection_ReleaseBufferImageFromBackgroundThreadPostsGpuCollectionReleaseToMainDispatcher) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image_metadata = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+
+  // Calling `ReleaseBufferImage()` from a background thread (where `async_get_default_dispatcher()`
+  // is not `main_dispatcher_`) releases the display collection under `lock_` and posts
+  // `renderer_->ReleaseBufferCollection()` to `main_dispatcher_`.
+  libsync::Completion display_collection_released;
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_collection_released](
+              fuchsia_hardware_display::wire::CoordinatorReleaseBufferCollectionRequest*,
+              MockDisplayCoordinator::ReleaseBufferCollectionCompleter::Sync&) {
+            display_collection_released.Signal();
+          }));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+
+  std::thread background_thread(
+      [compositor = display_compositor_, image_id = image_metadata.identifier]() {
+        compositor->ReleaseBufferImage(image_id);
+      });
+  background_thread.join();
+  display_collection_released.Wait();
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Running the main loop executes the posted `renderer_->ReleaseBufferCollection()` task on
+  // `main_dispatcher_`.
+  bool released_on_main_dispatcher = false;
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(testing::Invoke([this, &released_on_main_dispatcher](
+                                    allocation::GlobalBufferCollectionId, BufferCollectionUsage) {
+        released_on_main_dispatcher = (async_get_default_dispatcher() == dispatcher());
+      }));
+  RunLoopUntilIdle();
+  EXPECT_TRUE(released_on_main_dispatcher);
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest,
+       ReleaseBufferCollection_MultiplePendingImages_ReleasesOnlyWhenLastImageResolves) {
+  const uint64_t kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  const display::WireBufferCollectionId kDisplayBufferCollectionId =
+      display::ToDisplayFidlBufferCollectionId(kGlobalBufferCollectionId);
+  auto token_ref = ImportDisplaySupportedClientCollection(kGlobalBufferCollectionId);
+
+  const ImageMetadata image1 = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 256,
+  };
+  const ImageMetadata image2 = {
+      .collection_id = kGlobalBufferCollectionId,
       .identifier = allocation::GenerateUniqueImageId(),
       .vmo_index = 1,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target1);
-  AddSyntheticRenderTarget(kDisplayId, render_target2);
-
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).Times(2).WillRepeatedly(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target1, _, _))
-      .Times(1)
-      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
-                                   const Renderer::RenderArgs& render_args) {
-        ASSERT_NE(render_args.omitted_layer_counts, nullptr);
-        (*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
-            OmittedLayerReason::kGpuImportFailed)] += 2;
-      }));
-  EXPECT_CALL(*renderer_, Render(render_target2, _, _))
-      .Times(1)
-      .WillOnce(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
-                                   const Renderer::RenderArgs& render_args) {
-        ASSERT_NE(render_args.omitted_layer_counts, nullptr);
-        (*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
-            OmittedLayerReason::kGpuImportFailed)] += 3;
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  // `CoordinatorProxy` enforces a single display ID; two `RenderData` entries for `kDisplayId`
-  // drive two `PerformGpuComposition()` loop iterations against `render_target1` and
-  // `render_target2`, exercising `out_omitted_counts` summation across passes.
-  std::array<RenderData, 2> render_data_list = {{
-      {.display_id = kDisplayId, .layers = {}},
-      {.display_id = kDisplayId, .layers = {}},
-  }};
-  EXPECT_EQ(display_compositor_->RenderFrame(
-                1, zx::time_monotonic(1), render_data_list, {}, {}, {},
-                [](const scheduling::Timestamps&) {},
-                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-
-  const OmittedLayerTracker& tracker = display_compositor_->omitted_layer_tracker();
-  EXPECT_EQ(tracker.RecentFramesWithOmittedLayers(), 1u);
-  EXPECT_EQ(tracker.RecentOmittedLayers(OmittedLayerReason::kGpuImportFailed), 5u);
-  EXPECT_EQ(tracker.TotalOmittedLayers(OmittedLayerReason::kGpuImportFailed), 5u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, RenderFrame_ForceGpuCompositionReportsGpuForced) {
-  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0});
-
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  auto stub = StubClientImage::MakeDisplayReady();
-  ResolvedLayer layer = MakeImageLayer(stub.image.get());
-  RenderData render_data = {
-      .display_id = kDisplayId,
-      .layers = std::span<const ResolvedLayer>(&layer, 1),
-  };
-
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  EXPECT_EQ(display_compositor_->RenderFrame(
-                1, zx::time_monotonic(1), std::span<const RenderData>(&render_data, 1), {}, {}, {},
-                [](const scheduling::Timestamps&) {},
-                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_gpu_forced"), 1u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, RenderFrame_FrameCounterOverlayReportsGpuForced) {
-  RebuildCompositor(ImageImporterImpl::Config{.worker_pool_size = 0},
-                    DisplayCompositorConfig{.enable_frame_counter_overlay = true});
-
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  auto stub = StubClientImage::MakeDisplayReady();
-  ResolvedLayer layer = MakeImageLayer(stub.image.get());
-  RenderData render_data = {
-      .display_id = kDisplayId,
-      .layers = std::span<const ResolvedLayer>(&layer, 1),
-  };
-
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  EXPECT_EQ(display_compositor_->RenderFrame(1, zx::time_monotonic(1),
-                                             std::span<const RenderData>(&render_data, 1), {}, {},
-                                             {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  EXPECT_EQ(ReadImageImporterUintProperty("frames_gpu_forced"), 1u);
-
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest, RenderFrame_GpuPathReportsConfigStampAndVsyncInterval) {
-  RebuildCompositor(ImageImporterImpl::Config{
-      .never_shown_imports = NeverShownImports::kWhenFree,
-      .worker_pool_size = 0,
-  });
-
-  const display::DisplayId kDisplayId(1);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
-  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
-                           kMaxDisplayLayersCount);
-  AddDisplayWithExpectations(&display, kDisplayInfo);
-
-  const ImageMetadata render_target = {
-      .collection_id = allocation::GenerateUniqueBufferCollectionId(),
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
-      .width = kResolution.x,
-      .height = kResolution.y,
-  };
-  AddSyntheticRenderTarget(kDisplayId, render_target);
-
-  auto vsync_timing = std::make_shared<scheduling::VsyncTiming>();
-  for (int i = 0; i < 5; ++i) {
-    vsync_timing->AddVsyncInterval(zx::sec(10));
-  }
-  SetDisplayVsyncTiming(kDisplayId, vsync_timing);
-
-  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillOnce(Return(false));
-  EXPECT_CALL(*renderer_, Render(render_target, _, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _))
-      .Times(1)
-      .WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  // Pass `t0 - 1s` as `presentation_time` with a 10s `vsync_interval`, so the undisplayed-frame
-  // deferral deadline (`presentation_time + vsync_interval`) stays in the future only when
-  // `vsync_interval > 0` and the GPU path reports a valid `config_stamp`.
-  RenderData empty_render_data = {.display_id = kDisplayId, .layers = {}};
-  const zx::time_monotonic t0 = async::Now(dispatcher());
-  EXPECT_EQ(display_compositor_->RenderFrame(
-                1, t0 - zx::sec(1), std::span<const RenderData>(&empty_render_data, 1), {}, {}, {},
-                [](const scheduling::Timestamps&) {},
-                DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true}),
-            DisplayCompositor::RenderFrameResult::kGpuComposition);
-  image_importer_->OnCpuWorkDone();
-
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImageMetadata metadata = {
-      .collection_id = kCollectionId,
-      .identifier = allocation::GenerateUniqueImageId(),
-      .vmo_index = 0,
       .width = 128,
       .height = 256,
   };
-  EXPECT_CALL(*renderer_, CreateGpuImage(metadata, _, _))
-      .WillRepeatedly(
-          [](const ImageMetadata&, Renderer::GpuCollection&,
-             uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-            return fit::ok(std::make_unique<DummyGpuImage>());
-          });
-  auto deferred_image = ImportClientImageForTest(metadata);
-  PumpLoops();
-  EXPECT_EQ(deferred_image->display_state(), ImportState::kQueued);
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image1, BufferCollectionUsage::kClientImage)));
+  EXPECT_TRUE(RunPromise(
+      display_compositor_->ImportBufferImage(image2, BufferCollectionUsage::kClientImage)));
 
-  // Vsync at the stamp committed on the GPU path (`kConfigStamp1`) ends the deferral and
-  // dispatches the display import.
-  static constexpr display::WireConfigStamp kConfigStamp1(1);
-  ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kCollectionId),
-                                /*buffer_index=*/0, metadata.identifier.ToFidl());
-  SendOnVsyncEventAt(kConfigStamp1, t0);
-  PumpLoops();
-  EXPECT_EQ(deferred_image->display_state(), ImportState::kReady);
+  libsync::Completion display_collection_released;
+  EXPECT_CALL(
+      *mock_display_coordinator_,
+      ReleaseBufferCollection(MatchRequestField(ReleaseBufferCollection, buffer_collection_id,
+                                                Eq(kDisplayBufferCollectionId)),
+                              _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&display_collection_released](
+              fuchsia_hardware_display::wire::CoordinatorReleaseBufferCollectionRequest*,
+              MockDisplayCoordinator::ReleaseBufferCollectionCompleter::Sync&) {
+            display_collection_released.Signal();
+          }));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  display_compositor_->ReleaseBufferCollection(kGlobalBufferCollectionId,
+                                               BufferCollectionUsage::kClientImage);
+  EXPECT_FALSE(display_collection_released.signaled());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
 
-  ClearSyntheticRenderTargets(kDisplayId);
-  ExpectDisplayCleanup();
+  // Realize `image1` on the GPU: `image2` still has a pending GPU import, so the GPU collection is
+  // not released yet.
+  ResolvedLayer layer1 = MakeImageLayer(image1);
+  EXPECT_CALL(*renderer_, ImportBufferImage(image1, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  display_compositor_->EnsureGpuImagesImported(std::span<const ResolvedLayer>(&layer1, 1));
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Release `image1`: `image2` still has both display and GPU imports pending, so neither
+  // collection release fires yet.
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _)).Times(0);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image1.identifier)).Times(1).WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image1.identifier);
+  EXPECT_FALSE(display_collection_released.signaled());
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  // Release `image2`: now the last pending display and GPU imports resolve and both collections are
+  // released.
+  EXPECT_CALL(*renderer_, ReleaseBufferCollection(kGlobalBufferCollectionId, _))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image2.identifier);
+  display_collection_released.Wait();
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
 }
 
-TEST_F(DisplayCompositorTest, RenderFrame_DirectToDisplayReportsConfigStampAndVsyncInterval) {
-  RebuildCompositor(ImageImporterImpl::Config{
-      .never_shown_imports = NeverShownImports::kWhenFree,
-      .worker_pool_size = 0,
-  });
+TEST_F(DisplayCompositorTest, ClientImageUsageInspectCounts) {
+  const auto kGlobalBufferCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  SetDisplaySupported(kGlobalBufferCollectionId, true);
 
   const display::DisplayId kDisplayId(1);
   const glm::uvec2 kResolution(1024, 768);
   const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
   display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
                            kMaxDisplayLayersCount);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
   AddDisplayWithExpectations(&display, kDisplayInfo);
 
-  auto vsync_timing = std::make_shared<scheduling::VsyncTiming>();
-  for (int i = 0; i < 5; ++i) {
-    vsync_timing->AddVsyncInterval(zx::sec(10));
-  }
-  SetDisplayVsyncTiming(kDisplayId, vsync_timing);
-
-  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
-  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
-      .Times(1)
-      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
-        completer.Reply(display::WireConfigResult::kOk);
-      }));
-  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
-
-  // Pass `t0 - 1s` as `presentation_time` with a 10s `vsync_interval` so `OnFrameCommitted()`
-  // starts undisplayed-frame deferral only when D2D populates `config_stamp`,
-  // `target_presentation_time`, and `vsync_interval`.
-  RenderData empty_render_data = {.display_id = kDisplayId, .layers = {}};
-  const zx::time_monotonic t0 = async::Now(dispatcher());
-  EXPECT_EQ(display_compositor_->RenderFrame(1, t0 - zx::sec(1),
-                                             std::span<const RenderData>(&empty_render_data, 1), {},
-                                             {}, {}, [](const scheduling::Timestamps&) {}),
-            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
-  image_importer_->OnCpuWorkDone();
-
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
-  ImageMetadata metadata = {
-      .collection_id = kCollectionId,
+  const ImageMetadata kRenderTargetMetadata = {
+      .collection_id = kGlobalBufferCollectionId,
       .identifier = allocation::GenerateUniqueImageId(),
       .vmo_index = 0,
-      .width = 128,
-      .height = 256,
+      .width = kResolution.x,
+      .height = kResolution.y,
   };
-  EXPECT_CALL(*renderer_, CreateGpuImage(metadata, _, _))
+  AddSyntheticRenderTarget(kDisplayId, kRenderTargetMetadata);
+
+  // Importing and releasing a `kRenderTarget` image must not be counted as a client image.
+  EXPECT_CALL(*mock_display_coordinator_, ImportImage(_, _))
       .WillRepeatedly(
-          [](const ImageMetadata&, Renderer::GpuCollection&,
-             uint64_t) -> fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> {
-            return fit::ok(std::make_unique<DummyGpuImage>());
-          });
-  auto deferred_image = ImportClientImageForTest(metadata);
-  PumpLoops();
-  EXPECT_EQ(deferred_image->display_state(), ImportState::kQueued);
-
-  // Vsync at the stamp committed on the D2D path (`kConfigStamp1`) ends the deferral and
-  // dispatches the display import.
-  static constexpr display::WireConfigStamp kConfigStamp1(1);
-  ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kCollectionId),
-                                /*buffer_index=*/0, metadata.identifier.ToFidl());
-  SendOnVsyncEventAt(kConfigStamp1, t0);
-  PumpLoops();
-  EXPECT_EQ(deferred_image->display_state(), ImportState::kReady);
-
-  ExpectDisplayCleanup();
-}
-
-TEST_F(DisplayCompositorTest,
-       TryDirectToDisplay_SecondDisplayExceedsLayerLimitSkipsStagingFirstDisplay) {
-  const display::DisplayId kDisplayId1(1);
-  const display::DisplayId kDisplayId2(2);
-  const glm::uvec2 kResolution(1024, 768);
-  const DisplayInfo kDisplayInfo1 = {kResolution, {kPixelFormat}, /*max_layer_count=*/2};
-  const DisplayInfo kDisplayInfo2 = {kResolution, {kPixelFormat}, /*max_layer_count=*/1};
-  display::Display display1({kDisplayId1.ToFidl()}, kResolution.x, kResolution.y,
-                            /*max_layer_count=*/2);
-  display::Display display2({kDisplayId2.ToFidl()}, kResolution.x, kResolution.y,
-                            /*max_layer_count=*/1);
-
-  uint64_t next_layer = 1;
-  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
-      .Times(5)  // (2 + 1) + (1 + 1)
-      .WillRepeatedly(testing::Invoke(
-          [&next_layer](
-              fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView req,
-              MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
-            EXPECT_EQ(req->layer_id.value, next_layer++);
+          testing::Invoke([](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*,
+                             MockDisplayCoordinator::ImportImageCompleter::Sync& completer) {
             completer.Reply(fit::ok());
           }));
-  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_)).Times(2);
-  display_compositor_->AddDisplay(&display1, kDisplayInfo1, /*num_vmos=*/0,
-                                  /*out_buffer_collection=*/nullptr);
-  display_compositor_->AddDisplay(&display2, kDisplayInfo2, /*num_vmos=*/0,
-                                  /*out_buffer_collection=*/nullptr);
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).WillRepeatedly(ReturnPromise(fpromise::ok()));
 
-  auto stub1 = StubClientImage::MakeDisplayReady();
-  auto stub2 = StubClientImage::MakeDisplayReady();
-  auto stub3 = StubClientImage::MakeDisplayReady();
+  const ImageMetadata render_target_image = {
+      .collection_id = kGlobalBufferCollectionId,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = 128,
+      .height = 128,
+  };
+  ASSERT_TRUE(RunPromise(display_compositor_->ImportBufferImage(
+      render_target_image, BufferCollectionUsage::kRenderTarget)));
 
-  std::array display1_layers = {MakeImageLayer(stub1.image.get())};
-  std::array display2_layers = {MakeImageLayer(stub2.image.get()),
-                                MakeImageLayer(stub3.image.get())};
-  std::array<RenderData, 2> render_data_list = {{
-      {.display_id = kDisplayId1, .layers = display1_layers},
-      {.display_id = kDisplayId2, .layers = display2_layers},
-  }};
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{}));
 
-  // Display 2 exceeds its 1-layer hardware limit, so the capacity pre-pass must reject before
-  // staging layers on display 1.
-  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(0);
-  EXPECT_FALSE(TryDirectToDisplay(render_data_list));
-
-  for (uint64_t i = 1; i < next_layer; ++i) {
+  auto expect_display_release_image = [&](const ImageMetadata& image,
+                                          libsync::Completion& released) {
     EXPECT_CALL(
         *mock_display_coordinator_,
-        DestroyLayer(
-            MatchRequestField(DestroyLayer, layer_id, Eq(display::WireLayerId{.value = i})), _))
+        ReleaseImage(MatchRequestField(ReleaseImage, image_id, Eq(image.identifier.ToFidl())), _))
         .Times(1)
-        .WillOnce(Return());
+        .WillOnce(testing::Invoke(
+            [&released](fuchsia_hardware_display::wire::CoordinatorReleaseImageRequest*,
+                        MockDisplayCoordinator::ReleaseImageCompleter::Sync&) {
+              released.Signal();
+            }));
+  };
+
+  libsync::Completion render_target_released;
+  expect_display_release_image(render_target_image, render_target_released);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(render_target_image.identifier))
+      .Times(1)
+      .WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(render_target_image.identifier);
+  render_target_released.Wait();
+  testing::Mock::VerifyAndClearExpectations(renderer_.get());
+
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{}));
+
+  EXPECT_CALL(*renderer_, ImportBufferImage(_, _)).WillRepeatedly(ReturnPromise(fpromise::ok()));
+
+  auto make_client_image = [&](allocation::GlobalBufferCollectionId collection_id) {
+    ImageMetadata metadata = {
+        .collection_id = collection_id,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = 0,
+        .width = 128,
+        .height = 256,
+    };
+    EXPECT_TRUE(RunPromise(
+        display_compositor_->ImportBufferImage(metadata, BufferCollectionUsage::kClientImage)));
+    return metadata;
+  };
+
+  // Import 4 display-supported client images:
+  // - image1: D2D only
+  // - image2: D2D first, then GPU (becomes Both direct to display and GPU)
+  // - image3: GPU first, then D2D (becomes Both direct to display and GPU)
+  // - image4: Unused
+  const ImageMetadata image1 = make_client_image(kGlobalBufferCollectionId);
+  const ImageMetadata image2 = make_client_image(kGlobalBufferCollectionId);
+  const ImageMetadata image3 = make_client_image(kGlobalBufferCollectionId);
+  const ImageMetadata image4 = make_client_image(kGlobalBufferCollectionId);
+
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                              .total_imported = 4u,
+                                              .active = 4u,
+                                              .direct_to_display_only = 0u,
+                                              .gpu_composition_total = 0u,
+                                              .gpu_composition_only = 0u,
+                                              .both_d2d_and_gpu = 0u,
+                                              .unused = 4u,
+                                          }));
+
+  // Import a client image on a non-display-supported collection (`!IsDisplaySupported()`), which is
+  // imported eagerly to the GPU renderer and counted in the GPU-only bucket.
+  const auto kGpuOnlyCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  SetDisplaySupported(kGpuOnlyCollectionId, false);
+  const ImageMetadata image5 = make_client_image(kGpuOnlyCollectionId);
+
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                              .total_imported = 5u,
+                                              .active = 5u,
+                                              .direct_to_display_only = 0u,
+                                              .gpu_composition_total = 1u,
+                                              .gpu_composition_only = 1u,
+                                              .both_d2d_and_gpu = 0u,
+                                              .unused = 4u,
+                                          }));
+
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryConfig(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryPosition(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerPrimaryAlpha(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerImage2(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).WillRepeatedly(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .WillRepeatedly(
+          testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+            completer.Reply(display::WireConfigResult::kOk);
+          }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).WillRepeatedly(Return());
+
+  // Frame 1: Direct-to-display with image1 and image2.
+  {
+    std::array layers = {MakeImageLayer(image1), MakeImageLayer(image2)};
+    RenderData render_data = {.display_id = kDisplayId, .layers = layers};
+    auto result = display_compositor_->RenderFrame(1, zx::time_monotonic(1),
+                                                   std::span<const RenderData>(&render_data, 1), {},
+                                                   {}, {}, [](const scheduling::Timestamps&) {});
+    EXPECT_EQ(result, DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+
+    EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                                .total_imported = 5u,
+                                                .active = 5u,
+                                                .direct_to_display_only = 2u,
+                                                .gpu_composition_total = 1u,
+                                                .gpu_composition_only = 1u,
+                                                .both_d2d_and_gpu = 0u,
+                                                .unused = 2u,
+                                            }));
   }
-  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+
+  // Frame 2: GPU composition with image2 and image3.
+  EXPECT_CALL(*renderer_, RequiresRenderInProtected(_)).WillRepeatedly(Return(false));
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .WillRepeatedly(testing::Invoke([](const ImageMetadata&, std::span<const ResolvedLayer>,
+                                         const Renderer::RenderArgs& render_args) {
+        for (const auto& fence : render_args.release_fences) {
+          fence.signal(0, ZX_EVENT_SIGNALED);
+        }
+      }));
+  {
+    std::array layers = {MakeImageLayer(image2), MakeImageLayer(image3)};
+    RenderData render_data = {.display_id = kDisplayId, .layers = layers};
+    auto result = display_compositor_->RenderFrame(
+        2, zx::time_monotonic(2), std::span<const RenderData>(&render_data, 1), {}, {}, {},
+        [](const scheduling::Timestamps&) {},
+        DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true});
+    EXPECT_EQ(result, DisplayCompositor::RenderFrameResult::kGpuComposition);
+
+    EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                                .total_imported = 5u,
+                                                .active = 5u,
+                                                .direct_to_display_only = 1u,
+                                                .gpu_composition_total = 3u,
+                                                .gpu_composition_only = 2u,
+                                                .both_d2d_and_gpu = 1u,
+                                                .unused = 1u,
+                                            }));
+  }
+
+  // Frame 3: Direct-to-display with image1 (already D2D-only -> idempotent) and image3
+  // (previously GPU-only -> now Both direct to display and GPU).
+  {
+    std::array layers = {MakeImageLayer(image1), MakeImageLayer(image3)};
+    RenderData render_data = {.display_id = kDisplayId, .layers = layers};
+    auto result = display_compositor_->RenderFrame(3, zx::time_monotonic(3),
+                                                   std::span<const RenderData>(&render_data, 1), {},
+                                                   {}, {}, [](const scheduling::Timestamps&) {});
+    EXPECT_EQ(result, DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+
+    EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                                .total_imported = 5u,
+                                                .active = 5u,
+                                                .direct_to_display_only = 1u,
+                                                .gpu_composition_total = 3u,
+                                                .gpu_composition_only = 1u,
+                                                .both_d2d_and_gpu = 2u,
+                                                .unused = 1u,
+                                            }));
+  }
+
+  // Release image1 (D2D-only) first, then image4 (Unused), image5 (GPU-only), and image2 (Both)
+  // one by one, verifying after each release that `Active` decrements by 1 and all four lifetime
+  // bucket counts remain intact.
+  libsync::Completion image1_released;
+  expect_display_release_image(image1, image1_released);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(_)).Times(0);
+  display_compositor_->ReleaseBufferImage(image1.identifier);
+  image1_released.Wait();
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                              .total_imported = 5u,
+                                              .active = 4u,
+                                              .direct_to_display_only = 1u,
+                                              .gpu_composition_total = 3u,
+                                              .gpu_composition_only = 1u,
+                                              .both_d2d_and_gpu = 2u,
+                                              .unused = 1u,
+                                          }));
+
+  display_compositor_->ReleaseBufferImage(image4.identifier);
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                              .total_imported = 5u,
+                                              .active = 3u,
+                                              .direct_to_display_only = 1u,
+                                              .gpu_composition_total = 3u,
+                                              .gpu_composition_only = 1u,
+                                              .both_d2d_and_gpu = 2u,
+                                              .unused = 1u,
+                                          }));
+
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image5.identifier)).Times(1).WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image5.identifier);
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                              .total_imported = 5u,
+                                              .active = 2u,
+                                              .direct_to_display_only = 1u,
+                                              .gpu_composition_total = 3u,
+                                              .gpu_composition_only = 1u,
+                                              .both_d2d_and_gpu = 2u,
+                                              .unused = 1u,
+                                          }));
+
+  libsync::Completion image2_released;
+  expect_display_release_image(image2, image2_released);
+  EXPECT_CALL(*renderer_, ReleaseBufferImage(image2.identifier)).Times(1).WillOnce(Return());
+  display_compositor_->ReleaseBufferImage(image2.identifier);
+  image2_released.Wait();
+  EXPECT_EQ(ReadClientImageUsageCounts(), (ClientImageUsageCounts{
+                                              .total_imported = 5u,
+                                              .active = 1u,
+                                              .direct_to_display_only = 1u,
+                                              .gpu_composition_total = 3u,
+                                              .gpu_composition_only = 1u,
+                                              .both_d2d_and_gpu = 2u,
+                                              .unused = 1u,
+                                          }));
+
+  ClearSyntheticRenderTargets(kDisplayId);
+  ExpectDisplayCleanup();
 }
 
 }  // namespace flatland::test

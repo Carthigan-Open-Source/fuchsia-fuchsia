@@ -128,21 +128,10 @@ class Engine {
   view_tree::GeneratedSubtreeSnapshot GenerateViewTreeSnapshot(
       const TransformHandle& root_transform);
 
-  // Checks whether any unculled, non-released layer exists on the display without realizing GPU
-  // imports or invoking `DisplayCompositor::PrepareLayersForGpuComposition()`. Main thread only;
-  // every `ResolvedLayer::ImageContent::image` in the resolved layers must be non-null.
-  bool HasRenderables(const FlatlandDisplay& display);
-
-  // Returns all renderables reachable from the display's root transform, dropping any layers
-  // whose client images were released via `ReleaseImageImmediately()` and ensuring GPU imports
-  // are terminal on the rest via `DisplayCompositor::PrepareLayersForGpuComposition()`. Main
-  // thread only; every `ResolvedLayer::ImageContent::image` in the resolved layers must be
-  // non-null.
-  //
-  // The borrowed `ImportedImage*` pointers inside the returned layers stay valid only until the
-  // caller yields the main loop: the global `UberStructSystem` holds the images, and their
-  // cleanup is posted to main.
-  Renderables PrepareRenderablesForGpuComposition(const FlatlandDisplay& display);
+  // Returns all renderables reachable from the display's root transform. As a side effect, runs
+  // any pending lazy GPU imports for image layers in the returned renderables via
+  // `DisplayCompositor::EnsureGpuImagesImported()`.
+  Renderables GetRenderables(const FlatlandDisplay& display);
 
   static constexpr uint32_t kNumDisplayFramebuffers = 2;
   void AddDisplay(display::Display& display, uint32_t num_vmos = kNumDisplayFramebuffers);
@@ -150,9 +139,6 @@ class Engine {
   const SceneState& scene_state_for_test() const { return scene_state_; }
 
  private:
-  // Resolves the global scene graph reachable from `display` and culls occluded layers.
-  Renderables ResolveAndCullLayers(const FlatlandDisplay& display);
-
   // Initialize all inspect::Nodes, so that the Engine state can be observed.
   void InitializeInspectObjects();
 

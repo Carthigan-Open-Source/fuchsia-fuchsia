@@ -10,22 +10,6 @@ group("tests") {
   public_deps = [ ":unittests" ]
 }
 
-source_set("client_image_test_util") {
-  testonly = true
-  public = [ "client_image_test_util.h" ]
-  public_deps = [
-    "//sdk/lib/async",
-    "//sdk/lib/fit",
-    "//src/ui/scenic/lib/allocation",
-    "//src/ui/scenic/lib/flatland/image_import",
-    "//src/ui/scenic/lib/flatland/image_import:impl",
-    "//src/ui/scenic/lib/utils",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/inspect",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
 cc_test_executable("unittests") {
   output_name = "flatland_engine_unittests"
   testonly = true
@@ -40,17 +24,11 @@ cc_test_executable("unittests") {
   deps = [
     "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
     "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp_testing",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
     "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
-    "//sdk/lib/async-loop:async-loop-default",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",
     "//src/ui/scenic/lib/display/tests:mocks",
     "//src/ui/scenic/lib/flatland/engine",
-    "//src/ui/scenic/lib/flatland/image_import",
-    "//src/ui/scenic/lib/flatland/image_import:impl",
-    "//src/ui/scenic/lib/flatland/image_import:impl_testing",
-    "//src/ui/scenic/lib/flatland/image_import:testing",
     "//src/ui/scenic/lib/scheduling:frame_scheduler",
     "//src/ui/scenic/lib/utils",
     "//src/ui/scenic/tests:promise",

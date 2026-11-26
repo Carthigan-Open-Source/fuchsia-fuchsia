@@ -129,7 +129,8 @@ class alignas(64) ImageImporterImpl final : public ImageImporter,
 
   // `allocation::BufferCollectionImporter` (main thread only, `kClientImage`
   // collections). `ImageImporterImpl` is registered as a `BufferCollectionImporter` only
-  // with `allocation::Allocator`. Only collection registration and release go through
+  // with `allocation::Allocator` (never in `Flatland`'s `BufferCollectionImporter` list,
+  // which receives it as `ImageImporter`). Only collection registration and release go through
   // `BufferCollectionImporter`; `ImportBufferImage()` and
   // `ReleaseBufferImage()` abort because client images use `ImageImporter`.
   fpromise::promise<> ImportBufferCollection(

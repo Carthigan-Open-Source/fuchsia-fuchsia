@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/flatland/global_matrix_data.h"
 #include "src/ui/scenic/lib/flatland/global_topology_data.h"
@@ -99,8 +100,8 @@ inline std::vector<ResolvedLayerStack> ComputeGlobalResolvedLayerStacks(
 //
 // The `std::pmr::vector` overload is used by the per-frame render hot path over a stack arena (the
 // caller pre-reserves `output` to avoid geometric-growth waste in a `PmrStackArena`);
-// the `std::vector` overload is retained for non-hot-path callers (e.g.
-// `Engine::PrepareRenderablesForGpuComposition()`, Inspect scene dumps, and unit tests).
+// the `std::vector` overload is retained for non-hot-path callers (e.g. `Engine::GetRenderables()`,
+// Inspect scene dumps, and unit tests).
 void ComputeGlobalResolvedLayers(std::pmr::vector<ResolvedLayer>& output,
                                  std::span<const ResolvedLayerStack> layer_stacks,
                                  const UberStruct::InstanceMap& snapshot);
@@ -142,8 +143,7 @@ inline std::vector<ResolvedLayer> ComputeGlobalResolvedLayers(
 // no size (width is zero, or height is zero).
 //
 // The `std::pmr::vector` overload is used by the per-frame render hot path; the `std::vector`
-// overload is retained for non-hot-path callers (e.g.
-// `Engine::PrepareRenderablesForGpuComposition()` and unit tests).
+// overload is retained for non-hot-path callers (e.g. `Engine::GetRenderables()` and unit tests).
 void CullLayersInPlace(std::pmr::vector<ResolvedLayer>* layers_in_out, uint64_t display_width,
                        uint64_t display_height);
 void CullLayersInPlace(std::vector<ResolvedLayer>* layers_in_out, uint64_t display_width,

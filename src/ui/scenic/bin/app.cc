@@ -249,11 +249,10 @@ App::App(async_dispatcher_t* flatland_dispatcher, async_dispatcher_t* input_disp
             return flatland_compositor_->SetMinimumRgb(minimum_rgb);
           })),
       input_manager_(input_dispatcher_),
-      health_inspector_(
-          display_manager_, display_power_manager_, root_node,
-          [this]() -> const flatland::OmittedLayerTracker* {
-            return flatland_compositor_ ? &flatland_compositor_->omitted_layer_tracker() : nullptr;
-          }) {
+      // TODO(https://fxbug.dev/580156981): Pass `DisplayCompositor`'s `OmittedLayerTracker` once
+      // exposed.
+      health_inspector_(display_manager_, display_power_manager_, root_node,
+                        /*get_omitted_layer_tracker=*/{}) {
   LogConfig(config_values_, image_importer_config_);
   pkg_dir_.Bind(std::move(pkg_dir));
   fpromise::bridge<escher::EscherUniquePtr> escher_bridge;
@@ -342,8 +341,9 @@ App::App(async_dispatcher_t* flatland_dispatcher, async_dispatcher_t* input_disp
         FX_CHECK(client_channels.is_ok()) << "Failed to get display coordinator:"
                                           << zx_status_get_string(client_channels.error());
         auto [coordinator_client, listener_server] = std::move(client_channels.value());
-        display_manager_->BindDefaultDisplayCoordinator(
-            reply_loop_.dispatcher(), std::move(coordinator_client), std::move(listener_server));
+        display_manager_->BindDefaultDisplayCoordinator(async_get_default_dispatcher(),
+                                                        std::move(coordinator_client),
+                                                        std::move(listener_server));
       }));
 
   // Schedule a task to finish initialization once all promises have been completed.
@@ -392,11 +392,7 @@ void App::InitializeServices(escher::EscherUniquePtr escher,
   InitializeInput();
 }
 
-App::~App() {
-  if (image_importer_) {
-    image_importer_->StopOnMain();
-  }
-}
+App::~App() {}
 
 void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
   TRACE_DURATION("gfx", "App::InitializeGraphics");
@@ -461,12 +457,7 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
   // Disabling this line allows any shaders that weren't warmed up to be lazily created later.
   // flatland_renderer->set_disable_lazy_pipeline_creation(true);
 
-  image_importer_ = flatland::ImageImporterImpl::New(
-      image_importer_config_, flatland_dispatcher_, display_manager_->coordinator_proxy(),
-      reply_loop_, flatland_renderer, [this] { return frame_scheduler_.next_wakeup(); },
-      inspect_node_.CreateChild("image_import"), config_values_.image_import_policy());
-
-  // Flatland compositor is needed by the engine, screenshot, and screen capture.
+  // Flatland compositor must be made first; it is needed by the manager and the engine.
   {
     TRACE_DURATION("gfx", "App::InitializeServices[flatland_display_compositor]");
 
@@ -475,23 +466,27 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
         utils::CreateSysmemAllocatorClientWithSvc(app_context_->svc().get(),
                                                   async_get_default_dispatcher(),
                                                   "flatland::DisplayCompositor"),
-        image_importer_,
         flatland::DisplayCompositorConfig{
+            .enable_direct_to_display = config_values_.display_composition(),
             .tint_gpu_fallback_images =
                 (config_values_.visual_debugging_level() >= VISUAL_DEBUGGING_LEVEL_INFO),
             .enable_frame_counter_overlay =
                 config_values_.enable_frame_counter_overlay() ||
                 (config_values_.visual_debugging_level() >= VISUAL_DEBUGGING_LEVEL_INFO_PLUS),
-        });
+        },
+        inspect_node_.CreateChild("DisplayCompositor"));
   }
 
-  // Flatland manager depends on `image_importer_`, and is required by the engine.
+  // Flatland manager depends on compositor, and is required by engine.
   {
     TRACE_DURATION("gfx", "App::InitializeServices[flatland_manager]");
 
+    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> importers{
+        flatland_compositor_};
+
     flatland_manager_ = std::make_shared<flatland::FlatlandManager>(
         async_get_default_dispatcher(), flatland_presenter_, uber_struct_system_, link_system_,
-        display, image_importer_,
+        display, std::move(importers),
         /*register_view_focuser*/
         [this](fidl::ServerEnd<fuchsia_ui_views::Focuser> focuser, zx_koid_t view_ref_koid) {
           input_manager_.AsyncCall(&input::InputManager::RegisterViewFocuser, std::move(focuser),
@@ -562,13 +557,13 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
                                                     "ScreenCaptureBufferCollectionImporter"),
           flatland_renderer);
 
-  // Allocator service registers client buffer collections through `image_importer_`.
+  // Allocator service needs Flatland `DisplayCompositor` to act as a `BufferCollectionImporter`.
   {
     std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> screen_capture_importers;
     screen_capture_importers.push_back(screen_capture_buffer_collection_importer);
 
     std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> default_importers;
-    default_importers.push_back(image_importer_);
+    default_importers.push_back(flatland_compositor_);
 
     allocator_ = std::make_shared<allocation::Allocator>(
         async_get_default_dispatcher(), app_context_.get(), default_importers,
@@ -638,7 +633,7 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
             return flatland::Renderables();
           }
 
-          return flatland_engine_->PrepareRenderablesForGpuComposition(*display);
+          return flatland_engine_->GetRenderables(*display);
         });
 
     zx::result<> add_screen_capture2_protocol_result = zx::make_result(
@@ -672,7 +667,7 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
             return flatland::Renderables();
           }
 
-          return flatland_engine_->PrepareRenderablesForGpuComposition(*display);
+          return flatland_engine_->GetRenderables(*display);
         },
         std::move(screen_capture_importers), display_info_delegate_->GetDisplayDimensions(),
         GetDisplayRotation(config_values_));
@@ -708,7 +703,7 @@ void App::InitializeGraphics(std::shared_ptr<display::Display> display) {
           // real frame by a vsync period.
           if (status == ZX_OK && was_dark && !flatland_compositor_->IsDisplayDark(display_id)) {
             if (auto primary_display = flatland_manager_->GetPrimaryFlatlandDisplayForRendering();
-                primary_display && flatland_engine_->HasRenderables(*primary_display)) {
+                primary_display && !flatland_engine_->GetRenderables(*primary_display).empty()) {
               frame_scheduler_.ForceRenderFrame();
             }
           }
@@ -860,7 +855,6 @@ void App::InitializeHeartbeat(display::Display& display) {
           // generated whenever the link topology changes.
           flatland_engine_->UpdateLinkWatchersAfterViewTreePublished();
         }
-        image_importer_->OnCpuWorkDone();
 
         async::PostTask(async_get_default_dispatcher(), [this] {
           flatland_manager_->SendHintsToStartRendering();

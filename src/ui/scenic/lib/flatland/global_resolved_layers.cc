@@ -205,12 +205,6 @@ void CullLayersInPlaceImpl(VectorType* layers_in_out, uint64_t display_width,
   TRACE_DURATION("gfx", "CullLayersInPlace");
   FX_DCHECK(layers_in_out);
   auto is_occluder = [display_width, display_height](const ResolvedLayer& layer) -> bool {
-    if (const auto* img = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
-      if (img->image &&
-          (img->image->released() || img->image->gpu_state() == ImportState::kFailed)) {
-        return false;
-      }
-    }
     // Only cull if the rect is opaque.
     auto is_opaque = layer.blend_mode == BlendMode::kReplace();
 
@@ -283,8 +277,7 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
     auto process_image_layer = [&entry, &output, flatland_version = uber_struct->flatland_version](
                                    const UberStructLayer& layer) {
       const auto& image = std::get<UberStructLayer::ImageModeProperties>(layer.content);
-      if (image.image_id == allocation::kInvalidImageId ||
-          (image.image && image.image->released())) {
+      if (image.image_id == allocation::kInvalidImageId) {
         return;
       }
 
@@ -309,7 +302,6 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
                   .image_id = image.image_id,
                   .width = image.image_width,
                   .height = image.image_height,
-                  .image = image.image.get(),
               },
           .topology_index = entry.topology_index,
       });

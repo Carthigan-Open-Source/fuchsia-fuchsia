@@ -16,9 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include "src/ui/scenic/lib/allocation/mock_buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/tests/logging_event_loop.h"
 #include "src/ui/scenic/lib/flatland/tests/mock_flatland_presenter.h"
-#include "src/ui/scenic/lib/flatland/tests/mock_image_importer.h"
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
 #include "src/ui/scenic/lib/scheduling/id.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
@@ -172,13 +172,12 @@ class FlatlandManagerTest : public LoggingEventLoop, public ::testing::Test {
     constexpr uint32_t kDisplayWidth = 640;
     constexpr uint32_t kDisplayHeight = 480;
     constexpr uint32_t kMaxDisplayLayersCount = 2;
-    auto image_importer =
-        std::make_shared<::testing::NiceMock<flatland::MockImageImporter>>(dispatcher());
+    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> importers;
     manager_ = std::make_unique<FlatlandManager>(
         dispatcher(), mock_flatland_presenter_, uber_struct_system_, link_system_,
         std::make_shared<display::Display>(kDisplayId, kDisplayWidth, kDisplayHeight,
                                            kMaxDisplayLayersCount),
-        std::move(image_importer),
+        importers,
         /*register_view_focuser*/ [this](auto...) { view_focuser_registered_ = true; },
         /*register_view_ref_focused*/ [this](auto...) { view_ref_focused_registered_ = true; },
         /*register_touch_source*/ [this](auto...) { touch_source_registered_ = true; },

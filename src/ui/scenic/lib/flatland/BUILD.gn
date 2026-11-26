@@ -54,7 +54,6 @@ source_set("flatland") {
     "//src/ui/lib/escher",
     "//src/ui/scenic/lib/display",
     "//src/ui/scenic/lib/flatland/buffers",
-    "//src/ui/scenic/lib/flatland/image_import",
     "//src/ui/scenic/lib/types",
     "//src/ui/scenic/lib/utils",
     "//src/ui/scenic/lib/view_tree:view_tree_snapshot",

@@ -39,11 +39,9 @@
 #include "src/ui/scenic/lib/flatland/global_topology_data.h"
 #include "src/ui/scenic/lib/flatland/tests/logging_event_loop.h"
 #include "src/ui/scenic/lib/flatland/tests/mock_flatland_presenter.h"
-#include "src/ui/scenic/lib/flatland/tests/mock_image_importer.h"
 #include "src/ui/scenic/lib/flatland/uber_struct_system.h"
 #include "src/ui/scenic/lib/scenic/util/error_reporter.h"
 #include "src/ui/scenic/lib/scheduling/id.h"
-#include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/dispatcher_holder.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/tests/utils/promise.h"
@@ -191,8 +189,7 @@ class TestErrorReporter : public scenic_impl::ErrorReporter {
 class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
  public:
   FlatlandTest()
-      : dispatcher_setter_(dispatcher(), dispatcher()),
-        uber_struct_system_(std::make_shared<UberStructSystem>()),
+      : uber_struct_system_(std::make_shared<UberStructSystem>()),
         link_system_(std::make_shared<LinkSystem>(uber_struct_system_->GetNextInstanceId())) {}
 
   void SetUp() override {
@@ -246,7 +243,6 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     mock_buffer_collection_importer_ = new allocation::MockBufferCollectionImporter();
     buffer_collection_importer_ =
         std::shared_ptr<allocation::BufferCollectionImporter>(mock_buffer_collection_importer_);
-    mock_image_importer_ = std::make_shared<::testing::NiceMock<MockImageImporter>>(dispatcher());
 
     // Capture uninteresting cleanup calls from Allocator dtor.
     EXPECT_CALL(*mock_buffer_collection_importer_,
@@ -266,7 +262,6 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     EXPECT_TRUE(link_topologies.empty());
 
     buffer_collection_importer_.reset();
-    mock_image_importer_.reset();
     flatland_presenter_.reset();
     flatlands_.clear();
     flatland_displays_.clear();
@@ -284,6 +279,8 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
   virtual std::shared_ptr<Flatland> CreateFlatland(
       const FlatlandConfig& config = FlatlandConfig{}) {
     auto session_id = scheduling::GetNextSessionId();
+    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> importers;
+    importers.push_back(buffer_collection_importer_);
 
     auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
 
@@ -292,8 +289,8 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
         session_id,
         /*destroy_instance_functon=*/[this, session_id]() { flatland_errors_.erase(session_id); },
         flatland_presenter_, link_system_, uber_struct_system_->AllocateQueueForSession(session_id),
-        mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
-        [](auto...) {}, [](auto...) {}, std::move(config));
+        importers, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+        [](auto...) {}, std::move(config));
 
     // Wait for server channel to be bound; see `Flatland::Bind()`.
     RunLoopUntilIdle();
@@ -321,15 +318,13 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
       auto session_id = scheduling::GetNextSessionId();
       auto flatland_endpoints = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
 
-      image_importer_ =
-          std::make_shared<::testing::NiceMock<MockImageImporter>>(server_loop_.dispatcher());
       server_ = Flatland::New(
           std::make_shared<utils::UnownedDispatcherHolder>(server_loop_.dispatcher()),
           std::move(flatland_endpoints.server), session_id,
           /*destroy_instance_function=*/[]() {}, std::move(presenter), std::move(link_system),
-          uber_struct_system->AllocateQueueForSession(session_id), image_importer_, [](auto...) {},
-          [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
-          FlatlandConfig{});
+          uber_struct_system->AllocateQueueForSession(session_id),
+          /*buffer_collection_importers=*/{}, [](auto...) {}, [](auto...) {}, [](auto...) {},
+          [](auto...) {}, [](auto...) {}, [](auto...) {}, FlatlandConfig{});
 
       libsync::Completion completion;
       async::PostTask(client_loop_.dispatcher(), [&, dispatcher = client_loop_.dispatcher()]() {
@@ -381,7 +376,6 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
 
     async::Loop server_loop_;
     async::Loop client_loop_;
-    std::shared_ptr<ImageImporter> image_importer_;
     std::shared_ptr<Flatland> server_;
     std::shared_ptr<ClientType> client_;
   };
@@ -732,9 +726,10 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     FX_DCHECK(properties.size()->height());
 
     allocation::GlobalImageId global_image_id;
-    EXPECT_CALL(*mock_image_importer_, ImportImageMock(::testing::_, ::testing::_))
-        .WillOnce(::testing::Invoke(
-            [&global_image_id](const allocation::ImageMetadata& metadata, ImageReadinessPolicy) {
+    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(::testing::_, ::testing::_))
+        .WillOnce(
+            ::testing::Invoke([&global_image_id](const allocation::ImageMetadata& metadata,
+                                                 allocation::BufferCollectionUsage usage_type) {
               global_image_id = metadata.identifier;
               return fpromise::make_ok_promise();
             }));
@@ -764,7 +759,6 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
   }
 
  protected:
-  utils::ScopedThreadDispatcherSetter dispatcher_setter_;
   sys::testing::ComponentContextProvider context_provider_;
 
   std::shared_ptr<UberStructSystem> uber_struct_system_;
@@ -775,7 +769,6 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
 
   allocation::MockBufferCollectionImporter* mock_buffer_collection_importer_;
   std::shared_ptr<allocation::BufferCollectionImporter> buffer_collection_importer_;
-  std::shared_ptr<::testing::NiceMock<MockImageImporter>> mock_image_importer_;
 
   std::vector<
       std::pair<fidl::Client<fuchsia_ui_composition::Flatland>, std::unique_ptr<EventHandler>>>

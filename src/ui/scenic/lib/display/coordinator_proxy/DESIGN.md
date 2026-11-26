@@ -169,16 +169,18 @@ blocking [fxb/446042966](https://fxbug.dev/446042966)).
 ## Calls and replies {#threads}
 
 - Frame-path calls are one-way or asynchronous, because the frame path runs on
-  Scenic's main thread and must not block on a round trip. The tolerated
+  Scenic's main thread and must not wait on the coordinator. The tolerated
   exception is `CheckConfig()` on a cache miss, which `#cache` exists to make
-  rare. A frame may wait for replies to asynchronous `ImportImage()` calls that
-  are already in flight or that it starts itself, only after its layout
-  validates, because an import's cost depends on the coordinator and not on any
-  client (`src/ui/scenic/lib/flatland/image_import/DESIGN.md#frame`). Any other
-  blocking call is made only off the frame path, and a new one needs the same
-  justification.
-- Calls are made from Scenic's main thread; the proxy does not lock against
-  concurrent calls.
+  rare. Until [fxb/580156981](https://fxbug.dev/580156981) moves Scenic's
+  client-image imports to the asynchronous `ImportImage()`, those imports also
+  block the frame path, before the layout is validated (`#requirements`). Any
+  other blocking call is made only off the frame path, and a new one needs the
+  same justification.
+- Calls are made from Scenic's main thread. Until
+  [fxb/580156981](https://fxbug.dev/580156981) moves client-image imports into
+  `ImageImporter`, `DisplayCompositor` also calls the proxy from Flatland
+  session threads; it serializes those calls under its own lock, because the
+  proxy does not lock against concurrent calls.
 - Replies run on the dispatcher the FIDL client was bound to at construction,
   which need not be the calling thread, and a canceled reply can run after the
   proxy is destroyed. So the proxy keeps the few fields its reply handlers
@@ -196,9 +198,6 @@ blocking [fxb/446042966](https://fxbug.dev/446042966)).
   `AsyncClientBinding::FinishTeardown()`
   (`sdk/lib/fidl/cpp/wire/async_binding.cc`), not a `fidl::WireSharedClient`
   guarantee.
-- Scenic binds the client to a separate reply loop rather than main's dispatcher
-  so those frame-path import waits do not run unrelated main-loop tasks
-  (`src/ui/scenic/lib/flatland/image_import/DESIGN.md#dispatcher`).
 
 ## Limitations {#limitations}
 

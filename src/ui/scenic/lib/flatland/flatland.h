@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.views/cpp/fidl.h>
+#include <lib/async/cpp/executor.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fidl/cpp/binding.h>
@@ -27,11 +28,11 @@
 #include <vector>
 
 #include "src/ui/lib/escher/flib/fence_queue.h"
+#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/flatland_config.h"
 #include "src/ui/scenic/lib/flatland/flatland_presenter.h"
 #include "src/ui/scenic/lib/flatland/flatland_session_types.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
-#include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
 #include "src/ui/scenic/lib/flatland/link_system.h"
 #include "src/ui/scenic/lib/flatland/transform_graph.h"
 #include "src/ui/scenic/lib/flatland/transform_handle.h"
@@ -59,8 +60,7 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
 
   // Instantiates a new Flatland object and binds it to serve the Flatland protocol over the
   // `server_end` channel.  Method invocations received on this channel will be serviced on
-  // the thread managed by `dispatcher_holder`.  When `config.use_trusted_flatland_api` is true,
-  // `dispatcher_holder` must run on Scenic's main thread.
+  // the thread managed by `dispatcher_holder`.
   //
   // The `destroy_instance_function` is called to notify the instance's manager that the instance
   // should be destroyed.  This function is invoked on the thread owned by `dispatcher_holder`. When
@@ -69,10 +69,9 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   //   - the client closes the FIDL channel
   //   - the client makes illegal use of the API (or associated APIs like ChildViewWatcher)
   //
-  // `flatland_presenter`, `link_system`, `uber_struct_queue`, and `image_importer`
+  // `flatland_presenter`, `link_system`, `uber_struct_queue`, and `buffer_collection_importers`
   // allow this Flatland object to access resources shared by all Flatland instances for actions
-  // like frame scheduling, linking, image import, and presentation to the global scene graph.
-  // `image_importer` must be non-null.
+  // like frame scheduling, linking, buffer allocation, and presentation to the global scene graph.
   static std::shared_ptr<Flatland> New(
       std::shared_ptr<utils::DispatcherHolder> dispatcher_holder,
       fidl::ServerEnd<fuchsia_ui_composition::Flatland> server_end,
@@ -80,7 +79,8 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
       std::shared_ptr<FlatlandPresenter> flatland_presenter,
       std::shared_ptr<LinkSystem> link_system,
       std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue,
-      std::shared_ptr<ImageImporter> image_importer,
+      const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
+          buffer_collection_importers,
       fit::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)>
           register_view_focuser,
       fit::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>
@@ -436,7 +436,8 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
            scheduling::SessionId session_id, std::shared_ptr<FlatlandPresenter> flatland_presenter,
            std::shared_ptr<LinkSystem> link_system,
            std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue,
-           std::shared_ptr<ImageImporter> image_importer,
+           const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
+               buffer_collection_importers,
            fit::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)>
                register_view_focuser,
            fit::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>
@@ -538,8 +539,9 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // UberStructSystem in order to have it seen by the global render loop.
   std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue_;
 
-  // Imports and releases client images for this session.
-  std::shared_ptr<ImageImporter> image_importer_;
+  // Used to import Flatland images to external services that Flatland does not have knowledge of.
+  // Each importer is used for a different service.
+  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers_;
 
   // True if there were errors in ParentViewportWatcher or ChildViewWatcher channels.
   bool link_protocol_error_ = false;
@@ -661,7 +663,7 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
 
  private:
   // The only place that `ImageObject::ref_count` is decremented.  At zero the object is erased,
-  // but the image may still be on-screen, so it is not released yet.  Instead, the entry
+  // but the image may still be on-screen, so it is not released yet.  Instead, the global image ID
   // is queued in `images_to_release_on_present_`, and the next `Present()` releases it once a
   // release fence signals (or `~Flatland()` does, if the session dies before presenting).
   void ReleaseImageObject(allocation::GlobalImageId id);
@@ -675,25 +677,19 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // The incoming image's width/height are copied into the layer's `ImageModeProperties`.
   void BindLayerImage(LayerObject& layer, allocation::GlobalImageId id);
 
-  // Releases `images` through `image_importer_` and forgets their import
-  // tokens. Called when a frame's release fence signals, or synchronously from
-  // `ReleaseImageImmediately()` and `ReleaseImageImmediately2()`.
-  void ReleaseImages(std::span<const std::shared_ptr<ImportedImage>> images);
-
-  // Invoked on the session thread when an image import fails.
-  void OnImageImportFailed(allocation::GlobalImageId id, ImportImageError error);
+  // Releases `ids` through the buffer collection importers and forgets their
+  // import tokens. Called when a frame's release fence signals, or synchronously
+  // from `ReleaseImageImmediately()` and `ReleaseImageImmediately2()`.
+  void ReleaseImages(std::span<const allocation::GlobalImageId> ids);
 
   // TODO(https://fxbug.dev/523371761): after transition to Flatland2 UberStruct schema is complete,
   // revisit order of public/private sections, and verify "methods-first, fields-last" declaration
   // order (as mandated by style guide).
 
-  // Shared image import helper for `CreateImage()` and `CreateImage2()`.
-  std::shared_ptr<ImportedImage> ImportImage(
+  // Shared image import helper for CreateImage and CreateImage2.
+  std::optional<allocation::ImageMetadata> ImportImage(
       fuchsia_ui_composition::wire::BufferCollectionImportToken import_token, uint32_t vmo_index,
       const fuchsia_ui_composition::wire::ImageProperties& properties);
-
-  // Selects the session's `ImageReadinessPolicy` based on `config_.use_trusted_flatland_api`.
-  ImageReadinessPolicy ReadinessPolicy() const;
 
   // Return the `LayerObject` corresponding to `handle`, which must exist.
   // The returned reference remains valid until this element is erased.
@@ -734,6 +730,11 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // into un-signaled `fence_queue_` tasks are dropped by `fence_queue_.reset()` without running,
   // relying on closure destruction to release their captured links.
   std::vector<fit::function<void()>> pending_link_operations_;
+
+  // Fences that signal when an image creation operation has completed.
+  // These are appended to acquire fences in the next `Present()` to ensure
+  // that the Present task waits for image import to complete.
+  std::vector<zx::event> pending_create_image_fences_;
 
   // A mapping from Flatland-generated TransformHandle to the LinkToChildData it represents.
   std::unordered_map<TransformHandle, LinkToChildData> links_to_children_;
@@ -804,23 +805,20 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // so no handler can run after `~Flatland()`.  Lives in a `std::pmr::list` because
   // `async::WaitOnce` is not movable and needs a stable address.
   struct PendingImageRelease {
-    PendingImageRelease(zx::event fence_in,
-                        std::pmr::vector<std::shared_ptr<ImportedImage>> images_in)
-        : fence(std::move(fence_in)),
-          wait(fence.get(), ZX_EVENT_SIGNALED),
-          images(std::move(images_in)) {
-      FX_CHECK(!images.empty()) << "PendingImageRelease with no images";
+    PendingImageRelease(zx::event fence_in, std::pmr::vector<allocation::GlobalImageId> ids_in)
+        : fence(std::move(fence_in)), wait(fence.get(), ZX_EVENT_SIGNALED), ids(std::move(ids_in)) {
+      FX_CHECK(!ids.empty()) << "PendingImageRelease with no images";
     }
 
     zx::event fence;  // declared first: `wait` references its handle
     async::WaitOnce wait;
-    std::pmr::vector<std::shared_ptr<ImportedImage>> images;
+    std::pmr::vector<allocation::GlobalImageId> ids;
   };
   std::pmr::list<PendingImageRelease> pending_image_releases_;
 
   // Images whose last ref was dropped since the previous `Present()`.
   // `Present()` moves the contents into a `PendingImageRelease` record for that frame.
-  std::pmr::vector<std::shared_ptr<ImportedImage>> images_to_release_on_present_;
+  std::pmr::vector<allocation::GlobalImageId> images_to_release_on_present_;
 
   // Keeps the BufferCollectionImportToken alive for each active image. Dropping these tokens
   // triggers garbage collection of the associated BufferCollection in the Allocator. We keep them
@@ -889,7 +887,9 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   };
 
   std::unique_ptr<BindingData> binding_data_;
-  bool connection_closed_ = false;
+
+  // Flatland thread's executor.
+  async::Executor executor_;
 };
 
 }  // namespace flatland

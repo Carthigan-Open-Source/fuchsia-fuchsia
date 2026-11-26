@@ -45,7 +45,7 @@ struct FrameReport {
 // Frame-facing client image import interface, held by `DisplayCompositor`
 // (DESIGN.md#ownership). Every method runs on the main thread only, and every
 // method taking images requires unique, non-null images whose `released()` is
-// unset (DESIGN.md#frame).
+// unset.
 //
 // Main-thread dependency: `ReleaseImageImmediately()` and
 // `ReleaseImageImmediately2()` are trusted-session calls that are not
@@ -54,7 +54,7 @@ struct FrameReport {
 // for the entire frame because trusted sessions run on the main thread, every
 // other release is fence-gated, and nothing inside `RenderFrame()` pumps main's
 // loop (the importer's reply loop runs instead, and cleanup triggered by a
-// reply is posted to main's loop; DESIGN.md#trusted-on-main).
+// reply is posted to main's loop).
 class EngineImageImporter {
  public:
   virtual ~EngineImageImporter() = default;

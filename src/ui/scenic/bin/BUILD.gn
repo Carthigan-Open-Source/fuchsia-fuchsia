@@ -37,7 +37,6 @@ _scenic_bin = {
     "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
     "//sdk/fidl/fuchsia.ui.input.accessibility:fuchsia.ui.input.accessibility_cpp",
     "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async_patterns/cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/fit-promise",
@@ -83,6 +82,7 @@ executable("bin") {
 
   sources += [ "main.cc" ]
   deps += [
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//src/ui/scenic/lib/input",
   ]
