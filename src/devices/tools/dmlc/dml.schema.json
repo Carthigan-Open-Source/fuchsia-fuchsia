@@ -15,7 +15,7 @@
         },
         "include": {
             "type": "array",
-            "description": "List of shard manifests (.shard.dml) or CML shards (.shard.cml) to merge into this manifest.",
+            "description": "List of shard manifests (.shard.dml) or CML shards (.shard.cml) to merge into this manifest. For driver manifests, 'syslog/client.shard.cml' (always), 'inspect/client.shard.cml' (unless 'include_inspect: false'), and '//sdk/lib/driver/compat/compat.shard.cml' (when 'program.compat' is set) are automatically included.",
             "items": {
                 "type": "string"
             },
@@ -464,7 +464,7 @@
                 },
                 "compat": {
                     "type": "string",
-                    "description": "Path to DFv1 compatibility driver shared library (e.g. 'driver/my_compat.so')."
+                    "description": "Path to DFv1 compatibility driver shared library (e.g. 'driver/my_compat.so'). Automatically includes '//sdk/lib/driver/compat/compat.shard.cml' in the generated CML unless already listed in 'include'."
                 },
                 "colocate": {
                     "type": [

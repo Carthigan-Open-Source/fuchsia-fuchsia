@@ -428,11 +428,24 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             }
         }
 
+        const COMPAT_SHARD: &str = "//sdk/lib/driver/compat/compat.shard.cml";
         let mut includes = Vec::new();
         if driver_dml.include_inspect {
             includes.push("inspect/client.shard.cml".to_string());
         }
         includes.push("syslog/client.shard.cml".to_string());
+        let has_compat_program = program_val
+            .as_object()
+            .and_then(|o| o.get("compat"))
+            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+        if has_compat_program
+            && !driver_dml
+                .include
+                .iter()
+                .any(|inc| inc == COMPAT_SHARD || inc == COMPAT_SHARD.trim_start_matches("//"))
+        {
+            includes.push(COMPAT_SHARD.to_string());
+        }
         includes.extend(driver_dml.include.clone());
 
         let mut cml = serde_json::json!({
@@ -1339,6 +1352,123 @@ mod tests {
             no_inspect_cml["include"],
             serde_json::json!(["syslog/client.shard.cml", "driver_component/driver.shard.cml"])
         );
+    }
+
+    #[test]
+    fn test_compile_driver_auto_include_compat_shard() {
+        // When `program.compat` is set and compat shard is omitted, auto-include it right after
+        // `syslog/client.shard.cml`.
+        let compat_auto_cml = compile_to_cml(
+            "test_temp_compat_shard_auto",
+            r#"{
+                name: "sample_compat",
+                include: [ "driver_component/driver.shard.cml" ],
+                program: {
+                    compat: "driver/sample_compat.so",
+                },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compat_auto_cml["include"],
+            serde_json::json!([
+                "inspect/client.shard.cml",
+                "syslog/client.shard.cml",
+                "//sdk/lib/driver/compat/compat.shard.cml",
+                "driver_component/driver.shard.cml",
+            ])
+        );
+
+        // Deduplicate when `//sdk/lib/driver/compat/compat.shard.cml` is already listed,
+        // preserving existing include ordering.
+        let compat_dedup_cml = compile_to_cml(
+            "test_temp_compat_shard_dedup",
+            r#"{
+                name: "sample_compat",
+                include: [
+                    "driver_component/driver.shard.cml",
+                    "//sdk/lib/driver/compat/compat.shard.cml",
+                ],
+                program: {
+                    compat: "driver/sample_compat.so",
+                },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compat_dedup_cml["include"],
+            serde_json::json!([
+                "inspect/client.shard.cml",
+                "syslog/client.shard.cml",
+                "driver_component/driver.shard.cml",
+                "//sdk/lib/driver/compat/compat.shard.cml",
+            ])
+        );
+
+        // Also deduplicate when listed without leading `//`.
+        let compat_dedup_rel_cml = compile_to_cml(
+            "test_temp_compat_shard_dedup_rel",
+            r#"{
+                name: "sample_compat",
+                include: [ "sdk/lib/driver/compat/compat.shard.cml" ],
+                program: {
+                    compat: "driver/sample_compat.so",
+                },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compat_dedup_rel_cml["include"],
+            serde_json::json!([
+                "inspect/client.shard.cml",
+                "syslog/client.shard.cml",
+                "sdk/lib/driver/compat/compat.shard.cml",
+            ])
+        );
+
+        // Non-compat drivers do NOT include `compat.shard.cml`.
+        let non_compat_cml = compile_to_cml(
+            "test_temp_non_compat_no_shard",
+            r#"{
+                name: "sample_dfv2",
+                program: {
+                    binary: "driver/sample_dfv2.so",
+                },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            non_compat_cml["include"],
+            serde_json::json!(["inspect/client.shard.cml", "syslog/client.shard.cml"])
+        );
+
+        // Non-string or empty `program.compat` values do NOT trigger auto-inclusion.
+        for (test_name, dml_content) in [
+            (
+                "test_temp_compat_false_no_shard",
+                r#"{
+                    name: "sample_compat_false",
+                    program: {
+                        compat: false,
+                    },
+                }"#,
+            ),
+            (
+                "test_temp_compat_empty_no_shard",
+                r#"{
+                    name: "sample_compat_empty",
+                    program: {
+                        compat: "",
+                    },
+                }"#,
+            ),
+        ] {
+            let cml = compile_to_cml(test_name, dml_content).unwrap();
+            assert_eq!(
+                cml["include"],
+                serde_json::json!(["inspect/client.shard.cml", "syslog/client.shard.cml"])
+            );
+        }
     }
 
     #[test]

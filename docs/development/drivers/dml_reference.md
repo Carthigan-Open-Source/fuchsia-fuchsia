@@ -104,7 +104,7 @@ The `program` section defines driver execution parameters and bind rules for sta
 | :--- | :--- | :--- |
 | `runner` | string | Component runner name. Defaults to `"driver"`. |
 | `binary` | string | Path to driver shared library (e.g. `"driver/sample.so"`). Defaults to `"driver/<name>.so"`. |
-| `compat` | string | Path to DFv1 compatibility driver shared library (e.g. `"driver/sample_compat.so"`). |
+| `compat` | string | Path to DFv1 compatibility driver shared library (e.g. `"driver/sample_compat.so"`). Automatically includes `//sdk/lib/driver/compat/compat.shard.cml` in the generated CML unless already listed in `include`. |
 | `colocate` | string or boolean | Whether to colocate the driver in its parent driver host (`"true"` or `true`). |
 | `default_dispatcher_opts` | array of string | Options for the driver's default dispatcher (e.g. `["allow_sync_calls"]`). |
 | `bind` / `requirements` | object or `false` | Structured bind block for standalone drivers (see [Hardware bus blocks](#4-hardware-bus-blocks)), or `false` (driver manifests only) for a driver without bind rules. Note: string bind paths are not allowed in DML. |
