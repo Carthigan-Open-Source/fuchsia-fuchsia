@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":resource-vote-cpp-test-pkg"],
+    visibility = ["//sdk/lib:__pkg__"],
+)
+
+# Exported to the partner IDK because Bazel-built providers (e.g. vendor
+# regulator drivers) compile against it from source.
+idk_cc_source_library(
+    name = "cpp",
+    srcs = ["vote-set.cc"],
+    hdrs = ["vote-set.h"],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_resource_vote_cpp",
+    implementation_deps = ["//sdk/lib/driver/logging/cpp"],
+    include_base = "//sdk",
+    stable = False,
+    # vote-set.h includes <lib/inspect/cpp/inspect.h> and <lib/zx/clock.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "resource-vote-cpp-test",
+    srcs = ["vote-set-test.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    deps = [
+        ":cpp",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "resource-vote-cpp-test-pkg",
+    package_name = "resource-vote-cpp-test",
+    unit_tests = [":resource-vote-cpp-test"],
+)

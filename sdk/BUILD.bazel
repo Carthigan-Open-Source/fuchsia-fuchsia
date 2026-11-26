@@ -189,6 +189,7 @@ filegroup(
                 "//sdk/lib/driver/pci/cpp:cpp_idk",
                 "//sdk/lib/driver/platform-device/cpp:cpp_idk",
                 "//sdk/lib/driver/power/cpp:cpp_idk",
+                "//sdk/lib/driver/resource-vote/cpp:cpp_idk",
                 "//sdk/lib/driver/testing/cpp:cpp_idk",
                 "//sdk/lib/driver/testing/cpp:scoped_global_logger_idk",
             ]
