@@ -75,6 +75,10 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         self.remotefs.sync(fs, current_task)
     }
 
+    fn manages_timestamps(&self) -> bool {
+        self.remotefs.manages_timestamps()
+    }
+
     fn unmount(&self) {
         let (proxy, server_end) = create_sync_proxy::<fidl_fuchsia_fs::AdminMarker>();
         if let Err(e) = fdio::service_connect_at(
@@ -452,6 +456,30 @@ mod test {
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::open_flags::OpenFlags;
 
+    fn new_test_remote_volume(current_task: &CurrentTask, client: zx::Channel) -> FileSystemHandle {
+        let (remotefs, root_node, info, node_id) = RemoteFs::new(
+            client,
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+            &FileSystemOptions::default(),
+            "remotevol",
+        )
+        .expect("RemoteFs::new failed");
+        let remotevol = RemoteVolume {
+            remotefs,
+            exposed_dir_proxy: fio::DirectorySynchronousProxy::new(zx::Channel::create().0),
+            crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
+        };
+        let fs = FileSystem::new(
+            current_task.kernel(),
+            CacheMode::Uncached,
+            remotevol,
+            Default::default(),
+        )
+        .expect("FileSystem::new failed");
+        fs.create_root_with_info(node_id, root_node, info);
+        fs
+    }
+
     #[::fuchsia::test(threads = 2)]
     async fn test_sync_flushes_open_file() {
         let fixture = TestFixture::new().await;
@@ -460,26 +488,7 @@ mod test {
         let device = fixture.fs().device();
 
         let crashed_device = spawn_kernel_and_run(async move |current_task| {
-            let (remotefs, root_node, info, node_id) = RemoteFs::new(
-                client,
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-                &FileSystemOptions::default(),
-                "remotevol",
-            )
-            .expect("RemoteFs::new failed");
-            let remotevol = RemoteVolume {
-                remotefs,
-                exposed_dir_proxy: fio::DirectorySynchronousProxy::new(zx::Channel::create().0),
-                crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
-            };
-            let fs = FileSystem::new(
-                current_task.kernel(),
-                CacheMode::Uncached,
-                remotevol,
-                Default::default(),
-            )
-            .expect("FileSystem::new failed");
-            fs.create_root_with_info(node_id, root_node, info);
+            let fs = new_test_remote_volume(&current_task, client);
             let ns = Namespace::new(fs.clone());
             let file = ns
                 .root()
@@ -503,6 +512,61 @@ mod test {
                 .expect("read_file failed"),
             b"hello"
         );
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_manages_timestamps() {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = new_test_remote_volume(&current_task, client);
+            assert!(fs.manages_timestamps());
+
+            let ns = Namespace::new(fs);
+            let child = ns
+                .root()
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                .expect("create_node failed");
+            let file = child.open(&current_task, OpenFlags::RDWR).expect("open failed");
+
+            let (ctime_before_write, mtime_before_write) = {
+                let info = child
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(&current_task)
+                    .expect("fetch_and_refresh_info failed");
+                (info.time_status_change, info.time_modify)
+            };
+
+            let written = file
+                .write(&current_task, &mut VecInputBuffer::new(b"hello"))
+                .expect("write failed");
+            assert_eq!(written, 5);
+
+            // Fxfs manages timestamps for RemoteVolume, so cached node info must remain unchanged
+            // until refreshed from the remote filesystem.
+            let (ctime_after_write_no_refresh, mtime_after_write_no_refresh) = {
+                let info = child.entry.node.info();
+                (info.time_status_change, info.time_modify)
+            };
+            assert_eq!(ctime_after_write_no_refresh, ctime_before_write);
+            assert_eq!(mtime_after_write_no_refresh, mtime_before_write);
+
+            let (ctime_after_write_refresh, mtime_after_write_refresh) = {
+                let info = child
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(&current_task)
+                    .expect("fetch_and_refresh_info failed");
+                (info.time_status_change, info.time_modify)
+            };
+            assert_eq!(ctime_after_write_refresh, mtime_after_write_refresh);
+            assert!(ctime_after_write_refresh > ctime_before_write);
+        })
+        .await;
         fixture.close().await;
     }
 }
