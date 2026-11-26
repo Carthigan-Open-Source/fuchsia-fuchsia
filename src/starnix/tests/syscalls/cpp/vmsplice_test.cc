@@ -11,6 +11,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <fbl/unique_fd.h>
@@ -616,6 +617,71 @@ TEST(VmspliceTest, VmspliceIgnoresPipeNonblockWithoutFlag) {
   ASSERT_EQ(vmsplice(pipe.ReadSide().get(), &read_iov, 1, 0), 4) << strerror(errno);
   writer.join();
   EXPECT_EQ(std::string(read_buf, 4), "ABCD");
+}
+
+TEST(VmspliceTest, UnmapSubpageBufferInPipe) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  test_helper::ScopedPipe pipe(O_NONBLOCK);
+  constexpr std::string_view kPayload = "0123456789abcdef";
+
+  {
+    volatile char* buf = reinterpret_cast<volatile char*>(
+        mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(buf, MAP_FAILED) << strerror(errno);
+    auto unmap_buf = fit::defer(
+        [&]() { EXPECT_EQ(munmap(const_cast<char*>(buf), page_size), 0) << strerror(errno); });
+
+    std::fill_n(buf, page_size, 'A');
+    std::copy(kPayload.begin(), kPayload.end(), buf + 17);
+
+    iovec iov = {
+        .iov_base = const_cast<char*>(buf + 17),
+        .iov_len = kPayload.size(),
+    };
+    ASSERT_EQ(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), static_cast<ssize_t>(kPayload.size()))
+        << strerror(errno);
+  }
+
+  char read_buf[kPayload.size()] = {};
+  ASSERT_EQ(read(pipe.ReadSide().get(), read_buf, sizeof(read_buf)),
+            static_cast<ssize_t>(sizeof(read_buf)))
+      << strerror(errno);
+  EXPECT_EQ(std::string_view(read_buf, sizeof(read_buf)), kPayload);
+}
+
+TEST(VmspliceTest, UnmapAfterPartialReadPreservesData) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  test_helper::ScopedPipe pipe(O_NONBLOCK);
+  constexpr std::string_view kPayload = "0123456789abcdef";
+
+  volatile char* buf = reinterpret_cast<volatile char*>(
+      mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(buf, MAP_FAILED) << strerror(errno);
+  auto unmap_buf = fit::defer(
+      [&]() { EXPECT_EQ(munmap(const_cast<char*>(buf), page_size), 0) << strerror(errno); });
+
+  std::fill_n(buf, page_size, 'A');
+  std::copy(kPayload.begin(), kPayload.end(), buf);
+
+  iovec iov = {
+      .iov_base = const_cast<char*>(buf),
+      .iov_len = kPayload.size(),
+  };
+  ASSERT_EQ(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), static_cast<ssize_t>(kPayload.size()))
+      << strerror(errno);
+
+  char first_read[6] = {};
+  ASSERT_EQ(read(pipe.ReadSide().get(), first_read, sizeof(first_read)), 6) << strerror(errno);
+  EXPECT_EQ(std::string_view(first_read, sizeof(first_read)), "012345");
+
+  void* overwritten = mmap(const_cast<char*>(buf), page_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  ASSERT_EQ(overwritten, const_cast<char*>(buf)) << strerror(errno);
+  std::fill_n(buf, page_size, 'Z');
+
+  char remaining[10] = {};
+  ASSERT_EQ(read(pipe.ReadSide().get(), remaining, sizeof(remaining)), 10) << strerror(errno);
+  EXPECT_EQ(std::string_view(remaining, sizeof(remaining)), "6789abcdef");
 }
 
 }  // namespace

@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::MemoryManager;
 use crate::mm::memory::MemoryObject;
+use crate::mm::{MemoryManager, PAGE_SIZE};
 use crate::vfs::buffers::{InputBuffer, MessageData, OutputBuffer};
 use crate::vfs::with_iovec_segments;
 
@@ -334,17 +334,21 @@ impl InflightVmsplicedPayloads {
                 // NB: we can't use `zx_vmo_transfer_data` because
                 // there may be multiple vmsplice payloads mapped
                 // to the same VMO region.
+                let page_offset = segment.memory_offset % *PAGE_SIZE;
+                let snapshot_offset = segment.memory_offset - page_offset;
+                let snapshot_size =
+                    page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
                 let memory = segment
                     .memory
                     .create_child(
                         zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
-                        segment.memory_offset,
-                        segment.length as u64,
+                        snapshot_offset,
+                        snapshot_size,
                     )
                     .map_err(|_| errno!(EFAULT))?;
 
                 segment.memory = Arc::new(memory);
-                segment.memory_offset = 0;
+                segment.memory_offset = page_offset;
                 segment.should_snapshot_on_unmap = false;
                 new_segments.push(segment);
 
@@ -371,7 +375,6 @@ impl InflightVmsplicedPayloads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::PAGE_SIZE;
     use crate::testing::spawn_kernel_and_run;
     use crate::vfs::VecOutputBuffer;
 
