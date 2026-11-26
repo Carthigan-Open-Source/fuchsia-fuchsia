@@ -260,7 +260,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         self._set_display_power(power_on=False)
 
         # Start tracing
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
@@ -303,7 +303,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         try:
             # Start tracing
-            await odpm_utils.start_trace(self.dut.tracing)
+            await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
                 "ODPM trace started, waiting for steady state power measurement..."
             )
@@ -334,7 +334,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         ssid, password = self._setup_ap_and_get_credentials()
         await self._connect_via_wlanix(ssid, password)
 
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
@@ -368,7 +368,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             iperf_server_addr = iperf_server.get_addr()
 
             # Start capturing ODPM power metrics
-            await odpm_utils.start_trace(self.dut.tracing)
+            await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
                 "ODPM trace started, waiting for steady state power measurement..."
             )
@@ -405,7 +405,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         # Start tracing before suspending. We cannot start the ODPM trace
         # while the system is suspended because the testbed drops USB power to trigger S3.
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
@@ -472,7 +472,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             # Start tracing before suspending. We cannot start the ODPM trace
             # while the system is suspended because the testbed drops USB power to trigger S3.
-            await odpm_utils.start_trace(self.dut.tracing)
+            await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
             _LOGGER.info(
                 "ODPM trace started, waiting for steady state power measurement..."
             )
@@ -532,7 +532,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             await self.iface.supplicant_sta_iface.set_power_save(enable=False)
         ).unwrap()
 
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
@@ -566,7 +566,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             )
         ).unwrap()
 
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
@@ -639,7 +639,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """
         self._set_display_power(power_on=False)
 
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
@@ -689,7 +689,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             )
         ).unwrap()
 
-        await odpm_utils.start_trace(self.dut.tracing)
+        await odpm_utils.start_trace(self.dut.tracing, ffx=self.dut.ffx)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )

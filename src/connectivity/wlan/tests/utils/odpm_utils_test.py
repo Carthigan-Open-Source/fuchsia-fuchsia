@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from honeydew.affordances.tracing import tracing as tracing_affordance
+from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
 from reporting import metrics
 from trace_processing import trace_model, trace_time
@@ -22,7 +23,12 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
     async def test_start_trace(self) -> None:
         self.mock_tracing.is_session_initialized.return_value = False
         self.mock_tracing.is_active.return_value = False
-        await odpm_utils.start_trace(self.mock_tracing)
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
+        mock_ffx.run.side_effect = [
+            f"bootstrap/archivist\n{odpm_utils.ODPM_MONIKER}\n",
+            "",
+        ]
+        await odpm_utils.start_trace(self.mock_tracing, ffx=mock_ffx)
         self.mock_tracing.initialize.assert_called_once_with(
             categories=["kernel:meta", "power"],
         )
@@ -33,7 +39,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         self.mock_tracing.is_session_initialized.return_value = False
         self.mock_tracing.is_active.return_value = False
-        mock_ffx = mock.MagicMock()
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
         mock_ffx.run.side_effect = [
             f"bootstrap/archivist\n{odpm_utils.ODPM_MONIKER}\n",
             (
@@ -44,13 +50,10 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
                 "  Series recording interval: 1.00 s\n"
             ),
         ]
-        self.mock_tracing._fc_transport = mock.MagicMock(
-            _device_address_change=mock.MagicMock(ffx=mock_ffx)
-        )
 
         with self.assertLogs(odpm_utils._LOGGER, level="DEBUG") as cm:
-            await odpm_utils.start_trace(self.mock_tracing)
-            await odpm_utils.start_trace(self.mock_tracing)
+            await odpm_utils.start_trace(self.mock_tracing, ffx=mock_ffx)
+            await odpm_utils.start_trace(self.mock_tracing, ffx=mock_ffx)
 
         self.assertEqual(
             mock_ffx.run.call_args_list,
@@ -78,14 +81,11 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Hardware poll interval:    1000.0 ms", debug_msgs[0])
 
     async def test_start_trace_raises_when_moniker_not_present(self) -> None:
-        mock_ffx = mock.MagicMock()
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
         mock_ffx.run.return_value = "bootstrap/archivist\ncore/wlancfg\n"
-        self.mock_tracing._fc_transport = mock.MagicMock(
-            _device_address_change=mock.MagicMock(ffx=mock_ffx)
-        )
 
         with self.assertRaisesRegex(RuntimeError, odpm_utils.ODPM_MONIKER):
-            await odpm_utils.start_trace(self.mock_tracing)
+            await odpm_utils.start_trace(self.mock_tracing, ffx=mock_ffx)
 
         mock_ffx.run.assert_called_once_with(
             ["component", "list"],
@@ -97,15 +97,12 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
     async def test_record_odpm_metrics_skips_when_moniker_not_present(
         self,
     ) -> None:
-        mock_ffx = mock.MagicMock()
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
         mock_ffx.run.return_value = "bootstrap/archivist\ncore/wlancfg\n"
-        self.mock_tracing._fc_transport = mock.MagicMock(
-            _device_address_change=mock.MagicMock(ffx=mock_ffx)
-        )
 
         body_ran = False
         async with odpm_utils.record_odpm_metrics(
-            self.mock_tracing, "/tmp/test_dir", "my_test"
+            self.mock_tracing, "/tmp/test_dir", "my_test", ffx=mock_ffx
         ):
             body_ran = True
 
@@ -122,7 +119,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         # Subsequent calls on the same tracing instance should also skip without
         # calling ffx again.
         async with odpm_utils.record_odpm_metrics(
-            self.mock_tracing, "/tmp/test_dir", "my_test_2"
+            self.mock_tracing, "/tmp/test_dir", "my_test_2", ffx=mock_ffx
         ):
             pass
         mock_ffx.run.assert_called_once()
@@ -416,10 +413,14 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_start_trace: mock.AsyncMock,
         mock_stop_and_save: mock.AsyncMock,
     ) -> None:
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
+        mock_ffx.run.return_value = f"{odpm_utils.ODPM_MONIKER}\n"
         async with odpm_utils.record_odpm_metrics(
-            self.mock_tracing, "/tmp/test_dir", "my_test"
+            self.mock_tracing, "/tmp/test_dir", "my_test", ffx=mock_ffx
         ):
-            mock_start_trace.assert_awaited_once_with(self.mock_tracing)
+            mock_start_trace.assert_awaited_once_with(
+                self.mock_tracing, ffx=mock_ffx
+            )
             mock_stop_and_save.assert_not_awaited()
 
         mock_stop_and_save.assert_awaited_once_with(
@@ -439,13 +440,17 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_stop_and_save: mock.AsyncMock,
         mock_stop_trace: mock.AsyncMock,
     ) -> None:
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
+        mock_ffx.run.return_value = f"{odpm_utils.ODPM_MONIKER}\n"
         with self.assertRaises(RuntimeError):
             async with odpm_utils.record_odpm_metrics(
-                self.mock_tracing, "/tmp/test_dir", "my_test"
+                self.mock_tracing, "/tmp/test_dir", "my_test", ffx=mock_ffx
             ):
                 raise RuntimeError("Test failure")
 
-        mock_start_trace.assert_awaited_once_with(self.mock_tracing)
+        mock_start_trace.assert_awaited_once_with(
+            self.mock_tracing, ffx=mock_ffx
+        )
         mock_stop_and_save.assert_not_awaited()
         mock_stop_trace.assert_not_awaited()
         self.mock_tracing.terminate.assert_awaited_once_with()
@@ -457,17 +462,24 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_start_trace: mock.AsyncMock,
         mock_stop_and_save: mock.AsyncMock,
     ) -> None:
+        mock_ffx = mock.create_autospec(ffx_transport.FFX)
+        mock_ffx.run.return_value = f"{odpm_utils.ODPM_MONIKER}\n"
         self.mock_tracing.terminate.side_effect = ConnectionError(
             "Device offline"
         )
         with self.assertLogs(odpm_utils._LOGGER, level="WARNING") as cm:
             with self.assertRaisesRegex(RuntimeError, "Test failure"):
                 async with odpm_utils.record_odpm_metrics(
-                    self.mock_tracing, "/tmp/test_dir", "my_test"
+                    self.mock_tracing,
+                    "/tmp/test_dir",
+                    "my_test",
+                    ffx=mock_ffx,
                 ):
                     raise RuntimeError("Test failure")
 
-        mock_start_trace.assert_awaited_once_with(self.mock_tracing)
+        mock_start_trace.assert_awaited_once_with(
+            self.mock_tracing, ffx=mock_ffx
+        )
         mock_stop_and_save.assert_not_awaited()
         self.mock_tracing.terminate.assert_awaited_once_with()
         self.assertTrue(

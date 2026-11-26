@@ -406,6 +406,7 @@ class SchedScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.dut.tracing,
             test_case_path=self.test_case_path,
             test_name=self.current_test_info.name,
+            ffx=self.dut.ffx,
         ):
             await self._trigger_and_verify_sched_scan(
                 iface_index=iface_index,
@@ -571,6 +572,7 @@ class SchedScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.dut.tracing,
             test_case_path=self.test_case_path,
             test_name=self.current_test_info.name,
+            ffx=self.dut.ffx,
         ):
             async with self.iface.nl80211.listen_multicast(
                 "scan"

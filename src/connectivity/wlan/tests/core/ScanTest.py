@@ -81,6 +81,7 @@ class ScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.dut.tracing,
             test_case_path=self.test_case_path,
             test_name=self.current_test_info.name,
+            ffx=self.dut.ffx,
         ):
             logger.info('[%s] Scanning for ssid "%s"', name, ssid)
             scan_results = await iface.passive_scan()

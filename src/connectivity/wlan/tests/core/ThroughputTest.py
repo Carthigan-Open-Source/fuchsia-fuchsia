@@ -228,6 +228,7 @@ class ThroughputTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 self.dut.tracing,
                 test_case_path=self.test_case_path,
                 test_name=self.current_test_info.name,
+                ffx=self.dut.ffx,
             ):
                 measurements = await _measure()
         else:

@@ -43,27 +43,13 @@ _configured_polling_instances: weakref.WeakSet[
 ] = weakref.WeakSet()
 
 
-def _get_ffx_from_tracing(
+def _is_odpm_available(
     tracing: tracing_affordance.Tracing,
-) -> ffx_transport.FFX | None:
-    """Extracts the FFX transport from a Honeydew Tracing affordance if available."""
-    ffx = getattr(tracing, "_ffx", None)
-    if ffx is not None:
-        return ffx
-    fc_transport = getattr(tracing, "_fc_transport", None)
-    dut = getattr(fc_transport, "_device_address_change", None)
-    return getattr(dut, "ffx", None)
-
-
-def _is_odpm_available(tracing: tracing_affordance.Tracing) -> bool:
+    ffx: ffx_transport.FFX,
+) -> bool:
     """Checks once per Tracing instance whether the ODPM component is present."""
     if tracing in _odpm_available_by_tracing:
         return _odpm_available_by_tracing[tracing]
-
-    ffx = _get_ffx_from_tracing(tracing)
-    if ffx is None:
-        _odpm_available_by_tracing[tracing] = True
-        return True
 
     output = ffx.run(
         ["component", "list"],
@@ -78,6 +64,7 @@ def _is_odpm_available(tracing: tracing_affordance.Tracing) -> bool:
 
 def _configure_polling_once(
     tracing: tracing_affordance.Tracing,
+    ffx: ffx_transport.FFX,
     polls_per_series_entry: int = DEFAULT_POLLS_PER_SERIES_ENTRY,
     poll_interval_ms: int = DEFAULT_POLL_INTERVAL_MS,
 ) -> None:
@@ -87,11 +74,6 @@ def _configure_polling_once(
     configuration after that.
     """
     if tracing in _configured_polling_instances:
-        return
-
-    ffx = _get_ffx_from_tracing(tracing)
-    if ffx is None:
-        _configured_polling_instances.add(tracing)
         return
 
     cmd = (
@@ -113,15 +95,18 @@ def _configure_polling_once(
     _LOGGER.debug(f"ODPM polling configuration:\n{output.strip()}")
 
 
-async def start_trace(tracing: tracing_affordance.Tracing) -> None:
+async def start_trace(
+    tracing: tracing_affordance.Tracing,
+    ffx: ffx_transport.FFX,
+) -> None:
     """Starts a background trace session for ODPM.
 
     Raises:
         RuntimeError: If the ODPM component is not available on the device.
     """
-    if not _is_odpm_available(tracing):
+    if not _is_odpm_available(tracing, ffx=ffx):
         raise RuntimeError(f"ODPM moniker {ODPM_MONIKER} not found on device.")
-    _configure_polling_once(tracing)
+    _configure_polling_once(tracing, ffx=ffx)
     _LOGGER.info("Starting ODPM background trace...")
     if not tracing.is_session_initialized():
         tracing.initialize(categories=ODPM_TRACE_CATEGORIES)
@@ -275,16 +260,18 @@ async def record_odpm_metrics(
     test_name: str,
     rail: str = ODPM_WLAN_RAIL,
     save_raw_trace: bool = False,
+    *,
+    ffx: ffx_transport.FFX,
 ) -> AsyncGenerator[None, None]:
     """Context manager that records ODPM trace metrics for a specific block."""
-    if not _is_odpm_available(tracing):
+    if not _is_odpm_available(tracing, ffx=ffx):
         _LOGGER.warning(
             f"ODPM moniker {ODPM_MONIKER} not found on device; skipping ODPM metrics."
         )
         yield
         return
 
-    await start_trace(tracing)
+    await start_trace(tracing, ffx=ffx)
     succeeded = False
     try:
         yield

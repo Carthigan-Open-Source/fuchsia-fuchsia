@@ -128,6 +128,7 @@ class FirmwarePowerModesTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.dut.tracing,
             test_case_path=self.test_case_path,
             test_name=self.current_test_info.name,
+            ffx=self.dut.ffx,
         ):
             try:
                 ping_result = await self.dut.netstack.ping(ap_address)
