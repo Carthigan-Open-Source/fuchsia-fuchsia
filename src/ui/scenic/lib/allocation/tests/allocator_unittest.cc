@@ -30,19 +30,19 @@ using integration_tests::ReturnPromise;
 namespace allocation {
 namespace test {
 
-#define REGISTER_BUFFER_COLLECTION(allocator, export_token, token, usage, expect_success)  \
-  if (expect_success) {                                                                    \
-    EXPECT_CALL(*mock_buffer_collection_importer_,                                         \
-                ImportBufferCollection(fsl::GetKoid(export_token.value().get()), _, _, _)) \
-        .WillOnce(ReturnPromise(fpromise::ok()));                                          \
-  }                                                                                        \
-  bool processed_callback = false;                                                         \
-  allocator->RegisterBufferCollection(CreateArgs(std::move(export_token), token, usage),   \
-                                      [&processed_callback](auto result) {                 \
-                                        EXPECT_EQ(expect_success, result.is_ok());         \
-                                        processed_callback = true;                         \
-                                      });                                                  \
-  RunLoopUntil([&processed_callback] { return processed_callback; });                      \
+#define REGISTER_BUFFER_COLLECTION(allocator, export_token, token, usage, expect_success)     \
+  if (expect_success) {                                                                       \
+    EXPECT_CALL(*mock_buffer_collection_importer_,                                            \
+                ImportBufferCollection(fsl::GetKoid(export_token.value().get()), _, _, _, _)) \
+        .WillOnce(ReturnPromise(fpromise::ok()));                                             \
+  }                                                                                           \
+  bool processed_callback = false;                                                            \
+  allocator->RegisterBufferCollection(CreateArgs(std::move(export_token), token, usage),      \
+                                      [&processed_callback](auto result) {                    \
+                                        EXPECT_EQ(expect_success, result.is_ok());            \
+                                        processed_callback = true;                            \
+                                      });                                                     \
+  RunLoopUntil([&processed_callback] { return processed_callback; });                         \
   EXPECT_TRUE(processed_callback);
 
 RegisterBufferCollectionArgs CreateArgs(
@@ -160,7 +160,7 @@ TEST_P(AllocatorTestParameterized, RegisterBufferCollectionThroughAllocatorChann
   bool processed_callback = false;
   auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
   const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(koid, _, _, _))
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(koid, _, _, _, _))
       .WillOnce(ReturnPromise(fpromise::ok()));
   fuchsia_ui_composition::AllocatorRegisterBufferCollectionRequest register_request;
   register_request.args(CreateArgs(std::move(ref_pair.export_token), CreateToken(), usage));
@@ -200,7 +200,7 @@ TEST_P(AllocatorTestParameterized, RegisterBufferCollectionThroughMultipleAlloca
     bool processed_callback = false;
     auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
     const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(koid, _, _, _))
+    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(koid, _, _, _, _))
         .WillOnce(ReturnPromise(fpromise::ok()));
     fuchsia_ui_composition::AllocatorRegisterBufferCollectionRequest register_request;
     register_request.args(CreateArgs(std::move(ref_pair.export_token), CreateToken(), usage));
@@ -273,7 +273,7 @@ TEST_P(AllocatorTestParameterized, RegisterBufferCollectionErrorCases) {
   // The buffer importer call can fail.
   {
     // Mock the importer call to fail.
-    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(_, _, _, _))
+    EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(_, _, _, _, _))
         .WillOnce(ReturnPromise(fpromise::error()));
     auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
     REGISTER_BUFFER_COLLECTION(allocator, ref_pair.export_token, CreateToken(), usage, false);
@@ -313,10 +313,10 @@ TEST_P(AllocatorTestParameterized, BufferCollectionImportPassesAndFailsOnDiffere
   const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
 
   // Return failure from the local importer.
-  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(koid, _, _, _))
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferCollection(koid, _, _, _, _))
       .Times(testing::AtLeast(0))
       .WillRepeatedly(ReturnPromise(fpromise::ok()));
-  EXPECT_CALL(*local_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _))
+  EXPECT_CALL(*local_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _, _))
       .WillOnce(ReturnPromise(fpromise::error()));
 
   // Expect buffer collection to be released from both instances.
@@ -438,7 +438,7 @@ TEST_F(AllocatorTest, RegisterDefaultAndScreenshotBufferCollections) {
   auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
   const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
 
-  EXPECT_CALL(*default_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _))
+  EXPECT_CALL(*default_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _, _))
       .WillOnce(ReturnPromise(fpromise::ok()));
   bool processed_callback = false;
   allocator->RegisterBufferCollection(CreateArgs(std::move(ref_pair.export_token), CreateToken(),
@@ -454,7 +454,8 @@ TEST_F(AllocatorTest, RegisterDefaultAndScreenshotBufferCollections) {
   auto ref_pair2 = allocation::cpp::BufferCollectionImportExportTokens::New();
   const auto koid2 = fsl::GetKoid(ref_pair2.export_token.value().get());
 
-  EXPECT_CALL(*screenshot_mock_buffer_collection_importer, ImportBufferCollection(koid2, _, _, _))
+  EXPECT_CALL(*screenshot_mock_buffer_collection_importer,
+              ImportBufferCollection(koid2, _, _, _, _))
       .WillOnce(ReturnPromise(fpromise::ok()));
   processed_callback = false;
   allocator->RegisterBufferCollection(CreateArgs(std::move(ref_pair2.export_token), CreateToken(),
@@ -491,9 +492,9 @@ TEST_F(AllocatorTest, RegisterBufferCollectionCombined) {
   auto ref_pair = allocation::cpp::BufferCollectionImportExportTokens::New();
   const auto koid = fsl::GetKoid(ref_pair.export_token.value().get());
 
-  EXPECT_CALL(*default_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _))
+  EXPECT_CALL(*default_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _, _))
       .WillOnce(ReturnPromise(fpromise::ok()));
-  EXPECT_CALL(*screenshot_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _))
+  EXPECT_CALL(*screenshot_mock_buffer_collection_importer, ImportBufferCollection(koid, _, _, _, _))
       .WillOnce(ReturnPromise(fpromise::ok()));
 
   RegisterBufferCollectionUsages usages;

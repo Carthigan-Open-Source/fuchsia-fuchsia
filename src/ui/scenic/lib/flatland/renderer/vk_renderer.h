@@ -35,10 +35,9 @@ escher::Rectangle2D GetNormalizedUvRect(const ResolvedLayer& layer);
 // Implementation of the Flatland Renderer interface that relies on Escher and
 // by extension the Vulkan API.
 //
-// `ImportBufferCollection()`, `ReleaseBufferCollection()`, and `ImportBufferImage()` accept only
-// `kRenderTarget` and `kReadback`; `kClientImage` aborts via `FX_CHECK` and is imported through
-// `CreateGpuCollection()` / `CreateGpuImage()` via `ImageImporterImpl`
-// (image_import/DESIGN.md#renderer-contract).
+// The `BufferCollectionImporter` overrides accept only `kRenderTarget` and `kReadback`;
+// `kClientImage` aborts via `FX_CHECK` and is imported through `CreateGpuCollection()` /
+// `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
 class VkRenderer final : public Renderer {
  public:
   explicit VkRenderer(escher::EscherWeakPtr escher);
@@ -54,7 +53,7 @@ class VkRenderer final : public Renderer {
   fit::result<ImportImageError, std::unique_ptr<GpuImage>> CreateGpuImage(
       const ImageMetadata& metadata, GpuCollection& collection, uint64_t per_buffer_bytes) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   // Only called from the main thread.
   fpromise::promise<> ImportBufferCollection(
       GlobalBufferCollectionId collection_id,
@@ -62,17 +61,17 @@ class VkRenderer final : public Renderer {
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> buffer_collection_token,
       BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   // Only called from the main thread.
   void ReleaseBufferCollection(GlobalBufferCollectionId collection_id,
                                BufferCollectionUsage usage) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   // Only called from the main thread.
   fpromise::promise<> ImportBufferImage(const ImageMetadata& metadata,
                                         BufferCollectionUsage usage) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   // Only called from the main thread.
   void ReleaseBufferImage(GlobalImageId image_id) override;
 

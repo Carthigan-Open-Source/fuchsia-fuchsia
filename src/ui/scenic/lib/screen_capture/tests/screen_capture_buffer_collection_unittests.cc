@@ -48,7 +48,7 @@ class ScreenCaptureBufferCollectionTest : public flatland::RendererTest {
     // Import into ScreenCaptureBufferCollectionImporter.
     auto promise =
         importer_->ImportBufferCollection(collection_id, sysmem_allocator, std::move(dup_token),
-                                          BufferCollectionUsage::kRenderTarget);
+                                          BufferCollectionUsage::kRenderTarget, std::nullopt);
     EXPECT_TRUE(RunPromise(std::move(promise)));
 
     fidl::SyncClient<fuchsia_sysmem2::BufferCollection> buffer_collection;
@@ -119,8 +119,9 @@ VK_TEST_F(ScreenCaptureBufferCollectionTest, ImportAndReleaseBufferCollection) {
 
   // Import into ScreenCaptureBufferCollectionImporter.
   auto collection_id = allocation::GenerateUniqueBufferCollectionId();
-  auto promise = importer_->ImportBufferCollection(
-      collection_id, sysmem_allocator, std::move(dup_token), BufferCollectionUsage::kRenderTarget);
+  auto promise =
+      importer_->ImportBufferCollection(collection_id, sysmem_allocator, std::move(dup_token),
+                                        BufferCollectionUsage::kRenderTarget, std::nullopt);
   EXPECT_TRUE(RunPromise(std::move(promise)));
 
   // Cleanup.
@@ -147,7 +148,7 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage) {
   metadata.identifier = display::ImageId(1);
 
   // Verify image has been imported correctly.
-  auto promise = importer_->ImportBufferImage(metadata);
+  auto promise = importer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
   EXPECT_TRUE(RunPromise(std::move(promise)));
 
   // Cleanup.
@@ -193,7 +194,7 @@ VK_TEST_F(ScreenCaptureBufferCollectionTest, ImportBufferCollection_ErrorCases) 
     EXPECT_TRUE(result.ok());
     auto promise =
         importer_->ImportBufferCollection(collection_id, sysmem_allocator, std::move(token_client),
-                                          BufferCollectionUsage::kRenderTarget);
+                                          BufferCollectionUsage::kRenderTarget, std::nullopt);
     EXPECT_TRUE(RunPromise(std::move(promise)));
   }
 
@@ -209,7 +210,7 @@ VK_TEST_F(ScreenCaptureBufferCollectionTest, ImportBufferCollection_ErrorCases) 
     EXPECT_TRUE(result.ok());
     auto promise =
         importer_->ImportBufferCollection(collection_id, sysmem_allocator, std::move(token_client),
-                                          BufferCollectionUsage::kRenderTarget);
+                                          BufferCollectionUsage::kRenderTarget, std::nullopt);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
 }
@@ -231,7 +232,7 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
   {
     allocation::ImageMetadata metadata;
     metadata.collection_id = allocation::GenerateUniqueBufferCollectionId();
-    auto promise = importer_->ImportBufferImage(metadata);
+    auto promise = importer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
 
@@ -239,7 +240,7 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
   {
     allocation::ImageMetadata metadata;
     metadata.collection_id = 0;
-    auto promise = importer_->ImportBufferImage(metadata);
+    auto promise = importer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
 
@@ -249,7 +250,7 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
     metadata.collection_id = collection_id;
     metadata.width = 0;
     metadata.height = 0;
-    auto promise = importer_->ImportBufferImage(metadata);
+    auto promise = importer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
 
@@ -260,7 +261,7 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, ImportBufferImage_ErrorCases) {
     metadata.width = 32;
     metadata.height = 32;
     metadata.vmo_index = 3;
-    auto promise = importer_->ImportBufferImage(metadata);
+    auto promise = importer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
     EXPECT_FALSE(RunPromise(std::move(promise)));
   }
 
@@ -299,8 +300,9 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, GetBufferCollectionBufferCount_Buffe
   // Create Sysmem tokens.
   auto [local_token, dup_token] = flatland::SysmemTokens::Create(sysmem_allocator);
   // Import into ScreenCaptureBufferCollectionImporter.
-  auto promise = importer_->ImportBufferCollection(
-      collection_id, sysmem_allocator, std::move(dup_token), BufferCollectionUsage::kRenderTarget);
+  auto promise =
+      importer_->ImportBufferCollection(collection_id, sysmem_allocator, std::move(dup_token),
+                                        BufferCollectionUsage::kRenderTarget, std::nullopt);
   EXPECT_TRUE(RunPromise(std::move(promise)));
 
   auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();

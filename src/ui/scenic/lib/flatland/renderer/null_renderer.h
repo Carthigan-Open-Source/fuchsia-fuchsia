@@ -22,10 +22,9 @@ using allocation::BufferCollectionUsage;
 // A renderer implementation used for validation. It does everything a standard
 // renderer implementation does except for actually rendering.
 //
-// `ImportBufferCollection()`, `ReleaseBufferCollection()`, and `ImportBufferImage()` accept only
-// `kRenderTarget` and `kReadback`; `kClientImage` aborts via `FX_CHECK` and is imported through
-// `CreateGpuCollection()` / `CreateGpuImage()` via `ImageImporterImpl`
-// (image_import/DESIGN.md#renderer-contract).
+// The `BufferCollectionImporter` overrides accept only `kRenderTarget` and `kReadback`;
+// `kClientImage` aborts via `FX_CHECK` and is imported through `CreateGpuCollection()` /
+// `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
 class NullRenderer final : public Renderer {
  public:
   ~NullRenderer() override;
@@ -38,22 +37,22 @@ class NullRenderer final : public Renderer {
       const allocation::ImageMetadata& metadata, GpuCollection& collection,
       uint64_t per_buffer_bytes) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
       std::optional<fuchsia_math::SizeU> size) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   void ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
                                BufferCollectionUsage usage) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata,
                                         BufferCollectionUsage usage) override;
 
-  // `Renderer`:
+  // |BufferCollectionImporter|
   void ReleaseBufferImage(allocation::GlobalImageId image_id) override;
 
   // |Renderer|.

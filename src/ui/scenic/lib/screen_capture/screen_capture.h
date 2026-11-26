@@ -13,11 +13,10 @@
 #include <deque>
 #include <unordered_map>
 
-#include "src/ui/scenic/lib/allocation/image_metadata.h"
+#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/engine/engine.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
-#include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
 
 using glm::vec2;
 using GetRenderables = std::function<flatland::Renderables()>;
@@ -30,8 +29,8 @@ class ScreenCapture : public fidl::WireServer<fuchsia_ui_composition::ScreenCapt
       const std::vector<flatland::ResolvedLayer>& layers,
       fuchsia_ui_composition::wire::Rotation rotation, uint32_t image_width, uint32_t image_height);
 
-  ScreenCapture(std::shared_ptr<ScreenCaptureBufferCollectionImporter>
-                    screen_capture_buffer_collection_importer,
+  ScreenCapture(const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
+                    buffer_collection_importers,
                 std::shared_ptr<flatland::Renderer> renderer, GetRenderables get_renderables);
 
   ~ScreenCapture() override;
@@ -76,7 +75,7 @@ class ScreenCapture : public fidl::WireServer<fuchsia_ui_composition::ScreenCapt
   // Clients cannot use zero as an Image ID.
   static constexpr int64_t kInvalidId = 0;
 
-  std::shared_ptr<ScreenCaptureBufferCollectionImporter> screen_capture_buffer_collection_importer_;
+  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers_;
 
   // Holds all registered images.
   std::unordered_map<int64_t, allocation::ImageMetadata> image_ids_;

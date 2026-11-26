@@ -17,10 +17,15 @@ class MockBufferCollectionImporter : public BufferCollectionImporter {
   MOCK_METHOD(fpromise::promise<>, ImportBufferCollection,
               (GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
                fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>,
-               allocation::BufferCollectionUsage),
+               allocation::BufferCollectionUsage, std::optional<fuchsia_math::SizeU>),
               (override));
   MOCK_METHOD(void, ReleaseBufferCollection,
               (GlobalBufferCollectionId, allocation::BufferCollectionUsage), (override));
+
+  MOCK_METHOD(fpromise::promise<>, ImportBufferImage,
+              (const ImageMetadata&, allocation::BufferCollectionUsage), (override));
+
+  MOCK_METHOD(void, ReleaseBufferImage, (GlobalImageId), (override));
 };
 
 }  // namespace allocation

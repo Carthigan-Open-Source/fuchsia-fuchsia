@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "src/lib/fsl/handles/object_info.h"
+#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 
 using flatland::SrcToDest;
@@ -23,20 +24,18 @@ using fuchsia_ui_composition::wire::Orientation;
 using fuchsia_ui_composition::wire::Rotation;
 using fuchsia_ui_composition::wire::ScreenCaptureConfig;
 using fuchsia_ui_composition::wire::ScreenCaptureError;
+using std::vector;
 
 namespace screen_capture {
 
-ScreenCapture::ScreenCapture(std::shared_ptr<ScreenCaptureBufferCollectionImporter>
-                                 screen_capture_buffer_collection_importer,
+ScreenCapture::ScreenCapture(const vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
+                                 buffer_collection_importers,
                              std::shared_ptr<flatland::Renderer> renderer,
                              GetRenderables get_renderables)
-    : screen_capture_buffer_collection_importer_(
-          std::move(screen_capture_buffer_collection_importer)),
+    : buffer_collection_importers_(buffer_collection_importers),
       renderer_(std::move(renderer)),
       get_renderables_(std::move(get_renderables)),
-      executor_(async_get_default_dispatcher()) {
-  FX_DCHECK(screen_capture_buffer_collection_importer_);
-}
+      executor_(async_get_default_dispatcher()) {}
 
 ScreenCapture::~ScreenCapture() { ClearImages(); }
 
@@ -80,10 +79,6 @@ void ScreenCapture::Configure(
   }
 
   // Release any existing buffers and reset image_ids_ and available_buffers_
-  // TODO(https://fxbug.dev/584250961): Destroying `ScreenCapture` or calling `Configure()` again
-  // while a previous `Configure()`'s import continuations are pending leaks imported images, and
-  // overlapping `Configure()` calls let stale continuations corrupt `image_ids_`,
-  // `available_buffers_`, and `configure_state_`.
   ClearImages(ConfigureState::kConfiguring);
 
   // Create the associated metadata. Note that clients are responsible for ensuring reasonable
@@ -99,20 +94,42 @@ void ScreenCapture::Configure(
   fpromise::sequencer seq;
   std::vector<fpromise::promise<>> promises;
   promises.reserve(args.buffer_count());
-  // The loop starts each buffer's initial render-target import eagerly, and `seq` orders the
-  // continuations (the per-collection readback reset and fallback imports) in buffer order so later
-  // buffers observe the first buffer's reset.
+  // For each buffer in the collection, add the image to our importers.
   for (uint32_t i = 0; i < args.buffer_count(); i++) {
     metadata.identifier = allocation::GenerateUniqueImageId();
     metadata.vmo_index = i;
-    auto import_promise =
-        screen_capture_buffer_collection_importer_->ImportBufferImage(metadata).and_then(
-            [this, i, metadata]() {
+    std::vector<fpromise::promise<>> inner_promises;
+    inner_promises.reserve(buffer_collection_importers_.size());
+    for (auto& importer : buffer_collection_importers_) {
+      auto promise =
+          importer->ImportBufferImage(metadata, allocation::BufferCollectionUsage::kRenderTarget);
+      inner_promises.push_back(std::move(promise));
+    }
+    auto join_promise =
+        fpromise::join_promise_vector(std::move(inner_promises))
+            .and_then([this, i,
+                       metadata](std::vector<fpromise::result<>>& results) -> fpromise::result<> {
+              for (auto& result : results) {
+                if (!result.is_ok()) {
+                  // If this importer fails, we need to release the image from all of the importers
+                  // that successfully imported it and release all of the past buffer images as
+                  // well. Luckily we can do this right here instead of waiting for a fence since we
+                  // know these images are not being used by anything yet.
+                  for (uint32_t j = 0; j < results.size(); j++) {
+                    if (results[j].is_ok()) {
+                      buffer_collection_importers_[j]->ReleaseBufferImage(metadata.identifier);
+                    }
+                  }
+                  return fpromise::error();
+                }
+              }
               image_ids_[i] = metadata;
               available_buffers_.push_back(i);
               return fpromise::ok();
             });
-    promises.push_back(import_promise.wrap_with(seq));
+    // We use a sequencer to ensure that each buffer is processed sequentially. This is required so
+    // that if there is a failure importing an image, we don't end up in an inconsistent state.
+    promises.push_back(join_promise.wrap_with(seq));
   }
   auto join_promise =
       fpromise::join_promise_vector(std::move(promises))
@@ -258,7 +275,10 @@ void ScreenCapture::ReleaseFrame(
 
 void ScreenCapture::ClearImages(ConfigureState state) {
   for (auto& image_id : image_ids_) {
-    screen_capture_buffer_collection_importer_->ReleaseBufferImage(image_id.second.identifier);
+    auto identifier = image_id.second.identifier;
+    for (auto& buffer_collection_importer : buffer_collection_importers_) {
+      buffer_collection_importer->ReleaseBufferImage(identifier);
+    }
   }
   image_ids_.clear();
   available_buffers_.clear();

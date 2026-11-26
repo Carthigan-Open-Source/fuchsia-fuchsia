@@ -691,7 +691,7 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     if (expect_success) {
       EXPECT_CALL(*mock_buffer_collection_importer_,
                   ImportBufferCollection(fsl::GetKoid(bc_export_token.value().get()), ::testing::_,
-                                         ::testing::_, ::testing::_))
+                                         ::testing::_, ::testing::_, ::testing::_))
           .WillOnce(integration_tests::ReturnPromise(fpromise::ok()));
     }
     bool processed_callback = false;

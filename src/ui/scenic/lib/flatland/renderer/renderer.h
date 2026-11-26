@@ -7,9 +7,7 @@
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <fidl/fuchsia.math/cpp/fidl.h>
-#include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/fit/result.h>
-#include <lib/fpromise/promise.h>
 #include <lib/zx/event.h>
 
 #include <memory>
@@ -17,8 +15,6 @@
 
 #include "src/ui/lib/escher/geometry/types.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
-#include "src/ui/scenic/lib/allocation/id.h"
-#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
@@ -39,16 +35,15 @@ using Rectangle2D = escher::Rectangle2D;
 // agnostic to the implementation of the renderer, it is declared here as a virtual
 // interface, whose concrete implementation is to be injected into Flatland.
 //
-// `ImportBufferCollection()`, `ReleaseBufferCollection()`, and `ImportBufferImage()` accept only
-// `kRenderTarget` and `kReadback`; `kClientImage` aborts via `FX_CHECK` and is imported through
-// `CreateGpuCollection()` / `CreateGpuImage()` via `ImageImporterImpl`
-// (image_import/DESIGN.md#renderer-contract).
-class Renderer {
+// The `BufferCollectionImporter` overrides accept only `kRenderTarget` and `kReadback`;
+// `kClientImage` aborts via `FX_CHECK` and is imported through `CreateGpuCollection()` /
+// `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
+class Renderer : public allocation::BufferCollectionImporter {
  public:
   using GpuImage = ImportedImage::GpuImage;
   using GpuCollection = ImportedCollection::GpuCollection;
 
-  virtual ~Renderer() = default;
+  ~Renderer() override = default;
 
   // Main thread only. Binds `token` to a renderer buffer collection and sets
   // client-image constraints; destroying the returned slot on the main thread
@@ -83,43 +78,6 @@ class Renderer {
   virtual fit::result<ImportImageError, std::unique_ptr<GpuImage>> CreateGpuImage(
       const allocation::ImageMetadata& metadata, GpuCollection& collection,
       uint64_t per_buffer_bytes) = 0;
-
-  // Main thread only. Registers a render-target or readback buffer collection (`usage` must be
-  // `kRenderTarget` or `kReadback`) and sets this renderer's constraints on `token`. Passing
-  // `kClientImage` aborts; client collections are registered through `CreateGpuCollection()`
-  // instead.
-  //
-  // Preconditions: `collection_id != allocation::kInvalidId`, `token` is valid, and sysmem
-  // allocation for `token` has not completed yet. The returned promise may complete asynchronously,
-  // and `*this` and `sysmem_allocator` must outlive it. `size`, when set, constrains the image
-  // dimensions on `token`.
-  //
-  // Registrations are keyed by `(collection_id, usage)`. The promise resolves to an error if that
-  // pair is already registered.
-  virtual fpromise::promise<> ImportBufferCollection(
-      allocation::GlobalBufferCollectionId collection_id,
-      fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-      allocation::BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) = 0;
-
-  // Main thread only. Releases a render-target or readback buffer collection (`usage` must be
-  // `kRenderTarget` or `kReadback`). Passing `kClientImage` aborts. A no-op if
-  // `(collection_id, usage)` is not registered. May be called while images imported from the
-  // collection are still live.
-  virtual void ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
-                                       allocation::BufferCollectionUsage usage) = 0;
-
-  // Main thread only. Imports a render-target or readback image (`kRenderTarget` or `kReadback`)
-  // from a registered buffer collection. Passing `kClientImage` aborts; client images are imported
-  // through `CreateGpuImage()` instead. Sysmem allocation for `metadata.collection_id` must already
-  // be complete; the returned promise is already resolved (an error if allocation is incomplete).
-  virtual fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata,
-                                                allocation::BufferCollectionUsage usage) = 0;
-
-  // Main thread only. Releases a render-target image and any readback image imported with the same
-  // ID. `image_id` must not be `kInvalidImageId`; releasing any other ID that was never imported or
-  // has already been released is a no-op.
-  virtual void ReleaseBufferImage(allocation::GlobalImageId image_id) = 0;
 
   // Optional arguments passed to Renderer::Render().
   struct RenderArgs {

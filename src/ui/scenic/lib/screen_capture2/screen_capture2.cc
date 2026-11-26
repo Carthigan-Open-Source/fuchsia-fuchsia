@@ -89,11 +89,13 @@ void ScreenCapture::Configure(ConfigureRequestView request, ConfigureCompleter::
   for (uint32_t i = 0; i < buffer_count; i++) {
     metadata.identifier = allocation::GenerateUniqueImageId();
     metadata.vmo_index = i;
-    auto promise = screen_capture_buffer_collection_importer_->ImportBufferImage(metadata).and_then(
-        [this, i, metadata] {
-          image_ids_[i] = metadata;
-          available_buffers_.push_front(i);
-        });
+    auto promise =
+        screen_capture_buffer_collection_importer_
+            ->ImportBufferImage(metadata, allocation::BufferCollectionUsage::kRenderTarget)
+            .and_then([this, i, metadata] {
+              image_ids_[i] = metadata;
+              available_buffers_.push_front(i);
+            });
     promises.push_back(std::move(promise));
   }
   auto join_promise =

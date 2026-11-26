@@ -78,7 +78,7 @@ class Allocator : public fidl::Server<fuchsia_ui_composition::Allocator> {
   // run on |dispatcher_|.
   fidl::ServerBindingGroup<fuchsia_ui_composition::Allocator> bindings_;
 
-  // Used to import Flatland buffer collections to external services that Flatland does
+  // Used to import Flatland buffer collections and images to external services that Flatland does
   // not have knowledge of. Each importer is used for a different service.
   std::vector<std::shared_ptr<BufferCollectionImporter>> default_buffer_collection_importers_;
 
