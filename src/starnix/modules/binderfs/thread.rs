@@ -12,7 +12,7 @@ use starnix_core::task::{EventHandler, Kernel, Pid, Task, WaitCanceler, WaitQueu
 use starnix_logging::{log_trace, log_warn};
 use starnix_sync::{
     BinderThreadStateLock, EventWaitGuard, InterruptibleEvent, LockDepGuard, LockDepMutex,
-    ordered_lock,
+    LockGuarded, ordered_lock,
 };
 use starnix_uapi::vfs::FdEvents;
 
@@ -291,7 +291,7 @@ pub struct BinderThread {
 
     /// A hint as to the registration state of the thread. This is eventually consistent with the
     /// state protected by the lock.
-    pub registration: AtomicU8,
+    pub registration: LockGuarded<AtomicU8, BinderThreadState>,
 
     /// Event notified when this thread is blocked in `handle_thread_read` waiting for commands.
     /// Allows other threads to wake or assign PI ownership to this thread without acquiring
@@ -329,7 +329,7 @@ impl BinderThread {
             tid,
             thread,
             state,
-            registration: AtomicU8::new(RegistrationState::Unregistered.to_u8()),
+            registration: LockGuarded::new(AtomicU8::new(RegistrationState::Unregistered.to_u8())),
             command_event,
             command_queue_poll_waiters,
             freeze_waiters,
@@ -634,7 +634,10 @@ impl Drop for BinderThreadGuard<'_> {
         if self.had_pending_transactions && !self.guard.has_pending_transactions() {
             self.thread.freeze_waiters.notify_all();
         }
-        self.thread.registration.store(self.guard.registration.to_u8(), Ordering::Release);
+        self.thread
+            .registration
+            .write(&self.guard)
+            .store(self.guard.registration.to_u8(), Ordering::Release);
     }
 }
 

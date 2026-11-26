@@ -14,7 +14,9 @@ use crate::policy::{
     SecurityContext, XpermsBitmap, XpermsKind,
 };
 use crate::sid_table::{PortableSidTable, SidTable};
-use crate::sync::{LockDepMutex, SeLinuxSecurityServerStateLock, SeLinuxStatusLock};
+use crate::sync::{
+    LockDepGuard, LockDepMutex, LockGuarded, SeLinuxSecurityServerStateLock, SeLinuxStatusLock,
+};
 use crate::{
     FileClass, FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions,
     FileSystemMountSids, HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr,
@@ -25,7 +27,6 @@ use fuchsia_rcu::{RcuDroppable, RcuOptionArc, RcuReadScope};
 use starnix_logging::log_info;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -112,14 +113,12 @@ pub struct SecurityServer {
     portable_sids: LockDepMutex<PortableSidTable, SeLinuxSecurityServerStateLock>,
 
     /// True if the security server is enforcing, rather than permissive.
-    /// Only modified with the `state` lock taken.
-    is_enforcing: AtomicBool,
+    is_enforcing: LockGuarded<AtomicBool, SecurityServerState>,
 
     /// Count of changes to the active policy. Changes include both loads
     /// of complete new policies, and modifications to a previously loaded
     /// policy, e.g. by committing new values to conditional booleans in it.
-    /// Only modified with the `state` lock taken.
-    policy_change_count: AtomicU32,
+    policy_change_count: LockGuarded<AtomicU32, SecurityServerState>,
 
     /// Optional set of exceptions to apply to access checks, via `ExceptionsConfig`.
     exceptions: Vec<String>,
@@ -149,8 +148,8 @@ impl SecurityServer {
             state: LockDepMutex::new(SecurityServerState::default()),
             active_policy: RcuOptionArc::default(),
             portable_sids: LockDepMutex::new(PortableSidTable::default()),
-            is_enforcing: AtomicBool::new(false),
-            policy_change_count: AtomicU32::new(0),
+            is_enforcing: LockGuarded::new(AtomicBool::new(false)),
+            policy_change_count: LockGuarded::new(AtomicU32::new(0)),
             exceptions,
             allow_unimplemented,
         })
@@ -278,8 +277,8 @@ impl SecurityServer {
 
     /// Set to enforcing mode if `enforce` is true, permissive mode otherwise.
     pub fn set_enforcing(&self, enforcing: bool) {
-        self.with_mut_state_and_update_status(|_| {
-            self.is_enforcing.store(enforcing, Ordering::Release);
+        self.with_mut_state_and_update_status(|state| {
+            self.is_enforcing.write(state).store(enforcing, Ordering::Release);
         });
     }
 
@@ -610,9 +609,12 @@ impl SecurityServer {
     /// Locks the security server state for modification and calls the supplied function to update
     /// it. Once the update is complete, the configured `SeLinuxStatusPublisher` (if any) is called
     /// to update the userspace-facing "status" file to reflect the new state.
-    fn with_mut_state_and_update_status(&self, f: impl FnOnce(&mut SecurityServerState)) {
+    fn with_mut_state_and_update_status(
+        &self,
+        f: impl FnOnce(&mut LockDepGuard<'_, SecurityServerState>),
+    ) {
         let mut locked_state = self.state.lock();
-        f(locked_state.deref_mut());
+        f(&mut locked_state);
         self.update_status(&mut locked_state);
     }
 
@@ -621,7 +623,7 @@ impl SecurityServer {
     /// userspace-facing "status" file.
     fn with_mut_state_and_reset_cache(&self, f: impl FnOnce(&mut SecurityServerState)) {
         let mut locked_state = self.state.lock();
-        f(locked_state.deref_mut());
+        f(&mut locked_state);
 
         // Reset the shared AVC before incrementing `policy_change_count` or updating the
         // userspace-facing status file.
@@ -630,7 +632,7 @@ impl SecurityServer {
         // Use `Ordering::Release` so that any reader observing the incremented sequence number
         // (and executing an `Ordering::Acquire` fence on `PerThreadCache` reset) is guaranteed
         // to observe both the updated `active_policy` and the reset `access_vector_cache`.
-        self.policy_change_count.fetch_add(1, Ordering::Release);
+        self.policy_change_count.write(&locked_state).fetch_add(1, Ordering::Release);
         self.update_status(&mut locked_state);
     }
 

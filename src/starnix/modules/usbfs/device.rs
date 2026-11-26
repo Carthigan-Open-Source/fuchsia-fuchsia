@@ -17,7 +17,7 @@ use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::{FileObject, FileOps, fileops_impl_noop_sync, fileops_impl_seekable};
 use starnix_logging::track_stub;
 use starnix_sync::{
-    LockDepMutex, UsbfsControlSlotLock, UsbfsDeviceStateLock, UsbfsEndpointStateLock,
+    LockDepMutex, LockGuarded, UsbfsControlSlotLock, UsbfsDeviceStateLock, UsbfsEndpointStateLock,
     UsbfsEndpointTransferLock, UsbfsEndpointsLock, UsbfsFileUrbsLock, UsbfsOpenFilesLock,
 };
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
@@ -1732,7 +1732,7 @@ pub(crate) struct UsbDevice {
     /// `on_disconnect` has not yet drained the endpoint map, and any thread observing
     /// `disconnected == true` after a transfer error sees the disconnect state established by
     /// `on_disconnect`.
-    disconnected: AtomicBool,
+    disconnected: LockGuarded<AtomicBool, HashMap<u8, Arc<UsbEndpointClient>>>,
     /// Upper bound on the time spent draining cancelled requests before retiring an endpoint
     /// VMO.
     pub(crate) cancel_drain_timeout: zx::MonotonicDuration,
@@ -1777,7 +1777,7 @@ impl UsbDevice {
                 on_urb_prepared: None,
             }),
             endpoints: LockDepMutex::new(HashMap::new()),
-            disconnected: AtomicBool::new(false),
+            disconnected: LockGuarded::new(AtomicBool::new(false)),
             cancel_drain_timeout: DEFAULT_CANCEL_DRAIN_TIMEOUT,
             control_slot: Arc::new(ControlTransferSlot::new()),
             memory: Arc::default(),
@@ -1865,7 +1865,7 @@ impl UsbDevice {
                 on_urb_prepared: None,
             }),
             endpoints: LockDepMutex::new(self.endpoints.lock().clone()),
-            disconnected: AtomicBool::new(false),
+            disconnected: LockGuarded::new(AtomicBool::new(false)),
             cancel_drain_timeout: self.cancel_drain_timeout,
             control_slot: Arc::clone(&self.control_slot),
             memory: Arc::clone(&self.memory),
@@ -1983,7 +1983,7 @@ impl UsbDevice {
         // endpoint transfer slot is woken up before `finish_kill_urbs` waits for URB workers.
         let endpoints: Vec<_> = {
             let mut endpoints = self.endpoints.lock();
-            self.disconnected.store(true, Ordering::Release);
+            self.disconnected.write(&endpoints).store(true, Ordering::Release);
             endpoints.drain().collect()
         };
         let files_and_running: Vec<_> = self

@@ -18,6 +18,7 @@ use starnix_logging::{log_debug, log_warn};
 use starnix_modules_input_report_event_conversion::InputReportConverter;
 use starnix_sync::{
     DirectInputConverterLock, DirectInputReservedMinorsLock, DirectInputStateLock, LockDepMutex,
+    LockGuarded,
 };
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
@@ -186,8 +187,8 @@ pub struct DirectInputManager {
     kernel: Weak<Kernel>,
     shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
     ownership_event: OnceLock<zx::Event>,
-    ownership_active: Arc<AtomicBool>,
-    resume_generation: AtomicU64,
+    ownership_active: Arc<LockGuarded<AtomicBool, DirectInputState>>,
+    resume_generation: LockGuarded<AtomicU64, DirectInputState>,
     next_device_id: AtomicU32,
     state: LockDepMutex<DirectInputState, DirectInputStateLock>,
     reserved_minors: LockDepMutex<HashSet<u32>, DirectInputReservedMinorsLock>,
@@ -254,8 +255,8 @@ impl DirectInputManager {
             kernel,
             shortcut_handler,
             ownership_event,
-            ownership_active: Arc::new(AtomicBool::new(initial_active)),
-            resume_generation: AtomicU64::new(if initial_active { 1 } else { 0 }),
+            ownership_active: Arc::new(LockGuarded::new(AtomicBool::new(initial_active))),
+            resume_generation: LockGuarded::new(AtomicU64::new(if initial_active { 1 } else { 0 })),
             next_device_id: AtomicU32::new(1),
             state: LockDepMutex::new(DirectInputState {
                 is_paused: !initial_active,
@@ -607,7 +608,7 @@ impl DirectInputManager {
             return;
         }
         state.is_paused = true;
-        self.ownership_active.store(false, Ordering::SeqCst);
+        self.ownership_active.write(&state).store(false, Ordering::SeqCst);
         for (_, handle) in state.abort_handles.drain() {
             handle.abort();
         }
@@ -647,8 +648,8 @@ impl DirectInputManager {
             return;
         }
         state.is_paused = false;
-        self.resume_generation.fetch_add(1, Ordering::SeqCst);
-        self.ownership_active.store(true, Ordering::SeqCst);
+        self.resume_generation.write(&state).fetch_add(1, Ordering::SeqCst);
+        self.ownership_active.write(&state).store(true, Ordering::SeqCst);
 
         for device in state.devices.values() {
             let mut conv = device.converter.lock();
@@ -930,7 +931,7 @@ impl DirectInputManager {
         reader_proxy: fir::InputReportsReaderV2Proxy,
         input_device: InputDevice,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
-        ownership_active: Arc<AtomicBool>,
+        ownership_active: Arc<LockGuarded<AtomicBool, DirectInputState>>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         spawner: TaskSpawner,
         ack_threshold: u64,
@@ -1692,7 +1693,7 @@ mod tests {
             let file_handle = dev.input_device.open_test(&current_task).expect("open input device");
 
             // Simulate unowned input while keeping the active reader loop running
-            manager.ownership_active.store(false, Ordering::SeqCst);
+            manager.ownership_active.write(&manager.state.lock()).store(false, Ordering::SeqCst);
             assert!(!manager.is_ownership_active());
 
             let reader_server = reader_receiver.await.unwrap();
