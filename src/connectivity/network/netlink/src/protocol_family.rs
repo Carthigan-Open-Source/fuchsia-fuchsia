@@ -277,11 +277,11 @@ pub mod route {
         SetAcceptRaRtTable {
             interface: SysctlInterfaceSelector,
             value: AcceptRaRtTable,
-            responder: oneshot_sync::Sender<Result<(), SysctlError>>,
+            responder: fuchsia_sync::oneshot::Sender<Result<(), SysctlError>>,
         },
         GetAcceptRaRtTable {
             interface: SysctlInterfaceSelector,
-            responder: oneshot_sync::Sender<Result<AcceptRaRtTable, SysctlError>>,
+            responder: fuchsia_sync::oneshot::Sender<Result<AcceptRaRtTable, SysctlError>>,
         },
     }
 

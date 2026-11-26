@@ -660,7 +660,7 @@ impl<
                             }
                         })};
                         let result = result.await;
-                        responder.send(result)
+                        responder.send(result).expect("receiver must still exist");
                     }
                     AsyncWorkItem::Inner(RouteAsyncWork::GetAcceptRaRtTable { interface, responder }) => {
                         let interfaces = interfaces_worker.get_mut();
@@ -680,12 +680,12 @@ impl<
                                 interfaces.all_accept_ra_rt_table
                             }
                         }))();
-                        responder.send(result)
+                        responder.send(result).expect("receiver must still exist");
                     }
                     AsyncWorkItem::OnJoinMulticastGroup(
                             NetlinkRouteNotifiedGroup::Nduseropt, sender) => {
                         nduseropt_worker.get_mut().increment_clients_count().await;
-                        sender.send(());
+                        sender.send(()).expect("receiver must still exist");
                     }
                     AsyncWorkItem::OnLeaveMulticastGroup(groups) => {
                         for group in groups.into_iter() {
@@ -729,7 +729,7 @@ impl<
                             None => (),
                         }
                         if let Some(complete) = complete {
-                            complete.send(());
+                            complete.send(()).expect("receiver must still exist");
                         }
                     }
                 }

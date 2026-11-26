@@ -125,7 +125,8 @@ impl<C: NetlinkContext> Netlink<C> {
         interface: SysctlInterfaceSelector,
         value: i32,
     ) -> Result<(), SysctlError> {
-        let (responder, receiver) = oneshot_sync::channel();
+        let mut done = std::pin::pin!(fuchsia_sync::oneshot::Oneshot::new());
+        let (responder, receiver) = done.as_mut().split();
         self.route_async_work_sink
             .unbounded_send(AsyncWorkItem::Inner(RouteAsyncWork::SetAcceptRaRtTable {
                 interface,
@@ -133,7 +134,7 @@ impl<C: NetlinkContext> Netlink<C> {
                 responder,
             }))
             .map_err(|_| SysctlError::Disconnected)?;
-        receiver.receive().map_err(|_| SysctlError::Disconnected)?
+        receiver.recv().map_err(|_| SysctlError::Disconnected)?
     }
 
     /// Reads the accept_ra_rt_table sysctl for the selected interface.
@@ -141,14 +142,15 @@ impl<C: NetlinkContext> Netlink<C> {
         &self,
         interface: SysctlInterfaceSelector,
     ) -> Result<i32, SysctlError> {
-        let (responder, receiver) = oneshot_sync::channel();
+        let mut done = std::pin::pin!(fuchsia_sync::oneshot::Oneshot::new());
+        let (responder, receiver) = done.as_mut().split();
         self.route_async_work_sink
             .unbounded_send(AsyncWorkItem::Inner(RouteAsyncWork::GetAcceptRaRtTable {
                 interface,
                 responder,
             }))
             .map_err(|_| SysctlError::Disconnected)?;
-        Ok(receiver.receive().map_err(|_| SysctlError::Disconnected)??.into())
+        Ok(receiver.recv().map_err(|_| SysctlError::Disconnected)??.into())
     }
 
     /// Creates a new client of the `NETLINK_ROUTE` protocol family.

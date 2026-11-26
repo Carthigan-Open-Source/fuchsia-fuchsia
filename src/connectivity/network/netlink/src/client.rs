@@ -178,13 +178,13 @@ fn push_one_or_many<T: Hash + PartialEq + Eq + Copy>(
 #[derive(Derivative)]
 #[derivative(Debug(bound = ""))]
 pub(crate) enum AsyncWorkItem<F: ProtocolFamily> {
-    OnJoinMulticastGroup(F::NotifiedMulticastGroup, oneshot_sync::Sender<()>),
+    OnJoinMulticastGroup(F::NotifiedMulticastGroup, fuchsia_sync::oneshot::Sender<()>),
     // No synchronization is actually needed on this, it's just a cleanup signal.
     OnLeaveMulticastGroup(OneOrMany<F::NotifiedMulticastGroup>),
     OnSetMulticastGroups {
         joined: Option<OneOrMany<F::NotifiedMulticastGroup>>,
         left: Option<OneOrMany<F::NotifiedMulticastGroup>>,
-        complete: Option<oneshot_sync::Sender<()>>,
+        complete: Option<fuchsia_sync::oneshot::Sender<()>>,
     },
     Inner(F::AsyncWorkItem),
 }
@@ -193,7 +193,7 @@ pub(crate) enum AsyncWorkItem<F: ProtocolFamily> {
 #[derive(Debug)]
 pub enum AsyncWorkCompletionWaiter {
     /// Blocks until a signal is observed on the receiver.
-    Blocking(oneshot_sync::Receiver<()>),
+    Blocking(fuchsia_sync::oneshot::Receiver<'static, ()>),
     Noop,
 }
 
@@ -201,7 +201,7 @@ impl AsyncWorkCompletionWaiter {
     /// Blocks until asynchronous work is completed.
     pub fn wait_until_complete(self) {
         match self {
-            Self::Blocking(receiver) => receiver.receive().expect("signaler should not be dropped"),
+            Self::Blocking(receiver) => receiver.recv().expect("signaler should not be dropped"),
             Self::Noop => (),
         }
     }
@@ -253,7 +253,7 @@ impl<F: ProtocolFamily> ExternalClient<F> {
             return Ok(AsyncWorkCompletionWaiter::Noop);
         }
         if let Some(group) = F::should_notify_on_group_membership_change(group) {
-            let (sender, receiver) = oneshot_sync::channel();
+            let (sender, receiver) = fuchsia_sync::oneshot::channel();
 
             // NB: it's important that this is done under lock to avoid
             // reordering of setup and teardown events on the channel.
@@ -321,7 +321,7 @@ impl<F: ProtocolFamily> ExternalClient<F> {
         }
 
         let waiter = if joined.is_some() || left.is_some() {
-            let (sender, receiver) = oneshot_sync::channel();
+            let (sender, receiver) = fuchsia_sync::oneshot::channel();
 
             group_memberships_lock_guard
                 .async_work_sink
@@ -540,7 +540,7 @@ mod tests {
         let work = async_work_receiver.next().await.expect("should yield work");
         match work {
             AsyncWorkItem::OnJoinMulticastGroup((), sender) => {
-                sender.send(());
+                sender.send(()).expect("send should succeed");
             }
             item @ _ => panic!("should be join, not {item:?}"),
         }

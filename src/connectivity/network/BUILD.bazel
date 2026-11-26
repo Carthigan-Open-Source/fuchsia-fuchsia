@@ -100,7 +100,6 @@ test_suite(
     name = "host_tests",
     tests = [
         "//src/connectivity/network/dhcpv6/core:core_host_test",
-        "//src/connectivity/network/lib/oneshot-sync:host_tests",
         "//src/connectivity/network/lib/sockaddr:host_tests",
         "//src/connectivity/network/net-cli:host_tests",
         "//src/connectivity/network/netstack3:host_tests",
