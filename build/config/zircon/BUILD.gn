@@ -449,7 +449,7 @@ compiler_config("tiny") {
 # This has to be variant() rather than config() to be used in the toolchain
 # configs list.
 variant("static-pie-link") {
-  configs = [
+  compiler_configs = [
     ":link-pie",
     ":no-dynamic-linker",
   ]
