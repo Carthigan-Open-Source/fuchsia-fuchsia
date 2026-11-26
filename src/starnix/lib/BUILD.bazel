@@ -27,6 +27,8 @@ test_suite(
         "//src/starnix/lib/selinux:starnix-selinux-unit-tests",
         "//src/starnix/lib/seq_lock:seq_lock_tests",
         "//src/starnix/lib/split_enum_storage:split_enum_storage_unittests",
+        "//src/starnix/lib/starnix_c_file_buffer:tests",
+        "//src/starnix/lib/starnix_crypto:tests",
         "//src/starnix/lib/starnix_lifecycle:tests",
         "//src/starnix/lib/starnix_logging:tests",
         "//src/starnix/lib/starnix_rcu:tests",
@@ -41,6 +43,7 @@ test_suite(
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_sock_diag:tests",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils:tests",
         "//src/starnix/lib/thread_create_vmars:tests",
+        "//src/starnix/lib/usercopy:tests",
     ],
     visibility = ["//src/starnix:__pkg__"],
 )
