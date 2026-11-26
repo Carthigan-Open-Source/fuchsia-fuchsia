@@ -414,7 +414,9 @@ pub trait MemoryAllocator {
     fn remove_destroy_callback(&mut self, key: u64);
 
     /// Returns `true` if there are no outstanding allocations (or if allocated VMOs independently
-    /// own their pages). Allocators must be empty before being destroyed.
+    /// own their pages). Allocators should normally be empty on drop, but may be non-empty during
+    /// heap disconnect, restart, or shutdown (implementations should log a warning rather than
+    /// panicking).
     fn is_empty(&self) -> bool;
 
     /// Returns the process-unique allocator ID.

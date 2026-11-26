@@ -52,9 +52,12 @@ pub struct ExternalMemoryAllocator {
 impl Drop for ExternalMemoryAllocator {
     fn drop(&mut self) {
         self.watcher_task.take();
-        // Temporary porting note: matches pre-port C++ `~ExternalMemoryAllocator()`, which
-        // asserted `allocations_.empty()`.
-        debug_assert!(self.is_empty());
+        if !self.is_empty() && !std::thread::panicking() {
+            log::warn!(
+                "ExternalMemoryAllocator dropped with {} live allocations",
+                self.allocations.len()
+            );
+        }
     }
 }
 
@@ -326,6 +329,116 @@ mod tests {
         assert_eq!(owner.borrow().unbind_checks, 1);
 
         drop(allocator);
+        server_thread.join().unwrap();
+    }
+
+    #[fuchsia::test(logging = false)]
+    fn drop_with_live_allocation_does_not_panic() {
+        struct RecordingLogger {
+            records: Arc<std::sync::Mutex<Vec<(log::Level, String)>>>,
+        }
+
+        impl log::Log for RecordingLogger {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() <= log::Level::Warn
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    self.records.lock().unwrap().push((record.level(), record.args().to_string()));
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        log::set_boxed_logger(Box::new(RecordingLogger { records: Arc::clone(&records) })).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<fhw_sysmem::HeapMarker>();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut exec = fuchsia_async::LocalExecutor::default();
+            exec.run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                while let Some(Ok(req)) = stream.next().await {
+                    if let fhw_sysmem::HeapRequest::AllocateVmo { size, responder, .. } = req {
+                        let vmo = zx::Vmo::create(size).unwrap();
+                        responder.send(Ok(vmo)).unwrap();
+                    }
+                }
+            });
+        });
+
+        let mut exec = fuchsia_async::LocalExecutor::default();
+        exec.run_singlethreaded(async {
+            let owner = Rc::new(RefCell::new(DummyOwner::new()));
+            let owner_weak =
+                Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
+            let sync_proxy =
+                Rc::new(fhw_sysmem::HeapSynchronousProxy::new(client_end.into_channel()));
+            let proxy_weak = Rc::downgrade(&sync_proxy);
+            let props =
+                build_heap_properties_with_coherency_domain_support(true, true, true, false, false);
+            let mut allocator = ExternalMemoryAllocator::new(
+                Weak::clone(&owner_weak),
+                Rc::clone(&sync_proxy),
+                props.clone(),
+            );
+
+            let watcher_started = Rc::new(std::cell::Cell::new(false));
+            let watcher_started_for_task = Rc::clone(&watcher_started);
+            let watcher = fuchsia_async::Task::local(async move {
+                let _keep = sync_proxy;
+                watcher_started_for_task.set(true);
+                futures::future::pending::<()>().await;
+            });
+            allocator.set_peer_closed_watcher(watcher);
+            fuchsia_async::yield_now().await;
+            assert!(watcher_started.get());
+
+            let page = u64::from(zx::system_get_page_size());
+            let settings = fsysmem2::SingleBufferSettings {
+                buffer_settings: Some(fsysmem2::BufferMemorySettings {
+                    raw_vmo_size: Some(page),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let _live_vmo_0 =
+                allocator.allocate(page, None, &settings, Some("leaked-0"), 7, 0).unwrap();
+            let _live_vmo_1 =
+                allocator.allocate(page, None, &settings, Some("leaked-1"), 7, 1).unwrap();
+            assert!(!allocator.is_empty());
+
+            // Dropping while allocations are still live must log a warning without panicking, and
+            // cancelling `watcher_task` must drop `sync_proxy` on the next executor poll so
+            // `server_thread` sees peer-closed and terminates cleanly.
+            drop(allocator);
+            fuchsia_async::yield_now().await;
+            assert!(proxy_weak.upgrade().is_none());
+            assert_eq!(
+                records.lock().unwrap().as_slice(),
+                &[(
+                    log::Level::Warn,
+                    "ExternalMemoryAllocator dropped with 2 live allocations".to_string(),
+                )]
+            );
+
+            // Dropping an empty allocator must not emit any warnings.
+            records.lock().unwrap().clear();
+            let (empty_client_end, _empty_server_end) =
+                fidl::endpoints::create_endpoints::<fhw_sysmem::HeapMarker>();
+            let empty_proxy =
+                Rc::new(fhw_sysmem::HeapSynchronousProxy::new(empty_client_end.into_channel()));
+            let empty_allocator = ExternalMemoryAllocator::new(owner_weak, empty_proxy, props);
+            assert!(empty_allocator.is_empty());
+            drop(empty_allocator);
+            assert!(records.lock().unwrap().is_empty());
+        });
+
         server_thread.join().unwrap();
     }
 }
