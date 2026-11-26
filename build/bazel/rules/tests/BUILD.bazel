@@ -170,6 +170,7 @@ filegroup(
         "//build/bazel/rules/rust/tests:build_only_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
+        "//build/config/sanitizers/tests:analysis_tests",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )

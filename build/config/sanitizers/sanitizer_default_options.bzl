@@ -65,6 +65,25 @@ _COMMON_COPTS = [
 ]
 # LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.gni:common_copts)
 
+# Toolchain features disabled on the generated cc_library targets, which
+# must never be instrumented. In variant builds, the C++ toolchain enables
+# the individual sanitizer features (e.g. "hwasan", "lsan", "ubsan") by
+# default, and each of them implies "clang_sanitizer". Disabling only
+# "clang_sanitizer" makes Bazel's configure_features() fail with "The C++
+# toolchain ... unconditionally implies feature 'clang_sanitizer'", so the
+# implying features must be disabled as well.
+_DISABLED_FEATURES = [
+    "-clang_sanitizer",
+    "-instrumented",
+    "-asan",
+    "-hwasan",
+    "-lsan",
+    "-msan",
+    "-tsan",
+    "-ubsan",
+    "-sancov",
+]
+
 def _sanitizer_default_options_impl(name, visibility, deps, features = None, **kwargs):
     if name not in _DEFAULT_OPTIONS_BY_NAME:
         fail("sanitizer_default_options() target name must be one of %s, got %s" % (
@@ -78,7 +97,7 @@ def _sanitizer_default_options_impl(name, visibility, deps, features = None, **k
         name = name,
         srcs = ["//build/config/sanitizers:sanitizer_default_options.c"],
         copts = _COMMON_COPTS,
-        features = (features or []) + ["-clang_sanitizer", "-instrumented"],
+        features = (features if features != None else []) + _DISABLED_FEATURES,
         local_defines = [
             "DEFINE_SANITIZER_DEFAULT_OPTIONS=1",
             "SANITIZER_DEFAULT_OPTIONS_NAME=%s" % name,
@@ -145,7 +164,7 @@ def _sanitizer_extra_options_impl(name, visibility, sanitizer, args, deps = [], 
         name = name,
         srcs = srcs,
         copts = _COMMON_COPTS,
-        features = (features or []) + ["-clang_sanitizer", "-instrumented"],
+        features = (features if features != None else []) + _DISABLED_FEATURES,
         local_defines = [
             "DEFINE_SANITIZER_DEFAULT_OPTIONS=0",
             "SANITIZER_DEFAULT_OPTIONS_NAME=%s" % output_name,

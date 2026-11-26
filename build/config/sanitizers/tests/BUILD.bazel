@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load(
@@ -10,12 +11,134 @@ load(
     "extra_options_for_all_sanitizers",
 )
 load("//build/config/sanitizers:sanitizer_extra_options.bzl", "sanitizer_extra_options")
+load(
+    ":sanitizer_default_options_test.bzl",
+    "asan_variant_compile_test",
+    "hwasan_variant_compile_test",
+    "no_variant_compile_test",
+    "ubsan_variant_compile_test",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
+    tests = [
+        ":check_elf_section_test",
+        ":sanitizer_extra_options_test",
+    ],
     visibility = ["//visibility:public"],
+)
+
+# Built in the host configuration by
+# //build/bazel/rules/tests:quick_targets_to_build_in_host_configuration.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":asan_default_options_in_asan_variant_test",
+        ":dependent_library_in_asan_variant_test",
+        ":dependent_library_in_hwasan_variant_test",
+        ":extra_options_in_asan_variant_test",
+        ":extra_options_in_hwasan_variant_test",
+        ":hwasan_default_options_in_hwasan_variant_test",
+        ":lsan_tagged_options_in_hwasan_variant_test",
+        ":lsan_tagged_options_in_ubsan_variant_test",
+        ":lsan_tagged_options_without_variant_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+platform(
+    name = "flagless_fuchsia_arm64_platform",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        "@platforms//cpu:arm64",
+        "//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules",
+    ],
+    tags = ["manual"],
+)
+
+# Compile flags added by the C++ toolchain features of each variant.
+_HWASAN_VARIANT_COMPILE_FLAGS = [
+    "-fsanitize=hwaddress",
+    "-fsanitize=undefined",
+]
+
+_ASAN_VARIANT_COMPILE_FLAGS = [
+    "-fsanitize=address",
+    "-fsanitize=undefined",
+]
+
+# The options libraries must analyze successfully in variant builds and
+# never be instrumented themselves.
+hwasan_variant_compile_test(
+    name = "hwasan_default_options_in_hwasan_variant_test",
+    target_under_test = "//build/config/sanitizers:hwasan_default_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+hwasan_variant_compile_test(
+    name = "extra_options_in_hwasan_variant_test",
+    target_under_test = ":test_override_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+asan_variant_compile_test(
+    name = "asan_default_options_in_asan_variant_test",
+    target_under_test = "//build/config/sanitizers:asan_default_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+asan_variant_compile_test(
+    name = "extra_options_in_asan_variant_test",
+    target_under_test = ":test_override_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+# Libraries that depend on the options libraries stay instrumented.
+fx_cc_library(
+    name = "test_dependent_library",
+    srcs = ["target_for_elf_inspection.cc"],
+    tags = ["manual"],
+    deps = [":test_override_options"],
+)
+
+hwasan_variant_compile_test(
+    name = "dependent_library_in_hwasan_variant_test",
+    expected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+    target_under_test = ":test_dependent_library",
+)
+
+asan_variant_compile_test(
+    name = "dependent_library_in_asan_variant_test",
+    expected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+    target_under_test = ":test_dependent_library",
+)
+
+# Options that are only compiled in variants with the "lsan" tag.
+sanitizer_extra_options(
+    name = "test_lsan_tagged_options",
+    args = ["report_objects=1"],
+    sanitizer = "lsan",
+    variant_tags = ["lsan"],
+)
+
+hwasan_variant_compile_test(
+    name = "lsan_tagged_options_in_hwasan_variant_test",
+    target_under_test = ":test_lsan_tagged_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+ubsan_variant_compile_test(
+    name = "lsan_tagged_options_in_ubsan_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_lsan_tagged_options",
+)
+
+no_variant_compile_test(
+    name = "lsan_tagged_options_without_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_lsan_tagged_options",
 )
 
 # Baseline extra options
