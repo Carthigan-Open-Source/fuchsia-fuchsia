@@ -747,8 +747,12 @@ mod test {
             let (dev, _file_object) = new_kernel_objects(current_task).await;
             let device_id = 42;
             let initial_input_id = uapi::input_id { bustype: 1, vendor: 2, product: 3, version: 4 };
-            let initial_info =
-                crate::InputDeviceInfo::new(initial_input_id, "initial_name".to_string());
+            let initial_phys = Some("uinput/custom_phys".to_string());
+            let initial_info = crate::InputDeviceInfo::new_with_phys(
+                initial_input_id,
+                "initial_name".to_string(),
+                initial_phys.clone(),
+            );
             dev.input_relay_handle.device_infos.lock().insert(device_id, initial_info.clone());
 
             let updated_input_id =
@@ -764,10 +768,12 @@ mod test {
                 updated_name.clone(),
             );
 
-            // Verify that the existing InputDeviceInfoHandle was updated in-place without LockDep panic.
+            // Verify that the existing InputDeviceInfoHandle was updated in-place without LockDep
+            // panic and preserves pre-existing phys.
             let locked_info = initial_info.lock();
             assert_eq!(locked_info.input_id, updated_input_id);
             assert_eq!(locked_info.name, updated_name);
+            assert_eq!(locked_info.phys, initial_phys);
         })
         .await;
     }
@@ -946,6 +952,8 @@ mod test {
                 let info = device_infos.get(&102).expect("device info found").lock();
                 assert_eq!(info.name, "test_keyboard");
                 assert_eq!(info.input_id, input_id);
+                assert_eq!(info.phys, None);
+                assert_eq!(info.effective_phys(), "starnix/test_keyboard");
             }
 
             // Destroy device via ioctl
