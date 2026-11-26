@@ -1704,6 +1704,7 @@ config("no-tlsdesc") {
 
 # TODO(https://fxbug.dev/376323001): Disable "-Wnontrivial-memaccess" until
 # all instances are fixed.
+# LINT.IfChange(Wno-nontrivial-memaccess)
 config("Wno-nontrivial-memaccess") {
   visibility = [
     "//src/lib/android:*",
@@ -1713,6 +1714,8 @@ config("Wno-nontrivial-memaccess") {
     cflags = [ "-Wno-nontrivial-memaccess" ]
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:Wno-nontrivial-memaccess)
 
 # TODO(https://fxbug.dev/415133536): Disable "-Wunterminated-string-initialization"
 # until all instances are fixed.

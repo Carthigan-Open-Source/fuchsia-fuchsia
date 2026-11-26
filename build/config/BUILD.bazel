@@ -1123,6 +1123,18 @@ build_flags(
 )
 # LINT.ThenChange(BUILD.gn:Wno-unused-but-set-variable)
 
+# LINT.IfChange(Wno-nontrivial-memaccess)
+# NOTE: This assumes is_gcc == false in Bazel.
+build_flags(
+    name = "Wno-nontrivial-memaccess",
+    cflags = ["-Wno-nontrivial-memaccess"],
+    visibility = [
+        "//src/lib/android:__pkg__",
+        "//third_party/openweave-core/src/include:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:Wno-nontrivial-memaccess)
+
 # LINT.IfChange(Wno-deprecated-this-capture)
 build_flags(
     name = "Wno-deprecated-this-capture",

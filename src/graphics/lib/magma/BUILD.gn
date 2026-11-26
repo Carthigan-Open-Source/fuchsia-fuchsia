@@ -3,9 +3,12 @@
 # found in the LICENSE file.
 
 # This config allows inclusion of headers via relative paths from src
+# LINT.IfChange(magma_src_include_config)
 config("magma_src_include_config") {
   include_dirs = [ "src" ]
 }
+
+# LINT.ThenChange(BUILD.bazel:magma_src_include_config)
 
 # Included in //bundles/tools, this target should contain only tools.
 group("magma-tools") {

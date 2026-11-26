@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This config allows inclusion of headers via relative paths from src.
+# LINT.IfChange(magma_src_include_config)
+build_flags(
+    name = "magma_src_include_config",
+    include_dirs = ["src/graphics/lib/magma/src"],
+    visibility = [
+        "//src/graphics/lib/magma:__subpackages__",
+        "//src/graphics/magma:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:magma_src_include_config)
