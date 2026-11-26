@@ -415,6 +415,7 @@ lock_ordering! {
     Terminal(Nl80211ProxyLock),
     Terminal(NmfsNetworkManagerLock),
     Terminal(NotFoundCountsLock),
+    Terminal(NsMountRegistryLock),
     Terminal(OdpmProxyLock),
     Terminal(OdpmRailLastReadingLock),
     Terminal(PagerFilesByInodeLock),

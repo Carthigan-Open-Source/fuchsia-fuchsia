@@ -4,10 +4,90 @@
 use fidl::endpoints::create_endpoints;
 use fidl_fuchsia_component_runner as frunner;
 use fidl_fuchsia_unknown as funknown;
+use fxfs_unicode::CasefoldStr;
+use starnix_sync::{LockDepMutex, NsMountRegistryLock};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Returns whether canonical `path` refers to `/pkg` or a descendant under `/pkg/`.
+fn is_pkg_ns_path(path: &str) -> bool {
+    path == "/pkg" || path.starts_with("/pkg/")
+}
+
+/// Casefold-normalizes each segment of canonical `path` using Fxfs's Unicode casefolding rules.
+///
+/// Because Fxfs resolves subdirectories beneath any `+F` (casefolded) directory
+/// case-insensitively, normalizing all non-`/pkg` lease paths ensures differently-cased aliases
+/// under a casefolded directory collide without walking the remote hierarchy to query `+F` per
+/// ancestor. This intentionally over-constrains non-casefolded directories: two distinct
+/// case-sensitive sibling directories whose names differ only in case cannot be mounted
+/// concurrently.
+fn casefold_ns_path(path: &str) -> String {
+    let mut normalized = String::with_capacity(path.len());
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        normalized.push('/');
+        normalized.extend(CasefoldStr::new(segment).casefold_normalized_chars());
+    }
+    normalized
+}
+
+/// Returns whether two canonical namespace paths are equal or stand in a component-wise
+/// ancestor/descendant relationship.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    longer.starts_with(shorter)
+        && longer.as_bytes().get(shorter.len()).copied().unwrap_or(b'/') == b'/'
+}
+
+/// Tracks active non-`/pkg` container namespace paths held by mounted remote filesystems.
+#[derive(Debug, Default)]
+struct NsMountRegistry {
+    leases: LockDepMutex<BTreeSet<String>, NsMountRegistryLock>,
+}
+
+/// RAII lease releasing a container namespace path from `NsMountRegistry` when dropped.
+#[derive(Debug)]
+#[must_use = "dropping NsMountLease immediately releases the exclusive namespace mount lease"]
+pub struct NsMountLease {
+    registry: Arc<NsMountRegistry>,
+    path: String,
+}
+
+impl Drop for NsMountLease {
+    fn drop(&mut self) {
+        let removed = self.registry.leases.lock().remove(&self.path);
+        debug_assert!(removed, "NsMountLease path {} missing from registry", self.path);
+    }
+}
+
+impl NsMountRegistry {
+    /// Acquires an exclusive lease for canonical namespace `path`.
+    ///
+    /// Non-canonical `path` inputs fail with `ENOENT`. Paths under `/pkg` are exempt and return
+    /// `Ok(None)`. Any non-`/pkg` path whose casefold-normalized form overlaps an active lease
+    /// fails with `EBUSY`.
+    fn acquire(self: &Arc<Self>, path: &str) -> Result<Option<NsMountLease>, Errno> {
+        if !is_canonical_ns_path(path) {
+            return Err(errno!(ENOENT));
+        }
+        if is_pkg_ns_path(path) {
+            return Ok(None);
+        }
+
+        let normalized_path = casefold_ns_path(path);
+        let mut leases = self.leases.lock();
+        if leases.iter().any(|existing| paths_overlap(existing, &normalized_path)) {
+            return Err(errno!(EBUSY));
+        }
+
+        let inserted = leases.insert(normalized_path.clone());
+        debug_assert!(inserted, "NsMountRegistry inserted duplicate lease for {normalized_path}");
+        Ok(Some(NsMountLease { registry: Arc::clone(self), path: normalized_path }))
+    }
+}
 
 /// Purpose for which a container namespace directory is being opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +118,6 @@ fn is_disallowed_ns_dir_path(path: &str) -> bool {
     matches!(path, "/svc" | "/tmp_lifecycle")
         || path.starts_with("/svc/")
         || path.starts_with("/tmp_lifecycle/")
-}
-
-/// Returns whether canonical `path` refers to `/pkg` or a descendant under `/pkg/`.
-fn is_pkg_ns_path(path: &str) -> bool {
-    path == "/pkg" || path.starts_with("/pkg/")
 }
 
 /// Returns whether canonical `path` contains an `"fbe_keys"` segment.
@@ -100,11 +175,25 @@ pub fn check_ns_dir_path(
 pub struct ContainerNamespace {
     /// Internal collection of path to namespace entry.
     namespace_entries: HashMap<PathBuf, funknown::CloneableSynchronousProxy>,
+    /// Tracks active exclusive non-`/pkg` mount leases in this container namespace.
+    mount_registry: Arc<NsMountRegistry>,
 }
 
 impl ContainerNamespace {
     pub fn new() -> Self {
-        Self { namespace_entries: Default::default() }
+        Self {
+            namespace_entries: Default::default(),
+            mount_registry: Arc::new(NsMountRegistry::default()),
+        }
+    }
+
+    /// Acquires an exclusive mount lease for canonical namespace `path`.
+    ///
+    /// Non-canonical `path` inputs fail with `ENOENT`. Paths under `/pkg` are exempt and return
+    /// `Ok(None)`. Any non-`/pkg` path whose casefold-normalized form overlaps an active lease
+    /// fails with `EBUSY`.
+    pub(crate) fn acquire_mount_lease(&self, path: &str) -> Result<Option<NsMountLease>, Errno> {
+        self.mount_registry.acquire(path)
     }
 
     /// Returns a bool indicating whether this ContainerNamespace contains a
@@ -214,7 +303,10 @@ impl ContainerNamespace {
                 }
             }
         }
-        Ok(ContainerNamespace { namespace_entries: cloned_entries })
+        Ok(ContainerNamespace {
+            namespace_entries: cloned_entries,
+            mount_registry: Arc::new(NsMountRegistry::default()),
+        })
     }
 }
 
@@ -232,7 +324,10 @@ impl From<Vec<frunner::ComponentNamespaceEntry>> for ContainerNamespace {
                 );
             }
         }
-        ContainerNamespace { namespace_entries }
+        ContainerNamespace {
+            namespace_entries,
+            mount_registry: Arc::new(NsMountRegistry::default()),
+        }
     }
 }
 
@@ -720,5 +815,64 @@ mod test {
                 );
             }
         }
+    }
+
+    #[::fuchsia::test]
+    fn ns_mount_registry_rejects_non_canonical_and_exempts_pkg() {
+        let registry = Arc::new(NsMountRegistry::default());
+
+        // Non-canonical paths are rejected.
+        for invalid in ["", "/", "data/a", "/data/a/"] {
+            assert_eq!(registry.acquire(invalid).unwrap_err(), errno!(ENOENT));
+        }
+
+        // `/pkg` and `/pkg/...` are exempt and never return a lease.
+        assert!(registry.acquire("/pkg").unwrap().is_none());
+        assert!(registry.acquire("/pkg/data/dir").unwrap().is_none());
+        assert!(registry.acquire("/pkg/data/dir").unwrap().is_none());
+        assert!(registry.acquire("/pkg/data").unwrap().is_none());
+
+        // Sibling `/pkg_other` and non-lowercase `/PKG` are not `/pkg/...` and are exclusively
+        // leased.
+        let pkg_other_lease = registry.acquire("/pkg_other/dir").unwrap().expect("non-pkg lease");
+        assert_eq!(registry.acquire("/pkg_other/dir").unwrap_err(), errno!(EBUSY));
+        drop(pkg_other_lease);
+        let upper_pkg_lease = registry.acquire("/PKG/data/dir").unwrap().expect("non-pkg lease");
+        assert_eq!(registry.acquire("/PKG/data/dir").unwrap_err(), errno!(EBUSY));
+        drop(upper_pkg_lease);
+    }
+
+    #[::fuchsia::test]
+    fn ns_mount_registry_tracks_exclusive_leases() {
+        let registry = Arc::new(NsMountRegistry::default());
+        let lease_a = registry.acquire("/data/a").unwrap().expect("lease for /data/a");
+
+        // Exact, descendant, and ancestor overlaps fail with EBUSY.
+        assert_eq!(registry.acquire("/data/a").unwrap_err(), errno!(EBUSY));
+        assert_eq!(registry.acquire("/data/a/b").unwrap_err(), errno!(EBUSY));
+        assert_eq!(registry.acquire("/data").unwrap_err(), errno!(EBUSY));
+
+        // Casefold-normalized aliases (ASCII case, default-ignorable code points, and Unicode
+        // NFC/NFD equivalents) collide under Fxfs casefolding rules.
+        assert_eq!(registry.acquire("/data/A").unwrap_err(), errno!(EBUSY));
+        assert_eq!(registry.acquire("/data/A/b").unwrap_err(), errno!(EBUSY));
+        assert_eq!(registry.acquire("/data/a\u{200b}").unwrap_err(), errno!(EBUSY));
+        let lease_cafe =
+            registry.acquire("/data/caf\u{00e9}").unwrap().expect("lease for /data/café");
+        assert_eq!(registry.acquire("/data/CAFE\u{0301}").unwrap_err(), errno!(EBUSY));
+        assert_eq!(registry.acquire("/data/CAFE\u{0301}/sub").unwrap_err(), errno!(EBUSY));
+        drop(lease_cafe);
+
+        // Component-boundary check: `/data/ab` does not overlap `/data/a`.
+        let lease_ab = registry.acquire("/data/ab").unwrap().expect("sibling /data/ab allowed");
+
+        // Dropping `/data/a` releases it and allows descendant/ancestor acquisitions.
+        drop(lease_a);
+        let lease_a_sub = registry.acquire("/data/a/b").unwrap().expect("released /data/a");
+        assert_eq!(registry.acquire("/data/a").unwrap_err(), errno!(EBUSY));
+
+        drop(lease_a_sub);
+        drop(lease_ab);
+        let _reacquired = registry.acquire("/data").unwrap().expect("all children released");
     }
 }

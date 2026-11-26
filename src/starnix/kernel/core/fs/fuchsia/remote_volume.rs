@@ -4,7 +4,7 @@
 
 use crate::fs::fuchsia::RemoteFs;
 use crate::task::CurrentTask;
-use crate::task::container_namespace::NamespaceNodePurpose;
+use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
@@ -31,6 +31,7 @@ pub struct RemoteVolume<I> {
     remotefs: RemoteFs<I>,
     exposed_dir_proxy: fio::DirectorySynchronousProxy,
     crypt_service: Arc<CryptService>,
+    _ns_lease: Option<NsMountLease>,
 }
 
 impl<I> RemoteVolume<I> {
@@ -325,7 +326,7 @@ pub fn new_remote_vol(
 
     let open_flags =
         fio::PERM_READABLE | fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_DIRECTORY;
-    let (root, subdir) = kernel.open_ns_dir(
+    let (root, subdir, ns_lease) = kernel.open_ns_dir(
         current_task,
         key_location,
         open_flags,
@@ -431,7 +432,8 @@ pub fn new_remote_vol(
         RemoteFs::new(root.into_channel(), rights, &options, "remotevol")?;
 
     let use_remote_ids = remotefs.use_remote_ids();
-    let remotevol = RemoteVolume { remotefs, exposed_dir_proxy, crypt_service };
+    let remotevol =
+        RemoteVolume { remotefs, exposed_dir_proxy, crypt_service, _ns_lease: ns_lease };
     let fs =
         FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), remotevol, options)?;
 
@@ -448,13 +450,22 @@ pub fn new_remote_vol(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
+    use crate::task::Kernel;
+    use crate::task::container_namespace::ContainerNamespace;
+    use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_namespace_and_run};
     use crate::vfs::Namespace;
     use crate::vfs::buffers::VecInputBuffer;
+    use crate::vfs::fs_args::MountParams;
+    use fidl::endpoints::Proxy;
+    use fidl_fuchsia_component_runner as frunner;
+    use fidl_fuchsia_fshost::{StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream};
+    use futures::TryStreamExt;
     use fxfs_testing::TestFixture;
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::open_flags::OpenFlags;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{OnceLock, Weak};
 
     fn new_test_remote_volume(current_task: &CurrentTask, client: zx::Channel) -> FileSystemHandle {
         let (remotefs, root_node, info, node_id) = RemoteFs::new(
@@ -468,6 +479,7 @@ mod test {
             remotefs,
             exposed_dir_proxy: fio::DirectorySynchronousProxy::new(zx::Channel::create().0),
             crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
+            _ns_lease: None,
         };
         let fs = FileSystem::new(
             current_task.kernel(),
@@ -567,6 +579,158 @@ mod test {
             assert!(ctime_after_write_refresh > ctime_before_write);
         })
         .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_new_remote_vol_ns_lease_lifecycle() {
+        let fixture = TestFixture::new().await;
+        let ns_data = fuchsia_fs::directory::open_directory(
+            fixture.root(),
+            "ns_data",
+            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+        )
+        .await
+        .expect("create ns_data");
+        let vol_root = fuchsia_fs::directory::open_directory(
+            fixture.root(),
+            "vol_root",
+            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+        )
+        .await
+        .expect("create vol_root");
+
+        let kernel_ref: Arc<OnceLock<Weak<Kernel>>> = Arc::new(OnceLock::new());
+        let kernel_ref_for_admin = Arc::clone(&kernel_ref);
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count_for_admin = Arc::clone(&shutdown_count);
+        let vol_exposed = vfs::pseudo_directory! {
+            "root" => vfs::remote::remote_dir(vol_root),
+            "svc" => vfs::pseudo_directory! {
+                fidl_fuchsia_fs::AdminMarker::PROTOCOL_NAME => vfs::service::host(
+                    move |mut stream: fidl_fuchsia_fs::AdminRequestStream| {
+                        let kernel_ref = Arc::clone(&kernel_ref_for_admin);
+                        let shutdown_count = Arc::clone(&shutdown_count_for_admin);
+                        async move {
+                            while let Ok(Some(req)) = stream.try_next().await {
+                                match req {
+                                    fidl_fuchsia_fs::AdminRequest::Shutdown { responder } => {
+                                        let kernel = kernel_ref
+                                            .get()
+                                            .and_then(Weak::upgrade)
+                                            .expect("kernel alive during unmount");
+                                        // `RemoteVolume::unmount()` must finish shutting down the
+                                        // volume before `_ns_lease` is dropped.
+                                        assert_eq!(
+                                            kernel
+                                                .container_namespace
+                                                .acquire_mount_lease("/data/fbe_keys")
+                                                .unwrap_err(),
+                                            errno!(EBUSY),
+                                            "lease must remain held during Admin.Shutdown"
+                                        );
+                                        shutdown_count.fetch_add(1, Ordering::AcqRel);
+                                        let _ = responder.send();
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ),
+            },
+        };
+
+        let scope = vfs::ExecutionScope::new();
+        let fail_mount = Arc::new(AtomicBool::new(true));
+        let fail_mount_for_svc = Arc::clone(&fail_mount);
+        let scope_for_svc = scope.clone();
+        let svc_dir = vfs::pseudo_directory! {
+            StarnixVolumeProviderMarker::PROTOCOL_NAME => vfs::service::host(
+                move |mut stream: StarnixVolumeProviderRequestStream| {
+                    let fail_mount = Arc::clone(&fail_mount_for_svc);
+                    let vol_exposed = Arc::clone(&vol_exposed);
+                    let scope = scope_for_svc.clone();
+                    async move {
+                        while let Ok(Some(req)) = stream.try_next().await {
+                            match req {
+                                StarnixVolumeProviderRequest::Check { responder, .. } => {
+                                    let _ = responder.send(Ok(()));
+                                }
+                                StarnixVolumeProviderRequest::Mount {
+                                    exposed_dir,
+                                    responder,
+                                    ..
+                                } => {
+                                    if fail_mount.load(Ordering::Acquire) {
+                                        let _ = responder.send(Err(zx::Status::IO.into_raw()));
+                                    } else {
+                                        vfs::directory::serve_on(
+                                            Arc::clone(&vol_exposed),
+                                            fio::PERM_READABLE | fio::PERM_WRITABLE,
+                                            scope.clone(),
+                                            exposed_dir,
+                                        );
+                                        let _ = responder.send(Ok(&[0u8; 16]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            ),
+        };
+        let svc_proxy = vfs::directory::serve_read_only(svc_dir, scope.clone());
+
+        let container_namespace = ContainerNamespace::from(vec![
+            frunner::ComponentNamespaceEntry {
+                path: Some("/svc".to_string()),
+                directory: Some(svc_proxy.into_client_end().expect("svc client_end")),
+                ..Default::default()
+            },
+            frunner::ComponentNamespaceEntry {
+                path: Some("/data".to_string()),
+                directory: Some(ns_data.into_client_end().expect("data client_end")),
+                ..Default::default()
+            },
+        ]);
+
+        let mount_options = || FileSystemOptions {
+            params: MountParams::parse(b"keylocation=/data/fbe_keys".into())
+                .expect("parse keylocation"),
+            ..Default::default()
+        };
+
+        let shutdown_count_for_test = Arc::clone(&shutdown_count);
+        spawn_kernel_with_namespace_and_run(container_namespace, async move |current_task| {
+            kernel_ref.set(Arc::downgrade(current_task.kernel())).expect("set kernel");
+
+            // Failing in `StarnixVolumeProvider.Mount` after `open_ns_dir()` must release the
+            // acquired `/data/fbe_keys` lease so a subsequent mount can proceed.
+            assert_eq!(
+                new_remote_vol(current_task, mount_options()).unwrap_err(),
+                errno!(EIO),
+                "expected EIO from failing StarnixVolumeProvider.Mount"
+            );
+
+            // Mounting succeeds once the provider succeeds, and holds the exclusive lease for the
+            // lifetime of the returned `FileSystem`.
+            fail_mount.store(false, Ordering::Release);
+            let fs = new_remote_vol(current_task, mount_options())
+                .expect("mount should succeed after failed mount released lease");
+            assert_eq!(new_remote_vol(current_task, mount_options()).unwrap_err(), errno!(EBUSY));
+
+            // Dropping the `FileSystem` shuts down the volume while holding the lease, then
+            // releases the lease so the volume can be mounted again.
+            drop(fs);
+            assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 1);
+            let _remounted = new_remote_vol(current_task, mount_options())
+                .expect("remount should succeed after FileSystem drop");
+        })
+        .await;
+
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 2);
+        scope.shutdown();
+        scope.wait().await;
         fixture.close().await;
     }
 }

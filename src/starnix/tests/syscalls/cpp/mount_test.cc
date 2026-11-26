@@ -841,7 +841,7 @@ TEST_F(MountTest, BasicRemotefsMount) {
   }
 
   // Validate that `/data/basic` is correctly mounted and serviced by creating a file through one
-  // mount and opening it via a second mount of the same subdirectory.
+  // mount, unmounting it, and opening it via a second mount of the same subdirectory.
   ASSERT_SUCCESS(MakeDir("first_target"));
   auto first_target_dir = TestPath("first_target");
   auto first_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
@@ -849,29 +849,29 @@ TEST_F(MountTest, BasicRemotefsMount) {
 
   ASSERT_SUCCESS(MakeDir("second_target"));
   auto second_target_dir = TestPath("second_target");
-  auto second_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
-      "/data/basic", second_target_dir, "remotefs", MS_SYNCHRONOUS, nullptr));
-
-  // Create a file in the first mounted directory.
   auto new_file = first_target_dir + "/foo.txt";
+  auto previously_created_file = second_target_dir + "/foo.txt";
   unlink(new_file.c_str());
-  auto cleanup_file = fit::defer([&] { unlink(new_file.c_str()); });
+
+  // Create a file in the first mounted directory, then unmount before mounting the second.
   auto new_fd =
       fbl::unique_fd(open(new_file.c_str(), O_CREAT | O_EXCL | O_RDWR, S_IRUSR | S_IWUSR));
   ASSERT_TRUE(new_fd.is_valid());
   new_fd.reset();
+  first_mount.Unmount();
+  EXPECT_FALSE(test_helper::ReadMountInfoLine(first_target_dir).has_value());
 
-  // Confirm that we can find and open the file within the second directory.
-  auto previously_created_file = second_target_dir + "/foo.txt";
+  // Confirm that we can find, open, and remove the file via the second mount.
+  auto second_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "/data/basic", second_target_dir, "remotefs", MS_SYNCHRONOUS, nullptr));
+  auto cleanup_file = fit::defer([&] { unlink(previously_created_file.c_str()); });
   auto previously_created_fd = fbl::unique_fd(open(previously_created_file.c_str(), O_RDONLY));
   ASSERT_TRUE(previously_created_fd.is_valid());
   previously_created_fd.reset();
 
   cleanup_file.cancel();
-  ASSERT_THAT(unlink(new_file.c_str()), SyscallSucceeds());
-  first_mount.Unmount();
+  ASSERT_THAT(unlink(previously_created_file.c_str()), SyscallSucceeds());
   second_mount.Unmount();
-  EXPECT_FALSE(test_helper::ReadMountInfoLine(first_target_dir).has_value());
   EXPECT_FALSE(test_helper::ReadMountInfoLine(second_target_dir).has_value());
 }
 
@@ -2069,6 +2069,275 @@ TEST_F(DetachedMountTest, NoPropagationToDetachedMount) {
   EXPECT_THAT(mount((detached_sub_path + "/dir").c_str(), TestPath("target").c_str(), nullptr,
                     MS_BIND, nullptr),
               SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(MountTest, RemotefsNamespaceExclusiveLease) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsNamespaceExclusiveLease cannot be run on Linux, skipping.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("mount_a"));
+  ASSERT_SUCCESS(MakeDir("mount_b"));
+  ASSERT_SUCCESS(MakeDir("mount_bind"));
+  std::string mount_a = TestPath("mount_a");
+  std::string mount_b = TestPath("mount_b");
+  std::string mount_bind = TestPath("mount_bind");
+
+  {
+    test_helper::ScopedMount m_bind;
+    {
+      auto m_a =
+          test_helper::ScopedMount::Mount("/data/ns_excl_a", mount_a, "remotefs", 0, nullptr);
+      ASSERT_THAT(m_a, SyscallResultIsOk());
+
+      // Exact cross-type and descendant namespace overlaps are rejected with EBUSY.
+      EXPECT_THAT(test_helper::ScopedMount::Mount("/data/ns_excl_a", mount_b, "remote_bundle",
+                                                  MS_RDONLY, nullptr),
+                  SyscallResultIsErrno(EBUSY));
+      EXPECT_THAT(
+          test_helper::ScopedMount::Mount("/data/ns_excl_a/sub", mount_b, "remotefs", 0, nullptr),
+          SyscallResultIsErrno(EBUSY));
+
+      // Component-wise non-overlapping sibling paths can be mounted concurrently.
+      auto m_sibling =
+          test_helper::ScopedMount::Mount("/data/ns_excl_ab", mount_b, "remotefs", 0, nullptr);
+      ASSERT_THAT(m_sibling, SyscallResultIsOk());
+
+      // Bind-mounting `mount_a` shares the underlying filesystem and succeeds.
+      m_bind = ASSERT_RESULT_SUCCESS_AND_RETURN(
+          test_helper::ScopedMount::Mount(mount_a, mount_bind, "", MS_BIND, nullptr));
+    }
+
+    ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_a).has_value());
+    ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_b).has_value());
+
+    // Unmounting `mount_a` keeps the lease active until the bind mount is also unmounted.
+    EXPECT_THAT(test_helper::ScopedMount::Mount("/data/ns_excl_a", mount_a, "remotefs", 0, nullptr),
+                SyscallResultIsErrno(EBUSY));
+  }
+
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_bind).has_value());
+
+  // Releasing the final mount allows `/data/ns_excl_a` to be mounted again.
+  auto m_reacquired =
+      test_helper::ScopedMount::Mount("/data/ns_excl_a", mount_a, "remotefs", 0, nullptr);
+  ASSERT_THAT(m_reacquired, SyscallResultIsOk());
+}
+
+TEST_F(MountTest, RemotefsNamespaceLeaseBlocksAncestorForDescendant) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsNamespaceLeaseBlocksAncestorForDescendant cannot be run on "
+                    "Linux, skipping.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("mount_a"));
+  ASSERT_SUCCESS(MakeDir("mount_sub"));
+  std::string mount_a = TestPath("mount_a");
+  std::string mount_sub = TestPath("mount_sub");
+
+  auto cleanup_sub = fit::defer([&] {
+    auto m_cleanup =
+        test_helper::ScopedMount::Mount("/data/ns_desc_test", mount_a, "remotefs", 0, nullptr);
+    if (m_cleanup.is_ok()) {
+      rmdir((mount_a + "/sub").c_str());
+    }
+  });
+  {
+    auto m_parent =
+        test_helper::ScopedMount::Mount("/data/ns_desc_test", mount_a, "remotefs", 0, nullptr);
+    ASSERT_THAT(m_parent, SyscallResultIsOk());
+  }
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_a).has_value());
+
+  // Mounting a descendant blocks mounting the ancestor until the descendant is unmounted.
+  {
+    auto m_sub = test_helper::ScopedMount::Mount("/data/ns_desc_test/sub", mount_sub, "remotefs", 0,
+                                                 nullptr);
+    ASSERT_THAT(m_sub, SyscallResultIsOk());
+    EXPECT_THAT(
+        test_helper::ScopedMount::Mount("/data/ns_desc_test", mount_a, "remotefs", 0, nullptr),
+        SyscallResultIsErrno(EBUSY));
+  }
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_sub).has_value());
+
+  // Releasing the descendant allows the ancestor to be mounted again.
+  auto m_a = test_helper::ScopedMount::Mount("/data/ns_desc_test", mount_a, "remotefs", 0, nullptr);
+  ASSERT_THAT(m_a, SyscallResultIsOk());
+  EXPECT_THAT(rmdir((mount_a + "/sub").c_str()), SyscallSucceeds());
+  cleanup_sub.cancel();
+}
+
+TEST_F(MountTest, RemotefsNamespaceLeaseCasefold) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsNamespaceLeaseCasefold cannot be run on Linux, skipping.";
+  }
+
+  const std::string base_remote_dir = "/data/ns_casefold_lease";
+  ASSERT_SUCCESS(MakeDir("mount_a"));
+  ASSERT_SUCCESS(MakeDir("mount_b"));
+  std::string mount_a = TestPath("mount_a");
+  std::string mount_b = TestPath("mount_b");
+  std::string work_dirname;
+
+  auto cleanup = fit::defer([&] {
+    if (work_dirname.empty()) {
+      return;
+    }
+    auto cf_mount =
+        test_helper::ScopedMount::Mount(base_remote_dir, mount_a, "remotefs", 0, "casefold");
+    if (cf_mount.is_ok()) {
+      files::DeletePath(mount_a + "/" + work_dirname, /* recursive = */ true);
+    }
+  });
+
+  // Create a `+F` casefolded directory with ASCII and Unicode subdirectories.
+  {
+    auto cf_mount =
+        test_helper::ScopedMount::Mount(base_remote_dir, mount_a, "remotefs", 0, "casefold");
+    ASSERT_THAT(cf_mount, SyscallResultIsOk());
+    std::string work_path = mount_a + "/cf_lease_XXXXXX";
+    ASSERT_NE(mkdtemp(work_path.data()), nullptr) << strerror(errno);
+    work_dirname = files::GetBaseName(work_path);
+    ASSERT_THAT(mkdir((work_path + "/cf_dir").c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(test_helper::SetCasefold(work_path + "/cf_dir", /* enable = */ true),
+                SyscallResultIsOk());
+    ASSERT_THAT(mkdir((work_path + "/cf_dir/sub").c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(mkdir((work_path + "/cf_dir/sub/child").c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(mkdir((work_path + "/cf_dir/caf\xc3\xa9").c_str(), 0755), SyscallSucceeds());
+  }
+
+  const std::string remote_cf_dir = base_remote_dir + "/" + work_dirname + "/cf_dir";
+
+  // Mounting under a `+F` directory blocks differently-cased exact, descendant, and ancestor
+  // paths with EBUSY until unmounted.
+  {
+    auto m_sub =
+        test_helper::ScopedMount::Mount(remote_cf_dir + "/Sub", mount_a, "remotefs", 0, "casefold");
+    ASSERT_THAT(m_sub, SyscallResultIsOk());
+    EXPECT_THAT(
+        test_helper::ScopedMount::Mount(remote_cf_dir + "/sub", mount_b, "remotefs", 0, "casefold"),
+        SyscallResultIsErrno(EBUSY));
+    EXPECT_THAT(test_helper::ScopedMount::Mount(remote_cf_dir + "/SUB/child", mount_b, "remotefs",
+                                                0, "casefold"),
+                SyscallResultIsErrno(EBUSY));
+  }
+  {
+    auto m_child = test_helper::ScopedMount::Mount(remote_cf_dir + "/sub/child", mount_a,
+                                                   "remotefs", 0, "casefold");
+    ASSERT_THAT(m_child, SyscallResultIsOk());
+    EXPECT_THAT(
+        test_helper::ScopedMount::Mount(remote_cf_dir + "/SUB", mount_b, "remotefs", 0, "casefold"),
+        SyscallResultIsErrno(EBUSY));
+  }
+
+  // Unicode casefold + NFD normalization equivalents also collide with EBUSY.
+  {
+    auto m_nfc = test_helper::ScopedMount::Mount(remote_cf_dir + "/caf\xc3\xa9", mount_a,
+                                                 "remotefs", 0, "casefold");
+    ASSERT_THAT(m_nfc, SyscallResultIsOk());
+    EXPECT_THAT(test_helper::ScopedMount::Mount(remote_cf_dir + "/CAFE\xcc\x81", mount_b,
+                                                "remotefs", 0, "casefold"),
+                SyscallResultIsErrno(EBUSY));
+  }
+}
+
+TEST_F(MountTest, PkgNamespaceMountsExemptFromLease) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.PkgNamespaceMountsExemptFromLease cannot be run on Linux, skipping.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("pkg_remote"));
+  ASSERT_SUCCESS(MakeDir("pkg_bundle"));
+  std::string pkg_remote = TestPath("pkg_remote");
+  std::string pkg_bundle = TestPath("pkg_bundle");
+
+  // `/pkg/...` is exempt from exclusive namespace leases, even across filesystem types.
+  auto m_pkg_remote = test_helper::ScopedMount::Mount("/pkg/data/system", pkg_remote, "remotefs",
+                                                      MS_RDONLY, nullptr);
+  ASSERT_THAT(m_pkg_remote, SyscallResultIsOk());
+  auto m_pkg_bundle = test_helper::ScopedMount::Mount("/pkg/data/system", pkg_bundle,
+                                                      "remote_bundle", MS_RDONLY, nullptr);
+  ASSERT_THAT(m_pkg_bundle, SyscallResultIsOk());
+}
+
+TEST_F(MountTest, RemotevolNamespaceLease) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotevolNamespaceLease cannot be run on Linux, skipping.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("vol_mount"));
+  std::string vol_mount = TestPath("vol_mount");
+
+  // The test container's `/data` mount holds an active lease on `/data/fbe_keys`.
+  EXPECT_THAT(test_helper::ScopedMount::Mount("none", vol_mount, "remotevol", 0,
+                                              "keylocation=/data/fbe_keys"),
+              SyscallResultIsErrno(EBUSY));
+}
+
+TEST_F(MountTest, RemoteBundleFailedMountReleasesLease) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemoteBundleFailedMountReleasesLease cannot be run on Linux, "
+                    "skipping.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("mount_a"));
+  ASSERT_SUCCESS(MakeDir("mount_b"));
+  std::string mount_a = TestPath("mount_a");
+  std::string mount_b = TestPath("mount_b");
+
+  // Ensure `/data/ns_bundle_missing` exists as an empty directory without `metadata.v1`.
+  {
+    auto m_setup =
+        test_helper::ScopedMount::Mount("/data/ns_bundle_missing", mount_a, "remotefs", 0, nullptr);
+    ASSERT_THAT(m_setup, SyscallResultIsOk());
+  }
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_a).has_value());
+
+  // A failed `remote_bundle` mount must release its lease so a later `remotefs` mount succeeds.
+  EXPECT_THAT(test_helper::ScopedMount::Mount("/data/ns_bundle_missing", mount_b, "remote_bundle",
+                                              MS_RDONLY, nullptr),
+              SyscallResultIsErrno(EIO));
+  auto m_retry =
+      test_helper::ScopedMount::Mount("/data/ns_bundle_missing", mount_b, "remotefs", 0, nullptr);
+  ASSERT_THAT(m_retry, SyscallResultIsOk());
+}
+
+TEST_F(MountTest, RemotefsMntDetachKeepsLeaseUntilFdClosed) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsMntDetachKeepsLeaseUntilFdClosed cannot be run on Linux, "
+                    "skipping.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("detached"));
+  ASSERT_SUCCESS(MakeDir("other"));
+  std::string detached = TestPath("detached");
+  std::string other = TestPath("other");
+
+  ASSERT_THAT(mount("/data/ns_detach_test", detached.c_str(), "remotefs", 0, nullptr),
+              SyscallSucceeds());
+  auto cleanup_detached = fit::defer([&] { umount2(detached.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd held_fd(open(detached.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(held_fd.is_valid()) << strerror(errno);
+
+  ASSERT_THAT(umount2(detached.c_str(), MNT_DETACH), SyscallSucceeds());
+  cleanup_detached.cancel();
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(detached).has_value());
+
+  // While the open FD keeps the detached mount's filesystem alive, the exclusive namespace
+  // lease remains held: mounting a descendant or remounting the same path fails with EBUSY.
+  EXPECT_THAT(
+      test_helper::ScopedMount::Mount("/data/ns_detach_test/sub", other, "remotefs", 0, nullptr),
+      SyscallResultIsErrno(EBUSY));
+  EXPECT_THAT(test_helper::ScopedMount::Mount("/data/ns_detach_test", other, "remotefs", MS_RDONLY,
+                                              nullptr),
+              SyscallResultIsErrno(EBUSY));
+
+  // Closing the last FD drops the detached mount and filesystem, releasing the lease.
+  held_fd.reset();
+  auto m_remounted = test_helper::ScopedMount::Mount("/data/ns_detach_test", other, "remotefs",
+                                                     MS_RDONLY, nullptr);
+  ASSERT_THAT(m_remounted, SyscallResultIsOk());
 }
 
 }  // namespace

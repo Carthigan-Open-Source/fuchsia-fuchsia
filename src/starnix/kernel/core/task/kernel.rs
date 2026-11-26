@@ -11,7 +11,7 @@ use crate::power::{SuspendResumeManagerHandle, create_watcher_for_wake_events};
 use crate::ptrace::StopState;
 use crate::security::{self, AuditLogger};
 use crate::task::container_namespace::{
-    ContainerNamespace, NamespaceNodePurpose, check_ns_dir_path,
+    ContainerNamespace, NamespaceNodePurpose, NsMountLease, check_ns_dir_path,
 };
 use crate::task::limits::SystemLimits;
 use crate::task::memory_attribution::MemoryAttributionManager;
@@ -1200,24 +1200,23 @@ impl Kernel {
         self.memory_attribution_manager.new_observer(control_handle)
     }
 
-    /// Opens and returns a directory proxy from the container's namespace, at
-    /// the requested path, using the provided flags. This method will open the
-    /// closest existing path from the namespace hierarchy, and then attempt
-    /// initialize an open on the remaining subdirectory path, using the given open_flags.
+    /// Opens a directory from the container's namespace at `path` for `purpose`.
     ///
-    /// For example, given the parameter provided is `/path/to/foo/bar` and there
-    /// are namespace entries already for `/path/to/foo` and `/path/to`. The entry
-    /// for /path/to/foo will be opened, and then the /bar will attempt to be opened
-    /// underneath that directory with the given open_flags. The returned value
-    /// will be the proxy to the parent (/path/to/foo) and the string to the child
-    /// path (/bar). The caller of this method can expect /bar to be initialized.
+    /// Validates `path` against `purpose`, acquires an exclusive namespace mount lease for non-`/pkg`
+    /// paths, and returns `(root_proxy, remaining_subdir, lease)` with `remaining_subdir` already
+    /// opened using `open_flags`. Callers must hold the returned `NsMountLease` for the lifetime of
+    /// the filesystem or mount to prevent conflicting concurrent mounts.
+    ///
+    /// Fails with `ENOENT` if `path` is non-canonical, has no matching namespace entry, or targets a
+    /// disallowed capability (`/svc` or `/tmp_lifecycle`); fails with `EACCES` if `path` violates
+    /// `purpose`; and fails with `EBUSY` if `path` overlaps an active lease.
     pub fn open_ns_dir(
         &self,
         current_task: &CurrentTask,
         path: &str,
         open_flags: fio::Flags,
         purpose: NamespaceNodePurpose,
-    ) -> Result<(fio::DirectorySynchronousProxy, String), Errno> {
+    ) -> Result<(fio::DirectorySynchronousProxy, String, Option<NsMountLease>), Errno> {
         let (ns_root, remaining_subdir) =
             self.container_namespace.find_closest_entry(path).map_err(|err| {
                 log_debug!("Unable to find a channel for {}. Received error: {}", path, err);
@@ -1226,6 +1225,7 @@ impl Kernel {
 
         check_ns_dir_path(ns_root, remaining_subdir, purpose)?;
         security::check_container_namespace_access(current_task, path, purpose)?;
+        let ns_lease = self.container_namespace.acquire_mount_lease(path)?;
 
         let root_channel =
             self.container_namespace.get_namespace_channel(ns_root).map_err(|err| {
@@ -1247,7 +1247,7 @@ impl Kernel {
             })?;
         }
 
-        Ok((root_proxy, remaining_subdir.to_owned()))
+        Ok((root_proxy, remaining_subdir.to_owned(), ns_lease))
     }
 
     /// Returns an iterator of the command line arguments.
@@ -1827,12 +1827,41 @@ mod test {
     }
 
     #[::fuchsia::test]
+    async fn open_ns_dir_rejects_overlapping_lease_without_cloning() {
+        spawn_kernel_and_run(async move |current_task| {
+            let harness = OpenNsDirTestHarness::new();
+            let _active_lease = harness
+                .kernel
+                .container_namespace
+                .acquire_mount_lease("/data/busy")
+                .expect("acquire lease")
+                .expect("non-pkg lease");
+
+            assert_eq!(
+                harness
+                    .kernel
+                    .open_ns_dir(
+                        current_task,
+                        "/data/busy/sub",
+                        fio::Flags::PROTOCOL_DIRECTORY,
+                        NamespaceNodePurpose::DirectoryMount { read_only: true },
+                    )
+                    .err(),
+                Some(errno!(EBUSY)),
+                "expected EBUSY for overlapping active lease"
+            );
+            harness.assert_no_clone_requests();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn open_ns_dir_clones_closest_channel_for_exact_root() {
         spawn_kernel_and_run(async move |current_task| {
             let harness = OpenNsDirTestHarness::new();
             let mut buf = zx::MessageBuf::new();
 
-            let (_proxy, subdir) = harness
+            let (_proxy, subdir, _lease) = harness
                 .kernel
                 .open_ns_dir(
                     current_task,
@@ -1845,7 +1874,7 @@ mod test {
             assert_eq!(harness.persist_server.read(&mut buf), Ok(()));
             harness.assert_no_clone_requests();
 
-            let (_proxy, subdir) = harness
+            let (_proxy, subdir, _lease) = harness
                 .kernel
                 .open_ns_dir(
                     current_task,
@@ -1897,7 +1926,7 @@ mod test {
                 /* device_tree = */ None,
             )
             .expect("failed to create test kernel");
-            let (_proxy, subdir) = real_kernel
+            let (_proxy, subdir, _lease) = real_kernel
                 .open_ns_dir(
                     current_task,
                     "/data/meta",
@@ -1917,6 +1946,11 @@ mod test {
                     .err(),
                 Some(errno!(ENOENT))
             );
+            // Opening a missing subdir must release the lease acquired before the failed open.
+            let _lease = real_kernel
+                .container_namespace
+                .acquire_mount_lease("/data/missing_subdir")
+                .expect("lease released after failed subdir open");
         })
         .await;
     }

@@ -9,7 +9,7 @@ use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
 use crate::mm::memory::MemoryObject;
 use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
 use crate::security;
-use crate::task::container_namespace::NamespaceNodePurpose;
+use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
 use crate::vfs::buffers::{InputBuffer, OutputBuffer, with_iovec_segments};
 use crate::vfs::file_server::serve_file_tagged;
@@ -99,7 +99,7 @@ pub fn new_remote_fs(
         open_rights |= fio::PERM_WRITABLE;
         create_flags |= fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE;
     }
-    let (root_proxy, subdir) = kernel.open_ns_dir(
+    let (root_proxy, subdir, ns_lease) = kernel.open_ns_dir(
         current_task,
         requested_path,
         create_flags,
@@ -109,7 +109,7 @@ pub fn new_remote_fs(
     let subdir = if subdir.is_empty() { ".".to_string() } else { subdir };
     let mut subdir_options = options;
     subdir_options.source = subdir.into();
-    new_remotefs_in_root(kernel, &root_proxy, subdir_options, open_rights)
+    new_remotefs_in_root_with_lease(kernel, &root_proxy, subdir_options, open_rights, ns_lease)
 }
 
 /// Create a filesystem to access the content of the fuchsia directory available
@@ -120,6 +120,16 @@ pub fn new_remotefs_in_root(
     options: FileSystemOptions,
     rights: fio::Flags,
 ) -> Result<FileSystemHandle, Errno> {
+    new_remotefs_in_root_with_lease(kernel, root, options, rights, None)
+}
+
+fn new_remotefs_in_root_with_lease(
+    kernel: &Kernel,
+    root: &fio::DirectorySynchronousProxy,
+    options: FileSystemOptions,
+    rights: fio::Flags,
+    ns_lease: Option<NsMountLease>,
+) -> Result<FileSystemHandle, Errno> {
     let root = syncio::directory_open_directory_async(
         root,
         std::str::from_utf8(&options.source)
@@ -127,7 +137,7 @@ pub fn new_remotefs_in_root(
         rights,
     )
     .map_err(|e| errno!(EIO, format!("Failed to open root: {e}")))?;
-    RemoteFs::new_fs(kernel, root.into_channel(), options, rights)
+    RemoteFs::new_fs_with_lease(kernel, root.into_channel(), options, rights, ns_lease)
 }
 
 pub struct RemoteFs<I> {
@@ -147,6 +157,8 @@ pub struct RemoteFs<I> {
     casefold: bool,
 
     name: &'static str,
+
+    _ns_lease: Option<NsMountLease>,
 }
 
 impl<I: 'static> RemoteFs<I> {
@@ -548,7 +560,7 @@ impl<I: SyncIo> RemoteFs<I> {
         }
 
         Ok((
-            RemoteFs { use_remote_ids, root_io, root_rights, casefold, name },
+            RemoteFs { use_remote_ids, root_io, root_rights, casefold, name, _ns_lease: None },
             remote_node,
             node_info,
             node_id,
@@ -577,8 +589,19 @@ impl RemoteFs<RemoteIo> {
         options: FileSystemOptions,
         rights: fio::Flags,
     ) -> Result<FileSystemHandle, Errno> {
-        let (remotefs, root_node, info, node_id) =
+        Self::new_fs_with_lease(kernel, root, options, rights, None)
+    }
+
+    fn new_fs_with_lease(
+        kernel: &Kernel,
+        root: zx::Channel,
+        options: FileSystemOptions,
+        rights: fio::Flags,
+        ns_lease: Option<NsMountLease>,
+    ) -> Result<FileSystemHandle, Errno> {
+        let (mut remotefs, root_node, info, node_id) =
             RemoteFs::new(root, rights, &options, "remotefs")?;
+        remotefs._ns_lease = ns_lease;
 
         if !rights.contains(fio::PERM_WRITABLE) {
             options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);

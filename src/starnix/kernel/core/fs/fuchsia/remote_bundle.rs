@@ -5,7 +5,7 @@
 use crate::fs::fuchsia::update_info_from_attrs;
 use crate::mm::memory::MemoryObject;
 use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
-use crate::task::container_namespace::NamespaceNodePurpose;
+use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
@@ -48,6 +48,7 @@ pub struct RemoteBundle {
     metadata: Metadata,
     root: fio::DirectorySynchronousProxy,
     rights: fio::Flags,
+    _ns_lease: Option<NsMountLease>,
 }
 
 impl RemoteBundle {
@@ -59,18 +60,19 @@ impl RemoteBundle {
         let kernel = current_task.kernel();
         let requested_path = std::str::from_utf8(&options.source)
             .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
-        let (root_proxy, subdir) = kernel.open_ns_dir(
+        let (root_proxy, subdir, ns_lease) = kernel.open_ns_dir(
             current_task,
             requested_path,
             fio::Flags::PROTOCOL_DIRECTORY,
             NamespaceNodePurpose::DirectoryMount { read_only: true },
         )?;
         options.source = subdir.into();
-        Self::new_fs_in_base(
+        Self::new_fs_in_base_with_lease(
             current_task.kernel(),
             &root_proxy,
             options,
             fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+            ns_lease,
         )
         .map_err(|e| errno!(EIO, format!("failed to mount remote bundle: {e}")))
     }
@@ -81,6 +83,16 @@ impl RemoteBundle {
         base: &fio::DirectorySynchronousProxy,
         options: FileSystemOptions,
         rights: fio::Flags,
+    ) -> Result<FileSystemHandle, Error> {
+        Self::new_fs_in_base_with_lease(kernel, base, options, rights, None)
+    }
+
+    fn new_fs_in_base_with_lease(
+        kernel: &Kernel,
+        base: &fio::DirectorySynchronousProxy,
+        options: FileSystemOptions,
+        rights: fio::Flags,
+        ns_lease: Option<NsMountLease>,
     ) -> Result<FileSystemHandle, Error> {
         let (root, server_end) = fidl::endpoints::create_sync_proxy::<fio::DirectoryMarker>();
         let path =
@@ -118,7 +130,7 @@ impl RemoteBundle {
         let fs = FileSystem::new(
             kernel,
             CacheMode::Cached(CacheConfig { capacity: REMOTE_BUNDLE_NODE_LRU_CAPACITY }),
-            RemoteBundle { metadata, root, rights },
+            RemoteBundle { metadata, root, rights, _ns_lease: ns_lease },
             options,
         )?;
         fs.create_root_with_info(ext4_metadata::ROOT_INODE_NUM, DirectoryObject, root_info);
