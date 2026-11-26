@@ -28,6 +28,7 @@
                     "third_party/rust_crates/forks/nix-0.29.0",
                     "third_party/rust_crates/forks/nom-language-0.1.0",
                     "third_party/rust_crates/forks/notify",
+                    "third_party/rust_crates/forks/num-bigint-dig",
                     "third_party/rust_crates/forks/pin-init",
                     "third_party/rust_crates/forks/prettytable-rs",
                     "third_party/rust_crates/forks/rapidhash-1.4.0",

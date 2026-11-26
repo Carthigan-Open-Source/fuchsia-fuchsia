@@ -14,7 +14,7 @@ use num_traits::FromPrimitive as _;
 use p256::elliptic_curve::common::Generate as _;
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
-use rsa::{BoxedUint, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use rsa::{BigUint, RsaPrivateKey};
 use tee_internal::{
     Attribute, AttributeId, BufferOrValue, DATA_MAX_POSITION, EccCurve, Error, HandleFlags, MemRef,
     OBJECT_ID_MAX_LEN, ObjectEnumHandle, ObjectHandle, ObjectInfo, Result as TeeResult,
@@ -293,7 +293,7 @@ impl KeyType for RsaKeypair {
     }
 
     fn is_valid_size(size: u32) -> bool {
-        (size % u8::BITS) == 0 && (RsaPublicKey::MIN_SIZE as u32) <= size && size <= 4096
+        (size % u8::BITS) == 0 && 512 <= size && size <= 4096
     }
 
     fn size(&self) -> u32 {
@@ -309,28 +309,28 @@ impl KeyType for RsaKeypair {
             return None;
         };
         match id {
-            AttributeId::RsaModulus => Some(BufferAttribute::Vector(private.n_bytes().into_vec())),
+            AttributeId::RsaModulus => Some(BufferAttribute::Vector(private.n().to_bytes_be())),
             AttributeId::RsaPublicExponent => {
-                Some(BufferAttribute::Vector(private.e_bytes().into_vec()))
+                Some(BufferAttribute::Vector(private.e().to_bytes_be()))
             }
             AttributeId::RsaPrivateExponent => {
-                Some(BufferAttribute::Vector(private.d().to_be_bytes_trimmed_vartime().into_vec()))
+                Some(BufferAttribute::Vector(private.d().to_bytes_be()))
             }
-            AttributeId::RsaPrime1 => Some(BufferAttribute::Vector(
-                private.primes()[0].to_be_bytes_trimmed_vartime().into_vec(),
-            )),
-            AttributeId::RsaPrime2 => Some(BufferAttribute::Vector(
-                private.primes()[1].to_be_bytes_trimmed_vartime().into_vec(),
-            )),
-            AttributeId::RsaExponent1 => Some(BufferAttribute::Vector(
-                private.dp().unwrap().to_be_bytes_trimmed_vartime().into_vec(),
-            )),
-            AttributeId::RsaExponent2 => Some(BufferAttribute::Vector(
-                private.dq().unwrap().to_be_bytes_trimmed_vartime().into_vec(),
-            )),
-            AttributeId::RsaCoefficient => Some(BufferAttribute::Vector(
-                private.crt_coefficient().unwrap().to_be_bytes_trimmed_vartime().into_vec(),
-            )),
+            AttributeId::RsaPrime1 => {
+                Some(BufferAttribute::Vector(private.primes()[0].to_bytes_be()))
+            }
+            AttributeId::RsaPrime2 => {
+                Some(BufferAttribute::Vector(private.primes()[1].to_bytes_be()))
+            }
+            AttributeId::RsaExponent1 => {
+                Some(BufferAttribute::Vector(private.dp().unwrap().to_bytes_be()))
+            }
+            AttributeId::RsaExponent2 => {
+                Some(BufferAttribute::Vector(private.dq().unwrap().to_bytes_be()))
+            }
+            AttributeId::RsaCoefficient => {
+                Some(BufferAttribute::Vector(private.crt_coefficient().unwrap().to_bytes_be()))
+            }
             _ => None,
         }
     }
@@ -395,39 +395,28 @@ impl KeyType for RsaKeypair {
         }
 
         let len: u32 = modulus.len().try_into().unwrap();
-        let modulus_bits = u8::BITS * len;
-        assert!(modulus_bits <= self.max_size());
+        assert!(u8::BITS * len <= self.max_size());
 
         let mut private_key = RsaPrivateKey::from_components(
-            BoxedUint::from_be_slice_vartime(modulus),
-            BoxedUint::from_be_slice_vartime(public_exponent),
-            BoxedUint::from_be_slice(private_exponent, modulus_bits)
-                .map_err(|_| Error::BadParameters)?,
-            vec![
-                BoxedUint::from_be_slice(prime1, modulus_bits).map_err(|_| Error::BadParameters)?,
-                BoxedUint::from_be_slice(prime2, modulus_bits).map_err(|_| Error::BadParameters)?,
-            ],
+            BigUint::from_bytes_be(modulus),
+            BigUint::from_bytes_be(public_exponent),
+            BigUint::from_bytes_be(private_exponent),
+            vec![BigUint::from_bytes_be(prime1), BigUint::from_bytes_be(prime2)],
         )
         .map_err(|_| Error::BadParameters)?;
 
         // Computes and populates the CRT coefficients accessed below and
         // possibly in subsequent key use.
-        private_key.precompute().map_err(|_| Error::BadParameters)?;
+        private_key.precompute().unwrap();
 
         if !exponent1.is_empty() {
-            let dp = BoxedUint::from_be_slice(exponent1, modulus_bits)
-                .map_err(|_| Error::BadParameters)?;
-            if *private_key.dp().unwrap() != dp {
+            if *private_key.dp().unwrap() != BigUint::from_bytes_be(exponent1) {
                 return Err(Error::BadParameters);
             }
-            let dq = BoxedUint::from_be_slice(exponent2, modulus_bits)
-                .map_err(|_| Error::BadParameters)?;
-            if *private_key.dq().unwrap() != dq {
+            if *private_key.dq().unwrap() != BigUint::from_bytes_be(exponent2) {
                 return Err(Error::BadParameters);
             }
-            let crt_coeff = BoxedUint::from_be_slice(coefficient, modulus_bits)
-                .map_err(|_| Error::BadParameters)?;
-            if private_key.crt_coefficient().unwrap() != crt_coeff {
+            if private_key.crt_coefficient().unwrap() != BigUint::from_bytes_be(coefficient) {
                 return Err(Error::BadParameters);
             }
         }
@@ -448,22 +437,17 @@ impl KeyType for RsaKeypair {
         let mut private_key = if public_exponent.is_empty() {
             RsaPrivateKey::new(&mut Rng {}, size as usize)
         } else {
-            if public_exponent.last().is_none_or(|b| b & 1 == 0) {
-                return Err(Error::BadParameters);
-            }
-            let exp = BoxedUint::from_be_slice_vartime(public_exponent);
-            if exp < BoxedUint::from(RsaPublicKey::MIN_PUB_EXPONENT)
-                || exp > BoxedUint::from(RsaPublicKey::MAX_PUB_EXPONENT)
-            {
-                return Err(Error::BadParameters);
-            }
-            RsaPrivateKey::new_with_exp(&mut Rng {}, size as usize, exp)
+            RsaPrivateKey::new_with_exp(
+                &mut Rng {},
+                size as usize,
+                &BigUint::from_bytes_be(public_exponent),
+            )
         }
-        .map_err(|_| Error::BadParameters)?;
+        .unwrap();
 
         // Computes and populates the CRT coefficients accessed below and
         // possibly in subsequent key use.
-        private_key.precompute().map_err(|_| Error::BadParameters)?;
+        private_key.precompute().unwrap();
 
         self.private = Some(Rc::new(private_key));
 
@@ -1736,82 +1720,3 @@ impl Storage {
 
 // TODO(https://fxbug.dev/376093162): Add TransientObjects testing.
 // TODO(https://fxbug.dev/376093162): Add PersistentObjects testing.
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn extract_vec(key: &RsaKeypair, id: AttributeId) -> Vec<u8> {
-        match key.buffer_attribute(id).unwrap() {
-            BufferAttribute::Slice(s) => s.to_vec(),
-            BufferAttribute::Vector(v) => v,
-        }
-    }
-
-    #[fuchsia::test]
-    fn rsa_keypair_valid_size_bounds() {
-        assert!(!RsaKeypair::is_valid_size(512));
-        assert!(!RsaKeypair::is_valid_size(1016));
-        assert!(matches!(RsaKeypair::new(512), Err(Error::NotSupported)));
-        assert!(RsaKeypair::is_valid_size(1024));
-        assert!(RsaKeypair::is_valid_size(2048));
-        assert!(RsaKeypair::is_valid_size(4096));
-    }
-
-    #[fuchsia::test]
-    fn rsa_keypair_generate_rejects_invalid_public_exponents() {
-        let invalid_exps: [&[u8]; 5] =
-            [&[0], &[1], &[2], &[4], &(RsaPublicKey::MAX_PUB_EXPONENT + 2).to_be_bytes()];
-        for exp in invalid_exps {
-            let mut key = RsaKeypair::new(1024).unwrap();
-            let mut buf = exp.to_vec();
-            let attr = init_ref_attribute(AttributeId::RsaPublicExponent, &mut buf);
-            assert_eq!(key.generate(1024, &[attr]), Err(Error::BadParameters));
-        }
-    }
-
-    #[fuchsia::test]
-    fn rsa_keypair_generate_and_populate_roundtrip() {
-        let mut generated = RsaKeypair::new(1024).unwrap();
-        let mut exp_buf = [0x01u8, 0x00, 0x01];
-        let exp_attr = init_ref_attribute(AttributeId::RsaPublicExponent, &mut exp_buf);
-        assert_eq!(generated.generate(1024, &[exp_attr]), Ok(()));
-
-        let mut modulus = extract_vec(&generated, AttributeId::RsaModulus);
-        let mut pub_exp = extract_vec(&generated, AttributeId::RsaPublicExponent);
-        let mut priv_exp = extract_vec(&generated, AttributeId::RsaPrivateExponent);
-        let mut prime1 = extract_vec(&generated, AttributeId::RsaPrime1);
-        let mut prime2 = extract_vec(&generated, AttributeId::RsaPrime2);
-        let mut exp1 = extract_vec(&generated, AttributeId::RsaExponent1);
-        let mut exp2 = extract_vec(&generated, AttributeId::RsaExponent2);
-        let mut coeff = extract_vec(&generated, AttributeId::RsaCoefficient);
-
-        let mut populated = RsaKeypair::new(1024).unwrap();
-        let attrs = [
-            init_ref_attribute(AttributeId::RsaModulus, &mut modulus),
-            init_ref_attribute(AttributeId::RsaPublicExponent, &mut pub_exp),
-            init_ref_attribute(AttributeId::RsaPrivateExponent, &mut priv_exp),
-            init_ref_attribute(AttributeId::RsaPrime1, &mut prime1),
-            init_ref_attribute(AttributeId::RsaPrime2, &mut prime2),
-            init_ref_attribute(AttributeId::RsaExponent1, &mut exp1),
-            init_ref_attribute(AttributeId::RsaExponent2, &mut exp2),
-            init_ref_attribute(AttributeId::RsaCoefficient, &mut coeff),
-        ];
-        assert_eq!(populated.populate(&attrs), Ok(()));
-        assert_eq!(populated.size(), 1024);
-
-        let mut oversized_d = vec![0u8; modulus.len() + 1];
-        let mut rejected = RsaKeypair::new(1024).unwrap();
-        let bad_attrs = [
-            init_ref_attribute(AttributeId::RsaModulus, &mut modulus),
-            init_ref_attribute(AttributeId::RsaPublicExponent, &mut pub_exp),
-            init_ref_attribute(AttributeId::RsaPrivateExponent, &mut oversized_d),
-            init_ref_attribute(AttributeId::RsaPrime1, &mut prime1),
-            init_ref_attribute(AttributeId::RsaPrime2, &mut prime2),
-            init_ref_attribute(AttributeId::RsaExponent1, &mut exp1),
-            init_ref_attribute(AttributeId::RsaExponent2, &mut exp2),
-            init_ref_attribute(AttributeId::RsaCoefficient, &mut coeff),
-        ];
-        assert_eq!(rejected.populate(&bad_attrs), Err(Error::BadParameters));
-    }
-}

@@ -14,12 +14,12 @@ use aes::{Aes128, Aes192, Aes256};
 use cbc::{Decryptor as CbcDecryptor, Encryptor as CbcEncryptor};
 use cmac::Cmac;
 use ecb::{Decryptor as EcbDecryptor, Encryptor as EcbEncryptor};
-use hmac::HmacReset;
-use rsa::rand_core::{self, TryCryptoRng, TryRng};
+use hmac::Hmac;
+use rsa::rand_core::{self, CryptoRng, RngCore};
 use rsa::traits::{
     PaddingScheme as RsaPaddingScheme, PublicKeyParts as _, SignatureScheme as RsaSignatureScheme,
 };
-use rsa::{Oaep, PrivateKey as RsaPrivateKey, Pss};
+use rsa::{Oaep, Pss, RsaPrivateKey};
 use sha1::digest::DynDigest as Digest;
 use sha1::{Sha1, digest};
 use sha2::{Sha224, Sha256, Sha384, Sha512};
@@ -36,11 +36,11 @@ use crate::storage::{
 type AesCmac128 = Cmac<Aes128>;
 type AesCmac192 = Cmac<Aes192>;
 type AesCmac256 = Cmac<Aes256>;
-type HmacSha1 = HmacReset<Sha1>;
-type HmacSha224 = HmacReset<Sha224>;
-type HmacSha256 = HmacReset<Sha256>;
-type HmacSha384 = HmacReset<Sha384>;
-type HmacSha512 = HmacReset<Sha512>;
+type HmacSha1 = Hmac<Sha1>;
+type HmacSha224 = Hmac<Sha224>;
+type HmacSha256 = Hmac<Sha256>;
+type HmacSha384 = Hmac<Sha384>;
+type HmacSha512 = Hmac<Sha512>;
 
 pub fn is_algorithm_supported(alg: Algorithm, element: EccCurve) -> bool {
     if element != EccCurve::None {
@@ -68,28 +68,45 @@ pub fn is_algorithm_supported(alg: Algorithm, element: EccCurve) -> bool {
 // An RNG abstraction in the shape expected by RustCrypto APIs.
 pub(crate) struct Rng {}
 
-impl TryRng for Rng {
-    type Error = rand_core::Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut buf = [0u8; 4];
-        zx::cprng_draw(&mut buf);
-        Ok(u32::from_le_bytes(buf))
+impl RngCore for Rng {
+    fn next_u32(&mut self) -> u32 {
+        rand_core::impls::next_u32_via_fill(self)
     }
 
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut buf = [0u8; 8];
-        zx::cprng_draw(&mut buf);
-        Ok(u64::from_le_bytes(buf))
+    fn next_u64(&mut self) -> u64 {
+        rand_core::impls::next_u64_via_fill(self)
     }
 
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        zx::cprng_draw(dest);
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        zx::cprng_draw(dest)
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl TryCryptoRng for Rng {}
+impl CryptoRng for Rng {}
+
+impl p256::elliptic_curve::rand_core::TryRng for Rng {
+    type Error = p256::elliptic_curve::rand_core::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl p256::elliptic_curve::rand_core::TryCryptoRng for Rng {}
 
 // A MAC abstraction conveniently shaped for our API glue needs.
 trait Mac {
@@ -109,7 +126,7 @@ trait Mac {
 macro_rules! impl_hmac_mac {
     ($($t:ty),*) => {
         $(
-            impl Mac for HmacReset<$t> {
+            impl Mac for Hmac<$t> {
                 fn output_size(&self) -> usize {
                     <Self as digest::OutputSizeUser>::output_size()
                 }
@@ -123,7 +140,7 @@ macro_rules! impl_hmac_mac {
                 }
 
                 fn finalize_into_reset(&mut self, out: &mut [u8]) {
-                    <Self as digest::FixedOutputReset>::finalize_into_reset(self, out.try_into().unwrap())
+                    <Self as digest::FixedOutputReset>::finalize_into_reset(self, out.into())
                 }
 
                 fn verify_reset(&mut self, expected: &[u8]) -> TeeResult {
@@ -444,23 +461,23 @@ trait AsymmetricEncryptionKey {
 
 trait RsaPadding<D>: RsaPaddingScheme
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
 {
     fn new() -> Self;
 }
 
-impl<D> RsaPadding<D> for Oaep<D>
+impl<D> RsaPadding<D> for Oaep
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
 {
     fn new() -> Self {
-        Oaep::<D>::new()
+        Oaep::new::<D>()
     }
 }
 
 struct RsaEncryptionKey<D, Padding>
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
     Padding: RsaPadding<D>,
 {
     private: Rc<RsaPrivateKey>,
@@ -469,7 +486,7 @@ where
 
 impl<D, Padding> RsaEncryptionKey<D, Padding>
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
     Padding: RsaPadding<D>,
 {
     fn new(private: Rc<RsaPrivateKey>) -> Self {
@@ -479,7 +496,7 @@ where
 
 impl<D, Padding> AsymmetricEncryptionKey for RsaEncryptionKey<D, Padding>
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
     Padding: RsaPadding<D>,
 {
     fn decrypt(
@@ -499,10 +516,7 @@ where
             return Err(ErrorWithSize::short_buffer(output_size));
         }
 
-        let decrypted = self
-            .private
-            .decrypt_blinded(&mut Rng {}, Padding::new(), input)
-            .expect("Failed to decrypt");
+        let decrypted = self.private.decrypt(Padding::new(), input).expect("Failed to decrypt");
         let written = &mut output[..decrypted.len()];
         written.copy_from_slice(&decrypted);
         Ok(written.len())
@@ -524,23 +538,23 @@ trait AsymmetricSigningKey {
 
 trait RsaSignature<D>: RsaSignatureScheme
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
 {
     fn new() -> Self;
 }
 
-impl<D> RsaSignature<D> for Pss<D>
+impl<D> RsaSignature<D> for Pss
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
 {
     fn new() -> Self {
-        Pss::<D>::new()
+        Pss::new::<D>()
     }
 }
 
 struct RsaSigningKey<D, Signature>
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
     Signature: RsaSignature<D>,
 {
     private: Rc<RsaPrivateKey>,
@@ -549,7 +563,7 @@ where
 
 impl<D, Signature> RsaSigningKey<D, Signature>
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
     Signature: RsaSignature<D>,
 {
     fn new(private: Rc<RsaPrivateKey>) -> Self {
@@ -559,7 +573,7 @@ where
 
 impl<D, Signature> AsymmetricSigningKey for RsaSigningKey<D, Signature>
 where
-    D: 'static + Digest + digest::Digest + digest::FixedOutputReset + Send + Sync,
+    D: 'static + Digest + digest::Digest + Send + Sync,
     Signature: RsaSignature<D>,
 {
     fn sign(
@@ -675,7 +689,7 @@ impl Helper {
                         panic!("Wrong key type ({:?}) - expected HMAC SHA1", key.get_type());
                     };
                     *mac = Some(Box::new(
-                        <HmacSha1 as hmac::KeyInit>::new_from_slice(&secret).unwrap(),
+                        <HmacSha1 as sha1::digest::KeyInit>::new_from_slice(&secret).unwrap(),
                     ))
                 }
                 MacType::HmacSha224 => {
@@ -683,7 +697,7 @@ impl Helper {
                         panic!("Wrong key type ({:?}) - expected HMAC SHA224", key.get_type());
                     };
                     *mac = Some(Box::new(
-                        <HmacSha224 as hmac::KeyInit>::new_from_slice(&secret).unwrap(),
+                        <HmacSha224 as sha1::digest::KeyInit>::new_from_slice(&secret).unwrap(),
                     ))
                 }
                 MacType::HmacSha256 => {
@@ -691,7 +705,7 @@ impl Helper {
                         panic!("Wrong key type ({:?}) - expected HMAC SHA256", key.get_type());
                     };
                     *mac = Some(Box::new(
-                        <HmacSha256 as hmac::KeyInit>::new_from_slice(&secret).unwrap(),
+                        <HmacSha256 as sha1::digest::KeyInit>::new_from_slice(&secret).unwrap(),
                     ))
                 }
                 MacType::HmacSha384 => {
@@ -699,7 +713,7 @@ impl Helper {
                         panic!("Wrong key type ({:?}) - expected HMAC SHA384", key.get_type());
                     };
                     *mac = Some(Box::new(
-                        <HmacSha384 as hmac::KeyInit>::new_from_slice(&secret).unwrap(),
+                        <HmacSha384 as sha1::digest::KeyInit>::new_from_slice(&secret).unwrap(),
                     ))
                 }
                 MacType::HmacSha512 => {
@@ -707,7 +721,7 @@ impl Helper {
                         panic!("Wrong key type ({:?}) - expected HMAC SHA512", key.get_type());
                     };
                     *mac = Some(Box::new(
-                        <HmacSha512 as hmac::KeyInit>::new_from_slice(&secret).unwrap(),
+                        <HmacSha512 as sha1::digest::KeyInit>::new_from_slice(&secret).unwrap(),
                     ))
                 }
             },
@@ -716,9 +730,7 @@ impl Helper {
                     let Key::RsaKeypair(rsa) = key else {
                         panic!("Wrong key type ({:?}) - expected RSA keypair", key.get_type());
                     };
-                    *aenc = Some(Box::new(RsaEncryptionKey::<Sha1, Oaep<Sha1>>::new(
-                        rsa.private_key(),
-                    )));
+                    *aenc = Some(Box::new(RsaEncryptionKey::<Sha1, Oaep>::new(rsa.private_key())));
                 }
             },
             Helper::AsymmetricSigningKey(asign, asign_type) => match asign_type {
@@ -726,8 +738,7 @@ impl Helper {
                     let Key::RsaKeypair(rsa) = key else {
                         panic!("Wrong key type ({:?}) - expected RSA keypair", key.get_type());
                     };
-                    *asign =
-                        Some(Box::new(RsaSigningKey::<Sha1, Pss<Sha1>>::new(rsa.private_key())));
+                    *asign = Some(Box::new(RsaSigningKey::<Sha1, Pss>::new(rsa.private_key())));
                 }
             },
         }
@@ -1398,23 +1409,5 @@ mod tests {
         operations.free(operation);
 
         Ok(())
-    }
-
-    #[fuchsia::test]
-    fn rsa_oaep_decrypt_blinded_roundtrip() {
-        let mut keypair = RsaKeypair::new(1024).unwrap();
-        assert_eq!(keypair.generate(1024, &[]), Ok(()));
-
-        let private = keypair.private_key();
-        let public = rsa::PublicKey::from(&*private);
-        let plaintext = b"tee rsa blinded decrypt";
-        let ciphertext = public.encrypt(&mut Rng {}, Oaep::<Sha1>::new(), plaintext).unwrap();
-
-        let enc_key = RsaEncryptionKey::<Sha1, Oaep<Sha1>>::new(private);
-        let mut output = vec![0u8; ciphertext.len()];
-        let Ok(written) = enc_key.decrypt(&[], &ciphertext, &mut output) else {
-            panic!("RSA-OAEP decrypt failed");
-        };
-        assert_eq!(&output[..written], plaintext);
     }
 }

@@ -208,7 +208,7 @@ regex = "1.13.1"
 regex-lite = "0.1.9"
 ring = "0.17.14"
 rkyv = { version = "0.8.18", features = ["little_endian", "unaligned", "pointer_width_32"] }
-rsa = { version = "0.10.0", default-features = false }
+rsa = { version = "0.9.10", default-features = false }
 rustc-hash = "2.1.3"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rustls-pemfile = "2"
@@ -482,6 +482,7 @@ libc = { path = "forks/libc-0.2.191" }
 nix_0_29_0 = { package = "nix", path = "forks/nix-0.29.0" }
 nom-language = { package = "nom-language", path = "forks/nom-language-0.1.0" }
 notify = { path = "forks/notify" }
+num-bigint-dig = { path = "forks/num-bigint-dig" }
 # rust-openssl carries a patch:
 # https://github.com/sfackler/rust-openssl/pull/2371 rejected upstream waiting to be inlined into KeyMint (https://fxbug.dev/398863191)
 openssl = { path = "forks/openssl-0.10.81" }
@@ -896,6 +897,9 @@ rustflags = [
   "--cfg=macos",
 ]
 
+[gn.package.num-bigint-dig."0.8.6"]
+rustflags = ["--cfg=has_i128"]
+
 [gn.package.num_cpus."1.17.0"]
 # We need to explicitly depend on num_cpus for tokio, but we're not exposing it
 # to first party code.
@@ -988,6 +992,12 @@ rustflags = ["--cfg=span_locations", "--cfg=wrap_proc_macro"]
 
 [gn.package.quote."1.0.47"]
 # Has build script but no config needed.
+
+[gn.package.rand_chacha."0.3.1"]
+license_files = ["LICENSE-APACHE"]
+
+[gn.package.rand_core."0.6.4"]
+license_files = ["LICENSE-APACHE"]
 
 [gn.package.rayon-core."1.13.0"]
 # Has build script but no config needed.

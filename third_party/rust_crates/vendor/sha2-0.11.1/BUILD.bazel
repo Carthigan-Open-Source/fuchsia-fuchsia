@@ -56,7 +56,6 @@ rust_library(
         "alloc",
         "default",
         "oid",
-        "zeroize",
     ],
     crate_root = "src/lib.rs",
     edition = "2024",
