@@ -7394,6 +7394,56 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_read_c_string_to_vec_clamps_to_unaligned_max_size() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let ma = current_task.deref();
+            let page_size = *PAGE_SIZE as usize;
+            let max_size = page_size + 4;
+
+            let base = (mm.base_addr + 30 * *PAGE_SIZE).unwrap();
+            assert_eq!(map_memory(&current_task, base, 2 * *PAGE_SIZE), base);
+            let growsdown_page = (base + 3 * page_size).unwrap();
+            assert_eq!(
+                map_memory_with_flags(
+                    &current_task,
+                    growsdown_page,
+                    *PAGE_SIZE,
+                    MAP_ANONYMOUS | MAP_PRIVATE | MAP_GROWSDOWN | MAP_FIXED,
+                ),
+                growsdown_page
+            );
+
+            // 1. A NUL byte at offset `max_size` requires `max_size + 1` bytes including the
+            //    terminator and must return ENAMETOOLONG, whereas a NUL at `max_size - 1` succeeds.
+            let mut data = vec![b'x'; max_size + 1];
+            data[max_size] = 0;
+            ma.write_memory(base, &data).unwrap();
+            assert_eq!(
+                ma.read_c_string_to_vec(UserCString::new(current_task, base), max_size),
+                error!(ENAMETOOLONG)
+            );
+            ma.write_memory((base + (max_size - 1)).unwrap(), b"\0").unwrap();
+            assert_eq!(
+                ma.read_c_string_to_vec(UserCString::new(current_task, base), max_size).unwrap(),
+                data[..max_size - 1]
+            );
+
+            // 2. When `start + max_size` ends right before an unmapped `MAP_GROWSDOWN` gap page,
+            //    `read_c_string_to_vec` must not read past `max_size` or extend the stack mapping.
+            ma.write_memory(base, &vec![b'y'; 2 * page_size]).unwrap();
+            let start = (base + (page_size - 4)).unwrap();
+            let gap_page = (base + 2 * page_size).unwrap();
+            assert_eq!(
+                ma.read_c_string_to_vec(UserCString::new(current_task, start), max_size),
+                error!(ENAMETOOLONG)
+            );
+            assert!(mm.state.read().mappings.get(gap_page).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_find_next_unused_range() {
         spawn_kernel_and_run(async |current_task| {
             let mm = current_task.mm().unwrap();

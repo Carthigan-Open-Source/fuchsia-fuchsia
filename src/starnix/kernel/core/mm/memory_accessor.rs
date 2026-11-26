@@ -484,33 +484,31 @@ pub trait MemoryAccessorExt: MemoryAccessor {
         string: UserCString,
         max_size: usize,
     ) -> Result<FsString, Errno> {
-        let chunk_size = std::cmp::min(*PAGE_SIZE as usize, max_size);
+        let mut chunk_size = std::cmp::min(*PAGE_SIZE as usize, max_size);
 
         let mut buf = Vec::with_capacity(chunk_size);
-        let mut index = 0;
         loop {
             // This operation should never overflow: we should fail to read before that.
-            let addr = string.addr().checked_add(index).ok_or_else(|| errno!(EFAULT))?;
+            let addr = string.addr().checked_add(buf.len()).ok_or_else(|| errno!(EFAULT))?;
             let read = self.read_memory_partial_until_null_byte(
                 addr,
-                &mut buf.spare_capacity_mut()[index..][..chunk_size],
+                &mut buf.spare_capacity_mut()[..chunk_size],
             )?;
             let read_len = read.len();
+            let found_null = read.last() == Some(&0);
+            let initialized_len = if found_null { read_len - 1 } else { read_len };
 
-            // Check if the last byte read is the null byte.
-            if read.last() == Some(&0) {
-                let null_index = index + read_len - 1;
-                // SAFETY: Bytes until `null_index` have been initialized.
-                unsafe { buf.set_len(null_index) }
-                if buf.len() > max_size {
-                    return error!(ENAMETOOLONG);
-                }
-
+            // SAFETY: `read_memory_partial_until_null_byte` initialized `read_len` bytes of
+            // `buf.spare_capacity_mut()[..chunk_size]`, and `initialized_len <= read_len`.
+            unsafe {
+                buf.set_len(buf.len() + initialized_len);
+            }
+            if found_null {
+                debug_assert!(buf.len() < max_size);
                 return Ok(buf.into());
             }
-            index += read_len;
 
-            if index >= max_size {
+            if buf.len() >= max_size {
                 return error!(ENAMETOOLONG);
             }
             if read_len < chunk_size {
@@ -519,8 +517,9 @@ pub trait MemoryAccessorExt: MemoryAccessor {
                 return error!(EFAULT);
             }
 
-            // Trigger a capacity increase.
-            buf.reserve(index + chunk_size);
+            // Clamp the next chunk to the remaining budget so we never read past `max_size`.
+            chunk_size = std::cmp::min(*PAGE_SIZE as usize, max_size - buf.len());
+            buf.reserve(chunk_size);
         }
     }
 
