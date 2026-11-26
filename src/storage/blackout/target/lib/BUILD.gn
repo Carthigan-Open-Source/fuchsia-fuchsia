@@ -33,12 +33,9 @@ rustc_library("blackout-target") {
   ]
 
   test_deps = [
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/storage/lib/fs_management/rust:fs_management",
     "//src/storage/lib/ramdevice_client/rust:ramdevice_client",
-    "//src/storage/lib/vfs/rust:vfs",
   ]
 
   sources = [

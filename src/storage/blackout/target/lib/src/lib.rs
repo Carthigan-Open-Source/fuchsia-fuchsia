@@ -8,12 +8,8 @@
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use block_matcher::{
-    BlockDeviceMatcher, Guid, create_random_guid, find_block_device, into_guid,
-    try_connect_benchmark_block_dir,
-};
+use block_matcher::{BlockDeviceMatcher, Guid, create_random_guid, find_block_device, into_guid};
 use fidl_fuchsia_blackout_test::{ControllerRequest, ControllerRequestStream};
-use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_partitions as fpartitions;
 use fs_management::filesystem::BlockConnector;
 use fuchsia_async as fasync;
@@ -163,237 +159,77 @@ const BLACKOUT_TYPE_GUID: &Guid = &[
 ];
 
 const GPT_PARTITION_SIZE: u64 = 60 * 1024 * 1024;
-const BENCHMARK_BLOCK_PATH: &str = "/block/benchmark";
 
-async fn find_existing_partition_in(
-    device_label: &str,
-    benchmark_dir: Option<fio::DirectoryProxy>,
-    partitions: Service<fpartitions::PartitionServiceMarker>,
-) -> Result<Option<Box<dyn BlockConnector>>> {
-    // Prefer the board-configured `/block/benchmark` partition when present, overriding
-    // host-side `device_label` lookups and avoiding dynamic GPT partition creation.
-    if let Some(benchmark_dir) = benchmark_dir
-        && let Some(connector) = try_connect_benchmark_block_dir(benchmark_dir)
-            .await
-            .context("Failed to check /block/benchmark")?
-    {
-        return Ok(Some(Box::new(connector)));
-    }
+/// Set up a partition for testing using the device label, returning a block connector for it. If
+/// the partition already exists with this label, it's used. If no existing device is found with
+/// this label, create a new gpt partition to use.
+pub async fn set_up_partition(device_label: String) -> Result<Box<dyn BlockConnector>> {
+    let partitions = Service::open(fpartitions::PartitionServiceMarker).unwrap();
+    let manager = connect_to_protocol::<fpartitions::PartitionsManagerMarker>().unwrap();
 
     let service_instances =
-        partitions.enumerate().await.context("Failed to enumerate partitions")?;
+        partitions.clone().enumerate().await.expect("Failed to enumerate partitions");
     if let Some(connector) =
-        find_block_device(&[BlockDeviceMatcher::Name(device_label)], service_instances.into_iter())
+        find_block_device(&[BlockDeviceMatcher::Name(&device_label)], service_instances.into_iter())
             .await
             .context("Failed to find block device")?
     {
         log::info!(device_label:%; "found existing partition");
-        return Ok(Some(Box::new(connector)));
+        Ok(Box::new(connector))
+    } else {
+        log::info!(device_label:%; "adding new partition to the system gpt");
+        let info =
+            manager.get_block_info().await.expect("FIDL error").expect("get_block_info failed");
+        let transaction = manager
+            .create_transaction()
+            .await
+            .expect("FIDL error")
+            .map_err(zx::Status::err_from_raw)
+            .expect("create_transaction failed");
+        let request = fpartitions::PartitionsManagerAddPartitionRequest {
+            transaction: Some(transaction.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+            name: Some(device_label.clone()),
+            type_guid: Some(into_guid(BLACKOUT_TYPE_GUID.clone())),
+            instance_guid: Some(into_guid(create_random_guid())),
+            num_blocks: Some(GPT_PARTITION_SIZE / info.1 as u64),
+            ..Default::default()
+        };
+        manager
+            .add_partition(request)
+            .await
+            .expect("FIDL error")
+            .map_err(zx::Status::err_from_raw)
+            .expect("add_partition failed");
+        manager
+            .commit_transaction(transaction)
+            .await
+            .expect("FIDL error")
+            .map_err(zx::Status::err_from_raw)
+            .expect("add_partition failed");
+        let service_instances =
+            partitions.enumerate().await.expect("Failed to enumerate partitions");
+        let connector = find_block_device(
+            &[BlockDeviceMatcher::Name(&device_label)],
+            service_instances.into_iter(),
+        )
+        .await
+        .context("Failed to find block device")?
+        .unwrap();
+        Ok(Box::new(connector))
     }
-    Ok(None)
 }
 
-async fn find_existing_partition(device_label: &str) -> Result<Option<Box<dyn BlockConnector>>> {
-    let benchmark_dir =
-        fuchsia_fs::directory::open_in_namespace(BENCHMARK_BLOCK_PATH, fio::PERM_READABLE).ok();
-    let partitions = Service::open(fpartitions::PartitionServiceMarker)
-        .context("Failed to open PartitionService")?;
-    find_existing_partition_in(device_label, benchmark_dir, partitions).await
-}
-
-/// Set up a partition for testing. Uses `/block/benchmark` if available; otherwise finds or
-/// creates a GPT partition matching `device_label`.
-pub async fn set_up_partition(device_label: String) -> Result<Box<dyn BlockConnector>> {
-    if let Some(connector) = find_existing_partition(&device_label).await? {
-        return Ok(connector);
-    }
-
-    log::info!(device_label:%; "adding new partition to the system gpt");
-    let partitions = Service::open(fpartitions::PartitionServiceMarker)
-        .context("Failed to open PartitionService")?;
-    let manager = connect_to_protocol::<fpartitions::PartitionsManagerMarker>()
-        .context("Failed to connect to PartitionsManager")?;
-    let info = manager
-        .get_block_info()
-        .await
-        .context("FIDL error on get_block_info")?
-        .map_err(zx::Status::err_from_raw)
-        .context("get_block_info failed")?;
-    let transaction = manager
-        .create_transaction()
-        .await
-        .context("FIDL error on create_transaction")?
-        .map_err(zx::Status::err_from_raw)
-        .context("create_transaction failed")?;
-    let request = fpartitions::PartitionsManagerAddPartitionRequest {
-        transaction: Some(
-            transaction
-                .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                .context("Failed to duplicate transaction handle")?,
-        ),
-        name: Some(device_label.clone()),
-        type_guid: Some(into_guid(BLACKOUT_TYPE_GUID.clone())),
-        instance_guid: Some(into_guid(create_random_guid())),
-        num_blocks: Some(GPT_PARTITION_SIZE / info.1 as u64),
-        ..Default::default()
-    };
-    manager
-        .add_partition(request)
-        .await
-        .context("FIDL error on add_partition")?
-        .map_err(zx::Status::err_from_raw)
-        .context("add_partition failed")?;
-    manager
-        .commit_transaction(transaction)
-        .await
-        .context("FIDL error on commit_transaction")?
-        .map_err(zx::Status::err_from_raw)
-        .context("commit_transaction failed")?;
-    let service_instances =
-        partitions.enumerate().await.context("Failed to enumerate partitions")?;
+/// Find an existing test partition using the device label and return a block connector for it.
+pub async fn find_partition(device_label: String) -> Result<Box<dyn BlockConnector>> {
+    let partitions = Service::open(fpartitions::PartitionServiceMarker).unwrap();
+    let service_instances = partitions.enumerate().await.expect("Failed to enumerate partitions");
     let connector = find_block_device(
         &[BlockDeviceMatcher::Name(&device_label)],
         service_instances.into_iter(),
     )
     .await
     .context("Failed to find block device")?
-    .ok_or_else(|| anyhow!("Failed to find newly created partition"))?;
+    .ok_or_else(|| anyhow!("Block device not found"))?;
+    log::info!(device_label:%; "found existing partition");
     Ok(Box::new(connector))
-}
-
-/// Find an existing test partition. Uses `/block/benchmark` if available; otherwise matches
-/// `device_label`.
-pub async fn find_partition(device_label: String) -> Result<Box<dyn BlockConnector>> {
-    find_existing_partition(&device_label).await?.ok_or_else(|| anyhow!("Block device not found"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use fidl::endpoints::DiscoverableProtocolMarker as _;
-    use fidl_fuchsia_storage_block as fblock;
-    use vfs::execution_scope::ExecutionScope;
-
-    fn mock_block_service(
-        name: &'static str,
-        get_info_error: Option<zx::Status>,
-    ) -> Arc<vfs::service::Service> {
-        vfs::service::host(move |mut stream: fblock::BlockRequestStream| async move {
-            while let Some(request) = stream.try_next().await.expect("block stream failed") {
-                match request {
-                    fblock::BlockRequest::GetInfo { responder } => {
-                        let response = match get_info_error {
-                            Some(err) => Err(err.into_raw()),
-                            None => Ok(fblock::BlockInfo {
-                                block_count: 1024,
-                                block_size: 4096,
-                                max_transfer_size: 4096,
-                                flags: fblock::DeviceFlag::empty(),
-                            }),
-                        };
-                        responder.send(response.as_ref().map_err(|e| *e)).expect("GetInfo send");
-                    }
-                    fblock::BlockRequest::GetName { responder } => {
-                        responder.send(zx::sys::ZX_OK, Some(name)).expect("GetName send");
-                    }
-                    other => panic!("unexpected BlockRequest: {other:?}"),
-                }
-            }
-        })
-    }
-
-    fn mock_partition_service(
-        scope: &ExecutionScope,
-        partition_name: &'static str,
-    ) -> Service<fpartitions::PartitionServiceMarker> {
-        let dir = vfs::pseudo_directory! {
-            "part-000" => vfs::pseudo_directory! {
-                "volume" => mock_block_service(partition_name, None),
-            },
-        };
-        let proxy = vfs::directory::serve_read_only(dir, scope.clone());
-        Service::from_service_dir_proxy(proxy, fpartitions::PartitionServiceMarker)
-    }
-
-    async fn partition_name(connector: &dyn BlockConnector) -> Option<String> {
-        let proxy = connector.connect_block().expect("connect_block failed").into_proxy();
-        let (status, name) = proxy.get_name().await.expect("get_name FIDL failed");
-        zx::ok(status).expect("get_name failed");
-        name
-    }
-
-    #[fuchsia::test]
-    async fn find_existing_partition_prefers_benchmark_block() {
-        let scope = ExecutionScope::new();
-        let benchmark_dir = vfs::directory::serve_read_only(
-            vfs::pseudo_directory! {
-                fblock::BlockMarker::PROTOCOL_NAME => mock_block_service("benchmark-part", None),
-            },
-            scope.clone(),
-        );
-        let partitions = mock_partition_service(&scope, "fallback-part");
-
-        let connector =
-            find_existing_partition_in("fallback-part", Some(benchmark_dir), partitions)
-                .await
-                .expect("find_existing_partition_in failed")
-                .expect("expected benchmark partition");
-
-        assert_eq!(partition_name(&*connector).await.as_deref(), Some("benchmark-part"));
-        scope.shutdown();
-    }
-
-    #[fuchsia::test]
-    async fn find_existing_partition_falls_back_when_benchmark_unavailable() {
-        let scope = ExecutionScope::new();
-        let block_root = vfs::directory::serve_read_only(vfs::pseudo_directory! {}, scope.clone());
-        let unconfigured_dir = fuchsia_fs::directory::open_directory_async(
-            &block_root,
-            "benchmark",
-            fio::PERM_READABLE,
-        )
-        .expect("open_directory_async failed");
-
-        let connector = find_existing_partition_in(
-            "fallback-part",
-            Some(unconfigured_dir),
-            mock_partition_service(&scope, "fallback-part"),
-        )
-        .await
-        .expect("find_existing_partition_in failed on unconfigured benchmark")
-        .expect("expected fallback partition");
-        assert_eq!(partition_name(&*connector).await.as_deref(), Some("fallback-part"));
-
-        let connector = find_existing_partition_in(
-            "fallback-part",
-            None,
-            mock_partition_service(&scope, "fallback-part"),
-        )
-        .await
-        .expect("find_existing_partition_in failed when benchmark unrouted")
-        .expect("expected fallback partition");
-        assert_eq!(partition_name(&*connector).await.as_deref(), Some("fallback-part"));
-
-        scope.shutdown();
-    }
-
-    #[fuchsia::test]
-    async fn find_existing_partition_propagates_benchmark_error() {
-        let scope = ExecutionScope::new();
-        let benchmark_dir = vfs::directory::serve_read_only(
-            vfs::pseudo_directory! {
-                fblock::BlockMarker::PROTOCOL_NAME =>
-                    mock_block_service("benchmark-part", Some(zx::Status::IO)),
-            },
-            scope.clone(),
-        );
-        let partitions = mock_partition_service(&scope, "fallback-part");
-
-        let err = find_existing_partition_in("fallback-part", Some(benchmark_dir), partitions)
-            .await
-            .err()
-            .expect("expected error from failing benchmark GetInfo");
-        assert_eq!(err.root_cause().downcast_ref::<zx::Status>(), Some(&zx::Status::IO));
-        scope.shutdown();
-    }
 }
