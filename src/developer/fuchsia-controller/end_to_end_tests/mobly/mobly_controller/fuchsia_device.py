@@ -125,7 +125,8 @@ class FuchsiaDevice(object):
 
     def channel_create(self) -> Tuple[Channel, Channel]:
         assert self.ctx is not None
-        return self.ctx.channel_create()
+        left, right = self.ctx.channel_create()
+        return (left, right)
 
     async def wait_offline(self, timeout: int = TIMEOUTS["OFFLINE"]) -> None:
         """Waits for the Fuchsia device to be offline.

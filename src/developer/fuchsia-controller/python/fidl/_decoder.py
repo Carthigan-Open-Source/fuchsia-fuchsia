@@ -29,7 +29,7 @@ class Decoder:
         self.ool_offset = _align_to_8(self.ool_offset)
 
     def read_handle(self, offset: int, nullable: bool = False) -> typing.Any:
-        presence = self._read_primitive("<I", offset)
+        presence = self._read_int("<I", offset)
         if presence == 0:
             if nullable:
                 return None
@@ -49,38 +49,41 @@ class Decoder:
     def read_bool(self, offset: int) -> bool:
         return self.buf[offset] != 0
 
-    def _read_primitive(self, fmt: str, offset: int) -> typing.Any:
-        return struct.unpack_from(fmt, self.buf, offset)[0]
+    def _read_int(self, fmt: str, offset: int) -> int:
+        return typing.cast(int, struct.unpack_from(fmt, self.buf, offset)[0])
+
+    def _read_float(self, fmt: str, offset: int) -> float:
+        return typing.cast(float, struct.unpack_from(fmt, self.buf, offset)[0])
 
     def read_int8(self, offset: int) -> int:
-        return self._read_primitive("<b", offset)
+        return self._read_int("<b", offset)
 
     def read_uint8(self, offset: int) -> int:
-        return self._read_primitive("<B", offset)
+        return self._read_int("<B", offset)
 
     def read_int16(self, offset: int) -> int:
-        return self._read_primitive("<h", offset)
+        return self._read_int("<h", offset)
 
     def read_uint16(self, offset: int) -> int:
-        return self._read_primitive("<H", offset)
+        return self._read_int("<H", offset)
 
     def read_int32(self, offset: int) -> int:
-        return self._read_primitive("<i", offset)
+        return self._read_int("<i", offset)
 
     def read_uint32(self, offset: int) -> int:
-        return self._read_primitive("<I", offset)
+        return self._read_int("<I", offset)
 
     def read_int64(self, offset: int) -> int:
-        return self._read_primitive("<q", offset)
+        return self._read_int("<q", offset)
 
     def read_uint64(self, offset: int) -> int:
-        return self._read_primitive("<Q", offset)
+        return self._read_int("<Q", offset)
 
     def read_float32(self, offset: int) -> float:
-        return self._read_primitive("<f", offset)
+        return self._read_float("<f", offset)
 
     def read_float64(self, offset: int) -> float:
-        return self._read_primitive("<d", offset)
+        return self._read_float("<d", offset)
 
     def read_string(self, offset: int, nullable: bool = False) -> typing.Any:
         length = struct.unpack_from("<Q", self.buf, offset)[0]
@@ -200,12 +203,15 @@ class Decoder:
             self.ool_offset = _align_to_8(self.ool_offset + num_bytes)
 
 
+_T = typing.TypeVar("_T")
+
+
 def decode_struct(
     bytes: bytes,
     handles: list[typing.Any],
-    decode_fn: typing.Callable[[Decoder, int], typing.Any],
+    decode_fn: typing.Callable[[Decoder, int], _T],
     inline_size: int,
-) -> typing.Any:
+) -> _T:
     decoder = Decoder(bytes, handles)
     decoder.ool_offset = _align_to_8(inline_size)
     return decode_fn(decoder, 0)

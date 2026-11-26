@@ -178,6 +178,24 @@ class FidlClient(metaclass=FidlMeta):
         if self.epitaph_received is not None:
             raise self.epitaph_received
 
+    @overload
+    async def _read_and_decode(
+        self,
+        txid: int,
+        response_cls: None = None,
+        expected_ordinal: int | None = None,
+    ) -> FidlMessage | None:
+        ...
+
+    @overload
+    async def _read_and_decode(
+        self,
+        txid: int,
+        response_cls: Type[T] | None,
+        expected_ordinal: int | None = None,
+    ) -> T | FidlMessage | None:
+        ...
+
     async def _read_and_decode(
         self,
         txid: int,

@@ -28,7 +28,9 @@ __all__ = [
 
 from abc import ABC, abstractmethod
 from collections.abc import Buffer
-from typing import Any, Callable, Self
+from typing import Any, Callable, Self, TypeVar
+
+_T = TypeVar("_T")
 
 # This is a placeholder to unblock the main thread from receiving signals in
 # lieu of a more thoroughly implemented async story for the fuchsia-controller
@@ -43,9 +45,7 @@ def _shutdown_executor() -> None:
 atexit.register(_shutdown_executor)
 
 
-def _run_in_executor(
-    func: Callable[..., Any], *args: Any, **kwargs: Any
-) -> Any:
+def _run_in_executor(func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     future = EXECUTOR.submit(func, *args, **kwargs)
     try:
         return future.result()
