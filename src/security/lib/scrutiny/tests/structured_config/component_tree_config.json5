@@ -27,6 +27,8 @@
                     "fuchsia.dev.fdomain.uart.baud",
                     "fuchsia.kernel.serial",
                     "fuchsia.omaha_app_id",
+                    "fuchsia.omaha_cup_public_key",
+                    "fuchsia.omaha_cup_public_key_id",
                     "fuchsia.omaha_url",
                     "fuchsia.ota_channel",
                     "fuchsia.ota_realm",

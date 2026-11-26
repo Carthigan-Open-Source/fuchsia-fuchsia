@@ -1810,6 +1810,7 @@ mod tests {
         use std::convert::TryInto;
         let manifest_config = omaha_client_structured_config::Config {
             allow_reboot_when_idle: true,
+            allow_vbmeta_cup_public_key_override: false,
             cup_public_key: "".to_string(),
             cup_public_key_id: 0,
             fuzz_percentage_range: 201,
@@ -1821,6 +1822,8 @@ mod tests {
             ota_channel: "".to_string(),
             ota_realm: "".to_string(),
             product_id: "".to_string(),
+            vbmeta_cup_public_key: "".to_string(),
+            vbmeta_cup_public_key_id: "".to_string(),
         };
         let maybe_policy_config: Result<PolicyConfig, _> = manifest_config.try_into();
         assert!(maybe_policy_config.is_err());

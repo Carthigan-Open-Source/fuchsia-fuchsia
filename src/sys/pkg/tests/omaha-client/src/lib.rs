@@ -111,6 +111,8 @@ struct TestEnvBuilder {
     crash_reporter: Option<MockCrashReporterService>,
     eager_package_config_builder: Option<EagerPackageConfigBuilder>,
     cup_public_key: Option<(u64, String)>,
+    allow_vbmeta_cup_public_key_override: bool,
+    vbmeta_cup_public_key: Option<(String, String)>,
     cup_info_map: HashMap<UnpinnedAbsolutePackageUrl, (String, String)>,
     private_keys: Option<PrivateKeys>,
     etag_override: Option<String>,
@@ -126,6 +128,8 @@ impl TestEnvBuilder {
             crash_reporter: None,
             eager_package_config_builder: None,
             cup_public_key: None,
+            allow_vbmeta_cup_public_key_override: false,
+            vbmeta_cup_public_key: None,
             cup_info_map: HashMap::new(),
             private_keys: None,
             etag_override: None,
@@ -174,6 +178,14 @@ impl TestEnvBuilder {
 
     fn cup_public_key(self, id: u64, key: impl Into<String>) -> Self {
         Self { cup_public_key: Some((id, key.into())), ..self }
+    }
+
+    fn allow_vbmeta_cup_public_key_override(self, allow: bool) -> Self {
+        Self { allow_vbmeta_cup_public_key_override: allow, ..self }
+    }
+
+    fn vbmeta_cup_public_key(self, id: impl Into<String>, key: impl Into<String>) -> Self {
+        Self { vbmeta_cup_public_key: Some((id.into(), key.into())), ..self }
     }
 
     fn add_cup_info(
@@ -517,119 +529,29 @@ impl TestEnvBuilder {
             )
             .await
             .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha.PeriodicIntervalMinutes".parse().unwrap(),
-                value: 60u16.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha.StartupDelaySeconds".parse().unwrap(),
-                value: 60u16.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha.AllowRebootWhenIdle".parse().unwrap(),
-                value: true.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha.RetryDelaySeconds".parse().unwrap(),
-                value: 300u16.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha.FuzzPercentageRange".parse().unwrap(),
-                value: 25u8.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha_app_id".parse().unwrap(),
-                value: APP_ID.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.omaha_url".parse().unwrap(),
-                value: url.into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.ota_channel".parse().unwrap(),
-                value: "".into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.ota_realm".parse().unwrap(),
-                value: "".into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: "fuchsia.product_id".parse().unwrap(),
-                value: "".into(),
-            }))
-            .await
-            .unwrap();
-        builder
-            .add_route(
-                Route::new()
-                    .capability(Capability::configuration("fuchsia.omaha.AllowRebootWhenIdle"))
-                    .capability(Capability::configuration("fuchsia.omaha.FuzzPercentageRange"))
-                    .capability(Capability::configuration("fuchsia.omaha.PeriodicIntervalMinutes"))
-                    .capability(Capability::configuration("fuchsia.omaha.RetryDelaySeconds"))
-                    .capability(Capability::configuration("fuchsia.omaha.StartupDelaySeconds"))
-                    .capability(Capability::configuration("fuchsia.omaha_app_id"))
-                    .capability(Capability::configuration("fuchsia.omaha_url"))
-                    .capability(Capability::configuration("fuchsia.ota_channel"))
-                    .capability(Capability::configuration("fuchsia.ota_realm"))
-                    .capability(Capability::configuration("fuchsia.product_id"))
-                    .from(Ref::self_())
-                    .to(&omaha_client_service),
-            )
-            .await
-            .unwrap();
+        let (vbmeta_cup_public_key_id, vbmeta_cup_public_key) =
+            self.vbmeta_cup_public_key.unwrap_or_default();
+        let mut configs: Vec<(&str, cm_rust::ConfigValue)> = vec![
+            ("fuchsia.omaha.PeriodicIntervalMinutes", 60u16.into()),
+            ("fuchsia.omaha.StartupDelaySeconds", 60u16.into()),
+            ("fuchsia.omaha.AllowRebootWhenIdle", true.into()),
+            (
+                "fuchsia.omaha.AllowVbmetaCupPublicKeyOverride",
+                self.allow_vbmeta_cup_public_key_override.into(),
+            ),
+            ("fuchsia.omaha.RetryDelaySeconds", 300u16.into()),
+            ("fuchsia.omaha.FuzzPercentageRange", 25u8.into()),
+            ("fuchsia.omaha_app_id", APP_ID.into()),
+            ("fuchsia.omaha_cup_public_key_id", vbmeta_cup_public_key_id.into()),
+            ("fuchsia.omaha_cup_public_key", vbmeta_cup_public_key.into()),
+            ("fuchsia.omaha_url", url.into()),
+            ("fuchsia.ota_channel", "".into()),
+            ("fuchsia.ota_realm", "".into()),
+            ("fuchsia.product_id", "".into()),
+        ];
         if let Some((key_id, key_pem)) = self.cup_public_key {
-            builder
-                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                    name: "fuchsia.omaha.CupPublicKeyId".parse().unwrap(),
-                    value: key_id.into(),
-                }))
-                .await
-                .unwrap();
-            builder
-                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                    name: "fuchsia.omaha.CupPublicKey".parse().unwrap(),
-                    value: key_pem.into(),
-                }))
-                .await
-                .unwrap();
-            builder
-                .add_route(
-                    Route::new()
-                        .capability(Capability::configuration("fuchsia.omaha.CupPublicKeyId"))
-                        .capability(Capability::configuration("fuchsia.omaha.CupPublicKey"))
-                        .from(Ref::self_())
-                        .to(&omaha_client_service),
-                )
-                .await
-                .unwrap();
+            configs.push(("fuchsia.omaha.CupPublicKeyId", key_id.into()));
+            configs.push(("fuchsia.omaha.CupPublicKey", key_pem.into()));
         } else {
             builder
                 .add_route(
@@ -642,6 +564,18 @@ impl TestEnvBuilder {
                 .await
                 .unwrap();
         }
+        let mut config_route = Route::new();
+        for (name, value) in configs {
+            builder
+                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                    name: name.parse().unwrap(),
+                    value,
+                }))
+                .await
+                .unwrap();
+            config_route = config_route.capability(Capability::configuration(name));
+        }
+        builder.add_route(config_route.from(Ref::self_()).to(&omaha_client_service)).await.unwrap();
 
         if use_real_system_updater {
             let system_updater = builder
@@ -1544,6 +1478,85 @@ async fn test_omaha_client_update_standalone_cup_public_key_mismatch() {
             historical: vec![],
         })
         .cup_public_key(42, RAW_PUBLIC_KEY_FOR_TEST)
+        .build()
+        .await;
+    do_failed_update_check(&env).await;
+}
+
+// A valid P-256 public key distinct from `RAW_PUBLIC_KEY_FOR_TEST`, used to verify that
+// VBMeta overrides replace the public key material as well as the key ID.
+const OTHER_PUBLIC_KEY_FOR_TEST: &str = "\
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhio3u5Fgew/HiqNrggI+1m7Yikzr
+KV1HiPDU10/3jd1Hjsy/e8H+V6RprjNGJSwgUM6rou9Y8vDU3AFo66jVNQ==
+-----END PUBLIC KEY-----";
+
+fn raw_public_key_base64() -> String {
+    RAW_PUBLIC_KEY_FOR_TEST.lines().filter(|line| !line.starts_with("-----")).collect()
+}
+
+#[fuchsia::test]
+async fn test_omaha_client_update_vbmeta_cup_public_key_override() {
+    let env = TestEnvBuilder::new()
+        .responses_and_metadata(vec![(
+            APP_ID.to_string(),
+            ResponseAndMetadata { response: OmahaResponse::Update, ..Default::default() },
+        )])
+        .private_keys(PrivateKeys {
+            latest: PrivateKeyAndId {
+                id: 100_i32.try_into().unwrap(),
+                key: make_default_private_key_for_test(),
+            },
+            historical: vec![],
+        })
+        // Assembly configures a different key ID (42) and key material, but VBMeta overrides both.
+        .cup_public_key(42, OTHER_PUBLIC_KEY_FOR_TEST)
+        .allow_vbmeta_cup_public_key_override(true)
+        .vbmeta_cup_public_key("100", raw_public_key_base64())
+        .build()
+        .await;
+    omaha_client_update(
+        env,
+        tree_assertion!(
+            "children": {
+                "0": contains {
+                    "event": "CheckingForUpdates",
+                },
+                "1": contains {
+                    "event": "InstallingUpdate",
+                    "target-version": "0.1.2.3",
+                },
+                "2": contains {
+                    "event": "WaitingForReboot",
+                    "target-version": "0.1.2.3",
+                }
+            }
+        ),
+        true,
+        update_info(),
+    )
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_omaha_client_update_vbmeta_cup_public_key_override_ignored_when_disallowed() {
+    let env = TestEnvBuilder::new()
+        .responses_and_metadata(vec![(
+            APP_ID.to_string(),
+            ResponseAndMetadata { response: OmahaResponse::Update, ..Default::default() },
+        )])
+        .private_keys(PrivateKeys {
+            latest: PrivateKeyAndId {
+                id: 100_i32.try_into().unwrap(),
+                key: make_default_private_key_for_test(),
+            },
+            historical: vec![],
+        })
+        // VBMeta override matches the server (100), but overrides are disabled so assembly key (42)
+        // remains active and verification fails.
+        .cup_public_key(42, OTHER_PUBLIC_KEY_FOR_TEST)
+        .allow_vbmeta_cup_public_key_override(false)
+        .vbmeta_cup_public_key("100", raw_public_key_base64())
         .build()
         .await;
     do_failed_update_check(&env).await;

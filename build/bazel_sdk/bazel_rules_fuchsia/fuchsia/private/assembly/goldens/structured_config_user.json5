@@ -13,6 +13,18 @@
                 all_packages_executable: false,
             },
         },
+        "fuchsia-pkg://fuchsia.com/omaha-client#meta/omaha-client-service.cm": {
+            // Not all user builds (e.g. user_recovery or products using
+            // system-update-checker) include omaha-client; keep transitional
+            // so missing-component builds pass while enforcing the field below
+            // whenever omaha-client is present.
+            transitional: true,
+            fields: {
+                // VBMeta CUP public key overrides are only allowed on non-user
+                // builds for OTA testing.
+                allow_vbmeta_cup_public_key_override: false,
+            },
+        },
         "fuchsia-boot:///power-manager#meta/power-manager.cm": {
             fields: {
                 enable_debug_service: false,

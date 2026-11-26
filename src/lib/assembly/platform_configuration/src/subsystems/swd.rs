@@ -289,6 +289,10 @@ impl SwdSubsystemConfig {
                     }
                     None => (Config::new_void(), Config::new_void()),
                 };
+                builder.set_config_capability(
+                    "fuchsia.omaha.AllowVbmetaCupPublicKeyOverride",
+                    Config::new(ConfigValueType::Bool, (build_type != &BuildType::User).into()),
+                )?;
                 builder.set_config_capability("fuchsia.omaha.CupPublicKeyId", cup_public_key_id)?;
                 builder.set_config_capability("fuchsia.omaha.CupPublicKey", cup_public_key_pem)?;
 
@@ -870,6 +874,19 @@ mod tests {
                 )
                 .unwrap();
                 let completed = builder.build();
+                let expected_allow_vbmeta_override = match build_type {
+                    BuildType::User => false,
+                    BuildType::UserDebug | BuildType::Eng => true,
+                };
+                assert_eq!(
+                    completed
+                        .configuration_capabilities
+                        .get("fuchsia.omaha.AllowVbmetaCupPublicKeyOverride"),
+                    Some(&Config::new(
+                        ConfigValueType::Bool,
+                        expected_allow_vbmeta_override.into()
+                    )),
+                );
                 assert_eq!(
                     completed.configuration_capabilities.get("fuchsia.omaha.CupPublicKeyId"),
                     Some(&Config::new_void()),

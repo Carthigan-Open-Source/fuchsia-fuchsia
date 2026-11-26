@@ -71,6 +71,7 @@
         },
         {
             config: [
+                "fuchsia.omaha.AllowVbmetaCupPublicKeyOverride",
                 "fuchsia.omaha.CupPublicKey",
                 "fuchsia.omaha.CupPublicKeyId",
             ],
@@ -81,6 +82,8 @@
         {
             config: [
                 "fuchsia.omaha_app_id",
+                "fuchsia.omaha_cup_public_key",
+                "fuchsia.omaha_cup_public_key_id",
                 "fuchsia.omaha_url",
                 "fuchsia.ota_channel",
                 "fuchsia.ota_realm",

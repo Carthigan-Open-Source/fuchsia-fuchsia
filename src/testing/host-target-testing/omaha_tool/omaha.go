@@ -8,7 +8,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -48,8 +53,38 @@ type OmahaTool struct {
 	Args      OmahaToolArgs
 	port      string
 	serverURL string
+	publicKey string
 	cmd       *exec.Cmd
 	stdoutBuf *bytes.Buffer
+}
+
+func publicKeyFromPrivateKeyFile(path string) (string, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read private key %q: %w", path, err)
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return "", fmt.Errorf("failed to decode PEM block from %q", path)
+	}
+
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse PKCS#8 private key %q: %w", path, err)
+	}
+	ecKey, ok := key.(*ecdsa.PrivateKey)
+	if !ok {
+		return "", fmt.Errorf("expected ECDSA private key in %q, got %T", path, key)
+	}
+	if ecKey.Curve != elliptic.P256() {
+		return "", fmt.Errorf("expected P-256 ECDSA private key in %q, got %s", path, ecKey.Curve.Params().Name)
+	}
+
+	derBytes, err := x509.MarshalPKIXPublicKey(&ecKey.PublicKey)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal public key from %q: %w", path, err)
+	}
+	return base64.StdEncoding.EncodeToString(derBytes), nil
 }
 
 func NewOmahaServer(ctx context.Context, args OmahaToolArgs, providedStdout io.Writer, providedStderr io.Writer) (*OmahaTool, error) {
@@ -63,6 +98,11 @@ func NewOmahaServer(ctx context.Context, args OmahaToolArgs, providedStdout io.W
 	ctx = logger.WithLogger(ctx, l)
 
 	privateKeyPath, err := exec.LookPath(args.PrivateKeyPath)
+	if err != nil {
+		return nil, err
+	}
+
+	publicKey, err := publicKeyFromPrivateKeyFile(privateKeyPath)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +205,7 @@ func NewOmahaServer(ctx context.Context, args OmahaToolArgs, providedStdout io.W
 		Args:      args,
 		port:      port,
 		serverURL: serverURL,
+		publicKey: publicKey,
 		cmd:       cmd,
 	}
 
@@ -200,6 +241,18 @@ func (o *OmahaTool) Shutdown(ctx context.Context) error {
 
 func (o *OmahaTool) URL() string {
 	return o.serverURL
+}
+
+// ImageArguments returns the ZBI IMAGE_ARGS map entries needed for a device
+// under test to talk to this mock Omaha server with CUP enabled.
+func (o *OmahaTool) ImageArguments() map[string]string {
+	return map[string]string{
+		"omaha_url":               o.serverURL,
+		"omaha_app_id":            o.Args.AppId,
+		"ota_channel":             "ota-test-channel",
+		"omaha_cup_public_key_id": o.Args.PrivateKeyId,
+		"omaha_cup_public_key":    o.publicKey,
+	}
 }
 
 func (o *OmahaTool) SetPkgURL(ctx context.Context, updatePkgURL string) error {

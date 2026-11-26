@@ -1444,11 +1444,7 @@ func (b *OmahaBuild) updateVBMeta(
 
 	// Create a ZBI with the omaha_url argument.
 	destZbiPath := path.Join(tempDir, "omaha_argument.zbi")
-	imageArguments := map[string]string{
-		"omaha_url":    b.omahatool.URL(),
-		"omaha_app_id": b.omahatool.Args.AppId,
-		"ota_channel":  "ota-test-channel",
-	}
+	imageArguments := b.omahatool.ImageArguments()
 
 	if err := b.zbitool.MakeImageArgsZbi(ctx, destZbiPath, imageArguments); err != nil {
 		return fmt.Errorf("Failed to create ZBI: %w", err)

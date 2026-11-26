@@ -102,6 +102,16 @@
             type: "uint8",
         },
         {
+            //   allow_vbmeta_cup_public_key_override
+            //     Whether VBMeta boot arguments may override the Omaha CUP
+            //     public key. Only enabled on non-user builds.
+            config: "fuchsia.omaha.AllowVbmetaCupPublicKeyOverride",
+            key: "allow_vbmeta_cup_public_key_override",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
             //   cup_public_key_id
             //     The numeric key ID for the Omaha CUP ECDSA public key.
             config: "fuchsia.omaha.CupPublicKeyId",
@@ -126,6 +136,26 @@
             key: "app_id",
             type: "string",
             max_size: 100,
+        },
+        {
+            //   vbmeta_cup_public_key_id
+            //     Decimal key ID overriding cup_public_key_id when
+            //     allow_vbmeta_cup_public_key_override is true.
+            config: "fuchsia.omaha_cup_public_key_id",
+            key: "vbmeta_cup_public_key_id",
+            type: "string",
+            max_size: 100,
+        },
+        {
+            //   vbmeta_cup_public_key
+            //     Single-line base64-encoded SPKI DER ECDSA P-256 public key
+            //     (124 chars, within fuchsia.boot.MAX_ARGS_VALUE_LENGTH = 128)
+            //     overriding cup_public_key when
+            //     allow_vbmeta_cup_public_key_override is true.
+            config: "fuchsia.omaha_cup_public_key",
+            key: "vbmeta_cup_public_key",
+            type: "string",
+            max_size: 128,
         },
         {
             config: "fuchsia.omaha_url",

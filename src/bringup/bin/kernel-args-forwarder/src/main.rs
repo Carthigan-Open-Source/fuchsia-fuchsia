@@ -31,6 +31,8 @@ async fn initialize_dictionary(
         "dev.fdomain.uart.baud".to_string(),
         "driver.usb.peripheral".to_string(),
         "omaha_app_id".to_string(),
+        "omaha_cup_public_key".to_string(),
+        "omaha_cup_public_key_id".to_string(),
         "omaha_url".to_string(),
         "ota_channel".to_string(),
         "ota_realm".to_string(),
@@ -216,7 +218,7 @@ mod tests {
     #[fuchsia::test]
     async fn initialize_dictionary_test() {
         let configs = test_with_kernel_serial(None).await;
-        assert_eq!(configs.len(), 26);
+        assert_eq!(configs.len(), 28);
         assert_eq!(
             configs.get("fuchsia.dev.fdomain.uart"),
             Some(&fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool(true)))
@@ -236,7 +238,7 @@ mod tests {
     #[fuchsia::test]
     async fn kernel_serial_none_produces_false() {
         let configs = test_with_kernel_serial(Some("none")).await;
-        assert_eq!(configs.len(), 26);
+        assert_eq!(configs.len(), 28);
         assert_eq!(
             configs.get("fuchsia.kernel.serial"),
             Some(&fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool(false)))
@@ -246,7 +248,7 @@ mod tests {
     #[fuchsia::test]
     async fn kernel_serial_set_produces_true() {
         let configs = test_with_kernel_serial(Some("legacy")).await;
-        assert_eq!(configs.len(), 26);
+        assert_eq!(configs.len(), 28);
         assert_eq!(
             configs.get("fuchsia.kernel.serial"),
             Some(&fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool(true)))

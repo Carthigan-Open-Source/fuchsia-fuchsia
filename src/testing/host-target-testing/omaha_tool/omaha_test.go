@@ -7,7 +7,12 @@ package omaha_tool
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"os"
@@ -219,5 +224,33 @@ func TestSingleRequestBeforeMerkleSet(t *testing.T) {
 	_, err = http.Post(o.URL(), "application/json", bytes.NewBuffer(getTestOmahaRequest(t)))
 	if err != nil {
 		t.Fatalf("Get request shouldn't fail. err: %s\nstdout: %s\nstderr: %s\n", err, stdout.String(), stderr.String())
+	}
+}
+
+func TestPublicKeyFromPrivateKeyFile(t *testing.T) {
+	// Must match the public key in src/sys/pkg/bin/omaha-client/test_data/key_config.json.
+	const expected = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHKz/tV8vLO/YnYnrN0smgRUkUoAt7qCZFgaBN9g5z3/EgaREkjBNfvZqwRe+/oOo0I8VXytS+fYY3URwKQSODw=="
+	got, err := publicKeyFromPrivateKeyFile(argsForTest().PrivateKeyPath)
+	if err != nil {
+		t.Fatalf("publicKeyFromPrivateKeyFile failed: %v", err)
+	}
+	if got != expected {
+		t.Fatalf("publicKeyFromPrivateKeyFile = %q, want %q", got, expected)
+	}
+
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate P-384 key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(p384Key)
+	if err != nil {
+		t.Fatalf("failed to marshal P-384 key: %v", err)
+	}
+	p384Path := filepath.Join(t.TempDir(), "p384.pem")
+	if err := os.WriteFile(p384Path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("failed to write P-384 key: %v", err)
+	}
+	if _, err := publicKeyFromPrivateKeyFile(p384Path); err == nil {
+		t.Fatalf("expected publicKeyFromPrivateKeyFile to reject non-P-256 key")
 	}
 }
