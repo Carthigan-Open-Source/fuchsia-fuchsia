@@ -382,8 +382,14 @@ pub fn is_min_buffer_size_specified_by_any_participant(entries: &[ConstraintsEnt
 }
 
 /// Synthesizes constraints matching an already-allocated collection's `SingleBufferSettings` (for
-/// late logical allocation via `AttachToken()` and `SetConstraintsRequest.must_match_vmo`).
-pub fn get_existing_constraints(
+/// late logical allocation via `AttachToken()`, `SetConstraintsRequest.must_match_vmo`, and
+/// `Allocator.GetVmoInfo` `constraints_to_check`).
+///
+/// The returned constraints permit buffer sizes from `size_bytes` up to `raw_vmo_size` (so that
+/// collections allocated with `pad_for_block_size` / `pad_beyond_image_size_bytes` can be
+/// re-derived), so on their own they do NOT pin the size. Callers MUST verify that the
+/// `SingleBufferSettings` generated from the combined constraints exactly equal `settings`.
+pub(crate) fn get_existing_constraints(
     ctx: &dyn ConstraintsContext,
     settings: &fsysmem2::SingleBufferSettings,
     min_buffer_count: Option<u32>,
@@ -408,7 +414,11 @@ pub fn get_existing_constraints(
 
     let bmc = fsysmem2::BufferMemoryConstraints {
         min_size_bytes: Some(size_bytes),
-        max_size_bytes: Some(size_bytes),
+        // Allow up to `raw_vmo_size` so collections allocated with `pad_for_block_size`
+        // (`height > 1`) or `pad_beyond_image_size_bytes` satisfy `size_plus_pad_* <= max_size_bytes`.
+        // Callers enforcing `must_match_vmo` / late allocation / `GetVmoInfo` separately verify
+        // exact `SingleBufferSettings` equality (including `size_bytes` and `raw_vmo_size`).
+        max_size_bytes: Some(bs.raw_vmo_size.unwrap_or(size_bytes)),
         physically_contiguous_required: is_phys_contig.then_some(true),
         secure_required: is_secure.then_some(true),
         cpu_domain_supported: Some(cpu_sup),
@@ -436,36 +446,49 @@ pub fn get_existing_constraints(
     }
 }
 
-/// Appends synthetic constraint entries for any participant entry that specified `must_match_vmo`.
-pub fn augment_constraints_list(
+/// Appends synthetic constraint entries for any participant entry that specified `must_match_vmo`,
+/// returning the extracted `must_match_settings` values.
+///
+/// Because [`get_existing_constraints`] relaxes `max_size_bytes` to `raw_vmo_size`, these
+/// synthetic entries do not pin `size_bytes` on their own. Callers MUST verify that the
+/// `SingleBufferSettings` generated after [`combine_constraints`] exactly equal every returned
+/// `SingleBufferSettings`.
+#[must_use]
+pub(crate) fn augment_constraints_list(
     ctx: &dyn ConstraintsContext,
     constraints_list: &mut Vec<ConstraintsEntry>,
-) {
+) -> Vec<fsysmem2::SingleBufferSettings> {
+    let mut must_match_settings = Vec::new();
     let starting_size = constraints_list.len();
     for i in 0..starting_size {
-        let synthetic = {
-            let Some(must_match) = constraints_list[i].must_match_settings.as_ref() else {
-                continue;
-            };
-            get_existing_constraints(ctx, must_match, None, None)
+        let Some(must_match) = constraints_list[i].must_match_settings.take() else {
+            continue;
         };
+        let synthetic = get_existing_constraints(ctx, &must_match, None, None);
+        must_match_settings.push(must_match);
         constraints_list.push(ConstraintsEntry {
             constraints: synthetic,
             must_match_settings: None,
             node_id: None,
         });
     }
+    must_match_settings
 }
 
 /// Combines all participant constraints into a single sanitized aggregated
 /// [`fsysmem2::BufferCollectionConstraints`].
+///
+/// Returns `None` if `constraints_list` is empty or the constraints cannot be combined. Callers
+/// must ensure `ctx.is_secure_mem_ready()` is `true` whenever any entry requires secure memory
+/// (debug-asserted internally).
 pub fn combine_constraints(
     ctx: &mut dyn ConstraintsContext,
     mut constraints_list: Vec<ConstraintsEntry>,
 ) -> Option<fsysmem2::BufferCollectionConstraints> {
-    // Temporary porting note: matches pre-port C++ `CombineConstraints`, which assumed a
-    // non-empty `constraints_list`.
-    debug_assert!(!constraints_list.is_empty());
+    if constraints_list.is_empty() {
+        ctx.log_info("No constraints provided by any participant");
+        return None;
+    }
 
     if !is_min_buffer_size_specified_by_any_participant(&constraints_list) {
         ctx.log_error(
@@ -522,6 +545,10 @@ pub fn combine_constraints(
                 }
                 new_list.push(candidate);
             }
+            // Canonicalize ordering so repeated `combine_constraints` calls (such as `AttachToken`,
+            // `GetVmoInfo`, and `must_match_vmo` checks with reordered or subset lists) produce
+            // identical `SingleBufferSettings` regardless of participant entry order.
+            new_list.sort_by_key(|s| (s.width, s.height));
             *list = new_list;
 
             if list.len()
@@ -1843,6 +1870,9 @@ fn accumulate_constraint_color_spaces(
 }
 
 /// Selects a permitted heap for `constraints`.
+///
+/// When `secure_required` is false, registered secure heaps are never selected (even if
+/// permitted), so the selected heap is always consistent with `BufferMemorySettings.is_secure`.
 pub fn get_heap(
     ctx: &dyn ConstraintsContext,
     constraints: &fsysmem2::BufferMemoryConstraints,
@@ -1875,6 +1905,11 @@ pub fn get_heap(
     }
 
     for heap in constraints.permitted_heaps.as_deref().unwrap_or(&[]) {
+        // `!secure_required`: a secure heap's buffers are HW-protected, so selecting one here
+        // would produce `is_secure == false` settings on a secure heap.
+        if is_secure_heap(ctx, heap) {
+            continue;
+        }
         let Some(heap_props) = ctx.get_heap_properties(heap) else {
             continue;
         };
@@ -1908,9 +1943,8 @@ pub fn get_coherency_domain(
     // Display controllers generally aren't cache coherent, so prefer RAM coherency domain for now.
     //
     // TODO(https://fxbug.dev/587282662): Base on the system in use.
-    // Temporary porting note: matches pre-port C++ `GetCoherencyDomain`, which checked
-    // `bmc.ram_domain_supported()` on the display usage path before checking `cds.ram_supported()`.
     if constraints.usage.as_ref().and_then(|u| u.display).unwrap_or(0) != 0
+        && cds.ram_supported.unwrap_or(false)
         && bmc.ram_domain_supported.unwrap()
     {
         return Some(fsysmem2::CoherencyDomain::Ram);
@@ -2243,5 +2277,273 @@ pub fn log_buffer_collection_info(
     }
     if let Some(bufs) = &bci.buffers {
         ctx.log_info(&format!("{indent}buffers.size(): {}", bufs.len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_allocator::build_heap_properties_with_coherency_domain_support;
+
+    struct TestConstraintsCtx {
+        ram_props: fhw_sysmem::HeapProperties,
+    }
+
+    impl TestConstraintsCtx {
+        fn new() -> Self {
+            Self {
+                ram_props: build_heap_properties_with_coherency_domain_support(
+                    true, true, true, false, false,
+                ),
+            }
+        }
+    }
+
+    impl ConstraintsContext for TestConstraintsCtx {
+        fn is_secure_mem_ready(&self) -> bool {
+            true
+        }
+        fn should_log_info(&self) -> bool {
+            false
+        }
+        fn foreach_secure_heap(&self, _f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {}
+        fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
+            if heap.heap_type.as_deref() == Some(sysmem_heap::HEAP_TYPE_SYSTEM_RAM) {
+                Some(self.ram_props.clone())
+            } else {
+                None
+            }
+        }
+        fn is_verbose_logging(&self) -> bool {
+            false
+        }
+        fn set_current_node(&mut self, _node_id: Option<NodeId>) {}
+        fn log_info(&self, _msg: &str) {}
+        fn log_warn(&self, _msg: &str) {}
+        fn log_error(&self, _msg: &str) {}
+        fn log_client_info(&self, _node_id: Option<NodeId>, _msg: &str) {}
+    }
+
+    struct StubAllocator {
+        props: fhw_sysmem::HeapProperties,
+    }
+
+    impl MemoryAllocator for StubAllocator {
+        fn allocate(
+            &mut self,
+            _raw_vmo_size: u64,
+            _min_physical_alignment: Option<u64>,
+            _settings: &fsysmem2::SingleBufferSettings,
+            _name: Option<&str>,
+            _buffer_collection_id: u64,
+            _buffer_index: u32,
+        ) -> Result<zx::Vmo, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+        fn delete(&mut self, _parent_vmo: zx::Vmo) {}
+        fn heap_properties(&self) -> &fhw_sysmem::HeapProperties {
+            &self.props
+        }
+        fn add_destroy_callback(&mut self, _key: u64, _callback: Box<dyn FnOnce()>) {}
+        fn remove_destroy_callback(&mut self, _key: u64) {}
+        fn is_empty(&self) -> bool {
+            true
+        }
+        fn id(&self) -> u64 {
+            0
+        }
+    }
+
+    #[fuchsia::test]
+    fn combine_constraints_empty_list_returns_none() {
+        let mut ctx = TestConstraintsCtx::new();
+        assert_eq!(combine_constraints(&mut ctx, vec![]), None);
+    }
+
+    #[fuchsia::test]
+    fn display_coherency_domain_shortcut_requires_heap_ram_support() {
+        let alloc = StubAllocator {
+            props: build_heap_properties_with_coherency_domain_support(
+                /*cpu_supported=*/ true, /*ram_supported=*/ false,
+                /*inaccessible_supported=*/ false, /*need_clear=*/ false,
+                /*need_flush=*/ false,
+            ),
+        };
+        let constraints = fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                ..Default::default()
+            }),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                cpu_domain_supported: Some(true),
+                ram_domain_supported: Some(true),
+                inaccessible_domain_supported: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            get_coherency_domain(&constraints, &alloc),
+            Some(fsysmem2::CoherencyDomain::Cpu)
+        );
+    }
+
+    #[fuchsia::test]
+    fn get_heap_skips_secure_heaps_when_secure_required_is_false() {
+        struct SecureTestCtx {
+            secure_heap: fsysmem2::Heap,
+            non_secure_heap: fsysmem2::Heap,
+            inacc_props: fhw_sysmem::HeapProperties,
+        }
+
+        impl ConstraintsContext for SecureTestCtx {
+            fn is_secure_mem_ready(&self) -> bool {
+                true
+            }
+            fn should_log_info(&self) -> bool {
+                false
+            }
+            fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {
+                let _ = f(&self.secure_heap);
+            }
+            fn get_heap_properties(
+                &self,
+                heap: &fsysmem2::Heap,
+            ) -> Option<fhw_sysmem::HeapProperties> {
+                if heap == &self.secure_heap || heap == &self.non_secure_heap {
+                    Some(self.inacc_props.clone())
+                } else {
+                    None
+                }
+            }
+            fn is_verbose_logging(&self) -> bool {
+                false
+            }
+            fn set_current_node(&mut self, _node_id: Option<NodeId>) {}
+            fn log_info(&self, _msg: &str) {}
+            fn log_warn(&self, _msg: &str) {}
+            fn log_error(&self, _msg: &str) {}
+            fn log_client_info(&self, _node_id: Option<NodeId>, _msg: &str) {}
+        }
+
+        let secure_heap = sysmem_version::make_heap("test.secure", 0);
+        let non_secure_heap = sysmem_version::make_heap("test.non_secure", 0);
+        let ctx = SecureTestCtx {
+            secure_heap: secure_heap.clone(),
+            non_secure_heap: non_secure_heap.clone(),
+            inacc_props: build_heap_properties_with_coherency_domain_support(
+                /*cpu_supported=*/ false, /*ram_supported=*/ false,
+                /*inaccessible_supported=*/ true, /*need_clear=*/ true,
+                /*need_flush=*/ false,
+            ),
+        };
+
+        // Only a secure heap permitted while `secure_required == false` must not select it.
+        let only_secure_bmc = fsysmem2::BufferMemoryConstraints {
+            secure_required: Some(false),
+            cpu_domain_supported: Some(false),
+            ram_domain_supported: Some(false),
+            inaccessible_domain_supported: Some(true),
+            permitted_heaps: Some(vec![secure_heap.clone()]),
+            ..Default::default()
+        };
+        assert_eq!(get_heap(&ctx, &only_secure_bmc), Err(zx::Status::NOT_FOUND));
+
+        // When a non-secure heap is also listed after the secure heap, skip the secure heap and
+        // select the non-secure heap.
+        let mixed_bmc = fsysmem2::BufferMemoryConstraints {
+            permitted_heaps: Some(vec![secure_heap.clone(), non_secure_heap.clone()]),
+            ..only_secure_bmc.clone()
+        };
+        assert_eq!(get_heap(&ctx, &mixed_bmc), Ok(non_secure_heap));
+
+        // With `secure_required == true`, the secure heap is selected as expected.
+        let secure_req_bmc =
+            fsysmem2::BufferMemoryConstraints { secure_required: Some(true), ..only_secure_bmc };
+        assert_eq!(get_heap(&ctx, &secure_req_bmc), Ok(secure_heap));
+    }
+
+    #[fuchsia::test]
+    fn required_max_size_list_dedup_is_canonical_and_idempotent() {
+        let mut ctx = TestConstraintsCtx::new();
+        let make_entry = |sizes: Vec<fmath::SizeU>| ConstraintsEntry {
+            constraints: fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    required_max_size_list: Some(sizes),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            must_match_settings: None,
+            node_id: None,
+        };
+        let first = combine_constraints(
+            &mut ctx,
+            vec![make_entry(vec![
+                fmath::SizeU { width: 200, height: 100 },
+                fmath::SizeU { width: 50, height: 50 }, // dominated by both; should be pruned
+                fmath::SizeU { width: 100, height: 200 },
+            ])],
+        )
+        .expect("first combine");
+        let first_list = first.image_format_constraints.as_ref().unwrap()[0]
+            .required_max_size_list
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            first_list,
+            vec![
+                fmath::SizeU { width: 100, height: 200 },
+                fmath::SizeU { width: 200, height: 100 },
+            ]
+        );
+
+        // Re-combining with a reordered list or subset in front (e.g. during `AttachToken`,
+        // `GetVmoInfo`, or `must_match_vmo`) must yield the exact same canonical order.
+        let second = combine_constraints(
+            &mut ctx,
+            vec![
+                make_entry(vec![fmath::SizeU { width: 200, height: 100 }]),
+                make_entry(first_list.clone()),
+            ],
+        )
+        .expect("second combine");
+        let second_list = second.image_format_constraints.as_ref().unwrap()[0]
+            .required_max_size_list
+            .as_ref()
+            .unwrap();
+        assert_eq!(second_list, &first_list);
+
+        // Re-combining the already-sorted list on its own, or with the first element in front,
+        // exercises canonical sorting (without `sort_by_key`, back-to-front dedup reverses both).
+        let third = combine_constraints(&mut ctx, vec![make_entry(first_list.clone())])
+            .expect("third combine");
+        let third_list = third.image_format_constraints.as_ref().unwrap()[0]
+            .required_max_size_list
+            .as_ref()
+            .unwrap();
+        assert_eq!(third_list, &first_list);
+
+        let fourth = combine_constraints(
+            &mut ctx,
+            vec![
+                make_entry(vec![fmath::SizeU { width: 100, height: 200 }]),
+                make_entry(first_list.clone()),
+            ],
+        )
+        .expect("fourth combine");
+        let fourth_list = fourth.image_format_constraints.as_ref().unwrap()[0]
+            .required_max_size_list
+            .as_ref()
+            .unwrap();
+        assert_eq!(fourth_list, &first_list);
     }
 }

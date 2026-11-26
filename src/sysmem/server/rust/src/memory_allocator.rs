@@ -421,6 +421,11 @@ pub trait MemoryAllocator {
     fn id(&self) -> u64;
 
     /// Returns `true` if newly allocated VMOs are already cleared (zeroed) by the allocator itself.
+    ///
+    /// Returning `true` skips both `ZX_VMO_OP_ZERO` and the `need_clear`-implied
+    /// `ZX_VMO_OP_CACHE_CLEAN` in `LogicalBufferCollection::create_logical_buffer()`. Pre-zeroed
+    /// allocators that still require an REE cache clean must set `heap_properties().need_flush =
+    /// Some(true)`.
     fn is_already_cleared_on_allocate(&self) -> bool {
         false
     }

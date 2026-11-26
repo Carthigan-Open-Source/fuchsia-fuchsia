@@ -366,7 +366,7 @@ fn handle_get_vmo_info(
     }
 
     if let Some(constraints) = request.constraints_to_check {
-        let ok = lbc.borrow_mut().check_constraints_against_existing_settings(&constraints);
+        let ok = lbc.borrow_mut().check_constraints_against_existing_settings(constraints)?;
         response.constraints_ok = Some(ok);
     }
 

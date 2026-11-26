@@ -539,6 +539,45 @@ impl Drop for LogicalBufferCollection {
     }
 }
 
+/// Returns whether `settings` describes secure (HW-protected) buffers.
+fn settings_is_secure(settings: &fsysmem2::SingleBufferSettings) -> bool {
+    settings.buffer_settings.as_ref().and_then(|bs| bs.is_secure).unwrap_or(false)
+}
+
+/// Returns whether any entry in `entries` requires secure memory, either via its constraints'
+/// `secure_required` or via secure `must_match_settings` (`must_match_vmo`).
+fn any_entry_requires_secure(entries: &[ConstraintsEntry]) -> bool {
+    entries.iter().any(|entry| {
+        sanitized_constraints::is_secure_required(&entry.constraints)
+            || entry.must_match_settings.as_ref().is_some_and(settings_is_secure)
+    })
+}
+
+/// Returns whether `create_logical_buffer` should issue a REE `ZX_VMO_OP_CACHE_CLEAN` on the newly
+/// allocated parent VMO.
+///
+/// HW-protected secure allocators advertise `need_clear: true` (for TEE-side zeroing) and
+/// `is_already_cleared_on_allocate() == true` while `need_flush: false`; skipping REE cache clean
+/// avoids faulting or failing on HW-protected physical pages while preserving cache cleaning
+/// whenever REE zeroed the VMO (`need_clear && !already_cleared`) or the heap requests a flush
+/// (`need_flush`).
+fn should_cache_clean_parent_vmo(
+    need_clear: bool,
+    need_flush: bool,
+    already_cleared: bool,
+) -> bool {
+    (need_clear && !already_cleared) || need_flush
+}
+
+// Test-only count of REE `ZX_VMO_OP_CACHE_CLEAN` ops issued by `create_logical_buffer`. A cache
+// clean on the plain (non-HW-protected) VMOs that test allocators return has no observable effect,
+// so tests can't otherwise verify that `create_logical_buffer` skipped it. Thread-local is sufficient
+// because each `#[fuchsia::test]` runs on its own single-threaded executor.
+#[cfg(test)]
+thread_local! {
+    static TEST_CREATE_LOGICAL_BUFFER_CACHE_CLEAN_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
 impl LogicalBufferCollection {
     fn common_create(
         host: Rc<RefCell<dyn SysmemHost>>,
@@ -755,25 +794,105 @@ impl LogicalBufferCollection {
         }
     }
 
+    /// Ensures secure memory is currently ready before running `combine_constraints()` against an
+    /// already-allocated secure collection.
+    fn ensure_secure_mem_ready_for_existing_collection(
+        &self,
+        operation: &str,
+    ) -> Result<(), fsysmem2::Error> {
+        if !self.is_secure_mem_ready() {
+            // A secure collection can only be allocated once secure memory is ready (allocation
+            // waits until then), so this is reachable only after a clean `UnregisterSecureMem()`
+            // (securemem suspend/shutdown), which clears `is_secure_mem_ready` but doesn't fail
+            // already-allocated secure collections. Secure memory stays not ready unless/until a
+            // later `RegisterSecureMem()`. While not ready, the set of secure heaps isn't
+            // trustworthy (`combine_constraints` requires `is_secure_mem_ready()`), so fail rather
+            // than report a (possibly false) mismatch.
+            debug_assert!(self.host.borrow().was_secure_mem_ready());
+            self.log_error(&format!(
+                "{operation} on secure collection while secure memory is not ready \
+                 (after UnregisterSecureMem)"
+            ));
+            return Err(fsysmem2::Error::Unspecified);
+        }
+        Ok(())
+    }
+
     /// Checks whether `constraints` is compatible with this collection's already-allocated
-    /// `SingleBufferSettings` (used by `Allocator.GetVmoInfo` / tests).
+    /// `SingleBufferSettings` (`Allocator.GetVmoInfo` `constraints_to_check`).
+    ///
+    /// Returns `Ok(true)` iff combining `constraints` with constraints synthesized from the
+    /// existing settings generates exactly the existing `SingleBufferSettings`:
+    ///
+    /// * Buffer counts in `constraints` are ignored (per `GetVmoInfo` docs).
+    /// * Empty (default) `constraints` are accepted as passive (`NONE_USAGE`) constraints.
+    /// * `constraints` that set only buffer counts (no `usage`, etc.) are rejected.
+    ///
+    /// Returns `Err(Error::Unspecified)` if the existing collection is secure but secure memory
+    /// is not currently ready (see `ensure_secure_mem_ready_for_existing_collection`).
     pub fn check_constraints_against_existing_settings(
         &mut self,
-        constraints: &fsysmem2::BufferCollectionConstraints,
-    ) -> bool {
-        let Some(settings) = self.single_buffer_settings().cloned() else {
-            return false;
+        mut user_constraints: fsysmem2::BufferCollectionConstraints,
+    ) -> Result<bool, fsysmem2::Error> {
+        let Some(settings) = self.single_buffer_settings() else {
+            return Ok(false);
         };
-        // Temporary porting note: matches pre-port C++ `CheckConstraintsAgainstExistingSettings`,
-        // which delegated directly to `AugmentConstraintsList` / `CombineConstraints` without
-        // pre-checking `is_secure_mem_ready()`.
-        let mut constraints_list = vec![ConstraintsEntry {
-            constraints: constraints.clone(),
-            must_match_settings: Some(settings),
-            node_id: None,
-        }];
-        sanitized_constraints::augment_constraints_list(self, &mut constraints_list);
-        sanitized_constraints::combine_constraints(self, constraints_list).is_some()
+        let existing_is_secure = settings_is_secure(settings);
+        let secure_required = sanitized_constraints::is_secure_required(&user_constraints);
+        if secure_required && !existing_is_secure {
+            return Ok(false);
+        }
+        // Past this point, `secure_required` implies `existing_is_secure`.
+        if existing_is_secure {
+            self.ensure_secure_mem_ready_for_existing_collection(
+                "GetVmoInfo constraints_to_check",
+            )?;
+        }
+
+        // Per `fuchsia.sysmem2/Allocator.GetVmoInfo`, buffer counts are ignored during
+        // `constraints_to_check` validation. Capture emptiness *before* clearing them so
+        // invalid buffer-count-only inputs (missing `usage`) are rejected rather than turning into
+        // empty passive constraints.
+        let was_empty = user_constraints == fsysmem2::BufferCollectionConstraints::default();
+        user_constraints.min_buffer_count = None;
+        user_constraints.min_buffer_count_for_camping = None;
+        user_constraints.min_buffer_count_for_dedicated_slack = None;
+        user_constraints.min_buffer_count_for_shared_slack = None;
+        user_constraints.max_buffer_count = None;
+        if !was_empty && user_constraints == fsysmem2::BufferCollectionConstraints::default() {
+            return Ok(false);
+        }
+
+        // Pass dummy `(Some(1), Some(1))` buffer counts because only `unpopulated.settings` is
+        // compared, and add `NONE_USAGE_PERMIT_ALLOCATION` so passive `constraints_to_check`
+        // inputs pass aggregated usage sanitization.
+        let mut existing_constraints = {
+            let settings = self.single_buffer_settings().expect("checked above");
+            sanitized_constraints::get_existing_constraints(self, settings, Some(1), Some(1))
+        };
+        existing_constraints.usage.get_or_insert_with(Default::default).none =
+            Some(fsysmem2::NONE_USAGE | fsysmem2::NONE_USAGE_PERMIT_ALLOCATION);
+
+        let constraints_list = vec![
+            ConstraintsEntry {
+                constraints: existing_constraints,
+                must_match_settings: None,
+                node_id: None,
+            },
+            ConstraintsEntry {
+                constraints: user_constraints,
+                must_match_settings: None,
+                node_id: None,
+            },
+        ];
+        let Some(combined) = sanitized_constraints::combine_constraints(self, constraints_list)
+        else {
+            return Ok(false);
+        };
+        let Ok(unpopulated) = self.generate_unpopulated_buffer_collection_info(&combined) else {
+            return Ok(false);
+        };
+        Ok(unpopulated.settings.as_ref() == self.single_buffer_settings())
     }
 
     /// Logs a multi-line diagnostic summary of this collection and its remaining buffers (used on
@@ -1129,9 +1248,6 @@ impl LogicalBufferCollection {
     }
 
     fn initialize_constraint_snapshots(&mut self, constraints_list: &[ConstraintsEntry]) {
-        // Temporary porting note: matches pre-port C++ `InitializeConstraintSnapshots`, which
-        // asserted `!constraints_list.empty()`.
-        debug_assert!(!constraints_list.is_empty());
         self.constraints_at_allocation.clear();
         for entry in constraints_list {
             let node =
@@ -1689,18 +1805,20 @@ impl LogicalBufferCollection {
             }
         }
 
+        if constraints_list.is_empty() {
+            lbc.log_client(
+                LogSeverity::InfoOrDebug,
+                Some(root_id),
+                "No constraints provided by any participant - failing allocation",
+            );
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+        }
+
         if !lbc.waiting_for_secure_allocators_ready {
             lbc.initialize_constraint_snapshots(&constraints_list);
         }
 
-        let is_secure_required = constraints_list.iter().any(|e| {
-            sanitized_constraints::is_secure_required(&e.constraints)
-                || e.must_match_settings
-                    .as_ref()
-                    .and_then(|s| s.buffer_settings.as_ref())
-                    .and_then(|bs| bs.is_secure)
-                    .unwrap_or(false)
-        });
+        let is_secure_required = any_entry_requires_secure(&constraints_list);
         if is_secure_required {
             let (is_ready, was_ready) = {
                 let h = lbc.host.borrow();
@@ -1724,7 +1842,8 @@ impl LogicalBufferCollection {
             }
         }
 
-        sanitized_constraints::augment_constraints_list(&*lbc, &mut constraints_list);
+        let must_match_settings_list =
+            sanitized_constraints::augment_constraints_list(&*lbc, &mut constraints_list);
 
         // Notes on memory pressure:
         //
@@ -1766,6 +1885,15 @@ impl LogicalBufferCollection {
                     return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
                 }
             };
+
+        // `get_existing_constraints` relaxes `max_size_bytes` to `raw_vmo_size`, so verify exact
+        // `SingleBufferSettings` equality against every `must_match_vmo` after generation.
+        for expected in &must_match_settings_list {
+            if buffer_collection_info.settings.as_ref() != Some(expected) {
+                lbc.log_info("generated settings do not exactly match must_match_vmo settings");
+                return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+            }
+        }
 
         // Above here, a `BufferCollectionTokenGroup` will try its next child. Below here, any
         // failure fails the overall allocation.
@@ -1834,21 +1962,33 @@ impl LogicalBufferCollection {
             }
         }
 
-        // 3. Synthetic constraints pinning buffer count, pixel format, heap, and coherency domain
-        //    to the already-allocated collection.
         let existing = self
             .buffer_collection_info_before_population
             .as_ref()
             .expect("buffer_collection_info_before_population present");
-        // Temporary porting note: matches pre-port C++ `TryLateLogicalAllocation`, which fed
-        // `existing_constraints` directly into `AugmentConstraintsList` without pre-checking
-        // `is_secure_mem_ready()`.
+        let existing_settings = existing.settings.as_ref().expect("settings present");
+        let existing_is_secure = settings_is_secure(existing_settings);
+        let participant_requires_secure = any_entry_requires_secure(&constraints_list);
+        if participant_requires_secure && !existing_is_secure {
+            self.log_info(
+                "late logical allocation (AttachToken() or must_match_vmo) requires secure memory \
+                 but existing collection is not secure",
+            );
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+        }
+        // Past this point, `participant_requires_secure` implies `existing_is_secure`.
+        if existing_is_secure {
+            self.ensure_secure_mem_ready_for_existing_collection("late logical allocation")?;
+        }
+
+        // 3. Synthetic constraints pinning buffer count, pixel format, heap, and coherency domain
+        //    to the already-allocated collection.
         let existing_buffer_count =
             u32::try_from(existing.buffers.as_ref().expect("buffers present").len())
                 .expect("buffer count fits u32");
         let existing_constraints = sanitized_constraints::get_existing_constraints(
             self,
-            existing.settings.as_ref().expect("settings present"),
+            existing_settings,
             Some(existing_buffer_count),
             Some(existing_buffer_count),
         );
@@ -1862,7 +2002,8 @@ impl LogicalBufferCollection {
             node_id: None,
         });
 
-        sanitized_constraints::augment_constraints_list(self, &mut constraints_list);
+        let must_match_settings_list =
+            sanitized_constraints::augment_constraints_list(self, &mut constraints_list);
 
         let Some(combined_constraints) =
             sanitized_constraints::combine_constraints(self, constraints_list)
@@ -1883,6 +2024,17 @@ impl LogicalBufferCollection {
                     return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
                 }
             };
+
+        // `get_existing_constraints` relaxes `max_size_bytes` to `raw_vmo_size`, so verify exact
+        // `SingleBufferSettings` equality against every `must_match_vmo` after generation.
+        for expected in &must_match_settings_list {
+            if unpopulated_bci.settings.as_ref() != Some(expected) {
+                self.log_info(
+                    "late logical allocation settings do not exactly match must_match_vmo settings",
+                );
+                return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+            }
+        }
 
         let existing = self
             .buffer_collection_info_before_population
@@ -2764,9 +2916,13 @@ impl LogicalBufferCollection {
                 return Err(status);
             }
         }
-        // Temporary porting note: matches pre-port C++ `AllocateVmo`, which checked
-        // `need_clear || need_flush` regardless of `already_cleared`.
-        if need_clear || need_flush {
+        // Do not run REE `ZX_VMO_OP_CACHE_CLEAN` when `need_clear && already_cleared &&
+        // !need_flush`: HW-protected secure allocators set `need_clear: true` (for TEE-side clear)
+        // and `is_already_cleared_on_allocate() == true` while `need_flush: false`, and REE cache
+        // ops on HW-protected physical pages fault or fail.
+        if should_cache_clean_parent_vmo(need_clear, need_flush, already_cleared) {
+            #[cfg(test)]
+            TEST_CREATE_LOGICAL_BUFFER_CACHE_CLEAN_COUNT.with(|c| c.set(c.get() + 1));
             // Flush out the zeroes written above, or zeroes already in the pages (but not yet
             // flushed) from `zx_vmo_create_contiguous()` or other allocator strategies.
             // `barrier_after_flush()` is not needed here because Zircon provides its own barrier
@@ -3414,7 +3570,10 @@ mod tests {
     use bind_fuchsia_sysmem_heap as sysmem_heap;
     use fidl::endpoints::{Proxy as _, create_endpoints};
 
-    use crate::memory_allocator::{HeapKey, MemoryAllocatorOwner, SystemRamMemoryAllocator};
+    use crate::memory_allocator::{
+        HeapKey, MemoryAllocatorOwner, SystemRamMemoryAllocator,
+        build_heap_properties_with_coherency_domain_support,
+    };
     use crate::snapshot_annotation::SnapshotAnnotationRegister;
 
     struct FakeAllocatorOwner {
@@ -3449,6 +3608,64 @@ mod tests {
         }
     }
 
+    /// Minimal secure-heap `MemoryAllocator` backed by plain VMOs.
+    struct MockSecureAllocator {
+        props: fhw_sysmem::HeapProperties,
+        already_cleared: bool,
+    }
+    impl MemoryAllocator for MockSecureAllocator {
+        fn allocate(
+            &mut self,
+            raw_vmo_size: u64,
+            _min_physical_alignment: Option<u64>,
+            _settings: &fsysmem2::SingleBufferSettings,
+            _name: Option<&str>,
+            _buffer_collection_id: u64,
+            _buffer_index: u32,
+        ) -> Result<zx::Vmo, zx::Status> {
+            zx::Vmo::create(raw_vmo_size)
+        }
+        fn delete(&mut self, _parent_vmo: zx::Vmo) {}
+        fn heap_properties(&self) -> &fhw_sysmem::HeapProperties {
+            &self.props
+        }
+        fn add_destroy_callback(&mut self, _key: u64, _callback: Box<dyn FnOnce()>) {}
+        fn remove_destroy_callback(&mut self, _key: u64) {}
+        fn is_empty(&self) -> bool {
+            true
+        }
+        fn id(&self) -> u64 {
+            99
+        }
+        fn is_already_cleared_on_allocate(&self) -> bool {
+            self.already_cleared
+        }
+    }
+
+    /// Registers a `MockSecureAllocator` as a secure heap on `fake_host` and returns the heap.
+    fn add_mock_secure_heap(
+        fake_host: &Rc<RefCell<FakeSysmemHost>>,
+        heap_type: &str,
+        need_flush: bool,
+        already_cleared: bool,
+    ) -> fsysmem2::Heap {
+        let secure_heap = sysmem_version::make_heap(heap_type, 0);
+        let secure_key = HeapKey::try_from_heap(&secure_heap).unwrap();
+        let mut h = fake_host.borrow_mut();
+        h.allocators.insert(
+            secure_key.clone(),
+            Rc::new(RefCell::new(MockSecureAllocator {
+                props: build_heap_properties_with_coherency_domain_support(
+                    /*cpu_supported=*/ false, /*ram_supported=*/ false,
+                    /*inaccessible_supported=*/ true, /*need_clear=*/ true, need_flush,
+                ),
+                already_cleared,
+            })),
+        );
+        h.secure_heaps.push(secure_key);
+        secure_heap
+    }
+
     struct FakeSysmemHost {
         scope: fasync::Scope,
         _inspector: inspect::Inspector,
@@ -3456,7 +3673,12 @@ mod tests {
         cost_table: UsagePixelFormatCost,
         settings: SysmemSettings,
         metrics: SysmemMetrics,
+        secure_mem_ready: bool,
+        /// Separate from `secure_mem_ready` so tests can model the post-`UnregisterSecureMem()`
+        /// state (`was_secure_mem_ready && !secure_mem_ready`).
+        was_secure_mem_ready: bool,
         allocators: HashMap<HeapKey, Rc<RefCell<dyn MemoryAllocator>>>,
+        secure_heaps: Vec<HeapKey>,
         collections: HashMap<u64, Weak<RefCell<LogicalBufferCollection>>>,
         tokens: HashMap<zx::Koid, TokenRef>,
         unfound_tokens: VecDeque<zx::Koid>,
@@ -3480,7 +3702,10 @@ mod tests {
                 cost_table: UsagePixelFormatCost::default(),
                 settings: SysmemSettings::default(),
                 metrics: SysmemMetrics::new(),
+                secure_mem_ready: true,
+                was_secure_mem_ready: true,
                 allocators,
+                secure_heaps: Vec::new(),
                 collections: HashMap::new(),
                 tokens: HashMap::new(),
                 unfound_tokens: VecDeque::new(),
@@ -3510,12 +3735,18 @@ mod tests {
             &mut self.metrics
         }
         fn is_secure_mem_ready(&self) -> bool {
-            true
+            self.secure_mem_ready
         }
         fn was_secure_mem_ready(&self) -> bool {
-            true
+            self.was_secure_mem_ready
         }
-        fn foreach_secure_heap(&self, _f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {}
+        fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {
+            for key in &self.secure_heaps {
+                if !f(key.as_heap()) {
+                    break;
+                }
+            }
+        }
         fn get_allocator(
             &self,
             settings: &fsysmem2::BufferMemorySettings,
@@ -3583,6 +3814,54 @@ mod tests {
             None,
         );
         coll_client.into_proxy()
+    }
+
+    /// Attaches a single token to `collection` via `AttachToken` and binds it as a V2
+    /// `BufferCollection`.
+    async fn attach_v2_collection(
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        collection: &fsysmem2::BufferCollectionProxy,
+    ) -> fsysmem2::BufferCollectionProxy {
+        let (att_client, att_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        collection
+            .attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(att_server),
+                ..Default::default()
+            })
+            .unwrap();
+        collection.sync().await.unwrap();
+        bind_v2_token(host, att_client)
+    }
+
+    /// Attaches a token to `collection` via `AttachToken`, duplicates it, and binds both tokens as
+    /// V2 `BufferCollection`s (so late allocation won't start until both set constraints).
+    async fn attach_v2_pair(
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        collection: &fsysmem2::BufferCollectionProxy,
+    ) -> (fsysmem2::BufferCollectionProxy, fsysmem2::BufferCollectionProxy) {
+        let (att1_client, att1_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        collection
+            .attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(att1_server),
+                ..Default::default()
+            })
+            .unwrap();
+        collection.sync().await.unwrap();
+        let att1_tok = att1_client.into_proxy();
+        let (att2_client, att2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        att1_tok
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(att2_server),
+                ..Default::default()
+            })
+            .unwrap();
+        att1_tok.sync().await.unwrap();
+        (bind_v2_token(host, att1_tok.into_client_end().unwrap()), bind_v2_token(host, att2_client))
     }
 
     fn basic_image_constraints(
@@ -4112,5 +4391,1033 @@ mod tests {
         c2.set_constraints(Default::default()).unwrap();
         let res = wait_fut.await.unwrap();
         assert_eq!(res.unwrap_err(), fsysmem2::Error::ConstraintsIntersectionEmpty);
+    }
+
+    #[fuchsia::test]
+    async fn secure_required_against_non_secure_collection_when_secure_mem_not_ready() {
+        let fake_host = FakeSysmemHost::new();
+        {
+            let mut h = fake_host.borrow_mut();
+            h.secure_mem_ready = false;
+            h.was_secure_mem_ready = false;
+        }
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::B8G8R8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = c1.wait_for_all_buffers_allocated().await.unwrap().expect("initial alloc");
+        assert_eq!(res.buffer_collection_info.unwrap().buffers.unwrap().len(), 1);
+
+        // `check_constraints_against_existing_settings` with `secure_required: true` on a System
+        // RAM collection when `!is_secure_mem_ready()` must return `Ok(false)` without panicking.
+        let secure_constraints = fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                ..Default::default()
+            }),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                secure_required: Some(true),
+                inaccessible_domain_supported: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(secure_constraints.clone()),
+            Ok(false)
+        );
+
+        // Late `AttachToken` with `secure_required: true` on the same non-secure collection when
+        // `!is_secure_mem_ready()` must fail cleanly with `ConstraintsIntersectionEmpty` without
+        // panicking or failing `c1`.
+        let (c_att1, c_att2) = attach_v2_pair(&host_dyn, &c1).await;
+        c_att1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(secure_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+        let wait_att = c_att1.wait_for_all_buffers_allocated();
+        c_att1.sync().await.unwrap();
+
+        c_att2.set_constraints(Default::default()).unwrap();
+        assert_eq!(
+            wait_att.await.unwrap().unwrap_err(),
+            fsysmem2::Error::ConstraintsIntersectionEmpty
+        );
+        c1.sync().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn must_match_secure_vmo_against_non_secure_collection_when_secure_mem_not_ready() {
+        let fake_host = FakeSysmemHost::new();
+        let secure_heap = add_mock_secure_heap(
+            &fake_host,
+            "HEAP_TYPE.TEST_SECURE_MUST_MATCH_UNREADY",
+            /*need_flush=*/ false,
+            /*already_cleared=*/ true,
+        );
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // Allocate both a secure collection and a non-secure collection while `secure_mem_ready`
+        // is true.
+        let (sec_tok_client, sec_tok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_sec =
+            LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), sec_tok_server, None);
+        let c_sec = bind_v2_token(&host_dyn, sec_tok_client);
+        c_sec
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        secure_required: Some(true),
+                        inaccessible_domain_supported: Some(true),
+                        permitted_heaps: Some(vec![secure_heap]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let sec_bci = c_sec
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("secure alloc ok")
+            .buffer_collection_info
+            .unwrap();
+        let secure_vmo = sec_bci.buffers.as_ref().unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc_non_sec =
+            LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c_non_sec = bind_v2_token(&host_dyn, tok_client);
+        c_non_sec
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::B8G8R8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ =
+            c_non_sec.wait_for_all_buffers_allocated().await.unwrap().expect("non-secure alloc");
+
+        // Model `UnregisterSecureMem()` (`!is_secure_mem_ready()`).
+        fake_host.borrow_mut().secure_mem_ready = false;
+
+        // Attach a token to the non-secure collection with non-secure constraints and
+        // `must_match_vmo` pointing to the secure VMO. This specifically exercises the
+        // `must_match_settings` arm of `any_entry_requires_secure()` and must fail cleanly with
+        // `ConstraintsIntersectionEmpty` without hitting the `is_secure_mem_ready()` assert or
+        // failing `c_non_sec`.
+        let (c_att1, c_att2) = attach_v2_pair(&host_dyn, &c_non_sec).await;
+        c_att1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                must_match_vmo: Some(secure_vmo),
+                ..Default::default()
+            })
+            .unwrap();
+        let wait_att = c_att1.wait_for_all_buffers_allocated();
+        c_att1.sync().await.unwrap();
+        c_att2.set_constraints(Default::default()).unwrap();
+        assert_eq!(
+            wait_att.await.unwrap().unwrap_err(),
+            fsysmem2::Error::ConstraintsIntersectionEmpty
+        );
+        c_non_sec.sync().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn secure_collection_after_secure_mem_unready_fails_get_vmo_info_and_attach_token() {
+        let fake_host = FakeSysmemHost::new();
+        let secure_heap = add_mock_secure_heap(
+            &fake_host,
+            "HEAP_TYPE.TEST_SECURE_UNREADY",
+            /*need_flush=*/ false,
+            /*already_cleared=*/ true,
+        );
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let secure_constraints = fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                ..Default::default()
+            }),
+            min_buffer_count: Some(1),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                min_size_bytes: Some(4096),
+                secure_required: Some(true),
+                inaccessible_domain_supported: Some(true),
+                permitted_heaps: Some(vec![secure_heap]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Passive constraints that don't themselves require secure memory.
+        let passive_constraints = fsysmem2::BufferCollectionConstraints::default();
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(secure_constraints.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = c1.wait_for_all_buffers_allocated().await.unwrap().expect("secure alloc ok");
+        let bci = res.buffer_collection_info.unwrap();
+        assert_eq!(
+            bci.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap().is_secure,
+            Some(true),
+            "collection must be secure for this test to be meaningful"
+        );
+        let vmo_before = bci.buffers.as_ref().unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+        let vmo_after = bci.buffers.as_ref().unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        let (alloc_client, alloc_server) = create_endpoints::<fsysmem2::AllocatorMarker>();
+        crate::allocator::create_owned_v2(Rc::clone(&host_dyn), alloc_server, None);
+        let allocator = alloc_client.into_proxy();
+
+        // While secure memory is ready, GetVmoInfo constraint checks work normally (both via
+        // `Allocator.GetVmoInfo` FIDL and directly).
+        let vmo_info = allocator
+            .get_vmo_info(fsysmem2::AllocatorGetVmoInfoRequest {
+                vmo: Some(vmo_before),
+                constraints_to_check: Some(secure_constraints.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("GetVmoInfo ok while secure_mem_ready");
+        assert_eq!(vmo_info.constraints_ok, Some(true));
+        assert_eq!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(secure_constraints.clone()),
+            Ok(true)
+        );
+        assert_eq!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(passive_constraints.clone()),
+            Ok(true)
+        );
+
+        // Model a clean `UnregisterSecureMem()`: secure memory was ready, but no longer is, and
+        // the already-allocated secure collection stays alive.
+        fake_host.borrow_mut().secure_mem_ready = false;
+
+        let err = allocator
+            .get_vmo_info(fsysmem2::AllocatorGetVmoInfoRequest {
+                vmo: Some(vmo_after),
+                constraints_to_check: Some(secure_constraints.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, fsysmem2::Error::Unspecified);
+        assert_eq!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(secure_constraints.clone()),
+            Err(fsysmem2::Error::Unspecified)
+        );
+        assert_eq!(
+            lbc.borrow_mut().check_constraints_against_existing_settings(passive_constraints),
+            Err(fsysmem2::Error::Unspecified)
+        );
+
+        // Late `AttachToken` allocation against the secure collection must fail cleanly with
+        // `Unspecified` without failing `c1`.
+        let (c_att1, c_att2) = attach_v2_pair(&host_dyn, &c1).await;
+        c_att1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(secure_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+        // Queue `WaitForAllBuffersAllocated` before the last attached participant sets
+        // constraints (triggering late allocation), so `c_att1` observes the domain error before
+        // failure closes the channel.
+        let wait_att = c_att1.wait_for_all_buffers_allocated();
+        c_att1.sync().await.unwrap();
+        c_att2.set_constraints(Default::default()).unwrap();
+        assert_eq!(wait_att.await.unwrap().unwrap_err(), fsysmem2::Error::Unspecified);
+        c1.sync().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn empty_constraints_list_with_attached_token_fails_cleanly() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+
+        // Attach and bind a late child token so `root.connected_client_count` stays > 0 after
+        // `c1` calls `Release()` and closes without ever calling `SetConstraints()`.
+        let c_att = attach_v2_collection(&host_dyn, &c1).await;
+        c_att
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        c_att.sync().await.unwrap();
+        let wait_att = c_att.wait_for_all_buffers_allocated();
+
+        // Releasing and dropping `c1` without `SetConstraints()` turns the root into an
+        // `OrphanedNode` with `buffer_collection_constraints() == None`, producing an empty
+        // `constraints_list` in `try_allocate`. Must fail cleanly with
+        // `ConstraintsIntersectionEmpty` instead of hitting a debug assert.
+        c1.release().unwrap();
+        drop(c1);
+
+        let res = wait_att.await.unwrap();
+        assert_eq!(res.unwrap_err(), fsysmem2::Error::ConstraintsIntersectionEmpty);
+    }
+
+    #[fuchsia::test]
+    fn should_cache_clean_parent_vmo_truth_table() {
+        // (need_clear, need_flush, already_cleared, expected)
+        const CASES: [(bool, bool, bool, bool); 8] = [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, true),
+            (false, true, true, true),
+            (true, false, false, true),
+            // Regression case: a secure allocator that already cleared the buffer and doesn't
+            // need a flush must NOT get an REE `ZX_VMO_OP_CACHE_CLEAN`.
+            (true, false, true, false),
+            (true, true, false, true),
+            (true, true, true, true),
+        ];
+        for (need_clear, need_flush, already_cleared, expected) in CASES {
+            assert_eq!(
+                should_cache_clean_parent_vmo(need_clear, need_flush, already_cleared),
+                expected,
+                "need_clear={need_clear} need_flush={need_flush} already_cleared={already_cleared}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn create_logical_buffer_cache_clean_for_parent_vmo() {
+        // Test the skip case (`need_clear && already_cleared && !need_flush`) alongside positive
+        // controls for both true arms of `should_cache_clean_parent_vmo()`.
+        for (heap_type, need_flush, already_cleared, expected_count, msg) in [
+            (
+                "HEAP_TYPE.TEST_SECURE_NO_FLUSH",
+                /*need_flush=*/ false,
+                /*already_cleared=*/ true,
+                0,
+                "create_logical_buffer must skip REE CACHE_CLEAN when need_clear && already_cleared && !need_flush",
+            ),
+            (
+                "HEAP_TYPE.TEST_SECURE_NEED_FLUSH",
+                /*need_flush=*/ true,
+                /*already_cleared=*/ true,
+                1,
+                "create_logical_buffer must issue REE CACHE_CLEAN when need_flush is true",
+            ),
+            (
+                "HEAP_TYPE.TEST_SECURE_NOT_CLEARED",
+                /*need_flush=*/ false,
+                /*already_cleared=*/ false,
+                1,
+                "create_logical_buffer must issue REE CACHE_CLEAN when need_clear && !already_cleared",
+            ),
+        ] {
+            let fake_host = FakeSysmemHost::new();
+            let secure_heap =
+                add_mock_secure_heap(&fake_host, heap_type, need_flush, already_cleared);
+            let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+            let (tok_client, tok_server) =
+                create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+            let c1 = bind_v2_token(&host_dyn, tok_client);
+
+            TEST_CREATE_LOGICAL_BUFFER_CACHE_CLEAN_COUNT.with(|c| c.set(0));
+            c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(4096),
+                        secure_required: Some(true),
+                        inaccessible_domain_supported: Some(true),
+                        permitted_heaps: Some(vec![secure_heap]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            let resp = c1.wait_for_all_buffers_allocated().await.unwrap().expect("secure alloc ok");
+            assert_eq!(resp.buffer_collection_info.unwrap().buffers.unwrap().len(), 1);
+            assert_eq!(
+                TEST_CREATE_LOGICAL_BUFFER_CACHE_CLEAN_COUNT.with(|c| c.get()),
+                expected_count,
+                "{msg}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn attach_token_and_must_match_vmo_with_padding_succeeds() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let padded_constraints = |pad_block: Option<fmath::SizeU>, pad_beyond: Option<u64>| {
+            fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    cpu_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    // Non-block-aligned height (33 rows @ 512 bytes/row = 16,896 bytes) ensures
+                    // `pad_for_block_size(16, 16)` actually adds trailing block-row padding beyond
+                    // normal page rounding (33 -> 48 rows = 24,576 bytes > 20,480).
+                    min_size: Some(fmath::SizeU { width: 128, height: 33 }),
+                    max_size: Some(fmath::SizeU { width: 256, height: 256 }),
+                    pad_for_block_size: pad_block,
+                    pad_beyond_image_size_bytes: pad_beyond,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }
+        };
+
+        let page_size = u64::from(zx::system_get_page_size());
+        for (label, pad_block, pad_beyond) in [
+            ("pad_for_block_size", Some(fmath::SizeU { width: 16, height: 16 }), None),
+            ("pad_beyond_image_size_bytes", None, Some(8192)),
+        ] {
+            let (tok_client, tok_server) =
+                create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+            let c1 = bind_v2_token(&host_dyn, tok_client);
+
+            c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(padded_constraints(pad_block, pad_beyond)),
+                ..Default::default()
+            })
+            .unwrap();
+            let bci1 = c1
+                .wait_for_all_buffers_allocated()
+                .await
+                .unwrap()
+                .expect(label)
+                .buffer_collection_info
+                .unwrap();
+            let bs1 = bci1.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap();
+            let unpadded_vmo_size = bs1.size_bytes.unwrap().next_multiple_of(page_size);
+            assert!(
+                bs1.raw_vmo_size.unwrap() > unpadded_vmo_size,
+                "{label}: expected raw_vmo_size ({}) > unpadded page-rounded size_bytes ({})",
+                bs1.raw_vmo_size.unwrap(),
+                unpadded_vmo_size
+            );
+            let vmo1 = bci1.buffers.as_ref().unwrap()[0]
+                .vmo
+                .as_ref()
+                .unwrap()
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .unwrap();
+
+            // 1. `AttachToken()` late logical allocation against the padded collection must
+            //    succeed (previously failed because `get_existing_constraints` capped
+            //    `max_size_bytes` at `size_bytes` instead of `raw_vmo_size`).
+            let c_att = attach_v2_collection(&host_dyn, &c1).await;
+            c_att
+                .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(padded_constraints(pad_block, pad_beyond)),
+                    ..Default::default()
+                })
+                .unwrap();
+            let _ = c_att.wait_for_all_buffers_allocated().await.unwrap().expect(label);
+
+            // 2. `GetVmoInfo` (`check_constraints_against_existing_settings`) must also accept
+            //    compatible constraints against the padded collection.
+            assert!(
+                lbc.borrow_mut()
+                    .check_constraints_against_existing_settings(padded_constraints(
+                        pad_block, pad_beyond
+                    ))
+                    .unwrap(),
+                "{label}: GetVmoInfo constraints check should succeed"
+            );
+
+            // 3. A new collection specifying `must_match_vmo` pointing to `vmo1` must succeed.
+            let (tok2_client, tok2_server) =
+                create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2_server, None);
+            let c2 = bind_v2_token(&host_dyn, tok2_client);
+            c2.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(padded_constraints(pad_block, pad_beyond)),
+                must_match_vmo: Some(vmo1),
+                ..Default::default()
+            })
+            .unwrap();
+            let bci2 = c2
+                .wait_for_all_buffers_allocated()
+                .await
+                .unwrap()
+                .expect(label)
+                .buffer_collection_info
+                .unwrap();
+            assert_eq!(bci2.settings, bci1.settings, "{label}: must_match_vmo settings must match");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn must_match_vmo_rejects_size_growth_within_raw_vmo_size() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // Allocate a non-page-aligned collection (`size_bytes = 3000 < raw_vmo_size = page_size`)
+        // so that `get_existing_constraints`'s `max_size_bytes = raw_vmo_size` alone would allow a
+        // slightly larger `size_bytes`, specifically exercising the exact `must_match_settings`
+        // equality check in `try_allocate` and `try_late_logical_allocation`.
+        let (tok1_client, tok1_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc1 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok1_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok1_client);
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(3000),
+                    cpu_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let bci1 = c1
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("initial alloc")
+            .buffer_collection_info
+            .unwrap();
+        let bs1 = bci1.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap();
+        let orig_size = bs1.size_bytes.unwrap();
+        let raw_vmo_size = bs1.raw_vmo_size.unwrap();
+        assert_eq!(orig_size, 3000);
+        assert!(raw_vmo_size > orig_size);
+        let vmo1_a = bci1.buffers.as_ref().unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+        let vmo1_b = bci1.buffers.as_ref().unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        let larger_size = orig_size + 500;
+        assert!(larger_size <= raw_vmo_size);
+
+        // 1. Initial allocation (2 participants so participant A can legitimately queue
+        //    `WaitForAllBuffersAllocated` before participant B triggers allocation failure) with
+        //    `must_match_vmo` and `min_size_bytes` strictly inside `(orig_size, raw_vmo_size]`
+        //    must fail because the resulting `size_bytes` would grow past `must_match_vmo`'s
+        //    `size_bytes`.
+        let (tok2a_client, tok2a_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2a_server, None);
+        let tok2a = tok2a_client.into_proxy();
+        let (tok2b_client, tok2b_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok2a
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(tok2b_server),
+                ..Default::default()
+            })
+            .unwrap();
+        tok2a.sync().await.unwrap();
+        let c2a = bind_v2_token(&host_dyn, tok2a.into_client_end().unwrap());
+        let c2b = bind_v2_token(&host_dyn, tok2b_client);
+
+        c2a.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(larger_size),
+                    cpu_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            must_match_vmo: Some(vmo1_a),
+            ..Default::default()
+        })
+        .unwrap();
+        let wait_c2 = c2a.wait_for_all_buffers_allocated();
+        c2a.sync().await.unwrap();
+        c2b.set_constraints(Default::default()).unwrap();
+        assert_eq!(
+            wait_c2.await.unwrap().unwrap_err(),
+            fsysmem2::Error::ConstraintsIntersectionEmpty
+        );
+
+        // 2. Late `AttachToken` allocation with `must_match_vmo` pointing to `vmo1` against a
+        //    collection whose `size_bytes` is `larger_size` (same `raw_vmo_size`) must also fail
+        //    without failing `c3`.
+        let (tok3_client, tok3_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc3 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok3_server, None);
+        let c3 = bind_v2_token(&host_dyn, tok3_client);
+        c3.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(larger_size),
+                    cpu_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let bci3 = c3
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("c3 alloc")
+            .buffer_collection_info
+            .unwrap();
+        let bs3 = bci3.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap();
+        assert_eq!(bs3.size_bytes, Some(larger_size));
+        assert_eq!(bs3.raw_vmo_size, Some(raw_vmo_size));
+
+        let (c3_att1, c3_att2) = attach_v2_pair(&host_dyn, &c3).await;
+
+        c3_att1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                must_match_vmo: Some(vmo1_b),
+                ..Default::default()
+            })
+            .unwrap();
+        let wait_att = c3_att1.wait_for_all_buffers_allocated();
+        c3_att1.sync().await.unwrap();
+        c3_att2.set_constraints(Default::default()).unwrap();
+        assert_eq!(
+            wait_att.await.unwrap().unwrap_err(),
+            fsysmem2::Error::ConstraintsIntersectionEmpty
+        );
+        // `c3` remains healthy.
+        c3.sync().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn attach_token_and_get_vmo_info_with_non_dominating_required_max_size_list() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let req_constraints = |sizes: Vec<fmath::SizeU>| fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                cpu: Some(fsysmem2::CPU_USAGE_READ),
+                ..Default::default()
+            }),
+            min_buffer_count: Some(1),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                cpu_domain_supported: Some(true),
+                ..Default::default()
+            }),
+            image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                required_max_size_list: Some(sizes),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let both = || {
+            vec![fmath::SizeU { width: 100, height: 200 }, fmath::SizeU { width: 200, height: 100 }]
+        };
+        let reversed = || {
+            vec![fmath::SizeU { width: 200, height: 100 }, fmath::SizeU { width: 100, height: 200 }]
+        };
+        let subset = || vec![fmath::SizeU { width: 200, height: 100 }];
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(req_constraints(both())),
+            ..Default::default()
+        })
+        .unwrap();
+        let alloc1 = c1.wait_for_all_buffers_allocated().await.unwrap().expect("initial alloc");
+        let vmo1 = alloc1.buffer_collection_info.unwrap().buffers.unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        // `GetVmoInfo` must succeed for identical, reversed, and compatible subset lists.
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(req_constraints(both()))
+                .unwrap()
+        );
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(req_constraints(reversed()))
+                .unwrap()
+        );
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(req_constraints(subset()))
+                .unwrap()
+        );
+
+        // `AttachToken` late logical allocation must succeed for a compatible subset list.
+        let c_att = attach_v2_collection(&host_dyn, &c1).await;
+        c_att
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(req_constraints(subset())),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = c_att.wait_for_all_buffers_allocated().await.unwrap().expect("late attach ok");
+
+        // `must_match_vmo` with a compatible subset list must also succeed even though
+        // `augment_constraints_list` appends `must_match_settings` after participant entries.
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2_server, None);
+        let c2 = bind_v2_token(&host_dyn, tok2_client);
+        c2.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(req_constraints(subset())),
+            must_match_vmo: Some(vmo1),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = c2.wait_for_all_buffers_allocated().await.unwrap().expect("must_match_vmo ok");
+    }
+
+    #[fuchsia::test]
+    async fn check_constraints_against_existing_settings_validates_settings_and_ignores_counts() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // Allocate a non-contiguous CPU-domain raw buffer (4096 bytes, no image format).
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(2),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(4096),
+                    cpu_domain_supported: Some(true),
+                    ram_domain_supported: Some(false),
+                    inaccessible_domain_supported: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = c1.wait_for_all_buffers_allocated().await.unwrap().expect("raw alloc");
+
+        // 1. Compatible constraints with huge/zero buffer counts must succeed (counts ignored).
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            cpu: Some(fsysmem2::CPU_USAGE_READ),
+                            ..Default::default()
+                        }),
+                        min_buffer_count: Some(99),
+                        min_buffer_count_for_camping: Some(50),
+                        min_buffer_count_for_dedicated_slack: Some(20),
+                        min_buffer_count_for_shared_slack: Some(20),
+                        max_buffer_count: Some(0),
+                        buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                            min_size_bytes: Some(1024),
+                            cpu_domain_supported: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+
+        // 2. Passive `NONE_USAGE` and empty `BufferCollectionConstraints::default()` must succeed.
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            none: Some(fsysmem2::NONE_USAGE),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(Default::default())
+                .unwrap()
+        );
+
+        // 3. Invalid buffer-count-only constraints (omitting `usage`) must be rejected.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        min_buffer_count: Some(1),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+
+        // 4. Incompatible coherency domain (`Ram` only vs allocated `Cpu`) must be rejected.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            vulkan: Some(fsysmem2::VULKAN_BUFFER_USAGE_TRANSFER_SRC),
+                            ..Default::default()
+                        }),
+                        buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                            cpu_domain_supported: Some(false),
+                            ram_domain_supported: Some(true),
+                            inaccessible_domain_supported: Some(false),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+
+        // 5. `physically_contiguous_required: true` on non-contiguous VMO must be rejected.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            cpu: Some(fsysmem2::CPU_USAGE_READ),
+                            ..Default::default()
+                        }),
+                        buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                            physically_contiguous_required: Some(true),
+                            cpu_domain_supported: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+
+        // 6. Image format constraints against a raw buffer collection must be rejected.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            cpu: Some(fsysmem2::CPU_USAGE_READ),
+                            ..Default::default()
+                        }),
+                        image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                            pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                            color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                            min_size: Some(fmath::SizeU { width: 16, height: 16 }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+
+        // 7. Oversized image constraints against an image collection must be rejected — both when
+        //    failing `generate_unpopulated_buffer_collection_info()` (`64x64`, > `raw_vmo_size`)
+        //    and when growing within `(size_bytes, raw_vmo_size]` (`24x24`, caught by exact
+        //    `SingleBufferSettings` equality).
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc_img = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2_server, None);
+        let c_img = bind_v2_token(&host_dyn, tok2_client);
+        c_img
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                        pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                        color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                        min_size: Some(fmath::SizeU { width: 16, height: 16 }),
+                        max_size: Some(fmath::SizeU { width: 128, height: 128 }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = c_img.wait_for_all_buffers_allocated().await.unwrap().expect("img alloc");
+
+        // `64x64` passes `combine_constraints()` (`<= 128x128`) and fails in
+        // `generate_unpopulated_buffer_collection_info()` (`16384 > raw_vmo_size = 4096`).
+        assert!(
+            !lbc_img
+                .borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            cpu: Some(fsysmem2::CPU_USAGE_READ),
+                            ..Default::default()
+                        }),
+                        image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                            pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                            color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                            min_size: Some(fmath::SizeU { width: 64, height: 64 }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+
+        // `24x24` (`2304` bytes) is strictly inside `(size_bytes = 1024, raw_vmo_size = 4096]`, so
+        // it passes both `combine_constraints()` and `generate_unpopulated_buffer_collection_info()`
+        // and must be rejected by the final `SingleBufferSettings` equality check.
+        assert!(
+            !lbc_img
+                .borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        usage: Some(fsysmem2::BufferUsage {
+                            cpu: Some(fsysmem2::CPU_USAGE_READ),
+                            ..Default::default()
+                        }),
+                        image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                            pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                            color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                            min_size: Some(fmath::SizeU { width: 24, height: 24 }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
     }
 }
