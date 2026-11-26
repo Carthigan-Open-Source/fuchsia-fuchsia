@@ -35,6 +35,7 @@ class DebugAgentServer : public fidl::Server<fuchsia_debugger::DebugAgent>,
   void GetProcessInfo(GetProcessInfoRequest& request,
                       GetProcessInfoCompleter::Sync& completer) override;
   void GetMinidumps(GetMinidumpsRequest& request, GetMinidumpsCompleter::Sync& completer) override;
+  void Dump(DumpRequest& request, DumpCompleter::Sync& completer) override;
 
   void OnUnboundFn(DebugAgentServer* impl, fidl::UnbindInfo info,
                    fidl::ServerEnd<fuchsia_debugger::DebugAgent> server_end);

@@ -483,6 +483,10 @@ void DebugAgentServer::GetMinidumps(GetMinidumpsRequest& request,
   completer.Reply(fit::success());
 }
 
+void DebugAgentServer::Dump(DumpRequest& request, DumpCompleter::Sync& completer) {
+  completer.Reply(fit::error(fuchsia_debugger::DumpError::kNotSupported));
+}
+
 void DebugAgentServer::OnUnboundFn(DebugAgentServer* impl, fidl::UnbindInfo info,
                                    fidl::ServerEnd<fuchsia_debugger::DebugAgent> server_end) {
   // DebugAgent will be destructed before the server bound to the outgoing directory, so it is

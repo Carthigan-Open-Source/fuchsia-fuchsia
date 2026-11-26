@@ -194,6 +194,47 @@ type GetProcessInfoOptions = table {
     2: interest ThreadDetailsInterest;
 };
 
+/// Identifies the process or job to dump in |DebugAgent.Dump|.
+@available(added=HEAD)
+type DumpTarget = flexible union {
+    /// A process or job koid. A process koid produces a single ELF core
+    /// (`ET_CORE`), and a job koid produces a recursive job archive (`ar`).
+    1: koid zx.Koid;
+
+    /// A component filter resolved once against currently running tasks without
+    /// installing a persistent filter. Resolves to a single job (producing a
+    /// job archive) when |options.job_only| is true, or a single process
+    /// (producing an `ET_CORE`) when |options.job_only| is false or unset.
+    /// Setting |options.recursive| expands the match across child components in
+    /// the matched realm; if more than one task matches, |Dump| fails with
+    /// |DumpError.AMBIGUOUS_TARGET|.
+    2: filter Filter;
+};
+
+/// Options controlling |DebugAgent.Dump| behavior. Reserved as an extensible
+/// table for future dump options (such as pruning thresholds or format flags).
+@available(added=HEAD)
+type DumpOptions = table {};
+
+/// Error returned by |DebugAgent.Dump|.
+@available(added=HEAD)
+type DumpError = flexible enum {
+    /// No running process or job matched |target|.
+    NOT_FOUND = 1;
+    /// |target.filter| matched more than one task.
+    AMBIGUOUS_TARGET = 2;
+    /// |target| or |options| is empty or invalid.
+    INVALID_ARGS = 3;
+    /// The agent could not obtain or duplicate a kernel handle for the target.
+    BAD_HANDLE = 4;
+    /// The agent is not in a state to collect a dump.
+    BAD_STATE = 5;
+    /// Dump collection is not supported by this agent.
+    NOT_SUPPORTED = 6;
+    /// An internal error occurred while suspending, collecting, or streaming.
+    INTERNAL_ERROR = 7;
+};
+
 @discoverable
 open protocol DebugAgent {
     /// Hand the DebugAgent a socket that connects it to the debugger. This
@@ -259,6 +300,28 @@ open protocol DebugAgent {
         options MinidumpOptions;
         iterator server_end:MinidumpIterator;
     }) -> () error FilterError;
+
+    /// Collect a Zircon core dump of the process or job identified by |target|
+    /// and stream the zstd-compressed payload to |socket|: a zstd-compressed
+    /// ELF core (`ET_CORE`) for a process target, or a zstd-compressed `ar` job
+    /// archive for a job target.
+    ///
+    /// Clients must drain |socket| concurrently with this call so the socket
+    /// buffer does not fill and stall collection. Closing the client end of
+    /// |socket| cancels an in-progress dump.
+    ///
+    /// The server always closes |socket| before replying, both on success and
+    /// on error. Clients must discard any partial bytes read from |socket| if
+    /// |Dump| returns an error.
+    ///
+    /// A dump of a large job can take several minutes. Clients must not use a
+    /// short timeout for this call.
+    @available(added=HEAD)
+    flexible Dump(resource struct {
+        target DumpTarget;
+        options DumpOptions;
+        socket zx.Handle:<SOCKET, zx.Rights.WRITE | zx.Rights.WAIT | zx.Rights.INSPECT>;
+    }) -> () error DumpError;
 
     /// Report exceptions to clients. If no debug_ipc clients are connected, the
     /// exception will be immediately released, which may result in the process
