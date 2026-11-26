@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":audio_fidelity_tests"],
+    visibility = ["//src/media:__pkg__"],
+)
+
+fx_cc_library(
+    name = "frequency_set",
+    srcs = ["frequency_set.cc"],
+    hdrs = ["frequency_set.h"],
+    visibility = ["//src/media/audio/audio_core/mixer/tools:__pkg__"],
+    deps = ["//src/zircon/lib/zircon"],
+    alwayslink = True,
+)
+
+# Bazel-only test: GN group("test") was unreferenced, and fx_test is temporarily
+# build_only until arm64-release SINAD baselines are updated in a follow-up CL.
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "audio_fidelity_test_bin",
+    srcs = [
+        "audio_result.cc",
+        "audio_result.h",
+        "fidelity_main.cc",
+        "mixer_range_tests.cc",
+        "mixer_response_tests.cc",
+        "mixer_tests_recap.cc",
+        "mixer_tests_recap.h",
+        "mixer_tests_shared.cc",
+        "mixer_tests_shared.h",
+    ],
+    # Uses Fuchsia-only audio libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":frequency_set",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:fxl_cli",
+        "//src/media/audio/audio_core/mixer",
+        "//src/media/audio/lib/analysis",
+        "//src/media/audio/lib/format",
+        "//src/media/audio/lib/format2",
+        "//src/media/audio/lib/processing",
+        "//src/media/audio/lib/processing:prebuilt_coefficient_tables",
+        "//src/media/audio/lib/timeline",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "audio_fidelity_tests_packaged_bin",
+    testonly = True,
+    binary = ":audio_fidelity_test_bin",
+    binary_name = "audio_fidelity_tests",
+)
+
+fx_component_manifest(
+    name = "audio_fidelity_test_comp_manifest",
+    testonly = True,
+    component_name = "audio_fidelity_test_comp",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/audio_fidelity_tests.cml",
+)
+
+fx_test_component(
+    name = "audio_fidelity_test_comp",
+    compiled_manifest = ":audio_fidelity_test_comp_manifest",
+    deps = [":audio_fidelity_tests_packaged_bin"],
+)
+
+# Bazel-only test package; see audio_fidelity_test_bin above.
+# @bazel2gn:skip
+fx_package(
+    name = "audio_fidelity_tests_package",
+    package_name = "audio_fidelity_tests",
+    testonly = True,
+    test_components = [":audio_fidelity_test_comp"],
+)
+
+# Temporarily build-only until arm64-release SINAD baselines in audio_result.cc
+# are re-baselined in a follow-up CL (matching the pre-migration GN state where
+# audio_fidelity_tests was unwired from CQ).
+#
+# Note: audio_core/mixer sets specific compiler flags for floating-point
+# optimization which may make audio_fidelity_tests sensitive to toolchain
+# changes. If non-audio changes cause failures, disable this test, contact
+# Fuchsia media (tq-media-team@) and file a bug against the "Media>audio" area.
+fx_test(
+    name = "audio_fidelity_tests",
+    build_only = True,
+    package = ":audio_fidelity_tests_package",
+    parallel = 4,
+)

@@ -13,6 +13,7 @@ test_suite(
     tests = [
         "//sdk/lib/media/audio/cpp:media_audio_cpp_unittests",
         "//src/media/audio/audio_core/mixer:tests",
+        "//src/media/audio/audio_core/mixer/test:tests",
         "//src/media/audio/consumer:tests",
         "//src/media/audio/drivers/lib/audio-proto-utils:audio-proto-utils-tests",
         "//src/media/audio/examples/effects:tests",
