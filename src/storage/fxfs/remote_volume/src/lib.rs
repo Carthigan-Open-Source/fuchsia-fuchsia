@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
+use fuchsia_sync::Mutex;
 use futures::executor::block_on;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{self, Filesystem, SyncOptions, TruncateGuard};
@@ -48,7 +49,7 @@ mod symlink;
 #[cfg(test)]
 mod testing;
 
-use crate::directory::RemoteDirectory;
+use crate::directory::{ReaddirCursor, RemoteDirectory};
 use crate::file::RemoteFile;
 use crate::symlink::RemoteSymlink;
 
@@ -671,34 +672,66 @@ impl SyncIo for LocalFxIo {
     }
 
     fn open_directory(&self) -> Result<Self::Directory, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement open_directory.
-        Err(zx::Status::NOT_SUPPORTED)
+        // Other nodes fail the way opening them as a directory does.
+        match &self.kind {
+            NodeKind::Directory(directory) => {
+                Ok(LocalFxIoDirectory { directory: directory.clone(), cursor: Default::default() })
+            }
+            NodeKind::File(_) => Err(zx::Status::NOT_DIR),
+            NodeKind::Symlink(_) => Err(zx::Status::WRONG_TYPE),
+        }
     }
 }
 
 /// A stateful directory iterator. Implements `SyncIoDirectory`.
-// TODO(https://fxbug.dev/570053552): Hold the directory and iteration state once readdir is
-// implemented.
 #[derive(Debug)]
-pub struct LocalFxIoDirectory;
+pub struct LocalFxIoDirectory {
+    directory: Arc<RemoteDirectory>,
+    cursor: Mutex<ReaddirCursor>,
+}
 
 impl SyncIoDirectory for LocalFxIoDirectory {
-    fn seek(&self, _new_index: u64) -> Result<u64, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement seek.
-        Err(zx::Status::NOT_SUPPORTED)
+    fn seek(&self, new_index: u64) -> Result<u64, zx::Status> {
+        let mut cursor = self.cursor.lock();
+        if new_index < cursor.index() {
+            *cursor = ReaddirCursor::default();
+        }
+        let mut remaining = new_index - cursor.index();
+        if remaining == 0 {
+            return Ok(cursor.index());
+        }
+        // Like `sync_io_client::RemoteDirectory`, if reading fails, stop where the cursor got to
+        // instead of failing, so that the caller's offset stays in sync with the cursor. Reaching
+        // the end of the directory still lands at `new_index`, matching `RemoteDirectory::seek`
+        // and `lseek(2)`.
+        match self.directory.readdir(&mut cursor, |_, _, _| {
+            if remaining == 0 {
+                return ControlFlow::Break(());
+            }
+            remaining -= 1;
+            ControlFlow::Continue(())
+        }) {
+            Ok(Some(())) => Ok(cursor.index()),
+            Ok(None) => {
+                cursor.seek_to_end(new_index);
+                Ok(new_index)
+            }
+            Err(_) => Ok(cursor.index()),
+        }
     }
 
     fn readdir<B, S: FnMut(u64, fio::DirentType, &[u8]) -> ControlFlow<B, ()>>(
         &self,
-        _sink: S,
+        sink: S,
     ) -> Result<Option<B>, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement readdir.
-        Err(zx::Status::NOT_SUPPORTED)
+        self.directory.readdir(&mut self.cursor.lock(), sink).map_err(map_to_status)
     }
 
     fn sync(&self) -> Result<(), zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement sync.
-        Err(zx::Status::NOT_SUPPORTED)
+        // The volume is read-only, so there are no directory updates to flush.
+        // TODO(https://fxbug.dev/570053552): Flush pending updates once remote volumes support
+        // writes.
+        Ok(())
     }
 
     fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status> {
@@ -709,15 +742,17 @@ impl SyncIoDirectory for LocalFxIoDirectory {
 
 #[cfg(test)]
 mod tests {
-    use super::LocalFxIo;
+    use super::{LocalFxIo, LocalFxIoDirectory};
     use crate::testing::{
+        CASEFOLD_DIR_NAME, CASEFOLD_NAMES, CORRUPT_DIR_NAME, CORRUPT_DIR_NAMES, EMPTY_DIR_NAME,
         EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV,
         FILE_SELINUX_CONTEXT, FILE_UID, FILE_XATTR_NAME, FILE_XATTR_VALUE, LARGE_XATTR_NAME,
-        LONG_SYMLINK_PATH, LONG_SYMLINK_TARGET, MountedVolume, NESTED_FILE_PATH, SUBDIR_GID,
-        SUBDIR_MODE, SUBDIR_PATH, SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SUBDIR_XATTR_NAME,
-        SUBDIR_XATTR_VALUE, SYMLINK_GID, SYMLINK_MODE, SYMLINK_PATH, SYMLINK_SELINUX_CONTEXT,
-        SYMLINK_TARGET, SYMLINK_UID, SYMLINK_XATTR_NAME, SYMLINK_XATTR_VALUE, TestVolume,
-        VERITY_FILE_PATH,
+        LONG_SYMLINK_PATH, LONG_SYMLINK_TARGET, MANY_DIR_NAME, MountedVolume, NESTED_FILE_PATH,
+        READDIR_ENTRIES, READDIR_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH,
+        SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE, SYMLINK_GID,
+        SYMLINK_MODE, SYMLINK_PATH, SYMLINK_SELINUX_CONTEXT, SYMLINK_TARGET, SYMLINK_UID,
+        SYMLINK_XATTR_NAME, SYMLINK_XATTR_VALUE, TestVolume, VERITY_FILE_PATH,
+        corrupt_readdir_volume, many_dir_deleted_names, many_dir_names, multi_layer_readdir_volume,
     };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
@@ -734,8 +769,11 @@ mod tests {
     };
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
+    use std::ops::ControlFlow;
     use std::sync::Arc;
-    use sync_io_client::{AllocateMode, Factory, SyncIo, XattrSetMode, zxio_fsverity_descriptor_t};
+    use sync_io_client::{
+        AllocateMode, Factory, SyncIo, SyncIoDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
+    };
 
     const BASIC_ATTRIBUTES: fio::NodeAttributesQuery = fio::NodeAttributesQuery::ID
         .union(fio::NodeAttributesQuery::PROTOCOLS)
@@ -996,7 +1034,6 @@ mod tests {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
         assert_eq!(root.query_filesystem().err(), Some(zx::Status::NOT_SUPPORTED));
-        assert_eq!(root.open_directory().err(), Some(zx::Status::NOT_SUPPORTED));
     }
 
     #[fuchsia::test]
@@ -1121,8 +1158,8 @@ mod tests {
             | fio::PERM_READABLE
             | fio::Flags::PERM_INHERIT_WRITE
             | fio::Flags::PERM_INHERIT_EXECUTE;
-        // The root's links are its entry, its own `.`, and the `..` of its one subdirectory.
-        let expected = directory_attributes(test_volume.root_directory_object_id(), 3, None);
+        // The root's links are its entry, its own `.`, and the `..` of its two subdirectories.
+        let expected = directory_attributes(test_volume.root_directory_object_id(), 4, None);
         for path in [".", "/"] {
             let opened = open_with_flags(&root, path, flags).expect("open failed");
             assert_eq!(opened.expect_directory().attributes(), Some(&expected), "{path}");
@@ -1744,7 +1781,7 @@ mod tests {
             root.attr_get(fio::NodeAttributesQuery::empty()),
             Ok((fio::MutableNodeAttributes::default(), fio::ImmutableNodeAttributes::default()))
         );
-        let expected = directory_attributes(test_volume.root_directory_object_id(), 3, None);
+        let expected = directory_attributes(test_volume.root_directory_object_id(), 4, None);
         assert_eq!(
             root.attr_get(BASIC_ATTRIBUTES),
             Ok((expected.mutable_attributes, expected.immutable_attributes))
@@ -2298,5 +2335,351 @@ mod tests {
                 "expected NOT_SUPPORTED for {flags:?}, got {results:?}"
             );
         }
+    }
+
+    type Dirent = (u64, fio::DirentType, Vec<u8>);
+
+    /// The entries every listing starts with.
+    fn dot_entries() -> [Dirent; 2] {
+        [
+            (fio::INO_UNKNOWN, fio::DirentType::Directory, b".".to_vec()),
+            (0, fio::DirentType::Directory, b"..".to_vec()),
+        ]
+    }
+
+    fn open_dir(io: &LocalFxIo, path: &str) -> LocalFxIoDirectory {
+        open(io, path).expect("open failed").io().open_directory().expect("open_directory failed")
+    }
+
+    /// Reads up to `limit` entries.
+    fn read_entries(dir: &LocalFxIoDirectory, limit: usize) -> Vec<Dirent> {
+        let mut entries = Vec::new();
+        dir.readdir(|ino, entry_type, name| {
+            if entries.len() == limit {
+                return ControlFlow::Break(());
+            }
+            entries.push((ino, entry_type, name.to_vec()));
+            ControlFlow::Continue(())
+        })
+        .expect("readdir failed");
+        entries
+    }
+
+    /// Reads every remaining entry.
+    fn read_all_entries(dir: &LocalFxIoDirectory) -> Vec<Dirent> {
+        let mut entries = Vec::new();
+        let result = dir.readdir(|ino, entry_type, name| {
+            entries.push((ino, entry_type, name.to_vec()));
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(result, Ok(None));
+        entries
+    }
+
+    /// Returns the next entry without consuming it.
+    fn peek_entry(dir: &LocalFxIoDirectory) -> Option<Dirent> {
+        dir.readdir(|ino, entry_type, name| ControlFlow::Break((ino, entry_type, name.to_vec())))
+            .expect("readdir failed")
+    }
+
+    /// Checks that `entries` starts with `.` and `..`, and returns the other names, sorted.
+    fn sorted_child_names(entries: &[Dirent]) -> Vec<Vec<u8>> {
+        assert_eq!(entries[..2], dot_entries());
+        sorted_names(entries[2..].iter().map(|(_, _, name)| name))
+    }
+
+    fn sorted_names(names: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<Vec<u8>> {
+        let mut names: Vec<_> = names.into_iter().map(|name| name.as_ref().to_vec()).collect();
+        names.sort();
+        names
+    }
+
+    fn many_dir_path() -> String {
+        format!("{READDIR_PATH}/{MANY_DIR_NAME}")
+    }
+
+    #[fuchsia::test]
+    fn readdir_lists_entries() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let directory = open(&root, READDIR_PATH).expect("open failed");
+        let entries =
+            read_all_entries(&directory.io().open_directory().expect("open_directory failed"));
+        assert_eq!(entries[..2], dot_entries());
+        let mut children: Vec<_> =
+            entries[2..].iter().map(|(_, entry_type, name)| (name.clone(), *entry_type)).collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected: Vec<_> = READDIR_ENTRIES
+            .iter()
+            .map(|(name, entry_type)| (name.as_bytes().to_vec(), *entry_type))
+            .collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(children, expected);
+
+        // A child's inode number is its object ID.
+        for (ino, _, name) in &entries[2..] {
+            let name = std::str::from_utf8(name).expect("invalid name");
+            let child = open_with_flags(directory.io(), name, fio::Flags::PROTOCOL_NODE)
+                .expect("open failed");
+            assert_eq!(child.attributes().and_then(|a| a.immutable_attributes.id), Some(*ino));
+        }
+
+        // Once the listing ends, it stays ended.
+        let dir = open_dir(&root, READDIR_PATH);
+        read_all_entries(&dir);
+        assert_eq!(read_all_entries(&dir), vec![]);
+    }
+
+    #[fuchsia::test]
+    fn readdir_empty_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let dir = open_dir(&root, &format!("{READDIR_PATH}/{EMPTY_DIR_NAME}"));
+        assert_eq!(read_all_entries(&dir), dot_entries());
+        assert_eq!(dir.seek(5), Ok(5));
+        assert_eq!(peek_entry(&dir), None);
+        assert_eq!(dir.seek(1), Ok(1));
+        assert_eq!(read_all_entries(&dir), &dot_entries()[1..]);
+    }
+
+    #[fuchsia::test]
+    fn readdir_casefold_preserves_case() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let path = format!("{READDIR_PATH}/{CASEFOLD_DIR_NAME}");
+        let all = read_all_entries(&open_dir(&root, &path));
+        assert_eq!(sorted_child_names(&all), sorted_names(CASEFOLD_NAMES));
+
+        // Reading one entry at a time exercises resuming `iter_from` with `ChildPosition::Name`
+        // across casefold hash-ordered keys.
+        let dir = open_dir(&root, &path);
+        let mut stepped = Vec::new();
+        loop {
+            let chunk = read_entries(&dir, 1);
+            if chunk.is_empty() {
+                break;
+            }
+            stepped.extend(chunk);
+        }
+        assert_eq!(stepped, all);
+    }
+
+    #[fuchsia::test]
+    fn readdir_skips_deleted_entries() {
+        let mounted = multi_layer_readdir_volume();
+        // With more than one layer, the tombstones for the deleted children haven't been merged
+        // away.
+        assert!(mounted.volume().store.tree().immutable_layer_count() > 1);
+        let root = mounted.volume().root();
+        let dir = open_dir(&root, MANY_DIR_NAME);
+        assert_eq!(sorted_child_names(&read_all_entries(&dir)), sorted_names(many_dir_names()));
+        for name in many_dir_deleted_names() {
+            assert_eq!(
+                open(&root, &format!("{MANY_DIR_NAME}/{name}")).err(),
+                Some(zx::Status::NOT_FOUND),
+                "{name}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn readdir_resumes_after_break() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let all = read_all_entries(&open_dir(&root, &many_dir_path()));
+        let dir = open_dir(&root, &many_dir_path());
+        let mut entries = Vec::new();
+        // Break on `.`, on `..`, and then on children. The entry the sink breaks on comes first
+        // next time.
+        for limit in [0, 1, 1, 5, 7, usize::MAX] {
+            entries.extend(read_entries(&dir, limit));
+            assert_eq!(peek_entry(&dir), all.get(entries.len()).cloned());
+        }
+        assert_eq!(entries, all);
+    }
+
+    #[fuchsia::test]
+    fn readdir_seek() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let all = read_all_entries(&open_dir(&root, &many_dir_path()));
+        let len = all.len() as u64;
+        let dir = open_dir(&root, &many_dir_path());
+
+        assert_eq!(dir.seek(0), Ok(0));
+        assert_eq!(dir.seek(5), Ok(5));
+        assert_eq!(dir.seek(5), Ok(5));
+        assert_eq!(peek_entry(&dir), Some(all[5].clone()));
+        assert_eq!(read_entries(&dir, 3), all[5..8]);
+        assert_eq!(dir.seek(20), Ok(20));
+        assert_eq!(peek_entry(&dir), Some(all[20].clone()));
+
+        // Backward, to `..` and then to the start.
+        assert_eq!(dir.seek(1), Ok(1));
+        assert_eq!(read_entries(&dir, 2), all[1..3]);
+        assert_eq!(dir.seek(0), Ok(0));
+        assert_eq!(read_all_entries(&dir), all);
+
+        // Past the end lands at the requested index, matching `RemoteDirectory::seek` and
+        // `lseek(2)`.
+        assert_eq!(dir.seek(len + 10), Ok(len + 10));
+        assert_eq!(peek_entry(&dir), None);
+        assert_eq!(read_all_entries(&dir), vec![]);
+        // Seeking to the same or a larger index stays at EOF without scanning.
+        assert_eq!(dir.seek(len + 10), Ok(len + 10));
+        assert_eq!(dir.seek(len + 20), Ok(len + 20));
+        assert_eq!(read_all_entries(&dir), vec![]);
+        // Seeking to a smaller index still past the end rewinds and lands at the requested index.
+        assert_eq!(dir.seek(len + 5), Ok(len + 5));
+        assert_eq!(read_all_entries(&dir), vec![]);
+        // Seeking back into the directory resumes from that entry.
+        assert_eq!(dir.seek(len - 1), Ok(len - 1));
+        assert_eq!(read_all_entries(&dir), all[all.len() - 1..]);
+    }
+
+    #[fuchsia::test]
+    fn readdir_cursors_are_independent() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let all = read_all_entries(&open_dir(&root, &many_dir_path()));
+        let directory = open(&root, &many_dir_path()).expect("open failed");
+        let first = directory.io().open_directory().expect("open_directory failed");
+        let second = directory.io().open_directory().expect("open_directory failed");
+
+        assert_eq!(read_entries(&first, 3), all[..3]);
+        assert_eq!(read_entries(&second, 10), all[..10]);
+        assert_eq!(second.seek(30), Ok(30));
+        assert_eq!(read_entries(&first, 3), all[3..6]);
+        assert_eq!(read_all_entries(&second), all[30..]);
+        assert_eq!(read_all_entries(&first), all[6..]);
+    }
+
+    #[fuchsia::test]
+    fn readdir_failure_keeps_consumed_entries() {
+        let mounted = corrupt_readdir_volume();
+        let root = mounted.volume().root();
+        let dir = open_dir(&root, CORRUPT_DIR_NAME);
+        let [first, _corrupt, _last] = CORRUPT_DIR_NAMES;
+
+        // Listing fails at the corrupt child, after the sink has consumed the entries before it.
+        let mut names = Vec::new();
+        let result = dir.readdir(|_, _, name| {
+            names.push(name.to_vec());
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(result, Err(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(names, [&b"."[..], b"..", first.as_bytes()]);
+
+        // The caller keeps consumed entries even though the call failed, so the next call doesn't
+        // return them again.
+        let mut calls = 0;
+        let result = dir.readdir(|_, _, _| {
+            calls += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(result, Err(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(calls, 0);
+
+        // The cursor counts the consumed entries, and can't get past the corrupt child.
+        assert_eq!(dir.seek(names.len() as u64 + 1), Ok(names.len() as u64));
+    }
+
+    #[fuchsia::test]
+    fn readdir_encrypted_directory_returns_not_supported() {
+        const ENCRYPTED_DIR_PATH: &str = "encrypted";
+        const WRAPPING_KEY_ID: [u8; 16] = u128::to_le_bytes(2);
+        const WRAPPING_KEY_BYTES: [u8; 32] = [0x11; 32];
+
+        let crypt = Arc::new(new_insecure_crypt());
+        crypt
+            .add_wrapping_key(WRAPPING_KEY_ID, WRAPPING_KEY_BYTES)
+            .expect("add_wrapping_key failed");
+
+        let (mounted, ()) =
+            MountedVolume::start(Some(crypt as Arc<dyn Crypt>), |store| async move {
+                let root_id = store.root_directory_object_id();
+                let root_dir = Directory::open(&store, root_id).await.expect("open root failed");
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), root_id)],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let encrypted_dir = root_dir
+                    .create_child_dir(&mut transaction, ENCRYPTED_DIR_PATH)
+                    .await
+                    .expect("create encrypted dir failed");
+                transaction.commit().await.expect("commit failed");
+
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            store.store_object_id(),
+                            encrypted_dir.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                encrypted_dir
+                    .set_wrapping_key(&mut transaction, WRAPPING_KEY_ID)
+                    .await
+                    .expect("set_wrapping_key failed");
+                transaction.commit().await.expect("commit failed");
+
+                let encrypted_dir = Directory::open(&store, encrypted_dir.object_id())
+                    .await
+                    .expect("reopen encrypted dir failed");
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            store.store_object_id(),
+                            encrypted_dir.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                encrypted_dir
+                    .create_child_file(&mut transaction, "child")
+                    .await
+                    .expect("create encrypted child failed");
+                transaction.commit().await.expect("commit failed");
+            });
+
+        let root = mounted.volume().root();
+        let dir = open_dir(&root, ENCRYPTED_DIR_PATH);
+        let mut calls = 0;
+        let result = dir.readdir(|_, _, _| {
+            calls += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(result, Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(calls, 0);
+        assert_eq!(dir.seek(0), Ok(0));
+        assert_eq!(dir.seek(5), Ok(0));
+    }
+
+    #[fuchsia::test]
+    fn open_directory_on_non_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        assert_eq!(file.io().open_directory().err(), Some(zx::Status::NOT_DIR));
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        assert_eq!(symlink.io().open_directory().err(), Some(zx::Status::WRONG_TYPE));
+    }
+
+    #[fuchsia::test]
+    fn directory_sync_and_clone_proxy() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let dir = root.open_directory().expect("open_directory failed");
+        assert_eq!(dir.sync(), Ok(()));
+        assert!(dir.clone_proxy().expect("clone_proxy failed").is_none());
     }
 }

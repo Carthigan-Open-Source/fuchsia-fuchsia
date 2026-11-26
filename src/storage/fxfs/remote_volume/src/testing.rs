@@ -12,11 +12,15 @@ use fuchsia_async as fasync;
 use futures::channel::oneshot;
 use fxfs::filesystem::FxFilesystemBuilder;
 use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
-use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
+use fxfs::object_store::directory::replace_child;
+use fxfs::object_store::transaction::{
+    LockKey, LockKeys, Mutation, Options, Transaction, lock_keys,
+};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
-    Directory, HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions,
-    ObjectStore, SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
+    DirType, Directory, HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE,
+    NewChildStoreOptions, ObjectDescriptor, ObjectKey, ObjectStore, ObjectValue,
+    SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
 };
 use fxfs_crypto::Crypt;
 use fxfs_platform::fuchsia::volume::MemoryPressureConfig;
@@ -63,6 +67,70 @@ pub const LONG_SYMLINK_PATH: &str = "long_symlink";
 pub const LONG_SYMLINK_TARGET: &[u8] = &[b'a'; MAX_INLINE_SYMLINK_SIZE + 1];
 pub const VERITY_FILE_PATH: &str = "verity";
 pub const VERITY_FILE_CONTENTS: &[u8] = b"verified contents";
+/// A directory for readdir tests, with an entry of each type and some unusual names. Its
+/// subdirectories are named by the `*_DIR_NAME` constants.
+pub const READDIR_PATH: &str = "readdir";
+pub const EMPTY_DIR_NAME: &str = "empty";
+/// A casefold directory whose children are named [`CASEFOLD_NAMES`].
+pub const CASEFOLD_DIR_NAME: &str = "casefold";
+pub const CASEFOLD_NAMES: &[&str] = &["MixedCase", "lower", "UPPER"];
+/// A directory with enough children to take several readdir calls.
+pub const MANY_DIR_NAME: &str = "many";
+pub const MAX_LENGTH_NAME: &str = match std::str::from_utf8(&[b'n'; fio::MAX_NAME_LENGTH as usize])
+{
+    Ok(name) => name,
+    Err(_) => panic!("invalid name"),
+};
+pub const NON_ASCII_NAME: &str = "ünïcødé-名前";
+/// A directory whose children are named [`CORRUPT_DIR_NAMES`], in listing order. The middle child's
+/// record claims to be a volume, which a volume's directories can't contain, so listing the
+/// directory fails partway through.
+pub const CORRUPT_DIR_NAME: &str = "corrupt";
+pub const CORRUPT_DIR_NAMES: [&str; 3] = ["a", "b", "c"];
+/// The children of [`READDIR_PATH`]. The symlink points at `file`.
+pub const READDIR_ENTRIES: &[(&str, fio::DirentType)] = &[
+    (EMPTY_DIR_NAME, fio::DirentType::Directory),
+    (CASEFOLD_DIR_NAME, fio::DirentType::Directory),
+    (MANY_DIR_NAME, fio::DirentType::Directory),
+    ("file", fio::DirentType::File),
+    ("symlink", fio::DirentType::Symlink),
+    (MAX_LENGTH_NAME, fio::DirentType::File),
+    (NON_ASCII_NAME, fio::DirentType::File),
+];
+
+/// The children of [`MANY_DIR_NAME`] in [`TestVolume`] and the first phase of
+/// [`multi_layer_readdir_volume`].
+const MANY_DIR_FIRST_PHASE_COUNT: usize = 40;
+/// The number of children that the second phase of [`multi_layer_readdir_volume`] adds to
+/// [`MANY_DIR_NAME`].
+const MANY_DIR_SECOND_PHASE_COUNT: usize = 10;
+
+fn many_dir_entry_name(index: usize) -> String {
+    format!("entry_{index:03}")
+}
+
+/// Whether the second phase of [`multi_layer_readdir_volume`] deletes the child of
+/// [`MANY_DIR_NAME`] with `index`.
+fn is_deleted_from_many_dir(index: usize) -> bool {
+    index < MANY_DIR_FIRST_PHASE_COUNT && index % 4 == 0
+}
+
+/// The children of [`MANY_DIR_NAME`] in [`multi_layer_readdir_volume`] after both phases.
+pub fn many_dir_names() -> Vec<String> {
+    (0..MANY_DIR_FIRST_PHASE_COUNT + MANY_DIR_SECOND_PHASE_COUNT)
+        .filter(|&index| !is_deleted_from_many_dir(index))
+        .map(many_dir_entry_name)
+        .collect()
+}
+
+/// The children of [`MANY_DIR_NAME`] that [`multi_layer_readdir_volume`] creates in its first phase
+/// and deletes in its second.
+pub fn many_dir_deleted_names() -> Vec<String> {
+    (0..MANY_DIR_FIRST_PHASE_COUNT)
+        .filter(|&index| is_deleted_from_many_dir(index))
+        .map(many_dir_entry_name)
+        .collect()
+}
 
 struct FixtureIds {
     root_directory_object_id: u64,
@@ -220,6 +288,8 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
     buf.as_mut_ptr_slice().copy_from_slice(NESTED_FILE_CONTENTS);
     nested_file.write_or_append(Some(0), buf.as_ref()).await.expect("write nested file failed");
 
+    populate_readdir_dir(store, &root_dir).await;
+
     // Flush the store so all records live in persistent layers when the volume is mounted remotely.
     store.flush().await.expect("flush store failed");
 
@@ -233,6 +303,200 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         symlink_object_id,
         long_symlink_object_id,
     }
+}
+
+async fn new_transaction<'a>(store: &ObjectStore, object_ids: &[u64]) -> Transaction<'a> {
+    let mut lock_keys = LockKeys::with_capacity(object_ids.len());
+    for &object_id in object_ids {
+        lock_keys.push(LockKey::object(store.store_object_id(), object_id));
+    }
+    store
+        .filesystem()
+        .new_transaction(lock_keys, Options::default())
+        .await
+        .expect("new_transaction failed")
+}
+
+/// Creates [`READDIR_PATH`] and its children.
+async fn populate_readdir_dir(store: &Arc<ObjectStore>, root_dir: &Directory<ObjectStore>) {
+    let mut transaction = new_transaction(store, &[root_dir.object_id()]).await;
+    let readdir_dir = root_dir
+        .create_child_dir(&mut transaction, READDIR_PATH)
+        .await
+        .expect("create readdir dir failed");
+    transaction.commit().await.expect("commit failed");
+
+    let mut transaction = new_transaction(store, &[readdir_dir.object_id()]).await;
+    readdir_dir
+        .create_child_dir(&mut transaction, EMPTY_DIR_NAME)
+        .await
+        .expect("create empty dir failed");
+    let casefold_dir = readdir_dir
+        .create_child_dir(&mut transaction, CASEFOLD_DIR_NAME)
+        .await
+        .expect("create casefold dir failed");
+    let many_dir = readdir_dir
+        .create_child_dir(&mut transaction, MANY_DIR_NAME)
+        .await
+        .expect("create many dir failed");
+    for name in ["file", MAX_LENGTH_NAME, NON_ASCII_NAME] {
+        readdir_dir.create_child_file(&mut transaction, name).await.expect("create file failed");
+    }
+    readdir_dir
+        .create_symlink(&mut transaction, b"file", "symlink")
+        .await
+        .expect("create symlink failed");
+    transaction.commit().await.expect("commit failed");
+
+    casefold_dir.set_casefold(true).await.expect("set_casefold failed");
+    let mut transaction = new_transaction(store, &[casefold_dir.object_id()]).await;
+    for name in CASEFOLD_NAMES {
+        casefold_dir.create_child_file(&mut transaction, name).await.expect("create file failed");
+    }
+    transaction.commit().await.expect("commit failed");
+
+    let mut transaction = new_transaction(store, &[many_dir.object_id()]).await;
+    for index in 0..MANY_DIR_FIRST_PHASE_COUNT {
+        many_dir
+            .create_child_file(&mut transaction, &many_dir_entry_name(index))
+            .await
+            .expect("create file failed");
+    }
+    transaction.commit().await.expect("commit failed");
+}
+
+/// The number of transactions [`add_layer_ballast`] spreads its records over, so no transaction gets
+/// too big.
+const BALLAST_TRANSACTIONS: usize = 28;
+const BALLAST_XATTRS_PER_TRANSACTION: usize = 50;
+const BALLAST_XATTR_NAME_LEN: usize = 200;
+const BALLAST_XATTR_VALUE_LEN: usize = 200;
+/// Fxfs merges every layer into one when it flushes, dropping tombstones, unless the base layer is
+/// bigger than this (`MINOR_COMPACTION_MERGE_THRESHOLD` in `object_store::tree`).
+const LAYER_MERGE_THRESHOLD_BYTES: usize = 512 * 1024;
+const _: () = assert!(
+    BALLAST_TRANSACTIONS
+        * BALLAST_XATTRS_PER_TRANSACTION
+        * (BALLAST_XATTR_NAME_LEN + BALLAST_XATTR_VALUE_LEN)
+        > LAYER_MERGE_THRESHOLD_BYTES
+);
+
+/// Adds more than [`LAYER_MERGE_THRESHOLD_BYTES`] of records to a file of their own, so later
+/// flushes keep the base layer separate.
+async fn add_layer_ballast(store: &Arc<ObjectStore>, root_dir: &Directory<ObjectStore>) {
+    let mut transaction = new_transaction(store, &[root_dir.object_id()]).await;
+    let ballast = root_dir
+        .create_child_file(&mut transaction, "ballast")
+        .await
+        .expect("create ballast failed");
+    transaction.commit().await.expect("commit failed");
+
+    for batch in 0..BALLAST_TRANSACTIONS {
+        let mut transaction = new_transaction(store, &[ballast.object_id()]).await;
+        let first = batch * BALLAST_XATTRS_PER_TRANSACTION;
+        for index in first..first + BALLAST_XATTRS_PER_TRANSACTION {
+            transaction.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(
+                        ballast.object_id(),
+                        format!("{index:0width$}", width = BALLAST_XATTR_NAME_LEN).into_bytes(),
+                    ),
+                    ObjectValue::inline_extended_attribute(vec![0x55; BALLAST_XATTR_VALUE_LEN]),
+                ),
+            );
+        }
+        transaction.commit().await.expect("commit failed");
+    }
+}
+
+/// Deletes and adds children of [`MANY_DIR_NAME`] after the first flush, so the client's tree
+/// merges several layers, and has tombstones for the deleted children.
+async fn update_many_dir(store: &Arc<ObjectStore>, many_dir: &Directory<ObjectStore>) {
+    for name in many_dir_deleted_names() {
+        let (object_id, _, _) =
+            many_dir.lookup(&name).await.expect("lookup failed").expect("missing child");
+        let mut transaction = new_transaction(store, &[many_dir.object_id(), object_id]).await;
+        replace_child(&mut transaction, None, (many_dir, &name)).await.expect("delete failed");
+        transaction.commit().await.expect("commit failed");
+    }
+
+    let mut transaction = new_transaction(store, &[many_dir.object_id()]).await;
+    for index in
+        MANY_DIR_FIRST_PHASE_COUNT..MANY_DIR_FIRST_PHASE_COUNT + MANY_DIR_SECOND_PHASE_COUNT
+    {
+        many_dir
+            .create_child_file(&mut transaction, &many_dir_entry_name(index))
+            .await
+            .expect("create file failed");
+    }
+    transaction.commit().await.expect("commit failed");
+}
+
+/// Mounts a volume whose [`MANY_DIR_NAME`] directory spans multiple persistent layers with
+/// tombstones for [`many_dir_deleted_names`] and live entries [`many_dir_names`].
+pub fn multi_layer_readdir_volume() -> MountedVolume {
+    let (mounted, ()) = MountedVolume::start(None, |store| async move {
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root directory failed");
+        let mut transaction = new_transaction(&store, &[root_dir.object_id()]).await;
+        let many_dir = root_dir
+            .create_child_dir(&mut transaction, MANY_DIR_NAME)
+            .await
+            .expect("create many dir failed");
+        transaction.commit().await.expect("commit failed");
+
+        let mut transaction = new_transaction(&store, &[many_dir.object_id()]).await;
+        for index in 0..MANY_DIR_FIRST_PHASE_COUNT {
+            many_dir
+                .create_child_file(&mut transaction, &many_dir_entry_name(index))
+                .await
+                .expect("create file failed");
+        }
+        transaction.commit().await.expect("commit failed");
+
+        add_layer_ballast(&store, &root_dir).await;
+        store.flush().await.expect("flush store failed");
+
+        update_many_dir(&store, &many_dir).await;
+        store.flush().await.expect("flush store failed");
+    });
+    mounted
+}
+
+/// Mounts a volume whose [`CORRUPT_DIR_NAME`] directory contains [`CORRUPT_DIR_NAMES`], where the
+/// middle entry has an invalid `ObjectDescriptor::Volume` record.
+pub fn corrupt_readdir_volume() -> MountedVolume {
+    let (mounted, ()) = MountedVolume::start(None, |store| async move {
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root directory failed");
+        let mut transaction = new_transaction(&store, &[root_dir.object_id()]).await;
+        let corrupt_dir = root_dir
+            .create_child_dir(&mut transaction, CORRUPT_DIR_NAME)
+            .await
+            .expect("create corrupt dir failed");
+        transaction.commit().await.expect("commit failed");
+
+        let mut transaction = new_transaction(&store, &[corrupt_dir.object_id()]).await;
+        let [first, corrupt, last] = CORRUPT_DIR_NAMES;
+        let first_file = corrupt_dir
+            .create_child_file(&mut transaction, first)
+            .await
+            .expect("create file failed");
+        corrupt_dir.create_child_file(&mut transaction, last).await.expect("create file failed");
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(corrupt_dir.object_id(), corrupt, DirType::Normal),
+                ObjectValue::child(first_file.object_id(), ObjectDescriptor::Volume),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        store.flush().await.expect("flush store failed");
+    });
+    mounted
 }
 
 /// A freshly formatted Fxfs volume served from a background executor thread.

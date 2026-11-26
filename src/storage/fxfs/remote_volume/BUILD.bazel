@@ -37,6 +37,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-sync",
         "//src/storage/fxfs:lib",
         "//src/storage/fxfs/crypto",
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
