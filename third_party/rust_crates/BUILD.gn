@@ -19231,7 +19231,7 @@ rustc_library("rustls-v0_23_46") {
   deps += [ ":log-v0_4_35" ]
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":ring-v0_17_14" ]
-  deps += [ ":rustls-pki-types-v1_15_1" ]
+  deps += [ ":rustls-pki-types-v1_16_0" ]
   deps += [ ":rustls-webpki-v0_103_16" ]
   deps += [ ":subtle-v2_6_1" ]
 
@@ -19249,7 +19249,7 @@ rustc_library("rustls-v0_23_46") {
   ]
 
   aliased_deps = {
-    pki_types = ":rustls-pki-types-v1_15_1.actual"
+    pki_types = ":rustls-pki-types-v1_16_0.actual"
     webpki = ":rustls-webpki-v0_103_16.actual"
   }
   visibility = [ ":*" ]
@@ -19278,7 +19278,7 @@ rustc_library("rustls-native-certs-v0_8_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":rustls-pki-types-v1_15_1" ]
+  deps += [ ":rustls-pki-types-v1_16_0" ]
   if (true && !(current_os == "mac")) {
     deps += [ ":openssl-probe-v0_2_2" ]
   }
@@ -19298,7 +19298,7 @@ rustc_library("rustls-native-certs-v0_8_5") {
   ]
 
   aliased_deps = {
-    pki_types = ":rustls-pki-types-v1_15_1.actual"
+    pki_types = ":rustls-pki-types-v1_16_0.actual"
   }
   visibility = [ ":*" ]
 
@@ -19326,7 +19326,7 @@ rustc_library("rustls-pemfile-v2_2_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":rustls-pki-types-v1_15_1" ]
+  deps += [ ":rustls-pki-types-v1_16_0" ]
 
   rustenv = []
 
@@ -19339,26 +19339,26 @@ rustc_library("rustls-pemfile-v2_2_0") {
   ]
 
   aliased_deps = {
-    pki_types = ":rustls-pki-types-v1_15_1.actual"
+    pki_types = ":rustls-pki-types-v1_16_0.actual"
   }
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":rustls-pemfile-v2_2_0.license" ]
 }
 
-license("rustls-pki-types-v1_15_1.license") {
+license("rustls-pki-types-v1_16_0.license") {
   public_package_name = "rustls_pki_types"
   license_files = [
-    "//third_party/rust_crates/vendor/rustls-pki-types-1.15.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/rustls-pki-types-1.15.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/rustls-pki-types-1.16.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/rustls-pki-types-1.16.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("rustls-pki-types-v1_15_1") {
+rustc_library("rustls-pki-types-v1_16_0") {
   crate_name = "rustls_pki_types"
   source_root =
-      "//third_party/rust_crates/vendor/rustls-pki-types-1.15.1/src/lib.rs"
-  output_name = "rustls_pki_types-eb3bcf546df0b1e7"
+      "//third_party/rust_crates/vendor/rustls-pki-types-1.16.0/src/lib.rs"
+  output_name = "rustls_pki_types-62a263c68f69ea69"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -19371,8 +19371,8 @@ rustc_library("rustls-pki-types-v1_15_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=eb3bcf546df0b1e7",
-    "-Cextra-filename=-eb3bcf546df0b1e7",
+    "-Cmetadata=62a263c68f69ea69",
+    "-Cextra-filename=-62a263c68f69ea69",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
@@ -19380,7 +19380,7 @@ rustc_library("rustls-pki-types-v1_15_1") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":rustls-pki-types-v1_15_1.license" ]
+  applicable_licenses = [ ":rustls-pki-types-v1_16_0.license" ]
 }
 
 rustc_macro("rustversion-v1_0_22") {
@@ -25583,7 +25583,7 @@ rustc_library("rustls-webpki-v0_103_16") {
 
   deps = []
   deps += [ ":ring-v0_17_14" ]
-  deps += [ ":rustls-pki-types-v1_15_1" ]
+  deps += [ ":rustls-pki-types-v1_16_0" ]
   deps += [ ":untrusted-v0_9_0" ]
 
   rustenv = []
@@ -25599,7 +25599,7 @@ rustc_library("rustls-webpki-v0_103_16") {
   ]
 
   aliased_deps = {
-    pki_types = ":rustls-pki-types-v1_15_1.actual"
+    pki_types = ":rustls-pki-types-v1_16_0.actual"
   }
   visibility = [ ":*" ]
 
