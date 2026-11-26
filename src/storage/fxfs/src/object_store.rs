@@ -46,7 +46,7 @@ use crate::log::*;
 use crate::lsm_tree::cache::ObjectCache;
 use crate::lsm_tree::merge::Merger;
 use crate::lsm_tree::types::{Existence, Item, ItemRef, LayerIterator};
-use crate::lsm_tree::{LSMTree, Query, open_layers};
+use crate::lsm_tree::{LSMTree, LayerSet, Query, open_layers};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties, ReadObjectHandle};
 use crate::object_store::allocator::Allocator;
 use crate::object_store::graveyard::Graveyard;
@@ -72,12 +72,12 @@ use fxfs_crypto::{
     CipherHolder, Crypt, JournalCipher, JournalXtsCipher, KeyPurpose, ObjectType, StreamCipher,
     UnwrappedKey, key_to_cipher,
 };
-use rand::Rng as _;
 use scopeguard::ScopeGuard;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZero;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use storage_device::Device;
@@ -97,6 +97,14 @@ pub use transaction::Mutation;
 // For encrypted stores, the lower 32 bits of the object ID are encrypted to make side-channel
 // attacks more difficult. This mask can be used to extract the hi part of the object ID.
 const OBJECT_ID_HI_MASK: u64 = 0xffffffff00000000;
+
+// Number of fast `Layer::key_exists` probes before falling back to exact layer seeks when
+// allocating a low-32-bit object ID.
+const MAX_FAST_LOW_32_BIT_ID_ATTEMPTS: usize = 32;
+
+// Maximum number of exact random probes for a free low-32-bit object ID before returning
+// `FxfsError::NoSpace`.
+const MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS: usize = 128;
 
 // At time of writing, this threshold limits transactions that delete extents to about 10,000 bytes.
 const TRANSACTION_MUTATION_THRESHOLD: usize = 200;
@@ -2731,6 +2739,63 @@ impl ObjectStore {
         self.last_object_id.lock().try_get_next().map(|id| ReservedId::new(self, id))
     }
 
+    async fn object_id_exists_exact(
+        layer_set: &LayerSet<ObjectKey, ObjectValue>,
+        object_id: u64,
+    ) -> Result<bool, Error> {
+        let key = ObjectKey::object(object_id);
+        for layer in &layer_set.layers {
+            match layer.key_exists(&key).await? {
+                Existence::Missing => {}
+                Existence::Exists => return Ok(true),
+                Existence::MaybeExists => {
+                    // Any record for `object_id` in this layer, including a tombstone, means the ID
+                    // is in use.
+                    let iter = layer.seek(Bound::Included(&key)).await?;
+                    if iter.get().is_some_and(|item| item.key.object_id == object_id) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn pick_free_low_32_bit_object_id(
+        &self,
+        layer_set: &LayerSet<ObjectKey, ObjectValue>,
+    ) -> Result<NonZero<u64>, Error> {
+        let mut key = ObjectKey::object(0);
+        let max_attempts = MAX_FAST_LOW_32_BIT_ID_ATTEMPTS + MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS;
+        for attempt in 0..max_attempts {
+            if attempt == MAX_FAST_LOW_32_BIT_ID_ATTEMPTS {
+                debug!(
+                    store_id = self.store_object_id;
+                    "Low 32-bit object ID probing hit {MAX_FAST_LOW_32_BIT_ID_ATTEMPTS} \
+                     consecutive candidates; falling back to exact layer seeks"
+                );
+            }
+            let next_id = NonZero::new(rand::random_range(1..=u32::MAX) as u64).unwrap();
+            if self.last_object_id.lock().is_reserved(next_id.get()) {
+                continue;
+            }
+            key.object_id = next_id.get();
+            let exists = if attempt < MAX_FAST_LOW_32_BIT_ID_ATTEMPTS {
+                layer_set.key_exists(&key).await? != Existence::Missing
+            } else {
+                Self::object_id_exists_exact(layer_set, next_id.get()).await?
+            };
+            if !exists {
+                return Ok(next_id);
+            }
+        }
+        warn!(
+            store_id = self.store_object_id;
+            "Unable to find a free low-32-bit object ID after {max_attempts} attempts"
+        );
+        Err(anyhow!(FxfsError::NoSpace).context("Unable to allocate a free 32-bit object ID"))
+    }
+
     /// Returns a new object ID that can be used.  This will create an object ID cipher if needed.
     ///
     /// If the object ID key needs to be rolled, a new transaction will be created and committed.
@@ -2759,25 +2824,13 @@ impl ObjectStore {
             let fs = self.filesystem();
             let _guard = fs.lock_manager().txn_lock(lock_keys).await;
 
-            // Keep picking an object ID at random until we find one free.
-
             // To avoid races, this must be before we capture the layer set.
             self.last_object_id.lock().drain_unreserved();
 
             let layer_set = self.tree.layer_set();
-            let mut key = ObjectKey::object(0);
-            loop {
-                let next_id = rand::rng().next_u32() as u64;
-                let Some(next_id) = NonZero::new(next_id) else { continue };
-                if self.last_object_id.lock().is_reserved(next_id.get()) {
-                    continue;
-                }
-                key.object_id = next_id.get();
-                if layer_set.key_exists(&key).await? == Existence::Missing {
-                    self.last_object_id.lock().reserve(next_id.get());
-                    return Ok(ReservedId::new(self, next_id));
-                }
-            }
+            let next_id = self.pick_free_low_32_bit_object_id(&layer_set).await?;
+            self.last_object_id.lock().reserve(next_id.get());
+            return Ok(ReservedId::new(self, next_id));
         } else {
             // Create a transaction (which has a lock) and then check again.
             //
@@ -3946,10 +3999,12 @@ async fn load_store_info_from_handle(
 mod tests {
     use super::{
         AttributeId, DirectWriter, EncryptedMutations, FsverityMetadata, HandleOptions,
-        LastObjectId, LastObjectIdInfo, LockKey, LockState, MAX_STORE_INFO_SERIALIZED_SIZE,
-        Mutation, NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore,
-        RootDigest, StoreInfo, StoreOptions,
+        LastObjectId, LastObjectIdInfo, LockKey, LockState, MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS,
+        MAX_FAST_LOW_32_BIT_ID_ATTEMPTS, MAX_STORE_INFO_SERIALIZED_SIZE, Mutation,
+        NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore, RootDigest,
+        StoreInfo, StoreOptions,
     };
+    use crate::drop_event::DropEvent;
     use crate::errors::FxfsError;
     use crate::filesystem::{
         FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, MAX_IN_FLIGHT_TRANSACTIONS,
@@ -3958,8 +4013,12 @@ mod tests {
     use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::{Hooks, HooksHandle};
     use crate::lsm_tree::Query;
-    use crate::lsm_tree::types::{ItemRef, LayerIterator};
-    use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, WriteBytes, WriteObjectHandle};
+    use crate::lsm_tree::types::{
+        BoxedLayerIterator, Existence, ItemRef, Layer, LayerIterator, MaybeContainsKey,
+    };
+    use crate::object_handle::{
+        INVALID_OBJECT_ID, LayerObject, ObjectHandle, WriteBytes, WriteObjectHandle,
+    };
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::journal::{JournalCheckpoint, JournalOptions};
     use crate::object_store::object_record::{
@@ -3987,8 +4046,9 @@ mod tests {
         WrappingKeyId,
     };
     use fxfs_insecure_crypto::new_insecure_crypt;
+    use std::ops::Bound;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -7458,6 +7518,209 @@ mod tests {
             .await
             .expect("clear_project_for_node on unprojected symlink should succeed");
 
+        fs.close().await.expect("close failed");
+    }
+
+    /// Test wrapper around an existing `Layer` that forces `key_exists` to return a fixed
+    /// `Existence` (e.g. simulating a near-saturated bloom filter or exhausted 32-bit ID space)
+    /// while delegating `seek` to the underlying layer.
+    struct FixedExistenceLayer {
+        inner: Arc<dyn Layer<ObjectKey, ObjectValue>>,
+        existence: Existence,
+        key_exists_calls: AtomicUsize,
+        seek_calls: AtomicUsize,
+    }
+
+    impl FixedExistenceLayer {
+        fn new(inner: Arc<dyn Layer<ObjectKey, ObjectValue>>, existence: Existence) -> Self {
+            Self {
+                inner,
+                existence,
+                key_exists_calls: AtomicUsize::new(0),
+                seek_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Layer<ObjectKey, ObjectValue> for FixedExistenceLayer {
+        fn handle(&self) -> Option<&dyn LayerObject> {
+            self.inner.handle()
+        }
+
+        async fn seek(
+            &self,
+            bound: Bound<&ObjectKey>,
+        ) -> Result<BoxedLayerIterator<'_, ObjectKey, ObjectValue>, anyhow::Error> {
+            self.seek_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.seek(bound).await
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn maybe_contains_key(&self, key: &ObjectKey) -> MaybeContainsKey {
+            self.inner.maybe_contains_key(key)
+        }
+
+        fn has_bloom_filter(&self) -> bool {
+            self.inner.has_bloom_filter()
+        }
+
+        async fn key_exists(&self, _key: &ObjectKey) -> Result<Existence, anyhow::Error> {
+            self.key_exists_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.existence)
+        }
+
+        fn lock(&self) -> Option<Arc<DropEvent>> {
+            self.inner.lock()
+        }
+
+        async fn close(&self) {
+            self.inner.close().await;
+        }
+
+        fn get_version(&self) -> Version {
+            self.inner.get_version()
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_low_32_bit_object_id_exact_fallback_on_saturated_key_exists() {
+        let fs = test_filesystem().await;
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "low32",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .expect("new_volume failed");
+
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let live_file = root_dir.create_child_file(&mut txn, "live").await.expect("create failed");
+        let to_tombstone =
+            root_dir.create_child_file(&mut txn, "tomb").await.expect("create failed");
+        txn.commit().await.expect("commit failed");
+        let live_id = live_file.object_id();
+        let tomb_id = to_tombstone.object_id();
+
+        // Unlink and purge `tomb` through the public graveyard path so its `ObjectValue::None`
+        // tombstone lands alongside `live` in the sealed layer.
+        {
+            let mut context = root_dir
+                .acquire_context_for_replace(None, "tomb", true, &[])
+                .await
+                .expect("acquire_context_for_replace failed");
+            replace_child(&mut context.transaction, None, (&root_dir, "tomb"))
+                .await
+                .expect("replace_child failed");
+            context.transaction.commit().await.expect("unlink commit failed");
+        }
+        store.tombstone_object(tomb_id, Options::default(), None).await.expect("tombstone failed");
+
+        // Wrap the layer with `FixedExistenceLayer(MaybeExists)` as a deterministic proxy for
+        // stacked or pre-existing high-FP bloom filters causing 32 consecutive false positives.
+        store.tree().seal();
+        let orig_layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
+            store.tree().immutable_layer_set().layers.iter().map(|l| (**l).clone()).collect();
+        assert_eq!(orig_layers.len(), 1);
+        let wrapped =
+            Arc::new(FixedExistenceLayer::new(orig_layers[0].clone(), Existence::MaybeExists));
+        store.tree().set_layers(vec![wrapped.clone() as Arc<dyn Layer<ObjectKey, ObjectValue>>]);
+
+        // Deterministic proxy for a random low-32-bit candidate colliding with an existing live or
+        // tombstoned object ID (~2 / 2^32 chance via `create_object`): both must be reported in use.
+        let layer_set = store.tree().layer_set();
+        assert!(ObjectStore::object_id_exists_exact(&layer_set, live_id).await.unwrap());
+        assert!(ObjectStore::object_id_exists_exact(&layer_set, tomb_id).await.unwrap());
+        drop(layer_set);
+
+        let probes_before = wrapped.key_exists_calls.load(Ordering::Relaxed);
+        let seeks_before = wrapped.seek_calls.load(Ordering::Relaxed);
+        let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let created = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+            .await
+            .expect("create_object failed");
+        assert_ne!(created.object_id(), INVALID_OBJECT_ID);
+        assert!(created.object_id() <= u32::MAX as u64);
+        assert!(
+            wrapped.key_exists_calls.load(Ordering::Relaxed) - probes_before
+                >= MAX_FAST_LOW_32_BIT_ID_ATTEMPTS + 1
+        );
+        assert!(
+            wrapped.seek_calls.load(Ordering::Relaxed) > seeks_before,
+            "expected fallback exact seek after fast probes hit MaybeExists"
+        );
+        drop(txn);
+
+        // Two-layer check through `create_object`: after 32 fast probes hit `MaybeExists` on the
+        // second layer, the exact fallback must skip seeking the healthy `Missing` layer.
+        let missing_layer =
+            Arc::new(FixedExistenceLayer::new(orig_layers[0].clone(), Existence::Missing));
+        let maybe_layer =
+            Arc::new(FixedExistenceLayer::new(orig_layers[0].clone(), Existence::MaybeExists));
+        store.tree().set_layers(vec![
+            missing_layer.clone() as Arc<dyn Layer<ObjectKey, ObjectValue>>,
+            maybe_layer.clone() as Arc<dyn Layer<ObjectKey, ObjectValue>>,
+        ]);
+        let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
+        ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+            .await
+            .expect("create_object two-layer failed");
+        assert_eq!(missing_layer.seek_calls.load(Ordering::Relaxed), 0);
+        assert!(maybe_layer.seek_calls.load(Ordering::Relaxed) >= 1);
+        drop(txn);
+
+        store.tree().set_layers(orig_layers);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_low_32_bit_object_id_exhaustion_returns_no_space() {
+        // Unreachable under realistic storage sizes (~4B objects); retained solely to verify the
+        // bounded probe safeguard fails with `NoSpace` instead of hanging indefinitely.
+        let fs = test_filesystem().await;
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "low32_full",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .expect("new_volume failed");
+        store.flush().await.expect("flush failed");
+        let orig_layers = store.tree().immutable_layer_set().layers;
+        assert_eq!(orig_layers.len(), 1);
+        let persistent_layer: Arc<dyn Layer<ObjectKey, ObjectValue>> = (*orig_layers[0]).clone();
+        drop(orig_layers);
+
+        let wrapped =
+            Arc::new(FixedExistenceLayer::new(persistent_layer.clone(), Existence::Exists));
+        store.tree().set_layers(vec![wrapped.clone() as Arc<dyn Layer<ObjectKey, ObjectValue>>]);
+
+        let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let err = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+            .await
+            .err()
+            .expect("expected exhaustion error instead of hanging");
+        assert!(FxfsError::NoSpace.matches(&err), "expected NoSpace, got {err:?}");
+        assert_eq!(
+            wrapped.key_exists_calls.load(Ordering::Relaxed),
+            MAX_FAST_LOW_32_BIT_ID_ATTEMPTS + MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS
+        );
+        drop(txn);
+
+        store.tree().set_layers(vec![persistent_layer]);
         fs.close().await.expect("close failed");
     }
 }

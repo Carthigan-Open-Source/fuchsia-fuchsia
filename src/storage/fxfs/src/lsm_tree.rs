@@ -740,10 +740,15 @@ impl<K: Key + LayerKey + OrdLowerBound, V: Value> LayerSet<K, V> {
 
     /// See `Layer::key_exists`.
     pub async fn key_exists(&self, key: &K) -> Result<Existence, Error> {
-        for l in &self.layers {
+        // Probe in-memory and bloom-filtered layers first so we can reject candidates in RAM
+        // before paying for disk seeks on persistent layers without bloom filters.
+        let is_fast = |l: &&LockedLayer<K, V>| l.handle().is_none() || l.has_bloom_filter();
+        let layers =
+            self.layers.iter().filter(is_fast).chain(self.layers.iter().filter(|l| !is_fast(l)));
+        for l in layers {
             match l.key_exists(key).await? {
                 e @ (Existence::Exists | Existence::MaybeExists) => return Ok(e),
-                _ => {}
+                Existence::Missing => {}
             }
         }
         Ok(Existence::Missing)
@@ -780,7 +785,7 @@ mod tests {
         Value,
     };
     use crate::lsm_tree::{Query, layers_from_handles};
-    use crate::object_handle::ObjectHandle;
+    use crate::object_handle::{LayerObject, ObjectHandle};
     use crate::serialized_types::{LATEST_VERSION, Version};
     use crate::testing::fake_object::{FakeObject, FakeObjectHandle};
     use crate::testing::writer::Writer;
@@ -1709,6 +1714,8 @@ mod tests {
 
     struct MockLayer {
         exists_result: Existence,
+        handle: Option<FakeObjectHandle>,
+        has_bloom_filter: bool,
         drop_event: Mutex<Option<Arc<DropEvent>>>,
         cleared: std::sync::atomic::AtomicBool,
     }
@@ -1717,14 +1724,30 @@ mod tests {
         fn new(exists_result: Existence) -> Self {
             Self {
                 exists_result,
+                handle: None,
+                has_bloom_filter: false,
                 drop_event: Mutex::new(Some(Arc::new(DropEvent::new()))),
                 cleared: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        fn persistent(mut self, has_bloom_filter: bool) -> Self {
+            self.handle = Some(FakeObjectHandle::new(Arc::new(FakeObject::new())));
+            self.has_bloom_filter = has_bloom_filter;
+            self
         }
     }
 
     #[async_trait]
     impl<K: Key, V: Value> Layer<K, V> for MockLayer {
+        fn handle(&self) -> Option<&dyn LayerObject> {
+            self.handle.as_ref().map(|h| h as &dyn LayerObject)
+        }
+
+        fn has_bloom_filter(&self) -> bool {
+            self.has_bloom_filter
+        }
+
         async fn seek(
             &self,
             _bound: std::ops::Bound<&K>,
@@ -1825,6 +1848,29 @@ mod tests {
                 Arc::new(MockLayer::new(Existence::Exists)) as Arc<dyn Layer<TestKey, u64>>
             ),
         );
+        assert_eq!(
+            layer_set.key_exists(&TestKey(0..1)).await.expect("key_exists failed"),
+            Existence::Exists
+        );
+
+        // Persistent layers without bloom filters are probed after bloom-filtered layers.
+        let mut layer_set = tree.empty_layer_set();
+        layer_set
+            .layers
+            .push(LockedLayer::from(Arc::new(MockLayer::new(Existence::Exists).persistent(false))
+                as Arc<dyn Layer<TestKey, u64>>));
+        layer_set.layers.push(LockedLayer::from(Arc::new(
+            MockLayer::new(Existence::MaybeExists).persistent(true),
+        ) as Arc<dyn Layer<TestKey, u64>>));
+        assert_eq!(
+            layer_set.key_exists(&TestKey(0..1)).await.expect("key_exists failed"),
+            Existence::MaybeExists
+        );
+
+        // When all fast layers report Missing, the bloom-filter-less persistent layer is probed.
+        layer_set.layers[1] =
+            LockedLayer::from(Arc::new(MockLayer::new(Existence::Missing).persistent(true))
+                as Arc<dyn Layer<TestKey, u64>>);
         assert_eq!(
             layer_set.key_exists(&TestKey(0..1)).await.expect("key_exists failed"),
             Existence::Exists
