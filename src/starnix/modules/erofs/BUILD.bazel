@@ -56,7 +56,6 @@ rustc_test(
         "exclude_toolchain_tags=hwasan",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:futures",

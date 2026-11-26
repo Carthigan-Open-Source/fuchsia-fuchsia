@@ -132,7 +132,7 @@ enum FileBacking {
     Device(Transform),
 
     // Extents map to logical byte offsets within the parent file registered under this key in
-    // `Files::parent`.
+    // `Files::parent_files`.
     ParentKey(u64),
 }
 
@@ -953,31 +953,15 @@ impl<R> FilesState<R> {
     }
 }
 
-enum ParentFiles<S: ?Sized, D: DeliveryHandler> {
-    // Single-parent child session where `Mappings` commands implicitly target `parent_key`.
-    Single { files: Arc<Files<S, D>>, parent_key: u64 },
-
-    // Multi-parent child session where each `ChildMappings` command supplies its own `parent_key`.
-    Multi(Arc<Files<S, D>>),
-}
-
-impl<S: ?Sized, D: DeliveryHandler> ParentFiles<S, D> {
-    fn files(&self) -> &Arc<Files<S, D>> {
-        match self {
-            Self::Single { files, .. } | Self::Multi(files) => files,
-        }
-    }
-}
-
 /// A thread-safe registry of active [`File`] instances indexed by their Zircon pager port key.
 pub struct Files<S: ?Sized, D: DeliveryHandler> {
     service: Arc<S>,
     delivery_handler: Arc<D>,
     port: zx::Port,
 
-    // When `Some`, this registry belongs to a child mapper session whose [`File`] entries resolve
-    // their `parent_key` dynamically against the backing parent `Files` registry.
-    parent: Option<ParentFiles<S, D>>,
+    // When `Some(parent_files)`, this registry belongs to a child mapper session whose [`File`]
+    // entries resolve their `parent_key` dynamically against `parent_files`.
+    parent_files: Option<Arc<Files<S, D>>>,
 
     // Weak references to child file registries backed by `self`, notified when parent keys load
     // or are removed.
@@ -1008,7 +992,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             service,
             delivery_handler,
             port,
-            parent: None,
+            parent_files: None,
             children: Mutex::new(Vec::new()),
             state: Mutex::new(FilesState {
                 map: HashMap::new(),
@@ -1020,34 +1004,15 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         }
     }
 
-    /// Creates a multi-parent child file registry sharing `parent_files`'s delivery handler and
-    /// resolving each child file's `parent_key` against `parent_files`.
+    /// Creates a child file registry sharing `parent_files`'s delivery handler and resolving each
+    /// child file's `parent_key` against `parent_files`.
     pub fn new_child(service: Arc<S>, port: zx::Port, parent_files: Arc<Files<S, D>>) -> Arc<Self> {
-        Self::new_child_internal(service, port, ParentFiles::Multi(parent_files))
-    }
-
-    /// Creates a child file registry bound to a single `parent_key` in `parent_files`.
-    pub fn new_child_with_default_parent(
-        service: Arc<S>,
-        port: zx::Port,
-        parent_files: Arc<Files<S, D>>,
-        parent_key: u64,
-    ) -> Arc<Self> {
-        Self::new_child_internal(
-            service,
-            port,
-            ParentFiles::Single { files: parent_files, parent_key },
-        )
-    }
-
-    fn new_child_internal(service: Arc<S>, port: zx::Port, parent: ParentFiles<S, D>) -> Arc<Self> {
-        let parent_files = parent.files().clone();
         assert!(!parent_files.has_parent(), "nested child file registries are not supported");
         let child = Arc::new(Self {
             service,
             delivery_handler: parent_files.delivery_handler().clone(),
             port,
-            parent: Some(parent),
+            parent_files: Some(parent_files.clone()),
             children: Mutex::new(Vec::new()),
             state: Mutex::new(FilesState {
                 map: HashMap::new(),
@@ -1103,7 +1068,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     /// Returns `true` if this registry belongs to a child session whose files map logical byte
     /// ranges within parent files.
     pub fn has_parent(&self) -> bool {
-        self.parent.is_some()
+        self.parent_files.is_some()
     }
 
     /// Spawns a background thread with `name` to service pager requests for `self`.
@@ -1124,14 +1089,14 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     // Dispatches a `D::Request` to either `file.read_child_range` (for child sessions) or
     // `file.read_range_with_recording` (for root sessions).
     fn dispatch_page_request(&self, key: u64, file: &Arc<File>, req: D::Request) {
-        if let Some(parent) = &self.parent {
+        if let Some(parent_files) = &self.parent_files {
             let parent_key = file.parent_key().expect("child file must have parent_key");
 
             // `insert_child_with_slot_guard` waits for `parent_key` to load before transitioning
             // `key` to `Loaded`, and parent overwrites keep `old_file` in `Loaded` while new
             // metadata loads, so `get_file(parent_key)` is `None` only if `parent_key` has already
             // been closed.
-            let Some(parent_file) = parent.files().get_file(parent_key) else {
+            let Some(parent_file) = parent_files.get_file(parent_key) else {
                 return;
             };
             let _ = file.read_child_range(
@@ -1352,7 +1317,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         self.finish_insert(key, file, reqs, waiters);
     }
 
-    // Inserts a child file into `self` once its `parent_key` is loaded in `self.parent`.
+    // Inserts a child file into `self` once its `parent_key` is loaded in `self.parent_files`.
     //
     // Root `Mappings` are sent by Fxfs on a separate FIFO and read `BlobMetadata` asynchronously,
     // so `ChildMappings` can arrive before `parent_key` finishes loading in `parent_files`. When
@@ -1365,7 +1330,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         file: Arc<File>,
         slot_guard: Option<Arc<SlotGuard<RawMappingCommand>>>,
     ) {
-        let parent_files = self.parent.as_ref().expect("child session must have parent").files();
+        let parent_files = self.parent_files.as_ref().expect("child session must have parent");
         let parent_key = file.parent_key().expect("child file must have parent_key");
         let stale_pending = {
             let parent_state = parent_files.state.lock();
@@ -1448,7 +1413,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         };
         if let Some(removed) = removed {
             drop(removed);
-            if self.parent.is_none() {
+            if self.parent_files.is_none() {
                 self.delivery_handler.unregister_file(key);
                 self.for_each_child(|child| child.on_parent_removed(key));
             }
@@ -1603,7 +1568,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             drop(removed);
             drop(slot_guard);
         }
-        if self.parent.is_none() {
+        if self.parent_files.is_none() {
             self.delivery_handler.unregister_file(key);
             self.for_each_child(|child| child.on_parent_removed(key));
         }
@@ -1633,8 +1598,8 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
 
 impl<S: ?Sized, D: DeliveryHandler> Drop for Files<S, D> {
     fn drop(&mut self) {
-        if let Some(parent) = &self.parent {
-            parent.files().children.lock().retain(|w| w.strong_count() > 0);
+        if let Some(parent_files) = &self.parent_files {
+            parent_files.children.lock().retain(|w| w.strong_count() > 0);
         }
     }
 }
@@ -1833,8 +1798,8 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             extent_count,
             encrypted,
         } => {
-            if matches!(files.parent, Some(ParentFiles::Multi(_))) {
-                bail!("Mappings command is not valid on multi-parent child sessions");
+            if files.has_parent() {
+                bail!("Root Mappings command is not valid on child sessions");
             }
             if encrypted && metadata_count > 0 {
                 bail!("Encrypted files cannot have blob metadata");
@@ -1865,16 +1830,6 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
             let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset)
                 .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
-
-            if let Some(ParentFiles::Single { parent_key, .. }) = files.parent {
-                if encrypted || metadata_count > 0 {
-                    bail!("Child session files cannot have encryption or blob metadata");
-                }
-                let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-                let file = Arc::new(File::new_child(data_extents, stored_size, parent_key));
-                files.insert_child_with_slot_guard(key, file, Some(slot_guard));
-                return Ok(());
-            }
 
             if encrypted {
                 let key_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
@@ -1940,8 +1895,8 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             Ok(())
         }
         MappingCommand::ChildMappings { key, parent_key, offset, stored_size, extent_count } => {
-            if !matches!(files.parent, Some(ParentFiles::Multi(_))) {
-                bail!("ChildMappings command is only valid on multi-parent child sessions");
+            if files.parent_files.is_none() {
+                bail!("ChildMappings command is only valid on child sessions");
             }
             let payload_len = extent_count
                 .checked_mul(std::mem::size_of::<u64>() as u32)
@@ -6405,19 +6360,9 @@ mod tests {
         assert!(!child_files.is_loading(late_child_3));
         assert!(child_files.state.lock().pending_children.is_empty());
 
-        // 4. Reject `ChildMappings` on root and single-parent child sessions, and `Mappings` on
-        // multi-parent child sessions.
-        let single_parent_child = Files::new_child_with_default_parent(
-            service.clone(),
-            zx::Port::create(),
-            parent_files.clone(),
-            parent_key,
-        );
+        // 4. Reject `ChildMappings` on root sessions and `Mappings` on child sessions.
         let _ = parent_fifo.push_child_mapping(190, parent_key, 0, BLOCK_SIZE).await;
         assert!(parent_fifo.try_process_next(&parent_files).is_err());
-
-        let _ = child_fifo.push_child_mapping(191, parent_key, 0, BLOCK_SIZE).await;
-        assert!(child_fifo.try_process_next(&single_parent_child).is_err());
 
         let _ = child_fifo.push_mapping(192, 0, 1, BLOCK_SIZE).await;
         assert!(child_fifo.try_process_next(&child_files).is_err());

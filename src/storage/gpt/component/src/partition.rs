@@ -134,14 +134,7 @@ impl Interface for PartitionBackend {
                         ..Default::default()
                     },
                 )
-                .await
-                .context("FIDL error calling OpenChildSession on mapper session")?
-                .map_err(|status| {
-                    anyhow::anyhow!(
-                        "OpenChildSession failed: {:?}",
-                        zx::Status::err_from_raw(status)
-                    )
-                })?;
+                .context("FIDL error calling OpenChildSession on mapper session")?;
             Ok(())
         })
     }

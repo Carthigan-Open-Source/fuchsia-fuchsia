@@ -3,58 +3,23 @@
 // found in the LICENSE file.
 
 use crate::{ErofsError, ErofsFilesystem, FileNode, InodeDataLayout};
-use fidl_fuchsia_storage_block as fblock;
+use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_sync::Mutex;
-use mapping::{
-    DeviceExtent, Extent, Extents, MAPPING_VMO_SIZE, MappingCommand, PENDING_COMMANDS_CAPACITY,
-    RawMappingCommand,
-};
 use std::collections::HashMap;
-use vmo_fifo::{Alignment, SyncSender};
 
-/// Manages a driver-backed `MapperSession` for an EROFS volume.
+/// Manages a `fuchsia.storage.mapping/FileSession` for an EROFS volume.
 pub struct VolumeMapper {
-    session: fblock::MapperSessionSynchronousProxy,
-    sender: Mutex<SyncSender<RawMappingCommand>>,
+    session: fmapping::FileSessionSynchronousProxy,
     vmos_by_nid: Mutex<HashMap<u64, zx::Vmo>>,
+
+    // Byte offset of the start of the EROFS image within the backing file.
     file_offset: u64,
 }
 
 impl VolumeMapper {
-    /// Creates a new `VolumeMapper` over an established `MapperSession` and its `mapping_vmo`.
-    pub fn new(
-        session: fblock::MapperSessionSynchronousProxy,
-        mapping_vmo: zx::Vmo,
-        file_offset: u64,
-    ) -> Result<Self, zx::Status> {
-        let sender = SyncSender::<RawMappingCommand>::new(
-            mapping_vmo,
-            Alignment::SIZE_8B,
-            PENDING_COMMANDS_CAPACITY,
-        )?;
-        Ok(Self {
-            session,
-            sender: Mutex::new(sender),
-            vmos_by_nid: Mutex::new(HashMap::new()),
-            file_offset,
-        })
-    }
-
-    /// Allocates a `mapping_vmo`, invokes `open_fn` to bind the server end of a `MapperSession`,
-    /// and returns the initialized `VolumeMapper`.
-    pub fn open_with_session(
-        file_offset: u64,
-        open_fn: impl FnOnce(
-            zx::Vmo,
-            fidl::endpoints::ServerEnd<fblock::MapperSessionMarker>,
-        ) -> Result<(), zx::Status>,
-    ) -> Result<Self, zx::Status> {
-        let mapping_vmo = zx::Vmo::create(MAPPING_VMO_SIZE)?;
-        let mapping_vmo_dup = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let (session_client, session_server) =
-            fidl::endpoints::create_endpoints::<fblock::MapperSessionMarker>();
-        open_fn(mapping_vmo_dup, session_server)?;
-        Self::new(session_client.into_sync_proxy(), mapping_vmo, file_offset)
+    /// Creates a new `VolumeMapper` over an established `FileSession`.
+    pub fn new(session: fmapping::FileSessionSynchronousProxy, file_offset: u64) -> Self {
+        Self { session, vmos_by_nid: Mutex::new(HashMap::new()), file_offset }
     }
 
     /// Returns a read-only VMO handle for `node`.
@@ -80,7 +45,7 @@ impl VolumeMapper {
         };
         let mut vmos = self.vmos_by_nid.lock();
         if let Some(existing) = vmos.get(&nid) {
-            self.close_file(key);
+            let _ = self.session.close_vmo(key);
             return existing.duplicate_handle(zx::Rights::SAME_RIGHTS);
         }
         let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
@@ -102,34 +67,41 @@ impl VolumeMapper {
             return Ok((vmo, None));
         }
 
+        let backing_offset = |rel_offset: u64| {
+            self.file_offset.checked_add(rel_offset).ok_or(zx::Status::IO_DATA_INTEGRITY)
+        };
+
         let extents = match node.data_layout() {
             InodeDataLayout::FlatPlain => {
-                let offset = node
+                let rel_offset = node
                     .blkaddr_offset(block_size, 0)
                     .map_err(|e| ErofsError::from(e).to_status())?;
-                let aligned_size = size.next_multiple_of(block_size);
-                vec![Extent::new(0..aligned_size, DeviceExtent::Block(self.file_offset + offset))]
+                let length = size
+                    .checked_next_multiple_of(block_size)
+                    .ok_or(zx::Status::IO_DATA_INTEGRITY)?;
+                vec![fmapping::FileExtent::Block(fmapping::BlockExtent {
+                    offset: backing_offset(rel_offset)?,
+                    length,
+                })]
             }
             InodeDataLayout::FlatInline => {
                 let full_blocks_len = (size / block_size) * block_size;
                 let tail_len = size - full_blocks_len;
                 let mut extents = Vec::with_capacity(2);
                 if full_blocks_len > 0 {
-                    let offset = node
+                    let rel_offset = node
                         .blkaddr_offset(block_size, 0)
                         .map_err(|e| ErofsError::from(e).to_status())?;
-                    extents.push(Extent::new(
-                        0..full_blocks_len,
-                        DeviceExtent::Block(self.file_offset + offset),
-                    ));
+                    extents.push(fmapping::FileExtent::Block(fmapping::BlockExtent {
+                        offset: backing_offset(rel_offset)?,
+                        length: full_blocks_len,
+                    }));
                 }
                 if tail_len > 0 {
-                    let inline_offset =
+                    let inline_rel =
                         node.metadata_end_offset().map_err(|e| ErofsError::from(e).to_status())?;
-                    extents.push(Extent::new(
-                        full_blocks_len..(full_blocks_len + block_size),
-                        DeviceExtent::InlineTail(self.file_offset + inline_offset),
-                    ));
+                    extents
+                        .push(fmapping::FileExtent::InlineTailOffset(backing_offset(inline_rel)?));
                 }
                 extents
             }
@@ -143,54 +115,24 @@ impl VolumeMapper {
             }
         };
 
-        let encoded_extents = Extents::try_new(&extents, self.file_offset).map_err(|error| {
-            log::error!(error:?; "Failed to build Extents for EROFS nid {}", node.nid());
-            zx::Status::IO_DATA_INTEGRITY
-        })?;
-        let extent_count = encoded_extents.len() as u32;
-        let allocation_size = extent_count as usize * 8;
-
         let (key, vmo) = self
             .session
-            .create_vmo(size, fblock::CreateVmoOptions::empty(), zx::MonotonicInstant::INFINITE)
+            .create_vmo(size, &extents, zx::MonotonicInstant::INFINITE)
             .map_err(|_| zx::Status::PEER_CLOSED)
-            .and_then(|r| r.map_err(zx::Status::err_from_raw))?;
+            .and_then(|r| {
+                r.map_err(|raw| match zx::Status::err_from_raw(raw) {
+                    zx::Status::INVALID_ARGS => zx::Status::IO_DATA_INTEGRITY,
+                    status => status,
+                })
+            })?;
 
-        let commit_res = (|| -> Result<zx::Vmo, zx::Status> {
-            let mut sender = self.sender.lock();
-            let mut payload = sender.reserve_payload(allocation_size)?;
-            for (mut chunk, val) in
-                payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-            {
-                chunk.copy_from_slice(&val.to_le_bytes());
-            }
-            let cmd = MappingCommand::Mappings {
-                key,
-                offset: payload.offset(),
-                stored_size: size,
-                device_offset: self.file_offset,
-                metadata_count: 0,
-                extent_count,
-                encrypted: false,
-            };
-            payload.commit(cmd.into())?;
-            drop(sender);
-            vmo.replace_handle(read_only_rights)
-        })();
-
-        match commit_res {
+        match vmo.replace_handle(read_only_rights) {
             Ok(vmo) => Ok((vmo, Some(key))),
             Err(status) => {
-                self.close_file(key);
+                let _ = self.session.close_vmo(key);
                 Err(status)
             }
         }
-    }
-
-    /// Closes a previously mapped file key in both the block driver and `BlobPagerAndVerifier`.
-    pub fn close_file(&self, key: u64) {
-        let _ = self.sender.lock().push(MappingCommand::CloseBlob { key }.into());
-        let _ = self.session.close_vmo(key);
     }
 }
 
@@ -216,7 +158,7 @@ mod tests {
             block_size_bits: 12,
             sb_ext_slots: 0,
             root_nid: LEU16::new(0),
-            inode_count: LEU64::new(5),
+            inode_count: LEU64::new(7),
             epoch: LEU64::new(0),
             fixed_nsec: LEU32::new(0),
             blocks: LEU32::new(num_blocks as u32),
@@ -313,6 +255,41 @@ mod tests {
         };
         image[5376..5376 + 32].copy_from_slice(empty_inode.as_bytes());
 
+        // nid 42 (offset 4096 + 42 * 32 = 5440): Extended FlatPlain file with `size == u64::MAX`,
+        // overflowing `checked_next_multiple_of(block_size)`.
+        let overflow_inode = format::InodeExtended {
+            format: LEU16::new(1 | ((InodeDataLayout::FlatPlain as u16) << 1)),
+            xattr_icount: LEU16::new(0),
+            mode: LEU16::new(0o100644),
+            reserved_1: [0; 2],
+            size: LEU64::new(u64::MAX),
+            i_u: 2u32.to_le_bytes(),
+            ino: LEU32::new(6),
+            uid: LEU32::new(0),
+            gid: LEU32::new(0),
+            mtime: LEU64::new(0),
+            mtime_ns: LEU32::new(0),
+            link_count: LEU32::new(1),
+            reserved_2: [0; 16],
+        };
+        image[5440..5440 + 64].copy_from_slice(overflow_inode.as_bytes());
+
+        // nid 44 (offset 4096 + 44 * 32 = 5504): FlatPlain file with out-of-bounds block address.
+        let oob_inode = format::InodeCompact {
+            format: LEU16::new((InodeDataLayout::FlatPlain as u16) << 1),
+            xattr_icount: LEU16::new(0),
+            mode: LEU16::new(0o100644),
+            link_count: LEU16::new(1),
+            size: LEU32::new(4096),
+            reserved_1: [0; 4],
+            i_u: 999u32.to_le_bytes(),
+            ino: LEU32::new(7),
+            uid: LEU16::new(0),
+            gid: LEU16::new(0),
+            reserved_2: [0; 4],
+        };
+        image[5504..5504 + 32].copy_from_slice(oob_inode.as_bytes());
+
         ErofsFilesystem::new(Arc::new(VecReader::new(image))).expect("parse test fs")
     }
 
@@ -320,53 +297,49 @@ mod tests {
     fn test_volume_mapper_extents_and_caching() {
         let fs = make_test_fs();
         let file_offset = 4096u64;
-        let created_vmos = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let backing_end = file_offset + 8 * 4096;
+        let created_vmos =
+            Arc::new(Mutex::new(Vec::<(u64, u64, Vec<fmapping::FileExtent>)>::new()));
         let created_vmos_clone = created_vmos.clone();
 
-        let (receiver_tx, receiver_rx) = std::sync::mpsc::channel();
-        let mapper =
-            VolumeMapper::open_with_session(file_offset, move |mapping_vmo, server_end| {
-                let receiver = vmo_fifo::Receiver::<RawMappingCommand>::new(
-                    mapping_vmo,
-                    PENDING_COMMANDS_CAPACITY,
-                )
-                .expect("create Receiver");
-                receiver_tx.send(receiver).unwrap();
-
-                std::thread::spawn(move || {
-                    let mut executor = fuchsia_async::LocalExecutor::default();
-                    executor.run_singlethreaded(async move {
-                        let mut stream = server_end.into_stream();
-                        let mut next_key = 1u64;
-                        while let Ok(Some(req)) = stream.try_next().await {
-                            match req {
-                                fblock::MapperSessionRequest::CreateVmo {
-                                    size, responder, ..
-                                } => {
-                                    let key = next_key;
-                                    next_key += 1;
-                                    created_vmos_clone.lock().push((key, size));
-                                    let vmo = zx::Vmo::create(size).unwrap();
-                                    let _ = responder.send(Ok((key, vmo)));
-                                }
-                                fblock::MapperSessionRequest::CloseVmo { .. } => {}
-                                fblock::MapperSessionRequest::Close { responder } => {
-                                    let _ = responder.send(Ok(()));
-                                    break;
-                                }
-                                _ => unreachable!(),
+        let (session, server_end) =
+            fidl::endpoints::create_sync_proxy::<fmapping::FileSessionMarker>();
+        std::thread::spawn(move || {
+            let mut executor = fuchsia_async::LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                let mut next_key = 1u64;
+                while let Ok(Some(req)) = stream.try_next().await {
+                    match req {
+                        fmapping::FileSessionRequest::CreateVmo { size, extents, responder } => {
+                            if extents.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    fmapping::FileExtent::Block(fmapping::BlockExtent {
+                                        offset,
+                                        length,
+                                    }) if offset.saturating_add(*length) > backing_end
+                                )
+                            }) {
+                                let _ = responder.send(Err(zx::Status::INVALID_ARGS.into_raw()));
+                                continue;
                             }
+                            let key = next_key;
+                            next_key += 1;
+                            created_vmos_clone.lock().push((key, size, extents));
+                            let vmo = zx::Vmo::create(size).unwrap();
+                            let _ = responder.send(Ok((key, vmo)));
                         }
-                    });
-                });
-                Ok(())
-            })
-            .expect("open_with_session");
+                        fmapping::FileSessionRequest::CloseVmo { .. } => {}
+                        _ => unreachable!(),
+                    }
+                }
+            });
+        });
+        let mapper = VolumeMapper::new(session, file_offset);
 
-        let receiver = receiver_rx.recv().unwrap();
-
-        // 1. Empty file (nid 40): creates 0-byte read-only VMO without any driver RPC, and does
-        // not retain the anonymous VMO in `vmos_by_nid`.
+        // 1. Empty file (nid 40): creates 0-byte read-only VMO without any RPC, and does not retain
+        // the anonymous VMO in `vmos_by_nid`.
         let Node::File(empty_node) = fs.node(40).unwrap() else { panic!() };
         let empty_vmo = mapper.get_or_create_vmo(&fs, &empty_node).unwrap();
         assert_eq!(empty_vmo.get_size().unwrap(), 0);
@@ -381,101 +354,49 @@ mod tests {
         assert_eq!(plain_vmo1.koid().unwrap(), plain_vmo2.koid().unwrap());
         assert!(mapper.vmos_by_nid.lock().contains_key(&1));
         assert!(!plain_vmo1.basic_info().unwrap().rights.contains(zx::Rights::WRITE));
-        assert_eq!(*created_vmos.lock(), vec![(1, 5000)]);
-
-        let msg = receiver.claim().unwrap();
-        let MappingCommand::Mappings {
-            key, offset, stored_size, device_offset, extent_count, ..
-        } = MappingCommand::try_from(*msg).unwrap()
-        else {
-            panic!("expected Mappings command");
-        };
-        assert_eq!(key, 1);
-        assert_eq!(stored_size, 5000);
-        assert_eq!(device_offset, file_offset);
-        let slice = msg.payload_slice(offset, extent_count * 8);
-        let mut words = vec![0u64; extent_count as usize];
-        for (i, word) in words.iter_mut().enumerate() {
-            let mut bytes = [0u8; 8];
-            slice.subslice(i * 8..(i + 1) * 8).copy_to_slice(&mut bytes);
-            *word = u64::from_le_bytes(bytes);
-        }
-        let decoded = Extents::from_encoded(words, device_offset).unwrap();
-        assert_eq!(
-            decoded,
-            Extents::try_new(
-                &[Extent::new(0..8192, DeviceExtent::Block(file_offset + 2 * 4096))],
-                device_offset
-            )
-            .unwrap()
-        );
-        msg.pop().unwrap();
 
         // 3. FlatInline tail-only file (nid 2, 500 bytes at inline offset 4160 + 32 = 4192):
         let Node::File(inline_node) = fs.node(2).unwrap() else { panic!() };
         let _inline_vmo = mapper.get_or_create_vmo(&fs, &inline_node).unwrap();
-        assert_eq!(*created_vmos.lock(), vec![(1, 5000), (2, 500)]);
-
-        let msg = receiver.claim().unwrap();
-        let MappingCommand::Mappings {
-            key, offset, stored_size, device_offset, extent_count, ..
-        } = MappingCommand::try_from(*msg).unwrap()
-        else {
-            panic!("expected Mappings command");
-        };
-        assert_eq!(key, 2);
-        assert_eq!(stored_size, 500);
-        let slice = msg.payload_slice(offset, extent_count * 8);
-        let mut words = vec![0u64; extent_count as usize];
-        for (i, word) in words.iter_mut().enumerate() {
-            let mut bytes = [0u8; 8];
-            slice.subslice(i * 8..(i + 1) * 8).copy_to_slice(&mut bytes);
-            *word = u64::from_le_bytes(bytes);
-        }
-        let decoded = Extents::from_encoded(words, device_offset).unwrap();
-        assert_eq!(
-            decoded,
-            Extents::try_new(
-                &[Extent::new(0..4096, DeviceExtent::InlineTail(file_offset + 4192))],
-                device_offset
-            )
-            .unwrap()
-        );
-        msg.pop().unwrap();
 
         // 4. FlatInline multi-extent file (nid 20, 4396 bytes: block 4 + inline offset 4768):
         let Node::File(multi_node) = fs.node(20).unwrap() else { panic!() };
         let _multi_vmo = mapper.get_or_create_vmo(&fs, &multi_node).unwrap();
-        assert_eq!(*created_vmos.lock(), vec![(1, 5000), (2, 500), (3, 4396)]);
 
-        let msg = receiver.claim().unwrap();
-        let MappingCommand::Mappings {
-            key, offset, stored_size, device_offset, extent_count, ..
-        } = MappingCommand::try_from(*msg).unwrap()
-        else {
-            panic!("expected Mappings command");
-        };
-        assert_eq!(key, 3);
-        assert_eq!(stored_size, 4396);
-        let slice = msg.payload_slice(offset, extent_count * 8);
-        let mut words = vec![0u64; extent_count as usize];
-        for (i, word) in words.iter_mut().enumerate() {
-            let mut bytes = [0u8; 8];
-            slice.subslice(i * 8..(i + 1) * 8).copy_to_slice(&mut bytes);
-            *word = u64::from_le_bytes(bytes);
+        // 5. Corrupt sizes / out-of-bounds extents (`CreateVmo` returning `INVALID_ARGS`) map to
+        // `IO_DATA_INTEGRITY`.
+        for bad_nid in [42, 44] {
+            let Node::File(bad_node) = fs.node(bad_nid).unwrap() else { panic!() };
+            assert_eq!(
+                mapper.get_or_create_vmo(&fs, &bad_node).unwrap_err(),
+                zx::Status::IO_DATA_INTEGRITY
+            );
         }
-        let decoded = Extents::from_encoded(words, device_offset).unwrap();
+
         assert_eq!(
-            decoded,
-            Extents::try_new(
-                &[
-                    Extent::new(0..4096, DeviceExtent::Block(file_offset + 4 * 4096)),
-                    Extent::new(4096..8192, DeviceExtent::InlineTail(file_offset + 4768)),
-                ],
-                device_offset
-            )
-            .unwrap()
+            *created_vmos.lock(),
+            vec![
+                (
+                    1,
+                    5000,
+                    vec![fmapping::FileExtent::Block(fmapping::BlockExtent {
+                        offset: file_offset + 2 * 4096,
+                        length: 8192,
+                    })],
+                ),
+                (2, 500, vec![fmapping::FileExtent::InlineTailOffset(file_offset + 4192)]),
+                (
+                    3,
+                    4396,
+                    vec![
+                        fmapping::FileExtent::Block(fmapping::BlockExtent {
+                            offset: file_offset + 4 * 4096,
+                            length: 4096,
+                        }),
+                        fmapping::FileExtent::InlineTailOffset(file_offset + 4768),
+                    ],
+                ),
+            ]
         );
-        msg.pop().unwrap();
     }
 }

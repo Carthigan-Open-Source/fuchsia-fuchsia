@@ -356,7 +356,7 @@ impl MapperVmoThread {
     fn spawn<D: DeliveryHandler>(
         mapping_vmo: &zx::Vmo,
         files: Arc<Files<dyn BlockService, D>>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, zx::Status> {
         let mapping_vmo_dup = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
         let thread_vmo = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
         let files_for_vmo = files.clone();
@@ -422,188 +422,247 @@ enum SessionPager {
     Child,
 }
 
-fn run_mapper_session_loop<D: DeliveryHandler>(
+struct PreparedMapperSession {
+    run: Box<
+        dyn FnOnce(ServerEnd<fblock::MapperSessionMarker>) -> BoxFuture<'static, Result<(), Error>>
+            + Send,
+    >,
+}
+
+impl PreparedMapperSession {
+    fn new<D: DeliveryHandler>(
+        handler: Arc<dyn MapperHandler>,
+        service: Arc<dyn BlockService>,
+        mapping_vmo: zx::Vmo,
+        files: Arc<Files<dyn BlockService, D>>,
+        session_pager: SessionPager,
+        pager_thread_name: &'static str,
+    ) -> Result<Self, zx::Status> {
+        let mapper_vmo_thread = MapperVmoThread::spawn(&mapping_vmo, files.clone())?;
+        let pager_thread = files.spawn_pager_thread(pager_thread_name);
+        Ok(Self {
+            run: Box::new(move |session| {
+                async move {
+                    let _pager_thread = pager_thread;
+                    let _mapper_vmo_thread = mapper_vmo_thread;
+                    run_mapper_session_loop(handler, service, session, files, session_pager).await
+                }
+                .boxed()
+            }),
+        })
+    }
+
+    fn run(
+        self,
+        session: ServerEnd<fblock::MapperSessionMarker>,
+    ) -> BoxFuture<'static, Result<(), Error>> {
+        (self.run)(session)
+    }
+}
+
+async fn run_mapper_session_loop<D: DeliveryHandler>(
     handler: Arc<dyn MapperHandler>,
     service: Arc<dyn BlockService>,
     session: ServerEnd<fblock::MapperSessionMarker>,
-    mapping_vmo: zx::Vmo,
     files: Arc<Files<dyn BlockService, D>>,
     session_pager: SessionPager,
-    pager_thread_name: &'static str,
-) -> BoxFuture<'static, Result<(), Error>> {
-    let pager_thread = files.spawn_pager_thread(pager_thread_name);
-    async move {
-        let _pager_thread = pager_thread;
-        let _mapper_vmo_thread = MapperVmoThread::spawn(&mapping_vmo, files.clone())?;
-
-        let scope = fasync::Scope::new();
-        let mut active_recording: Option<(fblock::RecordingControlHandle, fasync::JoinHandle<()>)> =
-            None;
-        let mut stream = session.into_stream();
-        while let Some(request) = stream.try_next().await? {
-            match request {
-                fblock::MapperSessionRequest::CreateVmo { size, options, responder } => {
-                    let res = match &session_pager {
-                        SessionPager::Direct(direct_pager) => {
-                            direct_pager.create_vmo(size, options)
-                        }
-                        SessionPager::Verifier(_) | SessionPager::Child => {
-                            Err(zx::Status::NOT_SUPPORTED)
-                        }
-                    };
-                    responder.send(res.map_err(zx::Status::into_raw))?;
-                }
-                fblock::MapperSessionRequest::CloseVmo { key, .. } => {
-                    if let SessionPager::Direct(direct_pager) = &session_pager {
-                        direct_pager.inner.lock().vmos.remove(&key);
+) -> Result<(), Error> {
+    let scope = fasync::Scope::new();
+    let mut active_recording: Option<(fblock::RecordingControlHandle, fasync::JoinHandle<()>)> =
+        None;
+    let mut stream = session.into_stream();
+    while let Some(request) = stream.try_next().await? {
+        match request {
+            fblock::MapperSessionRequest::CreateVmo { size, options, responder } => {
+                let res = match &session_pager {
+                    SessionPager::Direct(direct_pager) => direct_pager.create_vmo(size, options),
+                    SessionPager::Verifier(_) | SessionPager::Child => {
+                        Err(zx::Status::NOT_SUPPORTED)
                     }
+                };
+                responder.send(res.map_err(zx::Status::into_raw))?;
+            }
+            fblock::MapperSessionRequest::CloseVmo { key, .. } => {
+                if let SessionPager::Direct(direct_pager) = &session_pager {
+                    direct_pager.inner.lock().vmos.remove(&key);
                 }
-                fblock::MapperSessionRequest::OpenChildSession {
-                    session,
-                    mapping_vmo,
-                    options,
-                    responder,
-                } => {
-                    if matches!(session_pager, SessionPager::Child) {
-                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
-                        continue;
-                    }
-                    match (options.parent_key, options.port, options.delivery_queue) {
-                        // Shared-verifier child session (single-parent bound to `parent_key` when
-                        // `Some`, or multi-parent resolving each file's `parent_key` from
-                        // `ChildMappings` commands when `None`).
-                        (parent_key, Some(child_port), None) => {
-                            let SessionPager::Verifier(parent_files) = &session_pager else {
-                                responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
-                                continue;
-                            };
-                            let child_files = if let Some(parent_key) = parent_key {
-                                if let Err(error) = parent_files.wait_for_file(parent_key).await {
-                                    log::warn!(
-                                        error:?;
-                                        "Failed to load parent file for key {parent_key}"
-                                    );
-                                    responder.send(Err(zx::Status::NOT_FOUND.into_raw()))?;
-                                    continue;
-                                }
-                                Files::new_child_with_default_parent(
-                                    service.clone(),
-                                    child_port,
-                                    parent_files.clone(),
-                                    parent_key,
-                                )
-                            } else {
-                                Files::new_child(service.clone(), child_port, parent_files.clone())
-                            };
-                            let child_fut = run_mapper_session_loop(
-                                handler.clone(),
-                                service.clone(),
-                                session,
-                                mapping_vmo,
-                                child_files,
-                                SessionPager::Child,
-                                "child-pager",
-                            );
-                            scope.spawn(async move {
-                                if let Err(e) = child_fut.await {
-                                    log::warn!(e:?; "Child mapper session failed");
-                                }
-                            });
-                            responder.send(Ok(()))?;
+            }
+            fblock::MapperSessionRequest::OpenChildSession {
+                session,
+                mapping_vmo,
+                options,
+                ..
+            } => {
+                if matches!(session_pager, SessionPager::Child) {
+                    let _ = session.close_with_epitaph(zx::Status::NOT_SUPPORTED);
+                    continue;
+                }
+                match (options.parent_key, options.port, options.delivery_queue) {
+                    // Multi-parent shared-verifier child session (used by
+                    // `BlobPagerAndVerifier`): shares the parent's `Verifier` and delivery
+                    // queue while resolving each child file's `parent_key` from `ChildMappings`
+                    // commands against `parent_files`.
+                    (None, Some(child_port), None) => {
+                        let SessionPager::Verifier(parent_files) = &session_pager else {
+                            let _ = session.close_with_epitaph(zx::Status::NOT_SUPPORTED);
+                            continue;
+                        };
+                        let child_files =
+                            Files::new_child(service.clone(), child_port, parent_files.clone());
+                        match PreparedMapperSession::new(
+                            handler.clone(),
+                            service.clone(),
+                            mapping_vmo,
+                            child_files,
+                            SessionPager::Child,
+                            "child-pager",
+                        ) {
+                            Ok(prepared) => {
+                                let child_fut = prepared.run(session);
+                                scope.spawn(async move {
+                                    if let Err(e) = child_fut.await {
+                                        log::warn!(e:?; "Child mapper session failed");
+                                    }
+                                });
+                            }
+                            Err(status) => {
+                                log::warn!(
+                                    status:?;
+                                    "Failed to prepare multi-parent child mapper session"
+                                );
+                                let _ = session.close_with_epitaph(status);
+                            }
                         }
+                    }
 
-                        // Single-parent passthrough child session (e.g., over a GPT partition's
-                        // `parent_key`), translating child block offsets via `ChildBlockService`.
-                        (Some(parent_key), port, delivery_queue)
-                            if port.is_some() == delivery_queue.is_some() =>
-                        {
+                    // Single-parent passthrough child session (e.g., over a GPT partition's
+                    // `parent_key`), translating child block offsets via `ChildBlockService`.
+                    (Some(parent_key), port, delivery_queue)
+                        if port.is_some() == delivery_queue.is_some() =>
+                    {
+                        let files = files.clone();
+                        let handler = handler.clone();
+                        let service = service.clone();
+                        scope.spawn(async move {
                             if let Err(error) = files.wait_for_file(parent_key).await {
                                 log::warn!(
                                     error:?;
                                     "Failed to load parent file for key {parent_key}"
                                 );
-                                responder.send(Err(zx::Status::NOT_FOUND.into_raw()))?;
-                                continue;
+                                let _ = session.close_with_epitaph(zx::Status::NOT_FOUND);
+                                return;
                             }
-                            let child_service = Arc::new(ChildBlockService::new(
-                                service.clone(),
-                                files.clone(),
-                                parent_key,
-                            ));
-                            match serve_mapper_session(
-                                handler.clone(),
+                            let child_service =
+                                Arc::new(ChildBlockService::new(service, files, parent_key));
+                            match prepare_mapper_session(
+                                handler,
                                 child_service,
-                                session,
                                 mapping_vmo,
                                 port,
                                 delivery_queue,
                             ) {
-                                Ok(child_fut) => {
-                                    scope.spawn(async move {
-                                        if let Err(e) = child_fut.await {
-                                            log::warn!(e:?; "Child mapper session failed");
-                                        }
-                                    });
-                                    responder.send(Ok(()))?;
+                                Ok(prepared) => {
+                                    if let Err(e) = prepared.run(session).await {
+                                        log::warn!(e:?; "Child mapper session failed");
+                                    }
                                 }
                                 Err(status) => {
                                     log::warn!(
                                         status:?;
-                                        "serve_mapper_session failed for child session"
+                                        "prepare_mapper_session failed for child session"
                                     );
-                                    responder.send(Err(status.into_raw()))?;
+                                    let _ = session.close_with_epitaph(status);
                                 }
                             }
-                        }
-                        _ => {
-                            responder.send(Err(zx::Status::INVALID_ARGS.into_raw()))?;
-                        }
+                        });
+                    }
+                    _ => {
+                        let _ = session.close_with_epitaph(zx::Status::INVALID_ARGS);
                     }
                 }
-                fblock::MapperSessionRequest::RecordProfile { recording, responder } => {
-                    if matches!(session_pager, SessionPager::Child) {
-                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
-                        continue;
-                    }
-                    if let Some((control_handle, task)) = active_recording.take() {
-                        // Reject concurrent recordings if the previous recording has neither been
-                        // stopped via `Recording.Stop` nor had its client channel closed. If the
-                        // client dropped its `Recording` channel and immediately sent a new
-                        // `RecordProfile` request before `serve_recording` was polled, aborting
-                        // `task` here runs the cleanup guard before starting the new recording.
-                        if files.is_recording() && !control_handle.is_closed() {
-                            active_recording = Some((control_handle, task));
-                            responder.send(Err(zx::Status::BAD_STATE.into_raw()))?;
-                            continue;
-                        }
-                        drop(control_handle);
-                        let _ = task.abort().await;
-                    }
-                    if let Err(status) = files.start_recording() {
-                        responder.send(Err(status.into_raw()))?;
-                        continue;
-                    }
-                    let recording_stream = recording.into_stream();
-                    let control_handle = recording_stream.control_handle();
-                    let files_clone = files.clone();
-                    let task = scope.spawn(async move {
-                        serve_recording(files_clone, recording_stream).await;
-                    });
-                    active_recording = Some((control_handle, task));
-                    responder.send(Ok(()))?;
-                }
-                fblock::MapperSessionRequest::Close { responder } => {
-                    responder.send(Ok(()))?;
-                    break;
-                }
-                fblock::MapperSessionRequest::_UnknownMethod { .. } => {}
             }
+            fblock::MapperSessionRequest::RecordProfile { recording, responder } => {
+                if matches!(session_pager, SessionPager::Child) {
+                    responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
+                    continue;
+                }
+                if let Some((control_handle, task)) = active_recording.take() {
+                    // Reject concurrent recordings if the previous recording has neither been
+                    // stopped via `Recording.Stop` nor had its client channel closed. If the
+                    // client dropped its `Recording` channel and immediately sent a new
+                    // `RecordProfile` request before `serve_recording` was polled, aborting
+                    // `task` here runs the cleanup guard before starting the new recording.
+                    if files.is_recording() && !control_handle.is_closed() {
+                        active_recording = Some((control_handle, task));
+                        responder.send(Err(zx::Status::BAD_STATE.into_raw()))?;
+                        continue;
+                    }
+                    drop(control_handle);
+                    let _ = task.abort().await;
+                }
+                if let Err(status) = files.start_recording() {
+                    responder.send(Err(status.into_raw()))?;
+                    continue;
+                }
+                let recording_stream = recording.into_stream();
+                let control_handle = recording_stream.control_handle();
+                let files_clone = files.clone();
+                let task = scope.spawn(async move {
+                    serve_recording(files_clone, recording_stream).await;
+                });
+                active_recording = Some((control_handle, task));
+                responder.send(Ok(()))?;
+            }
+            fblock::MapperSessionRequest::Close { responder } => {
+                responder.send(Ok(()))?;
+                break;
+            }
+            fblock::MapperSessionRequest::_UnknownMethod { .. } => {}
         }
-
-        scope.cancel().await;
-        Ok(())
     }
-    .boxed()
+
+    scope.cancel().await;
+    Ok(())
+}
+
+fn prepare_mapper_session(
+    handler: Arc<dyn MapperHandler>,
+    service: Arc<dyn BlockService>,
+    mapping_vmo: zx::Vmo,
+    port: Option<zx::Port>,
+    delivery_queue: Option<zx::Vmo>,
+) -> Result<PreparedMapperSession, zx::Status> {
+    match (port, delivery_queue) {
+        (Some(port), Some(delivery_queue)) => {
+            let verifier = handler.on_open_mapper_session(&mapping_vmo, delivery_queue)?;
+            let files = Arc::new(Files::new(service.clone(), verifier, port));
+            let session_pager = SessionPager::Verifier(files.clone());
+            PreparedMapperSession::new(
+                handler,
+                service,
+                mapping_vmo,
+                files,
+                session_pager,
+                "blob-pager",
+            )
+        }
+        (None, None) => {
+            let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty())?);
+            let port = zx::Port::create();
+            let direct_pager =
+                DirectPager::new(pager, port.duplicate_handle(zx::Rights::SAME_RIGHTS)?);
+            let files = Arc::new(Files::new(service.clone(), direct_pager.clone(), port));
+            PreparedMapperSession::new(
+                handler,
+                service,
+                mapping_vmo,
+                files,
+                SessionPager::Direct(direct_pager),
+                "pager",
+            )
+        }
+        _ => Err(zx::Status::INVALID_ARGS),
+    }
 }
 
 pub fn serve_mapper_session(
@@ -614,39 +673,7 @@ pub fn serve_mapper_session(
     port: Option<zx::Port>,
     delivery_queue: Option<zx::Vmo>,
 ) -> Result<BoxFuture<'static, Result<(), Error>>, zx::Status> {
-    match (port, delivery_queue) {
-        (Some(port), Some(delivery_queue)) => {
-            let verifier = handler.on_open_mapper_session(&mapping_vmo, delivery_queue)?;
-            let files = Arc::new(Files::new(service.clone(), verifier, port));
-            let session_pager = SessionPager::Verifier(files.clone());
-            Ok(run_mapper_session_loop(
-                handler,
-                service,
-                session,
-                mapping_vmo,
-                files,
-                session_pager,
-                "blob-pager",
-            ))
-        }
-        (None, None) => {
-            let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty())?);
-            let port = zx::Port::create();
-            let direct_pager =
-                DirectPager::new(pager, port.duplicate_handle(zx::Rights::SAME_RIGHTS)?);
-            let files = Arc::new(Files::new(service.clone(), direct_pager.clone(), port));
-            Ok(run_mapper_session_loop(
-                handler,
-                service,
-                session,
-                mapping_vmo,
-                files,
-                SessionPager::Direct(direct_pager),
-                "pager",
-            ))
-        }
-        _ => Err(zx::Status::INVALID_ARGS),
-    }
+    Ok(prepare_mapper_session(handler, service, mapping_vmo, port, delivery_queue)?.run(session))
 }
 
 #[cfg(test)]
@@ -654,6 +681,7 @@ mod tests {
     use super::*;
     use fidl::endpoints::create_proxy;
     use fidl_fuchsia_storage_block as fblock;
+    use futures::StreamExt as _;
     use mapping::{
         DELIVERY_VMO_SIZE, DeliveryCommand, Extent, Extents, MappingCommand,
         PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, TARGET_READ_AHEAD_SIZE,
@@ -1245,9 +1273,7 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .await
-            .expect("open_child_session fidl")
-            .expect("open_child_session");
+            .expect("open_child_session fidl");
 
         while count_threads_named("child-pager") == 0 {
             fasync::Timer::new(std::time::Duration::from_millis(5)).await;
@@ -1356,5 +1382,227 @@ mod tests {
 
         let _ = delivery_queue.signal(zx::Signals::empty(), SIG_SHUTDOWN);
         delivery_thread.join().expect("join delivery_thread");
+    }
+
+    #[fuchsia::test]
+    async fn test_open_child_session_epitaphs() {
+        async fn expect_epitaph(proxy: fblock::MapperSessionProxy, expected: zx::Status) {
+            let event = proxy.take_event_stream().next().await;
+            assert!(
+                matches!(
+                    event,
+                    Some(Err(fidl::Error::ClientChannelClosed {
+                        epitaph: fidl::Epitaph::Explicit(Err(status)),
+                        ..
+                    })) if status == expected
+                ),
+                "expected epitaph {expected:?}, got {event:?}"
+            );
+        }
+
+        let service = Arc::new(FakeBlockService::new(vec![0xAAu8; 8192]));
+        let handler = Arc::new(FakeHandler);
+
+        // 1. Direct (non-verifier) root session rejects `(None, Some(port), None)` with
+        // `NOT_SUPPORTED`, and rejects invalid option combinations with `INVALID_ARGS`.
+        let (direct_proxy, direct_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let direct_vmo = zx::Vmo::create(65536).expect("create direct_vmo");
+        let direct_fut = serve_mapper_session(
+            handler.clone(),
+            service.clone(),
+            direct_server,
+            direct_vmo,
+            None,
+            None,
+        )
+        .expect("serve direct session");
+        let direct_task = fasync::Task::spawn(async move {
+            let _ = direct_fut.await;
+        });
+
+        let (c_proxy, c_server) = create_proxy::<fblock::MapperSessionMarker>();
+        direct_proxy
+            .open_child_session(
+                c_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions {
+                    port: Some(zx::Port::create()),
+                    ..Default::default()
+                },
+            )
+            .expect("open_child_session");
+        expect_epitaph(c_proxy, zx::Status::NOT_SUPPORTED).await;
+
+        let (c_proxy, c_server) = create_proxy::<fblock::MapperSessionMarker>();
+        direct_proxy
+            .open_child_session(
+                c_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions::default(),
+            )
+            .expect("open_child_session");
+        expect_epitaph(c_proxy, zx::Status::INVALID_ARGS).await;
+
+        let (c_proxy, c_server) = create_proxy::<fblock::MapperSessionMarker>();
+        direct_proxy
+            .open_child_session(
+                c_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions {
+                    parent_key: Some(1),
+                    port: Some(zx::Port::create()),
+                    delivery_queue: None,
+                    ..Default::default()
+                },
+            )
+            .expect("open_child_session");
+        expect_epitaph(c_proxy, zx::Status::INVALID_ARGS).await;
+
+        direct_proxy.close().await.expect("close direct fidl").expect("close direct");
+        direct_task.await;
+
+        // 2. Verifier root session: test nested `OpenChildSession` (`NOT_SUPPORTED`),
+        // `MapperVmoThread::spawn` failure (`ACCESS_DENIED`) on both multi-parent and single-parent
+        // child sessions, `on_open_mapper_session` failure (`ACCESS_DENIED`), and cancelled
+        // `wait_for_file` (`NOT_FOUND`).
+        let (root_proxy, root_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let root_mapping_vmo = zx::Vmo::create(65536).expect("create root_mapping_vmo");
+        let root_port = zx::Port::create();
+        let delivery_queue = zx::Vmo::create(DELIVERY_VMO_SIZE).expect("create delivery_queue");
+        let root_fut = serve_mapper_session(
+            handler,
+            service,
+            root_server,
+            root_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            Some(root_port),
+            Some(delivery_queue),
+        )
+        .expect("serve verifier session");
+        let root_task = fasync::Task::spawn(async move {
+            let _ = root_fut.await;
+        });
+
+        let mut root_sender =
+            SyncSender::<RawMappingCommand>::new(root_mapping_vmo, Alignment::SIZE_8B, 256)
+                .expect("SyncSender");
+        let extents = vec![Extent::try_new(0..4096, Some(0)).expect("Extent")];
+        let encoded = Extents::try_new(&extents, 0).expect("Extents::try_new");
+        let mut payload = root_sender.reserve_payload(8).expect("reserve_payload");
+        for (elem, val) in payload.data().iter_as_mut::<u64>().zip(encoded.encode()) {
+            elem.write(val.to_le());
+        }
+        let offset = payload.offset();
+        payload
+            .commit(
+                MappingCommand::Mappings {
+                    key: 1,
+                    offset,
+                    stored_size: 4096,
+                    device_offset: 0,
+                    metadata_count: 0,
+                    extent_count: 1,
+                    encrypted: false,
+                }
+                .into(),
+            )
+            .expect("commit root mapping");
+
+        // Open a valid multi-parent child session and verify nested `OpenChildSession` returns
+        // `NOT_SUPPORTED`.
+        let (child_proxy, child_server) = create_proxy::<fblock::MapperSessionMarker>();
+        root_proxy
+            .open_child_session(
+                child_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions {
+                    port: Some(zx::Port::create()),
+                    ..Default::default()
+                },
+            )
+            .expect("open valid child");
+        let (nested_proxy, nested_server) = create_proxy::<fblock::MapperSessionMarker>();
+        child_proxy
+            .open_child_session(
+                nested_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions {
+                    port: Some(zx::Port::create()),
+                    ..Default::default()
+                },
+            )
+            .expect("open nested child");
+        expect_epitaph(nested_proxy, zx::Status::NOT_SUPPORTED).await;
+        child_proxy.close().await.expect("close child fidl").expect("close child");
+
+        // `MapperVmoThread::spawn` failure (no `DUPLICATE` right on `mapping_vmo`) on both child
+        // session modes sends `ACCESS_DENIED`.
+        let no_dup_rights = zx::Rights::VMO_DEFAULT - zx::Rights::DUPLICATE;
+        let (bad_multi_proxy, bad_multi_server) = create_proxy::<fblock::MapperSessionMarker>();
+        root_proxy
+            .open_child_session(
+                bad_multi_server,
+                zx::Vmo::create(65536).unwrap().replace_handle(no_dup_rights).unwrap(),
+                fblock::ChildSessionOptions {
+                    port: Some(zx::Port::create()),
+                    ..Default::default()
+                },
+            )
+            .expect("open bad multi child");
+        expect_epitaph(bad_multi_proxy, zx::Status::ACCESS_DENIED).await;
+
+        let (bad_single_proxy, bad_single_server) = create_proxy::<fblock::MapperSessionMarker>();
+        root_proxy
+            .open_child_session(
+                bad_single_server,
+                zx::Vmo::create(65536).unwrap().replace_handle(no_dup_rights).unwrap(),
+                fblock::ChildSessionOptions { parent_key: Some(1), ..Default::default() },
+            )
+            .expect("open bad single child");
+        expect_epitaph(bad_single_proxy, zx::Status::ACCESS_DENIED).await;
+
+        // `prepare_mapper_session` failure (`Verifier::new` rejects unmappable `delivery_queue`)
+        // sends `ACCESS_DENIED`.
+        let no_map_rights = zx::Rights::VMO_DEFAULT - zx::Rights::MAP;
+        let (bad_verifier_proxy, bad_verifier_server) =
+            create_proxy::<fblock::MapperSessionMarker>();
+        root_proxy
+            .open_child_session(
+                bad_verifier_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions {
+                    parent_key: Some(1),
+                    port: Some(zx::Port::create()),
+                    delivery_queue: Some(
+                        zx::Vmo::create(DELIVERY_VMO_SIZE)
+                            .unwrap()
+                            .replace_handle(no_map_rights)
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .expect("open bad verifier child");
+        expect_epitaph(bad_verifier_proxy, zx::Status::ACCESS_DENIED).await;
+
+        // Removing key 999 via `CloseBlob` while `wait_for_file(999)` is pending cancels loading
+        // and sends `NOT_FOUND`.
+        let (unmapped_proxy, unmapped_server) = create_proxy::<fblock::MapperSessionMarker>();
+        root_proxy
+            .open_child_session(
+                unmapped_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions { parent_key: Some(999), ..Default::default() },
+            )
+            .expect("open unmapped child");
+        assert_eq!(
+            root_proxy.create_vmo(4096, fblock::CreateVmoOptions::empty()).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        fasync::Task::spawn(async {}).await;
+        root_sender.push(MappingCommand::CloseBlob { key: 999 }.into()).expect("push CloseBlob");
+        expect_epitaph(unmapped_proxy, zx::Status::NOT_FOUND).await;
+
+        root_proxy.close().await.expect("close root fidl").expect("close root");
+        root_task.await;
     }
 }

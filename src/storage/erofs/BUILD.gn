@@ -51,16 +51,12 @@ rustc_library("erofs") {
     "//src/storage/erofs/serializer:*",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
     "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-sync",
-    "//src/storage/lib/mapping",
-    "//src/storage/lib/vmo-fifo",
+    "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
     "//third_party/lz4/rust:lz4",
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:crc",
-    "//third_party/rust_crates:log",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:zerocopy",
@@ -76,21 +72,18 @@ rustc_test("erofs_test") {
   ]
   edition = "2024"
   deps = [
-           "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
            "//sdk/rust/zx",
-           "//src/lib/fidl/rust/fidl",
            "//src/lib/fuchsia-sync",
-           "//src/storage/lib/mapping",
-           "//src/storage/lib/vmo-fifo",
+           "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
            "//third_party/lz4/rust:lz4",
            "//third_party/rust_crates:bitflags",
            "//third_party/rust_crates:crc",
-           "//third_party/rust_crates:log",
            "//third_party/rust_crates:static_assertions",
            "//third_party/rust_crates:thiserror",
            "//third_party/rust_crates:zerocopy",
          ] +
          [
+           "//src/lib/fidl/rust/fidl",
            "//src/lib/fuchsia",
            "//src/lib/fuchsia-async",
            "//third_party/rust_crates:futures",

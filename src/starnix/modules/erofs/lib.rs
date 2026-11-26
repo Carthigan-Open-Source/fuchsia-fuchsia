@@ -9,7 +9,7 @@
 //!    (e.g., an EROFS image stored in an Fxblob package blob, mounted directly or via a loop
 //!    device / `dm-verity`) and `fuchsia.storage.mapping.FileMapper` is available, Starnix parses
 //!    EROFS metadata in-process using `erofs::ErofsFilesystem` and creates pager-backed file VMOs
-//!    through a child `MapperSession` (`erofs::VolumeMapper`). This avoids per-operation FIDL
+//!    through a `FileSession` (`erofs::VolumeMapper`). This avoids per-operation FIDL
 //!    round-trips to an external filesystem component while keeping `zx::Pager` out of
 //!    `starnix_kernel` so container suspend cannot freeze pager threads and deadlock.
 //! 2. **Out-of-process component fallback**: When `FileMapper` is unavailable, the source file does
@@ -25,7 +25,7 @@ use erofs::{
 };
 use fidl_fuchsia_erofs::{ErofsMarker, ErofsServeRequest};
 use fidl_fuchsia_io as fio;
-use fidl_fuchsia_storage_mapping::FileMapperMarker;
+use fidl_fuchsia_storage_mapping::{FileMapperMarker, FileSessionMarker};
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_runtime::UtcInstant;
 use starnix_core::fs::fuchsia::RemoteFs;
@@ -70,7 +70,7 @@ const DOT_DOTDOT_OFFSET: off_t = 2;
 struct ErofsFileSystem {
     /// Parsed EROFS filesystem metadata and reader over the image VMO.
     fs: Arc<ErofsFilesystem>,
-    /// Driver-backed child `MapperSession` used to create pager-backed VMOs for regular files.
+    /// `FileSession` used to create driver-backed VMOs for regular files.
     mapper: VolumeMapper,
 }
 
@@ -450,40 +450,30 @@ pub fn new_fs(
     };
 
     // Fast path: if the source device provides a page-aligned `FileToken` for the underlying
-    // Fuchsia blob and `FileMapper` is available, open a child `MapperSession` and serve EROFS
-    // in-process.
-    if FILE_MAPPER_AVAILABLE.load(Ordering::Relaxed) {
-        if let Ok(file_token) = source_device
+    // Fuchsia blob and `FileMapper` is available, open a `FileSession` and serve EROFS in-process.
+    if FILE_MAPPER_AVAILABLE.load(Ordering::Relaxed)
+        && let Some(file_token) = source_device
             .get_file_token(current_task)
             .and_then(|t| t.add_offset(fsoffset.unwrap_or(0)))
             .ok()
             .filter(|t| t.offset % page_size == 0)
-            .ok_or(())
-        {
-            if let Ok(file_mapper) = connect_to_protocol_sync::<FileMapperMarker>() {
-                let token = file_token.token;
-                let file_offset = file_token.offset;
-                let keep_alive = file_token.keep_alive;
-                let mapper_res =
-                    VolumeMapper::open_with_session(file_offset, |mapping_vmo, session_server| {
-                        file_mapper
-                            .open_session(
-                                token,
-                                mapping_vmo,
-                                session_server,
-                                MonotonicInstant::INFINITE,
-                            )
-                            .map_err(|_| {
-                                FILE_MAPPER_AVAILABLE.store(false, Ordering::Relaxed);
-                                zx::Status::PEER_CLOSED
-                            })?
-                            .map_err(zx::Status::err_from_raw)
-                    });
-                // `keep_alive` keeps the `fuchsia.io/Node.GetToken` token registered in the server's
-                // VFS token registry until `FileMapper.OpenSession` has resolved it to a `VmoBlob`
-                // and opened the child `MapperSession`.
-                drop(keep_alive);
-                if let Ok(mapper) = mapper_res {
+    {
+        if let Ok(file_mapper) = connect_to_protocol_sync::<FileMapperMarker>() {
+            let (session, session_server) =
+                fidl::endpoints::create_sync_proxy::<FileSessionMarker>();
+            let open_res = file_mapper.open_session(
+                file_token.token,
+                session_server,
+                MonotonicInstant::INFINITE,
+            );
+
+            // `keep_alive` keeps the `fuchsia.io/Node.GetToken` token registered in the server's
+            // VFS token registry until `FileMapper.OpenSession` has resolved it to a `VmoBlob` and
+            // opened the `FileSession`.
+            drop(file_token.keep_alive);
+            match open_res {
+                Ok(Ok(())) => {
+                    let mapper = VolumeMapper::new(session, file_token.offset);
                     let reader = Arc::new(
                         VmoReader::new(Arc::new(backing_vmo)).map_err(|e| errno!(EIO, e))?,
                     );
@@ -506,9 +496,11 @@ pub fn new_fs(
                     );
                     return Ok(fs);
                 }
-            } else {
-                FILE_MAPPER_AVAILABLE.store(false, Ordering::Relaxed);
+                Ok(Err(_)) => {}
+                Err(_) => FILE_MAPPER_AVAILABLE.store(false, Ordering::Relaxed),
             }
+        } else {
+            FILE_MAPPER_AVAILABLE.store(false, Ordering::Relaxed);
         }
     }
 
@@ -549,12 +541,15 @@ pub fn new_fs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_storage_block as fblock;
+    use fidl_fuchsia_storage_mapping::FileSessionRequest;
     use futures::TryStreamExt as _;
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::buffers::VecOutputBuffer;
-    use starnix_core::vfs::{LookupContext, Namespace, NamespaceNode, SymlinkMode};
+    use starnix_core::vfs::{LookupContext, Namespace, NamespaceNode, SymlinkMode, WhatToMount};
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::unmount_flags::UnmountFlags;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     struct TestDirentSink {
         offset: off_t,
@@ -614,48 +609,58 @@ mod tests {
         create_vmo_count: Arc<AtomicUsize>,
         fail_create_vmo: bool,
     ) -> (FileSystemHandle, Arc<Namespace>) {
+        let fs =
+            create_test_erofs_fs(current_task, image_path, create_vmo_count, fail_create_vmo, None);
+        let ns = Namespace::new(fs.clone());
+        (fs, ns)
+    }
+
+    fn create_test_erofs_fs(
+        current_task: &CurrentTask,
+        image_path: &str,
+        create_vmo_count: Arc<AtomicUsize>,
+        fail_create_vmo: bool,
+        session_closed_tx: Option<mpsc::SyncSender<()>>,
+    ) -> FileSystemHandle {
         let erofs_bytes = std::fs::read(image_path).expect("read erofs image");
         let expected_file1 = std::fs::read("/pkg/data/simple/file1").expect("read file1");
         let expected_photosynthesis =
             std::fs::read("/pkg/data/simple/photosynthesis").expect("read photosynthesis");
 
-        let mapper = VolumeMapper::open_with_session(4096, move |_mapping_vmo, server_end| {
-            std::thread::spawn(move || {
-                let mut executor = fuchsia_async::LocalExecutor::default();
-                executor.run_singlethreaded(async move {
-                    let mut stream = server_end.into_stream();
-                    let mut next_key = 1u64;
-                    while let Ok(Some(req)) = stream.try_next().await {
-                        match req {
-                            fblock::MapperSessionRequest::CreateVmo { size, responder, .. } => {
-                                create_vmo_count.fetch_add(1, Ordering::Relaxed);
-                                if fail_create_vmo {
-                                    let _ = responder.send(Err(zx::Status::IO.into_raw()));
-                                    continue;
-                                }
-                                let key = next_key;
-                                next_key += 1;
-                                let vmo = zx::Vmo::create(size).unwrap();
-                                if size == expected_file1.len() as u64 {
-                                    vmo.write(&expected_file1, 0).unwrap();
-                                } else if size == expected_photosynthesis.len() as u64 {
-                                    vmo.write(&expected_photosynthesis, 0).unwrap();
-                                }
-                                let _ = responder.send(Ok((key, vmo)));
+        let (session, server_end) = fidl::endpoints::create_sync_proxy::<FileSessionMarker>();
+        std::thread::spawn(move || {
+            let mut executor = fuchsia_async::LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                let mut next_key = 1u64;
+                while let Ok(Some(req)) = stream.try_next().await {
+                    match req {
+                        FileSessionRequest::CreateVmo { size, responder, .. } => {
+                            create_vmo_count.fetch_add(1, Ordering::Relaxed);
+                            if fail_create_vmo {
+                                let _ = responder.send(Err(zx::Status::IO.into_raw()));
+                                continue;
                             }
-                            fblock::MapperSessionRequest::CloseVmo { .. } => {}
-                            fblock::MapperSessionRequest::Close { responder } => {
-                                let _ = responder.send(Ok(()));
-                                break;
+                            let key = next_key;
+                            next_key += 1;
+                            let vmo = zx::Vmo::create(size).unwrap();
+                            if size == expected_file1.len() as u64 {
+                                vmo.write(&expected_file1, 0).unwrap();
+                            } else if size == expected_photosynthesis.len() as u64 {
+                                vmo.write(&expected_photosynthesis, 0).unwrap();
                             }
-                            _ => unreachable!(),
+                            let _ = responder.send(Ok((key, vmo)));
                         }
+                        FileSessionRequest::CloseVmo { .. } => {}
+                        _ => unreachable!(),
                     }
-                });
+                }
+                if let Some(tx) = session_closed_tx {
+                    let _ = tx.send(());
+                }
             });
-            Ok(())
-        })
-        .expect("open_with_session");
+        });
+        let mapper = VolumeMapper::new(session, 4096);
 
         let vmo = zx::Vmo::create(erofs_bytes.len() as u64).unwrap();
         vmo.write(&erofs_bytes, 0).unwrap();
@@ -675,8 +680,7 @@ mod tests {
         )
         .expect("FileSystem::new");
         fs.create_root_with_info(root_nid, ErofsDirectory { node: root_node }, root_info);
-        let ns = Namespace::new(fs.clone());
-        (fs, ns)
+        fs
     }
 
     fn lookup_node(
@@ -895,7 +899,7 @@ mod tests {
 
             // Test compressed file (`mixed_compression` in `simple_lz4.erofs`), which is
             // decompressed in-process into an anonymous VMO without calling
-            // `MapperSession.CreateVmo`.
+            // `FileSession.CreateVmo`.
             let expected_mixed = std::fs::read("/pkg/data/simple/mixed_compression")
                 .expect("read mixed_compression");
             let lz4_vmo_count = Arc::new(AtomicUsize::new(0));
@@ -992,11 +996,75 @@ mod tests {
                 errno!(ENODATA)
             );
 
-            // MapperSession.CreateVmo failure propagation when opening a file.
+            // FileSession.CreateVmo failure propagation when opening a file.
             let (_bad_fs, bad_ns) =
                 mount_test_erofs(current_task, Arc::new(AtomicUsize::new(0)), true);
             let bad_file1 = lookup_node(current_task, &bad_ns.root(), b"file1");
             assert_eq!(bad_file1.open(current_task, OpenFlags::RDONLY).unwrap_err(), errno!(EIO));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_unmount_closes_file_session() {
+        spawn_kernel_and_run(async move |current_task| {
+            let expected_file1 = std::fs::read("/pkg/data/simple/file1").expect("read file1");
+            let root = current_task.fs().root();
+            let mount_and_open = |dir: &[u8]| {
+                root.entry.create_dir_for_testing(current_task, dir.into()).expect("mkdir");
+                let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+                let fs = create_test_erofs_fs(
+                    current_task,
+                    "/pkg/data/simple.erofs",
+                    Arc::new(AtomicUsize::new(0)),
+                    false,
+                    Some(closed_tx),
+                );
+                lookup_node(current_task, &root, dir)
+                    .mount(WhatToMount::Fs(fs), MountpointFlags::empty())
+                    .expect("mount");
+                let mnt = lookup_node(current_task, &root, dir);
+                let file = lookup_node(current_task, &mnt, b"file1")
+                    .open(current_task, OpenFlags::RDONLY)
+                    .expect("open file1");
+                (mnt, file, closed_rx)
+            };
+
+            // 1. Normal unmount: `EBUSY` while a file is open; once closed and unmounted,
+            // `ErofsFileSystem` drops `VolumeMapper` and closes the `FileSession` channel.
+            let (mnt1, file1, closed_rx1) = mount_and_open(b"mnt1");
+            assert_eq!(mnt1.unmount(UnmountFlags::empty()), error!(EBUSY));
+            assert!(closed_rx1.try_recv().is_err());
+
+            drop(file1);
+            current_task.trigger_delayed_releaser();
+            mnt1.unmount(UnmountFlags::empty()).expect("unmount mnt1");
+            drop(mnt1);
+            current_task.trigger_delayed_releaser();
+            closed_rx1
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FileSession should close on unmount");
+
+            // 2. Lazy unmount (`MNT_DETACH`): keeps `FileSession` open while an open file handle
+            // remains active, then closes `FileSession` once the last open file handle drops.
+            let (mnt2, file2, closed_rx2) = mount_and_open(b"mnt2");
+            mnt2.unmount(UnmountFlags::DETACH).expect("lazy unmount mnt2");
+            drop(mnt2);
+            current_task.trigger_delayed_releaser();
+            assert!(closed_rx2.try_recv().is_err());
+
+            let mut buf = VecOutputBuffer::new(expected_file1.len() + 64);
+            assert_eq!(
+                file2.read(current_task, &mut buf).expect("read after MNT_DETACH"),
+                expected_file1.len()
+            );
+            assert_eq!(buf.data(), expected_file1.as_slice());
+
+            drop(file2);
+            current_task.trigger_delayed_releaser();
+            closed_rx2
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FileSession should close after last file on detached mount drops");
         })
         .await;
     }

@@ -108,7 +108,6 @@ rustc_test("erofs_test") {
            "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
          ] +
          [
-           "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
            "//src/lib/fuchsia",
            "//src/lib/fuchsia-async",
            "//third_party/rust_crates:futures",

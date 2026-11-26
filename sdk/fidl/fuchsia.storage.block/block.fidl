@@ -611,12 +611,13 @@ open protocol MapperSession {
 
     /// Opens a child mapper session backed by mappings in this parent session.
     /// When a parent session is closed, all child sessions opened from it are closed as well.
+    /// On error, `session` is closed with an epitaph.
     flexible OpenChildSession(resource struct {
         session server_end:MapperSession;
         /// VMO that contains the mappings.
         mapping_vmo zx.Handle:VMO;
         options ChildSessionOptions;
-    }) -> () error zx.Status;
+    });
 
     /// Starts recording an access profile for this mapper session.
     flexible RecordProfile(resource struct {

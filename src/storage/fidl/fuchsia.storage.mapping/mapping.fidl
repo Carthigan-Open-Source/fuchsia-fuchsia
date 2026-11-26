@@ -4,18 +4,63 @@
 @available(added=HEAD)
 library fuchsia.storage.mapping;
 
-using fuchsia.storage.block;
 using zx;
+
+/// Maximum number of extents per child VMO in [`FileSession.CreateVmo`].
+const MAX_FILE_EXTENTS uint32 = 64;
+
+/// A block-aligned byte range `[offset, offset + length)` in a backing file.
+type BlockExtent = struct {
+    offset uint64;
+    length uint64;
+};
+
+/// Backing data source for a contiguous logical range of a mapped child file.
+///
+/// Extents passed to [`FileSession.CreateVmo`] are logically contiguous starting at child offset 0,
+/// and all logical lengths must be non-zero multiples of 4096 bytes.
+type FileExtent = flexible union {
+    /// Zero-filled sparse range of `sparse_length` bytes (non-zero multiple of 4096).
+    1: sparse_length uint64;
+
+    /// 4096-byte-aligned byte range `[offset, offset + length)` in the backing file.
+    2: block BlockExtent;
+
+    /// Single 4096-byte logical tail block whose valid prefix starts at `inline_tail_offset`
+    /// (which may be sub-block aligned) in the backing file.
+    3: inline_tail_offset uint64;
+};
 
 @discoverable
 open protocol FileMapper {
-    /// Opens a child `MapperSession` backed by the file identified by `file_token`
+    /// Opens a [`FileSession`] backed by the file identified by `file_token`
     /// (obtained from `fuchsia.io/Node.GetToken`).
     flexible OpenSession(resource struct {
         file_token zx.Handle:EVENT;
-        mapping_vmo zx.Handle:VMO;
-        session server_end:fuchsia.storage.block.MapperSession;
+        session server_end:FileSession;
     }) -> () error zx.Status;
+};
+
+/// Session for creating read-only pager-backed child VMOs mapped over slices of a backing file.
+///
+/// Keeping the session open retains the backing file in the pager cache. Closing or dropping the
+/// session unregisters all child VMOs created through it.
+open protocol FileSession {
+    /// Creates a read-only pager-backed VMO of `size` bytes mapped over `extents` in the session's
+    /// backing file, returning its session `key` and VMO handle. `extents` must cover at least
+    /// `size` logical bytes within the backing file's bounds.
+    flexible CreateVmo(struct {
+        size uint64;
+        extents vector<FileExtent>:MAX_FILE_EXTENTS;
+    }) -> (resource struct {
+        key uint64;
+        vmo zx.Handle:VMO;
+    }) error zx.Status;
+
+    /// Unregisters the pager-backed VMO associated with `key`.
+    flexible CloseVmo(struct {
+        key uint64;
+    });
 };
 
 @discoverable

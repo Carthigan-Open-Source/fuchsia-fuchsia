@@ -41,8 +41,5 @@ fidl("fuchsia.storage.mapping") {
     "//src/sys/pkg/tests/pkg-cache-as-base-resolver/using-realm-builder:*",
     "//src/sys/pkg/tests/pkg-resolver:*",
   ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.storage.block",
-    "//zircon/vdso/zx",
-  ]
+  public_deps = [ "//zircon/vdso/zx" ]
 }

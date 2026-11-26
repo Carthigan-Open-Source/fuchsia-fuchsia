@@ -1325,32 +1325,20 @@ mod tests {
         };
         child_payload_buf.commit(child_cmd).unwrap();
 
-        let mut child_session = None;
-        for _ in 0..100 {
-            let (child_session_proxy, child_session_server) =
-                fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-            let child_res_raw = root_session_proxy
-                .open_child_session(
-                    child_session_server,
-                    child_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                    fblock::ChildSessionOptions {
-                        parent_key: Some(partition_key),
-                        port: Some(port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
-                        delivery_queue: Some(
-                            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                        ),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            if child_res_raw.is_ok() {
-                child_session = Some(child_session_proxy);
-                break;
-            }
-            fasync::Timer::new(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(child_session.is_some());
+        let (_child_session, child_session_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
+        root_session_proxy
+            .open_child_session(
+                child_session_server,
+                child_mapping_vmo,
+                fblock::ChildSessionOptions {
+                    parent_key: Some(partition_key),
+                    port: Some(port),
+                    delivery_queue: Some(delivery_queue),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
@@ -1419,28 +1407,23 @@ mod tests {
         assert_matches!(res, Ok(()));
 
         let child_mapping_vmo = zx::Vmo::create(65536).unwrap();
-        let mut child_session = None;
-        for _ in 0..100 {
-            let (child_session_proxy, child_session_server) =
-                fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-            let child_res_raw = root_session_proxy
-                .open_child_session(
-                    child_session_server,
-                    child_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                    fblock::ChildSessionOptions {
-                        parent_key: Some(partition_key),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            if child_res_raw.is_ok() {
-                child_session = Some(child_session_proxy);
-                break;
-            }
-            fasync::Timer::new(std::time::Duration::from_millis(10)).await;
-        }
-        let child_session_proxy = child_session.expect("Failed to open child session");
+        let (child_session_proxy, child_session_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
+        root_session_proxy
+            .open_child_session(
+                child_session_server,
+                child_mapping_vmo,
+                fblock::ChildSessionOptions {
+                    parent_key: Some(partition_key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_key, _vmo) = child_session_proxy
+            .create_vmo(4096, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("CreateVmo on child session failed");
 
         root_session_proxy.close().await.unwrap().expect("Close parent session failed");
         child_session_proxy.on_closed().await.unwrap();
