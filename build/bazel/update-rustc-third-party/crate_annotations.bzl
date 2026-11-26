@@ -258,14 +258,6 @@ CRATE_ANNOTATIONS = {
             ),
         ),
     ],
-    "num-bigint-dig": [
-        crate.annotation(
-            version = "0.8.6",
-            rustc_flags = [
-                "--cfg=has_i128",
-            ],
-        ),
-    ],
     "num-rational": [
         crate.annotation(
             version = "0.4.2",

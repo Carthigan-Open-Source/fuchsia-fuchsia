@@ -2394,14 +2394,14 @@ alias(
 )
 
 alias(
-    name = "rsa-0.9.10",
-    actual = "//third_party/rust_crates/vendor/rsa-0.9.10:rsa",
+    name = "rsa-0.10.0",
+    actual = "//third_party/rust_crates/vendor/rsa-0.10.0:rsa",
     tags = ["manual"],
 )
 
 alias(
     name = "rsa",
-    actual = "//third_party/rust_crates/vendor/rsa-0.9.10:rsa",
+    actual = "//third_party/rust_crates/vendor/rsa-0.10.0:rsa",
     tags = ["manual"],
 )
 
