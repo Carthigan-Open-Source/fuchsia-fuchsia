@@ -10,6 +10,7 @@ use crate::{
 use anyhow::Error;
 use block_protocol::{BlockFifoRequest, BlockFifoResponse};
 use fidl_fuchsia_storage_block as fblock;
+use fuchsia_sync::oneshot::Oneshot;
 use fuchsia_sync::{Condvar, Mutex};
 use futures::TryStreamExt as _;
 use futures::stream::{AbortHandle, Abortable};
@@ -469,8 +470,8 @@ impl<I: Interface + ?Sized> Session<I> {
             }
             request.trace_flow_id
         };
-        let pair = Arc::new((Mutex::new(None), Condvar::new()));
-        let pair_clone = pair.clone();
+        let mut done = std::pin::pin!(Oneshot::new());
+        let (tx, rx) = done.as_mut().split();
         self.helper.session_manager().submit_internal_request(
             |internal_id| Request {
                 request_id: internal_id,
@@ -479,15 +480,10 @@ impl<I: Interface + ?Sized> Session<I> {
                 vmo: None,
             },
             Box::new(move |status| {
-                let (lock, cvar) = &*pair_clone;
-                *lock.lock() = Some(status);
-                cvar.notify_one();
+                let _ = tx.send(status);
             }),
         );
-        let (lock, cvar) = &*pair;
-        let mut status = lock.lock();
-        cvar.wait_while(&mut status, |s| s.is_none());
-        match status.unwrap() {
+        match rx.recv().unwrap() {
             Ok(()) => Ok(()),
             Err(status) => {
                 // Respond for the unsubmitted request too.
