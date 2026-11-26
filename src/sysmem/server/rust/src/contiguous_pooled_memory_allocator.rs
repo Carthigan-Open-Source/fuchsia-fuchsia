@@ -335,6 +335,13 @@ struct PoolCore {
     is_ever_cpu_accessible: bool,
     // True if the backing VMO is a paged contiguous VMO supporting `ZX_VMO_OP_DECOMMIT`.
     can_decommit: bool,
+    // Test-only fault injection: when `Some(n)`, the next `n` `commit_region()` calls succeed
+    // normally and the following call fails with `ZX_ERR_NO_MEMORY` (then resets to `None`).
+    // There's no practical way to make only a specific `ZX_VMO_OP_COMMIT` on the (non-physical)
+    // test pool VMO fail, and `ProtectedRanges::add_range` only fails if `use_range()` ->
+    // `commit_region()` fails.
+    #[cfg(test)]
+    fail_commit_region_after: std::cell::Cell<Option<u32>>,
     is_ready: bool,
     // True if the allocator can be deleted after it is marked ready.
     can_be_torn_down: bool,
@@ -379,9 +386,11 @@ struct PoolCore {
     unused_page_check_cycle_period: zx::MonotonicDuration,
     unused_check_phase: u64,
 
-    // Regardless of `is_ever_cpu_accessible`, we create a mapping of the whole VMO. When
-    // `is_always_cpu_accessible`, we use the mapping to zero new buffers. When
-    // `is_ever_cpu_accessible`, we use the mapping to write and check patterns in unused pages.
+    // Mapped only when `is_ever_cpu_accessible`. When `is_always_cpu_accessible`, we use the
+    // mapping to zero new buffers. When `is_ever_cpu_accessible`, we use the mapping to write and
+    // check patterns in unused pages. Full-time HW-protected pools (`!is_ever_cpu_accessible`,
+    // such as TEE/VDEC physical pools) are never mapped into sysmem's VMAR so speculative CPU
+    // accesses cannot fault on protected physical pages.
     mapping: Option<PoolMapping>,
     unused_guard_pattern_period_bytes: u64,
     unused_to_pattern_bytes: u64,
@@ -396,6 +405,15 @@ struct PoolCore {
     deleted_regions: Vec<Option<DeletedRegion>>,
     decommit_error_next_log_time: zx::MonotonicInstant,
     max_supported_alignment_log2: u32,
+
+    #[cfg(test)]
+    fail_next_allocate: Option<AllocateFailPoint>,
+}
+
+#[cfg(test)]
+enum AllocateFailPoint {
+    CreateChild(zx::Status),
+    SetName(zx::Status),
 }
 
 impl PoolCore {
@@ -413,6 +431,14 @@ impl PoolCore {
 
     fn commit_region(&self, region: Region) -> Result<(), zx::Status> {
         fuchsia_trace::duration!(c"gfx", c"ContiguousPooledMemoryAllocator::CommitRegion");
+        #[cfg(test)]
+        if let Some(remaining) = self.fail_commit_region_after.get() {
+            if remaining == 0 {
+                self.fail_commit_region_after.set(None);
+                return Err(zx::Status::NO_MEMORY);
+            }
+            self.fail_commit_region_after.set(Some(remaining - 1));
+        }
         if !self.can_decommit {
             return Ok(());
         }
@@ -556,6 +582,7 @@ impl PoolCore {
     }
 
     fn on_region_unused(&mut self, protected_ranges: Option<&ProtectedRanges>, region: Region) {
+        assert!(self.is_ever_cpu_accessible);
         self.for_unused_guard_pattern_ranges(
             protected_ranges,
             region,
@@ -1255,8 +1282,12 @@ impl PoolCore {
         if let Some(pr) = protected_ranges {
             pr.get_loanable_ratio()
         } else if self.is_ever_cpu_accessible {
-            let loanable_bytes = self.size - self.allocated_bytes;
-            (loanable_bytes as f64) / (self.size as f64)
+            if self.size == 0 {
+                1.0
+            } else {
+                let loanable_bytes = self.size - self.allocated_bytes;
+                (loanable_bytes as f64) / (self.size as f64)
+            }
         } else {
             0.0
         }
@@ -1506,6 +1537,8 @@ pub struct ContiguousPooledConfig {
     /// be called before [`MemoryAllocator::set_ready`].
     pub heap: Option<fsysmem2::Heap>,
     pub size: u64,
+    /// Requires `is_ever_cpu_accessible` to also be `true`; `ContiguousPooledMemoryAllocator::new`
+    /// asserts `!is_always_cpu_accessible || is_ever_cpu_accessible`.
     pub is_always_cpu_accessible: bool,
     pub is_ever_cpu_accessible: bool,
     pub is_ever_zircon_accessible: bool,
@@ -1566,6 +1599,7 @@ impl ContiguousPooledMemoryAllocator {
         parent_node: &inspect::Node,
         config: ContiguousPooledConfig,
     ) -> Rc<RefCell<Self>> {
+        assert!(!config.is_always_cpu_accessible || config.is_ever_cpu_accessible);
         let id = next_allocator_id();
         let heap_name_str = config.heap_name.to_str().expect("heap_name must be valid UTF-8");
         let child_name = zx::Name::new_lossy(&format!("{heap_name_str}-child"));
@@ -1647,6 +1681,8 @@ impl ContiguousPooledMemoryAllocator {
                 is_always_cpu_accessible: config.is_always_cpu_accessible,
                 is_ever_cpu_accessible: config.is_ever_cpu_accessible,
                 can_decommit: false,
+                #[cfg(test)]
+                fail_commit_region_after: std::cell::Cell::new(None),
                 is_ready: config.is_ready,
                 can_be_torn_down: config.can_be_torn_down,
                 is_setup_unused_pages_called: false,
@@ -1684,6 +1720,8 @@ impl ContiguousPooledMemoryAllocator {
                 deleted_regions: Vec::new(),
                 decommit_error_next_log_time: zx::MonotonicInstant::INFINITE_PAST,
                 max_supported_alignment_log2: 0,
+                #[cfg(test)]
+                fail_next_allocate: None,
             };
             RefCell::new(Self {
                 self_weak: weak.clone(),
@@ -1806,10 +1844,13 @@ impl ContiguousPooledMemoryAllocator {
         // * When `is_always_cpu_accessible`: cached for performance and because on uncached
         //   mappings `memcpy` can fail obscurely with non-aligned access faults (including inside
         //   syscalls copying directly to the VMO).
-        // * When `!is_always_cpu_accessible`: uncached prevents speculative prefetching into
-        //   HW-protected ranges (which causes aarch64 DECERR SErrors). An alternative would be
-        //   dynamically mapping only pages known to be unprotected, but a whole-VMO uncached
-        //   mapping is simpler and fast enough since only a small fraction of pages are accessed.
+        // * When `!is_always_cpu_accessible && is_ever_cpu_accessible` (part-time protected pools):
+        //   uncached prevents speculative prefetching into HW-protected ranges (which causes
+        //   aarch64 DECERR SErrors). An alternative would be dynamically mapping only pages known
+        //   to be unprotected, but a whole-VMO uncached mapping is simpler and fast enough since
+        //   only a small fraction of pages are accessed.
+        // * When `!is_ever_cpu_accessible` (full-time protected pools): keep the VMO uncached and
+        //   do not map it into sysmem's VMAR at all.
         // Zircon only permits `ZX_VMO_CHILD_SLICE` on `UnCached` paged VMOs when
         // `ZX_INFO_VMO_CONTIGUOUS` is set; under `fake-bti` in unit tests, `create_contiguous`
         // returns a non-contiguous paged VMO (where HW-protected speculative prefetching does not
@@ -1862,25 +1903,31 @@ impl ContiguousPooledMemoryAllocator {
         let unpin_status = unsafe { pool_pmt.unpin() };
         debug_assert_eq!(unpin_status, Ok(()));
 
-        // Map `contiguous_vmo` cached only when `is_always_cpu_accessible` to avoid SErrors from
-        // speculative prefetching of HW-protected pages.
+        // Map `contiguous_vmo` only when `is_ever_cpu_accessible`, and cached only when
+        // `is_always_cpu_accessible`, to avoid wasting VMAR space or triggering SErrors from
+        // speculative prefetching of full-time HW-protected pages.
         //
         // TODO(https://fxbug.dev/42179016): Currently Zircon's physmap has
         // `!is_always_cpu_accessible` pages mapped cached, which is suspected to be the cause of
         // some SErrors related to `protected_memory_size` (one fix would be mapping those
         // contiguous VMO pages uncached in the physmap).
-        let mapping =
-            PoolMapping::map(&local_contiguous_vmo, self.core.size).map_err(|status| {
-                log::error!("mapping contiguous_vmo failed - fatal - status: {status}");
-                status
-            })?;
-        self.core.mapping = Some(mapping);
+        self.core.mapping = if self.core.is_ever_cpu_accessible {
+            let mapping =
+                PoolMapping::map(&local_contiguous_vmo, self.core.size).map_err(|status| {
+                    log::error!("mapping contiguous_vmo failed - fatal - status: {status}");
+                    status
+                })?;
+            Some(mapping)
+        } else {
+            None
+        };
 
-        // Assume cannot decommit until proven otherwise. Paged VMOs may or may not support
-        // decommit depending on whether it was enabled via kernel command-line flag; probe support
-        // by attempting a decommit and committing the page back.
+        // Assume cannot decommit until proven otherwise. Paged CPU-accessible VMOs may or may not
+        // support decommit depending on whether it was enabled via kernel command-line flag; probe
+        // support by attempting a decommit and committing the page back. Full-time protected
+        // (`!is_ever_cpu_accessible`) pools must never be decommitted/loaned.
         self.core.can_decommit = false;
-        if is_paged {
+        if is_paged && self.core.is_ever_cpu_accessible {
             let page_size = u64::from(zx::system_get_page_size());
             if local_contiguous_vmo.op_range(zx::VmoOp::DECOMMIT, 0, page_size).is_ok() {
                 local_contiguous_vmo.op_range(zx::VmoOp::COMMIT, 0, page_size).map_err(
@@ -2230,6 +2277,41 @@ impl ContiguousPooledMemoryAllocator {
             self.step_timer_task = Some(task);
         }
     }
+
+    /// Undoes the post-commit portion of a failed `allocate()` and returns `region` to
+    /// `region_bookkeeper`.
+    ///
+    /// * If `added_protected_range` is `Some`, deletes that protected range (mirroring the
+    ///   protected-range branch of `delete()`); the region's pages are covered by HW protection
+    ///   bookkeeping, so they're not re-patterned or re-loaned here.
+    /// * Otherwise, if the pool is ever CPU-accessible, re-patterns/re-loans the region's unused
+    ///   (unprotected) pages via `on_region_unused` (mirroring the non-protected branch of
+    ///   `delete()`), undoing `check_unused_range`'s zeroing and `commit_region`'s re-commit.
+    ///
+    /// Preconditions:
+    /// * `region` was obtained from `region_bookkeeper` and committed earlier in the same
+    ///   `allocate()` call, and hasn't been inserted into `self.regions`.
+    /// * No child VMO (or other handle) aliasing `region` is still alive, since
+    ///   `on_region_unused` writes guard patterns into / decommits the region's pages.
+    /// * `added_protected_range` is `Some` iff `ProtectedRanges::add_range` succeeded for
+    ///   `region` in this `allocate()` call (`None` if it failed or wasn't attempted).
+    fn rollback_post_commit_allocation(
+        &mut self,
+        region: Region,
+        added_protected_range: Option<Range>,
+    ) {
+        if let Some(old_range) = added_protected_range {
+            if let Some(pr) = self.protected_ranges.as_mut() {
+                let mut control = RangesControl { core: &mut self.core };
+                pr.delete_range(&mut control, old_range);
+            }
+            self.ensure_stepping_toward_optimal_protected_ranges();
+            self.core.update_loanable_metrics(self.protected_ranges.as_ref());
+        } else if self.core.is_ever_cpu_accessible {
+            self.core.on_region_unused(self.protected_ranges.as_ref(), region);
+        }
+        self.core.region_bookkeeper.return_region(region);
+    }
 }
 
 impl MemoryAllocator for ContiguousPooledMemoryAllocator {
@@ -2345,6 +2427,7 @@ impl MemoryAllocator for ContiguousPooledMemoryAllocator {
             self.protected_ranges.is_some(),
             !self.core.is_always_cpu_accessible && self.core.is_ever_cpu_accessible
         );
+        let mut added_protected_range: Option<Range> = None;
         if !self.core.is_always_cpu_accessible {
             let new_range = Range::begin_length(region.base, region.size);
             if let Some(pr) = self.protected_ranges.as_mut() {
@@ -2353,12 +2436,10 @@ impl MemoryAllocator for ContiguousPooledMemoryAllocator {
                     pr.add_range(&mut control, new_range)
                 };
                 if !added {
-                    // Temporary porting note: matches pre-port C++ `Allocate`, which returned the
-                    // region to `region_allocator_` without re-patterning/re-loaning or deleting
-                    // any added protected range on post-commit error paths.
-                    self.core.region_bookkeeper.return_region(region);
+                    self.rollback_post_commit_allocation(region, None);
                     return Err(zx::Status::NO_MEMORY);
                 }
+                added_protected_range = Some(new_range);
                 self.ensure_stepping_toward_optimal_protected_ranges();
             } else {
                 debug_assert!(!self.core.is_ever_cpu_accessible);
@@ -2383,47 +2464,84 @@ impl MemoryAllocator for ContiguousPooledMemoryAllocator {
             }
         }
 
-        self.core.trace_pool_size(false);
-
         // We do not place internal guard regions around `!is_always_cpu_accessible` buffers, since
         // a guard page could already be under a protected range and deprotecting a page is
         // expected to change/scramble its contents (to ensure no protected data can be read back).
         debug_assert!(self.core.is_always_cpu_accessible || internal_guard_size == 0);
         if internal_guard_size > 0 {
-            let guard_data = &self.core.guard_region_data[..self.core.guard_region_size as usize];
-            if let Err(status) = self.core.vmo().write(guard_data, region.base) {
+            let guard_section_len = self.core.guard_region_size as usize;
+            let pre_write_res = self
+                .core
+                .vmo()
+                .write(&self.core.guard_region_data[..guard_section_len], region.base);
+            if let Err(status) = pre_write_res {
                 log::error!("Failed to write pre-guard region: {status}");
-                self.core.region_bookkeeper.return_region(region);
+                self.rollback_post_commit_allocation(region, added_protected_range);
                 return Err(status);
             }
-            if let Err(status) =
-                self.core.vmo().write(guard_data, region.base + internal_guard_size + raw_vmo_size)
-            {
+            let post_write_res = self.core.vmo().write(
+                &self.core.guard_region_data[..guard_section_len],
+                region.base + internal_guard_size + raw_vmo_size,
+            );
+            if let Err(status) = post_write_res {
                 log::error!("Failed to write post-guard region: {status}");
-                self.core.region_bookkeeper.return_region(region);
+                self.rollback_post_commit_allocation(region, added_protected_range);
                 return Err(status);
             }
         }
 
-        let result_parent_vmo = match self.core.vmo().create_child(
-            zx::VmoChildOptions::SLICE,
-            region.base + internal_guard_size,
-            raw_vmo_size,
-        ) {
+        let create_child_res = {
+            #[cfg(test)]
+            let injected = match self.core.fail_next_allocate {
+                Some(AllocateFailPoint::CreateChild(status)) => {
+                    self.core.fail_next_allocate = None;
+                    Some(Err(status))
+                }
+                _ => None,
+            };
+            #[cfg(not(test))]
+            let injected: Option<Result<zx::Vmo, zx::Status>> = None;
+            injected.unwrap_or_else(|| {
+                self.core.vmo().create_child(
+                    zx::VmoChildOptions::SLICE,
+                    region.base + internal_guard_size,
+                    raw_vmo_size,
+                )
+            })
+        };
+        let result_parent_vmo = match create_child_res {
             Ok(vmo) => vmo,
             Err(status) => {
                 log::error!("Failed vmo.create_child(SLICE, ...): {status}");
-                self.core.region_bookkeeper.return_region(region);
+                self.rollback_post_commit_allocation(region, added_protected_range);
                 return Err(status);
             }
         };
 
         // `Sysmem*-child` VMOs are slices backed by `contiguous_vmo` and take no extra RAM.
-        if let Err(status) = result_parent_vmo.set_name(&self.core.child_name) {
+        let set_name_res = {
+            #[cfg(test)]
+            let injected = match self.core.fail_next_allocate {
+                Some(AllocateFailPoint::SetName(status)) => {
+                    self.core.fail_next_allocate = None;
+                    Some(Err(status))
+                }
+                _ => None,
+            };
+            #[cfg(not(test))]
+            let injected: Option<Result<(), zx::Status>> = None;
+            injected.unwrap_or_else(|| result_parent_vmo.set_name(&self.core.child_name))
+        };
+        if let Err(status) = set_name_res {
             log::error!("Failed vmo.set_name(...): {status}");
-            self.core.region_bookkeeper.return_region(region);
+            // Close the child slice before rollback re-patterns/re-loans `region` so no live handle
+            // aliases pages that `on_region_unused` writes to or decommits.
+            drop(result_parent_vmo);
+            self.rollback_post_commit_allocation(region, added_protected_range);
             return Err(status);
         }
+
+        self.core.trace_pool_size(false);
 
         let koid = result_parent_vmo.koid().expect("result_parent_vmo.koid() failed");
         let child_node = self.core.node.create_child(format!("vmo-{}", koid.raw_koid()));
@@ -2470,7 +2588,9 @@ impl MemoryAllocator for ContiguousPooledMemoryAllocator {
         // After `clear_ready()` (clean SecureMem disconnect) or `on_server_shutdown()`,
         // `protected_ranges` has already been taken and HW protection may still be (or may
         // have been) torn down outside our control, so skip `ProtectedRanges` bookkeeping and
-        // don't touch the freed region's pages via REE (no re-patterning or loaning).
+        // don't touch the freed region's pages via REE (no re-patterning or loaning). The
+        // freed region stays committed and unpatterned until a later `set_ready()` ->
+        // `setup_unused_pages()` walks all available regions, if that ever happens.
         if self.core.is_ready {
             debug_assert_eq!(
                 self.protected_ranges.is_some(),
@@ -2484,7 +2604,7 @@ impl MemoryAllocator for ContiguousPooledMemoryAllocator {
                     pr.delete_range(&mut control, old_range);
                 }
                 self.ensure_stepping_toward_optimal_protected_ranges();
-            } else {
+            } else if self.core.is_ever_cpu_accessible {
                 self.core.on_region_unused(None, region_data.region);
             }
         }
@@ -2611,8 +2731,10 @@ impl MemoryAllocator for ContiguousPooledMemoryAllocator {
 mod tests {
     use super::*;
     use crate::metrics::SysmemMetrics;
+    use crate::protected_ranges::ProtectedRangesCoreControl;
     use crate::snapshot_annotation::SnapshotAnnotationRegister;
     use fuchsia_inspect::reader;
+    use std::collections::BTreeSet;
 
     const VMO_SIZE: u64 = 4096;
     const VMO_COUNT: u64 = 1024;
@@ -2621,20 +2743,100 @@ mod tests {
     const BUFFER_COLLECTION_ID: u64 = 12;
     const BUFFER_INDEX: u32 = 24;
 
+    struct FakeProtectedRangesCoreControl {
+        is_dynamic: bool,
+        granularity: u64,
+        max_range_count: u64,
+        active_ranges: BTreeSet<Range>,
+        add_count: usize,
+        del_count: usize,
+        mod_count: usize,
+        disconnected: bool,
+    }
+
+    impl FakeProtectedRangesCoreControl {
+        fn with_config(granularity: u64, max_range_count: u64) -> Self {
+            Self {
+                is_dynamic: true,
+                granularity,
+                max_range_count,
+                active_ranges: BTreeSet::new(),
+                add_count: 0,
+                del_count: 0,
+                mod_count: 0,
+                disconnected: false,
+            }
+        }
+    }
+
+    impl ProtectedRangesCoreControl for FakeProtectedRangesCoreControl {
+        fn is_dynamic(&self) -> bool {
+            assert!(!self.disconnected);
+            self.is_dynamic
+        }
+
+        fn max_range_count(&self) -> u64 {
+            assert!(!self.disconnected);
+            self.max_range_count
+        }
+
+        fn range_granularity(&self) -> u64 {
+            assert!(!self.disconnected);
+            self.granularity
+        }
+
+        fn has_mod_protected_range(&self) -> bool {
+            assert!(!self.disconnected);
+            true
+        }
+
+        fn add_protected_range(&mut self, range: Range) {
+            assert!(!self.disconnected);
+            assert!(self.active_ranges.insert(range));
+            self.add_count += 1;
+        }
+
+        fn del_protected_range(&mut self, range: Range) {
+            assert!(!self.disconnected);
+            assert!(self.active_ranges.remove(&range));
+            self.del_count += 1;
+        }
+
+        fn mod_protected_range(&mut self, old_range: Range, new_range: Range) {
+            assert!(!self.disconnected);
+            assert!(self.active_ranges.remove(&old_range));
+            assert!(self.active_ranges.insert(new_range));
+            self.mod_count += 1;
+        }
+
+        fn zero_protected_sub_range(&mut self, _is_covering_range_explicit: bool, _range: Range) {
+            assert!(!self.disconnected);
+        }
+    }
+
     struct FakeOwner {
         inspector: inspect::Inspector,
         bti: fake_bti::FakeBti,
         snapshot_annotation_register: Option<SnapshotAnnotationRegister>,
         metrics: SysmemMetrics,
+        protected_ranges_control: FakeProtectedRangesCoreControl,
     }
 
     impl FakeOwner {
         fn new() -> Self {
+            Self::with_protected_config(64 * 1024, 8)
+        }
+
+        fn with_protected_config(granularity: u64, max_range_count: u64) -> Self {
             Self {
                 inspector: inspect::Inspector::default(),
                 bti: fake_bti::FakeBti::create().unwrap(),
                 snapshot_annotation_register: None,
                 metrics: SysmemMetrics::new(),
+                protected_ranges_control: FakeProtectedRangesCoreControl::with_config(
+                    granularity,
+                    max_range_count,
+                ),
             }
         }
     }
@@ -2654,6 +2856,12 @@ mod tests {
         }
         fn metrics(&mut self) -> &mut SysmemMetrics {
             &mut self.metrics
+        }
+        fn protected_ranges_core_control(
+            &mut self,
+            _heap: &fsysmem2::Heap,
+        ) -> &mut dyn ProtectedRangesCoreControl {
+            &mut self.protected_ranges_control
         }
     }
 
@@ -2698,15 +2906,19 @@ mod tests {
         a.set_ready();
     }
 
-    fn read_uint_prop(inspector: &inspect::Inspector, prop_name: &str) -> u64 {
-        let mut exec = fasync::LocalExecutor::default();
-        let hierarchy = exec.run_singlethreaded(reader::read(inspector)).unwrap();
+    async fn read_uint_prop_async(inspector: &inspect::Inspector, prop_name: &str) -> u64 {
+        let hierarchy = reader::read(inspector).await.unwrap();
         let child = hierarchy.get_child("test-pool").expect("test-pool child missing");
         child
             .get_property(prop_name)
             .unwrap_or_else(|| panic!("property {prop_name} missing"))
             .uint()
             .unwrap_or_else(|| panic!("property {prop_name} is not uint"))
+    }
+
+    fn read_uint_prop(inspector: &inspect::Inspector, prop_name: &str) -> u64 {
+        let mut exec = fasync::LocalExecutor::default();
+        exec.run_singlethreaded(read_uint_prop_async(inspector, prop_name))
     }
 
     /// Advances a fake-time `TestExecutor` by `duration`, waking each scheduled timer in order.
@@ -3182,94 +3394,14 @@ mod tests {
         }
     }
 
-    struct FakeProtectedControl {
-        granularity: u64,
-        add_count: usize,
-        del_count: usize,
-        mod_count: usize,
-    }
-
-    impl FakeProtectedControl {
-        fn new(granularity: u64) -> Self {
-            Self { granularity, add_count: 0, del_count: 0, mod_count: 0 }
-        }
-    }
-
-    impl crate::protected_ranges::ProtectedRangesCoreControl for FakeProtectedControl {
-        fn is_dynamic(&self) -> bool {
-            true
-        }
-        fn max_range_count(&self) -> u64 {
-            // `max_logical_range_count = max_range_count - 1 = 2` with `has_mod_protected_range`.
-            3
-        }
-        fn range_granularity(&self) -> u64 {
-            self.granularity
-        }
-        fn has_mod_protected_range(&self) -> bool {
-            true
-        }
-        fn add_protected_range(&mut self, _range: Range) {
-            self.add_count += 1;
-        }
-        fn del_protected_range(&mut self, _range: Range) {
-            self.del_count += 1;
-        }
-        fn mod_protected_range(&mut self, _old_range: Range, _new_range: Range) {
-            self.mod_count += 1;
-        }
-        fn zero_protected_sub_range(&mut self, _is_covering_range_explicit: bool, _range: Range) {}
-    }
-
-    struct ProtectedFakeOwner {
-        inspector: inspect::Inspector,
-        bti: fake_bti::FakeBti,
-        metrics: SysmemMetrics,
-        control: FakeProtectedControl,
-    }
-
-    impl ProtectedFakeOwner {
-        fn new(granularity: u64) -> Self {
-            Self {
-                inspector: inspect::Inspector::default(),
-                bti: fake_bti::FakeBti::create().unwrap(),
-                metrics: SysmemMetrics::new(),
-                control: FakeProtectedControl::new(granularity),
-            }
-        }
-    }
-
-    impl MemoryAllocatorOwner for ProtectedFakeOwner {
-        fn heap_node(&self) -> &inspect::Node {
-            self.inspector.root()
-        }
-        fn bti(&self) -> Option<&zx::Bti> {
-            Some(&self.bti)
-        }
-        fn create_physical_vmo(&self, _base: u64, size: u64) -> Result<zx::Vmo, zx::Status> {
-            zx::Vmo::create(size)
-        }
-        fn snapshot_annotation_register(&mut self) -> Option<&mut SnapshotAnnotationRegister> {
-            None
-        }
-        fn metrics(&mut self) -> &mut SysmemMetrics {
-            &mut self.metrics
-        }
-        fn protected_ranges_core_control(
-            &mut self,
-            _heap: &fsysmem2::Heap,
-        ) -> &mut dyn crate::protected_ranges::ProtectedRangesCoreControl {
-            &mut self.control
-        }
-    }
-
     #[fuchsia::test]
     fn clear_ready_then_set_ready_resumes_optimal_stepping() {
         let mut exec = fasync::TestExecutor::new_with_fake_time();
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000));
 
         let granularity = 64 * 1024u64;
-        let owner = Rc::new(RefCell::new(ProtectedFakeOwner::new(granularity)));
+        // `max_range_count = 3` (`max_logical_range_count = 2` with `has_mod_protected_range`).
+        let owner = Rc::new(RefCell::new(FakeOwner::with_protected_config(granularity, 3)));
         let root = owner.borrow().inspector.root().clone_weak();
         let owner_weak =
             Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
@@ -3340,13 +3472,13 @@ mod tests {
         alloc.borrow_mut().delete(b5);
         assert!(alloc.borrow().step_timer_task.is_some());
 
-        let ops_before = owner.borrow().control.add_count
-            + owner.borrow().control.del_count
-            + owner.borrow().control.mod_count;
+        let ops_before = owner.borrow().protected_ranges_control.add_count
+            + owner.borrow().protected_ranges_control.del_count
+            + owner.borrow().protected_ranges_control.mod_count;
         run_for(&mut exec, STEP_TOWARD_OPTIMAL_PROTECTED_RANGES_PERIOD * 10);
-        let ops_after = owner.borrow().control.add_count
-            + owner.borrow().control.del_count
-            + owner.borrow().control.mod_count;
+        let ops_after = owner.borrow().protected_ranges_control.add_count
+            + owner.borrow().protected_ranges_control.del_count
+            + owner.borrow().protected_ranges_control.mod_count;
         assert!(
             ops_after > ops_before,
             "optimal-range stepping should run after clear_ready -> set_ready"
@@ -3369,7 +3501,7 @@ mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000));
 
         let granularity = 64 * 1024u64;
-        let owner = Rc::new(RefCell::new(ProtectedFakeOwner::new(granularity)));
+        let owner = Rc::new(RefCell::new(FakeOwner::with_protected_config(granularity, 3)));
         let root = owner.borrow().inspector.root().clone_weak();
         let owner_weak =
             Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
@@ -3394,7 +3526,7 @@ mod tests {
         let settings = make_settings(granularity);
         let live_vmo =
             alloc.borrow_mut().allocate(granularity, None, &settings, Some("live"), 3, 0).unwrap();
-        assert_eq!(owner.borrow().control.add_count, 1);
+        assert_eq!(owner.borrow().protected_ranges_control.add_count, 1);
 
         // Simulate forced server shutdown while a protected allocation and active HW range still
         // exist: `on_server_shutdown()` must safely drop/quarantine the PMT *without* calling
@@ -3404,7 +3536,7 @@ mod tests {
         assert!(pmo_count_before > 0);
         alloc.borrow_mut().on_server_shutdown();
         assert!(!alloc.borrow().is_ready());
-        assert_eq!(owner.borrow().control.del_count, 0);
+        assert_eq!(owner.borrow().protected_ranges_control.del_count, 0);
         assert_eq!(
             owner.borrow().bti.info().unwrap().pmo_count,
             pmo_count_before,
@@ -3420,7 +3552,7 @@ mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000));
 
         let granularity = 64 * 1024u64;
-        let owner = Rc::new(RefCell::new(ProtectedFakeOwner::new(granularity)));
+        let owner = Rc::new(RefCell::new(FakeOwner::with_protected_config(granularity, 3)));
         let root = owner.borrow().inspector.root().clone_weak();
         let owner_weak =
             Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
@@ -3446,7 +3578,7 @@ mod tests {
         let settings = make_settings(granularity);
         let live_vmo =
             alloc.borrow_mut().allocate(granularity, None, &settings, Some("live"), 4, 0).unwrap();
-        assert_eq!(owner.borrow().control.add_count, 1);
+        assert_eq!(owner.borrow().protected_ranges_control.add_count, 1);
         let pmo_count_pinned = owner.borrow().bti.info().unwrap().pmo_count;
         assert!(
             pmo_count_pinned > pmo_count_baseline,
@@ -3466,5 +3598,483 @@ mod tests {
 
         alloc.borrow_mut().delete(live_vmo);
         drop(alloc);
+    }
+
+    /// Replaces `alloc`'s pool VMO handle with one lacking `rights_to_strip` and returns a
+    /// full-rights handle for restoring the pool VMO afterward.
+    fn strip_contiguous_vmo_rights(
+        alloc: &Rc<RefCell<ContiguousPooledMemoryAllocator>>,
+        rights_to_strip: zx::Rights,
+    ) -> zx::Vmo {
+        let mut a = alloc.borrow_mut();
+        let vmo = a.core.contiguous_vmo.take().unwrap();
+        let backup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let info = vmo.basic_info().unwrap();
+        let restricted = vmo.replace_handle(info.rights - rights_to_strip).unwrap();
+        a.core.contiguous_vmo = Some(restricted);
+        backup
+    }
+
+    /// Replaces `alloc`'s pool VMO handle with one lacking `ZX_RIGHT_DUPLICATE` (so `allocate()`
+    /// fails at `create_child` after committing the region) and returns a full-rights handle for
+    /// restoring the pool VMO afterward.
+    fn make_contiguous_vmo_non_duplicable(
+        alloc: &Rc<RefCell<ContiguousPooledMemoryAllocator>>,
+    ) -> zx::Vmo {
+        strip_contiguous_vmo_rights(alloc, zx::Rights::DUPLICATE)
+    }
+
+    /// Creates a ready part-time protected pool (`ProtectedRanges` active, unused pages guarded,
+    /// no guard regions) with the specified `can_be_torn_down` setting.
+    fn make_part_time_protected_allocator(
+        owner: &Rc<RefCell<FakeOwner>>,
+        can_be_torn_down: bool,
+    ) -> Rc<RefCell<ContiguousPooledMemoryAllocator>> {
+        let root = owner.borrow().inspector.root().clone_weak();
+        let owner_weak =
+            Rc::downgrade(&(Rc::clone(owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
+        let alloc = ContiguousPooledMemoryAllocator::new(
+            owner_weak,
+            &root,
+            ContiguousPooledConfig {
+                heap_name: VMO_NAME,
+                heap: Some(sysmem_version::make_heap("HEAP_TYPE.PROTECTED_TEST", 0)),
+                size: VMO_SIZE * VMO_COUNT,
+                is_always_cpu_accessible: false,
+                is_ever_cpu_accessible: true,
+                is_ever_zircon_accessible: true,
+                is_ready: false,
+                can_be_torn_down,
+                enable_async_tasks: false,
+            },
+        );
+        {
+            let mut a = alloc.borrow_mut();
+            a.init(0).unwrap();
+            a.init_guard_region(GuardRegionConfig {
+                guard_region_size: 0,
+                unused_pages_guarded: true,
+                unused_guard_pattern_period_bytes: None,
+                unused_page_check_cycle_period: zx::MonotonicDuration::from_seconds(600),
+                internal_guard_regions: false,
+                crash_on_guard_failure: true,
+                enable_timers: false,
+            });
+            a.set_ready();
+        }
+        alloc
+    }
+
+    #[fuchsia::test]
+    async fn allocate_rollback_repatterns_unused_pages_in_cpu_accessible_pool() {
+        let page_size = u64::from(zx::system_get_page_size());
+        let settings = make_settings(VMO_SIZE);
+
+        // CPU-accessible pool with unused guard pattern on every page. Verify that a post-commit
+        // failure (`create_child` failing after `check_unused_range` zeroed the guard pattern)
+        // re-patterns the freed pages so no false `BAD DMA WRITE` is reported.
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let alloc = make_allocator(&owner, false);
+        {
+            let mut a = alloc.borrow_mut();
+            a.init(0).unwrap();
+            a.init_guard_region(GuardRegionConfig {
+                guard_region_size: page_size,
+                unused_pages_guarded: true,
+                unused_guard_pattern_period_bytes: Some(page_size),
+                unused_page_check_cycle_period: zx::MonotonicDuration::from_seconds(2),
+                internal_guard_regions: true,
+                crash_on_guard_failure: true,
+                enable_timers: false,
+            });
+            a.set_ready();
+            a.setup_unused_pages();
+        }
+
+        let full_vmo = make_contiguous_vmo_non_duplicable(&alloc);
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                VMO_SIZE,
+                None,
+                &settings,
+                Some("fail-slice"),
+                BUFFER_COLLECTION_ID,
+                BUFFER_INDEX
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        // `used_size` must remain 0 (`trace_pool_size` was not called on failed `allocate()`).
+        let inspector = owner.borrow().inspector.clone();
+        assert_eq!(read_uint_prop_async(&inspector, "used_size").await, 0);
+        // Only the two external guard pages carved out by `init_guard_region()` remain accounted
+        // for in `region_bookkeeper`.
+        assert_eq!(
+            alloc.borrow().core.region_bookkeeper.allocated_bytes(),
+            2 * page_size,
+            "only the two external guard pages should remain allocated in region_bookkeeper"
+        );
+
+        alloc.borrow_mut().core.contiguous_vmo = Some(full_vmo);
+        for _ in 0..UNUSED_CHECK_PARTIAL_COUNT {
+            alloc.borrow_mut().check_unused_pages_tick();
+        }
+        assert_eq!(alloc.borrow().failed_guard_region_checks(), 0);
+
+        let vmo = alloc
+            .borrow_mut()
+            .allocate(VMO_SIZE, None, &settings, Some("ok"), BUFFER_COLLECTION_ID, BUFFER_INDEX)
+            .unwrap();
+        assert_eq!(alloc.borrow().failed_guard_region_checks(), 0);
+        alloc.borrow_mut().delete(vmo);
+    }
+
+    #[fuchsia::test]
+    async fn allocate_rollback_deletes_added_protected_range() {
+        let settings = make_settings(VMO_SIZE);
+
+        // Part-time protected pool (`ProtectedRanges` active). Verify that a post-commit failure
+        // after `pr.add_range` rolls back the added protected range so `ProtectedRanges` does not
+        // leak an active range.
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let alloc = make_part_time_protected_allocator(&owner, true);
+
+        // First allocation establishes the 64 KiB HW range (`FakeProtectedRangesCoreControl`
+        // granularity), so a second 4 KiB allocation inside that block succeeds in
+        // `pr.add_range` without needing to add another HW range.
+        let vmo1 = alloc
+            .borrow_mut()
+            .allocate(VMO_SIZE, None, &settings, Some("p1"), BUFFER_COLLECTION_ID, 0)
+            .unwrap();
+
+        let full_vmo = make_contiguous_vmo_non_duplicable(&alloc);
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                VMO_SIZE,
+                None,
+                &settings,
+                Some("p2-fail"),
+                BUFFER_COLLECTION_ID,
+                1
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+
+        alloc.borrow_mut().core.contiguous_vmo = Some(full_vmo);
+        // If the failed allocation leaked its requested range, deleting `vmo1` alone would leave
+        // the shared 64 KiB HW range active.
+        alloc.borrow_mut().delete(vmo1);
+        assert!(owner.borrow().protected_ranges_control.active_ranges.is_empty());
+        assert!(alloc.borrow().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn allocate_rollback_on_set_name_failure_deletes_standalone_protected_range() {
+        let settings = make_settings(VMO_SIZE);
+
+        // Standalone part-time protected allocation failing at `result_parent_vmo.set_name()`:
+        // verifies dropping `result_parent_vmo` before rollback deletes the standalone HW range,
+        // unpins its PMT, and returns the region without bumping `used_size`.
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let alloc = make_part_time_protected_allocator(&owner, true);
+        let pmo_count_baseline = owner.borrow().bti.info().unwrap().pmo_count;
+
+        // Inject a `set_name()` failure directly: Zircon's `zx_vmo_create_child(SLICE)` always
+        // grants `ZX_RIGHT_SET_PROPERTY` on the child handle regardless of the parent VMO's rights.
+        alloc.borrow_mut().core.fail_next_allocate =
+            Some(AllocateFailPoint::SetName(zx::Status::ACCESS_DENIED));
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                VMO_SIZE,
+                None,
+                &settings,
+                Some("set-name-fail"),
+                BUFFER_COLLECTION_ID,
+                0
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+
+        assert!(owner.borrow().protected_ranges_control.active_ranges.is_empty());
+        assert_eq!(owner.borrow().bti.info().unwrap().pmo_count, pmo_count_baseline);
+        assert_eq!(alloc.borrow().core.region_bookkeeper.allocated_bytes(), 0);
+        let inspector = owner.borrow().inspector.clone();
+        assert_eq!(read_uint_prop_async(&inspector, "used_size").await, 0);
+        assert!(alloc.borrow().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn allocate_rollback_on_pre_guard_write_failure_repatterns_unused_pages() {
+        let page_size = u64::from(zx::system_get_page_size());
+        let settings = make_settings(VMO_SIZE);
+
+        // CPU-accessible pool with internal guard regions and `can_decommit = false`: stripping
+        // `ZX_RIGHT_WRITE` causes `vmo().write()` for the pre-guard region to fail with
+        // `ACCESS_DENIED`, exercising the `pre_write_res` rollback path.
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let alloc = make_allocator(&owner, false);
+        {
+            let mut a = alloc.borrow_mut();
+            a.init(0).unwrap();
+            a.core.can_decommit = false;
+            a.init_guard_region(GuardRegionConfig {
+                guard_region_size: page_size,
+                unused_pages_guarded: true,
+                unused_guard_pattern_period_bytes: Some(page_size),
+                unused_page_check_cycle_period: zx::MonotonicDuration::from_seconds(2),
+                internal_guard_regions: true,
+                crash_on_guard_failure: true,
+                enable_timers: false,
+            });
+            a.set_ready();
+            a.setup_unused_pages();
+        }
+
+        let full_vmo = strip_contiguous_vmo_rights(&alloc, zx::Rights::WRITE);
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                VMO_SIZE,
+                None,
+                &settings,
+                Some("pre-guard-fail"),
+                BUFFER_COLLECTION_ID,
+                0
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        alloc.borrow_mut().core.contiguous_vmo = Some(full_vmo);
+
+        let inspector = owner.borrow().inspector.clone();
+        assert_eq!(read_uint_prop_async(&inspector, "used_size").await, 0);
+        assert_eq!(
+            alloc.borrow().core.region_bookkeeper.allocated_bytes(),
+            2 * page_size,
+            "only the two external guard pages should remain allocated in region_bookkeeper"
+        );
+        for _ in 0..UNUSED_CHECK_PARTIAL_COUNT {
+            alloc.borrow_mut().check_unused_pages_tick();
+        }
+        assert_eq!(alloc.borrow().failed_guard_region_checks(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn allocate_rollback_updates_loanable_metrics_for_non_dynamic_pool() {
+        let settings = make_settings(VMO_SIZE);
+        let pool_size = VMO_SIZE * VMO_COUNT;
+
+        // On a non-dynamic pool, `pr.add_range()` covers the entire pool and `pr.delete_range()`
+        // during rollback keeps that range active (`ranges_bytes: 0 -> pool_size`). Verify
+        // `rollback_post_commit_allocation()` refreshes Inspect `loanable_bytes` immediately.
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        owner.borrow_mut().protected_ranges_control.is_dynamic = false;
+        let alloc = make_part_time_protected_allocator(&owner, true);
+        let inspector = owner.borrow().inspector.clone();
+        assert_eq!(read_uint_prop_async(&inspector, "loanable_bytes").await, pool_size);
+
+        // Inject a post-`add_range()` `create_child()` failure rather than stripping
+        // `ZX_RIGHT_DUPLICATE` from `contiguous_vmo`, because `FakeBti::pin()` inside
+        // `add_protected_range()` requires `ZX_RIGHT_DUPLICATE` on the pool VMO.
+        alloc.borrow_mut().core.fail_next_allocate =
+            Some(AllocateFailPoint::CreateChild(zx::Status::ACCESS_DENIED));
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                VMO_SIZE,
+                None,
+                &settings,
+                Some("non-dynamic-fail"),
+                BUFFER_COLLECTION_ID,
+                0
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+
+        assert_eq!(read_uint_prop_async(&inspector, "loanable_bytes").await, 0);
+        assert!(alloc.borrow().is_empty());
+        // SAFETY: Test-only fake HW protection control; tear down the remaining non-dynamic
+        // protected range cleanly before dropping `alloc`.
+        unsafe {
+            alloc.borrow_mut().clear_ready();
+        }
+    }
+
+    #[fuchsia::test]
+    async fn allocate_rollback_after_add_range_failure_returns_region() {
+        let settings = make_settings(VMO_SIZE);
+        let settings_64k = make_settings(64 * 1024);
+
+        // Part-time protected pool where `pr.add_range` fails (its `use_range()` commit fails).
+        // This is the only rollback path that calls `on_region_unused(Some(pr), region)`.
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let alloc = make_part_time_protected_allocator(&owner, true);
+        let inspector = owner.borrow().inspector.clone();
+        let commits_failed_before = read_uint_prop_async(&inspector, "commits_failed").await;
+
+        // Establish a live 64 KiB HW range `[0, 64 KiB)` with `vmo1` (`[0, 4 KiB)`). Then fail a
+        // 64 KiB allocation (`[4 KiB, 68 KiB)`) straddling that boundary: rollback must decommit
+        // the unprotected page `[64 KiB, 68 KiB)` without decommitting inside `[0, 64 KiB)`.
+        let vmo1 = alloc
+            .borrow_mut()
+            .allocate(VMO_SIZE, None, &settings, Some("live-vmo1"), BUFFER_COLLECTION_ID, 0)
+            .unwrap();
+        assert!(alloc.borrow().core.can_decommit);
+        let committed_baseline = alloc.borrow().pool_vmo_for_test().info().unwrap().committed_bytes;
+
+        // Let `allocate()`'s own `commit_region([4 KiB, 68 KiB))` succeed, then fail the next
+        // commit, which is `ProtectedRanges::add_range` -> `use_range([64 KiB, 128 KiB))`.
+        alloc.borrow().core.fail_commit_region_after.set(Some(1));
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                64 * 1024,
+                None,
+                &settings_64k,
+                Some("add-range-fail"),
+                BUFFER_COLLECTION_ID,
+                1
+            ),
+            Err(zx::Status::NO_MEMORY)
+        );
+        // The injected failure was consumed by `use_range()`, not by `allocate()`'s own
+        // `commit_region(region)` (whose failure would bump `commits_failed`).
+        assert_eq!(alloc.borrow().core.fail_commit_region_after.get(), None);
+        assert_eq!(read_uint_prop_async(&inspector, "commits_failed").await, commits_failed_before);
+
+        // `committed_bytes` returning to exact baseline verifies `on_region_unused(Some(pr), ...)`
+        // both ran (decommitting `[64 KiB, 68 KiB)`) and respected `pr` (not decommitting inside
+        // the live `[0, 64 KiB)` HW range).
+        assert_eq!(
+            alloc.borrow().pool_vmo_for_test().info().unwrap().committed_bytes,
+            committed_baseline
+        );
+        assert_eq!(alloc.borrow().core.region_bookkeeper.allocated_bytes(), VMO_SIZE);
+
+        alloc.borrow_mut().delete(vmo1);
+        assert_eq!(alloc.borrow().core.region_bookkeeper.allocated_bytes(), 0);
+        assert!(owner.borrow().protected_ranges_control.active_ranges.is_empty());
+        assert!(alloc.borrow().is_empty());
+        for _ in 0..UNUSED_CHECK_PARTIAL_COUNT {
+            alloc.borrow_mut().check_unused_pages_tick();
+        }
+        assert_eq!(alloc.borrow().failed_guard_region_checks(), 0);
+
+        // The pool remains usable.
+        let vmo = alloc
+            .borrow_mut()
+            .allocate(VMO_SIZE, None, &settings, Some("ok"), BUFFER_COLLECTION_ID, 2)
+            .unwrap();
+        alloc.borrow_mut().delete(vmo);
+        assert!(owner.borrow().protected_ranges_control.active_ranges.is_empty());
+        assert_eq!(alloc.borrow().failed_guard_region_checks(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn delete_after_clear_ready_succeeds_without_panic() {
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let alloc = make_part_time_protected_allocator(&owner, false);
+
+        // Allocate `2 * VMO_SIZE` so the region covers both a patterned page (page 0) and a
+        // loaned page (page 1), allowing us to verify `on_region_unused()` does not run.
+        let alloc_size = 2 * VMO_SIZE;
+        let settings = make_settings(alloc_size);
+        let vmo = alloc
+            .borrow_mut()
+            .allocate(alloc_size, None, &settings, Some("secure-buf"), BUFFER_COLLECTION_ID, 0)
+            .unwrap();
+        assert!(!owner.borrow().protected_ranges_control.active_ranges.is_empty());
+        assert!(alloc.borrow().core.can_decommit);
+
+        let vmo_offset = alloc.borrow().vmo_region_offset_for_test(&vmo);
+        let sentinel = alloc.borrow().core.guard_region_data[0] ^ 0xFF;
+        vmo.write(&[sentinel], 0).unwrap();
+        vmo.write(&[0x5Au8], VMO_SIZE).unwrap();
+        let committed_before = alloc.borrow().pool_vmo_for_test().info().unwrap().committed_bytes;
+
+        // Simulate clean SecureMem disconnect: driver clears HW ranges and disconnects, then
+        // sysmem invokes `clear_ready()`.
+        {
+            let mut o = owner.borrow_mut();
+            o.protected_ranges_control.active_ranges.clear();
+            o.protected_ranges_control.disconnected = true;
+        }
+        // SAFETY: Simulated SecureMem disconnect tore down all HW protection ranges above.
+        unsafe {
+            alloc.borrow_mut().clear_ready();
+        }
+        assert!(!alloc.borrow().is_ready());
+
+        // Deleting an existing VMO after `clear_ready()` must not assert on `protected_ranges`,
+        // touch `ProtectedRangesCoreControl`, or access REE memory via `on_region_unused`.
+        alloc.borrow_mut().delete(vmo);
+        assert!(alloc.borrow().is_empty());
+
+        let mut read_back = [0u8; 1];
+        alloc.borrow().pool_vmo_for_test().read(&mut read_back, vmo_offset).unwrap();
+        assert_eq!(
+            read_back[0], sentinel,
+            "delete() after clear_ready() must not overwrite pages via on_region_unused()"
+        );
+        assert!(
+            alloc.borrow().pool_vmo_for_test().info().unwrap().committed_bytes >= committed_before,
+            "delete() after clear_ready() must not decommit pages via on_region_unused()"
+        );
+    }
+
+    #[fuchsia::test]
+    fn non_cpu_accessible_physical_pool_skips_mapping_and_decommit() {
+        let owner = Rc::new(RefCell::new(FakeOwner::new()));
+        let root = owner.borrow().inspector.root().clone_weak();
+        let owner_weak =
+            Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
+        let alloc = ContiguousPooledMemoryAllocator::new(
+            owner_weak,
+            &root,
+            ContiguousPooledConfig {
+                heap_name: c"tee-vdec-test",
+                heap: Some(sysmem_version::make_heap("HEAP_TYPE.VDEC_TEST", 0)),
+                size: VMO_SIZE * 16,
+                is_always_cpu_accessible: false,
+                is_ever_cpu_accessible: false,
+                is_ever_zircon_accessible: false,
+                is_ready: false,
+                can_be_torn_down: true,
+                enable_async_tasks: false,
+            },
+        );
+        {
+            let mut a = alloc.borrow_mut();
+            a.init_physical(0x1000_0000).unwrap();
+            assert!(
+                a.core.mapping.is_none(),
+                "!is_ever_cpu_accessible pools must not map their VMO"
+            );
+            assert!(
+                !a.core.can_decommit,
+                "!is_ever_cpu_accessible pools must not probe/enable decommit"
+            );
+            a.set_ready();
+        }
+
+        let settings = make_settings(VMO_SIZE);
+        let vmo = alloc
+            .borrow_mut()
+            .allocate(VMO_SIZE, None, &settings, Some("vdec-buf"), BUFFER_COLLECTION_ID, 0)
+            .unwrap();
+        alloc.borrow_mut().delete(vmo);
+        assert!(alloc.borrow().is_empty());
+
+        // Exercise the post-commit rollback path on a `!is_ever_cpu_accessible` pool to confirm
+        // `rollback_post_commit_allocation()` also skips `on_region_unused()`.
+        let full_vmo = make_contiguous_vmo_non_duplicable(&alloc);
+        assert_eq!(
+            alloc.borrow_mut().allocate(
+                VMO_SIZE,
+                None,
+                &settings,
+                Some("vdec-fail"),
+                BUFFER_COLLECTION_ID,
+                1
+            ),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        alloc.borrow_mut().core.contiguous_vmo = Some(full_vmo);
+        assert!(alloc.borrow().is_empty());
     }
 }

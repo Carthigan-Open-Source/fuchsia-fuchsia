@@ -738,16 +738,26 @@ impl ProtectedRanges {
     }
 
     /// Un-covered bytes / un-used bytes (`1.0` means all unused pages are loanable).
+    ///
+    /// When there are zero unused bytes (`un_used_bytes == 0`, either a 100%-allocated pool or a
+    /// zero-sized pool), returns `1.0` since there are no unloanable unused pages, avoiding `NaN`.
     pub fn get_efficiency(&self) -> f64 {
         let un_covered_bytes = self.size - self.ranges_bytes;
         let un_used_bytes = self.size - self.requested_bytes;
-        (un_covered_bytes as f64) / (un_used_bytes as f64)
+        if un_used_bytes == 0 { 1.0 } else { (un_covered_bytes as f64) / (un_used_bytes as f64) }
     }
 
     /// Un-covered bytes / total bytes (`1.0` means all protected pool pages are loanable).
+    ///
+    /// Returns `1.0` for a zero-sized pool (`self.size == 0`), matching `get_efficiency()` and
+    /// avoiding `NaN`.
     pub fn get_loanable_ratio(&self) -> f64 {
-        let un_covered_bytes = self.get_loanable_bytes();
-        (un_covered_bytes as f64) / (self.size as f64)
+        if self.size == 0 {
+            1.0
+        } else {
+            let un_covered_bytes = self.get_loanable_bytes();
+            (un_covered_bytes as f64) / (self.size as f64)
+        }
     }
 
     /// Returns the number of currently un-covered (loanable) bytes.
@@ -2571,5 +2581,68 @@ mod tests {
                 let _ = pr.discard_all_ranges();
             }
         }
+    }
+
+    #[fuchsia::test]
+    fn get_efficiency_handles_zero_unused_bytes_without_nan() {
+        // 100%-allocated pool: `un_used_bytes == 0` -> efficiency `1.0` (no unloanable unused
+        // pages, not `NaN`), loanable ratio `0.0`.
+        let mut control = TestControl::new(4, true, false);
+        let mut pr = ProtectedRanges::new(&control, false);
+        let full_pool = TestRange::begin_length(0, control.size());
+        control.add(&mut pr, full_pool);
+        assert_eq!(pr.get_efficiency(), 1.0);
+        assert!(!pr.get_efficiency().is_nan());
+        assert_eq!(pr.get_loanable_ratio(), 0.0);
+        control.remove(&mut pr, full_pool);
+        control.check_leaks();
+
+        // Zero-sized pool: `size == 0` -> efficiency `1.0` and loanable ratio `1.0` (not `NaN`).
+        struct ZeroSizeControl;
+        impl ProtectedRangesControl for ZeroSizeControl {
+            fn is_dynamic(&self) -> bool {
+                true
+            }
+            fn max_range_count(&self) -> u64 {
+                4
+            }
+            fn range_granularity(&self) -> u64 {
+                4096
+            }
+            fn has_mod_protected_range(&self) -> bool {
+                true
+            }
+            fn base(&self) -> u64 {
+                0
+            }
+            fn size(&self) -> u64 {
+                0
+            }
+            fn add_protected_range(&mut self, _pr: &ProtectedRanges, _r: Range) -> Option<zx::Pmt> {
+                unreachable!()
+            }
+            fn del_protected_range(
+                &mut self,
+                _pr: &ProtectedRanges,
+                _r: Range,
+                _p: Option<zx::Pmt>,
+            ) {
+                unreachable!()
+            }
+            fn zero_protected_sub_range(&mut self, _pr: &ProtectedRanges, _e: bool, _r: Range) {
+                unreachable!()
+            }
+            fn use_range(&mut self, _pr: &ProtectedRanges, _r: Range) -> bool {
+                unreachable!()
+            }
+            fn un_use_range(&mut self, _pr: &ProtectedRanges, _r: Range) {
+                unreachable!()
+            }
+        }
+        let zero_pr = ProtectedRanges::new(&ZeroSizeControl, false);
+        assert_eq!(zero_pr.get_efficiency(), 1.0);
+        assert!(!zero_pr.get_efficiency().is_nan());
+        assert_eq!(zero_pr.get_loanable_ratio(), 1.0);
+        assert!(!zero_pr.get_loanable_ratio().is_nan());
     }
 }
