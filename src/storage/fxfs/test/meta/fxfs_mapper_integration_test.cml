@@ -22,11 +22,5 @@
             protocol: [ "fuchsia.storage.partitions.PartitionsManager" ],
             availability: "optional",
         },
-        {
-            directory: "block-benchmark",
-            rights: [ "r*" ],
-            path: "/block/benchmark",
-            availability: "optional",
-        },
     ],
 }

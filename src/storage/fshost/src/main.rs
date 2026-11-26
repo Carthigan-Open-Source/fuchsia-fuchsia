@@ -115,10 +115,9 @@ async fn main() -> Result<(), Error> {
         inspect_runtime::publish(&inspector, inspect_runtime::PublishOptions::default());
     let scope = ExecutionScope::new();
     let device_publisher = DevicePublisher::new(scope.clone());
-    let configured_devices = matcher::get_config_matchers(&device_publisher)
+    let extra_matchers = matcher::get_config_matchers(&device_publisher)
         .await
         .context("failed to get configured matchers")?;
-    let extra_matchers = configured_devices.matchers;
     let publisher_block_dir = device_publisher.block_dir();
     let publisher_debug_block_dir = device_publisher.debug_block_dir();
     let mut env = FshostEnvironment::new(
@@ -129,7 +128,6 @@ async fn main() -> Result<(), Error> {
         device_publisher,
         scope.clone(),
         shutdown_tx.clone(),
-        configured_devices.gpt_passthrough_partition_labels,
     );
 
     // Records inspect metrics. Too expensive to build the tree data in newer fxfs environments.

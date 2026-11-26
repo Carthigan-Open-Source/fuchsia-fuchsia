@@ -79,12 +79,6 @@
             to: "#storage-tests",
         },
         {
-            directory: "block-benchmark",
-            from: "parent",
-            to: "#storage-tests",
-            availability: "optional",
-        },
-        {
             storage: "fxfs_tests_data",
             from: "self",
             as: "data",

@@ -91,13 +91,6 @@
             to: "#test_fxfs",
         },
         {
-            directory: "block-benchmark",
-            from: "parent",
-            to: "#test_fxfs",
-            source_availability: "unknown",
-            availability: "optional",
-        },
-        {
             service: [ "fuchsia.storage.partitions.PartitionService" ],
             from: "parent",
             to: "#test_fxfs",

@@ -391,16 +391,11 @@ impl FSConfig for Fvm {
 pub struct Gpt {
     pub component_type: ComponentType,
     pub merge_super_and_userdata: bool,
-    pub passthrough_partition_labels: Vec<String>,
 }
 
 impl Default for Gpt {
     fn default() -> Self {
-        Self {
-            component_type: Default::default(),
-            merge_super_and_userdata: false,
-            passthrough_partition_labels: Vec::new(),
-        }
+        Self { component_type: Default::default(), merge_super_and_userdata: false }
     }
 }
 
@@ -429,8 +424,6 @@ impl FSConfig for Gpt {
             format_options: FormatOptions::default(),
             start_options: StartOptions {
                 merge_super_and_userdata: Some(self.merge_super_and_userdata),
-                passthrough_partition_labels: (!self.passthrough_partition_labels.is_empty())
-                    .then(|| self.passthrough_partition_labels.clone()),
                 ..Default::default()
             },
             component_type: self.component_type.clone(),
@@ -529,17 +522,11 @@ mod tests {
         assert_eq!(fvm.disk_format(), format::DiskFormat::Fvm);
 
         let mut gpt = Gpt::dynamic_child();
-        assert_eq!(gpt.options().start_options.passthrough_partition_labels, None);
         gpt.merge_super_and_userdata = true;
-        gpt.passthrough_partition_labels = vec!["custom-benchmark".to_string()];
         let gpt_opts = gpt.options();
         assert_eq!(gpt_opts.component_name, "gpt2");
         assert!(gpt_opts.reuse_component_after_serving);
         assert_eq!(gpt_opts.start_options.merge_super_and_userdata, Some(true));
-        assert_eq!(
-            gpt_opts.start_options.passthrough_partition_labels,
-            Some(vec!["custom-benchmark".to_string()])
-        );
         assert!(gpt.is_multi_volume());
         assert_eq!(gpt.disk_format(), format::DiskFormat::Gpt);
     }

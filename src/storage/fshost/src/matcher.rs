@@ -1562,7 +1562,7 @@ mod tests {
             .is_err()
         );
 
-        let configured = build_config_matchers(
+        let extra_matchers = build_config_matchers(
             &device_publisher,
             vec![
                 BlockDeviceConfig {
@@ -1589,8 +1589,6 @@ mod tests {
             ],
         )
         .expect("build_config_matchers failed");
-        assert!(configured.gpt_passthrough_partition_labels.is_empty());
-        let extra_matchers = configured.matchers;
 
         // Open both paths before matching to verify pipelining works across all target paths.
         let top_level_volume = fuchsia_fs::directory::open_async::<BlockMarker>(
@@ -1740,38 +1738,5 @@ mod tests {
             .set_partition_label("fvm")
             .set_is_removable(false);
         assert!(matcher.match_device(&mut internal_device).await);
-    }
-
-    #[fuchsia::test]
-    async fn test_build_config_matchers_passthrough_partition_labels() {
-        let scope = ExecutionScope::new();
-
-        let gpt_publisher = DevicePublisher::new(scope.clone());
-        let configured = build_config_matchers(
-            &gpt_publisher,
-            vec![BlockDeviceConfig {
-                device: String::from("benchmark"),
-                from: BlockDeviceIdentifiers {
-                    label: String::from("custom-benchmark"),
-                    parent: BlockDeviceParent::Gpt,
-                },
-            }],
-        )
-        .expect("build_config_matchers failed for GPT benchmark device");
-        assert_eq!(configured.gpt_passthrough_partition_labels, vec!["custom-benchmark"]);
-
-        let dev_publisher = DevicePublisher::new(scope.clone());
-        let configured = build_config_matchers(
-            &dev_publisher,
-            vec![BlockDeviceConfig {
-                device: String::from("benchmark"),
-                from: BlockDeviceIdentifiers {
-                    label: String::from("custom-benchmark"),
-                    parent: BlockDeviceParent::Dev,
-                },
-            }],
-        )
-        .expect("build_config_matchers failed for Dev benchmark device");
-        assert!(configured.gpt_passthrough_partition_labels.is_empty());
     }
 }

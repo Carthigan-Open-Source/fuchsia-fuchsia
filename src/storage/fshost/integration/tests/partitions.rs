@@ -282,9 +282,6 @@ async fn fuse_gpt_once_container_found() {
 
 #[fuchsia::test]
 async fn device_config() {
-    const MAPPING_VMO_SIZE: u64 = 512 * 1024;
-    const DELIVERY_VMO_SIZE: u64 = 8 * 1024 * 1024;
-
     let builder = new_builder().with_device_config(vec![
         BlockDeviceConfig {
             device: String::from("fts"),
@@ -304,13 +301,6 @@ async fn device_config() {
             device: String::from("boot_b"),
             from: BlockDeviceIdentifiers {
                 label: String::from("boot_b"),
-                parent: BlockDeviceParent::Gpt,
-            },
-        },
-        BlockDeviceConfig {
-            device: String::from("benchmark"),
-            from: BlockDeviceIdentifiers {
-                label: String::from("benchmark_part"),
                 parent: BlockDeviceParent::Gpt,
             },
         },
@@ -334,8 +324,7 @@ async fn device_config() {
         .format_volumes(volumes_spec())
         .with_extra_gpt_partition("fts", 1)
         .with_extra_gpt_partition("boot_a", 1)
-        .with_extra_gpt_partition("boot_b", 1)
-        .with_extra_gpt_partition("benchmark_part", 1);
+        .with_extra_gpt_partition("boot_b", 1);
     fixture.add_main_disk(Disk::Builder(disk)).await;
     // Add a second disk, to make sure that fshost only enumerates the right one.  Fshost
     // disambiguates by the presence of the system partition.
@@ -354,28 +343,6 @@ async fn device_config() {
             .unwrap();
     let metadata = volume.get_metadata().await.unwrap().unwrap();
     assert_eq!(metadata.num_blocks, Some(1));
-    let (fts_mapper, fts_mapper_server) =
-        fidl::endpoints::create_proxy::<fpartition::MapperMarker>();
-    volume
-        .connect_mapper(fts_mapper_server)
-        .await
-        .expect("connect_mapper FIDL failed")
-        .map_err(zx::Status::err_from_raw)
-        .expect("connect_mapper failed");
-    let (_fts_session, fts_session_server) =
-        fidl::endpoints::create_proxy::<fpartition::MapperSessionMarker>();
-    let fts_err = fts_mapper
-        .open_session(
-            fts_session_server,
-            zx::Vmo::create(MAPPING_VMO_SIZE).expect("mapping VMO failed"),
-            Some(zx::Port::create()),
-            Some(zx::Vmo::create(DELIVERY_VMO_SIZE).expect("delivery VMO failed")),
-        )
-        .await
-        .expect("open_session FIDL failed")
-        .map_err(zx::Status::err_from_raw)
-        .expect_err("non-benchmark partition opened mapper session");
-    assert_eq!(fts_err, zx::Status::NOT_SUPPORTED);
 
     let boot_a_dir = fixture.dir("block/test-device", fio::PERM_READABLE);
     let volume =
@@ -390,40 +357,6 @@ async fn device_config() {
             .unwrap();
     let metadata = volume.get_metadata().await.unwrap().unwrap();
     assert_eq!(metadata.num_blocks, Some(1));
-
-    // Confirm `fshost` forwards the `"benchmark"` partition label to `gpt2` so `Mapper` sessions
-    // succeed on `/block/benchmark`.
-    let benchmark_dir = fixture.dir("block/benchmark", fio::PERM_READABLE);
-    let volume =
-        fuchsia_component::client::connect_to_protocol_at_dir_root::<BlockMarker>(&benchmark_dir)
-            .expect("connect_to_protocol_at_dir_root failed");
-    let metadata = volume
-        .get_metadata()
-        .await
-        .expect("get_metadata FIDL failed")
-        .map_err(zx::Status::err_from_raw)
-        .expect("get_metadata failed");
-    assert_eq!(metadata.num_blocks, Some(1));
-    let (mapper, mapper_server) = fidl::endpoints::create_proxy::<fpartition::MapperMarker>();
-    volume
-        .connect_mapper(mapper_server)
-        .await
-        .expect("connect_mapper FIDL failed")
-        .map_err(zx::Status::err_from_raw)
-        .expect("connect_mapper failed");
-    let (_session, session_server) =
-        fidl::endpoints::create_proxy::<fpartition::MapperSessionMarker>();
-    mapper
-        .open_session(
-            session_server,
-            zx::Vmo::create(MAPPING_VMO_SIZE).expect("mapping VMO failed"),
-            Some(zx::Port::create()),
-            Some(zx::Vmo::create(DELIVERY_VMO_SIZE).expect("delivery VMO failed")),
-        )
-        .await
-        .expect("open_session FIDL failed")
-        .map_err(zx::Status::err_from_raw)
-        .expect("open_session failed on benchmark partition");
 
     fixture.tear_down().await;
 }

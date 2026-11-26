@@ -35,8 +35,6 @@ const BENCHMARK_TYPE_GUID: &Guid = &[
     0x67, 0x45, 0x23, 0x01, 0xab, 0x89, 0xef, 0xcd, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
 ];
 const BENCHMARK_VOLUME_NAME: &str = "benchmark";
-/// Incoming namespace path matching `block-benchmark` in the benchmark component manifests.
-const BENCHMARK_BLOCK_PATH: &str = "/block/benchmark";
 
 /// Returns the exposed directory of the volume, as well as the task running Crypt for the volume
 /// (if configured in `config`).
@@ -100,10 +98,10 @@ pub enum BenchmarkVolumeFactory {
         Box<dyn Send + Sync + Fn() -> fidl_fuchsia_fs_startup::VolumesProxy>,
         Box<dyn Send + Sync + Fn() -> fio::DirectoryProxy>,
     ),
-    SystemGpt(Arc<dyn BlockConnector>),
+    SystemGpt(Arc<fpartitions::PartitionServiceProxy>),
 }
 
-struct RawBlockDeviceInGpt(Arc<dyn BlockConnector>);
+struct RawBlockDeviceInGpt(Arc<fpartitions::PartitionServiceProxy>);
 
 impl BlockDevice for RawBlockDeviceInGpt {
     fn connector(&self) -> Box<dyn BlockConnector> {
@@ -120,18 +118,18 @@ impl BlockDeviceFactory for BenchmarkVolumeFactory {
                 let volumes = volumes_connector();
                 Box::new(Self::create_fvm_volume(volumes, instance_guid, config).await)
             }
-            Self::SystemGpt(partition) => {
+            Self::SystemGpt(partition_service) => {
                 if config.requires_fvm {
                     Box::new(
                         Self::create_fvm_instance_and_volume(
-                            partition.clone(),
+                            partition_service.clone(),
                             instance_guid,
                             config,
                         )
                         .await,
                     )
                 } else {
-                    Box::new(RawBlockDeviceInGpt(partition.clone()))
+                    Box::new(RawBlockDeviceInGpt(partition_service.clone()))
                 }
             }
         }
@@ -142,12 +140,6 @@ impl BenchmarkVolumeFactory {
     /// Creates a factory for volumes in which benchmarks should run in based on the provided
     /// configuration.  Uses various capabilities in the incoming namespace of the process.
     pub async fn from_config(fxfs_blob: bool) -> BenchmarkVolumeFactory {
-        if let Some(connector) = block_matcher::try_connect_benchmark_block(BENCHMARK_BLOCK_PATH)
-            .await
-            .expect("Failed to check /block/benchmark")
-        {
-            return BenchmarkVolumeFactory::SystemGpt(Arc::new(connector));
-        }
         if fxfs_blob {
             let partitions = Service::open(fpartitions::PartitionServiceMarker).unwrap();
             let manager = connect_to_protocol::<fpartitions::PartitionsManagerMarker>().unwrap();
@@ -155,7 +147,7 @@ impl BenchmarkVolumeFactory {
                 BenchmarkVolumeFactory::connect_to_test_partition(partitions, manager).await;
             assert!(
                 instance.is_some(),
-                "Failed to open or create test partition in GPT.  \
+                "Failed to open or create testing FVM in GPT.  \
                     Perhaps the system doesn't have a GPT-formatted block device?"
             );
             instance.unwrap()
@@ -181,8 +173,9 @@ impl BenchmarkVolumeFactory {
         Some(BenchmarkVolumeFactory::SystemFvm(volumes_connector, volumes_dir_connector))
     }
 
-    /// Connects to a GPT partition reserved for benchmarks, or creates `benchmark-fvm` if absent.
-    /// The returned partition may contain existing data and must be formatted before use.
+    // Creates and connects to the partition reserved for benchmarks, or adds it to the GPT if
+    // absent.  The partition will be unformatted and should be reformatted explicitly before being
+    // used for a benchmark.
     pub async fn connect_to_test_partition(
         service: Service<fpartitions::PartitionServiceMarker>,
         manager: fpartitions::PartitionsManagerProxy,
@@ -233,7 +226,7 @@ impl BenchmarkVolumeFactory {
     }
 
     async fn create_fvm_instance_and_volume(
-        partition: Arc<dyn BlockConnector>,
+        partition: Arc<fpartitions::PartitionServiceProxy>,
         instance_guid: [u8; 16],
         config: &BlockDeviceConfig,
     ) -> FvmVolume {
@@ -293,13 +286,10 @@ mod tests {
     use crate::testing::{RAMDISK_FVM_SLICE_SIZE, RamdiskFactory};
     use block_client::RemoteBlockClient;
     use fidl_fuchsia_fs_startup::VolumesMarker;
-    use fidl_fuchsia_storage_block::{MapperMarker, MapperSessionMarker};
     use fs_management::Gpt;
-    use fs_management::filesystem::Filesystem;
-    use fs_management::format::constants::BENCHMARK_BLOCK_DEVICE_NAME;
     use ramdevice_client::{RamdiskClient, RamdiskClientBuilder};
     use std::sync::Arc;
-    use vmo_backed_block_server::{VmoBackedServer, VmoBackedServerConnector};
+    use vmo_backed_block_server::VmoBackedServer;
 
     const BLOCK_SIZE: u64 = 4 * 1024;
     const BLOCK_COUNT: u64 = 1024;
@@ -548,155 +538,5 @@ mod tests {
             fxblob_enabled: true,
         })
         .await;
-    }
-
-    async fn serve_gpt_with_partitions(
-        entries: &[(&str, gpt::Guid)],
-        passthrough_partition_labels: &[&str],
-    ) -> ServingMultiVolumeFilesystem {
-        const ENTRY_BLOCKS: u64 = 128;
-
-        let vmo = zx::Vmo::create(BLOCK_SIZE * GPT_BLOCK_COUNT).expect("Vmo::create failed");
-        let server = Arc::new(
-            VmoBackedServer::from_vmo(BLOCK_SIZE as u32, vmo)
-                .expect("VmoBackedServer::from_vmo failed"),
-        );
-        {
-            let scope = fasync::Scope::new();
-            let (client, server_end) = create_proxy::<BlockMarker>();
-            let server_for_format = server.clone();
-            scope.spawn(async move {
-                let _ = server_for_format.serve(server_end.into_stream()).await;
-            });
-            let client = Arc::new(
-                RemoteBlockClient::new(client).await.expect("RemoteBlockClient::new failed"),
-            );
-            let header = gpt::format::Header::new(GPT_BLOCK_COUNT, BLOCK_SIZE as u32, 128)
-                .expect("Header::new failed");
-            let mut partitions = vec![gpt::PartitionInfo::nil(); 128];
-            for (idx, (label, type_guid)) in entries.iter().enumerate() {
-                let start_block = header.first_usable + (idx as u64) * ENTRY_BLOCKS;
-                partitions[idx] = gpt::PartitionInfo {
-                    label: (*label).to_string(),
-                    type_guid: type_guid.clone(),
-                    instance_guid: gpt::Guid::generate(),
-                    start_block,
-                    num_blocks: ENTRY_BLOCKS,
-                    flags: 0,
-                };
-            }
-            gpt::Gpt::format(client, partitions).await.expect("Gpt::format failed");
-        }
-
-        Filesystem::new(
-            VmoBackedServerConnector::new(server),
-            Gpt {
-                passthrough_partition_labels: passthrough_partition_labels
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect(),
-                ..Gpt::dynamic_child()
-            },
-        )
-        .serve_multi_volume()
-        .await
-        .expect("serve_multi_volume failed")
-    }
-
-    #[fuchsia::test]
-    async fn benchmark_volume_factory_uses_semantic_benchmark_block() {
-        const CONFIGURED_LABEL: &str = "custom-benchmark";
-        const MAPPING_VMO_SIZE: u64 = 512 * 1024;
-        const DELIVERY_VMO_SIZE: u64 = 8 * 1024 * 1024;
-
-        let gpt_instance = serve_gpt_with_partitions(
-            &[(CONFIGURED_LABEL, gpt::Guid::generate())],
-            &[CONFIGURED_LABEL],
-        )
-        .await;
-
-        let partitions =
-            Service::open_from_dir(gpt_instance.exposed_dir(), fpartitions::PartitionServiceMarker)
-                .expect("Service::open_from_dir failed")
-                .enumerate()
-                .await
-                .expect("enumerate failed");
-        let target_partition = block_matcher::find_block_device(
-            &[block_matcher::BlockDeviceMatcher::Name(CONFIGURED_LABEL)],
-            partitions.into_iter(),
-        )
-        .await
-        .expect("find_block_device failed")
-        .expect("configured partition missing from GPT");
-
-        // Serve `/block/benchmark` with the same directory shape `fshost` publishes.
-        let vfs_scope = vfs::execution_scope::ExecutionScope::new();
-        let entry = vfs::pseudo_directory! {
-            BlockMarker::PROTOCOL_NAME => vfs::service::endpoint(move |_scope, channel| {
-                target_partition
-                    .connect_channel_to_block(channel.into_zx_channel().into())
-                    .expect("connect_channel_to_block failed");
-            }),
-        };
-        let benchmark_dir = vfs::directory::serve_read_only(entry, vfs_scope.clone());
-
-        let connector = block_matcher::try_connect_benchmark_block_dir(benchmark_dir)
-            .await
-            .expect("try_connect_benchmark_block_dir failed")
-            .expect("try_connect_benchmark_block_dir returned None");
-        let volume_factory = BenchmarkVolumeFactory::SystemGpt(Arc::new(connector));
-        let block_device = volume_factory
-            .create_block_device(&BlockDeviceConfig {
-                requires_fvm: false,
-                use_zxcrypt: false,
-                volume_size: None,
-            })
-            .await;
-        let block_proxy =
-            block_device.connector().connect_block().expect("connect_block failed").into_proxy();
-        let (status, name) = block_proxy.get_name().await.expect("get_name FIDL failed");
-        zx::ok(status).expect("get_name failed");
-        assert_eq!(name.as_deref(), Some(CONFIGURED_LABEL));
-
-        // Verify `StartOptions.passthrough_partition_labels` enabled passthrough and `Mapper` on
-        // `gpt2`.
-        let (mapper_proxy, mapper_server) = create_proxy::<MapperMarker>();
-        block_proxy
-            .connect_mapper(mapper_server)
-            .await
-            .expect("connect_mapper FIDL failed")
-            .map_err(zx::Status::err_from_raw)
-            .expect("connect_mapper failed");
-        let (_session_proxy, session_server) = create_proxy::<MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("mapping VMO failed");
-        let delivery_vmo = zx::Vmo::create(DELIVERY_VMO_SIZE).expect("delivery VMO failed");
-        mapper_proxy
-            .open_session(session_server, mapping_vmo, Some(zx::Port::create()), Some(delivery_vmo))
-            .await
-            .expect("open_session FIDL failed")
-            .map_err(zx::Status::err_from_raw)
-            .expect("open_session should succeed when passthrough is enabled");
-
-        vfs_scope.shutdown();
-        gpt_instance.shutdown().await.expect("gpt shutdown failed");
-    }
-
-    #[fuchsia::test]
-    async fn try_connect_benchmark_block_dir_returns_none_when_unconfigured() {
-        let vfs_scope = vfs::execution_scope::ExecutionScope::new();
-        let block_root =
-            vfs::directory::serve_read_only(vfs::pseudo_directory! {}, vfs_scope.clone());
-        let unconfigured_subdir = fuchsia_fs::directory::open_directory_async(
-            &block_root,
-            BENCHMARK_BLOCK_DEVICE_NAME,
-            fio::PERM_READABLE,
-        )
-        .expect("open_directory_async failed");
-
-        let result = block_matcher::try_connect_benchmark_block_dir(unconfigured_subdir)
-            .await
-            .expect("try_connect_benchmark_block_dir returned error on unconfigured subdir");
-        assert!(result.is_none());
-        vfs_scope.shutdown();
     }
 }

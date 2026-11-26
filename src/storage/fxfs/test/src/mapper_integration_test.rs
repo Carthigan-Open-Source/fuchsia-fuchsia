@@ -15,7 +15,7 @@ use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping::MappingProviderMarker;
 use fidl_fuchsia_storage_partitions as fpartitions;
 use fs_management::filesystem::{
-    BlockConnector, DirBasedBlockConnector, Filesystem as FsManagementFilesystem,
+    BlockConnector as _, DirBasedBlockConnector, Filesystem as FsManagementFilesystem,
 };
 use fs_management::{Fvm, Fxfs};
 use fuchsia_async as fasync;
@@ -58,10 +58,8 @@ impl TestBlob {
     }
 }
 
-const BENCHMARK_BLOCK_PATH: &str = "/block/benchmark";
-
 struct TestPartitionEnv {
-    partition: Arc<dyn BlockConnector>,
+    partition: Arc<fpartitions::PartitionServiceProxy>,
     serving: fs_management::filesystem::ServingMultiVolumeFilesystem,
     volume: fs_management::filesystem::ServingVolume,
     blob_creator: fidl_fuchsia_fxfs::BlobCreatorProxy,
@@ -72,93 +70,84 @@ struct TestPartitionEnv {
 
 impl TestPartitionEnv {
     async fn new() -> Result<Self, Error> {
-        let (partition, _gpt): (Arc<dyn BlockConnector>, _) = if let Some(connector) =
-            block_matcher::try_connect_benchmark_block(BENCHMARK_BLOCK_PATH)
-                .await
-                .context("Failed to check /block/benchmark")?
-        {
-            (Arc::new(connector), None)
-        } else {
-            log::info!("Connecting to partition service...");
-            let (partition_service, partitions_manager, _gpt) = match (
-                Service::open(fpartitions::PartitionServiceMarker),
-                connect_to_protocol::<fpartitions::PartitionsManagerMarker>(),
-            ) {
-                (Ok(service), Ok(manager))
-                    if service.clone().enumerate().await.is_ok_and(|list| !list.is_empty()) =>
-                {
-                    log::info!("Using system GPT partition service on block device.");
-                    (service, manager, None)
-                }
-                _ => {
-                    log::warn!(
-                        "=========================================================================="
-                    );
-                    log::warn!(
-                        "WARNING: No system GPT partition service found! \
-                            Falling back to VmoBackedServer!"
-                    );
-                    log::warn!(
-                        "=========================================================================="
-                    );
-                    let block_size = 4096u64;
-                    let block_count = 256 * 1024 * 1024 / block_size;
-                    let vmo = zx::Vmo::create(block_count * block_size)?;
-                    let block_server = Arc::new(
-                        VmoBackedServer::from_vmo(block_size as u32, vmo)
-                            .context("Failed to create VmoBackedServer")?,
-                    );
-                    let gpt_fs = FsManagementFilesystem::new(
-                        VmoBackedServerConnector::new(block_server),
-                        fs_management::Gpt { ..fs_management::Gpt::dynamic_child() },
-                    );
-                    let serving =
-                        gpt_fs.serve_multi_volume().await.context("Failed to start GPT")?;
-                    let partitions_admin =
-                        fuchsia_component::client::connect_to_protocol_at_dir_root::<
-                            fpartitions::PartitionsAdminMarker,
-                        >(serving.exposed_dir())
-                        .context("Failed to connect to PartitionsAdmin")?;
-                    let num_blocks = block_matcher::DEFAULT_BENCHMARK_FVM_SIZE_BYTES / block_size;
-                    let initial_partitions = vec![fpartitions::PartitionEntry {
-                        name: fs_management::format::constants::BENCHMARK_FVM_VOLUME_NAME
-                            .to_string(),
-                        type_guid: fblock::Guid {
-                            value: fs_management::format::constants::BENCHMARK_FVM_TYPE_GUID,
-                        },
-                        instance_guid: fblock::Guid { value: [1u8; 16] },
-                        start_block: 4,
-                        num_blocks,
-                        flags: 0,
-                    }];
-                    partitions_admin
-                        .reset_partition_table(&initial_partitions)
-                        .await
-                        .context("FIDL error on reset_partition_table")?
-                        .map_err(zx::Status::err_from_raw)
-                        .context("Failed to reset partition table")?;
-                    let partitions = Service::open_from_dir(
-                        serving.exposed_dir(),
-                        fpartitions::PartitionServiceMarker,
-                    )
-                    .context("Failed to open PartitionService from GPT")?;
-                    let manager = fuchsia_component::client::connect_to_protocol_at_dir_root::<
-                        fpartitions::PartitionsManagerMarker,
+        log::info!("Connecting to partition service...");
+        let (partition_service, partitions_manager, _gpt) = match (
+            Service::open(fpartitions::PartitionServiceMarker),
+            connect_to_protocol::<fpartitions::PartitionsManagerMarker>(),
+        ) {
+            (Ok(service), Ok(manager))
+                if service.clone().enumerate().await.is_ok_and(|list| !list.is_empty()) =>
+            {
+                log::info!("Using system GPT partition service on block device.");
+                (service, manager, None)
+            }
+            _ => {
+                log::warn!(
+                    "=============================================================================="
+                );
+                log::warn!(
+                    "WARNING: No system GPT partition service found! \
+                    Falling back to VmoBackedServer!"
+                );
+                log::warn!(
+                    "=============================================================================="
+                );
+                let block_size = 4096u64;
+                let block_count = 256 * 1024 * 1024 / block_size;
+                let vmo = zx::Vmo::create(block_count * block_size)?;
+                let block_server = Arc::new(
+                    VmoBackedServer::from_vmo(block_size as u32, vmo)
+                        .context("Failed to create VmoBackedServer")?,
+                );
+                let gpt_fs = FsManagementFilesystem::new(
+                    VmoBackedServerConnector::new(block_server),
+                    fs_management::Gpt { ..fs_management::Gpt::dynamic_child() },
+                );
+                let serving = gpt_fs.serve_multi_volume().await.context("Failed to start GPT")?;
+                let partitions_admin =
+                    fuchsia_component::client::connect_to_protocol_at_dir_root::<
+                        fpartitions::PartitionsAdminMarker,
                     >(serving.exposed_dir())
-                    .context("Failed to connect to PartitionsManager")?;
-                    (partitions, manager, Some(serving))
-                }
-            };
+                    .context("Failed to connect to PartitionsAdmin")?;
+                let num_blocks = block_matcher::DEFAULT_BENCHMARK_FVM_SIZE_BYTES / block_size;
+                let initial_partitions = vec![fpartitions::PartitionEntry {
+                    name: fs_management::format::constants::BENCHMARK_FVM_VOLUME_NAME.to_string(),
+                    type_guid: fblock::Guid {
+                        value: fs_management::format::constants::BENCHMARK_FVM_TYPE_GUID,
+                    },
+                    instance_guid: fblock::Guid { value: [1u8; 16] },
+                    start_block: 4,
+                    num_blocks,
+                    flags: 0,
+                }];
+                partitions_admin
+                    .reset_partition_table(&initial_partitions)
+                    .await
+                    .context("FIDL error on reset_partition_table")?
+                    .map_err(zx::Status::err_from_raw)
+                    .context("Failed to reset partition table")?;
+                let partitions = Service::open_from_dir(
+                    serving.exposed_dir(),
+                    fpartitions::PartitionServiceMarker,
+                )
+                .context("Failed to open PartitionService from GPT")?;
+                let manager = fuchsia_component::client::connect_to_protocol_at_dir_root::<
+                    fpartitions::PartitionsManagerMarker,
+                >(serving.exposed_dir())
+                .context("Failed to connect to PartitionsManager")?;
+                (partitions, manager, Some(serving))
+            }
+        };
 
-            let partition = block_matcher::find_or_create_test_partition(
+        let partition = Arc::new(
+            block_matcher::find_or_create_test_partition(
                 partition_service,
                 partitions_manager,
                 block_matcher::DEFAULT_BENCHMARK_FVM_SIZE_BYTES,
             )
             .await
-            .context("Failed to find or create test partition")?;
-            (Arc::new(partition), _gpt)
-        };
+            .context("Failed to find or create test partition")?,
+        );
 
         log::info!("Formatting Fxfs on test partition...");
         let mut fs = FsManagementFilesystem::new(
@@ -189,14 +178,7 @@ impl TestPartitionEnv {
             connect_to_protocol_at_dir_svc::<MappingProviderMarker>(volume.exposed_dir())
                 .context("Failed to connect to MappingProvider")?;
 
-        let block_proxy = partition.connect_block()?.into_proxy();
-        let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
-        block_proxy
-            .connect_mapper(mapper_server)
-            .await
-            .context("FIDL error on connect_mapper")?
-            .map_err(zx::Status::err_from_raw)
-            .context("Failed to connect to Mapper")?;
+        let mapper_proxy = partition.connect_to_mapper()?;
 
         Ok(Self { partition, serving, volume, blob_creator, mapping_provider, mapper_proxy, _gpt })
     }

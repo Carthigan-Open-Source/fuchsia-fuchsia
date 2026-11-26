@@ -288,7 +288,6 @@ pub struct FshostEnvironment {
     device_publisher: DevicePublisher,
     scope: ExecutionScope,
     shutdown_tx: mpsc::Sender<service::FshostShutdownResponder>,
-    gpt_passthrough_partition_labels: Vec<String>,
 }
 
 impl FshostEnvironment {
@@ -300,7 +299,6 @@ impl FshostEnvironment {
         device_publisher: DevicePublisher,
         scope: ExecutionScope,
         shutdown_tx: mpsc::Sender<service::FshostShutdownResponder>,
-        gpt_passthrough_partition_labels: Vec<String>,
     ) -> Self {
         let corruption_events = inspector.root().create_child("corruption_events");
         let keymint_unseal_failure_events =
@@ -323,7 +321,6 @@ impl FshostEnvironment {
             device_publisher,
             scope,
             shutdown_tx,
-            gpt_passthrough_partition_labels,
         }
     }
 
@@ -396,7 +393,6 @@ impl Environment for FshostEnvironment {
             device.block_connector()?,
             Box::new(fs_management::Gpt {
                 merge_super_and_userdata: self.config.merge_super_and_userdata,
-                passthrough_partition_labels: self.gpt_passthrough_partition_labels.clone(),
                 ..fs_management::Gpt::dynamic_child()
             }),
         );
