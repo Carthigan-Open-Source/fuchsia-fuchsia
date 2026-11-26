@@ -559,6 +559,217 @@ func TestSubprocessTester(t *testing.T) {
 	})
 }
 
+type fakePackageResolveFFX struct {
+	*ffxutil.MockFFXInstance
+	onResolve func(ctx context.Context, packageURL string) error
+}
+
+func (f *fakePackageResolveFFX) PackageResolve(ctx context.Context, packageURL string) error {
+	if err := f.MockFFXInstance.PackageResolve(ctx, packageURL); err != nil {
+		return err
+	}
+	if f.onResolve != nil {
+		return f.onResolve(ctx, packageURL)
+	}
+	return nil
+}
+
+func TestSubprocessTesterSetupTest(t *testing.T) {
+	cases := []struct {
+		name              string
+		test              testsharder.Test
+		withFFX           bool
+		cancelParentCtx   bool
+		resolveErr        error
+		wantResolveCalled bool
+		wantResolvedURL   string
+		wantTimeout       time.Duration
+		wantErr           bool
+		wantErrIs         error
+	}{
+		{
+			name: "resolves fuchsia-pkg test-pilot package with default timeout",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:         "linux",
+					Path:       "zircon-guest-smoke-tests_test.sh",
+					PackageURL: "fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests#meta/zircon_guest_smoke_tests.cm",
+				},
+			},
+			withFFX:           true,
+			wantResolveCalled: true,
+			wantResolvedURL:   "fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests",
+			wantTimeout:       defaultPackageResolutionTimeout,
+		},
+		{
+			name: "resolves fuchsia-pkg test-pilot package with custom package_resolution_timeout_secs",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:                           "linux",
+					Path:                         "starnix_test.sh",
+					PackageURL:                   "fuchsia-pkg://fuchsia.com/starnix_test#meta/starnix_test.cm",
+					PackageResolutionTimeoutSecs: 660,
+				},
+			},
+			withFFX:           true,
+			wantResolveCalled: true,
+			wantResolvedURL:   "fuchsia-pkg://fuchsia.com/starnix_test",
+			wantTimeout:       660 * time.Second,
+		},
+		{
+			name: "continues when package resolution times out with live parent context",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:         "linux",
+					Path:       "slow_pkg_test.sh",
+					PackageURL: "fuchsia-pkg://fuchsia.com/slow_pkg#meta/slow_pkg.cm",
+				},
+			},
+			withFFX:           true,
+			resolveErr:        fmt.Errorf("ffx target package resolve: %w", context.DeadlineExceeded),
+			wantResolveCalled: true,
+			wantResolvedURL:   "fuchsia-pkg://fuchsia.com/slow_pkg",
+			wantTimeout:       defaultPackageResolutionTimeout,
+			wantErr:           false,
+		},
+		{
+			name: "fails when parent context is canceled during package resolution",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:         "linux",
+					Path:       "slow_pkg_test.sh",
+					PackageURL: "fuchsia-pkg://fuchsia.com/slow_pkg#meta/slow_pkg.cm",
+				},
+			},
+			withFFX:           true,
+			cancelParentCtx:   true,
+			resolveErr:        fmt.Errorf("ffx target package resolve: %w", context.DeadlineExceeded),
+			wantResolveCalled: true,
+			wantResolvedURL:   "fuchsia-pkg://fuchsia.com/slow_pkg",
+			wantErr:           true,
+			wantErrIs:         context.DeadlineExceeded,
+		},
+		{
+			name: "fails on non-timeout package resolution error",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:         "linux",
+					Path:       "missing_pkg_test.sh",
+					PackageURL: "fuchsia-pkg://fuchsia.com/missing_pkg#meta/missing_pkg.cm",
+				},
+			},
+			withFFX:           true,
+			resolveErr:        errors.New("package not found"),
+			wantResolveCalled: true,
+			wantResolvedURL:   "fuchsia-pkg://fuchsia.com/missing_pkg",
+			wantTimeout:       defaultPackageResolutionTimeout,
+			wantErr:           true,
+		},
+		{
+			name: "skips resolution for pure host test without PackageURL",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:   "linux",
+					Path: "host_x64/unit_test",
+				},
+			},
+			withFFX:           true,
+			wantResolveCalled: false,
+		},
+		{
+			name: "skips resolution for non-fuchsia-pkg URL",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:         "linux",
+					Path:       "bootfs_test.sh",
+					PackageURL: "fuchsia-boot:///bootfs_pkg#meta/bootfs_test.cm",
+				},
+			},
+			withFFX:           true,
+			wantResolveCalled: false,
+		},
+		{
+			name: "skips resolution when ffx is nil",
+			test: testsharder.Test{
+				Test: build.Test{
+					OS:         "linux",
+					Path:       "test_pilot.sh",
+					PackageURL: "fuchsia-pkg://fuchsia.com/pkg#meta/test.cm",
+				},
+			},
+			withFFX:           false,
+			wantResolveCalled: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resolvedURL string
+			var gotRemaining time.Duration
+			var hasDeadline bool
+			var resolveCalls int
+
+			var ffx FFXInstance
+			if tc.withFFX {
+				ffx = &fakePackageResolveFFX{
+					MockFFXInstance: &ffxutil.MockFFXInstance{},
+					onResolve: func(ctx context.Context, packageURL string) error {
+						resolveCalls++
+						resolvedURL = packageURL
+						if deadline, ok := ctx.Deadline(); ok {
+							hasDeadline = true
+							gotRemaining = time.Until(deadline)
+						}
+						return tc.resolveErr
+					},
+				}
+			}
+
+			tester, err := NewSubprocessTester(SubprocessTesterOptions{
+				OutputDir: t.TempDir(),
+				Ffx:       ffx,
+			})
+			if err != nil {
+				t.Fatalf("NewSubprocessTester failed: %s", err)
+			}
+
+			ctx := context.Background()
+			if tc.cancelParentCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+
+			err = tester.SetupTest(ctx, tc.test)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("SetupTest() err = %v, wantErr = %t", err, tc.wantErr)
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Errorf("SetupTest() err = %v, want errors.Is(_, %s)", err, tc.wantErrIs)
+			}
+			if tc.wantResolveCalled != (resolveCalls > 0) {
+				t.Fatalf("PackageResolve called %d times, wantResolveCalled = %t", resolveCalls, tc.wantResolveCalled)
+			}
+			if !tc.wantResolveCalled {
+				return
+			}
+			if resolvedURL != tc.wantResolvedURL {
+				t.Errorf("PackageResolve called with URL %q, want %q", resolvedURL, tc.wantResolvedURL)
+			}
+			if tc.wantTimeout > 0 {
+				if !hasDeadline {
+					t.Fatal("PackageResolve context had no deadline")
+				}
+				// Allow generous slack for test scheduling jitter while still distinguishing
+				// defaultPackageResolutionTimeout (2m) from custom timeouts (e.g. 660s).
+				if diff := gotRemaining - tc.wantTimeout; diff < -10*time.Second || diff > 10*time.Second {
+					t.Errorf("PackageResolve timeout remaining = %v, want ~%v", gotRemaining, tc.wantTimeout)
+				}
+			}
+		})
+	}
+}
+
 type fakeDataSinkCopier struct {
 	reconnectCalls int
 	remoteDirs     map[string]struct{}

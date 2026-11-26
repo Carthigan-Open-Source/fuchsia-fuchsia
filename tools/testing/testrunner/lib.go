@@ -218,27 +218,11 @@ func execute(
 	var fuchsiaSinks, localSinks []runtests.DataSinkMap
 	var fuchsiaTester, localTester Tester
 	var reconnectSSH func() (func(), error)
-
-	localEnv := append(os.Environ(),
-		// Tell tests written in Rust to print stack on failures.
-		"RUST_BACKTRACE=1",
-	)
+	var ffx FFXInstance
 	var err error
-	testerOpts := SubprocessTesterOptions{
-		Dir:        opts.LocalWD,
-		Env:        localEnv,
-		OutputDir:  outputs.OutDir,
-		NsjailPath: opts.NsjailPath,
-		NsjailRoot: opts.NsjailRoot,
-		Target:     opts.FuchsiaTarget,
-	}
-	localTester, err = NewSubprocessTester(testerOpts)
-	if err != nil {
-		return err
-	}
 
 	if !opts.UseSerial && sshKeyFile != "" {
-		ffx, err := ffxInstance(ctx, opts.FFX, opts.Experiments, opts.FuchsiaTarget)
+		ffx, err = ffxInstance(ctx, opts.FFX, opts.Experiments, opts.FuchsiaTarget)
 		if err != nil {
 			return err
 		}
@@ -273,6 +257,24 @@ func execute(
 				return cleanup, err
 			}
 		}
+	}
+
+	localEnv := append(os.Environ(),
+		// Tell tests written in Rust to print stack on failures.
+		"RUST_BACKTRACE=1",
+	)
+	testerOpts := SubprocessTesterOptions{
+		Dir:        opts.LocalWD,
+		Env:        localEnv,
+		OutputDir:  outputs.OutDir,
+		NsjailPath: opts.NsjailPath,
+		NsjailRoot: opts.NsjailRoot,
+		Target:     opts.FuchsiaTarget,
+		Ffx:        ffx,
+	}
+	localTester, err = NewSubprocessTester(testerOpts)
+	if err != nil {
+		return err
 	}
 
 	// Function to select the tester to use for a test, along with destination
@@ -750,6 +752,12 @@ func runTestOnce(
 	multipliedTag := build.TestTag{Key: runtests.MultipliedRunTagKey, Value: "true"}
 
 	if err := t.SetupTest(ctx, test); err != nil {
+		if ctx.Err() != nil {
+			// testrunner is shutting down, give up running tests and don't
+			// report this test result as it may have been impacted by the
+			// context cancelation.
+			return nil, ctx.Err()
+		}
 		result := BaseTestResultFromTest(test)
 		result.Status = runtests.TestFailure
 		result.FailureReason = runtests.FailureReasonFromMessage(fmt.Sprintf("failed to setup test: %s", err))

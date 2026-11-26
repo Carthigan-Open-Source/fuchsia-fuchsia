@@ -7,6 +7,7 @@ package testrunner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -212,6 +213,19 @@ func TestValidateTest(t *testing.T) {
 				},
 				Runs:         5,
 				RunAlgorithm: testsharder.KeepGoing,
+			},
+			expectErr: false,
+		},
+		{
+			name: "valid test-pilot test with path and packageurl",
+			test: testsharder.Test{
+				Test: build.Test{
+					Name:       "fuchsia-pkg://fuchsia.com/test1#meta/test1.cm",
+					OS:         "linux",
+					Path:       "test1_test1.cm_test.sh",
+					PackageURL: "fuchsia-pkg://fuchsia.com/test1#meta/test1.cm",
+				},
+				Runs: 1,
 			},
 			expectErr: false,
 		},
@@ -1275,6 +1289,10 @@ func (t *fuchsiaTarget) SSHControlMasterRunning() bool {
 	return t.sshControlMasterRunning
 }
 
+func (t *fuchsiaTarget) SSHControlMasterPath() string {
+	return ""
+}
+
 func (t *fuchsiaTarget) SetupSSHControlMaster(_ context.Context, _, _ string) (func(), error) {
 	t.sshControlMasterRunning = true
 	return func() {}, nil
@@ -1571,5 +1589,239 @@ func TestExecuteSkipsFinalizeForSerialTester(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("execute() with *FuchsiaSerialTester returned unexpected error: %v", err)
+	}
+}
+
+func TestExecuteTestPilotPackageResolution(t *testing.T) {
+	cases := []struct {
+		name       string
+		resolveErr error
+		wantStatus runtests.TestStatus
+		wantRunCmd bool
+	}{
+		{
+			name:       "pre-resolves package outside test timeout and passes",
+			wantStatus: runtests.TestSuccess,
+			wantRunCmd: true,
+		},
+		{
+			name:       "proceeds with full test timeout when package resolution times out",
+			resolveErr: fmt.Errorf("ffx target package resolve: %w", context.DeadlineExceeded),
+			wantStatus: runtests.TestSuccess,
+			wantRunCmd: true,
+		},
+		{
+			name:       "fails test without running subprocess on non-timeout resolution error",
+			resolveErr: errors.New("package not found"),
+			wantStatus: runtests.TestFailure,
+			wantRunCmd: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldFFXInstance := ffxInstance
+			oldNewRunner := newRunner
+			t.Cleanup(func() {
+				ffxInstance = oldFFXInstance
+				newRunner = oldNewRunner
+			})
+
+			fakeClock := clock.NewFakeClock()
+			ctx := clock.NewContext(context.Background(), fakeClock)
+
+			const (
+				testPilotPath    = "zircon-guest-smoke-tests_zircon_guest_smoke_tests.cm_test.sh"
+				hostTestPath     = "host_x64/pure_host_test"
+				testPilotTimeout = 7 * time.Second
+				hostTestTimeout  = 13 * time.Second
+			)
+			outerTestPilotTimeout := testPilotTimeout + testTimeoutGracePeriod
+
+			type cmdRunRecord struct {
+				cmd       []string
+				remaining time.Duration
+			}
+			var events []string
+			var resolvedURLs []string
+			var resolveRemaining time.Duration
+			var cmdRuns []cmdRunRecord
+
+			ffx := &fakePackageResolveFFX{
+				MockFFXInstance: &ffxutil.MockFFXInstance{},
+				onResolve: func(resolveCtx context.Context, packageURL string) error {
+					events = append(events, "resolve:"+packageURL)
+					resolvedURLs = append(resolvedURLs, packageURL)
+					if deadline, ok := resolveCtx.Deadline(); ok {
+						resolveRemaining = time.Until(deadline)
+					}
+					// Simulate package + subpackage resolution taking longer than
+					// outerTestTimeout (test.Timeout + testTimeoutGracePeriod = 37s).
+					// Because SetupTest runs before runTestOnce arms clock.After(ctx,
+					// outerTestTimeout), advancing past outerTestTimeout must not abort
+					// the test.
+					fakeClock.Advance(outerTestPilotTimeout + 10*time.Second)
+					return tc.resolveErr
+				},
+			}
+			ffxInstance = func(_ context.Context, _ *ffxutil.FFXInstance, _ botanist.Experiments, _ targets.FuchsiaTarget) (FFXInstance, error) {
+				return ffx, nil
+			}
+
+			var runner *fakeCmdRunner
+			runner = &fakeCmdRunner{
+				onRun: func(runCtx context.Context) {
+					cmd := append([]string(nil), runner.lastCmd...)
+					events = append(events, "run:"+strings.Join(cmd, " "))
+					var remaining time.Duration
+					if deadline, ok := runCtx.Deadline(); ok {
+						remaining = time.Until(deadline)
+					}
+					cmdRuns = append(cmdRuns, cmdRunRecord{
+						cmd:       cmd,
+						remaining: remaining,
+					})
+					if len(cmd) > 0 && cmd[0] == "./"+testPilotPath {
+						// Advance almost to outerTestTimeout to verify the test-pilot
+						// run receives its full outerTestTimeout budget after SetupTest
+						// without prematurely firing clock.After.
+						fakeClock.Advance(outerTestPilotTimeout - time.Second)
+					} else {
+						fakeClock.Advance(time.Second)
+					}
+				},
+			}
+			newRunner = func(dir string, env []string) cmdRunner {
+				return runner
+			}
+
+			tests := []testsharder.Test{
+				{
+					Test: build.Test{
+						Name:                         "fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests#meta/zircon_guest_smoke_tests.cm",
+						OS:                           "linux",
+						Path:                         testPilotPath,
+						PackageURL:                   "fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests#meta/zircon_guest_smoke_tests.cm",
+						PackageResolutionTimeoutSecs: 660,
+					},
+					Timeout:      testPilotTimeout,
+					Runs:         1,
+					RunAlgorithm: testsharder.StopOnFailure,
+				},
+				{
+					Test: build.Test{
+						Name: hostTestPath,
+						OS:   "linux",
+						Path: hostTestPath,
+					},
+					Timeout:      hostTestTimeout,
+					Runs:         1,
+					RunAlgorithm: testsharder.StopOnFailure,
+				},
+			}
+
+			var buf bytes.Buffer
+			producer := tap.NewProducer(&buf)
+			o, err := CreateTestOutputs(producer, mkdtemp(t, "outputs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer o.Close()
+
+			if _, err := ffx.WriteRunResult(build.TestList{}, filepath.Join(o.OutDir, "early-boot-profiles")); err != nil {
+				t.Fatalf("failed to write early-boot profiles: %s", err)
+			}
+
+			target := &fuchsiaTarget{sshControlMasterRunning: true}
+			err = execute(ctx, tests, o, net.IPAddr{}, "sshkey", "", t.TempDir(), Options{
+				SnapshotFile:  "snapshot.zip",
+				FuchsiaTarget: target,
+			})
+			if err != nil {
+				t.Fatalf("execute() got unexpected error: %s", err)
+			}
+
+			wantResolvedURLs := []string{"fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests"}
+			if diff := cmp.Diff(resolvedURLs, wantResolvedURLs); diff != "" {
+				t.Errorf("resolved URLs diff (-got +want):\n%s", diff)
+			}
+			if diff := resolveRemaining - 660*time.Second; diff < -10*time.Second || diff > 10*time.Second {
+				t.Errorf("PackageResolve timeout remaining = %v, want ~660s", resolveRemaining)
+			}
+
+			// Expect the 2 executed tests plus the synthetic early_boot_sinks entry recorded during finalize.
+			if len(o.Summary.Tests) != 3 {
+				t.Fatalf("got %d test results, want 3", len(o.Summary.Tests))
+			}
+			if o.Summary.Tests[0].Status != tc.wantStatus {
+				t.Errorf("test-pilot test status = %s, want %s (failure reason: %v)", o.Summary.Tests[0].Status, tc.wantStatus, o.Summary.Tests[0].FailureReason)
+			}
+			if o.Summary.Tests[1].Status != runtests.TestSuccess {
+				t.Errorf("pure host test status = %s, want %s", o.Summary.Tests[1].Status, runtests.TestSuccess)
+			}
+			if o.Summary.Tests[2].Name != earlyBootSinksTestName {
+				t.Errorf("third test result = %q, want %q", o.Summary.Tests[2].Name, earlyBootSinksTestName)
+			}
+
+			if tc.wantRunCmd {
+				wantEvents := []string{
+					"resolve:fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests",
+					"run:./" + testPilotPath,
+					"run:./" + hostTestPath,
+				}
+				if diff := cmp.Diff(events, wantEvents); diff != "" {
+					t.Errorf("execution order diff (-got +want):\n%s", diff)
+				}
+				if len(cmdRuns) != 2 {
+					t.Fatalf("got %d subprocess runs, want 2", len(cmdRuns))
+				}
+				if diff := cmdRuns[0].remaining - testPilotTimeout; diff < -2*time.Second || diff > 2*time.Second {
+					t.Errorf("test-pilot subprocess timeout remaining = %v, want ~%v", cmdRuns[0].remaining, testPilotTimeout)
+				}
+				if diff := cmdRuns[1].remaining - hostTestTimeout; diff < -2*time.Second || diff > 2*time.Second {
+					t.Errorf("host test subprocess timeout remaining = %v, want ~%v", cmdRuns[1].remaining, hostTestTimeout)
+				}
+			} else {
+				wantEvents := []string{
+					"resolve:fuchsia-pkg://fuchsia.com/zircon-guest-smoke-tests",
+					"run:./" + hostTestPath,
+				}
+				if diff := cmp.Diff(events, wantEvents); diff != "" {
+					t.Errorf("execution order diff (-got +want):\n%s", diff)
+				}
+				if len(cmdRuns) != 1 {
+					t.Fatalf("got %d subprocess runs, want 1", len(cmdRuns))
+				}
+				if diff := cmdRuns[0].remaining - hostTestTimeout; diff < -2*time.Second || diff > 2*time.Second {
+					t.Errorf("host test subprocess timeout remaining = %v, want ~%v", cmdRuns[0].remaining, hostTestTimeout)
+				}
+			}
+		})
+	}
+}
+
+func TestRunTestOnceCanceledDuringSetupTest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	tester := &fakeTester{
+		setupTest: func(_ context.Context, _ testsharder.Test) error {
+			cancel()
+			return fmt.Errorf("failed to resolve package: %w", context.Canceled)
+		},
+	}
+	test := testsharder.Test{
+		Test: build.Test{
+			Name:       "fuchsia-pkg://fuchsia.com/foo#meta/foo.cm",
+			OS:         "linux",
+			Path:       "foo_test.sh",
+			PackageURL: "fuchsia-pkg://fuchsia.com/foo#meta/foo.cm",
+		},
+		Runs: 1,
+	}
+	result, err := runTestOnce(ctx, test, tester, t.TempDir(), 0, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runTestOnce() err = %v, want %s", err, context.Canceled)
+	}
+	if result != nil {
+		t.Errorf("runTestOnce() result = %v, want nil on parent context cancellation", result)
 	}
 }

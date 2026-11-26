@@ -143,6 +143,7 @@ type SubprocessTester struct {
 	sProps            *sandboxingProps
 	testRuns          map[string]subprocessTestRun
 	target            targets.FuchsiaTarget
+	ffx               FFXInstance
 	powerCycleTimeout time.Duration
 }
 
@@ -161,6 +162,7 @@ type SubprocessTesterOptions struct {
 	NsjailPath string
 	NsjailRoot string
 	Target     targets.FuchsiaTarget
+	Ffx        FFXInstance
 }
 
 // NewSubprocessTester returns a SubprocessTester that can execute tests
@@ -172,6 +174,7 @@ func NewSubprocessTester(opts SubprocessTesterOptions) (Tester, error) {
 		localOutputDir:    opts.OutputDir,
 		testRuns:          make(map[string]subprocessTestRun),
 		target:            opts.Target,
+		ffx:               opts.Ffx,
 		powerCycleTimeout: defaultPowerCycleTimeout,
 	}
 	// If the caller provided a path to NsJail, then intialize sandboxing properties.
@@ -198,8 +201,8 @@ func NewSubprocessTester(opts SubprocessTesterOptions) (Tester, error) {
 	return s, nil
 }
 
-func (t *SubprocessTester) SetupTest(_ context.Context, _ testsharder.Test) error {
-	return nil
+func (t *SubprocessTester) SetupTest(ctx context.Context, test testsharder.Test) error {
+	return resolveTestPackage(ctx, t.ffx, test)
 }
 
 func (t *SubprocessTester) setTestRun(test testsharder.Test, run subprocessTestRun) {
@@ -755,15 +758,21 @@ func NewFFXTester(ctx context.Context, opts FFXTesterOptions) (*FFXTester, error
 	}, nil
 }
 
-func (t *FFXTester) SetupTest(ctx context.Context, test testsharder.Test) error {
+// resolveTestPackage pre-resolves a test's fuchsia-pkg:// package (and its
+// transitive subpackages) on the target with a dedicated timeout before the
+// test execution timer starts.
+func resolveTestPackage(ctx context.Context, ffx FFXInstance, test testsharder.Test) error {
+	if ffx == nil || !strings.HasPrefix(test.PackageURL, "fuchsia-pkg://") {
+		return nil
+	}
 	packageResolutionTimeout := defaultPackageResolutionTimeout
 	if test.PackageResolutionTimeoutSecs > 0 {
 		packageResolutionTimeout = time.Duration(test.PackageResolutionTimeoutSecs) * time.Second
 	}
 	packageResolutionCtx, cancel := context.WithTimeout(ctx, packageResolutionTimeout)
 	defer cancel()
-	if err := t.ffx.PackageResolve(packageResolutionCtx, strings.Split(test.PackageURL, "#")[0]); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+	if err := ffx.PackageResolve(packageResolutionCtx, strings.Split(test.PackageURL, "#")[0]); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			// If we time out resolving the package, just log the error and continue to run the test.
 			// Any blobs that haven't been resolved yet should be resolved as part of the test run.
 			logger.Warningf(ctx, "failed to resolve package in %v: %s", packageResolutionTimeout, err)
@@ -772,6 +781,10 @@ func (t *FFXTester) SetupTest(ctx context.Context, test testsharder.Test) error 
 		}
 	}
 	return nil
+}
+
+func (t *FFXTester) SetupTest(ctx context.Context, test testsharder.Test) error {
+	return resolveTestPackage(ctx, t.ffx, test)
 }
 
 func (t *FFXTester) Test(ctx context.Context, test testsharder.Test, stdout, stderr io.Writer, outDir string) (*runtests.TestDetails, error) {
