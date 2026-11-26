@@ -8,6 +8,7 @@ import("//build/components.gni")
 
 bazel_test_suite("bazel_tests") {
   host_tests = [ "//src/fonts:fonts_host_tests" ]
+  target_tests = [ "//src/fonts:fonts_tests" ]
 }
 
 group("tests") {
@@ -21,7 +22,6 @@ group("tests") {
     "font_info:tests",
     "manifest:tests",
     "offset_string:tests",
-    "tests",
     "tools:tests",
   ]
 }

@@ -51,7 +51,7 @@ cml_shard(
         "//src/camera/bin/device_watcher:__pkg__",
         "//src/connectivity:__subpackages__",
         "//src/devices/testing:__pkg__",
-        "//src/fonts:__pkg__",
+        "//src/fonts:__subpackages__",
         "//src/lib/trace/rust/bench:__pkg__",
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",

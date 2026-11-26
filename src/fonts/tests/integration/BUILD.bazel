@@ -2,9 +2,29 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cmc_merge.bzl", "cmc_merge")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":font_provider_integration_tests_test"],
+    visibility = ["//src/fonts:__pkg__"],
+)
 
 # Integration tests without a `main()` function.
 rustc_test(
@@ -26,6 +46,7 @@ rustc_test(
     crate_name = "font_provider_integration_tests",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.fonts.experimental:fuchsia.fonts.experimental_rust",
@@ -41,4 +62,237 @@ rustc_test(
         "//third_party/rust_crates/vendor:itertools",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "font_provider_packaged_bin",
+    testonly = True,
+    binary = "//src/fonts:font_provider",
+    binary_name = "font_provider",
+)
+
+fx_packaged_binary(
+    name = "font_provider_integration_tests_packaged_bin",
+    testonly = True,
+    binary = ":font_provider_integration_tests_bin",
+    binary_name = "font_provider_integration_tests",
+)
+
+fx_packaged_binary(
+    name = "mock_font_resolver_packaged_bin",
+    testonly = True,
+    binary = "//src/fonts/testing/mock_font_resolver:mock_font_resolver_bin",
+    binary_name = "mock_font_resolver",
+)
+
+# Generate arg-specialized manifests for font_provider_integration_test
+
+cmc_merge(
+    name = "fonts_with_aliases_fonts_cml",
+    testonly = True,
+    srcs = [
+        "meta/aliases_fonts_shard.cml",
+        "//src/fonts:meta/fonts.cml",
+    ],
+    output_name = "fonts_with_aliases_fonts.cml",
+)
+
+cmc_merge(
+    name = "fonts_with_small_fonts_cml",
+    testonly = True,
+    srcs = [
+        "meta/small_fonts_shard.cml",
+        "//src/fonts:meta/fonts.cml",
+    ],
+    output_name = "fonts_with_small_fonts.cml",
+)
+
+cmc_merge(
+    name = "fonts_with_medium_fonts_cml",
+    testonly = True,
+    srcs = [
+        "meta/medium_fonts_shard.cml",
+        "//src/fonts:meta/fonts.cml",
+    ],
+    output_name = "fonts_with_medium_fonts.cml",
+)
+
+cmc_merge(
+    name = "fonts_with_large_fonts_cml",
+    testonly = True,
+    srcs = [
+        "meta/large_fonts_shard.cml",
+        "//src/fonts:meta/fonts.cml",
+    ],
+    output_name = "fonts_with_large_fonts.cml",
+)
+
+# Integration test font collections
+resource(
+    name = "testdata",
+    testonly = True,
+    srcs = ["aliases.font_manifest.json"],
+    outputs = ["data/testdata/{{source_file_part}}"],
+)
+
+fx_component_manifest(
+    name = "fonts_with_aliases_fonts_manifest",
+    testonly = True,
+    component_name = "fonts_with_aliases_fonts",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = ":fonts_with_aliases_fonts_cml",
+)
+
+fx_component(
+    name = "fonts_with_aliases_fonts",
+    testonly = True,
+    compiled_manifest = ":fonts_with_aliases_fonts_manifest",
+    deps = [
+        ":font_provider_packaged_bin",
+        ":testdata",
+    ],
+)
+
+fx_component_manifest(
+    name = "fonts_with_large_fonts_manifest",
+    testonly = True,
+    component_name = "fonts_with_large_fonts",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = ":fonts_with_large_fonts_cml",
+)
+
+fx_component(
+    name = "fonts_with_large_fonts",
+    testonly = True,
+    compiled_manifest = ":fonts_with_large_fonts_manifest",
+    deps = [
+        ":font_provider_packaged_bin",
+        "//src/fonts/collections:test-fonts-large-collection",
+    ],
+)
+
+fx_component_manifest(
+    name = "fonts_with_medium_fonts_manifest",
+    testonly = True,
+    component_name = "fonts_with_medium_fonts",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = ":fonts_with_medium_fonts_cml",
+)
+
+fx_component(
+    name = "fonts_with_medium_fonts",
+    testonly = True,
+    compiled_manifest = ":fonts_with_medium_fonts_manifest",
+    deps = [
+        ":font_provider_packaged_bin",
+        "//src/fonts/collections:test-fonts-medium-collection",
+    ],
+)
+
+fx_component_manifest(
+    name = "fonts_with_small_fonts_manifest",
+    testonly = True,
+    component_name = "fonts_with_small_fonts",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = ":fonts_with_small_fonts_cml",
+)
+
+fx_component(
+    name = "fonts_with_small_fonts",
+    testonly = True,
+    compiled_manifest = ":fonts_with_small_fonts_manifest",
+    deps = [
+        ":font_provider_packaged_bin",
+        "//src/fonts/collections:test-fonts-small-collection",
+    ],
+)
+
+# Main integration test driver and capability providers
+fx_component_manifest(
+    name = "font_provider_integration_tests_driver_manifest",
+    testonly = True,
+    component_name = "test_driver",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/font_provider_integration_tests_driver.cml",
+)
+
+fx_component(
+    name = "font_provider_integration_tests_driver",
+    testonly = True,
+    compiled_manifest = ":font_provider_integration_tests_driver_manifest",
+    deps = [":font_provider_integration_tests_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "mock_font_resolver_manifest",
+    testonly = True,
+    component_name = "mock_font_resolver",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "//src/fonts/testing/mock_font_resolver:meta/mock_font_resolver.cml",
+)
+
+fx_component(
+    name = "mock_font_resolver_cm",
+    testonly = True,
+    compiled_manifest = ":mock_font_resolver_manifest",
+    deps = [":mock_font_resolver_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "font_provider_integration_tests_cmp_manifest",
+    testonly = True,
+    component_name = "font_provider_integration_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/font_provider_integration_tests.cml",
+)
+
+fx_test_component(
+    name = "font_provider_integration_tests_cmp",
+    compiled_manifest = ":font_provider_integration_tests_cmp_manifest",
+)
+
+# Integration test package
+fx_package(
+    name = "font_provider_integration_tests",
+    components = [
+        ":font_provider_integration_tests_driver",
+        ":fonts_with_aliases_fonts",
+        ":fonts_with_large_fonts",
+        ":fonts_with_medium_fonts",
+        ":fonts_with_small_fonts",
+        ":mock_font_resolver_cm",
+        # In GN, the Realm Builder server component came in transitively
+        # through //src/lib/fuchsia-component-test.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":font_provider_integration_tests_cmp"],
+)
+
+fx_test(
+    name = "font_provider_integration_tests_test",
+    package = ":font_provider_integration_tests",
 )
