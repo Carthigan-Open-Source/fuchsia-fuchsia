@@ -616,6 +616,39 @@ fuchsia_component("component") {
 }`,
 		},
 		{
+			name: "fx_unittest_package with package_resolution_timeout_secs",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	package_resolution_timeout_secs = 660,
+)`,
+			wantGN: `fuchsia_unittest_package("foo-test") {
+	package_name = "foo-test-gn"
+	component_name = "foo-test"
+	deps = [
+		":foo_bin",
+	]
+	test_specs = {
+		package_resolution_timeout_secs = 660
+	}
+}`,
+		},
+		{
+			name: "fx_unittest_package with zero package_resolution_timeout_secs",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	package_resolution_timeout_secs = 0,
+)`,
+			wantGN: `fuchsia_unittest_package("foo-test") {
+	package_name = "foo-test-gn"
+	component_name = "foo-test"
+	deps = [
+		":foo_bin",
+	]
+}`,
+		},
+		{
 			name: "fx_unittest_package with multiple unit tests and parallel",
 			bazel: `fx_unittest_package(
 	name = "foo-test",
@@ -3297,6 +3330,22 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 	name = "foo-test",
 	unit_tests = [":foo_bin"],
 	parallel = "4",
+)`,
+		},
+		{
+			name: "fx_unittest_package with negative package_resolution_timeout_secs",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	package_resolution_timeout_secs = -1,
+)`,
+		},
+		{
+			name: "fx_unittest_package with non-integer package_resolution_timeout_secs",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	package_resolution_timeout_secs = "660",
 )`,
 		},
 	} {

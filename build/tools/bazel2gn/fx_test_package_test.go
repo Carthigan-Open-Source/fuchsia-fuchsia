@@ -371,6 +371,63 @@ fuchsia_test_package("foo-tests") {
 }`,
 		},
 		{
+			name: "fx_test package_resolution_timeout_secs",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	package_resolution_timeout_secs = 660,
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	test_specs = {
+		package_resolution_timeout_secs = 660
+	}
+}`,
+		},
+		{
+			name: "fx_test package_resolution_timeout_secs zero is omitted",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	package_resolution_timeout_secs = 0,
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+}`,
+		},
+		{
 			name: "fx_test test_type is set on test components",
 			bazel: `fx_test_component(
 	name = "component",
@@ -828,6 +885,44 @@ fx_test(
 	name = "foo-test",
 	package = ":foo-tests",
 	parallel = "4",
+)`,
+			wantErr: "expected an integer literal",
+		},
+		{
+			name: "fx_test negative package_resolution_timeout_secs",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	package_resolution_timeout_secs = -1,
+)`,
+			wantErr: "package_resolution_timeout_secs must be non-negative",
+		},
+		{
+			name: "fx_test non-integer package_resolution_timeout_secs",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	package_resolution_timeout_secs = "660",
 )`,
 			wantErr: "expected an integer literal",
 		},

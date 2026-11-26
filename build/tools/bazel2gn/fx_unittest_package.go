@@ -29,7 +29,7 @@ const gnTestPackageNameSuffix = "-gn"
 // hand-written GN copy.
 func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName, maxLogSeverity, minLogSeverity string
-	var parallel int64
+	var parallel, packageResolutionTimeoutSecs int64
 	var unitTests, resources *syntax.ListExpr
 	var visArg *syntax.BinaryExpr
 
@@ -72,9 +72,14 @@ func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 				return nil, fmt.Errorf("fx_unittest_package min_log_severity: %v", err)
 			}
 		case "parallel":
-			parallel, err = parallelToGN(binaryExpr.Y)
+			parallel, err = nonNegativeIntSpecToGN(binaryExpr.Y, "parallel")
 			if err != nil {
 				return nil, fmt.Errorf("fx_unittest_package parallel: %v; use # @bazel2gn:skip and write the GN copy by hand", err)
+			}
+		case "package_resolution_timeout_secs":
+			packageResolutionTimeoutSecs, err = nonNegativeIntSpecToGN(binaryExpr.Y, "package_resolution_timeout_secs")
+			if err != nil {
+				return nil, fmt.Errorf("fx_unittest_package package_resolution_timeout_secs: %v; use # @bazel2gn:skip and write the GN copy by hand", err)
 			}
 		case "unit_tests":
 			listExpr, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.ListExpr)
@@ -200,6 +205,9 @@ func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	}
 	if parallel > 0 {
 		specs = append(specs, fmt.Sprintf("parallel = %d", parallel))
+	}
+	if packageResolutionTimeoutSecs > 0 {
+		specs = append(specs, fmt.Sprintf("package_resolution_timeout_secs = %d", packageResolutionTimeoutSecs))
 	}
 	if testSpecs := wrapTestSpecs(specs); len(testSpecs) > 0 {
 		ret = append(ret, indent(testSpecs, 1)...)

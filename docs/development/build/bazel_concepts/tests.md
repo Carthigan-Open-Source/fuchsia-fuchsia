@@ -20,9 +20,10 @@ being buildable exclusively with Bazel, and additionally:
 
 - Aside from `environments` (which defaults to the build's default test
   environments), `build_only`, `max_log_severity` (which defaults to `WARN`),
-  `min_log_severity`, `parallel`, and `test_type` (for running in a
-  non-hermetic test realm such as `"starnix"` or `"system"`), test spec fields
-  (timeouts, etc.) cannot be customized per test yet.
+  `min_log_severity`, `package_resolution_timeout_secs`, `parallel`, and
+  `test_type` (for running in a non-hermetic test realm such as `"starnix"` or
+  `"system"`), test spec fields (such as execution timeouts) cannot be
+  customized per test yet.
 
 [fxbug.dev/564574581](https://fxbug.dev/564574581) tracks the remaining work for
 target tests in Bazel.

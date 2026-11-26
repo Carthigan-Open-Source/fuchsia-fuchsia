@@ -181,6 +181,17 @@ def fx_test_validation_tests(name, *, package, other_dir_package, **kwargs):
         expected_message = "must be defined in the same BUILD.bazel file",
     ))
 
+    fx_test(
+        name = name + "_negative_resolution_timeout_fx_test",
+        package = package,
+        package_resolution_timeout_secs = -1,
+        tags = ["manual"],
+    )
+    tests.append(_failure_test(
+        name = name + "_negative_resolution_timeout",
+        target_under_test = ":{}_negative_resolution_timeout_fx_test".format(name),
+        expected_message = "`package_resolution_timeout_secs` must be non-negative",
+    ))
     native.test_suite(
         name = name,
         tests = tests,

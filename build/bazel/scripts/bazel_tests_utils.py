@@ -1225,6 +1225,12 @@ def _parse_device_cquery_output(
                 test_entry["create_no_exception_channel"] = True
             if cquery_test.get("parallel"):
                 test_entry["parallel"] = cquery_test["parallel"]
+            if (
+                timeout_secs := cquery_test.get(
+                    "package_resolution_timeout_secs"
+                )
+            ) is not None and timeout_secs > 0:
+                test_entry["package_resolution_timeout_secs"] = timeout_secs
             test_dict: TestSpec = {
                 "expects_ssh": True,
                 "test": test_entry,

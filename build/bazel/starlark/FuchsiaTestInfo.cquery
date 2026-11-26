@@ -55,6 +55,7 @@ def format(target):
         "max_log_severity": test_info.max_log_severity,
         "min_log_severity": test_info.min_log_severity,
         "parallel": test_info.parallel,
+        "package_resolution_timeout_secs": test_info.package_resolution_timeout_secs,
         "test_components": [
             {
                 "component_name": component.component_name,

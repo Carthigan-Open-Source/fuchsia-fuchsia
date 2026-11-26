@@ -499,16 +499,16 @@ func intLiteralValue(expr syntax.Expr) (int64, error) {
 	return val, nil
 }
 
-// parallelToGN validates a Bazel `parallel` attribute value and returns it for
-// GN `test_specs.parallel`, or 0 when `parallel = 0` (Bazel default, omitted in
-// GN because `test_spec.gni` requires `parallel > 0` when defined).
-func parallelToGN(expr syntax.Expr) (int64, error) {
+// nonNegativeIntSpecToGN validates a non-negative integer `fx_test()` spec
+// attribute (such as `parallel` or `package_resolution_timeout_secs`), returning
+// 0 when the Bazel default (0) should be omitted from GN `test_specs`.
+func nonNegativeIntSpecToGN(expr syntax.Expr, attr string) (int64, error) {
 	val, err := intLiteralValue(expr)
 	if err != nil {
 		return 0, err
 	}
 	if val < 0 {
-		return 0, fmt.Errorf("parallel must be non-negative, got %d", val)
+		return 0, fmt.Errorf("%s must be non-negative, got %d", attr, val)
 	}
 	return val, nil
 }
@@ -553,13 +553,13 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 			if logSettingsIndex < 0 {
 				logSettingsIndex = len(specs)
 			}
-		case "parallel":
-			parallel, err := parallelToGN(binaryExpr.Y)
+		case "parallel", "package_resolution_timeout_secs":
+			val, err := nonNegativeIntSpecToGN(binaryExpr.Y, ident.Name)
 			if err != nil {
-				return nil, fmt.Errorf("fx_test %q parallel: %v; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", testName, err)
+				return nil, fmt.Errorf("fx_test %q %s: %v; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", testName, ident.Name, err)
 			}
-			if parallel > 0 {
-				specs = append(specs, fmt.Sprintf("parallel = %d", parallel))
+			if val > 0 {
+				specs = append(specs, fmt.Sprintf("%s = %d", ident.Name, val))
 			}
 		case "build_only":
 			rhs, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident)

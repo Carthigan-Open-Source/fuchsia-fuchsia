@@ -51,6 +51,7 @@ _FUCHSIA_TEST_INFO_FIELDS = {
     "min_log_severity": "The minimum severity of logs for the test's components to " +
                         "emit, or an empty string to use the components' defaults.",
     "parallel": "The maximum number of test cases to run concurrently, or 0 to use the runner's default.",
+    "package_resolution_timeout_secs": "The timeout in seconds to resolve the test package, or 0 to use the runner's default.",
     # The fields below are specific to packaged component tests and will
     # become optional when `fx_test()` is extended to other target test
     # types (such as boot tests).
@@ -143,6 +144,11 @@ def _fx_test_impl(ctx):
     if ctx.attr.parallel < 0:
         fail("`parallel` must be non-negative, got {}.".format(ctx.attr.parallel))
 
+    if ctx.attr.package_resolution_timeout_secs < 0:
+        fail("`package_resolution_timeout_secs` must be non-negative, got {}.".format(
+            ctx.attr.package_resolution_timeout_secs,
+        ))
+
     package_info = ctx.attr.package[FuchsiaPackageInfo]
     current_platform = get_current_platform_info(ctx)
 
@@ -231,6 +237,7 @@ def _fx_test_impl(ctx):
             max_log_severity = ctx.attr.max_log_severity,
             min_log_severity = ctx.attr.min_log_severity,
             parallel = ctx.attr.parallel,
+            package_resolution_timeout_secs = ctx.attr.package_resolution_timeout_secs,
             package_name = package_info.package_name,
             package_manifest = package_manifest,
             test_components = test_component_entries,
@@ -325,6 +332,10 @@ fx_test = rule(
         ),
         "parallel": attr.int(
             doc = "The maximum number of test cases to run concurrently, or 0 to use the runner's default.",
+            default = 0,
+        ),
+        "package_resolution_timeout_secs": attr.int(
+            doc = "The timeout in seconds to resolve the test package, or 0 to use the runner's default.",
             default = 0,
         ),
         "test_type": attr.string(
