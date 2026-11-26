@@ -106,15 +106,35 @@ impl RemoteDirectory {
         Ok(Arc::new(Self { directory: block_on(Directory::open(store, object_id))? }))
     }
 
-    fn lookup(&self, name: &str) -> Result<NodeKind, Error> {
+    fn lookup_directory(&self, name: &str) -> Result<Arc<Self>, Error> {
         // TODO(https://fxbug.dev/570053552): Take a read lock on the directory once remote
         // volumes support writes.
         let (object_id, descriptor, _locked) =
             block_on(self.directory.lookup(name))?.ok_or(FxfsError::NotFound)?;
+        match descriptor {
+            ObjectDescriptor::Directory => Self::open(self.directory.owner(), object_id),
+            ObjectDescriptor::Volume => Err(FxfsError::Inconsistent.into()),
+            ObjectDescriptor::File | ObjectDescriptor::Symlink => Err(zx::Status::NOT_DIR.into()),
+        }
+    }
+
+    fn open_child(
+        &self,
+        name: &str,
+        must_be_directory: bool,
+        flags: fio::Flags,
+    ) -> Result<NodeKind, Error> {
+        // TODO(https://fxbug.dev/570053552): Take a read lock on the directory once remote
+        // volumes support writes.
+        let (object_id, descriptor, _locked) =
+            block_on(self.directory.lookup(name))?.ok_or(FxfsError::NotFound)?;
+        crate::validate_open_protocol(&descriptor, must_be_directory, flags)?;
         let store = self.directory.owner();
         match descriptor {
             ObjectDescriptor::Directory => Ok(NodeKind::Directory(Self::open(store, object_id)?)),
-            ObjectDescriptor::File => Ok(NodeKind::File(RemoteFile::new(store.clone(), object_id))),
+            ObjectDescriptor::File => {
+                Ok(NodeKind::File(RemoteFile::open(store.clone(), object_id)?))
+            }
             ObjectDescriptor::Symlink => {
                 Ok(NodeKind::Symlink(RemoteSymlink::new(store.clone(), object_id)))
             }
@@ -122,15 +142,21 @@ impl RemoteDirectory {
         }
     }
 
-    pub fn walk(self: &Arc<Self>, mut path: Path) -> Result<NodeKind, Error> {
-        let mut node = NodeKind::Directory(self.clone());
-        while let Some(name) = path.next() {
-            let NodeKind::Directory(directory) = &node else {
-                return Err(FxfsError::NotDir.into());
-            };
-            node = directory.lookup(name)?;
+    pub fn open_path(
+        self: &Arc<Self>,
+        mut path: Path,
+        flags: fio::Flags,
+    ) -> Result<NodeKind, Error> {
+        let must_be_directory = path.is_dir();
+        let mut directory = self.clone();
+        while let (remaining, Some(name)) = path.next_with_ref() {
+            if remaining.is_empty() {
+                return directory.open_child(name, must_be_directory, flags);
+            }
+            directory = directory.lookup_directory(name)?;
         }
-        Ok(node)
+        crate::validate_open_protocol(&ObjectDescriptor::Directory, must_be_directory, flags)?;
+        Ok(NodeKind::Directory(directory))
     }
 
     /// Calls `sink` on each entry from `cursor` on, and moves `cursor` past the entries `sink`

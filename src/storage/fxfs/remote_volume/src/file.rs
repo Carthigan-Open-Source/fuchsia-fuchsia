@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::RemoteObjectStore;
-use anyhow::Error;
+use anyhow::{Error, anyhow};
 use fidl_fuchsia_io as fio;
 use futures::executor::block_on;
 use fxfs::errors::FxfsError;
@@ -21,11 +21,27 @@ const FILE_ABILITIES: fio::Operations =
 #[derive(Debug)]
 pub struct RemoteFile {
     handle: StoreObjectHandle<RemoteObjectStore>,
+    /// The file's data. Reads use `read_at`, so the seek position is unused.
+    stream: zx::Stream,
+    /// The connection to the file in Fxfs, used for `get_backing_memory`.
+    file: fio::FileSynchronousProxy,
 }
 
 impl RemoteFile {
-    pub fn new(store: Arc<RemoteObjectStore>, object_id: u64) -> Arc<Self> {
-        Arc::new(Self {
+    /// Opens the file in Fxfs with `RemoteVolume.OpenFile`, which returns the stream that reads go
+    /// through.
+    pub fn open(store: Arc<RemoteObjectStore>, object_id: u64) -> Result<Arc<Self>, Error> {
+        // TODO(https://fxbug.dev/570053552): Avoid eagerly opening the file/stream on open (for
+        // example, for node-protocol opens and stat).
+        let (file, server_end) = fidl::endpoints::create_sync_proxy::<fio::FileMarker>();
+        // Like `RemoteIo`, report a broken connection as an I/O error.
+        let info = store
+            .remote_volume
+            .open_file(object_id, server_end, zx::MonotonicInstant::INFINITE)
+            .map_err(|_| zx::Status::IO)?
+            .map_err(zx::Status::err_from_raw)?;
+        let stream = info.stream.ok_or_else(|| anyhow!("OpenFile returned no stream"))?;
+        Ok(Arc::new(Self {
             handle: StoreObjectHandle::new(
                 store,
                 object_id,
@@ -33,7 +49,55 @@ impl RemoteFile {
                 HandleOptions::default(),
                 /* trace: */ false,
             ),
-        })
+            stream,
+            file,
+        }))
+    }
+
+    /// Reads up to `max` bytes at `offset`. Like `RemoteIo::read_partial`, the result is at EOF if
+    /// it's shorter than `max`.
+    pub fn read_partial(&self, offset: u64, max: usize) -> Result<(Vec<u8>, bool), zx::Status> {
+        let data = self.stream.read_at_to_vec(zx::StreamReadOptions::empty(), offset, max)?;
+        let eof = data.len() < max;
+        Ok((data, eof))
+    }
+
+    /// Reads into `iovecs` at `offset`.
+    ///
+    /// # Safety
+    ///
+    /// For each entry in `iovecs`, `buffer` must point to valid (not necessarily initialized)
+    /// memory of at least `capacity` bytes that is writable for the duration of the call and does
+    /// not alias any live Rust references.
+    pub unsafe fn readv(
+        &self,
+        offset: u64,
+        iovecs: &mut [zx::sys::zx_iovec_t],
+    ) -> Result<usize, zx::Status> {
+        // SAFETY: Our caller guarantees each `iovecs` buffer points to valid writable memory for
+        // `capacity` bytes without aliasing live Rust references, as required by
+        // `zx::Stream::readv_at`.
+        unsafe { self.stream.readv_at(zx::StreamReadOptions::empty(), offset, iovecs) }
+    }
+
+    /// Returns the VMO backing the file, mapping `flags` to `fio::VmoFlags` like
+    /// `RemoteIo::vmo_get` does. Asking for write access fails like the other mutating operations,
+    /// because the volume is read-only.
+    pub fn get_backing_memory(&self, flags: zx::VmarFlags) -> Result<zx::Vmo, zx::Status> {
+        if flags.contains(zx::VmarFlags::PERM_WRITE) {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        let mut vmo_flags = fio::VmoFlags::empty();
+        if flags.contains(zx::VmarFlags::PERM_READ) {
+            vmo_flags |= fio::VmoFlags::READ;
+        }
+        if flags.contains(zx::VmarFlags::PERM_EXECUTE) {
+            vmo_flags |= fio::VmoFlags::EXECUTE;
+        }
+        self.file
+            .get_backing_memory(vmo_flags, zx::MonotonicInstant::INFINITE)
+            .map_err(|_| zx::Status::IO)?
+            .map_err(zx::Status::err_from_raw)
     }
 
     pub fn get_attributes(

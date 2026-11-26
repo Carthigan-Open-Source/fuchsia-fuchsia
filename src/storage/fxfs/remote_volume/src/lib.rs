@@ -29,8 +29,8 @@ use fxfs::object_store::transaction::{
     self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
 };
 use fxfs::object_store::{
-    ExtendedAttributeValue, HandleOwner, ObjectKey, ObjectStoreTrait, ObjectValue,
-    StoreObjectHandle,
+    ExtendedAttributeValue, HandleOwner, ObjectDescriptor, ObjectKey, ObjectStoreTrait,
+    ObjectValue, StoreObjectHandle,
 };
 use fxfs_crypto::CipherHolder;
 use fxfs_platform::fuchsia::layer_pager::VmoLayerObject;
@@ -257,8 +257,9 @@ struct RemoteObjectStore {
     filesystem: Arc<RemoteFilesystem>,
     store_object_id: u64,
     tree: LSMTree<ObjectKey, ObjectValue>,
-    // Keeps the server-side mount alive for as long as the store or any node handle exists.
-    _remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
+    // Files are opened through this connection. It also keeps the server-side mount alive for as
+    // long as the store or any node handle exists.
+    remote_volume: ffxfs::RemoteVolumeSynchronousProxy,
 }
 
 impl RemoteObjectStore {
@@ -279,7 +280,12 @@ impl RemoteObjectStore {
         }
         let tree = LSMTree::new(fxfs::object_store::merge::merge, None);
         tree.set_layers(layers);
-        Ok(Arc::new(Self { filesystem, store_object_id, tree, _remote_volume: remote_volume }))
+        Ok(Arc::new(Self {
+            filesystem,
+            store_object_id,
+            tree,
+            remote_volume: remote_volume.into_sync_proxy(),
+        }))
     }
 
     /// Looks up an extended attribute on `handle`. Inline values are returned from the local tree;
@@ -395,14 +401,44 @@ impl NodeKind {
             Self::Symlink(symlink) => symlink.list_extended_attributes(),
         }
     }
+}
 
-    fn dirent_type(&self) -> fio::DirentType {
-        match self {
-            Self::Directory(_) => fio::DirentType::Directory,
-            Self::File(_) => fio::DirentType::File,
-            Self::Symlink(_) => fio::DirentType::Symlink,
+/// Checks that `descriptor` satisfies `must_be_directory` and the protocol flags in `flags`.
+pub(crate) fn validate_open_protocol(
+    descriptor: &ObjectDescriptor,
+    must_be_directory: bool,
+    flags: fio::Flags,
+) -> Result<(), zx::Status> {
+    let dirent_type = match descriptor {
+        ObjectDescriptor::Directory => fio::DirentType::Directory,
+        ObjectDescriptor::File => fio::DirentType::File,
+        ObjectDescriptor::Symlink => fio::DirentType::Symlink,
+        ObjectDescriptor::Volume => return Err(FxfsError::Inconsistent.into()),
+    };
+    if must_be_directory && dirent_type != fio::DirentType::Directory {
+        return Err(zx::Status::NOT_DIR);
+    }
+    let protocols: &dyn ProtocolsExt = &flags;
+    if protocols.is_node() {
+        protocols.to_node_options(dirent_type)?;
+    } else {
+        match dirent_type {
+            fio::DirentType::Directory => {
+                protocols.to_directory_options()?;
+            }
+            fio::DirentType::File => {
+                if !protocols.is_file_allowed() && protocols.is_dir_allowed() {
+                    return Err(zx::Status::NOT_DIR);
+                }
+                protocols.to_file_options()?;
+            }
+            fio::DirentType::Symlink => {
+                protocols.to_symlink_options()?;
+            }
+            _ => unreachable!(),
         }
     }
+    Ok(())
 }
 
 /// Opens `path` relative to `directory`, making the checks fuchsia.io's `Directory.Open` makes.
@@ -414,31 +450,7 @@ fn open_node(directory: &NodeKind, path: &str, flags: fio::Flags) -> Result<Node
     let NodeKind::Directory(directory) = directory else {
         return Err(zx::Status::NOT_DIR);
     };
-    let must_be_directory = path.is_dir();
-    let kind = directory.walk(path).map_err(map_to_status)?;
-    if must_be_directory && !matches!(kind, NodeKind::Directory(_)) {
-        return Err(zx::Status::NOT_DIR);
-    }
-    let protocols: &dyn ProtocolsExt = &flags;
-    if protocols.is_node() {
-        protocols.to_node_options(kind.dirent_type())?;
-    } else {
-        match &kind {
-            NodeKind::Directory(_) => {
-                protocols.to_directory_options()?;
-            }
-            NodeKind::File(_) => {
-                if !protocols.is_file_allowed() && protocols.is_dir_allowed() {
-                    return Err(zx::Status::NOT_DIR);
-                }
-                protocols.to_file_options()?;
-            }
-            NodeKind::Symlink(_) => {
-                protocols.to_symlink_options()?;
-            }
-        }
-    }
-    Ok(kind)
+    directory.open_path(path, flags).map_err(map_to_status)
 }
 
 fn optional_attributes(
@@ -493,6 +505,16 @@ fn create_with_factory<F: Factory<LocalFxIo>>(
 #[derive(Debug)]
 pub struct LocalFxIo {
     kind: NodeKind,
+}
+
+impl LocalFxIo {
+    /// Returns the file for file operations, which other nodes don't support.
+    fn file(&self) -> Result<&RemoteFile, zx::Status> {
+        match &self.kind {
+            NodeKind::File(file) => Ok(file),
+            NodeKind::Directory(_) | NodeKind::Symlink(_) => Err(zx::Status::NOT_SUPPORTED),
+        }
+    }
 }
 
 impl SyncIo for LocalFxIo {
@@ -594,9 +616,8 @@ impl SyncIo for LocalFxIo {
         Err(zx::Status::NOT_SUPPORTED)
     }
 
-    fn read_partial(&self, _offset: u64, _max: usize) -> Result<(Vec<u8>, bool), zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement read_partial.
-        Err(zx::Status::NOT_SUPPORTED)
+    fn read_partial(&self, offset: u64, max: usize) -> Result<(Vec<u8>, bool), zx::Status> {
+        self.file()?.read_partial(offset, max)
     }
 
     fn write(&self, _offset: u64, _data: &[u8]) -> Result<usize, zx::Status> {
@@ -605,17 +626,19 @@ impl SyncIo for LocalFxIo {
     }
 
     fn supports_vectored(&self) -> bool {
-        // TODO(https://fxbug.dev/570053552): Support vectored I/O.
-        false
+        matches!(self.kind, NodeKind::File(_))
     }
 
     unsafe fn readv(
         &self,
-        _offset: u64,
-        _iovecs: &mut [zx::sys::zx_iovec_t],
+        offset: u64,
+        iovecs: &mut [zx::sys::zx_iovec_t],
     ) -> Result<usize, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement readv.
-        Err(zx::Status::NOT_SUPPORTED)
+        // SAFETY: Per `SyncIo::readv`'s safety contract (which matches `zx::Stream::readv`), our
+        // caller guarantees each `iovecs` buffer points to valid writable memory of `capacity`
+        // bytes for the duration of the call without aliasing live Rust references, satisfying
+        // `RemoteFile::readv`.
+        unsafe { self.file()?.readv(offset, iovecs) }
     }
 
     fn writev(&self, _offset: u64, _iovecs: &[zx::sys::zx_iovec_t]) -> Result<usize, zx::Status> {
@@ -628,14 +651,15 @@ impl SyncIo for LocalFxIo {
         Err(zx::Status::NOT_SUPPORTED)
     }
 
-    fn vmo_get(&self, _flags: zx::VmarFlags) -> Result<zx::Vmo, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement vmo_get.
-        Err(zx::Status::NOT_SUPPORTED)
+    fn vmo_get(&self, flags: zx::VmarFlags) -> Result<zx::Vmo, zx::Status> {
+        self.file()?.get_backing_memory(flags)
     }
 
     fn sync(&self) -> Result<(), zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement sync.
-        Err(zx::Status::NOT_SUPPORTED)
+        // The volume is read-only, so there are no updates to flush.
+        // TODO(https://fxbug.dev/570053552): Flush pending updates once remote volumes support
+        // writes.
+        Ok(())
     }
 
     fn enable_verity(&self, _descriptor: &zxio_fsverity_descriptor_t) -> Result<(), zx::Status> {
@@ -746,13 +770,14 @@ mod tests {
     use crate::testing::{
         CASEFOLD_DIR_NAME, CASEFOLD_NAMES, CORRUPT_DIR_NAME, CORRUPT_DIR_NAMES, EMPTY_DIR_NAME,
         EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV,
-        FILE_SELINUX_CONTEXT, FILE_UID, FILE_XATTR_NAME, FILE_XATTR_VALUE, LARGE_XATTR_NAME,
-        LONG_SYMLINK_PATH, LONG_SYMLINK_TARGET, MANY_DIR_NAME, MountedVolume, NESTED_FILE_PATH,
-        READDIR_ENTRIES, READDIR_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH,
-        SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE, SYMLINK_GID,
-        SYMLINK_MODE, SYMLINK_PATH, SYMLINK_SELINUX_CONTEXT, SYMLINK_TARGET, SYMLINK_UID,
-        SYMLINK_XATTR_NAME, SYMLINK_XATTR_VALUE, TestVolume, VERITY_FILE_PATH,
-        corrupt_readdir_volume, many_dir_deleted_names, many_dir_names, multi_layer_readdir_volume,
+        FILE_SELINUX_CONTEXT, FILE_UID, FILE_XATTR_NAME, FILE_XATTR_VALUE, LARGE_FILE_PATH,
+        LARGE_XATTR_NAME, LONG_SYMLINK_PATH, LONG_SYMLINK_TARGET, MANY_DIR_NAME,
+        MISTYPED_FILE_PATH, MountedVolume, NESTED_FILE_CONTENTS, NESTED_FILE_PATH, READDIR_ENTRIES,
+        READDIR_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH, SUBDIR_SELINUX_CONTEXT, SUBDIR_UID,
+        SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE, SYMLINK_GID, SYMLINK_MODE, SYMLINK_PATH,
+        SYMLINK_SELINUX_CONTEXT, SYMLINK_TARGET, SYMLINK_UID, SYMLINK_XATTR_NAME,
+        SYMLINK_XATTR_VALUE, TestVolume, VERITY_FILE_PATH, corrupt_readdir_volume,
+        large_file_contents, many_dir_deleted_names, many_dir_names, multi_layer_readdir_volume,
     };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
@@ -1056,6 +1081,11 @@ mod tests {
         assert_eq!(file.write(0, b"data"), Err(zx::Status::NOT_SUPPORTED));
         assert_eq!(file.writev(0, &[]), Err(zx::Status::NOT_SUPPORTED));
         assert_eq!(file.truncate(0), Err(zx::Status::NOT_SUPPORTED));
+        // The data is unchanged.
+        assert_eq!(
+            file.read_partial(0, FILE_CONTENTS.len() + 1),
+            Ok((FILE_CONTENTS.to_vec(), true))
+        );
         assert_eq!(
             file.enable_verity(&zxio_fsverity_descriptor_t::default()),
             Err(zx::Status::NOT_SUPPORTED)
@@ -1179,6 +1209,24 @@ mod tests {
         let root = test_volume.volume().root();
         open(&root, &format!("{SUBDIR_PATH}/")).expect("open failed").expect_directory();
         assert_eq!(open(&root, &format!("{FILE_PATH}/")).err(), Some(zx::Status::NOT_DIR));
+    }
+
+    #[fuchsia::test]
+    fn open_corrupt_volume_entry_returns_io_data_integrity() {
+        let mounted = corrupt_readdir_volume();
+        let root = mounted.volume().root();
+        let [_first, corrupt, _last] = CORRUPT_DIR_NAMES;
+        let path = format!("{CORRUPT_DIR_NAME}/{corrupt}");
+        assert_eq!(open(&root, &path).err(), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(open(&root, &format!("{path}/")).err(), Some(zx::Status::IO_DATA_INTEGRITY));
+        assert_eq!(
+            open(&root, &format!("{path}/child")).err(),
+            Some(zx::Status::IO_DATA_INTEGRITY)
+        );
+        assert_eq!(
+            open_with_flags(&root, &path, fio::Flags::PROTOCOL_NODE).err(),
+            Some(zx::Status::IO_DATA_INTEGRITY)
+        );
     }
 
     #[fuchsia::test]
@@ -2335,6 +2383,254 @@ mod tests {
                 "expected NOT_SUPPORTED for {flags:?}, got {results:?}"
             );
         }
+    }
+
+    /// The fixture's files with their contents.
+    fn files_with_contents() -> [(&'static str, Vec<u8>); 4] {
+        [
+            (FILE_PATH, FILE_CONTENTS.to_vec()),
+            (NESTED_FILE_PATH, NESTED_FILE_CONTENTS.to_vec()),
+            (EMPTY_FILE_PATH, Vec::new()),
+            (LARGE_FILE_PATH, large_file_contents()),
+        ]
+    }
+
+    fn page_size() -> usize {
+        zx::system_get_page_size() as usize
+    }
+
+    #[fuchsia::test]
+    fn read_partial_whole_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for (path, contents) in files_with_contents() {
+            let file = open(&root, path).expect("open failed");
+            assert_eq!(
+                file.io().read_partial(0, contents.len() + 1),
+                Ok((contents.clone(), true)),
+                "{path}"
+            );
+            // Like `RemoteIo`, a read that ends exactly at the end of the file isn't at EOF.
+            assert_eq!(file.io().read_partial(0, contents.len()), Ok((contents, false)), "{path}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn read_partial_at_and_past_eof() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for (path, contents) in files_with_contents() {
+            let file = open(&root, path).expect("open failed");
+            let len = contents.len() as u64;
+            for offset in [len, len + 1, len + 3 * page_size() as u64] {
+                assert_eq!(
+                    file.io().read_partial(offset, 10),
+                    Ok((Vec::new(), true)),
+                    "{path} at {offset}"
+                );
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn read_partial_part_of_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        assert_eq!(file.io().read_partial(7, 5), Ok((FILE_CONTENTS[7..12].to_vec(), false)));
+        // A read that crosses the end of the file returns what's left.
+        let tail = FILE_CONTENTS.len() - 3;
+        assert_eq!(
+            file.io().read_partial(tail as u64, 10),
+            Ok((FILE_CONTENTS[tail..].to_vec(), true))
+        );
+
+        let file = open(&root, LARGE_FILE_PATH).expect("open failed");
+        let contents = large_file_contents();
+        let page = page_size();
+        for offset in [page - 10, page, 2 * page + 1] {
+            assert_eq!(
+                file.io().read_partial(offset as u64, page),
+                Ok((contents[offset..offset + page].to_vec(), false)),
+                "{offset}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn read_partial_two_handles() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let contents = large_file_contents();
+        let first = open(&root, LARGE_FILE_PATH).expect("open failed");
+        let second = open(&root, LARGE_FILE_PATH).expect("open failed");
+        assert_eq!(first.io().read_partial(0, 100), Ok((contents[..100].to_vec(), false)));
+        assert_eq!(second.io().read_partial(100, 100), Ok((contents[100..200].to_vec(), false)));
+        assert_eq!(first.io().read_partial(200, 100), Ok((contents[200..300].to_vec(), false)));
+        // Each handle has its own connection to Fxfs, so closing one doesn't affect the other.
+        drop(first);
+        assert_eq!(second.io().read_partial(0, contents.len() + 1), Ok((contents, true)));
+    }
+
+    /// Reads into buffers of `sizes` with `readv`, and returns the bytes read.
+    fn readv(io: &LocalFxIo, offset: u64, sizes: &[usize]) -> Result<Vec<u8>, zx::Status> {
+        let mut buffers: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0; size]).collect();
+        let mut iovecs: Vec<_> = buffers
+            .iter_mut()
+            .map(|buffer| zx::sys::zx_iovec_t {
+                buffer: buffer.as_mut_ptr(),
+                capacity: buffer.len(),
+            })
+            .collect();
+        // SAFETY: Each iovec points at a buffer that outlives the call.
+        let actual = unsafe { io.readv(offset, &mut iovecs) }?;
+        let mut data = buffers.concat();
+        data.truncate(actual);
+        Ok(data)
+    }
+
+    #[fuchsia::test]
+    fn readv_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, LARGE_FILE_PATH).expect("open failed");
+        assert!(file.io().supports_vectored());
+        let contents = large_file_contents();
+        let page = page_size();
+
+        let offset = page - 1;
+        let sizes = [3, page, 2 * page];
+        assert_eq!(
+            readv(file.io(), offset as u64, &sizes),
+            Ok(contents[offset..offset + 3 + 3 * page].to_vec())
+        );
+
+        // A read that crosses the end of the file fills only what's left.
+        let tail = contents.len() - 150;
+        assert_eq!(readv(file.io(), tail as u64, &[100, 100]), Ok(contents[tail..].to_vec()));
+        assert_eq!(readv(file.io(), contents.len() as u64, &[100]), Ok(Vec::new()));
+    }
+
+    #[fuchsia::test]
+    fn vmo_get_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for (path, contents) in files_with_contents() {
+            let file = open(&root, path).expect("open failed");
+            let vmo = file.io().vmo_get(zx::VmarFlags::PERM_READ).expect("vmo_get failed");
+            assert_eq!(vmo.get_content_size(), Ok(contents.len() as u64), "{path}");
+            let mut data = vec![0; contents.len()];
+            vmo.read(&mut data, 0).expect("read failed");
+            assert_eq!(data, contents, "{path}");
+            // Fxfs opens the file connection with `PERM_WRITABLE`, so verify the returned VMO is
+            // still read-only.
+            assert_eq!(vmo.write(&[0], 0), Err(zx::Status::ACCESS_DENIED), "{path}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn vmo_get_writable_returns_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        for flags in
+            [zx::VmarFlags::PERM_WRITE, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE]
+        {
+            assert_eq!(
+                file.io().vmo_get(flags).err(),
+                Some(zx::Status::NOT_SUPPORTED),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn vmo_get_execute_returns_access_denied() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        for flags in
+            [zx::VmarFlags::PERM_EXECUTE, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_EXECUTE]
+        {
+            assert_eq!(
+                file.io().vmo_get(flags).err(),
+                Some(zx::Status::ACCESS_DENIED),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn file_ops_on_non_files_return_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        for io in [&root, symlink.io()] {
+            assert!(!io.supports_vectored());
+            assert_eq!(io.read_partial(0, 1), Err(zx::Status::NOT_SUPPORTED));
+            assert_eq!(readv(io, 0, &[1]), Err(zx::Status::NOT_SUPPORTED));
+            assert_eq!(io.vmo_get(zx::VmarFlags::PERM_READ).err(), Some(zx::Status::NOT_SUPPORTED));
+        }
+    }
+
+    #[fuchsia::test]
+    fn sync_succeeds() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let dir = open(&root, SUBDIR_PATH).expect("open failed");
+        let file = open(&root, FILE_PATH).expect("open failed");
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        for io in [&root, dir.io(), file.io(), symlink.io()] {
+            assert_eq!(io.sync(), Ok(()));
+        }
+    }
+
+    #[fuchsia::test]
+    fn open_file_fails_if_fxfs_cannot_open_it() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        // Fxfs only opens files, and this entry refers to a directory. Opening a node needs the
+        // file opened in Fxfs too.
+        for flags in [fio::PERM_READABLE, fio::Flags::PROTOCOL_NODE] {
+            assert_eq!(
+                open_with_flags(&root, MISTYPED_FILE_PATH, flags).err(),
+                Some(zx::Status::NOT_SUPPORTED),
+                "{flags:?}"
+            );
+        }
+        // Path continuation, trailing slash, and protocol checks run before calling `OpenFile`.
+        assert_eq!(
+            open(&root, &format!("{MISTYPED_FILE_PATH}/child")).err(),
+            Some(zx::Status::NOT_DIR)
+        );
+        assert_eq!(open(&root, &format!("{MISTYPED_FILE_PATH}/")).err(), Some(zx::Status::NOT_DIR));
+        assert_eq!(
+            open_with_flags(
+                &root,
+                MISTYPED_FILE_PATH,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY,
+            )
+            .err(),
+            Some(zx::Status::NOT_DIR)
+        );
+        assert_eq!(
+            open_with_flags(
+                &root,
+                MISTYPED_FILE_PATH,
+                fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_DIRECTORY,
+            )
+            .err(),
+            Some(zx::Status::NOT_DIR)
+        );
+        assert_eq!(
+            open_with_flags(
+                &root,
+                MISTYPED_FILE_PATH,
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_SYMLINK,
+            )
+            .err(),
+            Some(zx::Status::WRONG_TYPE)
+        );
     }
 
     type Dirent = (u64, fio::DirentType, Vec<u8>);

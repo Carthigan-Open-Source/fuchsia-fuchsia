@@ -45,6 +45,10 @@ pub const FILE_XATTR_VALUE: &[u8] = b"file xattr value";
 pub const LARGE_XATTR_NAME: &[u8] = b"user.large";
 pub const LARGE_XATTR_VALUE: &[u8] = &[0xab; MAX_INLINE_XATTR_SIZE + 1];
 pub const EMPTY_FILE_PATH: &str = "empty";
+/// A file that spans several pages, with contents [`large_file_contents`].
+pub const LARGE_FILE_PATH: &str = "large";
+/// An entry that says it's a file but refers to [`SUBDIR_PATH`], so Fxfs won't open it as a file.
+pub const MISTYPED_FILE_PATH: &str = "mistyped";
 pub const SUBDIR_PATH: &str = "dir";
 pub const SUBDIR_MODE: u32 = 0o040750;
 pub const SUBDIR_UID: u32 = 1002;
@@ -132,6 +136,13 @@ pub fn many_dir_deleted_names() -> Vec<String> {
         .collect()
 }
 
+/// The contents of [`LARGE_FILE_PATH`]. The pattern doesn't line up with page boundaries, so each
+/// page is different.
+pub fn large_file_contents() -> Vec<u8> {
+    let size = 5 * zx::system_get_page_size() as usize + 123;
+    (0..size).map(|index| (index % 251) as u8).collect()
+}
+
 struct FixtureIds {
     root_directory_object_id: u64,
     file_object_id: u64,
@@ -177,6 +188,17 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         .expect("create empty file failed");
     let subdir =
         root_dir.create_child_dir(&mut transaction, SUBDIR_PATH).await.expect("create dir failed");
+    transaction.add(
+        store.store_object_id(),
+        Mutation::replace_or_insert_object(
+            ObjectKey::child(root_directory_object_id, MISTYPED_FILE_PATH, DirType::Normal),
+            ObjectValue::child(subdir.object_id(), ObjectDescriptor::File),
+        ),
+    );
+    let large_file = root_dir
+        .create_child_file(&mut transaction, LARGE_FILE_PATH)
+        .await
+        .expect("create large file failed");
     store
         .update_attributes(
             &mut transaction,
@@ -231,6 +253,11 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
             .await
             .expect("set file xattr failed");
     }
+
+    let large_file_contents = large_file_contents();
+    let mut buf = large_file.allocate_buffer(large_file_contents.len()).await;
+    buf.as_mut_ptr_slice().copy_from_slice(&large_file_contents);
+    large_file.write_or_append(Some(0), buf.as_ref()).await.expect("write large file failed");
 
     let mut buf = verity_file.allocate_buffer(VERITY_FILE_CONTENTS.len()).await;
     buf.as_mut_ptr_slice().copy_from_slice(VERITY_FILE_CONTENTS);
