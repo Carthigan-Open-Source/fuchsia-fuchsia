@@ -16,15 +16,11 @@ import("//build/python/python_action.gni")
 
 # product_bundle_test_group("target") {
 #   product_bundle_name = "foo"
-#   tests = [ ... ]
+#   target_tests = [ ... ]
 # }
 
 #
 # Parameters:
-#
-#   tests (optional; default=[])
-#     DEPRECATED: prefer target_tests or host_tests
-#     [list] List of targets to walk to find test specs.
 #
 #   target_tests (optional; default=[])
 #     [list] List of target targets to walk to find test specs.
@@ -75,9 +71,8 @@ import("//build/python/python_action.gni")
 #     The listed groups must also be included in the build.
 #
 template("product_bundle_test_group") {
-  assert(defined(invoker.tests) || defined(invoker.target_tests) ||
-             defined(invoker.host_tests),
-         "Either 'tests' or 'target_tests' or 'host_tests' must be defined")
+  assert(defined(invoker.target_tests) || defined(invoker.host_tests),
+         "Either 'target_tests' or 'host_tests' must be defined")
 
   # The test_spec should always be generate in the default toolchain even if
   # these are e2e (host) tests, because we want to avoid accidentally creating
@@ -151,9 +146,6 @@ template("product_bundle_test_group") {
         "${target_out_dir}/${target_name}/bazel_target_test_suites.txt"
 
     _deps = _product_bundle_deps
-    if (defined(invoker.tests)) {
-      _deps += invoker.tests
-    }
     if (defined(invoker.target_tests)) {
       _deps += invoker.target_tests
     }

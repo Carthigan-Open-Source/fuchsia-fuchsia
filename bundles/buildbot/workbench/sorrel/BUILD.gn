@@ -14,13 +14,13 @@ product_bundle_test_group("stable") {
 product_bundle_test_group("staging") {
   product_bundle_name = "workbench_eng.sorrel"
   environments = [ sorrel_env ]
-  tests = []
+  target_tests = []
 }
 
 product_bundle_test_group("stable_bluetooth") {
   product_bundle_name = "workbench_eng.sorrel"
   environments = [ bt_lacewing_sorrel_env ]
-  tests = []
+  target_tests = []
 }
 
 product_bundle_test_group("staging_bluetooth") {
@@ -35,7 +35,7 @@ product_bundle_test_group("staging_bluetooth") {
 product_bundle_test_group("stable_wlan") {
   product_bundle_name = "workbench_eng.sorrel"
   environments = [ wlan_sorrel_ap_env ]
-  tests = []
+  target_tests = []
 }
 
 product_bundle_test_group("staging_wlan") {

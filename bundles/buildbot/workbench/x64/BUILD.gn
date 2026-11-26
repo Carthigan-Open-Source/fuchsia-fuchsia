@@ -8,5 +8,5 @@ import("//build/testing/environments.gni")
 product_bundle_test_group("x64") {
   product_bundle_name = "workbench_eng.x64"
   environments = [ aemu_env ]
-  tests = [ "//bundles/buildbot/workbench" ]
+  target_tests = [ "//bundles/buildbot/workbench" ]
 }
