@@ -15,7 +15,6 @@
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fit/function.h>
 #include <lib/zx/clock.h>
-#include <lib/zx/profile.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <threads.h>
@@ -91,8 +90,7 @@ zx::result<> Dwc2::Start(fdf::DriverContext context) {
 
   zx::result dispatcher = fdf::SynchronizedDispatcher::Create(
       fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "irq-dispatcher",
-      fit::bind_member<&Dwc2::DispatcherShutdownHandler>(this),
-      "fuchsia.devices.usb.drivers.dwc2.interrupt");
+      fit::bind_member<&Dwc2::DispatcherShutdownHandler>(this));
   if (dispatcher.is_error()) {
     fdf::error("could not create irq-dispatcher: {}", dispatcher);
     return dispatcher.take_error();

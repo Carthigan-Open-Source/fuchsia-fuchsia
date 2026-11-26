@@ -4,9 +4,6 @@
 {
     name: "dwc2",
     include: [],
-    program: {
-        allowed_scheduler_roles: [ "fuchsia.devices.usb.drivers.dwc2.interrupt" ],
-    },
     capabilities: [
         { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
         { service: "fuchsia.hardware.usb.dci.UsbDciService" },
@@ -21,7 +18,6 @@
             availability: "optional",
             default: false,
         },
-        { protocol: "fuchsia.scheduler.RoleManager" },
         {
             name: "dwc2-phy",
             service: "fuchsia.hardware.usb.phy.Service",
