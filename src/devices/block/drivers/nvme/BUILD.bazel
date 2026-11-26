@@ -28,8 +28,6 @@ dml_outputs(
     name = "nvme-dml",
     dml = "meta/nvme.dml",
     driver_name = "nvme",
-    # GN fuchsia_driver_dml no longer checks .cml/.bind goldens (removed in https://fxbug.dev/584335219).
-    verify_goldens = False,  # @bazel2gn:skip
 )
 
 driver_bind_bytecode(

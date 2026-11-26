@@ -67,7 +67,6 @@ test_suite(
         ":dml_mismatched_component_name_failure_test",
         ":dml_outputs_bind_filegroup_test",
         ":dml_outputs_cml_filegroup_test",
-        ":dml_outputs_deprecated_golden_args_info_test",
         ":dml_outputs_disable_autobind_info_test",
         ":dml_outputs_info_test",
         ":dml_redundant_component_name_driver_component_info_test",
@@ -109,19 +108,6 @@ dml_outputs(
     dml = "meta/test-driver.dml",
     driver_name = "test_manual_bind_driver",
     tags = ["manual"],
-)
-
-# TODO(https://fxbug.dev/584335219): Remove once deprecated golden parameters
-# are removed from `dml_outputs()`.
-dml_outputs(
-    name = "test_deprecated_golden_args_dml",
-    testonly = True,
-    dml = "meta/test-driver.dml",
-    driver_name = "test_deprecated_golden_args_driver",
-    golden_bind = "meta/unused.bind",
-    golden_cml = "meta/unused.cml",
-    tags = ["manual"],
-    verify_goldens = False,
 )
 
 dml_outputs(
@@ -175,12 +161,6 @@ dml_outputs_info_test(
     name = "dml_outputs_disable_autobind_info_test",
     expected_has_bind = False,
     target_under_test = ":test_manual_bind_dml",
-)
-
-dml_outputs_info_test(
-    name = "dml_outputs_deprecated_golden_args_info_test",
-    expected_has_bind = True,
-    target_under_test = ":test_deprecated_golden_args_dml",
 )
 
 dml_outputs_filegroup_test(

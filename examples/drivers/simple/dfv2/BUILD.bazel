@@ -20,7 +20,6 @@ dml_outputs(
     name = "simple-dml",
     dml = "meta/simple_driver.dml",
     driver_name = "simple_driver",
-    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

@@ -4355,8 +4355,6 @@ dml_outputs(
 	name = "adc_dml",
 	dml = ":meta/adc.dml",
 	driver_name = "adc",
-	golden_bind = ":meta/adc.bind",
-	golden_cml = ":meta/adc.cml",
 )
 
 dml_parser_cc_library(
@@ -4422,8 +4420,6 @@ driver_component(
 			wantGN: `fuchsia_driver_dml("adc_dml") {
 	dml = "meta/adc.dml"
 	driver_name = "adc"
-	golden_bind = "meta/adc.bind"
-	golden_cml = "meta/adc.cml"
 }
 fuchsia_driver_dml_cpp_parser("adc_dml_parser") {
 	dml_label = ":adc_dml"

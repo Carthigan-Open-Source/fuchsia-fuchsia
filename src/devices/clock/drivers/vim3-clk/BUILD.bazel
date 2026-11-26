@@ -20,7 +20,6 @@ dml_outputs(
     name = "vim3-clk-dml",
     dml = "meta/vim3-clk.dml",
     driver_name = "vim3-clk",
-    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

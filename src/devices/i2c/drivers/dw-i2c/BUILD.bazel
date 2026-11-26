@@ -20,7 +20,6 @@ dml_outputs(
     name = "dw-i2c-dml",
     dml = "meta/dw-i2c.dml",
     driver_name = "dw-i2c",
-    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

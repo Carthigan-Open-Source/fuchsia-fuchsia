@@ -30,8 +30,6 @@ dml_outputs(
     name = "aml-saradc-dml",
     dml = "meta/aml-saradc.dml",
     driver_name = "aml-saradc",
-    # GN fuchsia_driver_dml does not have verify_goldens; goldens are not checked in here.
-    verify_goldens = False,  # @bazel2gn:skip
 )
 
 driver_bind_bytecode(

@@ -126,25 +126,71 @@ _dml_cml = rule(
     provides = [FuchsiaCmlShardInfo],
 )
 
-def dml_outputs(
-        *,
+def _dml_outputs_impl(
         name,
-        dml,
+        visibility,
         driver_name,
-        component_name = None,
-        disable_autobind = False,
-        # TODO(https://fxbug.dev/584335219): Remove these deprecated parameters
-        # once callers stop passing them, and convert `dml_outputs()` to a
-        # symbolic `macro()`.
-        golden_cml = None,  # buildifier: disable=unused-variable
-        golden_bind = None,  # buildifier: disable=unused-variable
-        verify_goldens = None,  # buildifier: disable=unused-variable
-        includes = None,
-        tags = None,
-        target_compatible_with = None,
-        testonly = False,
-        visibility = None):
-    """Holds what dmlc generates from a driver's DML file.
+        component_name,
+        disable_autobind,
+        includes,
+        tags,
+        target_compatible_with,
+        testonly,
+        **kwargs):
+    _dmlc_compile(
+        name = name,
+        driver_name = driver_name,
+        disable_autobind = disable_autobind,
+        tags = tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
+        **kwargs
+    )
+
+    inner_tags = ["manual"] + (tags if tags != None else [])
+
+    cml_name = name + ".cml"
+    _dml_cml(
+        name = cml_name,
+        dml = ":" + name,
+        includes = includes,
+        tags = inner_tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
+    )
+
+    # Helper filegroups (`<name>.bind` when autobind is enabled,
+    # `<name>.parser_hdrs`, `<name>.parser_srcs`, and `<name>.parser_rs`) expose
+    # individual output groups for consumers that expect single-file or
+    # single-group targets.
+    groups = ["parser_hdrs", "parser_srcs", "parser_rs"]
+    if not disable_autobind:
+        groups.append("bind")
+    for group in groups:
+        native.filegroup(
+            name = name + "." + group,
+            srcs = [":" + name],
+            output_group = group,
+            tags = inner_tags,
+            target_compatible_with = target_compatible_with,
+            testonly = testonly,
+            visibility = visibility,
+        )
+
+    fx_component_manifest(
+        name = name + "_manifest",
+        manifest = ":" + cml_name,
+        component_name = component_name if component_name else driver_name,
+        tags = inner_tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
+    )
+
+dml_outputs = macro(
+    doc = """Holds what dmlc generates from a driver's DML file.
 
     The `.dml` file is the input. This target holds the generated component
     manifest (`.cml`), bind rules (`.bind`), and C++ and Rust metadata parser
@@ -158,98 +204,31 @@ def dml_outputs(
     Helper subtargets `<name>.cml`, `<name>.bind` (when `disable_autobind` is
     false), `<name>.parser_hdrs`, `<name>.parser_srcs`, and `<name>.parser_rs`
     expose individual output groups for consumers that expect single-file or
-    single-group targets (such as `fuchsia_component_manifest()` and
-    `fuchsia_driver_bind_bytecode()`).
-
-    This is a legacy macro while deprecated golden parameters remain accepted
-    during soft transition. It can become a symbolic `macro()` once callers
-    drop `golden_cml`, `golden_bind`, and `verify_goldens`.
+    single-group targets (such as `fx_component_manifest()`,
+    `fuchsia_component_manifest()`, and `fuchsia_driver_bind_bytecode()`).
 
     GN equivalent: `fuchsia_driver_dml()` in //build/drivers/dml.gni.
-
-    Args:
-        name: Target name.
-        dml: The `.dml` file.
-        driver_name: Name of the driver, used for the generated file names and
-            the parser namespace.
-        component_name: Component name for `{name}_manifest` (and any
-            `driver_component(dml = ...)` using this target). Defaults to
-            `driver_name`.
-        disable_autobind: If true, no bind rules are generated.
-        golden_cml: Deprecated and ignored; kept temporarily for soft
-            transition.
-        golden_bind: Deprecated and ignored; kept temporarily for soft
-            transition.
-        verify_goldens: Deprecated and ignored; kept temporarily for soft
-            transition.
-        includes: Manifest shards (`cml_shard` targets or `.cml` files) included
-            by the `.dml` file beyond the default DML shards, needed in the
-            Bazel action sandbox when compiling `{name}_manifest`. Bazel-only;
-            GN discovers includes through depfiles.
-        tags: Standard meaning.
-        target_compatible_with: Standard meaning.
-        testonly: Standard meaning.
-        visibility: Standard meaning.
-    """
-    inner_tags = ["manual"] + (tags if tags != None else [])
-
-    _dmlc_compile(
-        name = name,
-        dml = dml,
-        driver_name = driver_name,
-        disable_autobind = disable_autobind,
-        tags = tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = visibility if visibility != None else ["//visibility:private"],
-    )
-
-    # Helper subtargets (`<name>_manifest`, `<name>.cml`, `<name>.bind` when
-    # autobind is enabled, `<name>.parser_hdrs`, `<name>.parser_srcs`, and
-    # `<name>.parser_rs`) are consumed by symbolic macros (`driver_component()`,
-    # `dml_parser_cc_library()`, and `dml_parser_rust_library()`) whose targets
-    # are checked for visibility as if they were in //build/bazel/rules/drivers.
-    if visibility == None:
-        helper_visibility = ["//build/bazel/rules/drivers:__subpackages__"]
-    elif "//visibility:public" in visibility or Label("//visibility:public") in visibility:
-        helper_visibility = visibility
-    else:
-        helper_visibility = [
-            v
-            for v in visibility
-            if v not in ("//visibility:private", Label("//visibility:private"))
-        ] + ["//build/bazel/rules/drivers:__subpackages__"]
-    cml_name = name + ".cml"
-    _dml_cml(
-        name = cml_name,
-        dml = ":" + name,
-        includes = includes,
-        tags = inner_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = helper_visibility,
-    )
-
-    groups = ["parser_hdrs", "parser_srcs", "parser_rs"]
-    if not disable_autobind:
-        groups.append("bind")
-    for group in groups:
-        native.filegroup(
-            name = name + "." + group,
-            srcs = [":" + name],
-            output_group = group,
-            tags = inner_tags,
-            target_compatible_with = target_compatible_with,
-            testonly = testonly,
-            visibility = helper_visibility,
-        )
-
-    fx_component_manifest(
-        name = name + "_manifest",
-        manifest = ":" + cml_name,
-        component_name = component_name if component_name else driver_name,
-        tags = inner_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = helper_visibility,
-    )
+    """,
+    implementation = _dml_outputs_impl,
+    inherit_attrs = _dmlc_compile,
+    attrs = {
+        "driver_name": attr.string(
+            doc = "Name of the driver, used for generated file names and parser namespace.",
+            mandatory = True,
+            configurable = False,
+        ),
+        "component_name": attr.string(
+            doc = "Component name for `{name}_manifest` (and any `driver_component(dml = ...)` using this target). Defaults to `driver_name`.",
+            configurable = False,
+        ),
+        "disable_autobind": attr.bool(
+            doc = "Whether to omit generating a `.bind` file.",
+            default = False,
+            configurable = False,
+        ),
+        "includes": attr.label_list(
+            doc = "Manifest shards (`cml_shard` targets or `.cml` files) included by the `.dml` file beyond the default DML shards, needed in the Bazel action sandbox when compiling `{name}_manifest`. Bazel-only; GN discovers includes through depfiles.",
+            allow_files = [".cml"],
+        ),
+    },
+)

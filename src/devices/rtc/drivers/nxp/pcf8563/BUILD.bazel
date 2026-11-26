@@ -28,7 +28,6 @@ dml_outputs(
     name = "pcf8563-dml",
     dml = "meta/pcf8563.dml",
     driver_name = "pcf8563",
-    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

@@ -1244,12 +1244,11 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 			if bazelRule == "driver_bind_bytecode" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
-		case "dml", "golden_cml", "golden_bind":
-			// `dml_outputs()` takes file labels for `dml`, `golden_cml`, and
-			// `golden_bind` in Bazel and file paths in GN, and
-			// `board_dml_outputs()` does the same for `dml`. For the other driver
-			// rules, `dml` is a target label (GN `dml_label`).
-			if bazelRule == "dml_outputs" || (bazelRule == "board_dml_outputs" && attrName == "dml") {
+		case "dml":
+			// `dml_outputs()` and `board_dml_outputs()` take a file label for
+			// `dml` in Bazel and a file path in GN. For the other driver rules,
+			// `dml` is a target label (GN `dml_label`).
+			if bazelRule == "dml_outputs" || bazelRule == "board_dml_outputs" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "golden", "source_root":
