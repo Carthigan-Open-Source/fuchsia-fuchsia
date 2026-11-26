@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "pixel",
+    srcs = ["pixel.cc"],
+    hdrs = ["pixel.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "helpers",
+    srcs = ["helpers.cc"],
+    hdrs = ["helpers.h"],
+    implementation_deps = [
+        "//:glm",
+        "//sdk/lib/fdio",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/sysmem-version",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
