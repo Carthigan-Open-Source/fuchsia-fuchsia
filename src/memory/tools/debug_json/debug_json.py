@@ -11,13 +11,13 @@ import json
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from dataclasses_json_lite import Undefined, config, dataclass_json
 from multidict import multidict
 
 
-def table_of(type):
+def table_of(type: Any) -> Callable[[List[List[Any]]], List[Any]]:
     return lambda table: [
         type.from_dict(dict(zip(table[0], row))) for row in table[1:]
     ]
@@ -100,7 +100,9 @@ class VMO:
         return f"VMO(koid={self.koid!r} name={self.name!r})"
 
     @classmethod
-    def expand_vmos_with_ancestors(cls, vmos):
+    def expand_vmos_with_ancestors(
+        cls, vmos: Sequence["VMO"]
+    ) -> Tuple["VMO", ...]:
         koids = set()
         for vmo in vmos:
             koids.add(vmo.koid)

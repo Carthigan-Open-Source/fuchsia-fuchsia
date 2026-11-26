@@ -56,14 +56,14 @@ def _normalize_build_id(build_id: str) -> str:
     return build_id.strip().removeprefix("b").removeprefix("B")
 
 
-def download_metrics(args, out_fh: TextIO) -> None:
+def download_metrics(args: argparse.Namespace, out_fh: TextIO) -> None:
     """Downloads metrics artifacts from CAS."""
     bb_tool = _find_bb_tool()
     _check_bb_auth(bb_tool)
     _download_metrics(bb_tool, args.build_id, args.out_dir, out_fh)
 
 
-def download_baseline(args, out_fh: TextIO) -> None:
+def download_baseline(args: argparse.Namespace, out_fh: TextIO) -> None:
     """Finds the most recent successful sample build for a given builder and downloads its metrics."""
     bb_tool = _find_bb_tool()
     _check_bb_auth(bb_tool)
@@ -77,7 +77,7 @@ def download_baseline(args, out_fh: TextIO) -> None:
     )
 
 
-def compare_builds(args, out_fh: TextIO) -> None:
+def compare_builds(args: argparse.Namespace, out_fh: TextIO) -> None:
     """Downloads results from a list of builds and compares them."""
     bb_tool = _find_bb_tool()
     _check_bb_auth(bb_tool)
@@ -89,7 +89,7 @@ def compare_builds(args, out_fh: TextIO) -> None:
     )
 
 
-def perfcompare_cl(args, out_fh: TextIO) -> None:
+def perfcompare_cl(args: argparse.Namespace, out_fh: TextIO) -> None:
     """Runs a perfcompare try build on a CL and compares against a baseline sample build."""
     bb_tool = _find_bb_tool()
     _check_bb_auth(bb_tool)
@@ -108,7 +108,7 @@ def perfcompare_cl(args, out_fh: TextIO) -> None:
     )
 
 
-def extract_metrics(args, out_fh: TextIO) -> None:
+def extract_metrics(args: argparse.Namespace, out_fh: TextIO) -> None:
     """Extracts metrics from Fuchsia performance results."""
     _extract_metrics(args.suite_prefix, args.data_dir, args.out_file, out_fh)
 

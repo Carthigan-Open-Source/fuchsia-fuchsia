@@ -16,7 +16,7 @@ from unittest import mock
 from build.bazel.aspects import pyrefly_runner
 
 
-def _error(**overrides):
+def _error(**overrides: int | str | None):
     return {
         "severity": "error",
         "path": "a.py",
@@ -86,13 +86,13 @@ class PyreflyRunnerMainTest(unittest.TestCase):
         self.tmp_path = pathlib.Path(tmp.name)
         self.stamp = self.tmp_path / "out.pyrefly.ok"
 
-    def _write_fake_pyrefly(self, script):
+    def _write_fake_pyrefly(self, script: str):
         fake_pyrefly = self.tmp_path / "fake_pyrefly.sh"
         fake_pyrefly.write_text("#!/bin/sh\n" + script)
         fake_pyrefly.chmod(0o755)
         return fake_pyrefly
 
-    def _argv(self, pyrefly, *extra_args):
+    def _argv(self, pyrefly: str | pathlib.Path, *extra_args: str):
         return [
             "--pyrefly",
             str(pyrefly),
@@ -105,7 +105,7 @@ class PyreflyRunnerMainTest(unittest.TestCase):
 
     @mock.patch.object(pyrefly_runner, "subprocess")
     def test_no_python_sources_writes_stamp_without_spawning(
-        self, mock_subprocess
+        self, mock_subprocess: mock.MagicMock
     ):
         rc = pyrefly_runner.main(self._argv("/unused/pyrefly", "README.md"), {})
 
@@ -168,7 +168,9 @@ class PyreflyRunnerMainTest(unittest.TestCase):
         )
 
     @mock.patch.object(sys, "stderr", new_callable=io.StringIO)
-    def test_type_errors_print_diagnostics_and_skip_stamp(self, mock_stderr):
+    def test_type_errors_print_diagnostics_and_skip_stamp(
+        self, mock_stderr: io.StringIO
+    ):
         src = self.tmp_path / "bad.py"
         src.write_text("x: int = 'oops'\n")
         err_json_file = self.tmp_path / "err.json"
@@ -200,7 +202,7 @@ class PyreflyRunnerMainTest(unittest.TestCase):
         self.assertIn("extra note", err_out)
 
     @mock.patch.object(sys, "stderr", new_callable=io.StringIO)
-    def test_cli_error_reports_raw_output(self, mock_stderr):
+    def test_cli_error_reports_raw_output(self, mock_stderr: io.StringIO):
         src = self.tmp_path / "bad.py"
         src.write_text("pass\n")
         fake_pyrefly = self._write_fake_pyrefly(

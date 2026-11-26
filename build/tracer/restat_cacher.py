@@ -50,7 +50,7 @@ def files_match(file1: str, file2: str):
     return filecmp.cmp(file1, file2, shallow=False)
 
 
-def ensure_file_exists(path):
+def ensure_file_exists(path: str | os.PathLike[str]):
     """Assert that a file exists, or wait for it to appear.
 
     It has been shown that some fault tolerance is needed
@@ -98,7 +98,7 @@ def retry_file_op_once_with_delay(
 
 
 # Define here for ease of mocking.
-def remove(path):
+def remove(path: str | os.PathLike[str]):
     """Remove, be it file or dir or link."""
     if os.path.isfile(path) or os.path.islink(path):
         return os.remove(path)

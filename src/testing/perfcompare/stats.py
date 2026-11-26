@@ -18,14 +18,20 @@ import math
 # The implementation here was written by Gemini.
 
 
-def t_pdf(x, df):
+def t_pdf(x: float, df: float) -> float:
     """Probability Density Function of Student's t-distribution."""
     coeff = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2))
     coeff /= math.sqrt(df * math.pi)
     return coeff * (1 + (x**2) / df) ** (-(df + 1) / 2)
 
 
-def _beta_cf(a, b, x, max_iter=200, eps=1e-12):
+def _beta_cf(
+    a: float,
+    b: float,
+    x: float,
+    max_iter: int = 200,
+    eps: float = 1e-12,
+) -> float:
     """Continued fraction helper for incomplete beta (modified for stability)."""
     m = 1
     qab, qap, qam = a + b, a + 1, a - 1
@@ -63,7 +69,7 @@ def _beta_cf(a, b, x, max_iter=200, eps=1e-12):
     return h
 
 
-def beta_inc(a, b, x):
+def beta_inc(a: float, b: float, x: float) -> float:
     """Regularized incomplete beta function with domain guards."""
     if x <= 0:
         return 0.0
@@ -80,7 +86,7 @@ def beta_inc(a, b, x):
         return 1.0 - bt * _beta_cf(b, a, 1 - x) / b
 
 
-def t_cdf(x, df):
+def t_cdf(x: float, df: float) -> float:
     """CDF of Student's t using the relationship with the Beta function."""
     if x == 0:
         return 0.5
@@ -90,7 +96,7 @@ def t_cdf(x, df):
     return 1 - 0.5 * prob if x > 0 else 0.5 * prob
 
 
-def t_ppf(p, df, tol=1e-10):
+def t_ppf(p: float, df: float, tol: float = 1e-10) -> float:
     """Inverse CDF (Quantile function) using Newton-Raphson."""
     if p <= 0 or p >= 1:
         raise ValueError("Probability p must be in (0, 1)")

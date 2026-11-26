@@ -38,7 +38,7 @@ class TempDirTestCase(unittest.TestCase):
         )
 
 
-def WriteJsonFile(filename, json_data):
+def WriteJsonFile(filename: str, json_data: Any):
     with open(filename, "w") as fh:
         json.dump(json_data, fh)
 
@@ -430,7 +430,9 @@ class LocalWorkflowTest(TempDirTestCase):
         )
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_success(self, mock_run):
+    def test_download_metrics_fallback_success(
+        self, mock_run: unittest.mock.Mock
+    ):
         # Set up a build with no perf_dataset_digest, a failed test in
         # output.properties, and three test task CAS trees in the build steps.
         mock_run.side_effect = self._make_bb_cas_fake(
@@ -503,7 +505,9 @@ class LocalWorkflowTest(TempDirTestCase):
         )
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_no_task_outputs(self, mock_run):
+    def test_download_metrics_fallback_no_task_outputs(
+        self, mock_run: unittest.mock.Mock
+    ):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -524,7 +528,9 @@ class LocalWorkflowTest(TempDirTestCase):
         )
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_no_perf_results(self, mock_run):
+    def test_download_metrics_fallback_no_perf_results(
+        self, mock_run: unittest.mock.Mock
+    ):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -549,7 +555,9 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertEqual(os.listdir(out_dir), [])
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_by_boot_already_exists(self, mock_run):
+    def test_download_metrics_fallback_by_boot_already_exists(
+        self, mock_run: unittest.mock.Mock
+    ):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -577,7 +585,9 @@ class LocalWorkflowTest(TempDirTestCase):
         )
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_cas_download_fails(self, mock_run):
+    def test_download_metrics_fallback_cas_download_fails(
+        self, mock_run: unittest.mock.Mock
+    ):
         def failing_download(
             cmd: List[str],
         ) -> subprocess.CompletedProcess[str]:
@@ -674,7 +684,7 @@ class LocalWorkflowTest(TempDirTestCase):
             local_workflow._parallel_map(fail_on_3, range(10))
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_baseline_success(self, mock_run):
+    def test_download_baseline_success(self, mock_run: unittest.mock.Mock):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -715,7 +725,7 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("Triggering download to", output)
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_baseline_fallback(self, mock_run):
+    def test_download_baseline_fallback(self, mock_run: unittest.mock.Mock):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -758,7 +768,9 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("Triggering download to", output)
 
     @unittest.mock.patch("subprocess.run")
-    def test_download_baseline_no_successful_build(self, mock_run):
+    def test_download_baseline_no_successful_build(
+        self, mock_run: unittest.mock.Mock
+    ):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -881,7 +893,10 @@ class LocalWorkflowTest(TempDirTestCase):
     @unittest.mock.patch("perfcompare.ComparePerf")
     @unittest.mock.patch("subprocess.run")
     def test_compare_builds_success(
-        self, mock_run, mock_compare_perf, mock_download
+        self,
+        mock_run: unittest.mock.Mock,
+        mock_compare_perf: unittest.mock.Mock,
+        mock_download: unittest.mock.Mock,
     ):
         mock_run.return_value = subprocess.CompletedProcess(
             [], 0, stdout="", stderr=""
@@ -914,7 +929,10 @@ class LocalWorkflowTest(TempDirTestCase):
     @unittest.mock.patch("perfcompare.ComparePerf")
     @unittest.mock.patch("subprocess.run")
     def test_compare_builds_with_dest(
-        self, mock_run, mock_compare_perf, mock_download
+        self,
+        mock_run: unittest.mock.Mock,
+        mock_compare_perf: unittest.mock.Mock,
+        mock_download: unittest.mock.Mock,
     ):
         mock_run.return_value = subprocess.CompletedProcess(
             [], 0, stdout="", stderr=""
@@ -1138,7 +1156,9 @@ class LocalWorkflowTest(TempDirTestCase):
                 )
 
     @unittest.mock.patch("subprocess.run")
-    def test_perfcompare_cl_no_successful_sample_build(self, mock_run):
+    def test_perfcompare_cl_no_successful_sample_build(
+        self, mock_run: unittest.mock.Mock
+    ):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
@@ -1164,7 +1184,9 @@ class LocalWorkflowTest(TempDirTestCase):
             )
 
     @unittest.mock.patch("subprocess.run")
-    def test_perfcompare_cl_missing_commit_id(self, mock_run):
+    def test_perfcompare_cl_missing_commit_id(
+        self, mock_run: unittest.mock.Mock
+    ):
         state_file = os.path.join(self.MakeTempDir(), "state.json")
         WriteJsonFile(
             state_file,

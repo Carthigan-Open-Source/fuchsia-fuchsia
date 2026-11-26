@@ -14,6 +14,8 @@ import os
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import Any, TextIO
 
 import local_workflow
 import stats
@@ -92,7 +94,7 @@ import stats
 ALPHA = 0.01
 
 
-def Mean(values):
+def Mean(values: Sequence[float]) -> float:
     if len(values) == 0:
         raise AssertionError("Mean is not defined for an empty sample")
     return float(sum(values)) / len(values)
@@ -104,7 +106,7 @@ def Mean(values):
 # If the sample contains only a single value, this returns None for the
 # standard deviation, because we cannot estimate the standard deviation
 # with Bessel's correction in that case.
-def MeanAndStddev(values):
+def MeanAndStddev(values: Sequence[float]) -> tuple[float, float | None]:
     mean_val = Mean(values)
     if len(values) == 1:
         return mean_val, None
@@ -116,7 +118,7 @@ def MeanAndStddev(values):
     return mean_val, stddev_val
 
 
-def FormatDecimal(val, decimal_places):
+def FormatDecimal(val: float, decimal_places: int) -> str:
     return ("%%.%df" % decimal_places) % val
 
 
@@ -126,7 +128,7 @@ def FormatDecimal(val, decimal_places):
 # the width of the confidence interval.  The offset part is formatted to 2
 # significant figures.  The value part is formatted with the same number of
 # decimal places as the offset.
-def FormatConfidenceInterval(value, offset):
+def FormatConfidenceInterval(value: float, offset: float) -> str:
     if math.isinf(offset) or math.isnan(offset) or offset <= 0:
         return "%g +/- %g" % (value, offset)
     significant_figures = 2
@@ -142,7 +144,7 @@ def FormatConfidenceInterval(value, offset):
 
 
 class Stats(object):
-    def __init__(self, values, unit):
+    def __init__(self, values: Sequence[float], unit: str):
         self.unit = unit
         self.sample_size = len(values)
         mean, stddev = MeanAndStddev(values)
@@ -159,7 +161,7 @@ class Stats(object):
             # Confidence interval for the mean.
             self.interval = (mean - self._offset, mean + self._offset)
 
-    def FormatConfidenceInterval(self):
+    def FormatConfidenceInterval(self) -> str:
         if self._offset is None:
             # Point estimate only: We cannot calculate a confidence
             # interval because the sample only contained a single value.
@@ -176,31 +178,31 @@ class Stats(object):
 
     # Returns the relative CI width, which is the width of the confidence
     # interval divided by the mean.
-    def RelativeConfidenceIntervalWidth(self):
+    def RelativeConfidenceIntervalWidth(self) -> float:
         assert self._offset is not None
         return self._offset * 2 / self._mean
 
 
-def StatsFormatConfidenceInterval(stats):
+def StatsFormatConfidenceInterval(stats: Stats | None) -> str:
     if stats is None:
         return "-"
     return stats.FormatConfidenceInterval()
 
 
-def ReadJsonFile(filename):
+def ReadJsonFile(filename: str) -> Any:
     with open(filename, "r") as fh:
         return json.load(fh)
 
 
-def IsResultsFilename(name):
+def IsResultsFilename(name: str) -> bool:
     return name.endswith(".fuchsiaperf.json")
 
 
 class SingleBootDataset(object):
-    def __init__(self, filename):
+    def __init__(self, filename: str):
         self._filename = filename
 
-    def GetProcessDatasets(self):
+    def GetProcessDatasets(self) -> Iterator[Any]:
         # Note that sorting the filename listing (from os.walk() or from
         # tarfile) is not essential, but it helps to make any later processing
         # more deterministic.
@@ -224,10 +226,10 @@ class SingleBootDataset(object):
 
 
 class MultiBootDataset(object):
-    def __init__(self, dir_path):
+    def __init__(self, dir_path: str):
         self._dir_path = dir_path
 
-    def GetBootDatasets(self):
+    def GetBootDatasets(self) -> Iterator[SingleBootDataset]:
         by_boot_dir = os.path.join(self._dir_path, "by_boot")
         assert os.path.exists(by_boot_dir), by_boot_dir
         for name in sorted(os.listdir(by_boot_dir)):
@@ -242,7 +244,7 @@ class MultiBootDataset(object):
 # later runs, so it would skew the mean if we included it.  The
 # RoundTrip_*_MultiProcess tests are an extreme case, because the first run
 # waits for a subprocess to start up.  See https://fxbug.dev/42097154.
-def MeanExcludingWarmup(values):
+def MeanExcludingWarmup(values: Sequence[float]) -> float:
     # Some tests report a single value per process run.  For those tests,
     # we use that value and don't discard it.
     if len(values) == 1:
@@ -250,14 +252,14 @@ def MeanExcludingWarmup(values):
     return Mean(values[1:])
 
 
-def FormatTestName(results):
+def FormatTestName(results: dict[str, Any]) -> str:
     return "%s: %s" % (results["test_suite"], results["label"])
 
 
 UNIT_ABBREVIATIONS = {"milliseconds": "ms", "nanoseconds": "ns"}
 
 
-def FormatUnit(unit_set):
+def FormatUnit(unit_set: set[str]) -> str:
     assert len(unit_set) > 0
     if len(unit_set) > 1:
         raise AssertionError("Inconsistent units for test case: %s" % unit_set)
@@ -275,7 +277,7 @@ BIGGERISBETTER_UNITS = {
 }
 
 
-def UnitBiggerIsBetter(unit):
+def UnitBiggerIsBetter(unit: str) -> bool:
     # We don't attempt to do any validation of the unit string here.  We
     # assume that was done at an earlier stage when the test was run and
     # when it invoked catapult_converter, which validates the unit string.
@@ -284,7 +286,9 @@ def UnitBiggerIsBetter(unit):
 
 # Takes a sequence of boot datasets and produces summary statistics.
 # Returns a dict mapping test names to Stats objects.
-def StatsFromBootDatasets(boot_datasets):
+def StatsFromBootDatasets(
+    boot_datasets: Iterable[SingleBootDataset],
+) -> dict[str, Stats]:
     # Mapping from test names to lists of values.
     results_map = {}
     # Mapping from test names to sets of strings (for units of measurement).
@@ -305,18 +309,23 @@ def StatsFromBootDatasets(boot_datasets):
     }
 
 
-def StatsFromMultiBootDataset(multi_boot_dataset):
+def StatsFromMultiBootDataset(
+    multi_boot_dataset: MultiBootDataset,
+) -> dict[str, Stats]:
     return StatsFromBootDatasets(multi_boot_dataset.GetBootDatasets())
 
 
-def FormatFactor(val_before, val_after):
+def FormatFactor(val_before: float, val_after: float) -> str:
     # Avoid division by zero.
     if val_before == 0:
         return "inf"
     return "%.3f" % (val_after / val_before)
 
 
-def FormatFactorRange(interval_before, interval_after):
+def FormatFactorRange(
+    interval_before: tuple[float, float],
+    interval_after: tuple[float, float],
+) -> str:
     if interval_before == (0, 0) and interval_after == (0, 0):
         return "no_change"
     if interval_before[0] < 0 or interval_after[0] < 0:
@@ -326,7 +335,7 @@ def FormatFactorRange(interval_before, interval_after):
     return "%s-%s" % (factor_min, factor_max)
 
 
-def FormatTable(heading_row, rows, out_fh):
+def FormatTable(heading_row: list[str], rows: list[list[str]], out_fh: TextIO):
     column_count = len(heading_row)
     for row in rows:
         assert len(row) == column_count
@@ -348,7 +357,9 @@ def FormatTable(heading_row, rows, out_fh):
 DIRECTION_MAP = {0: "no_sig_diff", -1: "improved", 1: "regressed"}
 
 
-def CompareIntervals(stats_before, stats_after):
+def CompareIntervals(
+    stats_before: Stats | None, stats_after: Stats | None
+) -> tuple[str, str]:
     assert stats_before is not None or stats_after is not None
     if stats_before is None:
         return "added", "-"
@@ -379,7 +390,9 @@ def CompareIntervals(stats_before, stats_after):
     return DIRECTION_MAP[direction], factor_range
 
 
-def CheckSampleSize(expected_sample_size, results_maps):
+def CheckSampleSize(
+    expected_sample_size: int | None, results_maps: Sequence[dict[str, Stats]]
+):
     # Check that the sample size for each metric does not exceed the
     # value from the "--expected_sample_size" argument (if given).
     #
@@ -402,7 +415,11 @@ def CheckSampleSize(expected_sample_size, results_maps):
         )
 
 
-def ComparePerf(results_dirs, out_fh, expected_sample_size=None):
+def ComparePerf(
+    results_dirs: Sequence[str],
+    out_fh: TextIO,
+    expected_sample_size: int | None = None,
+):
     results_maps = [
         StatsFromMultiBootDataset(MultiBootDataset(dir_path))
         for dir_path in results_dirs
@@ -468,7 +485,7 @@ def ComparePerf(results_dirs, out_fh, expected_sample_size=None):
         if result not in ("no_sig_diff", "point_estimate"):
             diff_rows.append(row)
 
-    def FormatCount(count, text):
+    def FormatCount(count: int, text: str):
         noun = "test case" if count == 1 else "test cases"
         out_fh.write("  %d %s %s\n" % (count, noun, text))
 
@@ -500,7 +517,9 @@ def ComparePerf(results_dirs, out_fh, expected_sample_size=None):
     CheckSampleSize(expected_sample_size, results_maps)
 
 
-def PrintMultibootDatasetTable(multiboot_dataset, out_fh):
+def PrintMultibootDatasetTable(
+    multiboot_dataset: MultiBootDataset, out_fh: TextIO
+):
     stats_map = StatsFromMultiBootDataset(multiboot_dataset)
     heading_row = ["Test case", "Mean"]
     rows = []
@@ -509,7 +528,7 @@ def PrintMultibootDatasetTable(multiboot_dataset, out_fh):
     FormatTable(heading_row, rows, out_fh)
 
 
-def _FindIterFiles(pattern):
+def _FindIterFiles(pattern: str) -> list[str]:
     # Lacewing's "latest" directory symlink makes a recursive glob match each
     # results file twice, so deduplicate by real path.
     return sorted(
@@ -520,7 +539,11 @@ def _FindIterFiles(pattern):
     )
 
 
-def RunLocal(args, out_fh, run_cmd):
+def RunLocal(
+    args: argparse.Namespace,
+    out_fh: TextIO,
+    run_cmd: Callable[..., Any],
+):
     if _FindIterFiles(args.iter_file):
         # We check for this case so that we don't accidentally treat
         # pre-existing files the same as files newly outputted by
@@ -570,13 +593,15 @@ def RunLocal(args, out_fh, run_cmd):
             out_fh.write("\n")
 
 
-def IntervalsIntersect(interval1, interval2):
+def IntervalsIntersect(
+    interval1: tuple[float, float], interval2: tuple[float, float]
+) -> bool:
     return not (interval2[0] >= interval1[1] or interval2[1] <= interval1[0])
 
 
 # Calculate the rate at which two intervals drawn (without replacement)
 # from the given set of intervals will be non-intersecting.
-def MismatchRate(intervals):
+def MismatchRate(intervals: Sequence[tuple[float, float]]) -> float:
     mismatch_count = sum(
         int(not IntervalsIntersect(intervals[i], intervals[j]))
         for i in range(len(intervals))
@@ -586,7 +611,7 @@ def MismatchRate(intervals):
     return float(mismatch_count) / comparisons_count
 
 
-def ValidatePerfCompare(args, out_fh):
+def ValidatePerfCompare(args: argparse.Namespace, out_fh: TextIO):
     boot_datasets = [
         SingleBootDataset(filename) for filename in args.results_dirs
     ]
@@ -613,7 +638,11 @@ def ValidatePerfCompare(args, out_fh):
     )
     mismatch_rates = []
     for label, stats_list in sorted(by_test.items()):
-        mismatch_rate = MismatchRate([stats.interval for stats in stats_list])
+        intervals = []
+        for stat in stats_list:
+            assert stat.interval is not None
+            intervals.append(stat.interval)
+        mismatch_rate = MismatchRate(intervals)
         out_fh.write("%f %s\n" % (mismatch_rate, label))
         mismatch_rates.append(mismatch_rate)
 
@@ -643,7 +672,11 @@ def ValidatePerfCompare(args, out_fh):
     )
 
 
-def Main(argv, out_fh, run_cmd=subprocess.check_call):
+def Main(
+    argv: Sequence[str],
+    out_fh: TextIO,
+    run_cmd: Callable[..., Any] = subprocess.check_call,
+):
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(required=True)
 

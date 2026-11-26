@@ -44,7 +44,7 @@ class UpdateNoWorkspaceBazelVendorDirTest(unittest.TestCase):
         autospec=True,
     )
     def test_auto_discovers_repos_strips_metadata_and_preserves_files(
-        self, mock_clean_gitignored_files
+        self, mock_clean_gitignored_files: mock.MagicMock
     ):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -91,7 +91,9 @@ class UpdateNoWorkspaceBazelVendorDirTest(unittest.TestCase):
         autospec=True,
         spec_set=True,
     )
-    def test_clean_gitignored_files_skips_when_ignored(self, mock_subprocess):
+    def test_clean_gitignored_files_skips_when_ignored(
+        self, mock_subprocess: mock.MagicMock
+    ):
         with tempfile.TemporaryDirectory() as tmp:
             vendor_dir = pathlib.Path(tmp)
             mock_subprocess.DEVNULL = subprocess.DEVNULL
@@ -112,7 +114,7 @@ class UpdateNoWorkspaceBazelVendorDirTest(unittest.TestCase):
         spec_set=True,
     )
     def test_clean_gitignored_files_cleans_when_not_ignored(
-        self, mock_subprocess
+        self, mock_subprocess: mock.MagicMock
     ):
         with tempfile.TemporaryDirectory() as tmp:
             vendor_dir = pathlib.Path(tmp)

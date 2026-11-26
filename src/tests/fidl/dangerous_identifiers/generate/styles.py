@@ -4,7 +4,7 @@
 
 __all__ = ["STYLES"]
 
-from typing import List
+from typing import Callable, List
 
 from common import *
 
@@ -12,20 +12,20 @@ from common import *
 STYLES: List[Style] = []
 
 
-def style(func):
+def style(func: Callable[[List[str]], str]):
     STYLES.append(Style(func.__name__, (func,)))
 
 
 @style
-def lower(ident):
+def lower(ident: List[str]) -> str:
     return "_".join(w.lower() for w in ident)
 
 
 @style
-def upper(ident):
+def upper(ident: List[str]) -> str:
     return "_".join(w.upper() for w in ident)
 
 
 @style
-def camel(ident):
+def camel(ident: List[str]) -> str:
     return "".join(w.capitalize() for w in ident)

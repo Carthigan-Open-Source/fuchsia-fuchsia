@@ -11,6 +11,7 @@ import os
 import struct
 import sys
 from collections import namedtuple
+from collections.abc import Collection, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -229,8 +230,8 @@ def gen_elf():
     )
     assert list(elf._fields) == list(elf_types.keys())
 
-    def gen_accessors(is64, struct_byte_order):
-        def make_accessor(type, decoder):
+    def gen_accessors(is64: bool, struct_byte_order: str):
+        def make_accessor(type: Any, decoder: struct.Struct):
             return elf_accessor(
                 size=decoder.size,
                 read=lambda buffer, offset=0: type._make(
@@ -263,7 +264,7 @@ def gen_elf():
 ELF = dict(gen_elf())
 
 
-def get_elf_accessor(file):
+def get_elf_accessor(file: bytes | mmap.mmap):
     # If it looks like an ELF file, whip out the decoder ring.
     if file[: len(ELFMAG)] == ELFMAG:
         return ELF.get(
@@ -276,12 +277,12 @@ def get_elf_accessor(file):
     return None
 
 
-def gen_phdrs(file, elf, ehdr):
+def gen_phdrs(file: bytes | mmap.mmap, elf: Any, ehdr: Any):
     for pos in range(0, ehdr.e_phnum * elf.Phdr.size, elf.Phdr.size):
         yield elf.Phdr.read(file, ehdr.e_phoff + pos)
 
 
-def gen_shdrs(file, elf, ehdr):
+def gen_shdrs(file: bytes | mmap.mmap, elf: Any, ehdr: Any):
     for pos in range(0, ehdr.e_shnum * elf.Shdr.size, elf.Shdr.size):
         yield elf.Shdr.read(file, ehdr.e_shoff + pos)
 
@@ -307,7 +308,7 @@ ELF_MACHINE_TO_CPU = {
 
 
 @contextmanager
-def mmapper(filename):
+def mmapper(filename: str | os.PathLike[str]):
     """A context manager that yields (fd, file_contents) given a file name.
     This ensures that the mmap and file objects are closed at the end of the
     'with' statement."""
@@ -368,17 +369,17 @@ class elf_info(
     # Set by get_elf_info() and copied by _replace().
     elf: Any
 
-    def rename(self, filename):
+    def rename(self, filename: str | os.PathLike[str]):
         assert os.path.samefile(self.filename, filename)
         return self._replace(filename=filename)
 
-    def with_soname(self, soname):
+    def with_soname(self, soname: str | None):
         return self._replace(soname=soname)
 
     def copy(self):
         return self._replace()
 
-    def _replace(self, **kwargs):
+    def _replace(self, **kwargs: Any):
         # Copy the tuple.
         clone = self.__class__(*super()._replace(**kwargs))
         # Copy the lazy state.
@@ -392,7 +393,7 @@ class elf_info(
     def get_sources(self) -> set[str]:
         raise Exception("uninitialized elf_info object!")
 
-    def strip(self, stripped_filename):
+    def strip(self, stripped_filename: str | os.PathLike[str]):
         """Write stripped output to the given file unless it already exists
         with identical contents.  Returns True iff the file was changed."""
         with mmapper(self.filename) as mapped:
@@ -444,7 +445,10 @@ class elf_info(
             return True
 
 
-def get_elf_info(filename, match_notes=False):
+def get_elf_info(
+    filename: str | os.PathLike[str],
+    match_notes: bool | Collection[tuple[str, int]] = False,
+):
     # These are set below, before any of the closures that use them are called.
     file: bytes | mmap.mmap
     elf: Any
@@ -453,7 +457,7 @@ def get_elf_info(filename, match_notes=False):
 
     # Yields an elf_note for each note in any PT_NOTE segment.
     def gen_notes():
-        def round_up_to(size):
+        def round_up_to(size: int):
             return ((size + 3) // 4) * 4
 
         for phdr in phdrs:
@@ -487,7 +491,7 @@ def get_elf_info(filename, match_notes=False):
 
     # Generates '\0'-terminated strings starting at the given offset,
     # until an empty string.
-    def gen_strings(start):
+    def gen_strings(start: int):
         while True:
             end = file.find(b"\0", start)
             assert end >= start, "%s: Unterminated string at %#x" % (
@@ -499,7 +503,7 @@ def get_elf_info(filename, match_notes=False):
             yield file[start:end].decode()
             start = end + 1
 
-    def extract_C_string(start):
+    def extract_C_string(start: int):
         for string in gen_strings(start):
             return string
         return ""
@@ -543,24 +547,25 @@ def get_elf_info(filename, match_notes=False):
             ]
         return None
 
-    def dyn_get(dyn, tag):
+    def dyn_get(dyn: Sequence[Any], tag: int):
         for dt in dyn:
             if dt.d_tag == tag:
                 return dt.d_val
         return None
 
     # Returns a string (or None) and a set of strings.
-    def get_soname_and_needed(dyn):
-        # Each DT_NEEDED or DT_SONAME points to a string in the .dynstr table.
-        def GenDTStrings(tag):
-            return (
-                extract_C_string(strtab_offset + dt.d_val)
-                for dt in dyn
-                if dt.d_tag == tag
-            )
-
+    def get_soname_and_needed(dyn: Sequence[Any] | None):
         if dyn is None:
             return None, set()
+        dyn_entries = dyn
+
+        # Each DT_NEEDED or DT_SONAME points to a string in the .dynstr table.
+        def GenDTStrings(tag: int):
+            return (
+                extract_C_string(strtab_offset + dt.d_val)
+                for dt in dyn_entries
+                if dt.d_tag == tag
+            )
 
         # DT_STRTAB points to the string table's vaddr (.dynstr).
         strtab_vaddr = dyn_get(dyn, DT_STRTAB)
@@ -602,7 +607,7 @@ def get_elf_info(filename, match_notes=False):
             phdr.p_memsz for phdr in phdrs if phdr.p_type == PT_GNU_RELRO
         )
 
-    def get_segment_size(phdr, file, mem):
+    def get_segment_size(phdr: Any, file: bool, mem: bool):
         start = phdr.p_vaddr & -phdr.p_align
         file_end = phdr.p_vaddr + phdr.p_filesz
         mem_end = phdr.p_vaddr + phdr.p_memsz
@@ -659,7 +664,7 @@ def get_elf_info(filename, match_notes=False):
             for phdr in gen_writable_segments()
         )
 
-    def get_relsz(dyn, tag, sizetag):
+    def get_relsz(dyn: Sequence[Any] | None, tag: int, sizetag: int):
         if dyn is None:
             return 0
         relsz = dyn_get(dyn, sizetag)
@@ -671,7 +676,7 @@ def get_elf_info(filename, match_notes=False):
                 relsz += pltrelsz
         return relsz
 
-    def get_relcount(dyn):
+    def get_relcount(dyn: Sequence[Any] | None):
         if dyn is None:
             return 0
         return (dyn_get(dyn, DT_RELCOUNT) or 0) + (
@@ -686,7 +691,7 @@ def get_elf_info(filename, match_notes=False):
         # beginning of the .debug_line section), return the position
         # of the include_directories portion and the position of the
         # next CU header.
-        def read_line_header(pos):
+        def read_line_header(pos: int):
             # Decode DWARF .debug_line per-CU header.
             hdr_type = elf.dwarf2_line_header
             hdr = hdr_type.read(file, pos)
@@ -705,13 +710,13 @@ def get_elf_info(filename, match_notes=False):
             )
 
         # Decode include_directories portion of DWARF .debug_line format.
-        def read_include_dirs(pos):
+        def read_include_dirs(pos: int):
             include_dirs = list(gen_strings(pos))
             pos += sum(len(dir) + 1 for dir in include_dirs) + 1
             return pos, include_dirs
 
         # Decode file_paths portion of DWARF .debug_line format.
-        def gen_file_paths(start, limit):
+        def gen_file_paths(start: int, limit: int):
             while start < limit:
                 end = file.find(b"\0", start, limit)
                 assert end >= start, "%s: Unterminated string at %#x" % (
@@ -861,7 +866,7 @@ def main():
         if args.blobs:
             blob_map = {blob["source_path"]: blob for blob in blobs}
 
-        def json_size(info):
+        def json_size(info: elf_info):
             sizes = info.sizes._asdict()
             sizes["path"] = info.filename
             sizes["build_id"] = info.build_id

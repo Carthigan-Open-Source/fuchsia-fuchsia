@@ -131,7 +131,7 @@ def remove_if_exists(path: Path):
         path.unlink()
 
 
-def execute_main_command(*args, **kwargs) -> int:
+def execute_main_command(*args: Any, **kwargs: Any) -> int:
     """Forwards to subprocess.call, for ease of mocking."""
     return subprocess.call(*args, **kwargs)
 

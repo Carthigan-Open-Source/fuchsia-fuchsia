@@ -18,7 +18,9 @@ import action_tracer
 class RunTracedCommandTests(unittest.TestCase):
     @mock.patch.object(subprocess, "call")
     @mock.patch.object(os.path, "exists")
-    def test_success_first_try(self, mock_exists, mock_call):
+    def test_success_first_try(
+        self, mock_exists: mock.MagicMock, mock_call: mock.MagicMock
+    ):
         mock_exists.return_value = True
         mock_call.return_value = 0
 
@@ -32,7 +34,12 @@ class RunTracedCommandTests(unittest.TestCase):
     @mock.patch.object(subprocess, "call")
     @mock.patch.object(os.path, "exists")
     @mock.patch.object(time, "sleep")
-    def test_retry_once(self, mock_sleep, mock_exists, mock_call):
+    def test_retry_once(
+        self,
+        mock_sleep: mock.MagicMock,
+        mock_exists: mock.MagicMock,
+        mock_call: mock.MagicMock,
+    ):
         # First call: file missing. Second call: file exists.
         mock_exists.side_effect = [False, True]
         mock_call.return_value = 0
@@ -50,7 +57,11 @@ class RunTracedCommandTests(unittest.TestCase):
     @mock.patch.object(time, "sleep")
     @mock.patch.object(random, "random")
     def test_exhaust_retries(
-        self, mock_random, mock_sleep, mock_exists, mock_call
+        self,
+        mock_random: mock.MagicMock,
+        mock_sleep: mock.MagicMock,
+        mock_exists: mock.MagicMock,
+        mock_call: mock.MagicMock,
     ):
         # File never appears.
         mock_exists.return_value = False
@@ -68,7 +79,7 @@ class RunTracedCommandTests(unittest.TestCase):
     @mock.patch.object(subprocess, "call")
     @mock.patch.object(os.path, "exists")
     def test_command_failure_still_stops_if_trace_exists(
-        self, mock_exists, mock_call
+        self, mock_exists: mock.MagicMock, mock_call: mock.MagicMock
     ):
         mock_exists.return_value = True
         mock_call.return_value = 1  # Command failed

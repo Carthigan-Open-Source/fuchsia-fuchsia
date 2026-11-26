@@ -7,7 +7,9 @@ import json
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass
@@ -15,7 +17,7 @@ class PlasaDiffer:
     fidl_api_diff_path: str
 
     def find_breaking_changes_in_fragment_file(
-        self, before, after
+        self, before: str, after: str
     ) -> list[str]:
         """Diff two api_fidl fragment files against each other.
         The above method calls this method to diff FIDL fragment files.
@@ -43,7 +45,7 @@ class PlasaDiffer:
             if item["conclusion"] != "Compatible"
         ]
 
-    def _explain_report_item(self, report_item):
+    def _explain_report_item(self, report_item: Mapping[str, Any]) -> str:
         if not "after" in report_item:
             return "Deleted: {}".format(report_item["before"])
         if not "before" in report_item:

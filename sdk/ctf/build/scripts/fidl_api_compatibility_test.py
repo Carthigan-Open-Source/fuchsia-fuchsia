@@ -7,6 +7,7 @@ import errno
 import filecmp
 import os
 import sys
+from collections.abc import Sequence
 from enum import Enum
 
 import plasa_differ
@@ -48,7 +49,13 @@ FIDL_AVAILABILITY_HINT = (
 class CompatibilityError(Exception):
     """Exception raised when breaking API changes are detected"""
 
-    def __init__(self, api_level, breaking_changes, current, golden):
+    def __init__(
+        self,
+        api_level: str,
+        breaking_changes: Sequence[str],
+        current: str,
+        golden: str,
+    ):
         self.api_level = api_level
         self.breaking_changes = breaking_changes
         self.current = current
@@ -68,11 +75,11 @@ class GoldenMismatchError(Exception):
 
     def __init__(
         self,
-        api_level,
-        current,
-        golden,
-        show_update_hint=False,
-        show_fidl_availability_hint=True,
+        api_level: str,
+        current: str,
+        golden: str,
+        show_update_hint: bool = False,
+        show_fidl_availability_hint: bool = True,
     ):
         self.api_level = api_level
         self.current = current
@@ -98,7 +105,7 @@ class GoldenMismatchError(Exception):
         return f"Detected changes to API level {self.api_level}\n" + hint_lines
 
 
-def golden_not_found_error(filename):
+def golden_not_found_error(filename: str) -> FileNotFoundError:
     message = (
         f"The golden file {filename} does not exist.\n"
         f"If this is a new FIDL API you must first create this file.\n"
@@ -178,7 +185,7 @@ def main():
     return 1
 
 
-def update_golden(args):
+def update_golden(args: argparse.Namespace):
     import subprocess
 
     c = update_cmd(args.current, args.golden)
@@ -199,7 +206,7 @@ def update_golden(args):
     return None
 
 
-def fail_on_breaking_changes(args):
+def fail_on_breaking_changes(args: argparse.Namespace):
     """Fails if current is not backward compatible with golden or if
     current and golden aren't identical.
     """
@@ -229,7 +236,7 @@ def fail_on_breaking_changes(args):
     return None
 
 
-def fail_on_unacknowledged_changes(args):
+def fail_on_unacknowledged_changes(args: argparse.Namespace):
     """Asks the user to fix the golden if current and golden aren't identical."""
     if not filecmp.cmp(args.golden, args.current):
         return GoldenMismatchError(
@@ -241,7 +248,7 @@ def fail_on_unacknowledged_changes(args):
     return None
 
 
-def fail_on_changes(args):
+def fail_on_changes(args: argparse.Namespace):
     """Fails if current and golden aren't identical."""
     if not filecmp.cmp(args.golden, args.current):
         return GoldenMismatchError(
@@ -253,7 +260,7 @@ def fail_on_changes(args):
 
 
 # Updates `golden` if it does not exist or is different from `current`.
-def update_cmd(current, golden):
+def update_cmd(current: str, golden: str) -> str | None:
     # Disable shallow comparison which doesn't prevent unnecessary writes. It
     # ignores file contents and only compares file type, size and mod time.
     if not os.path.exists(golden) or not filecmp.cmp(

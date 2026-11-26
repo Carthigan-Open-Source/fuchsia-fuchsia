@@ -111,7 +111,7 @@ class SplitTransformJoinTest(unittest.TestCase):
     def test_with_split_recorded(self):
         renamed_tokens = {}
 
-        def recorded_transform(x):
+        def recorded_transform(x: str) -> str:
             new_text = x + x
             renamed_tokens[x] = new_text
             return new_text
@@ -153,7 +153,7 @@ class LexicallyRewriteTokenTest(unittest.TestCase):
         )
 
     def test_flag_with_value(self):
-        def transform(x):
+        def transform(x: str) -> str:
             if x.startswith("file"):
                 return "tmp-" + x
             else:
