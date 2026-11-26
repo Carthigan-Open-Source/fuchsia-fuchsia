@@ -2164,7 +2164,7 @@ async fn teardown_sweeps_quarantined_allocator_pmts_when_dma_halt_later_succeeds
 
     let (mut harness, _inspect_rx) = ctrl.make_harness(None);
     let started = harness.start_driver().await.expect("start driver");
-    let nvme_ctrl = Arc::clone(started.get_driver().expect("driver").controller());
+    let nvme_ctrl = get_controller(&started).await;
 
     // Simulate a `Mapper` buffer allocated on `io_processor` inside `service_scope` whose shared
     // allocator gets quarantined during an earlier `!dma_halted` fault and only drops after
