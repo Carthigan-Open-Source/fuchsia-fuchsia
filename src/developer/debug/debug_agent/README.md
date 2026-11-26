@@ -114,8 +114,11 @@ Callers and implementations must preserve these invariants:
   so `jobs_` holds only client-attached jobs.
 - `DebuggedJob` and `AttachConfig` distinguish the exclusive `"job"` exception
   channel (crash exceptions) from the non-exclusive `"job debugger"` channel
-  (`ZX_EXCP_PROCESS_STARTING`). Process attachment uses the process debugger
-  exception channel instead.
+  (`ZX_EXCP_PROCESS_STARTING`). Under RFC-0281, architectural and policy
+  exceptions also arrive on `"job debugger"` channels, and `ZirconJobHandle` and
+  `MockJobHandle` ignore them on `kDebugger` watches so downstream exception
+  channels handle them. Process attachment uses the process debugger exception
+  channel instead.
 - Job and process attachments with `kMinimal` or `kNone` priority do not claim
   the debugger exception channel and do not receive upfront
   `ZX_EXCP_PROCESS_STARTING` or `ZX_EXCP_THREAD_STARTING` notifications.

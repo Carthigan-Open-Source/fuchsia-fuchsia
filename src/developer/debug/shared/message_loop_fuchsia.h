@@ -104,10 +104,11 @@ class MessageLoopFuchsia : public MessageLoop {
     std::string job_name;
     zx_handle_t job_handle;
     zx_koid_t job_koid;
-    // When true, use the "JobDebugger" exception channel. The "JobDebugger" channel registers for
-    // additional notifications such as process starting events, but not for fatal exceptions that
-    // are traveling up the job tree. When false, use the "normal" exception channel, which will be
-    // delivered fatal exception notifications for this job.
+    // When true, use the "JobDebugger" exception channel. The "JobDebugger" channel receives
+    // process starting and name-changed events, and under RFC-0281 also receives architectural and
+    // policy exceptions before the normal job channel (which ZirconJobHandle ignores on kDebugger
+    // watches). When false, use the "normal" exception channel, which receives unhandled
+    // exceptions traveling up the job tree for this job.
     bool use_debugger_channel;
     ZirconExceptionWatcher* watcher;
   };

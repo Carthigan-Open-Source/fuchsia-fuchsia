@@ -67,8 +67,10 @@ void MockJobHandle::OnException(std::unique_ptr<MockExceptionHandle> exception,
       break;
     }
     case MockJobExceptionInfo::kException:
-      FX_CHECK(observer_type_ == JobExceptionChannelType::kException);
-      observer_->OnUnhandledException(std::move(exception));
+      FX_CHECK(observer_type_ != JobExceptionChannelType::kNone);
+      if (observer_type_ == JobExceptionChannelType::kException) {
+        observer_->OnUnhandledException(std::move(exception));
+      }
       break;
   }
 }

@@ -30,13 +30,12 @@ class MockJobHandle final : public JobHandle {
     child_processes_ = std::move(processes);
   }
 
-  // Simulate a job exception, typically zircon would provide an exception_info struct that lets us
-  // determine which JobExceptionObserver method to call, for the purposes of this mock, the caller
-  // decides. Since in Zircon, it isn't possible to receive e.g. process starting notifications
-  // without being subscribed to the "Debugger" exception channel, and similarly, to receive an
-  // exception without being subscribed to the "normal" exception channel, this function will assert
-  // if an invalid info is passed to this method with an observer that previously registered with
-  // the incorrect job exception channel.
+  // Simulate a job exception. Typically Zircon provides an exception_info struct that lets us
+  // determine which JobExceptionObserver method to call; for the purposes of this mock, the caller
+  // decides. Process starting and process name-changed notifications require a kDebugger channel
+  // and will assert otherwise. Under RFC-0281, architectural and policy exceptions also arrive on
+  // job debugger channels, so kException asserts that a channel is attached (not kNone) and is
+  // ignored on kDebugger watches rather than forwarded to OnUnhandledException.
   JobExceptionObserver* observer() const { return observer_; }
   JobExceptionChannelType observer_type() const { return observer_type_; }
 

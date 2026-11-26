@@ -11,6 +11,8 @@
 #include "src/developer/debug/debug_agent/mock_thread.h"
 
 namespace debug_agent {
+namespace {
+
 TEST(DebuggedJob, ReportUnhandledException) {
   debug_agent::MockDebugAgentHarness harness;
   DebuggedJob job(harness.debug_agent());
@@ -63,7 +65,18 @@ TEST(DebuggedJob, ReportUnhandledException) {
 
   // The exception should be released after the notification is sent.
   EXPECT_EQ(mock_exception, nullptr);
+  EXPECT_EQ(harness.debug_agent()->GetDebuggedProcess(kProcess1Koid), nullptr);
 }
+
+class DestructorNotifierExceptionHandle : public MockExceptionHandle {
+ public:
+  DestructorNotifierExceptionHandle(uint64_t process_koid, uint64_t thread_koid, bool* destroyed)
+      : MockExceptionHandle(process_koid, thread_koid), destroyed_(destroyed) {}
+  ~DestructorNotifierExceptionHandle() override { *destroyed_ = true; }
+
+ private:
+  bool* destroyed_;
+};
 
 TEST(DebuggedJob, Init_AttachConfig) {
   debug_agent::MockDebugAgentHarness harness;
@@ -104,17 +117,6 @@ TEST(DebuggedJob, Init_AttachConfig) {
   EXPECT_EQ(handle_strong_ptr->observer_type(), JobExceptionChannelType::kException);
 }
 
-namespace {
-class DestructorNotifierExceptionHandle : public MockExceptionHandle {
- public:
-  DestructorNotifierExceptionHandle(uint64_t process_koid, uint64_t thread_koid, bool* destroyed)
-      : MockExceptionHandle(process_koid, thread_koid), destroyed_(destroyed) {}
-  ~DestructorNotifierExceptionHandle() override { *destroyed_ = true; }
-
- private:
-  bool* destroyed_;
-};
-
 class LifetimeCheckingProcessHandle : public MockProcessHandle {
  public:
   LifetimeCheckingProcessHandle(zx_koid_t process_koid, const bool* exception_destroyed)
@@ -128,7 +130,6 @@ class LifetimeCheckingProcessHandle : public MockProcessHandle {
  private:
   const bool* exception_destroyed_;
 };
-}  // namespace
 
 TEST(DebuggedJob, OnProcessStarting_ExceptionLifetime) {
   MockDebugAgentHarness harness;
@@ -180,4 +181,5 @@ TEST(DebuggedJob, OnProcessNameChanged_ExceptionLifetime) {
   EXPECT_TRUE(exception_destroyed);
 }
 
+}  // namespace
 }  // namespace debug_agent

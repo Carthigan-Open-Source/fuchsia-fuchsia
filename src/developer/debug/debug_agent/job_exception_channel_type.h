@@ -15,11 +15,13 @@ enum class JobExceptionChannelType {
   // handler. A strong filter with the "job_only" configuration will result in using this channel
   // (corresponding to debug_ipc::AttachConfig::Priority::kStrong).
   kException,
-  // Requests the "JobDebugger" exception channel, which registers us for notifications for process
-  // starting events, but not exceptions. There may be many instances of this type of channel, see
-  // https://fuchsia.dev/fuchsia-src/concepts/kernel/exceptions#exception_types. This setting is the
-  // result of a filter with both "job_only" and "weak" configured (or when weakly monitoring a job,
-  // corresponding to debug_ipc::AttachConfig::Priority::kWeak).
+  // Requests the "JobDebugger" exception channel, which registers us for process starting and
+  // process name-changed notifications. Under RFC-0281, architectural and policy exceptions also
+  // arrive on job debugger channels, and ZirconJobHandle and MockJobHandle ignore them on
+  // kDebugger watches so downstream channels handle them. There may be many instances of this type
+  // of channel, see https://fuchsia.dev/fuchsia-src/concepts/kernel/exceptions#exception_types.
+  // This setting is the result of a filter with both "job_only" and "weak" configured (or when
+  // weakly monitoring a job, corresponding to debug_ipc::AttachConfig::Priority::kWeak).
   kDebugger,
   // Does not request an exception channel on the job at all. Used when job monitoring is disabled
   // or for a job attach configuration with debug_ipc::AttachConfig::Priority::kMinimal.

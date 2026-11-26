@@ -5,7 +5,6 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUGGED_JOB_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUGGED_JOB_H_
 
-#include "gtest/gtest_prod.h"
 #include "lib/syslog/cpp/macros.h"
 #include "src/developer/debug/debug_agent/job_exception_channel_type.h"
 #include "src/developer/debug/debug_agent/job_exception_observer.h"
@@ -54,9 +53,6 @@ class DebuggedJob : public JobExceptionObserver {
   JobExceptionChannelType type() const { return type_; }
 
  private:
-  // For access to the private JobExceptionObserver implementation below.
-  FRIEND_TEST(DebuggedJob, ReportUnhandledException);
-
   // JobExceptionObserver implementation.
   void OnProcessStarting(std::unique_ptr<ProcessHandle> process,
                          std::unique_ptr<ExceptionHandle> exception) override;

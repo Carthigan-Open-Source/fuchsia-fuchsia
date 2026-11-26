@@ -84,6 +84,13 @@ debug::Status ZirconJobHandle::Attach(JobExceptionObserver* observer, AttachConf
 }
 
 void ZirconJobHandle::OnJobException(zx::exception exception, zx_exception_info_t exception_info) {
+  if (exception_channel_type_ != JobExceptionChannelType::kException &&
+      exception_info.type != ZX_EXCP_PROCESS_STARTING && exception_info.type != ZX_EXCP_USER) {
+    // Non-start exceptions also arrive on kDebugger job channels under RFC-0281. Leave them at
+    // default ZX_EXCEPTION_STATE_TRY_NEXT so downstream exception channels handle them.
+    return;
+  }
+
   zx::process process;
   zx_status_t status = exception.get_process(&process);
   if (status != ZX_OK) {
@@ -121,12 +128,11 @@ void ZirconJobHandle::OnJobException(zx::exception exception, zx_exception_info_
                                                 std::move(exception_handle));
     }
   } else {
+    FX_DCHECK(exception_channel_type_ == JobExceptionChannelType::kException);
     // We got an exception that is traveling up the job tree, we intercept it here and report it to
     // observers so we can report it to clients that explicitly attached to the job instead of the
-    // process itself. Note we will only receive these exceptions here if we are attached to the
-    // job's non-debugger exception channel.
+    // process itself.
     exception_observer_->OnUnhandledException(std::move(exception_handle));
-    return;
   }
 }
 
