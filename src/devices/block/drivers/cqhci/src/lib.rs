@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use crate::command_queue::{CommandQueue, CommandQueueHost, ResumeHandle, TaskStatusReceiver};
@@ -43,7 +45,7 @@ pub fn partition_name(id: EmmcPartitionId) -> &'static str {
 }
 
 async fn handle_token_requests(
-    token: Arc<zx::Event>,
+    token: Rc<zx::Event>,
     mut requests: ftoken::NodeTokenRequestStream,
 ) -> Result<(), anyhow::Error> {
     while let Some(request) = requests.next().await {
@@ -126,7 +128,7 @@ struct CqhciDriver {
     scope: Scope,
     partitions: Arc<Mutex<BTreeMap<String, Arc<PartitionServer>>>>,
     command_queue: Arc<CommandQueue>,
-    resume_handle: Mutex<Option<ResumeHandle>>,
+    resume_handle: Cell<Option<ResumeHandle>>,
     suspend_enabled: bool,
 }
 
@@ -304,17 +306,17 @@ impl Driver for CqhciDriver {
         context.serve_outgoing(&mut fs)?;
 
         let node = context.take_node()?;
-        let node_token = context.take_node_token().map(Arc::new);
+        let node_token = context.take_node_token().map(Rc::new);
         let inline_crypto_clone = inline_crypto.clone();
         let driver = CqhciDriver {
             _node: node,
             scope,
             partitions,
             command_queue,
-            resume_handle: Mutex::default(),
+            resume_handle: Cell::default(),
             suspend_enabled,
         };
-        driver.scope.spawn(async move {
+        driver.scope.spawn_local(async move {
             fs.for_each_concurrent(None, move |(request, partition_name)| {
                 let partitions_clone = partitions_clone.clone();
                 let node_token = node_token.clone();
@@ -405,7 +407,7 @@ impl Driver for CqhciDriver {
         let Self { _node, scope, partitions, command_queue, resume_handle, suspend_enabled: _ } =
             self;
         // This will resume if currently suspended.
-        let resume_handle = resume_handle.lock().take();
+        let resume_handle = resume_handle.take();
         if let Some(resume_handle) = resume_handle {
             let _ = resume_handle.resume().await;
         }
@@ -434,7 +436,7 @@ impl SuspendableDriver for CqhciDriver {
     async fn suspend(&self) {
         match self.command_queue.suspend().await {
             Ok(resume_handle) => {
-                let _ = self.resume_handle.lock().replace(resume_handle);
+                self.resume_handle.set(Some(resume_handle));
             }
             Err(error) => {
                 error!(error:?; "Failed to suspend CQHCI");
@@ -443,7 +445,7 @@ impl SuspendableDriver for CqhciDriver {
     }
 
     async fn resume(&self) {
-        let resume_handle = self.resume_handle.lock().take();
+        let resume_handle = self.resume_handle.take();
         if let Some(resume_handle) = resume_handle {
             if let Err(error) = resume_handle.resume().await {
                 error!(error:?; "Failed to resume CQHCI");

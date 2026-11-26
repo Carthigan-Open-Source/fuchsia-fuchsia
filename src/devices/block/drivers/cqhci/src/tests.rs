@@ -1046,10 +1046,8 @@ async fn test_suspend_resume() {
     let buf = vec![0x12u8; 512];
     block_client.write_at(BufferSlice::from(&buf[..]), 0).await.expect("write failed");
 
-    let driver = started_driver.get_driver().expect("failed to get driver");
-
     // Suspend.
-    driver.suspend().await;
+    started_driver.run_on_driver(async |driver| driver.suspend().await).await;
 
     // Submit a read request.  This should be blocked.
     let mut read_buf = vec![0u8; 512];
@@ -1060,7 +1058,7 @@ async fn test_suspend_resume() {
     assert!(read_fut.as_mut().now_or_never().is_none());
 
     // Resume.
-    driver.resume().await;
+    started_driver.run_on_driver(async |driver| driver.resume().await).await;
 
     // Now it should complete.
     read_fut.await.expect("read failed");
@@ -1073,16 +1071,17 @@ async fn test_suspend_resume() {
 async fn test_suspend_wrong_state() {
     let (_fixture, mut harness) = FakeCqhci::new(None);
     let started_driver = harness.start_driver().await.expect("failed to start driver");
-    let driver = started_driver.get_driver().expect("failed to get driver");
-    {
-        let command_queue = driver.command_queue.clone();
+    started_driver
+        .run_on_driver(async |driver| {
+            let command_queue = driver.command_queue.clone();
 
-        // Shut down the command queue so its state becomes State::Disabled.
-        command_queue.shutdown().await;
+            // Shut down the command queue so its state becomes State::Disabled.
+            command_queue.shutdown().await;
 
-        // Suspending while in State::Disabled should return BAD_STATE instead of panicking.
-        assert_eq!(command_queue.suspend().await.err(), Some(zx::Status::BAD_STATE));
-    }
+            // Suspending while in State::Disabled should return BAD_STATE instead of panicking.
+            assert_eq!(command_queue.suspend().await.err(), Some(zx::Status::BAD_STATE));
+        })
+        .await;
 
     started_driver.stop_driver().await;
 }
@@ -1091,18 +1090,20 @@ async fn test_suspend_wrong_state() {
 async fn test_immediate_suspend_after_resume() {
     let (_fixture, mut harness) = FakeCqhci::new(None);
     let started_driver = harness.start_driver().await.expect("failed to start driver");
-    let driver = started_driver.get_driver().expect("failed to get driver");
+    started_driver
+        .run_on_driver(async |driver| {
+            // Suspend.
+            driver.suspend().await;
 
-    // Suspend.
-    driver.suspend().await;
+            // Resume (which now awaits completion of the resume hook).
+            driver.resume().await;
 
-    // Resume (which now awaits completion of the resume hook).
-    driver.resume().await;
+            // Immediately suspending again should succeed without race or panic.
+            driver.suspend().await;
 
-    // Immediately suspending again should succeed without race or panic.
-    driver.suspend().await;
-
-    driver.resume().await;
+            driver.resume().await;
+        })
+        .await;
     started_driver.stop_driver().await;
 }
 
@@ -1140,13 +1141,13 @@ async fn test_suspend_with_active_io() {
     // Wait for the transfer to be submitted to hardware and blocked.
     let unblock = blocker.next().await;
 
-    let driver = started_driver.get_driver().expect("failed to get driver");
-
     // Suspend. This should wait for the active task to finish, but since we're blocking it in the
     // hardware, suspend will block too.
-    let mut suspend_fut = driver.suspend().boxed();
+    let mut suspend_fut =
+        Box::pin(started_driver.run_on_driver(async |driver| driver.suspend().await));
 
-    // Verify suspend is blocked.
+    // Verify suspend is blocked. The first poll dispatches the suspend to the driver's thread.
+    assert!(suspend_fut.as_mut().now_or_never().is_none());
     fasync::Timer::new(std::time::Duration::from_millis(100)).await;
     assert!(suspend_fut.as_mut().now_or_never().is_none());
 
@@ -1161,7 +1162,7 @@ async fn test_suspend_with_active_io() {
     assert_eq!(read_buf, vec![0u8; 512]);
 
     // Resume.
-    driver.resume().await;
+    started_driver.run_on_driver(async |driver| driver.resume().await).await;
 
     // And make sure another read request completes.
     blocker.block(0);
@@ -1400,8 +1401,7 @@ async fn test_submit_read_direct() {
     }
     block_client.write_at(BufferSlice::from(&write_buf[..]), 0).await.expect("write failed");
 
-    let driver = started_driver.get_driver().expect("failed to get driver");
-    let cq = driver.command_queue.clone();
+    let cq = started_driver.run_on_driver(async |driver| driver.command_queue.clone()).await;
 
     assert_eq!(cq.minimum_contiguity(), zx::system_get_page_size() as u64);
 
@@ -1469,8 +1469,7 @@ async fn test_into_block_service_success() {
     }
     block_client.write_at(BufferSlice::from(&write_buf[..]), 0).await.expect("write failed");
 
-    let driver = started_driver.get_driver().expect("failed to get driver");
-    let cq = driver.command_queue.clone();
+    let cq = started_driver.run_on_driver(async |driver| driver.command_queue.clone()).await;
     let partition = Arc::new(crate::partition::EmmcPartition::new(
         EmmcPartitionId::UserDataPartition,
         Arc::downgrade(&cq),
