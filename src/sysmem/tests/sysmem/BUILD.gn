@@ -3,75 +3,170 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/test.gni")
+import("//build/dist/renamed_binary.gni")
+import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_library.gni")
+import("//build/rust/rustc_test.gni")
 import("//build/testing/bootfs_test.gni")
 
-source_set("common_sources") {
-  sources = [
-    "common.cc",
-    "main.cc",
-    "secure_vmo_read_tester.cc",
-    "test_observer.cc",
-  ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
-    "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//sdk/lib/async-loop",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/fdio",
-    "//sdk/lib/fdio-caller",
-    "//sdk/lib/fidl",
-    "//sdk/lib/zbi-format",
-    "//src/devices/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
-    "//src/devices/bind/fuchsia.goldfish.platform.sysmem.heap:fuchsia.goldfish.platform.sysmem.heap_cpp",
-    "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
-    "//src/lib/zbitl",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/image-format",
-    "//zircon/system/ulib/sysmem-version",
-    "//zircon/system/ulib/zx",
-    "//zircon/system/ulib/zxtest",
-  ]
+rustc_library("sysmem_test_common") {
+  testonly = true
   visibility = [ ":*" ]
+  edition = "2024"
+  with_unit_tests = true
+  source_root = "src/common/mod.rs"
+
+  sources = [
+    "src/common/death.rs",
+    "src/common/mod.rs",
+    "src/common/secure_vmo_read_tester.rs",
+  ]
+
+  deps = [
+    "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
+    "//third_party/rust_crates:rand",
+  ]
 }
 
-test("sysmem-v1") {
-  sources = [ "sysmem_tests.cc" ]
-  deps = [ ":common_sources" ]
-
-  # Uncomment this when narrowing down failures.
-  cflags_cc = [ "-Wno-unused-function" ]
+fuchsia_unittest_package("sysmem-test-common-tests") {
+  deps = [ ":sysmem_test_common_test" ]
 }
 
-test("sysmem-v2") {
-  sources = [ "sysmem_tests_v2.cc" ]
-  deps = [ ":common_sources" ]
+_v1_sources = [
+  "src/v1/basic_and_constraints.rs",
+  "src/v1/groups_and_formats.rs",
+  "src/v1/helpers.rs",
+  "src/v1/main.rs",
+  "src/v1/secure_and_attach_token.rs",
+]
 
-  # Uncomment this when narrowing down failures.
-  cflags_cc = [ "-Wno-unused-function" ]
+_v1_deps = [
+  ":sysmem_test_common",
+  "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+  "//sdk/rust/zx",
+  "//src/lib/fidl/rust/fidl",
+  "//src/lib/fuchsia-component",
+  "//third_party/rust_crates:rand",
+  "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+]
+
+rustc_test("sysmem_v1_bin") {
+  edition = "2024"
+  source_root = "src/v1/main.rs"
+  sources = _v1_sources
+  deps = _v1_deps
+}
+
+renamed_binary("sysmem-v1") {
+  testonly = true
+  source = "$root_out_dir/sysmem_v1_bin"
+  source_deps = [ ":sysmem_v1_bin" ]
+  dest = "test/sysmem-v1"
+}
+
+rustc_binary("sysmem_v1_bootfs_bin") {
+  testonly = true
+  edition = "2024"
+  source_root = "src/v1/main.rs"
+  sources = _v1_sources
+  deps = _v1_deps
+}
+
+renamed_binary("sysmem-v1-bootfs") {
+  testonly = true
+  source = "$root_out_dir/sysmem_v1_bootfs_bin"
+  source_deps = [ ":sysmem_v1_bootfs_bin" ]
+  dest = "test/sysmem-v1"
+}
+
+_v2_sources = [
+  "src/v2/basic_and_constraints.rs",
+  "src/v2/formats_and_padding.rs",
+  "src/v2/groups_and_weak.rs",
+  "src/v2/helpers.rs",
+  "src/v2/main.rs",
+  "src/v2/secure_and_attach_token.rs",
+]
+
+_v2_deps = [
+  ":sysmem_test_common",
+  "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+  "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+  "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+  "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+  "//sdk/rust/zx",
+  "//src/devices/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_rust",
+  "//src/devices/bind/fuchsia.goldfish.platform.sysmem.heap:fuchsia.goldfish.platform.sysmem.heap_rust",
+  "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+  "//src/lib/fidl/rust/fidl",
+  "//src/lib/fuchsia-component",
+  "//src/sysmem/server:fuchsia.sysmem2.internal_rust",
+  "//third_party/rust_crates:rand",
+  "//zircon/system/ulib/image-format/rust/fidl",
+  "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+]
+
+rustc_test("sysmem_v2_bin") {
+  edition = "2024"
+  source_root = "src/v2/main.rs"
+  sources = _v2_sources
+  deps = _v2_deps
+}
+
+renamed_binary("sysmem-v2") {
+  testonly = true
+  source = "$root_out_dir/sysmem_v2_bin"
+  source_deps = [ ":sysmem_v2_bin" ]
+  dest = "test/sysmem-v2"
+}
+
+rustc_binary("sysmem_v2_bootfs_bin") {
+  testonly = true
+  edition = "2024"
+  source_root = "src/v2/main.rs"
+  sources = _v2_sources
+  deps = _v2_deps
+}
+
+renamed_binary("sysmem-v2-bootfs") {
+  testonly = true
+  source = "$root_out_dir/sysmem_v2_bootfs_bin"
+  source_deps = [ ":sysmem_v2_bootfs_bin" ]
+  dest = "test/sysmem-v2"
 }
 
 fuchsia_unittest_package("sysmem-test-v1") {
   manifest = "meta/sysmem-v1.cml"
   deps = [ ":sysmem-v1" ]
   test_type = "system"
+  test_specs = {
+    # Tests connect to the real `/bootstrap/sysmem` instance and contend on
+    # shared global contiguous/protected memory pools if run in parallel.
+    parallel = 1
+  }
 }
 
 fuchsia_unittest_package("sysmem-test-v2") {
   manifest = "meta/sysmem-v2.cml"
   deps = [ ":sysmem-v2" ]
   test_type = "system"
+  test_specs = {
+    # Tests connect to the real `/bootstrap/sysmem` instance and contend on
+    # shared global contiguous/protected memory pools if run in parallel.
+    parallel = 1
+  }
 }
 
 bootfs_test("sysmem-bootfs-test-v1") {
   name = "sysmem-v1"
-  deps = [ ":sysmem-v1" ]
+  deps = [ ":sysmem-v1-bootfs" ]
 }
 
 bootfs_test("sysmem-bootfs-test-v2") {
   name = "sysmem-v2"
-  deps = [ ":sysmem-v2" ]
+  deps = [ ":sysmem-v2-bootfs" ]
 }

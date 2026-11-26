@@ -9,8 +9,11 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "server:tests",
+    "tests/sysmem:sysmem-test-common-tests",
     "tests/sysmem:sysmem-test-v1",
     "tests/sysmem:sysmem-test-v2",
+    "tests/sysmem:sysmem_v1_bootfs_bin",
+    "tests/sysmem:sysmem_v2_bootfs_bin",
     "tests/sysmem/fuzz",
     "tools:tests",
   ]
