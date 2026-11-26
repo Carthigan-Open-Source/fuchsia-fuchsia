@@ -540,7 +540,9 @@ impl ObjectStore {
 #[cfg(test)]
 mod tests {
     use super::{FlushReason, ForceMajor};
-    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder};
+    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, MAX_FILE_SIZE};
+    use crate::fsck::{FsckOptions, fsck_volume_with_options};
+    use crate::hooks::Hooks;
     use crate::lsm_tree::types::{LayerIterator, MaybeContainsKey};
     use crate::object_handle::{
         INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle, WriteObjectHandle,
@@ -556,10 +558,12 @@ mod tests {
         DirType, HandleOptions, LockKey, NewChildStoreOptions, ObjectKey, ObjectStore, ObjectValue,
         StoreOptions, layer_size_from_encrypted_mutations_size,
     };
+    use anyhow::anyhow;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::collections::HashSet;
     use std::ops::Bound;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
 
@@ -1843,6 +1847,252 @@ mod tests {
                 .expect("create_child_file failed");
             transaction.commit().await.expect("commit failed");
         }
+
+        fs.close().await.expect("close failed");
+    }
+
+    /// Creates enough long-named files to push the base layer over
+    /// `tree::MINOR_COMPACTION_MERGE_THRESHOLD`, keeping the next flush a minor compaction.
+    async fn populate_base_layer_above_threshold(
+        store: &Arc<ObjectStore>,
+    ) -> Directory<ObjectStore> {
+        let store_id = store.store_object_id();
+        let root_dir =
+            Directory::open(store, store.root_directory_object_id()).await.expect("open failed");
+        for batch in 0..40 {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            for j in 0..50 {
+                let i = batch * 50 + j;
+                let filename = format!("base_{i:04}_{:<200}", i);
+                root_dir
+                    .create_child_file(&mut transaction, &filename)
+                    .await
+                    .expect("create_child_file failed");
+            }
+            transaction.commit().await.expect("commit failed");
+        }
+        root_dir
+    }
+
+    #[fuchsia::test]
+    async fn test_minor_compaction_sparse_truncate_drops_bloom_filter() {
+        const MIB: u64 = 1024 * 1024;
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "low32",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .expect("new_volume failed");
+        let root_dir = populate_base_layer_above_threshold(&store).await;
+
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let sparse =
+            root_dir.create_child_file(&mut txn, "sparse").await.expect("create_child_file failed");
+        let huge_sparse = root_dir
+            .create_child_file(&mut txn, "huge_sparse")
+            .await
+            .expect("create_child_file failed");
+        txn.commit().await.expect("commit failed");
+
+        let mut buf = sparse.allocate_buffer(4096).await;
+        buf.fill(0xab);
+        sparse.write_or_append(Some(512 * MIB), buf.as_ref()).await.expect("write failed");
+        // Verify a single block near `MAX_FILE_SIZE` also truncates and flushes promptly instead of
+        // iterating trillions of 1 MiB fuzzy-hash buckets.
+        let near_max_offset = fs.block_size().align_down(MAX_FILE_SIZE - 4096);
+        huge_sparse
+            .write_or_append(Some(near_max_offset), buf.as_ref())
+            .await
+            .expect("write failed");
+        store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+            .await
+            .expect("base flush failed");
+        assert_eq!(store.tree().immutable_layer_set().layers.len(), 1);
+
+        // Truncate and minor-compact each file separately; the wide extent tombstone must drop
+        // each delta layer's bloom filter instead of saturating it.
+        sparse.truncate(0).await.expect("truncate failed");
+        store.flush().await.expect("delta flush 1 failed");
+        {
+            let layers = store.tree().immutable_layer_set().layers;
+            assert_eq!(layers.len(), 2);
+            assert!(!layers[0].has_bloom_filter());
+        }
+
+        // Major-flush to purge `sparse`'s carried-over tombstone so `huge_sparse` deterministically
+        // triggers the drop on the next minor flush regardless of random 32-bit object ID order.
+        store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+            .await
+            .expect("major flush failed");
+        assert_eq!(store.tree().immutable_layer_set().layers.len(), 1);
+
+        huge_sparse.truncate(0).await.expect("huge truncate failed");
+        store.flush().await.expect("delta flush 2 failed");
+        {
+            let layers = store.tree().immutable_layer_set().layers;
+            assert_eq!(layers.len(), 2);
+            assert!(!layers[0].has_bloom_filter());
+        }
+
+        // File creation on the 32-bit object ID volume must succeed via exact layer lookups.
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        root_dir.create_child_file(&mut txn, "after_truncate").await.expect("create failed");
+        txn.commit().await.expect("commit failed");
+
+        let mut fsck_options = FsckOptions::default();
+        fsck_options.do_slow_passes = true;
+        fsck_volume_with_options(&fs, &fsck_options, store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
+
+        // Verify truncated sparse extents do not reappear on read.
+        let mut read_buf = sparse.allocate_buffer(4096).await;
+        assert_eq!(
+            sparse.read_aligned(512 * MIB, read_buf.as_mut()).await.expect("read failed"),
+            0
+        );
+        assert_eq!(
+            huge_sparse
+                .read_aligned(near_max_offset, read_buf.as_mut())
+                .await
+                .expect("read failed"),
+            0
+        );
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_minor_compaction_chunked_tombstone_drops_bloom_filter() {
+        const MIB: u64 = 1024 * 1024;
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs =
+            FxFilesystemBuilder::new().hooks(fs_hooks).format(device).await.expect("format failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "low32",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .expect("new_volume failed");
+        let root_dir = populate_base_layer_above_threshold(&store).await;
+
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let file =
+            root_dir.create_child_file(&mut txn, "big").await.expect("create_child_file failed");
+        txn.commit().await.expect("commit failed");
+        let oid = file.object_id();
+
+        // 205 disjoint extents spaced 1 MiB apart force `tombstone_object` to split across two
+        // transactions (`TRANSACTION_MUTATION_THRESHOLD = 200`), emitting a `0..200 MiB+` deleted
+        // extent in chunk 1.
+        let mut buf = file.allocate_buffer(4096).await;
+        buf.fill(0xcd);
+        for i in 0..205u64 {
+            file.write_or_append(Some(i * MIB), buf.as_ref()).await.expect("write failed");
+        }
+        store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+            .await
+            .expect("base flush failed");
+        assert_eq!(store.tree().immutable_layer_set().layers.len(), 1);
+
+        // Unlink via `replace_child`, moving `oid` into the graveyard. Drop `context` so its
+        // `truncate_guard` is released before `tombstone_object`.
+        {
+            let mut context = root_dir
+                .acquire_context_for_replace(None, "big", true, &[])
+                .await
+                .expect("acquire_context_for_replace failed");
+            replace_child(&mut context.transaction, None, (&root_dir, "big"))
+                .await
+                .expect("replace_child failed");
+            context.transaction.commit().await.expect("unlink commit failed");
+        }
+
+        // Abort the second commit inside `tombstone_object` to deterministically simulate a minor
+        // flush (or crash recovery) landing between tombstone chunks 1 and 2.
+        let commits_left = Arc::new(AtomicUsize::new(1));
+        let commits_left_hook = commits_left.clone();
+        hooks.set_pre_commit(move |_txn| {
+            let remaining = commits_left_hook.load(Ordering::SeqCst);
+            if remaining == 0 {
+                return Err(anyhow!("inject pause between tombstone chunks"));
+            }
+            commits_left_hook.store(remaining - 1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(
+            store.tombstone_object(oid, Options::default(), None).await.is_err(),
+            "expected tombstone_object to span at least two transactions"
+        );
+        drop(hooks);
+
+        // Flush between tombstone chunks.
+        store.flush().await.expect("delta flush failed");
+        {
+            let layers = store.tree().immutable_layer_set().layers;
+            assert_eq!(layers.len(), 2);
+            assert!(!layers[0].has_bloom_filter());
+        }
+
+        // Creating new files on `low32` continues to work despite the wide tombstone delta layer.
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        root_dir.create_child_file(&mut txn, "after_chunk").await.expect("create failed");
+        txn.commit().await.expect("commit failed");
+
+        // Finishing the tombstone and running a major flush restores a single layer with an active
+        // bloom filter.
+        store.tombstone_object(oid, Options::default(), None).await.expect("tombstone 2 failed");
+        store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+            .await
+            .expect("major flush failed");
+        assert!(store.tree().immutable_layer_set().layers[0].has_bloom_filter());
+
+        let mut fsck_options = FsckOptions::default();
+        fsck_options.do_slow_passes = true;
+        fsck_volume_with_options(&fs, &fsck_options, store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
 
         fs.close().await.expect("close failed");
     }

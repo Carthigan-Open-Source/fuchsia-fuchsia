@@ -752,6 +752,10 @@ fn bloom_filter_size(version: Version, layer_info: &LayerInfo) -> Result<usize, 
     if layer_info.bloom_filter_size_bytes > MAX_BLOOM_FILTER_SIZE {
         return Err(anyhow!(FxfsError::NotSupported)).context("Bloom filter too large");
     }
+    if layer_info.bloom_filter_num_hashes == 0 {
+        return Err(anyhow!(FxfsError::Inconsistent))
+            .context("Bloom filter has zero hash functions");
+    }
     Ok(layer_info.bloom_filter_size_bytes)
 }
 
@@ -839,7 +843,24 @@ impl<K: FuzzyHash> LayerData<K> {
         seek_table: Vec<u64>,
         bloom_filter: Option<BloomFilterReader<K>>,
     ) -> Self {
-        let bloom_filter_stats = bloom_filter.as_ref().map(|b| b.stats());
+        let (bloom_filter, bloom_filter_stats) = match bloom_filter {
+            Some(b) => {
+                let stats = b.stats();
+                if stats.is_saturated() {
+                    warn!(
+                        object_id,
+                        size = stats.size,
+                        num_hashes = stats.num_hashes,
+                        fill_percentage = stats.fill_percentage;
+                        "Ignoring saturated bloom filter"
+                    );
+                    (None, None)
+                } else {
+                    (Some(b), Some(stats))
+                }
+            }
+            None => (None, None),
+        };
         Self {
             object_id,
             version,
@@ -1622,6 +1643,7 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
             return Ok(0);
         };
         if self.data_blocks() == 0 || bloom_filter.serialized_size() == 0 {
+            self.bloom_filter = None;
             return Ok(0);
         }
         // TODO(https://fxbug.dev/323571978): Avoid bounce-buffering.
@@ -1697,8 +1719,14 @@ impl<W: WriteBytes + Send, K: Key, V: LayerValue> LayerWriter<K, V>
             self.serialize_item(item)?;
         }
 
-        if let Some(bloom_filter) = &mut self.bloom_filter {
-            bloom_filter.insert(&item.key);
+        if let Some(bloom_filter) = &mut self.bloom_filter
+            && !bloom_filter.insert(&item.key)
+        {
+            debug!(
+                item_count = self.item_count;
+                "Dropping bloom filter after exceeding hash budget"
+            );
+            self.bloom_filter = None;
         }
         *self.buf_item_count += 1;
         self.item_count += 1;
@@ -1751,7 +1779,8 @@ mod tests {
     use crate::lsm_tree::LayerIterator;
     use crate::lsm_tree::testing::TestKey;
     use crate::lsm_tree::types::{
-        Existence, Item, ItemRef, Layer, LayerWriter, MaybeContainsKey, OrdUpperBound,
+        Existence, Item, ItemRef, Key, Layer, LayerValue, LayerWriter, MaybeContainsKey,
+        OrdUpperBound,
     };
     use crate::object_handle::{
         LayerObject, ObjectHandle, ReadObjectHandle, WriteBytes, WriteObjectHandle,
@@ -1759,13 +1788,14 @@ mod tests {
     use crate::object_store::AttributeId;
     use crate::object_store::allocator::AllocatorKey;
     use crate::object_store::extent::{Extent, MIN_BLOCK_SIZE};
-    use crate::object_store::object_record::ObjectKey;
+    use crate::object_store::object_record::{ObjectKey, ObjectValue};
     use crate::round::round_up;
     use crate::serialized_types::OLD_KEY_SERIALIZATION_VERSION;
     use crate::testing::fake_object::{FakeObject, FakeObjectHandle};
     use crate::testing::writer::Writer;
     use anyhow::Error;
     use async_trait::async_trait;
+    use fuchsia_inspect::{Inspector, reader};
     use std::fmt::Debug;
     use std::ops::{Bound, Range};
     use std::sync::Arc;
@@ -2987,5 +3017,127 @@ mod tests {
         let layer = PersistentLayer::<i32, i32>::open(handle).await.expect("open failed");
         assert!(!layer.has_bloom_filter());
         assert_eq!(layer.maybe_contains_key(&1), MaybeContainsKey::Maybe);
+    }
+
+    async fn open_async_and_sync<K: Key, V: LayerValue>(
+        object: Arc<FakeObject>,
+        block_size: BlockSize,
+    ) -> [Arc<dyn Layer<K, V>>; 2] {
+        let handle = FakeObjectHandle::new_with_block_size(object.clone(), block_size);
+        let size = handle.get_size() as usize;
+        let mut buf = handle.allocate_buffer(size).await;
+        handle.read_aligned(0, buf.as_mut()).await.expect("read failed");
+        let slice = buf.subslice(..).to_vec();
+        drop(buf);
+
+        let async_layer =
+            PersistentLayer::<K, V>::open_async(Arc::new(handle)).await.expect("open_async failed");
+        let sync_obj = Arc::new(SliceLayerObject {
+            handle: FakeObjectHandle::new_with_block_size(Arc::new(FakeObject::new()), block_size),
+            slice,
+            io_error: AtomicBool::new(false),
+            purged: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let sync_layer = SyncPersistentLayer::<K, V>::open(sync_obj).expect("sync open failed");
+        [async_layer as Arc<dyn Layer<K, V>>, sync_layer as Arc<dyn Layer<K, V>>]
+    }
+
+    #[fuchsia::test]
+    async fn test_wide_range_key_drops_bloom_filter() {
+        const BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let obj_key = ObjectKey::object(1);
+        // Check both budget overflow on a small layer (512 MiB extent) and the per-key 64 GiB
+        // partition cap on a large layer whose total hash budget (~240k) exceeds 65,536.
+        for (num_items, extent_end) in [(2usize, 512 * MIB), (20_000, 65 * GIB)] {
+            let object = Arc::new(FakeObject::new());
+            let handle = FakeObjectHandle::new_with_block_size(object.clone(), BLOCK_SIZE);
+            let wide_key = ObjectKey::extent(1, AttributeId(0), 0..extent_end);
+            {
+                let mut writer = PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new(
+                    Writer::new(&handle).await,
+                    Some(BloomFilterOptions { num_items }),
+                    BLOCK_SIZE,
+                )
+                .await
+                .expect("writer new");
+                writer
+                    .write(Item::new(obj_key.clone(), ObjectValue::None).as_item_ref())
+                    .await
+                    .expect("write obj failed");
+                writer
+                    .write(Item::new(wide_key, ObjectValue::deleted_extent()).as_item_ref())
+                    .await
+                    .expect("write extent failed");
+                writer.complete().await.expect("complete failed");
+            }
+            // Header + 1 data block + 1 seek/info block (no bloom filter block written).
+            assert_eq!(handle.get_size(), 3 * BLOCK_SIZE.get(), "num_items={num_items}");
+
+            for layer in open_async_and_sync::<ObjectKey, ObjectValue>(object, BLOCK_SIZE).await {
+                assert!(!layer.has_bloom_filter(), "num_items={num_items}");
+                assert_eq!(layer.maybe_contains_key(&obj_key), MaybeContainsKey::Maybe);
+                assert_eq!(layer.key_exists(&obj_key).await.unwrap(), Existence::Exists);
+                assert_eq!(
+                    layer.key_exists(&ObjectKey::object(2)).await.unwrap(),
+                    Existence::Missing
+                );
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_preexisting_saturated_bloom_filter_ignored() {
+        const BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+        const ITEM_COUNT: i32 = 10;
+        let object = Arc::new(FakeObject::new());
+        let handle = FakeObjectHandle::new_with_block_size(object.clone(), BLOCK_SIZE);
+        {
+            let mut writer = PersistentLayerWriter::<_, i32, i32>::new(
+                Writer::new(&handle).await,
+                Some(BloomFilterOptions { num_items: ITEM_COUNT as usize }),
+                BLOCK_SIZE,
+            )
+            .await
+            .expect("writer new");
+            for i in 0..ITEM_COUNT {
+                writer.write(Item::new(i * 2, i * 2).as_item_ref()).await.expect("write failed");
+            }
+            writer.complete().await.expect("complete failed");
+        }
+        // Header + 1 data block + 1 bloom filter block + 1 seek/info block.
+        assert_eq!(handle.get_size(), (NUM_HEADER_BLOCKS + 3) * BLOCK_SIZE.get());
+
+        // Overwrite the 256-bit (32-byte, k = 4) persisted bloom filter block as a proxy for
+        // pre-existing layers written by an earlier build before the writer started dropping
+        // overflowing filters. Threshold checks around `MAX_READ_FP_RATE = 0.9`:
+        // - 0 zero bits (256/256): 100.0% FP -> ignored
+        // - 1 zero bit  (255/256):  98.4% FP -> ignored
+        // - 6 zero bits (250/256):  91.0% FP -> ignored
+        // - 7 zero bits (249/256):  89.5% FP -> kept
+        let bf_offset = (NUM_HEADER_BLOCKS + 1) * BLOCK_SIZE.get();
+        for (zero_bits, expect_kept) in [(0usize, false), (1, false), (6, false), (7, true)] {
+            let mut pattern = handle.allocate_buffer(BLOCK_SIZE.get() as usize).await;
+            pattern.fill(0xff);
+            if zero_bits > 0 {
+                let patch = vec![0xfeu8; zero_bits];
+                pattern.subslice_mut(0..zero_bits).copy_from_slice(&patch);
+            }
+            handle.write_or_append(Some(bf_offset), pattern.as_ref()).await.expect("write failed");
+
+            for layer in open_async_and_sync::<i32, i32>(object.clone(), BLOCK_SIZE).await {
+                assert_eq!(layer.has_bloom_filter(), expect_kept, "zero_bits={zero_bits}");
+                if !expect_kept {
+                    assert_eq!(layer.key_exists(&0).await.unwrap(), Existence::Exists);
+                    assert_eq!(layer.key_exists(&1).await.unwrap(), Existence::Missing);
+                }
+                let inspector = Inspector::default();
+                layer.record_inspect_data(inspector.root());
+                let hierarchy = reader::read(&inspector).await.unwrap();
+                assert_eq!(hierarchy.get_child("bloom_filter").is_some(), expect_kept);
+            }
+        }
     }
 }

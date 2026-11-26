@@ -69,6 +69,29 @@ fn estimate_params(num_items: usize) -> (usize, usize) {
     (bits as usize, k)
 }
 
+// Stop building a bloom filter once its expected false-positive rate reaches 50%.
+const MAX_WRITE_FP_RATE: f64 = 0.5;
+
+// Ignore pre-existing on-disk bloom filters once their empirical false-positive rate reaches 90%.
+// Higher than `MAX_WRITE_FP_RATE` so mildly degraded legacy layers still skip disk seeks and keep
+// `fsck` corruption sensitivity until they are rewritten by compaction.
+const MAX_READ_FP_RATE: f64 = 0.9;
+
+// Cap per-key fuzzy-hash partitions on insert (64 GiB at 1 MiB/bucket) so a single wide sparse
+// extent inside a large minor compaction cannot run millions of un-yielded hashes on an executor
+// thread.
+const MAX_INSERT_HASH_PARTITIONS: usize = 65_536;
+
+// Maximum number of fuzzy-hash inserts before `(1 - exp(-k * h / m))^k` reaches
+// `MAX_WRITE_FP_RATE`.
+fn max_hashes_for_filter(bits: usize, num_hashes: usize) -> usize {
+    if bits == 0 || num_hashes == 0 {
+        return 0;
+    }
+    let max_load = -(1.0 - MAX_WRITE_FP_RATE.powf(1.0 / num_hashes as f64)).ln();
+    ((bits as f64 * max_load) / num_hashes as f64).floor() as usize
+}
+
 /// A read-only handle to a bloom filter.  To create a bloom filter, use `BloomFilterWriter`.
 /// Note that the bloom filter is *not* versioned; this must be managed by the caller.
 pub struct BloomFilterReader<V> {
@@ -83,6 +106,15 @@ pub struct BloomFilterStats {
     pub num_hashes: usize,
     // The percentage (rounded up to the nearest whole) of the bits which are set.
     pub fill_percentage: usize,
+    saturated: bool,
+}
+
+impl BloomFilterStats {
+    /// Returns true if the filter's empirical false-positive rate `(ones / bits)^k` is at or above
+    /// `MAX_READ_FP_RATE` (including empty bitmaps, zero hash functions, and all-ones bitmaps).
+    pub fn is_saturated(&self) -> bool {
+        self.saturated
+    }
 }
 
 /// The maximum number of fuzzy hash partitions that will be checked in a bloom filter query before
@@ -135,20 +167,18 @@ impl<V: FuzzyHash> BloomFilterReader<V> {
     /// Call sparingly; this is expensive to compute.
     /// Note that the return value can be trivially cached since the reader is immutable.
     pub fn stats(&self) -> BloomFilterStats {
+        let bits = self.data.len();
+        let ones = self.data.count_ones();
+        let fill_percentage =
+            if bits == 0 { 0 } else { (100 * ones).div_ceil(bits as u64) as usize };
+        let saturated = bits == 0
+            || (ones as f64 / bits as f64).powf(self.num_hashes as f64) >= MAX_READ_FP_RATE;
         BloomFilterStats {
-            size: self.data.len().div_ceil(8),
+            size: bits.div_ceil(8),
             num_hashes: self.num_hashes,
-            fill_percentage: self.compute_fill_percentage(),
+            fill_percentage,
+            saturated,
         }
-    }
-
-    // Use sparingly; this is expensive to compute.
-    fn compute_fill_percentage(&self) -> usize {
-        if self.data.is_empty() {
-            return 0;
-        }
-        let count = self.data.blocks().map(|b| b.count_ones() as u64).sum::<u64>();
-        ((100 * count).div_ceil(self.data.len() as u64)) as usize
     }
 
     #[cfg(test)]
@@ -180,6 +210,7 @@ pub struct BloomFilterWriter<V> {
     data: BitVec,
     seed: u64,
     num_hashes: usize,
+    remaining_hashes: usize,
     _type: PhantomData<V>,
 }
 
@@ -195,6 +226,7 @@ impl<V: FuzzyHash> BloomFilterWriter<V> {
             data: BitVec::from_elem(bits, false),
             seed,
             num_hashes,
+            remaining_hashes: max_hashes_for_filter(bits, num_hashes),
             _type: PhantomData::default(),
         }
     }
@@ -219,10 +251,23 @@ impl<V: FuzzyHash> BloomFilterWriter<V> {
         Ok(writer.write_all(&self.data.to_bytes()[..])?)
     }
 
-    pub fn insert(&mut self, value: &V) {
-        for hash in value.fuzzy_hash() {
+    /// Inserts `value`'s fuzzy hashes into the filter.
+    ///
+    /// Returns `false` without inserting anything if `value` would exceed the filter's hash budget
+    /// or `MAX_INSERT_HASH_PARTITIONS`. The caller must discard the filter when `false` is
+    /// returned to avoid false negatives.
+    #[must_use]
+    pub fn insert(&mut self, value: &V) -> bool {
+        let hashes = value.fuzzy_hash();
+        let count = hashes.len();
+        if count > self.remaining_hashes || count > MAX_INSERT_HASH_PARTITIONS {
+            return false;
+        }
+        self.remaining_hashes -= count;
+        for hash in hashes {
             self.insert_inner(hash);
         }
+        true
     }
 
     fn insert_inner(&mut self, initial_hash: u64) {
@@ -307,7 +352,7 @@ mod tests {
         for key in &TEST_KEYS {
             // Use a new filter each time so we don't get false positives.
             let mut filter = BloomFilterWriter::new(0, TEST_KEYS.len());
-            filter.insert(key);
+            assert!(filter.insert(key));
             let filter = BloomFilterReader::from(filter);
             assert_eq!(filter.maybe_contains(key), MaybeContainsKey::Maybe);
         }
@@ -316,8 +361,8 @@ mod tests {
     #[test]
     fn test_range_key() {
         let mut filter = BloomFilterWriter::new(0, 2);
-        filter.insert(&ObjectKey::extent(1, AttributeId::TEST_ID, 0..2097152));
-        filter.insert(&ObjectKey::extent(1, AttributeId::TEST_ID, 4194304..4194816));
+        assert!(filter.insert(&ObjectKey::extent(1, AttributeId::TEST_ID, 0..2097152)));
+        assert!(filter.insert(&ObjectKey::extent(1, AttributeId::TEST_ID, 4194304..4194816)));
         let filter = BloomFilterReader::from(filter);
 
         assert_eq!(
@@ -364,7 +409,7 @@ mod tests {
         for key in &TEST_KEYS {
             // Use a new filter each time so we don't get false positives.
             let mut filter = BloomFilterWriter::new(0, 1);
-            filter.insert(key);
+            assert!(filter.insert(key));
             let num_hashes = filter.num_hashes();
             let mut buf = vec![];
             {
@@ -380,7 +425,7 @@ mod tests {
     #[test]
     fn test_excessive_partitions() {
         let mut filter = BloomFilterWriter::new(0, 1);
-        filter.insert(&ObjectKey::extent(1, AttributeId::TEST_ID, 0..512));
+        assert!(filter.insert(&ObjectKey::extent(1, AttributeId::TEST_ID, 0..512)));
         let filter = BloomFilterReader::from(filter);
 
         // A range with > MAX_HASH_PARTITIONS partitions (e.g. 5 MiB = 5 partitions) that does not
@@ -408,7 +453,7 @@ mod tests {
         // (`512 KiB..8.5 MiB`) must populate all 9 overlapping 1 MiB buckets (`[0..9 MiB)`), even
         // though 9 exceeds `MAX_HASH_PARTITIONS` (4).
         let mut filter = BloomFilterWriter::new(0, 100);
-        filter.insert(&ObjectKey::extent(1, attr0, start..end));
+        assert!(filter.insert(&ObjectKey::extent(1, attr0, start..end)));
         let filter = BloomFilterReader::from(filter);
 
         // Queries at the exact start, exact end, and inside every 1 MiB bucket `0..9` must return
