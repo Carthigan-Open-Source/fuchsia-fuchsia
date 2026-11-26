@@ -2,9 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":packed-tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":packed_host_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "packed",
@@ -20,9 +34,19 @@ rustc_library(
         "//third_party/rust_crates/vendor:serde_json",
     ],
     visibility = ["//visibility:public"],
-    with_host_unit_tests = True,
+    with_unit_tests = True,
     deps = [
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+wrap_host_rust_test(
+    name = "packed_host_test",
+    binary_name = "packed_test",
+)
+
+fx_unittest_package(
+    name = "packed-tests",
+    unit_tests = [":packed_test"],
 )

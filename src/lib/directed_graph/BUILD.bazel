@@ -2,12 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load(
-    "//build/bazel/rules/rust:defs.bzl",
-    "rustc_library",
-)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":directed_graph_tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "directed_graph",
@@ -18,4 +22,9 @@ rustc_library(
     edition = "2024",
     visibility = ["//:__subpackages__"],
     with_unit_tests = True,
+)
+
+fx_unittest_package(
+    name = "directed_graph_tests",
+    unit_tests = [":directed_graph_test"],
 )

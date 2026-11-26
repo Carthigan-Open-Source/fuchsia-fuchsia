@@ -2,9 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":buf-read-ext-tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":buf-read-ext_host_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "buf-read-ext",
@@ -13,4 +27,14 @@ rustc_library(
     edition = "2024",
     visibility = ["//:__subpackages__"],
     with_unit_tests = True,
+)
+
+wrap_host_rust_test(
+    name = "buf-read-ext_host_test",
+    binary_name = "buf-read-ext_test",
+)
+
+fx_unittest_package(
+    name = "buf-read-ext-tests",
+    unit_tests = [":buf-read-ext_test"],
 )

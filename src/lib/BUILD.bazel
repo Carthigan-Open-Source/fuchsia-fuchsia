@@ -9,6 +9,8 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/lib/buf-read-ext:host_tests",
+        "//src/lib/collections/packed:host_tests",
         "//src/lib/containers/cpp:host_tests",
         "//src/lib/debug/dap/python:host_tests",
         "//src/lib/debug/dap/python/zxdb:host_tests",
@@ -61,16 +63,19 @@ test_suite(
     tests = [
         "//src/lib/atomic-storage:atomic-storage-tests",
         "//src/lib/backoff:backoff_tests",
+        "//src/lib/buf-read-ext:tests",
         "//src/lib/callback:callback_tests",
         "//src/lib/captive-thread:tests",
         "//src/lib/chunked-compression:tests",
         "//src/lib/cobalt:cobalt_lib_tests",
+        "//src/lib/collections/packed:tests",
         "//src/lib/containers/cpp:tests",
         "//src/lib/cstringify:cstringify-test",
         "//src/lib/ddk/tests",
         "//src/lib/debug/test:backtrace-request-integration-test-pkg",
         "//src/lib/debug/test:backtrace-request-test-pkg",
         "//src/lib/digest/test:tests",
+        "//src/lib/directed_graph:tests",
         "//src/lib/driver_symbols:driver-restricted-symbols-tests_test",
         "//src/lib/elf-search/rust:tests",
         "//src/lib/elflib:tests",
