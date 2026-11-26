@@ -246,8 +246,10 @@ mod tests {
         let mut harness = TestHarness::<LabProxy>::new();
         let started_driver = harness.start_driver().await.unwrap();
 
-        // Verify driver started successfully
-        assert!(true);
+        // Start records its lifecycle event in the audit ring.
+        let state = started_driver.run_on_driver(async |driver| driver.state.clone()).await;
+        let page = state.inner.lock().unwrap().audit.read(0, 100);
+        assert!(page.entries.iter().any(|entry| entry.record.operation == "driver_start"));
 
         started_driver.stop_driver().await;
     }
@@ -256,7 +258,7 @@ mod tests {
     async fn test_driver_stop_sets_abort_token_and_rejects_sessions() {
         let mut harness = TestHarness::<LabProxy>::new();
         let started_driver = harness.start_driver().await.unwrap();
-        let state = started_driver.get_driver().expect("driver").state.clone();
+        let state = started_driver.run_on_driver(async |driver| driver.state.clone()).await;
 
         assert!(!state.abort_token.load(std::sync::atomic::Ordering::SeqCst));
         {
