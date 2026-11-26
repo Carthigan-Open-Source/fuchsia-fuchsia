@@ -50,8 +50,6 @@ source_set("operation") {
   }
   if (is_fuchsia) {
     deps += [ "//sdk/lib/fdio" ]
-  } else if (false) {
-    deps += []
   }
   visibility = [
     ":*",

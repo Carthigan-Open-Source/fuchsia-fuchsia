@@ -27,7 +27,7 @@ var bazelSelectConditionToGN = map[string]string{
 	"@platforms//cpu:riscv64":                           `current_cpu == "riscv64"`,
 	"//build/bazel/platforms:linux_flavor_starnix":      "is_linux && !is_host",
 	"//build/bazel/platforms:is_host_os":                "is_host",
-	"//build/bazel/platforms:is_fuchsia_with_sdk_rules": "false", // GN build is always platform.
+	"//build/bazel/platforms:is_fuchsia_with_sdk_rules": "false", // GN build is always platform; branch is dropped.
 	"//build/bazel/platforms:is_fuchsia_platform":       "is_fuchsia",
 	"//build/bazel/platforms:is_fuchsia_x64":            `is_fuchsia && current_cpu == "x64"`,
 	"//build/bazel/platforms:is_fuchsia_arm64":          `is_fuchsia && current_cpu == "arm64"`,
@@ -150,7 +150,9 @@ func selectToGN(attrName string, op string, expr *syntax.CallExpr, transformers 
 	}
 
 	var ret []string
-	for _, entry := range expr.Args[0].(*syntax.DictExpr).List {
+	hasIfBlock := false
+	hasDefault := false
+	for i, entry := range expr.Args[0].(*syntax.DictExpr).List {
 		e := entry.(*syntax.DictEntry)
 		key, ok := e.Key.(*syntax.Literal)
 		if !ok {
@@ -160,43 +162,67 @@ func selectToGN(attrName string, op string, expr *syntax.CallExpr, transformers 
 		// key.Raw is quoted, so unquote to get the string value.
 		selectCondition := key.Raw[1 : len(key.Raw)-1]
 
+		var gnCondition string
+		isDefault := selectCondition == defaultBazelSelectCondition
+		if !isDefault {
+			gnCondition, ok = bazelSelectConditionToGN[selectCondition]
+			if !ok {
+				return nil, fmt.Errorf("unknown Bazel select condition %q in select", selectCondition)
+			}
+			if hasDefault {
+				return nil, fmt.Errorf("default select condition %q must be the last branch", defaultBazelSelectCondition)
+			}
+			if gnCondition == "false" {
+				continue
+			}
+		}
+
 		valueInGN, err := exprToGN(e.Value, transformers)
 		if err != nil {
 			return nil, fmt.Errorf("converting dictionary value in select to GN: %v", err)
 		}
 
-		if selectCondition == defaultBazelSelectCondition {
-			if len(ret) == 0 {
+		if isDefault {
+			if hasDefault {
+				return nil, fmt.Errorf("duplicate default select condition %q", selectCondition)
+			}
+			if i == 0 {
 				return nil, fmt.Errorf("default select condition %q found with no other matching cases", selectCondition)
 			}
+			hasDefault = true
 			if op == "+=" && len(valueInGN) == 2 && valueInGN[0] == "[" && valueInGN[1] == "]" {
 				// The default case is just adding an empty list, so skip it.
 				continue
 			}
-			ret[len(ret)-1] += " else {"
+			if hasIfBlock {
+				ret[len(ret)-1] += " else {"
+			}
+			// Otherwise all preceding conditions were statically false in GN,
+			// so the default branch applies unconditionally below.
+		} else if hasIfBlock {
+			ret[len(ret)-1] += fmt.Sprintf(" else if (%s) {", gnCondition)
 		} else {
-			gnCondition, ok := bazelSelectConditionToGN[selectCondition]
-			if !ok {
-				return nil, fmt.Errorf("unknown Bazel select condition %q in select", selectCondition)
-			}
-			if len(ret) > 0 {
-				ret[len(ret)-1] += fmt.Sprintf(" else if (%s) {", gnCondition)
-			} else {
-				ret = append(ret, fmt.Sprintf("if (%s) {", gnCondition))
-			}
+			ret = append(ret, fmt.Sprintf("if (%s) {", gnCondition))
+			hasIfBlock = true
 		}
 
+		indentLevel := 0
+		if hasIfBlock {
+			indentLevel = 1
+		}
 		ret = append(ret, indent(
 			[]string{fmt.Sprintf("%s %s %s", attrName, op, valueInGN[0])},
-			1,
+			indentLevel,
 		)...)
-		ret = append(ret, indent(valueInGN[1:], 1)...)
+		ret = append(ret, indent(valueInGN[1:], indentLevel)...)
 
 		if attrName == "sdk_headers_for_internal_use" {
-			ret = handle_sdk_headers_for_internal_use(ret, valueInGN, 1)
+			ret = handle_sdk_headers_for_internal_use(ret, valueInGN, indentLevel)
 		}
 
-		ret = append(ret, "}")
+		if hasIfBlock {
+			ret = append(ret, "}")
+		}
 	}
 
 	if len(expr.Args) > 1 {
@@ -210,14 +236,21 @@ func selectToGN(attrName string, op string, expr *syntax.CallExpr, transformers 
 			return nil, fmt.Errorf("value of `no_match_error` must be a literal string, got %T", noMatchError.Y)
 		}
 
-		ret[len(ret)-1] += " else {"
-		ret = append(ret, indent(
-			[]string{
+		if !hasDefault {
+			if hasIfBlock {
+				ret[len(ret)-1] += " else {"
+				ret = append(ret, indent(
+					[]string{
+						// NOTE: raw is quoted so we don't need to quote again.
+						fmt.Sprintf("assert(false, %s)", errStr.Raw),
+					}, 1)...,
+				)
+				ret = append(ret, "}")
+			} else {
 				// NOTE: raw is quoted so we don't need to quote again.
-				fmt.Sprintf("assert(false, %s)", errStr.Raw),
-			}, 1)...,
-		)
-		ret = append(ret, "}")
+				ret = append(ret, fmt.Sprintf("assert(false, %s)", errStr.Raw))
+			}
+		}
 	}
 	return ret, nil
 }

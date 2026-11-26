@@ -28,7 +28,6 @@ fx_cc_library(
             "//zircon/system/ulib/inspect",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/inspect",
         ],
         "//conditions:default": [],

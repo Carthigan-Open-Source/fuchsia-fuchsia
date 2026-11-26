@@ -25,13 +25,9 @@ fx_cc_library_headers(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/driver_mmio_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/hwreg",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],

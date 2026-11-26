@@ -226,8 +226,11 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
     with `"Assignment had no effect"` when variables are only referenced inside
     conditional blocks.
 -   **`select()` conditions**: `//conditions:default` cannot be the first or
-    sole branch; `//build/bazel/platforms:is_fuchsia_with_sdk_rules` always maps
-    to `false` in GN because the GN build is always a platform build.
+    sole branch; conditions mapping to `"false"` (such as
+    `//build/bazel/platforms:is_fuchsia_with_sdk_rules`) are dropped without
+    converting their values or emitting `if (false)` blocks, and a following
+    `//conditions:default` collapses to an unconditional assignment when all
+    preceding branches were dropped.
 -   **Comment annotation constraints**: `# @bazel2gn:raw_attribute:` must be
     non-empty, placed immediately above a converted rule target (not separated
     by blank lines or unrelated comments), and is rejected on attributes,

@@ -37,8 +37,6 @@ if (is_fuchsia) {
     public_deps += [ "//third_party/googletest:gtest" ]
     if (is_fuchsia) {
       public_deps += [ "//zircon/system/ulib/inspect" ]
-    } else if (false) {
-      public_deps += []
     }
   }
 }

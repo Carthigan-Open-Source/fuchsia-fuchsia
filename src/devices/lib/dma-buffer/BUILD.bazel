@@ -30,9 +30,7 @@ fx_cc_library(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fbl_deprecated",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],

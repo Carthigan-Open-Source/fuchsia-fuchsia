@@ -35,11 +35,8 @@ fx_cc_library(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fzl",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],
@@ -67,11 +64,8 @@ fx_cc_library(
             "//sdk/lib/fdio",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.io:fuchsia.io_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fdio",
         ],
         "//conditions:default": [],
@@ -87,7 +81,6 @@ fx_cc_library(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],

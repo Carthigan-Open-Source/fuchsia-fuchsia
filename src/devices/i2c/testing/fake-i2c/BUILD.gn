@@ -39,8 +39,6 @@ if (is_fuchsia) {
     visibility = [ "//*" ]
     if (is_fuchsia) {
       public_deps = [ "//sdk/lib/async-default" ]
-    } else if (false) {
-      public_deps = []
     } else {
       public_deps = []
     }

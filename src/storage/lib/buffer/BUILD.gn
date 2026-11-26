@@ -70,8 +70,6 @@ source_set("buffer") {
   deps += [ "//zircon/third_party/ulib/safemath" ]
   if (is_fuchsia) {
     deps += [ "//sdk/lib/fdio" ]
-  } else if (false) {
-    deps += []
   }
   visibility = [
     ":*",
@@ -93,7 +91,5 @@ source_set("buffer") {
   }
   if (is_fuchsia) {
     public_deps += [ "//zircon/system/ulib/fzl" ]
-  } else if (false) {
-    public_deps += []
   }
 }

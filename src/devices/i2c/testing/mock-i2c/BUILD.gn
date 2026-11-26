@@ -63,8 +63,6 @@ if (is_fuchsia) {
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "//zircon/system/ulib/zx",
       ]
-    } else if (false) {
-      public_deps += []
     }
   }
 }

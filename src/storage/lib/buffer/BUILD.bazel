@@ -50,7 +50,6 @@ fx_cc_library(
             # than PLATFORM) cannot build //sdk/lib/fdio's transitive
             # //sdk/lib/zxio dep and must use @fuchsia_sdk//pkg/fdio instead;
             # GN only builds platform targets and uses //sdk/lib/fdio.
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fdio",
         ],
         "//conditions:default": [],
@@ -77,7 +76,6 @@ fx_cc_library(
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
             # Bazel targets built with SDK rules use the SDK copy of fzl.
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fzl",
         ],
         "//conditions:default": [],

@@ -747,6 +747,115 @@ rust_library(
 }`,
 		},
 		{
+			name: "select drops is_fuchsia_with_sdk_rules branch",
+			bazel: `load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+fx_cc_library(
+	name = "sdk_rules_dropped",
+	deps = [
+		"//common:dep",
+	] + select({
+		"//build/bazel/platforms:is_fuchsia_platform": [
+			"//sdk/lib/fdio",
+		],
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+			"@fuchsia_sdk//pkg/fdio",
+		],
+		"//conditions:default": [],
+	}),
+	implementation_deps = select({
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+			"@fuchsia_sdk//pkg/zx",
+		],
+		"//build/bazel/platforms:is_fuchsia_platform": [
+			"//zircon/system/ulib/zx",
+		],
+		"//conditions:default": [],
+	}),
+)`,
+			wantGN: `static_library("sdk_rules_dropped") {
+	public_deps = []
+	public_deps += [
+		"//common:dep",
+	]
+	if (is_fuchsia) {
+		public_deps += [
+			"//sdk/lib/fdio",
+		]
+	}
+	if (is_fuchsia) {
+		deps = [
+			"//zircon/system/ulib/zx",
+		]
+	} else {
+		deps = [
+		]
+	}
+}`,
+		},
+		{
+			name: "select drops is_fuchsia_with_sdk_rules with unconditional default",
+			bazel: `load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+fx_cc_library(
+	name = "sdk_rules_default",
+	deps = [
+		"//common:dep",
+	] + select({
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+			"@fuchsia_sdk//pkg/fbl_deprecated",
+		],
+		"//conditions:default": [
+			"//zircon/system/ulib/fbl",
+		],
+	}) + select({
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+			"@fuchsia_sdk//pkg/zx",
+		],
+		"//conditions:default": [],
+	}),
+	implementation_deps = select({
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+			"@fuchsia_sdk//pkg/fdio",
+		],
+		"//conditions:default": [
+			"//sdk/lib/fdio",
+		],
+	}),
+)`,
+			wantGN: `static_library("sdk_rules_default") {
+	public_deps = []
+	public_deps += [
+		"//common:dep",
+	]
+	public_deps += [
+		"//zircon/system/ulib/fbl",
+	]
+	deps = [
+		"//sdk/lib/fdio",
+	]
+}`,
+		},
+		{
+			name: "select drops is_fuchsia_with_sdk_rules with no_match_error",
+			bazel: `load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+fx_cc_library(
+	name = "sdk_rules_no_match",
+	deps = select(
+		{
+			"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+				"@fuchsia_sdk//pkg/fdio",
+			],
+		},
+		no_match_error = "sdk rules only!",
+	),
+)`,
+			wantGN: `static_library("sdk_rules_no_match") {
+	assert(false, "sdk rules only!")
+}`,
+		},
+		{
 			name: "multiple selects",
 			bazel: `load("@rules_rust//rust:defs.bzl", "rust_library")
 
@@ -1031,6 +1140,56 @@ rust_library(
 	srcs = select({
 		"unknown_condition": [],
 		"//conditions:default": [ "default.rs" ],
+	}),
+)`,
+		},
+		{
+			name: "default select condition as first branch",
+			bazel: `load("@rules_rust//rust:defs.bzl", "rust_library")
+
+rust_library(
+	name = "default_first",
+	srcs = select({
+		"//conditions:default": [ "default.rs" ],
+	}),
+)`,
+		},
+		{
+			name: "default select condition followed by another branch",
+			bazel: `load("@rules_rust//rust:defs.bzl", "rust_library")
+
+rust_library(
+	name = "default_before_branch",
+	srcs = select({
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [ "@fuchsia_sdk//pkg/fdio" ],
+		"//conditions:default": [ "default.rs" ],
+		"@platforms//os:fuchsia": [ "fuchsia.rs" ],
+	}),
+)`,
+		},
+		{
+			name: "default select condition followed by statically false branch",
+			bazel: `load("@rules_rust//rust:defs.bzl", "rust_library")
+
+rust_library(
+	name = "default_before_false_branch",
+	srcs = select({
+		"@platforms//os:fuchsia": [ "fuchsia.rs" ],
+		"//conditions:default": [ "default.rs" ],
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": [ "@fuchsia_sdk//pkg/fdio" ],
+	}),
+)`,
+		},
+		{
+			name: "duplicate default select condition",
+			bazel: `load("@rules_rust//rust:defs.bzl", "rust_library")
+
+rust_library(
+	name = "duplicate_default",
+	srcs = select({
+		"@platforms//os:fuchsia": [ "fuchsia.rs" ],
+		"//conditions:default": [ "default1.rs" ],
+		"//conditions:default": [ "default2.rs" ],
 	}),
 )`,
 		},

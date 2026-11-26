@@ -48,9 +48,7 @@ fx_cc_library(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],

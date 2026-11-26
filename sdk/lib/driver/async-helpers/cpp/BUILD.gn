@@ -73,8 +73,6 @@ if (is_fuchsia) {
         "//sdk/lib/fit",
         "//src/devices/lib/driver:driver_runtime",
       ]
-    } else if (false) {
-      public_deps = []
     } else {
       public_deps = []
     }

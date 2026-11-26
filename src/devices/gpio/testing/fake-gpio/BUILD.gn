@@ -38,8 +38,6 @@ if (is_fuchsia) {
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//src/devices/bin/driver_runtime",
       ]
-    } else if (false) {
-      deps = []
     } else {
       deps = []
     }
@@ -48,8 +46,6 @@ if (is_fuchsia) {
       public_deps = [
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
       ]
-    } else if (false) {
-      public_deps = []
     } else {
       public_deps = []
     }

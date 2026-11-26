@@ -95,8 +95,6 @@ if (is_fuchsia) {
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/component/cpp",
       ]
-    } else if (false) {
-      public_deps += []
     }
   }
 }
@@ -108,8 +106,6 @@ if (is_fuchsia) {
     visibility = [ "//*" ]
     if (is_fuchsia) {
       public_deps = [ "//sdk/lib/driver/logging/cpp" ]
-    } else if (false) {
-      public_deps = []
     } else {
       public_deps = []
     }

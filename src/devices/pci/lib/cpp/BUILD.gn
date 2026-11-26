@@ -44,8 +44,6 @@ library_headers("headers") {
       "//zircon/system/ulib/hwreg",
       "//zircon/system/ulib/zx",
     ]
-  } else if (false) {
-    public_deps = []
   } else {
     public_deps = []
   }

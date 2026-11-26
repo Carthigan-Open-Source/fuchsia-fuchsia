@@ -98,9 +98,7 @@ fx_cc_library(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/sync",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],
@@ -121,13 +119,9 @@ fx_cc_library(
             "//zircon/system/ulib/hwreg",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/driver_mmio_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fbl_deprecated",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fzl",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/hwreg",
         ],
         "//conditions:default": [],

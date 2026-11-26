@@ -25,15 +25,10 @@ fx_cc_library(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.input.report:fuchsia.input.report_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fbl_deprecated",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/stdcompat",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/trace",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],

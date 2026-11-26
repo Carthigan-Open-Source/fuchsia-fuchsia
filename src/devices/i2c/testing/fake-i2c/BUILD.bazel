@@ -22,7 +22,6 @@ fx_cc_library(
             "//sdk/lib/async-default",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/async-default",
         ],
         "//conditions:default": [],

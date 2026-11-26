@@ -42,7 +42,6 @@ fx_cc_library(
     ] + select({
         # Drivers built with the Bazel SDK rules use the SDK copy of fbl.
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fbl_deprecated",
         ],
         "//conditions:default": [
@@ -58,16 +57,13 @@ fx_cc_library(
             "//sdk/lib/async-loop:async-loop-default",
         ],
         # Drivers built with the Bazel SDK rules (e.g. bcmdhd, iwlwifi) use @fuchsia_sdk.
-        "//conditions:default": [
-            # @bazel2gn:skip
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
             "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/async-cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/async-loop-cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/async-loop-default",
         ],
+        "//conditions:default": [],
     }),
     alwayslink = True,
 )

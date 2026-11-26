@@ -31,11 +31,8 @@ fx_cc_library(
             "//src/devices/lib/driver:driver_runtime",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/async-cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/driver_runtime_cpp",
-            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fit",
         ],
         "//conditions:default": [],
