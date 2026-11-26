@@ -2,9 +2,27 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fxt_unittests"],
+    visibility = ["//src/performance:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [
+        ":fxt-layout_test",
+        ":rust_host_test",
+    ],
+    visibility = ["//src/performance:__pkg__"],
+)
 
 rustc_library(
     name = "fxt-layout",
@@ -15,11 +33,17 @@ rustc_library(
         "//zircon/kernel/lib/ktrace:__pkg__",
         "//zircon/kernel/lib/percpu_writer:__pkg__",
     ],
-    with_host_unit_tests = True,
     deps = [
         "//src/lib/bitrs",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+host_rustc_test(
+    name = "fxt-layout_test",
+    crate = ":fxt-layout",
+    # Sets only the GN output_name, to keep the host test name in tests.json.
+    crate_name = "fxt_layout_lib_test",
 )
 
 rustc_library(
@@ -51,9 +75,6 @@ rustc_library(
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:paste",
     ],
-    test_deps = [
-        "//src/lib/fuchsia",
-    ],
     visibility = [
         "//src/developer/ffx/lib/profiler:__pkg__",
         "//src/developer/ffx/plugins/trace:__pkg__",
@@ -64,7 +85,6 @@ rustc_library(
         "//src/starnix/modules/perfetto_consumer:__pkg__",
         "//src/starnix/tests/diagnostics/correct_pid:__pkg__",
     ],
-    with_unit_tests = True,
     deps = [
         ":fxt-layout",
         "//sdk/rust/zx-types",
@@ -78,4 +98,23 @@ rustc_library(
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+rustc_test(
+    name = "rust_test",
+    crate = ":rust",
+    # Sets only the GN output_name; bazel2gn rejects the generic "rust_test".
+    crate_name = "fxt_lib_test",
+    tags = ["manual"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+wrap_host_rust_test(
+    name = "rust_host_test",
+    binary_name = "rust_test",
+)
+
+fx_unittest_package(
+    name = "fxt_unittests",
+    unit_tests = [":rust_test"],
 )

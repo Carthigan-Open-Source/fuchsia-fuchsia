@@ -3,9 +3,28 @@
 # found in the LICENSE file.
 
 load("@fuchsia_build_info//:args.bzl", "local_bench")
-load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fuchsia-criterion-tests"],
+    visibility = ["//src/developer:__pkg__"],
+)
 
 rustc_library(
     name = "fuchsia-criterion",
@@ -13,13 +32,22 @@ rustc_library(
     crate_features = ["local_bench"] if local_bench else [],
     edition = "2024",
     visibility = ["//visibility:public"],
-    with_unit_tests = True,
     deps = [
         "//third_party/rust_crates/vendor:criterion",
         "//third_party/rust_crates/vendor:csv",
         "//third_party/rust_crates/vendor:tempfile",
         "//third_party/rust_crates/vendor:walkdir",
     ],
+)
+
+rustc_test(
+    name = "fuchsia-criterion_test",
+    crate = ":fuchsia-criterion",
+    crate_features = ["local_bench"] if local_bench else [],
+    # Sets only the GN output_name, which
+    # meta/fuchsia_criterion_lib_test.cml runs.
+    crate_name = "fuchsia_criterion_lib_test",
+    tags = ["manual"],
 )
 
 rustc_binary(
@@ -29,4 +57,39 @@ rustc_binary(
     crate_root = "examples/main.rs",
     edition = "2024",
     deps = [":fuchsia-criterion"],
+)
+
+fx_packaged_binary(
+    name = "fuchsia-criterion_test_packaged_bin",
+    testonly = True,
+    binary = ":fuchsia-criterion_test",
+    binary_name = "fuchsia_criterion_lib_test",
+)
+
+fx_component_manifest(
+    name = "fuchsia-criterion-tests-manifest",
+    testonly = True,
+    component_name = "fuchsia-criterion-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/fuchsia_criterion_lib_test.cml",
+)
+
+fx_test_component(
+    name = "fuchsia-criterion-tests-component",
+    compiled_manifest = ":fuchsia-criterion-tests-manifest",
+    deps = [":fuchsia-criterion_test_packaged_bin"],
+)
+
+fx_package(
+    name = "fuchsia-criterion-tests-package",
+    package_name = "fuchsia-criterion-tests",
+    test_components = [":fuchsia-criterion-tests-component"],
+)
+
+fx_test(
+    name = "fuchsia-criterion-tests",
+    package = ":fuchsia-criterion-tests-package",
 )

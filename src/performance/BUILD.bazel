@@ -7,6 +7,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/performance/lib/fxt/rust:host_tests",
         "//src/performance/lib/fxt/rust/tests/goldens:host_tests",
         "//src/performance/lib/perf_publish/tests:host_tests",
         "//src/performance/trace2json:host_tests",
@@ -17,6 +18,7 @@ test_suite(
     name = "performance_tests",
     tests = [
         "//src/performance/lib/fxt:tests",
+        "//src/performance/lib/fxt/rust:tests",
         "//src/performance/lib/test_utils:tests",
         "//src/performance/lib/trace_converters:tests",
         "//src/performance/trace_session_manager:tests",

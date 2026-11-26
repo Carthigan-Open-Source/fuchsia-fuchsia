@@ -5,11 +5,6 @@
 import("//build/components.gni")
 import("//src/developer/fuchsia-criterion/build/args.gni")
 
-fuchsia_unittest_package("fuchsia-criterion-tests") {
-  deps = [ ":fuchsia-criterion_test" ]
-  manifest = "meta/fuchsia_criterion_lib_test.cml"
-}
-
 fuchsia_package("criterion_bench") {
   deps = [ ":criterion_bench_bin" ]
 }
@@ -18,7 +13,7 @@ group("tests") {
   testonly = true
   public_deps = [
     ":criterion_bench",
-    ":fuchsia-criterion-tests",
+    ":fuchsia-criterion-tests-package",
   ]
 }
 
@@ -56,7 +51,6 @@ rustc_library("fuchsia-criterion") {
   }
   edition = "2024"
   visibility = [ "*" ]
-  with_unit_tests = true
   deps = [
     "//third_party/rust_crates:criterion",
     "//third_party/rust_crates:csv",
@@ -65,10 +59,43 @@ rustc_library("fuchsia-criterion") {
   ]
 }
 
+rustc_test("fuchsia-criterion_test") {
+  sources = [ "src/lib.rs" ]
+  edition = "2024"
+  deps = [
+    "//third_party/rust_crates:criterion",
+    "//third_party/rust_crates:csv",
+    "//third_party/rust_crates:tempfile",
+    "//third_party/rust_crates:walkdir",
+  ]
+  if (local_bench) {
+    features = [ "local_bench" ]
+  } else {
+    features = []
+  }
+  output_name = "fuchsia_criterion_lib_test"
+}
+
 rustc_binary("criterion_bench_bin") {
   sources = [ "examples/main.rs" ]
   output_name = "criterion_bench"
   source_root = "examples/main.rs"
   edition = "2024"
   deps = [ ":fuchsia-criterion" ]
+}
+
+fuchsia_component_manifest("fuchsia-criterion-tests-manifest") {
+  testonly = true
+  component_name = "fuchsia-criterion-tests"
+  manifest = "meta/fuchsia_criterion_lib_test.cml"
+}
+
+fuchsia_test_component("fuchsia-criterion-tests-component") {
+  cm_label = ":fuchsia-criterion-tests-manifest"
+  deps = [ ":fuchsia-criterion_test" ]
+}
+
+fuchsia_test_package("fuchsia-criterion-tests-package") {
+  package_name = "fuchsia-criterion-tests-gn"
+  test_components = [ ":fuchsia-criterion-tests-component" ]
 }

@@ -2,13 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
-fuchsia_unittest_package("fxt_unittests") {
-  deps = [ ":rust_test" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -53,11 +46,22 @@ rustc_library("fxt-layout") {
     "//zircon/kernel/lib/ktrace:*",
     "//zircon/kernel/lib/percpu_writer:*",
   ]
-  with_unit_tests = true
   deps = [
     "//src/lib/bitrs",
     "//third_party/rust_crates:zerocopy",
   ]
+}
+if (is_host) {
+  rustc_test("fxt-layout_test") {
+    sources = [ "src/layout.rs" ]
+    source_root = "src/layout.rs"
+    edition = "2024"
+    deps = [
+      "//src/lib/bitrs",
+      "//third_party/rust_crates:zerocopy",
+    ]
+    output_name = "fxt_layout_lib_test"
+  }
 }
 
 rustc_library("rust") {
@@ -84,7 +88,6 @@ rustc_library("rust") {
   crate_name = "fxt"
   edition = "2024"
   proc_macro_deps = [ "//third_party/rust_crates:paste" ]
-  test_deps = [ "//src/lib/fuchsia" ]
   visibility = [
     ":*",
     "//src/developer/ffx/lib/profiler:*",
@@ -96,7 +99,6 @@ rustc_library("rust") {
     "//src/starnix/modules/perfetto_consumer:*",
     "//src/starnix/tests/diagnostics/correct_pid:*",
   ]
-  with_unit_tests = true
   deps = [
     ":fxt-layout",
     "//sdk/rust/zx-types",
@@ -110,4 +112,49 @@ rustc_library("rust") {
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:zerocopy",
   ]
+}
+
+rustc_test("rust_test") {
+  sources = [
+    "src/args.rs",
+    "src/blob.rs",
+    "src/error.rs",
+    "src/event.rs",
+    "src/fxt_builder.rs",
+    "src/header.rs",
+    "src/init.rs",
+    "src/lib.rs",
+    "src/log.rs",
+    "src/metadata.rs",
+    "src/objects.rs",
+    "src/profiler.rs",
+    "src/scheduling.rs",
+    "src/session.rs",
+    "src/string.rs",
+    "src/testing.rs",
+    "src/thread.rs",
+  ]
+  inputs = [ "//src/performance/trace2json/test_data/simple_trace.fxt" ]
+  edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:paste" ]
+  deps = [
+           ":fxt-layout",
+           "//sdk/rust/zx-types",
+           "//src/lib/fuchsia-async",
+           "//src/lib/fuchsia-sync",
+           "//third_party/rust_crates:bitfield",
+           "//third_party/rust_crates:bstr",
+           "//third_party/rust_crates:flyweights",
+           "//third_party/rust_crates:futures",
+           "//third_party/rust_crates:nom",
+           "//third_party/rust_crates:thiserror",
+           "//third_party/rust_crates:zerocopy",
+         ] + [ "//src/lib/fuchsia" ]
+  output_name = "fxt_lib_test"
+}
+
+fuchsia_unittest_package("fxt_unittests") {
+  package_name = "fxt_unittests-gn"
+  component_name = "fxt_unittests"
+  deps = [ ":rust_test" ]
 }
