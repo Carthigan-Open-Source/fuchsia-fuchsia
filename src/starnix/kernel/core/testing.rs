@@ -61,6 +61,29 @@ fn create_pkgfs(kernel: &Kernel) -> FileSystemHandle {
     .unwrap()
 }
 
+enum TestSeLinuxConfig {
+    Disabled,
+    Enabled { inspect_node: fuchsia_inspect::Node },
+}
+
+struct TestKernelOptions {
+    selinux: TestSeLinuxConfig,
+    features: KernelFeatures,
+    container_namespace: ContainerNamespace,
+    scheduler: SchedulerManager,
+}
+
+impl Default for TestKernelOptions {
+    fn default() -> Self {
+        Self {
+            selinux: TestSeLinuxConfig::Disabled,
+            features: KernelFeatures::default(),
+            container_namespace: ContainerNamespace::new(),
+            scheduler: SchedulerManager::empty_for_tests(),
+        }
+    }
+}
+
 /// Create a Kernel object and run the given callback in the init process for that kernel.
 ///
 /// This function is useful if you want to test code that requires a CurrentTask because
@@ -70,11 +93,22 @@ where
     F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
+    spawn_kernel_and_run_internal(callback, TmpFs::new_fs, TestKernelOptions::default())
+}
+
+/// Create and run a kernel with a caller-supplied [`ContainerNamespace`].
+pub fn spawn_kernel_with_namespace_and_run<F, R>(
+    container_namespace: ContainerNamespace,
+    callback: F,
+) -> impl Future<Output = R>
+where
+    F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
+    R: Send + Sync + 'static,
+{
     spawn_kernel_and_run_internal(
         callback,
-        TestSeLinuxConfig::Disabled,
         TmpFs::new_fs,
-        KernelFeatures::default(),
+        TestKernelOptions { container_namespace, ..Default::default() },
     )
 }
 
@@ -87,7 +121,11 @@ where
     F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    spawn_kernel_and_run_internal(callback, TestSeLinuxConfig::Disabled, TmpFs::new_fs, features)
+    spawn_kernel_and_run_internal(
+        callback,
+        TmpFs::new_fs,
+        TestKernelOptions { features, ..Default::default() },
+    )
 }
 
 /// Create a Kernel object and run the given synchronous callback in the init process for that kernel.
@@ -99,13 +137,7 @@ where
     F: FnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    spawn_kernel_and_run_internal_sync(
-        callback,
-        TestSeLinuxConfig::Disabled,
-        TmpFs::new_fs,
-        KernelFeatures::default(),
-        SchedulerManager::empty_for_tests(),
-    )
+    spawn_kernel_and_run_internal_sync(callback, TmpFs::new_fs, TestKernelOptions::default())
 }
 
 /// Create a Kernel object with a custom SchedulerManager and run the given synchronous callback.
@@ -119,10 +151,8 @@ where
 {
     spawn_kernel_and_run_internal_sync(
         callback,
-        TestSeLinuxConfig::Disabled,
         TmpFs::new_fs,
-        KernelFeatures::default(),
-        scheduler,
+        TestKernelOptions { scheduler, ..Default::default() },
     )
 }
 
@@ -136,17 +166,7 @@ where
     F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    spawn_kernel_and_run_internal(
-        callback,
-        TestSeLinuxConfig::Disabled,
-        create_pkgfs,
-        KernelFeatures::default(),
-    )
-}
-
-enum TestSeLinuxConfig {
-    Disabled,
-    Enabled { inspect_node: fuchsia_inspect::Node },
+    spawn_kernel_and_run_internal(callback, create_pkgfs, TestKernelOptions::default())
 }
 
 /// Variant of `spawn_kernel_and_run()` that configures the kernel with SELinux enabled.
@@ -183,19 +203,21 @@ where
                 .expect("kernel was created with SELinux enabled");
             callback(current_task, security_server).await
         },
-        TestSeLinuxConfig::Enabled { inspect_node },
         TmpFs::new_fs,
-        KernelFeatures::default(),
+        TestKernelOptions {
+            selinux: TestSeLinuxConfig::Enabled { inspect_node },
+            ..Default::default()
+        },
     )
     .await
 }
 
-/// Create a Kernel object and run the given callback in the init process for that kernel.
+/// Create a Kernel object with `options` and run the given callback in the init process for that
+/// kernel.
 fn spawn_kernel_and_run_internal<F, FS, R>(
     callback: F,
-    selinux: TestSeLinuxConfig,
     fs_factory: FS,
-    features: KernelFeatures,
+    options: TestKernelOptions,
 ) -> impl Future<Output = R>
 where
     R: Send + Sync + 'static,
@@ -204,28 +226,24 @@ where
 {
     spawn_kernel_and_run_internal_sync(
         move |current_task| LocalExecutor::default().run_singlethreaded(callback(current_task)),
-        selinux,
         fs_factory,
-        features,
-        SchedulerManager::empty_for_tests(),
+        options,
     )
 }
 
-/// Create a Kernel object and run the given synchronous callback in the init process for that
-/// kernel.
+/// Create a Kernel object with `options` and run the given synchronous callback in the init process
+/// for that kernel.
 fn spawn_kernel_and_run_internal_sync<F, FS, R>(
     callback: F,
-    selinux: TestSeLinuxConfig,
     fs_factory: FS,
-    features: KernelFeatures,
-    scheduler: SchedulerManager,
+    options: TestKernelOptions,
 ) -> impl Future<Output = R>
 where
     R: Send + Sync + 'static,
     F: FnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     FS: FnOnce(&Kernel) -> FileSystemHandle,
 {
-    let kernel = create_test_kernel(selinux, features, scheduler);
+    let kernel = create_test_kernel(options);
     let init_task = create_test_init_task(&kernel, fs_factory);
     fasync::unblock(move || {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -246,12 +264,8 @@ where
     })
 }
 
-fn create_test_kernel(
-    selinux: TestSeLinuxConfig,
-    features: KernelFeatures,
-    scheduler: SchedulerManager,
-) -> Arc<Kernel> {
-    let (selinux_enabled, inspect_node) = match selinux {
+fn create_test_kernel(options: TestKernelOptions) -> Arc<Kernel> {
+    let (selinux_enabled, inspect_node) = match options.selinux {
         TestSeLinuxConfig::Disabled => (false, fuchsia_inspect::Node::default()),
         TestSeLinuxConfig::Enabled { inspect_node } => (true, inspect_node),
     };
@@ -259,10 +273,10 @@ fn create_test_kernel(
         security::kernel_init_security(selinux_enabled, String::new(), Vec::new(), &inspect_node);
     Kernel::new(
         b"".into(),
-        features,
+        options.features,
         SystemLimits::default(),
-        ContainerNamespace::new(),
-        scheduler,
+        options.container_namespace,
+        options.scheduler,
         None,
         inspect_node,
         security_state,
@@ -720,4 +734,31 @@ pub fn create_namespace_node_for_testing(
 ) -> NamespaceNode {
     let node = create_fs_node_for_testing(fs, ops);
     NamespaceNode::new_anonymous(DirEntry::new_unrooted(node))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use fidl::endpoints::ClientEnd;
+    use fidl_fuchsia_component_runner as frunner;
+
+    #[::fuchsia::test]
+    async fn spawn_kernel_with_namespace_and_run_installs_namespace() {
+        let (client, _server) = zx::Channel::create();
+        let container_namespace =
+            ContainerNamespace::from(vec![frunner::ComponentNamespaceEntry {
+                path: Some("/custom_ns".to_string()),
+                directory: Some(ClientEnd::new(client)),
+                ..Default::default()
+            }]);
+
+        let result =
+            spawn_kernel_with_namespace_and_run(container_namespace, async move |current_task| {
+                assert!(current_task.kernel().container_namespace.has_channel_entry("/custom_ns"));
+                assert!(!current_task.kernel().container_namespace.has_channel_entry("/missing"));
+                42
+            })
+            .await;
+        assert_eq!(result, 42);
+    }
 }
