@@ -6,67 +6,10 @@
 
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
-load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
-load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
 
 package(default_applicable_licenses = ["//:license"])
-
-# Each library uses `deps`, including a ":headers" target that the macros
-# rewrite, and `implementation_deps`.
-
-fx_cc_shared_library_zx(
-    name = "test_shared_library_zx",
-    srcs = ["zx_lib.cc"],
-    hdrs = ["include/zx_lib/public.h"],
-    implementation_deps = ["//sdk/lib/stdcompat"],
-    includes = ["include"],
-    deps = ["//sdk/lib/fit:headers"],
-)
-
-# A shared library that links the C++ standard library statically.
-fx_cc_shared_library_zx(
-    name = "test_shared_library_static_libcxx_zx",
-    srcs = ["zx_lib.cc"],
-    hdrs = ["include/zx_lib/public.h"],
-    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
-    implementation_deps = ["//sdk/lib/stdcompat"],
-    includes = ["include"],
-    deps = ["//sdk/lib/fit:headers"],
-)
-
-fx_cc_source_library_zx(
-    name = "test_source_library_zx",
-    srcs = ["zx_lib.cc"],
-    hdrs = ["include/zx_lib/public.h"],
-    implementation_deps = ["//sdk/lib/stdcompat"],
-    includes = ["include"],
-    deps = ["//sdk/lib/fit:headers"],
-)
-
-fx_cc_source_library_zx(
-    name = "test_source_library_platform_deps_zx",
-    srcs = ["zx_lib.cc"],
-    hdrs = ["include/zx_lib/public.h"],
-    fuchsia_deps = ["//sdk/lib/fit:headers"],
-    fuchsia_implementation_deps = ["//sdk/lib/stdcompat"],
-    includes = ["include"],
-    non_fuchsia_deps = [
-        "//sdk/lib/fit:headers",
-        "//sdk/lib/stdcompat",
-    ],
-)
-
-fx_cc_static_library_zx(
-    name = "test_static_library_zx",
-    srcs = ["zx_lib.cc"],
-    hdrs = ["include/zx_lib/public.h"],
-    implementation_deps = ["//sdk/lib/stdcompat"],
-    includes = ["include"],
-    deps = ["//sdk/lib/fit:headers"],
-)
 
 fx_cc_shared_library(
     name = "test_empty_shared_library",
@@ -165,14 +108,10 @@ filegroup(
     srcs = [
         ":test_empty_deps_shared_library",
         ":test_empty_shared_library",
-        ":test_shared_library_static_libcxx_zx",
-        ":test_shared_library_zx",
-        ":test_source_library_platform_deps_zx",
-        ":test_source_library_zx",
-        ":test_static_library_zx",
         ":test_stub_with_lib_prefix.link_stub",
         ":test_stub_with_stub_name.link_stub",
         ":test_stub_without_lib_prefix.link_stub",
+        "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
