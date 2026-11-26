@@ -61,6 +61,23 @@ impl UserFault {
         self.state.lock().userfault_pages.get(addr).is_some()
     }
 
+    /// Returns whether every address in `range` is registered with this `UserFault` (regardless of
+    /// whether individual pages are currently populated).
+    pub fn covers_range(&self, range: &Range<UserAddress>) -> bool {
+        let state = self.state.lock();
+        let mut cursor = range.start;
+        for (entry_range, _) in state.userfault_pages.range(range.clone()) {
+            if entry_range.start > cursor {
+                return false;
+            }
+            cursor = cursor.max(entry_range.end);
+            if cursor >= range.end {
+                return true;
+            }
+        }
+        cursor >= range.end
+    }
+
     pub fn get_first_populated_page_after(&self, addr: UserAddress) -> Option<UserAddress> {
         self.state.lock().userfault_pages.get(addr).map(|(affected_range, is_populated)| {
             if *is_populated { addr } else { affected_range.end }

@@ -1627,6 +1627,7 @@ impl MemoryManagerState {
         if old_range.end > original_range.end {
             return error!(EFAULT);
         }
+        let _ = self.single_uffd_for_range(mapping, &old_range)?;
 
         if mapping.flags().contains(MappingFlags::DONT_EXPAND) {
             return error!(EFAULT);
@@ -1705,6 +1706,9 @@ impl MemoryManagerState {
             self.mappings.get(src_addr).ok_or_else(|| errno!(EFAULT))?;
         let original_range = original_range.clone();
         let src_mapping = src_mapping.clone();
+        // Check single-UFFD ownership before shrinking or unmapping, but defer returning `EFAULT`
+        // until the `original_range.end` check below to preserve Linux side-effect ordering.
+        let src_uffd = self.single_uffd_for_range(&src_mapping, &src_range);
 
         if src_length == 0 && !src_mapping.flags().contains(MappingFlags::SHARED) {
             // src_length == 0 means that the mapping is to be copied. This behavior is only valid
@@ -1748,6 +1752,7 @@ impl MemoryManagerState {
             // the source range is shrunk and the destination unmapped.
             return error!(EFAULT);
         }
+        let src_uffd = src_uffd?;
 
         match self.get_mapping_backing(&src_mapping) {
             MappingBacking::PrivateAnonymous => {
@@ -1757,14 +1762,31 @@ impl MemoryManagerState {
 
                 let length_to_move = std::cmp::min(dst_length, src_length) as u64;
 
+                let src_move_end = (src_range.start + length_to_move)?;
+                let range_to_move = src_range.start..src_move_end;
+
                 if dst_addr != src_addr {
-                    let src_move_end = (src_range.start + length_to_move)?;
-                    let range_to_move = src_range.start..src_move_end;
+                    if length_to_move != 0
+                        && keep_source
+                        && src_mapping.flags().contains(MappingFlags::UFFD)
+                        && src_mapping.mapping_mode() == MappingMode::Eager
+                    {
+                        // Strip user VMAR permissions on the source range before moving pages or
+                        // committing the destination mapping so concurrent accesses fault via
+                        // `userfaultfd` and any VMAR error aborts before mutating state.
+                        mm.mapping_context.protect_vmar_range(
+                            src_addr,
+                            length_to_move as usize,
+                            ProtectionFlags::empty(),
+                        )?;
+                    }
                     // Move the previously mapped pages into their new location.
                     mm.mapping_context.private_anonymous.move_pages(&range_to_move, dst_addr)?;
                 }
 
-                // Userfault registration is not preserved by remap
+                // The destination mapping does not inherit `userfaultfd` registration; for remap
+                // modes other than `MREMAP_DONTUNMAP`, `self.unmap()` below also clears the source
+                // range's registration.
                 let new_flags =
                     src_mapping.flags().difference(MappingFlags::UFFD | MappingFlags::UFFD_MISSING);
                 if src_mapping.mapping_mode() == MappingMode::Eager {
@@ -1787,8 +1809,14 @@ impl MemoryManagerState {
                     ),
                 ));
 
-                if dst_addr != src_addr && src_length != 0 && !keep_source {
-                    self.unmap(mm, src_addr, src_length, released_mappings)?;
+                if dst_addr != src_addr && src_length != 0 {
+                    if keep_source {
+                        if let Some(userfault) = src_uffd {
+                            userfault.insert_pages(range_to_move, false);
+                        }
+                    } else {
+                        self.unmap(mm, src_addr, src_length, released_mappings)?;
+                    }
                 }
 
                 return Ok(dst_addr);
@@ -3427,6 +3455,25 @@ impl MemoryManagerState {
             }
         }
         None
+    }
+
+    /// Returns the single `UserFault` covering all of `range` when `mapping` is UFFD-registered.
+    ///
+    /// Returns `EFAULT` if `mapping` is UFFD-registered and `range` spans more than one
+    /// `UserFault` (which can occur because adjacent mappings registered to different
+    /// `userfaultfd`s coalesce in `self.mappings`, whereas on Linux they remain distinct VMAs).
+    fn single_uffd_for_range(
+        &self,
+        mapping: &Mapping,
+        range: &Range<UserAddress>,
+    ) -> Result<Option<Arc<UserFault>>, Errno> {
+        if !mapping.flags().contains(MappingFlags::UFFD) || range.is_empty() {
+            return Ok(None);
+        }
+        match self.find_uffd(range.start) {
+            Some(userfault) if userfault.covers_range(range) => Ok(Some(userfault)),
+            _ => error!(EFAULT),
+        }
     }
 
     fn cache_flush(

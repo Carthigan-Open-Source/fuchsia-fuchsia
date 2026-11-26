@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -979,3 +980,120 @@ TEST(UffdTest, RegisterRejectsInvalidModeFlags) {
   EXPECT_THAT(ioctl(uffd.fd(), UFFDIO_REGISTER, &reg_missing_and_minor),
               SyscallFailsWithErrno(EINVAL));
 }
+
+#if (!__has_feature(address_sanitizer))
+TEST(UffdTest, PopulatedMremapDontUnmapResetsSource) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t len = 2 * page_size;
+
+  auto source = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  auto payload_a = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  auto payload_b = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  memset(payload_a.mapping(), 'A', page_size);
+  memset(payload_b.mapping(), 'B', page_size);
+
+  uintptr_t start = reinterpret_cast<uintptr_t>(source.mapping());
+  UffdWrapper uffd_a;
+  UffdWrapper uffd_b;
+  uffd_a.api(UFFD_FEATURE_SIGBUS);
+  uffd_b.api(UFFD_FEATURE_SIGBUS);
+
+  ASSERT_NO_FATAL_FAILURE(uffd_a.register_range(start, page_size, UFFDIO_REGISTER_MODE_MISSING));
+  ASSERT_NO_FATAL_FAILURE(
+      uffd_b.register_range(start + page_size, page_size, UFFDIO_REGISTER_MODE_MISSING));
+  ASSERT_NO_FATAL_FAILURE(
+      uffd_a.copy_one_page(reinterpret_cast<uintptr_t>(payload_a.mapping()), start));
+  ASSERT_NO_FATAL_FAILURE(
+      uffd_b.copy_one_page(reinterpret_cast<uintptr_t>(payload_b.mapping()), start + page_size));
+
+  ASSERT_EQ(reinterpret_cast<char *>(source.mapping())[0], 'A');
+  ASSERT_EQ(reinterpret_cast<char *>(source.mapping())[page_size], 'B');
+
+  // Remapping across two adjacent regions registered to different `userfaultfd`s spans separate
+  // VMAs and must fail with `EFAULT`, leaving both registrations populated and intact.
+  EXPECT_THAT(reinterpret_cast<intptr_t>(
+                  mremap(source.mapping(), len, len, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr)),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_EQ(reinterpret_cast<char *>(source.mapping())[0], 'A');
+  EXPECT_EQ(reinterpret_cast<char *>(source.mapping())[page_size], 'B');
+  EXPECT_THAT(uffd_a.zero_one_page(start), SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(uffd_b.zero_one_page(start + page_size), SyscallFailsWithErrno(EEXIST));
+
+  // Moving the second page (`uffd_b`) resets `uffd_b` to unpopulated while leaving `uffd_a` on
+  // page 0 populated.
+  void *remapped_page1 = mremap(reinterpret_cast<void *>(start + page_size), page_size, page_size,
+                                MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr);
+  ASSERT_NE(remapped_page1, MAP_FAILED);
+  auto unmap_remapped_page1 =
+      fit::defer([&] { EXPECT_THAT(munmap(remapped_page1, page_size), SyscallSucceeds()); });
+
+  EXPECT_EQ(reinterpret_cast<char *>(remapped_page1)[0], 'B');
+  EXPECT_EQ(reinterpret_cast<char *>(source.mapping())[0], 'A');
+  EXPECT_THAT(uffd_a.zero_one_page(start), SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(uffd_b.zero_one_page(start + page_size), SyscallSucceeds());
+  EXPECT_EQ(reinterpret_cast<char *>(source.mapping())[page_size], '\0');
+
+  // Moving a 2-page range registered to a single `userfaultfd` with mixed populated/unpopulated
+  // pages succeeds and resets the whole source range to unpopulated.
+  auto single_src = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  uintptr_t single_start = reinterpret_cast<uintptr_t>(single_src.mapping());
+  UffdWrapper uffd_single;
+  uffd_single.api(UFFD_FEATURE_SIGBUS);
+  ASSERT_NO_FATAL_FAILURE(
+      uffd_single.register_range(single_start, len, UFFDIO_REGISTER_MODE_MISSING));
+  ASSERT_NO_FATAL_FAILURE(
+      uffd_single.copy_one_page(reinterpret_cast<uintptr_t>(payload_a.mapping()), single_start));
+  ASSERT_EQ(reinterpret_cast<char *>(single_src.mapping())[0], 'A');
+
+  void *remapped_single =
+      mremap(single_src.mapping(), len, len, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr);
+  ASSERT_NE(remapped_single, MAP_FAILED);
+  auto unmap_remapped_single =
+      fit::defer([&] { EXPECT_THAT(munmap(remapped_single, len), SyscallSucceeds()); });
+  EXPECT_EQ(reinterpret_cast<char *>(remapped_single)[0], 'A');
+  EXPECT_EQ(reinterpret_cast<char *>(remapped_single)[page_size], '\0');
+  EXPECT_THAT(uffd_single.zero_one_page(single_start), SyscallSucceeds());
+  EXPECT_THAT(uffd_single.zero_one_page(single_start + page_size), SyscallSucceeds());
+
+  // Also verify in a child process (which registers its own UFFDs, since UFFD registrations are
+  // not inherited across `fork`) that `MREMAP_DONTUNMAP` strips permissions on a populated page so
+  // reading the unpopulated source triggers `SIGBUS`.
+  test_helper::ForkHelper helper;
+  helper.ExpectSignal(SIGBUS);
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([&] {
+    auto child_src = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    uintptr_t child_start = reinterpret_cast<uintptr_t>(child_src.mapping());
+
+    UffdWrapper child_uffd_a;
+    UffdWrapper child_uffd_b;
+    child_uffd_a.api(UFFD_FEATURE_SIGBUS);
+    child_uffd_b.api(UFFD_FEATURE_SIGBUS);
+    ASSERT_NO_FATAL_FAILURE(
+        child_uffd_a.register_range(child_start, page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(child_uffd_b.register_range(child_start + page_size, page_size,
+                                                        UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        child_uffd_a.copy_one_page(reinterpret_cast<uintptr_t>(payload_a.mapping()), child_start));
+    ASSERT_NO_FATAL_FAILURE(child_uffd_b.copy_one_page(
+        reinterpret_cast<uintptr_t>(payload_b.mapping()), child_start + page_size));
+    ASSERT_EQ(reinterpret_cast<char *>(child_src.mapping())[page_size], 'B');
+
+    void *child_remapped = mremap(reinterpret_cast<void *>(child_start + page_size), page_size,
+                                  page_size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr);
+    ASSERT_NE(child_remapped, MAP_FAILED);
+    ASSERT_EQ(reinterpret_cast<char *>(child_remapped)[0], 'B');
+    ASSERT_EQ(reinterpret_cast<char *>(child_src.mapping())[0], 'A');
+
+    // Reading the reset second page must raise `SIGBUS`.
+    volatile char c = reinterpret_cast<volatile char *>(child_src.mapping())[page_size];
+    (void)c;
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+#endif
