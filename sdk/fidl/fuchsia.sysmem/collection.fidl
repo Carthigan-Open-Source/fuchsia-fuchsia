@@ -25,6 +25,7 @@ const MAX_COUNT_CREATE_CHILDREN int32 = 64;
 // BufferCollection channel.
 @available(added=9, deprecated=23, removed=NEXT, note="use fuchsia.sysmem2")
 closed protocol Node {
+    // LINT.IfChange(v1_node)
     // Sync()
     //
     /// Ensure that previous messages, including Duplicate() messages on a
@@ -286,7 +287,9 @@ closed protocol Node {
         is_alternate bool;
     }) error zx.Status;
 };
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v1_node_token, //src/sysmem/server/combined_token.fidl:v1_node_group)
 
+// LINT.IfChange(v1_token)
 /// A BufferCollectionToken is not a BufferCollection, but rather a way to
 /// identify a potential shared BufferCollection prior to the BufferCollection
 /// being allocated.
@@ -297,8 +300,6 @@ closed protocol Node {
 ///
 /// Token channels serve both fuchsia.sysmem.BufferCollectionToken (at supported
 /// API levels) and fuchsia.sysmem2.BufferCollectionToken.
-//
-// LINT.IfChange
 @available(added=7, removed=NEXT)
 closed protocol BufferCollectionToken {
     @available(added=9, deprecated=23, note="use fuchsia.sysmem2")
@@ -490,7 +491,7 @@ closed protocol BufferCollectionToken {
         group_request server_end:BufferCollectionTokenGroup;
     });
 };
-// LINT.ThenChange(//src/sysmem/server/combined_token.fidl)
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v1_token)
 
 /// BufferCollection is a connection directly from a participant to sysmem re.
 /// a logical BufferCollection; typically the logical BufferCollection is shared
@@ -774,8 +775,8 @@ closed protocol BufferCollection {
     });
 };
 
-// BufferCollectionTokenGroup:
-//
+// LINT.IfChange(v1_token_group)
+
 /// The sysmem implementation is guaranteed to be consistent with a logical /
 /// conceptual model as follows:
 ///
@@ -912,3 +913,4 @@ closed protocol BufferCollectionTokenGroup {
     /// failure to the group's parent will still be triggered.
     strict AllChildrenPresent();
 };
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v1_token_group)

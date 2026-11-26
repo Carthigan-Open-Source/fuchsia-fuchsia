@@ -9,7 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 metrics_registry(
     name = "metrics",
     generate_cc = True,
-    generate_rust = False,
+    generate_rust = True,
     namespace = "sysmem_metrics",
     # This must match the ID of our Cobalt project as specified in:
     # third_party/cobalt_config/projects.yaml

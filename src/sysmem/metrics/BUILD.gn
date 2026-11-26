@@ -29,7 +29,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 metrics_registry("metrics") {
   generate_cc = true
-  generate_rust = false
+  generate_rust = true
   namespace = "sysmem_metrics"
   project_id = 15
   visibility = [

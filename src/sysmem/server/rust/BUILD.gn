@@ -1,0 +1,131 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/dist/renamed_binary.gni")
+import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_library.gni")
+
+rustc_library("sysmem_server") {
+  edition = "2024"
+  with_unit_tests = true
+  visibility = [ "//src/sysmem/*" ]
+
+  sources = [
+    "src/allocator.rs",
+    "src/arena.rs",
+    "src/contiguous_pooled_memory_allocator.rs",
+    "src/external_memory_allocator.rs",
+    "src/koid_util.rs",
+    "src/lib.rs",
+    "src/logging.rs",
+    "src/logical_buffer_collection.rs",
+    "src/memory_allocator.rs",
+    "src/metrics.rs",
+    "src/node/collection.rs",
+    "src/node/mod.rs",
+    "src/node/orphaned.rs",
+    "src/node/tests.rs",
+    "src/node/token.rs",
+    "src/node/token_group.rs",
+    "src/node_properties.rs",
+    "src/pad_for_block_size.rs",
+    "src/protected_ranges.rs",
+    "src/region_bookkeeper.rs",
+    "src/sanitized_constraints.rs",
+    "src/snapshot_annotation.rs",
+    "src/sysmem.rs",
+    "src/table_diff.rs",
+    "src/usage_pixel_format_cost.rs",
+    "src/utils.rs",
+  ]
+
+  deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+    "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_rust",
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//sdk/rust/zx",
+    "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/trace/rust:trace-observer",
+    "//src/sysmem/metrics:metrics_rustlib",
+    "//src/sysmem/server:config_rust_lib",
+    "//src/sysmem/server:fuchsia.sysmem2.internal_rust",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//zircon/system/ulib/image-format/rust/fidl",
+    "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+  ]
+
+  test_deps = [
+    "//sdk/lib/driver/fake-bti/rust",
+    "//src/lib/fuchsia",
+    "//third_party/rust_crates:rand",
+  ]
+}
+
+rustc_binary("bin") {
+  output_name = "sysmem_rust"
+  edition = "2024"
+
+  sources = [ "src/main.rs" ]
+
+  deps = [
+    ":sysmem_server",
+    "//src/lib/fuchsia",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:log",
+  ]
+}
+
+renamed_binary("bin_packaged") {
+  source = "$root_out_dir/sysmem_rust"
+  source_deps = [ ":bin" ]
+  dest = "bin/sysmem"
+}
+
+fuchsia_unittest_package("sysmem-rust-unittest") {
+  deps = [
+    ":sysmem_server_test",
+    "//src/sysmem/server:test_format_costs_arm_mali",
+    "//src/sysmem/server:test_format_costs_intel",
+    "//src/sysmem/server:test_format_costs_powervr",
+    "//src/sysmem/server:test_format_costs_video_decoder_nv12",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bin",
+    ":sysmem-rust-unittest",
+
+    # Do not depend on "ffi" directly here: `source_set` and `rustc_staticlib`
+    # do not undergo `variant_target` redirection, so on variant builds (e.g.
+    # asan, hwasan, kubsan, fuzz_asan, coverage) depending on "ffi" from the
+    # default toolchain forces `sysmem_server` and `fuchsia-component/server`
+    # into the default toolchain where they collide with `vfs_dylib`
+    # (`rustc_dylib` / `shared_library`) in the variant toolchain. Linking
+    # `ffi` via a C++ test executable ensures variant redirection happens first.
+    "ffi:sysmem-server-rust-ffi-cpp-unittest",
+    "ffi:sysmem-server-rust-ffi-unittest",
+  ]
+}

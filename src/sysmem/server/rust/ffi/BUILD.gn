@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/rust/rustc_staticlib.gni")
+import("//build/test.gni")
+
+config("include_config") {
+  include_dirs = [ "include" ]
+}
+
+rustc_staticlib("ffi_staticlib") {
+  crate_name = "sysmem_server_rust_ffi"
+  edition = "2024"
+  testonly = true
+  with_unit_tests = true
+  visibility = [ ":*" ]
+  sources = [ "src/lib.rs" ]
+  deps = [
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//src/sysmem/server/rust:sysmem_server",
+    "//third_party/rust_crates:futures",
+  ]
+  test_deps = [ "//src/lib/fuchsia" ]
+}
+
+fuchsia_unittest_package("sysmem-server-rust-ffi-unittest") {
+  deps = [ ":ffi_staticlib_test" ]
+}
+
+source_set("ffi") {
+  testonly = true
+  visibility = [
+    "//src/graphics/display/lib/fake-display-stack:*",
+    "//src/sysmem/*",
+  ]
+  public = [ "include/lib/sysmem-server-rust/ffi.h" ]
+  public_configs = [ ":include_config" ]
+  public_deps = [ ":ffi_staticlib" ]
+}
+
+test("ffi_cpp_test") {
+  output_name = "sysmem_server_rust_ffi_cpp_test"
+  sources = [ "ffi_cpp_test.cc" ]
+  deps = [
+    ":ffi",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_unittest_package("sysmem-server-rust-ffi-cpp-unittest") {
+  deps = [ ":ffi_cpp_test" ]
+}

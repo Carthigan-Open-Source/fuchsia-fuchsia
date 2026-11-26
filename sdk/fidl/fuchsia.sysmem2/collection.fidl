@@ -27,6 +27,7 @@ const MAX_COUNT_CREATE_CHILDREN int32 = 64;
 @available(added=19)
 const MAX_CLIENT_NAME_LENGTH int32 = 256;
 
+// LINT.IfChange(v2_node)
 /// This protocol is the parent protocol for all nodes in the tree established
 /// by [`fuchsia.sysmem2/BufferCollectionToken`] creation and
 /// [`fuchsia.sysmem2/BufferCollectionTokenGroup`] creation, including
@@ -478,7 +479,9 @@ open protocol Node {
         1: server_end zx.Handle:EVENTPAIR;
     });
 };
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_node)
 
+// LINT.IfChange(v2_token)
 /// A [`fuchsia.sysmem2/BufferCollectionToken`] is not a buffer collection, but
 /// rather is a way to identify a specific potential shared buffer collection,
 /// and a way to distribute that potential shared buffer collection to
@@ -490,7 +493,6 @@ open protocol Node {
 /// We use a channel for the `BufferCollectionToken` instead of a single
 /// `eventpair` (pair) because this way we can detect error conditions like a
 /// participant failing mid-create.
-// LINT.IfChange
 @available(added=19)
 open protocol BufferCollectionToken {
     compose Node;
@@ -715,7 +717,9 @@ open protocol BufferCollectionToken {
         1: group_request server_end:BufferCollectionTokenGroup;
     });
 };
-// LINT.ThenChange(//src/sysmem/server/combined_token.fidl)
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_token)
+
+// LINT.IfChange(v2_collection)
 
 /// [`fuchsia.sysmem2/BufferCollection`] is a connection directly from a
 /// participant to sysmem re. a buffer collection; often the buffer collection
@@ -1057,6 +1061,9 @@ open protocol BufferCollection {
         2: buffers_remaining uint32;
     });
 };
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_collection)
+
+// LINT.IfChange(v2_token_group)
 
 /// The sysmem implementation is consistent with a logical / conceptual model of
 /// allocation / logical allocation as follows:
@@ -1237,3 +1244,4 @@ open protocol BufferCollectionTokenGroup {
     /// subtree failure.
     flexible AllChildrenPresent();
 };
+// LINT.ThenChange(//src/sysmem/server/combined_token.fidl:v2_token_group)

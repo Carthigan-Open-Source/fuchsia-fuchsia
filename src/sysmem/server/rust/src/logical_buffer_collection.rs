@@ -1,0 +1,4110 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Core buffer collection allocation engine, group child selection, late logical allocation, and
+//! three-tier VMO lifecycle tracking (`LogicalBufferCollection`, `LogicalBuffer`,
+//! `TrackedParentVmo`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll};
+
+use fidl::endpoints::ServerEnd;
+use fidl_fuchsia_hardware_sysmem as fhw_sysmem;
+use fidl_fuchsia_images2 as fimages2;
+use fidl_fuchsia_math as fmath;
+#[allow(deprecated)]
+use fidl_fuchsia_sysmem as fsysmem;
+use fidl_fuchsia_sysmem2 as fsysmem2;
+use fuchsia_async as fasync;
+use fuchsia_inspect as inspect;
+
+use crate::koid_util::get_handle_koids;
+use crate::logging::{ComplainFn, IndentTracker, create_unique_name};
+use crate::memory_allocator::MemoryAllocator;
+use crate::metrics::SysmemMetrics;
+use crate::node::{self, CollectionServerEnd, NodeOwner, NodeState, TokenServerEnd, token};
+use crate::node_properties::{
+    AllocationResult, ClientDebugInfo, ConnectionVersion, ErrorPropagationMode, NodeFilterResult,
+    NodeId, NodeTree,
+};
+use crate::pad_for_block_size::padded_size_from_block_size;
+use crate::sanitized_constraints::{self, ConstraintsContext, ConstraintsEntry};
+use crate::table_diff::log_diffs_buffer_collection_info;
+use crate::usage_pixel_format_cost::UsagePixelFormatCost;
+use crate::utils::{barrier_after_flush, check_round_up_u32, check_round_up_u64};
+
+/// Sysmem creates the VMOs so it holds all default VMO rights except `ZX_RIGHT_EXECUTE`.
+const SYSMEM_VMO_RIGHTS: zx::Rights = zx::Rights::VMO_DEFAULT.difference(zx::Rights::EXECUTE);
+
+/// 1 GiB cap on total buffer bytes per collection.
+const MAX_TOTAL_SIZE_BYTES_PER_COLLECTION: u64 = 1024 * 1024 * 1024;
+
+/// 256 MiB cap on a single buffer's logical size.
+const MAX_SIZE_BYTES_PER_BUFFER: u64 = 256 * 1024 * 1024;
+
+/// Maximum number of `BufferCollectionTokenGroup` child combinations tried before giving up with
+/// `Error::TooManyGroupChildCombinations`, preventing sysmem from getting stuck on combinatorial
+/// blowups.
+const MAX_GROUP_CHILD_COMBINATIONS: u32 = 64;
+
+/// Initial delay before logging slow-allocation diagnostics.
+const CREATION_TIMER_INITIAL_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+
+/// Second (and final) delay after the initial slow-allocation warning.
+const CREATION_TIMER_SECOND_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
+
+/// Delay after `close_weak_asap` is signaled before complaining loudly and recording a Cobalt
+/// metric for still-open weak VMO handles.
+const LEAKED_WEAK_VMO_COMPLAIN_DELAY: zx::MonotonicDuration =
+    zx::MonotonicDuration::from_seconds(5);
+
+/// Runtime settings shared by `Sysmem` with `LogicalBufferCollection`.
+#[derive(Clone, Debug)]
+pub struct SysmemSettings {
+    /// Maximum logical buffer size (`BufferMemorySettings.size_bytes`) permitted per allocation.
+    /// Defaults to `u64::MAX` (unlimited); tests and fuzzers may lower it to simulate OOM or bound
+    /// memory pressure.
+    pub max_allocation_size: u64,
+}
+
+impl Default for SysmemSettings {
+    fn default() -> Self {
+        Self { max_allocation_size: u64::MAX }
+    }
+}
+
+/// Non-owning lookup entry identifying a live `TokenNode` by its server channel koid.
+#[derive(Clone)]
+pub struct TokenRef {
+    pub collection: Weak<RefCell<LogicalBufferCollection>>,
+    pub node_id: NodeId,
+}
+
+/// Non-owning lookup entry mapping a handed-out strong or weak VMO koid back to its owning
+/// `LogicalBufferCollection` and buffer index.
+#[derive(Clone)]
+pub struct VmoKoidEntry {
+    pub collection: Weak<RefCell<LogicalBufferCollection>>,
+    pub buffer_collection_id: u64,
+    pub buffer_index: u32,
+    pub is_weak: bool,
+}
+
+/// Narrow interface between `LogicalBufferCollection` and its owning `Sysmem` instance.
+///
+/// Implemented by production `Sysmem` and by lightweight fakes in unit tests.
+pub trait SysmemHost: 'static {
+    /// Task scope on the single-threaded sysmem executor used for node loops, VMO zero-children
+    /// monitors, and deferred cleanup tasks.
+    fn scope(&self) -> &fasync::Scope;
+
+    /// Parent Inspect node under which collections create `"logical-collection-*"` children.
+    fn collections_node(&self) -> &inspect::Node;
+
+    /// Usage + pixel-format cost lookup table for format selection.
+    fn usage_pixel_format_cost(&self) -> &UsagePixelFormatCost;
+
+    /// Runtime sysmem settings (`max_allocation_size`, etc.).
+    fn settings(&self) -> &SysmemSettings;
+
+    /// Sysmem Cobalt metrics recorder.
+    fn metrics(&mut self) -> &mut SysmemMetrics;
+
+    /// Returns `true` iff all configured secure heaps/allocators are currently ready.
+    fn is_secure_mem_ready(&self) -> bool;
+
+    /// Returns `true` iff secure memory was ever ready during this boot (distinguishing "still
+    /// starting up" from "SecureMem cleanly disconnected").
+    fn was_secure_mem_ready(&self) -> bool;
+
+    /// Iterates over configured secure heaps until `f` returns `false`.
+    fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool);
+
+    /// Looks up the `MemoryAllocator` for `settings` (selecting the contiguous System RAM
+    /// allocator when `heap == SYSTEM_RAM && is_physically_contiguous`).
+    fn get_allocator(
+        &self,
+        settings: &fsysmem2::BufferMemorySettings,
+    ) -> Option<Rc<RefCell<dyn MemoryAllocator>>>;
+
+    /// Looks up advertised [`fhw_sysmem::HeapProperties`] for `heap`, if registered.
+    fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties>;
+
+    /// Registers a newly created `LogicalBufferCollection` (non-owning).
+    fn add_logical_buffer_collection(
+        &mut self,
+        id: u64,
+        collection: Weak<RefCell<LogicalBufferCollection>>,
+    );
+
+    /// Unregisters a dropped `LogicalBufferCollection`.
+    fn remove_logical_buffer_collection(&mut self, id: u64);
+
+    /// Tracks a live token channel's server koid. Returns `true` iff `server_koid` was previously
+    /// recorded in the unfound-token list (client forgot `Sync()`).
+    fn track_token(&mut self, server_koid: zx::Koid, token_ref: TokenRef) -> bool;
+
+    /// Untracks a token channel's server koid (idempotent).
+    fn untrack_token(&mut self, server_koid: zx::Koid);
+
+    /// Looks up a live token by its server channel koid, recording into unfound-token history if
+    /// absent.
+    fn find_token_by_server_channel_koid(&mut self, server_koid: zx::Koid) -> Option<TokenRef>;
+
+    /// Tracks a handed-out strong or weak VMO koid for `GetVmoInfo` and `must_match_vmo`.
+    fn add_vmo_koid(&mut self, koid: zx::Koid, entry: VmoKoidEntry);
+
+    /// Untracks a VMO koid once its parent VMO sees `ZX_VMO_ZERO_CHILDREN`.
+    fn remove_vmo_koid(&mut self, koid: zx::Koid);
+
+    /// Looks up a handed-out VMO koid.
+    fn find_vmo_koid(&self, koid: zx::Koid) -> Option<VmoKoidEntry>;
+}
+
+/// Collection debug name + priority set via `Node.SetName`.
+struct CollectionName {
+    priority: u32,
+    name: String,
+}
+
+/// Inspect snapshot of one participant's buffer-count constraints recorded at initial allocation.
+struct ConstraintInfoSnapshot {
+    _inspect_node: inspect::Node,
+}
+
+/// Internal log severity levels for `LogicalBufferCollection` diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogSeverity {
+    InfoOrDebug,
+    Warn,
+    Error,
+}
+
+/// One log entry buffered during speculative group child selection attempts.
+struct BufferedLogEntry {
+    severity: log::Level,
+    message: String,
+}
+
+/// Thin newtype implementing [`zx::AsHandleRef`] for `Rc<zx::Vmo>` so [`fasync::OnSignals`] can
+/// watch the sole `zx::Vmo` without duplicating its kernel handle.
+struct RcVmo(Rc<zx::Vmo>);
+
+impl zx::AsHandleRef for RcVmo {
+    fn as_handle_ref(&self) -> zx::HandleRef<'_> {
+        self.0.as_handle_ref()
+    }
+}
+
+/// Shared, synchronously cancellable wrapper around [`fasync::OnSignals`] owning an [`RcVmo`].
+///
+/// Dropping a [`fasync::Task`] on `fuchsia_async` may defer dropping its future onto the
+/// executor's run queue. Clearing the inner `Option` synchronously drops the `OnSignals` (calling
+/// `zx_port_cancel` and releasing its `Rc<zx::Vmo>` clone) immediately, guaranteeing that
+/// `Rc::try_unwrap` on the VMO handle in [`TrackedParentVmo::cancel_and_take_vmo`] always succeeds
+/// synchronously with zero lingering duplicate handles.
+type OnSignalsSlot = Rc<Cell<Option<Pin<Box<fasync::OnSignals<'static, RcVmo>>>>>>;
+
+struct SharedOnSignals(OnSignalsSlot);
+
+impl Future for SharedOnSignals {
+    type Output = Option<Result<zx::Signals, zx::Status>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(mut fut) = self.0.take() else {
+            return Poll::Ready(None);
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => {
+                self.0.set(Some(fut));
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                // `fut` drops before returning `Ready`, releasing its `Rc<zx::Vmo>` clone so the
+                // completion callback immediately observes `Rc::strong_count == 1`.
+                Poll::Ready(Some(res))
+            }
+        }
+    }
+}
+
+/// Tracks a parent VMO (`parent_vmo`, `strong_parent_vmo`, or a per-sent `weak_parent_vmo`) and
+/// watches for `ZX_VMO_ZERO_CHILDREN`.
+///
+/// Each `TrackedParentVmo` keeps its `LogicalBufferCollection` alive as long as child VMOs are
+/// outstanding (there is no revocation of child VMOs; once a child VMO has been given out by
+/// sysmem, the only mechanism to delete a `TrackedParentVmo` is `ZX_VMO_ZERO_CHILDREN`). This
+/// tracking exists for `MemoryAllocator` implementations that require a `delete()` call (e.g., to
+/// reclaim a slab allocation or notify an external allocator).
+///
+/// Never duplicates the underlying VMO handle; the sole `zx::Vmo` is owned via `Rc<zx::Vmo>` and
+/// unwrapped synchronously once the wait either fires or is cancelled.
+struct TrackedParentVmo {
+    vmo: Option<Rc<zx::Vmo>>,
+    on_signals_slot: OnSignalsSlot,
+    wait_task: Option<fasync::Task<()>>,
+    /// For `TrackedParentVmo`s that are direct parents of sysmem-provided VMOs, the child VMO's
+    /// koid is retained here for calling `SysmemHost::remove_vmo_koid` on `ZX_VMO_ZERO_CHILDREN`.
+    /// Removing it then is sound for `GetVmoInfo` because `GetVmoInfo` by definition requires the
+    /// caller to pass an open handle to the VMO.
+    child_koid: Option<zx::Koid>,
+    client_debug_info: Option<ClientDebugInfo>,
+}
+
+impl TrackedParentVmo {
+    /// Creates a `TrackedParentVmo` and starts waiting for `ZX_VMO_ZERO_CHILDREN` on `scope`.
+    ///
+    /// Caller must ensure at least one child VMO of `vmo` already exists before calling this so
+    /// `ZX_VMO_ZERO_CHILDREN` does not fire prematurely.
+    fn new_and_start_wait(
+        vmo: zx::Vmo,
+        child_koid: Option<zx::Koid>,
+        client_debug_info: Option<ClientDebugInfo>,
+        scope: &fasync::Scope,
+        on_zero_children: impl FnOnce() + 'static,
+    ) -> Self {
+        let vmo_rc = Rc::new(vmo);
+        let on_signals = Box::pin(fasync::OnSignals::new(
+            RcVmo(Rc::clone(&vmo_rc)),
+            zx::Signals::VMO_ZERO_CHILDREN,
+        ));
+        let slot: OnSignalsSlot = Rc::new(Cell::new(Some(on_signals)));
+        let shared_fut = SharedOnSignals(Rc::clone(&slot));
+
+        let wait_task = scope.compute_local(async move {
+            match shared_fut.await {
+                None => {
+                    // Synchronously cancelled during `clear_buffers` / `Drop`.
+                }
+                Some(Ok(signals)) => {
+                    debug_assert!(signals.contains(zx::Signals::VMO_ZERO_CHILDREN));
+                    on_zero_children();
+                }
+                Some(Err(zx::Status::CANCELED)) => {}
+                Some(Err(status)) => {
+                    log::error!("TrackedParentVmo OnSignals failed unexpectedly: {status}");
+                }
+            }
+        });
+
+        Self {
+            vmo: Some(vmo_rc),
+            on_signals_slot: slot,
+            wait_task: Some(wait_task),
+            child_koid,
+            client_debug_info,
+        }
+    }
+
+    fn vmo(&self) -> &zx::Vmo {
+        self.vmo.as_deref().expect("TrackedParentVmo VMO still present")
+    }
+
+    fn child_koid(&self) -> Option<zx::Koid> {
+        self.child_koid
+    }
+
+    fn client_debug_info(&self) -> Option<&ClientDebugInfo> {
+        self.client_debug_info.as_ref()
+    }
+
+    /// Synchronously cancels the port wait, drops the wait task handle, and returns the owned
+    /// `zx::Vmo` (guaranteed unique handle).
+    fn cancel_and_take_vmo(&mut self) -> Option<zx::Vmo> {
+        // We MUST cancel the port wait BEFORE closing the last handle to the VMO: closing the last
+        // handle while a wait is still registered on the port causes the kernel to reap the
+        // `PortObserver` without queuing a packet, making `zx_port_cancel` fail with
+        // `ZX_ERR_NOT_FOUND`. Synchronously dropping `OnSignals` here calls `zx_port_cancel` and
+        // releases its `Rc<zx::Vmo>` clone before `self.vmo.take()` unwraps the handle.
+        self.on_signals_slot.set(None);
+        self.wait_task = None;
+        self.vmo
+            .take()
+            .map(|rc| Rc::try_unwrap(rc).expect("TrackedParentVmo must be sole VMO owner"))
+    }
+}
+
+impl Drop for TrackedParentVmo {
+    fn drop(&mut self) {
+        self.on_signals_slot.set(None);
+        self.wait_task = None;
+    }
+}
+
+/// Eventpair held per `LogicalBuffer` to notify weak-VMO holders when zero strong VMOs remain.
+struct CloseWeakAsap {
+    /// Kept open even after `server_end` closes so `GetVmoInfo` / weak collections can continue
+    /// duplicating `client_end` (already observing `ZX_EVENTPAIR_PEER_CLOSED`).
+    client_end: zx::EventPair,
+    /// Closed as soon as `strong_parent_vmo` hits `ZX_VMO_ZERO_CHILDREN`.
+    server_end: Option<zx::EventPair>,
+}
+
+/// Manages the three-tier VMO hierarchy for a single allocated buffer (`buffer_index`):
+///
+/// ```text
+/// raw parent_vmo (allocator-owned backing; `ZX_VMO_ZERO_CHILDREN` -> `allocator.delete()`)
+///   ├── strong_parent_vmo (slice; `ZX_VMO_ZERO_CHILDREN` -> closes `close_weak_asap.server_end`,
+///   │     starts 5s leaked-weak-VMO timer, decrements `strong_parent_vmo_count`)
+///   │     └── strong_child_vmo (handed to strong clients via `allocation_result_info`)
+///   └── weak_parent_vmos[id] (per-sent slice; `ZX_VMO_ZERO_CHILDREN` -> removes weak koid)
+///         └── weak_child_vmo (handed to a weak client)
+/// ```
+struct LogicalBuffer {
+    buffer_index: u32,
+    parent_vmo: Option<TrackedParentVmo>,
+    strong_parent_vmo: Option<TrackedParentVmo>,
+    weak_parent_vmos: HashMap<u64, TrackedParentVmo>,
+    next_weak_parent_id: u64,
+    close_weak_asap: Option<CloseWeakAsap>,
+    /// Monotonic time when `close_weak_asap` was signaled, populated ONLY if at least one weak VMO
+    /// was outstanding (`!weak_parent_vmos.is_empty()`). Leaving this `None` for strong-only
+    /// collections prevents them from skewing Cobalt `weak_vmo_histograms` low-duration buckets.
+    close_weak_asap_time: Option<zx::MonotonicInstant>,
+    /// 5-second timer complaining if any weak VMO handles remain open after `close_weak_asap`.
+    /// Dropped automatically when `parent_vmo` hits `ZX_VMO_ZERO_CHILDREN` or during sync cleanup.
+    complain_about_leaked_weak_timer: Option<fasync::Task<()>>,
+}
+
+impl LogicalBuffer {
+    /// Synchronously tears down all VMO waits and returns `parent_vmo` to `memory_allocator` in
+    /// deterministic cleanup order (weak parents -> strong parent -> raw parent), matching the
+    /// order async `ZX_VMO_ZERO_CHILDREN` callbacks would fire.
+    ///
+    /// Used during OOM failure recovery and teardown so partially allocated buffers are reclaimed
+    /// synchronously rather than letting an immediate client retry hit spurious OOM while async
+    /// cleanup drains.
+    ///
+    /// Returns `true` iff `strong_parent_vmo_count` just transitioned to `0`.
+    fn sync_cleanup(
+        &mut self,
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        memory_allocator: Option<&Weak<RefCell<dyn MemoryAllocator>>>,
+        strong_parent_vmo_count: &mut u32,
+    ) -> bool {
+        self.complain_about_leaked_weak_timer = None;
+
+        // 1. Clean up weak parent VMOs first.
+        let mut weak_parents = std::mem::take(&mut self.weak_parent_vmos);
+        for (_, mut weak_parent) in weak_parents.drain() {
+            if let Some(koid) = weak_parent.child_koid() {
+                host.borrow_mut().remove_vmo_koid(koid);
+            }
+            let _ = weak_parent.cancel_and_take_vmo();
+        }
+
+        // 2. Clean up strong parent VMO next.
+        let mut hit_zero_strong = false;
+        if let Some(mut strong_parent) = self.strong_parent_vmo.take() {
+            if let Some(koid) = strong_parent.child_koid() {
+                host.borrow_mut().remove_vmo_koid(koid);
+            }
+            debug_assert!(*strong_parent_vmo_count >= 1);
+            *strong_parent_vmo_count -= 1;
+            if *strong_parent_vmo_count == 0 {
+                hit_zero_strong = true;
+            }
+            if let Some(cwa) = self.close_weak_asap.as_mut() {
+                cwa.server_end = None;
+            }
+            let _ = strong_parent.cancel_and_take_vmo();
+        }
+
+        // 3. Clean up raw parent VMO last and return it to the allocator.
+        if let Some(mut parent) = self.parent_vmo.take() {
+            if let Some(vmo) = parent.cancel_and_take_vmo() {
+                if let Some(alloc) = memory_allocator.and_then(Weak::upgrade) {
+                    alloc.borrow_mut().delete(vmo);
+                }
+            }
+        }
+
+        hit_zero_strong
+    }
+
+    fn dup_close_weak_asap_client_end(&mut self) -> Result<zx::EventPair, zx::Status> {
+        if self.close_weak_asap.is_none() {
+            let (client_end, server_end) = zx::EventPair::create();
+            // If the last strong VMO has already been deleted, close `server_end` immediately so
+            // `client_end` already observes `ZX_EVENTPAIR_PEER_CLOSED`.
+            let server_end = self.strong_parent_vmo.is_some().then_some(server_end);
+            self.close_weak_asap = Some(CloseWeakAsap { client_end, server_end });
+        }
+        let cwa = self.close_weak_asap.as_ref().expect("close_weak_asap created");
+        cwa.client_end.duplicate_handle(zx::Rights::SAME_RIGHTS)
+    }
+}
+
+// TODO(https://fxbug.dev/587282662): `maybe_allocate()` should sweep all related incoming channels for
+// `ZX_CHANNEL_PEER_CLOSED` and not attempt allocation until all channel closes that were pending
+// at the time have been processed. Ignoring new channel closes is fine/good.
+/// Coordinates a logical set of shared buffers across a tree of tokens, token groups, and buffer
+/// collections, from initial constraint aggregation through VMO allocation and asynchronous
+/// zero-children reclamation.
+pub struct LogicalBufferCollection {
+    host: Rc<RefCell<dyn SysmemHost>>,
+    /// Non-owning weak self-reference populated immediately after `Rc::new(RefCell::new(...))`
+    /// so internal helpers (`create_weak_vmo`, `set_debug_timeout_log_deadline`, etc.) can spawn
+    /// tasks without taking `&Rc<RefCell<Self>>` through `&mut self` trait methods.
+    self_weak: Weak<RefCell<Self>>,
+
+    buffer_collection_id: u64,
+    create_time_monotonic: zx::MonotonicInstant,
+
+    tree: NodeTree,
+
+    is_allocate_attempted: bool,
+    /// Iff `true`, initial allocation has been attempted and has either succeeded or failed. Both
+    /// `maybe_allocation_error` and `allocation_result_info` are meaningful iff this is `true`.
+    has_allocation_result: bool,
+    maybe_allocation_error: Option<fsysmem2::Error>,
+    /// Shared `BufferCollectionInfo` holding strong VMO handles for strong `CollectionNode`s.
+    /// Cleared on `on_root_failed()`; its individual VMO handles are cleared when
+    /// `strong_node_count` hits `0`.
+    allocation_result_info: Option<Rc<RefCell<fsysmem2::BufferCollectionInfo>>>,
+    /// Pre-population copy (no VMO handles) retained for late logical allocation comparisons
+    /// (`AttachToken`), `GetVmoInfo` weak VMO creation after `fail_down_from`, and `LogSummary`.
+    buffer_collection_info_before_population: Option<fsysmem2::BufferCollectionInfo>,
+
+    /// Non-owning weak reference to the chosen `MemoryAllocator` so unregistering an external heap
+    /// can drop the allocator and fire its destroy callback.
+    memory_allocator: Option<Weak<RefCell<dyn MemoryAllocator>>>,
+
+    name: Option<CollectionName>,
+
+    /// Active buffers indexed by `buffer_index`. Each entry is removed once its `parent_vmo` sees
+    /// `ZX_VMO_ZERO_CHILDREN`.
+    buffers: BTreeMap<u32, LogicalBuffer>,
+    strong_parent_vmo_count: u32,
+
+    /// Buffer-level `AttachLifetimeTracking` eventpair server ends keyed by `buffers_remaining`.
+    /// Multiple eventpairs may share the same `buffers_remaining` threshold.
+    lifetime_tracking: BTreeMap<u32, Vec<zx::EventPair>>,
+
+    inspect_node: inspect::Node,
+    name_property: Option<inspect::StringProperty>,
+    vmo_count_property: Option<inspect::UintProperty>,
+    /// Inspect properties & child nodes kept alive for the lifetime of the collection.
+    vmo_properties_uint: Vec<inspect::UintProperty>,
+    vmo_properties_string: Vec<inspect::StringProperty>,
+    parent_vmo_inspect_nodes: Vec<inspect::Node>,
+    constraints_at_allocation: Vec<ConstraintInfoSnapshot>,
+
+    /// Slow-allocation diagnostic timer (default 5s, then +30s). Holds only a `Weak` self-ref so
+    /// it never keeps the collection alive.
+    creation_timer: Option<fasync::Task<()>>,
+    creation_timer_run_count: u32,
+
+    is_verbose_logging: bool,
+    /// Becomes `true` before initial allocation if waiting on secure allocators was necessary at
+    /// least once, and intentionally stays `true` even after secure allocators become ready so
+    /// resuming allocation does not create duplicate Inspect `collection-at-allocation-*` nodes.
+    waiting_for_secure_allocators_ready: bool,
+
+    /// Scratch flag for group child combination iteration.
+    done_with_group_child_selection: bool,
+
+    /// Currently-attributed participant node during constraint combination logging.
+    current_node_id: Option<NodeId>,
+
+    /// Interior-mutable log buffer active during speculative group child combination attempts.
+    log_buffer: RefCell<Option<Vec<BufferedLogEntry>>>,
+}
+
+// `Drop` mutably borrows `self.host` (`remove_logical_buffer_collection`, `remove_vmo_koid`) and
+// `self.memory_allocator` (`delete`, `remove_destroy_callback`). Callers must never drop the last
+// strong `Rc<RefCell<LogicalBufferCollection>>` while `Sysmem` (`self.host`) or the collection's
+// `MemoryAllocator` is borrowed.
+impl Drop for LogicalBufferCollection {
+    fn drop(&mut self) {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::~LogicalBufferCollection");
+        self.log_info("~LogicalBufferCollection");
+
+        // Cancel creation timer before member drops.
+        self.creation_timer = None;
+
+        // Synchronously cancel any remaining VMO waits and return backing VMOs to allocator.
+        self.clear_buffers();
+
+        if let Some(alloc) = self.memory_allocator.as_ref().and_then(Weak::upgrade) {
+            alloc.borrow_mut().remove_destroy_callback(self.buffer_collection_id);
+        }
+
+        self.host.borrow_mut().remove_logical_buffer_collection(self.buffer_collection_id);
+    }
+}
+
+impl LogicalBufferCollection {
+    fn common_create(
+        host: Rc<RefCell<dyn SysmemHost>>,
+        client_debug_info: Option<&ClientDebugInfo>,
+    ) -> (Rc<RefCell<Self>>, NodeId) {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::LogicalBufferCollection");
+
+        // Allocate a boot-unique `buffer_collection_id` by generating and immediately closing a
+        // cheap Zircon event and taking its kernel-assigned koid.
+        let dummy_event = zx::Event::create();
+        let buffer_collection_id =
+            dummy_event.koid().expect("koid on freshly created event must succeed").raw_koid();
+        drop(dummy_event);
+        debug_assert_ne!(buffer_collection_id, 0);
+
+        let inspect_node = host
+            .borrow()
+            .collections_node()
+            .create_child(create_unique_name("logical-collection-"));
+
+        let mut tree = NodeTree::new();
+        let root_id = tree.new_root(client_debug_info);
+
+        let lbc = Rc::new(RefCell::new(Self {
+            host: Rc::clone(&host),
+            self_weak: Weak::new(),
+            buffer_collection_id,
+            create_time_monotonic: zx::MonotonicInstant::get(),
+            tree,
+            is_allocate_attempted: false,
+            has_allocation_result: false,
+            maybe_allocation_error: None,
+            allocation_result_info: None,
+            buffer_collection_info_before_population: None,
+            memory_allocator: None,
+            name: None,
+            buffers: BTreeMap::new(),
+            strong_parent_vmo_count: 0,
+            lifetime_tracking: BTreeMap::new(),
+            inspect_node,
+            name_property: None,
+            vmo_count_property: None,
+            vmo_properties_uint: Vec::new(),
+            vmo_properties_string: Vec::new(),
+            parent_vmo_inspect_nodes: Vec::new(),
+            constraints_at_allocation: Vec::new(),
+            creation_timer: None,
+            creation_timer_run_count: 0,
+            is_verbose_logging: false,
+            waiting_for_secure_allocators_ready: false,
+            done_with_group_child_selection: false,
+            current_node_id: None,
+            log_buffer: RefCell::new(None),
+        }));
+
+        {
+            let mut borrow = lbc.borrow_mut();
+            borrow.self_weak = Rc::downgrade(&lbc);
+            borrow.log_info("LogicalBufferCollection::LogicalBufferCollection()");
+            borrow.log_info("LogicalBufferCollection::Create()");
+        }
+
+        host.borrow_mut().add_logical_buffer_collection(buffer_collection_id, Rc::downgrade(&lbc));
+
+        let initial_deadline = fasync::MonotonicInstant::after(CREATION_TIMER_INITIAL_DELAY);
+        lbc.borrow_mut().arm_creation_timer(initial_deadline);
+
+        (lbc, root_id)
+    }
+
+    /// Creates a new `LogicalBufferCollection` rooted at a V1 `BufferCollectionToken`.
+    #[allow(deprecated)]
+    pub fn create_v1(
+        host: Rc<RefCell<dyn SysmemHost>>,
+        token_server_end: ServerEnd<fsysmem::BufferCollectionTokenMarker>,
+        client_debug_info: Option<&ClientDebugInfo>,
+    ) -> Rc<RefCell<Self>> {
+        let (lbc, root_id) = Self::common_create(host, client_debug_info);
+        token::create_token(&lbc, root_id, TokenServerEnd::V1(token_server_end));
+        lbc
+    }
+
+    /// Creates a new `LogicalBufferCollection` rooted at a V2 `BufferCollectionToken`.
+    pub fn create_v2(
+        host: Rc<RefCell<dyn SysmemHost>>,
+        token_server_end: ServerEnd<fsysmem2::BufferCollectionTokenMarker>,
+        client_debug_info: Option<&ClientDebugInfo>,
+    ) -> Rc<RefCell<Self>> {
+        let (lbc, root_id) = Self::common_create(host, client_debug_info);
+        token::create_token(&lbc, root_id, TokenServerEnd::V2(token_server_end));
+        lbc
+    }
+
+    fn common_convert_token(
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        token_channel: &zx::Channel,
+        client_debug_info: Option<&ClientDebugInfo>,
+    ) -> Result<TokenRef, zx::Status> {
+        let koids = match get_handle_koids(token_channel.as_handle_ref(), zx::ObjectType::CHANNEL) {
+            Ok(k) => k,
+            Err(status) => {
+                Self::log_error_static(
+                    client_debug_info,
+                    &format!("Failed to get channel koids - {status}"),
+                );
+                return Err(zx::Status::INVALID_ARGS);
+            }
+        };
+        let token_server_koid = koids.that_end;
+
+        let Some(token_ref) =
+            host.borrow_mut().find_token_by_server_channel_koid(token_server_koid)
+        else {
+            // Most likely scenario: `Sync()` was not called on the `BufferCollectionToken` (or
+            // `BufferCollection`) before sending the token to another process.
+            Self::log_error_static(
+                client_debug_info,
+                &format!(
+                    "BindSharedCollection could not find token from server channel koid {}; \
+                     perhaps BufferCollectionToken.Sync() was not called",
+                    token_server_koid.raw_koid()
+                ),
+            );
+            return Err(zx::Status::NOT_FOUND);
+        };
+
+        Ok(token_ref)
+    }
+
+    /// Exchanges the client end of a `BufferCollectionToken` for a `BufferCollection` server end.
+    ///
+    /// Closes `token_channel` after queueing `collection_server_end` on the `TokenNode` so that
+    /// all messages previously pipelined on the token channel are processed before transmuting the
+    /// node into a `CollectionNode`.
+    pub fn bind_shared_collection(
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        token_channel: zx::Channel,
+        collection_server_end: CollectionServerEnd,
+        client_debug_info: Option<&ClientDebugInfo>,
+    ) {
+        let Ok(token_ref) = Self::common_convert_token(host, &token_channel, client_debug_info)
+        else {
+            // `token_channel` and `collection_server_end` are dropped here.
+            return;
+        };
+
+        let Some(lbc) = token_ref.collection.upgrade() else {
+            return;
+        };
+
+        {
+            let mut lbc_borrow = lbc.borrow_mut();
+            if let Some(token_node) = lbc_borrow
+                .tree
+                .get_mut(token_ref.node_id)
+                .and_then(|p| p.node_state_mut().as_token_mut())
+            {
+                if token_node.set_buffer_collection_request(collection_server_end) {
+                    if let Some(info) = client_debug_info {
+                        token_node.queue_allocator_client_debug_info(info.clone());
+                    }
+                }
+            }
+        }
+
+        // Dropping `token_channel` closes the client end of the token. The token's FIDL stream
+        // drains all previously-queued messages before observing EOF and transmuting into a
+        // `CollectionNode`.
+        drop(token_channel);
+    }
+
+    /// Returns `true` if `token_server_koid` matches a live token, else `false`.
+    pub fn validate_buffer_collection_token(
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        token_server_koid: zx::Koid,
+    ) -> bool {
+        host.borrow_mut().find_token_by_server_channel_koid(token_server_koid).is_some()
+    }
+
+    /// Force-fails this collection from the root down.
+    pub fn fail(owner: &Rc<RefCell<Self>>) {
+        let root = owner.borrow().tree.root();
+        if let Some(root_id) = root {
+            Self::log_and_fail_root_node(
+                owner,
+                fsysmem2::Error::Unspecified,
+                "force-failing LogicalBufferCollection",
+            );
+            let _ = root_id;
+        }
+    }
+
+    pub fn create_time_monotonic(&self) -> zx::MonotonicInstant {
+        self.create_time_monotonic
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_ref().map(|n| n.name.as_str())
+    }
+
+    pub fn single_buffer_settings(&self) -> Option<&fsysmem2::SingleBufferSettings> {
+        self.buffer_collection_info_before_population.as_ref()?.settings.as_ref()
+    }
+
+    pub fn allocation_result(&self) -> AllocationResult {
+        debug_assert!(self.has_allocation_result);
+        match (self.maybe_allocation_error, &self.allocation_result_info) {
+            (Some(err), None) => AllocationResult::Err(err),
+            (None, Some(info)) => AllocationResult::Ok(Rc::clone(info)),
+            _ => unreachable!(
+                "has_allocation_result requires exactly one of maybe_allocation_error or \
+                 allocation_result_info"
+            ),
+        }
+    }
+
+    /// Checks whether `constraints` is compatible with this collection's already-allocated
+    /// `SingleBufferSettings` (used by `Allocator.GetVmoInfo` / tests).
+    pub fn check_constraints_against_existing_settings(
+        &mut self,
+        constraints: &fsysmem2::BufferCollectionConstraints,
+    ) -> bool {
+        let Some(settings) = self.single_buffer_settings().cloned() else {
+            return false;
+        };
+        // Temporary porting note: matches pre-port C++ `CheckConstraintsAgainstExistingSettings`,
+        // which delegated directly to `AugmentConstraintsList` / `CombineConstraints` without
+        // pre-checking `is_secure_mem_ready()`.
+        let mut constraints_list = vec![ConstraintsEntry {
+            constraints: constraints.clone(),
+            must_match_settings: Some(settings),
+            node_id: None,
+        }];
+        sanitized_constraints::augment_constraints_list(self, &mut constraints_list);
+        sanitized_constraints::combine_constraints(self, constraints_list).is_some()
+    }
+
+    /// Logs a multi-line diagnostic summary of this collection and its remaining buffers (used on
+    /// pool exhaustion and periodic leak diagnostics).
+    pub fn log_summary(&self, indent: IndentTracker) {
+        log::info!("{indent}collection {:#x}:", self.buffer_collection_id);
+
+        let indent = indent.nested(1);
+        let name = self.name().unwrap_or("<none>");
+        log::info!("{indent}name: {name}");
+
+        if !self.has_allocation_result {
+            log::info!("{indent}pending allocation");
+            return;
+        }
+
+        let mut orig_count: usize = 0;
+        let mut per_buffer_mib: Option<f64> = None;
+        if let Some(bci) = &self.buffer_collection_info_before_population {
+            orig_count = bci.buffers.as_ref().map(|b| b.len()).unwrap_or(0);
+            log::info!("{indent}orig buffer count: {orig_count}");
+            if let Some(bs) = bci.settings.as_ref().and_then(|s| s.buffer_settings.as_ref()) {
+                let mib = bs.size_bytes.unwrap_or(0) as f64 / 1024.0 / 1024.0;
+                per_buffer_mib = Some(mib);
+                log::info!("{indent}per-buffer MiB: {mib}");
+                log::info!(
+                    "{indent}is_contiguous: {}",
+                    u8::from(bs.is_physically_contiguous.unwrap_or(false))
+                );
+                log::info!("{indent}is_secure: {}", u8::from(bs.is_secure.unwrap_or(false)));
+            }
+        }
+        log::info!(
+            "{indent}strong_node_count_: {} allocation_result_info_.has_value(): {}",
+            self.tree.strong_node_count(),
+            u8::from(self.allocation_result_info.is_some())
+        );
+
+        let mut present_buffers: u32 = 0;
+        {
+            let b_indent = indent.nested(1);
+            let observed_signals = |vmo: &zx::Vmo| match vmo
+                .wait_one(zx::Signals::NONE, zx::MonotonicInstant::INFINITE_PAST)
+            {
+                zx::WaitResult::Ok(s)
+                | zx::WaitResult::TimedOut(s)
+                | zx::WaitResult::Canceled(s) => s,
+                zx::WaitResult::Err(_) => zx::Signals::NONE,
+            };
+            for i in 0..orig_count {
+                let idx = i as u32;
+                match self.buffers.get(&idx) {
+                    None => {
+                        log::info!("{b_indent}[{idx}] absent");
+                    }
+                    Some(logical_buffer) => {
+                        present_buffers += 1;
+                        let parent =
+                            logical_buffer.parent_vmo.as_ref().expect("parent_vmo present");
+                        let pending = observed_signals(parent.vmo());
+                        let is_zero_children = pending.contains(zx::Signals::VMO_ZERO_CHILDREN);
+                        log::info!(
+                            "{b_indent}[{idx}] parent is_zero_children: {}",
+                            u8::from(is_zero_children)
+                        );
+
+                        let has_strong = logical_buffer.strong_parent_vmo.is_some();
+                        log::info!(
+                            "{b_indent}[{idx}] strong_parent_vmo_ present: {}",
+                            u8::from(has_strong)
+                        );
+                        if let Some(strong_parent) = &logical_buffer.strong_parent_vmo {
+                            let s_indent = b_indent.nested(1);
+                            let pending = observed_signals(strong_parent.vmo());
+                            let is_zero_children = pending.contains(zx::Signals::VMO_ZERO_CHILDREN);
+                            log::info!(
+                                "{s_indent}[{idx}] strong is_zero_children: {}",
+                                u8::from(is_zero_children)
+                            );
+                            log::info!(
+                                "{s_indent}[{idx}] strong_child_vmo koid: {}",
+                                strong_parent.child_koid().map(|k| k.raw_koid()).unwrap_or(0)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        log::info!("{indent}present_buffers: {present_buffers}");
+        if let Some(mib) = per_buffer_mib {
+            log::info!("{indent}MiB: {}", mib * f64::from(present_buffers));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Logging & speculative log buffering
+    // -------------------------------------------------------------------------
+
+    fn log_error_static(client_debug_info: Option<&ClientDebugInfo>, msg: &str) {
+        if let Some(info) = client_debug_info
+            && !info.name.is_empty()
+        {
+            log::error!("{msg} - client \"{}\" id {}", info.name, info.id);
+        } else {
+            log::error!("{msg}");
+        }
+    }
+
+    fn log_severity_to_level(&self, severity: LogSeverity) -> log::Level {
+        match severity {
+            LogSeverity::InfoOrDebug => {
+                if self.is_verbose_logging {
+                    log::Level::Info
+                } else {
+                    log::Level::Debug
+                }
+            }
+            LogSeverity::Warn => log::Level::Warn,
+            LogSeverity::Error => log::Level::Error,
+        }
+    }
+
+    fn emit_log(level: log::Level, msg: &str) {
+        match level {
+            log::Level::Error => log::error!("{msg}"),
+            log::Level::Warn => log::warn!("{msg}"),
+            log::Level::Info => log::info!("{msg}"),
+            log::Level::Debug => log::debug!("{msg}"),
+            log::Level::Trace => log::trace!("{msg}"),
+        }
+    }
+
+    fn log_buffered(&self, level: log::Level, msg: String) {
+        let mut buf_guard = self.log_buffer.borrow_mut();
+        if let Some(buf) = buf_guard.as_mut() {
+            buf.push(BufferedLogEntry { severity: level, message: msg });
+        } else {
+            Self::emit_log(level, &msg);
+        }
+    }
+
+    fn log_info(&self, msg: &str) {
+        let level = self.log_severity_to_level(LogSeverity::InfoOrDebug);
+        if !self.is_verbose_logging && !log::log_enabled!(level) {
+            return;
+        }
+        self.log_buffered(level, msg.to_string());
+    }
+
+    fn log_client(&self, severity: LogSeverity, node_id: Option<NodeId>, msg: &str) {
+        let level = self.log_severity_to_level(severity);
+        if !self.is_verbose_logging && !log::log_enabled!(level) {
+            return;
+        }
+        let collection_name = self.name().unwrap_or("Unknown");
+        let client_info = node_id.and_then(|id| self.tree.get(id)).map(|p| &p.client_debug_info);
+        let formatted = match client_info {
+            Some(info) if !info.name.is_empty() => format!(
+                "{msg} - collection \"{collection_name}\" - client \"{}\" id {}",
+                info.name, info.id
+            ),
+            _ => format!("{msg} - collection \"{collection_name}\""),
+        };
+        self.log_buffered(level, formatted);
+    }
+
+    fn log_warn(&self, msg: &str) {
+        self.log_client(LogSeverity::Warn, self.current_node_id, msg);
+    }
+
+    fn log_error(&self, msg: &str) {
+        self.log_client(LogSeverity::Error, self.current_node_id, msg);
+    }
+
+    fn log_buffer_enable(&self) {
+        let mut buf = self.log_buffer.borrow_mut();
+        debug_assert!(buf.is_none());
+        *buf = Some(Vec::new());
+    }
+
+    fn log_buffer_flush_and_disable(&self) {
+        let entries = self
+            .log_buffer
+            .borrow_mut()
+            .take()
+            .expect("log_buffer_flush_and_disable called without log_buffer_enable");
+        for entry in entries {
+            Self::emit_log(entry.severity, &entry.message);
+        }
+    }
+
+    fn log_buffer_discard_and_disable(&self) {
+        let entries = self
+            .log_buffer
+            .borrow_mut()
+            .take()
+            .expect("log_buffer_discard_and_disable called without log_buffer_enable");
+        if self.is_verbose_logging {
+            // Under verbose logging, attenuate speculative attempt logs to INFO on overall
+            // success rather than discarding them completely.
+            for entry in entries {
+                log::info!("{}", entry.message);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Root failure & creation timeout timer
+    // -------------------------------------------------------------------------
+
+    fn log_and_fail_root_node(owner: &Rc<RefCell<Self>>, error: fsysmem2::Error, msg: &str) {
+        let root_id = {
+            let lbc = owner.borrow();
+            lbc.log_buffered(log::Level::Warn, format!("[LogicalBufferCollection] {msg}"));
+            lbc.tree.root()
+        };
+        if let Some(root) = root_id {
+            node::fail_down_from(owner, root, error);
+        }
+    }
+
+    fn fail_root_node(owner: &Rc<RefCell<Self>>, error: fsysmem2::Error) {
+        let root_id = owner.borrow().tree.root();
+        if let Some(root) = root_id {
+            node::fail_down_from(owner, root, error);
+        }
+    }
+
+    fn arm_creation_timer(&mut self, deadline: fasync::MonotonicInstant) {
+        let weak_self = self.self_weak.clone();
+        let task = self.host.borrow().scope().compute_local(async move {
+            fasync::Timer::new(deadline).await;
+            if let Some(lbc) = weak_self.upgrade() {
+                lbc.borrow_mut().on_creation_timed_out();
+            }
+        });
+        self.creation_timer = Some(task);
+    }
+
+    fn on_creation_timed_out(&mut self) {
+        let Some(root_id) = self.tree.root() else {
+            return;
+        };
+
+        debug_assert!(self.creation_timer_run_count <= 1);
+        self.creation_timer_run_count += 1;
+        debug_assert!(self.creation_timer_run_count <= 2);
+
+        let name = self.name().unwrap_or("Unknown").to_string();
+        let duration_ms = (zx::MonotonicInstant::get() - self.create_time_monotonic).into_millis();
+        self.log_error(&format!(
+            "Allocation of {name} is taking a while (creation_timer_run_count_: {}, monotonic \
+             duration so far: {duration_ms} ms). Waiting for (connected) tokens: ",
+            self.creation_timer_run_count
+        ));
+
+        let token_nodes = self.tree.breadth_first_order(root_id, |nid, props| {
+            let potential = self.tree.is_potentially_included_in_initial_allocation(nid);
+            NodeFilterResult {
+                keep_node: potential && props.node_state().as_token().is_some(),
+                iterate_children: potential,
+            }
+        });
+        for nid in token_nodes {
+            let props = self.tree.get(nid).expect("node exists");
+            if !props.client_debug_info.name.is_empty() {
+                self.log_error(&format!(
+                    "Name {} id {}",
+                    props.client_debug_info.name, props.client_debug_info.id
+                ));
+            } else {
+                self.log_error("Unknown token");
+            }
+        }
+
+        self.log_error("Connected collections:");
+        let collection_nodes = self.tree.breadth_first_order(root_id, |nid, props| {
+            let potential = self.tree.is_potentially_included_in_initial_allocation(nid);
+            NodeFilterResult {
+                keep_node: potential && props.node_state().as_collection().is_some(),
+                iterate_children: potential,
+            }
+        });
+        for nid in collection_nodes {
+            let props = self.tree.get(nid).expect("node exists");
+            let state_str = if props.has_constraints() { "set" } else { "unset" };
+            if !props.client_debug_info.name.is_empty() {
+                self.log_error(&format!(
+                    "Name \"{}\" id {} (constraints {state_str})",
+                    props.client_debug_info.name, props.client_debug_info.id
+                ));
+            } else {
+                self.log_error(&format!("Name unknown (constraints {state_str})"));
+            }
+        }
+
+        self.log_error("Connected groups:");
+        let group_nodes = self.tree.breadth_first_order(root_id, |nid, props| {
+            let potential = self.tree.is_potentially_included_in_initial_allocation(nid);
+            NodeFilterResult {
+                keep_node: potential && props.node_state().as_token_group().is_some(),
+                iterate_children: potential,
+            }
+        });
+        for nid in group_nodes {
+            let props = self.tree.get(nid).expect("node exists");
+            let not_str = if props.node_state().ready_for_allocation(props.has_constraints()) {
+                ""
+            } else {
+                " NOT"
+            };
+            if !props.client_debug_info.name.is_empty() {
+                self.log_error(&format!(
+                    "Name \"{}\" id {} (children{not_str} done creating)",
+                    props.client_debug_info.name, props.client_debug_info.id
+                ));
+            } else {
+                self.log_error(&format!("Name unknown (children{not_str} done creating)"));
+            }
+        }
+
+        if self.creation_timer_run_count >= 2 {
+            // Stop complaining after two warnings (~5s and ~35s by default).
+            self.creation_timer = None;
+            return;
+        }
+
+        // Schedule one final reminder 30s later if allocation still hasn't completed.
+        self.arm_creation_timer(fasync::MonotonicInstant::after(CREATION_TIMER_SECOND_DELAY));
+    }
+
+    // -------------------------------------------------------------------------
+    // Lifetime tracking & Inspect helpers
+    // -------------------------------------------------------------------------
+
+    fn sweep_lifetime_tracking(&mut self) {
+        let remaining_buffers = self.buffers.len() as u32;
+        while let Some((&threshold, _)) = self.lifetime_tracking.last_key_value() {
+            if threshold < remaining_buffers {
+                return;
+            }
+            debug_assert!(threshold >= remaining_buffers);
+            // Dropping the server ends signals `ZX_EVENTPAIR_PEER_CLOSED` to clients.
+            self.lifetime_tracking.pop_last();
+        }
+    }
+
+    fn create_parent_vmo_inspect(&mut self, parent_vmo_koid: zx::Koid) {
+        let koid_raw = parent_vmo_koid.raw_koid();
+        let node = self.inspect_node.create_child(format!("parent_vmo-{koid_raw}"));
+        node.record_uint("koid", koid_raw);
+        self.parent_vmo_inspect_nodes.push(node);
+    }
+
+    fn initialize_constraint_snapshots(&mut self, constraints_list: &[ConstraintsEntry]) {
+        // Temporary porting note: matches pre-port C++ `InitializeConstraintSnapshots`, which
+        // asserted `!constraints_list.empty()`.
+        debug_assert!(!constraints_list.is_empty());
+        self.constraints_at_allocation.clear();
+        for entry in constraints_list {
+            let node =
+                self.inspect_node.create_child(create_unique_name("collection-at-allocation-"));
+            if let Some(v) = entry.constraints.min_buffer_count_for_camping {
+                node.record_uint("min_buffer_count_for_camping", u64::from(v));
+            }
+            if let Some(v) = entry.constraints.min_buffer_count_for_shared_slack {
+                node.record_uint("min_buffer_count_for_shared_slack", u64::from(v));
+            }
+            if let Some(v) = entry.constraints.min_buffer_count_for_dedicated_slack {
+                node.record_uint("min_buffer_count_for_dedicated_slack", u64::from(v));
+            }
+            if let Some(v) = entry.constraints.min_buffer_count {
+                node.record_uint("min_buffer_count", u64::from(v));
+            }
+            let debug_info =
+                entry.node_id.and_then(|nid| self.tree.get(nid)).map(|p| &p.client_debug_info);
+            node.record_uint("debug_id", debug_info.map_or(0, |d| d.id));
+            node.record_string("debug_name", debug_info.map_or("", |d| d.name.as_str()));
+            self.constraints_at_allocation.push(ConstraintInfoSnapshot { _inspect_node: node });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tree filtering & group child selection
+    // -------------------------------------------------------------------------
+
+    /// Returns the root and any sub-trees created via `SetDispensable()` or `AttachToken()`.
+    fn failure_domain_subtrees(&self) -> Vec<NodeId> {
+        let Some(root_id) = self.tree.root() else {
+            return Vec::new();
+        };
+        self.tree.breadth_first_order(root_id, |_nid, props| {
+            let keep = props.parent().is_none()
+                || props.error_propagation_mode != ErrorPropagationMode::Propagate;
+            NodeFilterResult { keep_node: keep, iterate_children: true }
+        })
+    }
+
+    /// Returns pruned sub-trees eligible for logical allocation: nodes that are not yet logically
+    /// allocated and do not have a non-logically-allocated direct parent.
+    ///
+    /// Each returned root-most node is either the tree root or an
+    /// `ErrorPropagationMode::DoNotPropagate` node. Returned sub-trees are not necessarily ready
+    /// (all constraints received) or satisfiable yet.
+    fn pruned_subtrees_eligible_for_logical_allocation(&self) -> Vec<NodeId> {
+        let Some(root_id) = self.tree.root() else {
+            return Vec::new();
+        };
+        self.tree.breadth_first_order(root_id, |_nid, props| {
+            if props.buffers_logically_allocated() {
+                return NodeFilterResult { keep_node: false, iterate_children: true };
+            }
+            if let Some(parent_id) = props.parent() {
+                let parent = self.tree.get(parent_id).expect("parent exists");
+                if !parent.buffers_logically_allocated() {
+                    return NodeFilterResult { keep_node: false, iterate_children: false };
+                }
+                debug_assert_eq!(
+                    props.error_propagation_mode,
+                    ErrorPropagationMode::DoNotPropagate
+                );
+            }
+            NodeFilterResult { keep_node: true, iterate_children: false }
+        })
+    }
+
+    /// Per-node filter for walking a pruned subtree rooted at `subtree_id`.
+    ///
+    /// Relies on the caller iterating parents before children and stopping descent whenever this
+    /// returns `false`, which guarantees no `DoNotPropagate` or unselected group child lies on the
+    /// path between `subtree_id` and any accepted `nid`.
+    fn pruned_subtree_filter_step(&self, subtree_id: NodeId, nid: NodeId) -> bool {
+        if nid == subtree_id {
+            return true;
+        }
+        let props = self.tree.get(nid).expect("node exists");
+        if props.error_propagation_mode == ErrorPropagationMode::DoNotPropagate {
+            return false;
+        }
+        if let Some(parent_id) = props.parent() {
+            let parent = self.tree.get(parent_id).expect("parent exists");
+            if let Some(which) = parent.which_child()
+                && parent.child(which) != nid
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns the nodes of the logical-allocation granule rooted at `subtree_id` (pruned of any
+    /// `ErrorPropagationMode::DoNotPropagate` descendant and any unselected group child).
+    ///
+    /// `subtree_id` is either the collection root or a `DoNotPropagate` node created via
+    /// `AttachToken()`. Pruning is identical for both so that the locally-observable logical
+    /// allocation granularity is the same for participants in either case.
+    fn nodes_of_pruned_subtree_eligible_for_logical_allocation(
+        &self,
+        subtree_id: NodeId,
+    ) -> Vec<NodeId> {
+        let subtree = self.tree.get(subtree_id).expect("subtree exists");
+        debug_assert!(!subtree.buffers_logically_allocated());
+        debug_assert!(
+            self.tree.root() == Some(subtree_id)
+                || subtree
+                    .parent()
+                    .and_then(|pid| self.tree.get(pid))
+                    .is_some_and(|p| p.buffers_logically_allocated())
+        );
+        self.tree.breadth_first_order(subtree_id, |nid, _| {
+            let in_pruned = self.pruned_subtree_filter_step(subtree_id, nid);
+            NodeFilterResult { keep_node: in_pruned, iterate_children: in_pruned }
+        })
+    }
+
+    fn prioritized_groups_of_pruned_subtree_eligible_for_logical_allocation(
+        &self,
+        subtree_id: NodeId,
+    ) -> Vec<NodeId> {
+        let subtree = self.tree.get(subtree_id).expect("subtree exists");
+        debug_assert!(!subtree.buffers_logically_allocated());
+        self.tree.depth_first_pre_order(subtree_id, |nid, props| {
+            if nid != subtree_id
+                && props.error_propagation_mode == ErrorPropagationMode::DoNotPropagate
+            {
+                // Groups cannot have `DoNotPropagate`, so neither this node nor any descendant is
+                // in the pruned subtree.
+                debug_assert!(props.node_state().as_token_group().is_none());
+                return NodeFilterResult { keep_node: false, iterate_children: false };
+            }
+            NodeFilterResult { keep_node: props.is_token_group(), iterate_children: true }
+        })
+    }
+
+    fn reset_group_child_selection(&mut self, groups_by_priority: &[NodeId]) {
+        // Intentionally set `false` in both `reset_group_child_selection` and
+        // `init_group_child_selection` because both put child selections into a non-"done" state.
+        self.done_with_group_child_selection = false;
+        for &gid in groups_by_priority {
+            if let Some(group) = self.tree.get_mut(gid) {
+                group.reset_which_child();
+            }
+        }
+    }
+
+    fn init_group_child_selection(&mut self, groups_by_priority: &[NodeId]) {
+        // Intentionally set `false` in both `reset_group_child_selection` and
+        // `init_group_child_selection` because both put child selections into a non-"done" state.
+        self.done_with_group_child_selection = false;
+        for &gid in groups_by_priority {
+            self.tree.get_mut(gid).expect("group exists").set_which_child(0);
+        }
+    }
+
+    fn next_group_child_selection(&mut self, groups_by_priority: &[NodeId]) {
+        debug_assert!(groups_by_priority.is_empty() || self.tree.is_visible(groups_by_priority[0]));
+        if groups_by_priority.is_empty() {
+            self.done_with_group_child_selection = true;
+            return;
+        }
+        for &gid in groups_by_priority.iter().rev() {
+            if !self.tree.is_visible(gid) {
+                // Another group precedes `gid` in `groups_by_priority` (since
+                // `groups_by_priority[0]` is always visible), so skipping `gid` cannot miss
+                // combination exhaustion-that is handled when the carry reaches group 0.
+                continue;
+            }
+            let props = self.tree.get_mut(gid).expect("group exists");
+            let which = props.which_child().expect("which_child must be set");
+            let child_count = props.child_count();
+            debug_assert!(which < child_count);
+            if which == child_count - 1 {
+                // Carry to a higher-priority group.
+                props.set_which_child(0);
+                continue;
+            }
+            props.set_which_child(which + 1);
+            return;
+        }
+        // Carried off the top: exhausted all child combinations.
+        self.done_with_group_child_selection = true;
+    }
+
+    fn log_pruned_subtree(&self, subtree_id: NodeId) {
+        debug_assert!(self.is_verbose_logging);
+        self.log_info(&format!("collection name: {}", self.name().unwrap_or("<nullopt>")));
+        let _ = self.tree.depth_first_pre_order(subtree_id, |nid, props| {
+            let in_pruned = self.pruned_subtree_filter_step(subtree_id, nid);
+            if in_pruned {
+                let mut depth: usize = 0;
+                let mut cur = nid;
+                while cur != subtree_id {
+                    depth += 1;
+                    cur = self.tree.get(cur).expect("node exists").parent().expect("parent exists");
+                }
+                let logical_type = if props.is_token() {
+                    "token"
+                } else if props.is_token_group() {
+                    "group"
+                } else if props.is_collection() {
+                    "collection"
+                } else {
+                    "?"
+                };
+                let version_str = match props.connection_version() {
+                    ConnectionVersion::NoConnection => "<none>",
+                    ConnectionVersion::Version1 => "v1",
+                    ConnectionVersion::Version2 => "v2",
+                };
+                let indent = IndentTracker::new(depth);
+                self.log_info(&format!(
+                    "{indent}NodeProperties: {nid:?} ({};{version_str};{logical_type}) \
+                     has_constraints: {} ready: {} weak: {} weak_ok: {} \
+                     weak_ok_for_child_nodes_also: {} weak_ok_from_parent: {} client_name: {}",
+                    props.node_type_name(),
+                    u8::from(props.has_constraints()),
+                    u8::from(props.node_state().ready_for_allocation(props.has_constraints())),
+                    u8::from(props.is_weak()),
+                    u8::from(props.is_weak_ok()),
+                    u8::from(props.is_weak_ok_for_child_nodes_also()),
+                    u8::from(props.is_weak_ok_from_parent()),
+                    props.client_debug_info.name
+                ));
+            }
+            NodeFilterResult { keep_node: false, iterate_children: in_pruned }
+        });
+    }
+
+    fn log_node_constraints(&self, nodes: &[NodeId]) {
+        debug_assert!(self.is_verbose_logging);
+        for &nid in nodes {
+            let props = self.tree.get(nid).expect("node exists");
+            self.log_info(&format!(
+                "Constraints for NodeProperties: {nid:?} ({})",
+                props.node_type_name()
+            ));
+            match props.buffer_collection_constraints() {
+                None => self.log_info(&format!(
+                    "No constraints in node: {nid:?} ({})",
+                    props.node_type_name()
+                )),
+                Some(constraints) => {
+                    sanitized_constraints::log_constraints(self, Some(nid), constraints);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Main allocation orchestration (`MaybeAllocate`, `TryAllocate`, `TryLateLogicalAllocation`)
+    // -------------------------------------------------------------------------
+
+    pub fn maybe_allocate(owner: &Rc<RefCell<Self>>) {
+        let _keep_alive = Rc::clone(owner);
+        loop {
+            // It is possible for `maybe_allocate` to run just after `on_strong_node_count_zero`
+            // spawned an async root-fail task while the last node becomes ready for allocation. In
+            // that case allocation may complete and the buffers will be reclaimed shortly after;
+            // there is no point checking `strong_node_count == 0` here because the
+            // allocation-first vs. fail-before-allocation race exists anyway due to channel
+            // message delivery order.
+            //
+            // 1. Fail any failure domains (`ErrorPropagationMode != Propagate` or root) whose
+            //    `connected_client_count` has dropped to zero (failing smaller / deeper sub-trees
+            //    first for clearer diagnostics). We blame the root of the failure domain rather
+            //    than whichever node closed last, because the failure-domain root is likely to
+            //    have a useful debug name/id.
+            //
+            //    There is no iteration order immune to nodes being removed by `fail_node`, so we
+            //    re-enumerate failure domains after every `fail_node` call.
+            loop {
+                let fail_candidate = {
+                    let lbc = owner.borrow();
+                    let failure_domains = lbc.failure_domain_subtrees();
+                    let mut found = None;
+                    for &nid in failure_domains.iter().rev() {
+                        let props = lbc.tree.get(nid).expect("failure domain node exists");
+                        if props.connected_client_count() == 0 {
+                            let is_root = lbc.tree.root() == Some(nid);
+                            if is_root {
+                                if lbc.is_allocate_attempted {
+                                    lbc.log_client(
+                                        LogSeverity::InfoOrDebug,
+                                        Some(nid),
+                                        "Zero clients remain (after allocation).",
+                                    );
+                                } else {
+                                    lbc.log_client(
+                                        LogSeverity::Error,
+                                        Some(nid),
+                                        "Zero clients remain (before allocation).",
+                                    );
+                                }
+                            } else {
+                                lbc.log_client(
+                                    LogSeverity::Error,
+                                    Some(nid),
+                                    &format!(
+                                        "Sub-tree has zero clients remaining - \
+                                         failure_propagation_mode(): {} is_allocate_attempted_: {}",
+                                        props.error_propagation_mode as u32,
+                                        u8::from(lbc.is_allocate_attempted)
+                                    ),
+                                );
+                            }
+                            found = Some((nid, is_root));
+                            break;
+                        }
+                    }
+                    found
+                };
+
+                match fail_candidate {
+                    Some((nid, is_root)) => {
+                        node::fail_node(owner, nid, fsysmem2::Error::Unspecified);
+                        if is_root {
+                            return;
+                        }
+                        // Re-enumerate failure domains after mutating the tree.
+                    }
+                    None => break,
+                }
+            }
+
+            let eligible_subtrees = {
+                let lbc = owner.borrow();
+                if lbc.tree.root().is_none() {
+                    lbc.log_info(
+                        "Root node was failed due to sub-tree having zero clients remaining. (1)",
+                    );
+                    return;
+                }
+                lbc.pruned_subtrees_eligible_for_logical_allocation()
+            };
+
+            if eligible_subtrees.is_empty() {
+                return;
+            }
+
+            let mut did_something = false;
+            for eligible_subtree in eligible_subtrees {
+                {
+                    let lbc = owner.borrow();
+                    if lbc.tree.root().is_none() {
+                        lbc.log_error(
+                            "Root node was failed due to sub-tree having zero clients remaining. (2)",
+                        );
+                        return;
+                    }
+                    if !lbc.tree.contains(eligible_subtree) {
+                        continue;
+                    }
+                }
+                if Self::process_eligible_subtree(owner, eligible_subtree) {
+                    did_something = true;
+                }
+            }
+
+            if !did_something {
+                return;
+            }
+        }
+    }
+
+    /// Processes a single pruned subtree eligible for initial or late logical allocation,
+    /// managing speculative log buffering across group child selection attempts.
+    ///
+    /// Returns `true` if `maybe_allocate` should re-run its outer loop (i.e. allocation completed
+    /// or failed rather than being not-ready / `Error::Pending`).
+    fn process_eligible_subtree(owner: &Rc<RefCell<Self>>, eligible_subtree: NodeId) -> bool {
+        let mut maybe_subtree_error: Option<fsysmem2::Error> =
+            Some(fsysmem2::Error::ConstraintsIntersectionEmpty);
+
+        // Buffer speculative logs until the end of this subtree attempt, discarding (or
+        // attenuating to INFO under `SetVerboseLogging`) if a later group child combination
+        // succeeds. This primarily prevents log spam in common fallback scenarios such as trying
+        // display+GPU constraints first and falling back to GPU-only.
+        owner.borrow().log_buffer_enable();
+
+        let did_something =
+            Self::process_eligible_subtree_inner(owner, eligible_subtree, &mut maybe_subtree_error);
+
+        if maybe_subtree_error.is_some() {
+            owner.borrow().log_buffer_flush_and_disable();
+        } else {
+            owner.borrow().log_buffer_discard_and_disable();
+        }
+
+        did_something
+    }
+
+    fn process_eligible_subtree_inner(
+        owner: &Rc<RefCell<Self>>,
+        eligible_subtree: NodeId,
+        maybe_subtree_error: &mut Option<fsysmem2::Error>,
+    ) -> bool {
+        let (groups_by_priority, all_subtree_nodes, was_allocate_attempted) = {
+            let mut lbc = owner.borrow_mut();
+            let groups = lbc.prioritized_groups_of_pruned_subtree_eligible_for_logical_allocation(
+                eligible_subtree,
+            );
+            lbc.reset_group_child_selection(&groups);
+            let all_nodes =
+                lbc.nodes_of_pruned_subtree_eligible_for_logical_allocation(eligible_subtree);
+            if lbc.is_verbose_logging {
+                lbc.log_info("pruned subtree (including all group children):");
+                lbc.log_pruned_subtree(eligible_subtree);
+            }
+            debug_assert_eq!(all_nodes.first().copied(), Some(eligible_subtree));
+
+            let all_ready = all_nodes.iter().all(|&nid| {
+                let p = lbc.tree.get(nid).expect("node exists");
+                p.node_state().ready_for_allocation(p.has_constraints())
+            });
+            if !all_ready {
+                return false;
+            }
+
+            if lbc.is_verbose_logging {
+                lbc.log_info("pruned subtree - node constraints:");
+                lbc.log_node_constraints(&all_nodes);
+                lbc.log_info("pruned subtree (including all group children):");
+                lbc.log_pruned_subtree(eligible_subtree);
+            }
+
+            debug_assert_eq!(!lbc.is_allocate_attempted, lbc.tree.root() == Some(eligible_subtree));
+
+            let was_attempted = lbc.is_allocate_attempted;
+            lbc.init_group_child_selection(&groups);
+            (groups, all_nodes, was_attempted)
+        };
+
+        let mut combination_ordinal: u32 = 0;
+        let mut done_with_subtree = false;
+        while !done_with_subtree && !owner.borrow().done_with_group_child_selection {
+            if combination_ordinal == MAX_GROUP_CHILD_COMBINATIONS {
+                owner.borrow().log_info(
+                    "hit kMaxGroupChildCombinations before successful constraint aggregation",
+                );
+                *maybe_subtree_error = Some(fsysmem2::Error::TooManyGroupChildCombinations);
+                break;
+            }
+
+            let nodes = {
+                let lbc = owner.borrow();
+                let nodes =
+                    lbc.nodes_of_pruned_subtree_eligible_for_logical_allocation(eligible_subtree);
+                debug_assert_eq!(nodes.first().copied(), Some(eligible_subtree));
+                if lbc.is_verbose_logging {
+                    lbc.log_info("pruned subtree (including only selected group children):");
+                    lbc.log_pruned_subtree(eligible_subtree);
+                }
+                nodes
+            };
+
+            if owner.borrow().is_allocate_attempted {
+                let late_res = owner.borrow_mut().try_late_logical_allocation(&nodes);
+                match late_res {
+                    Err(fsysmem2::Error::ConstraintsIntersectionEmpty) => {
+                        debug_assert_eq!(
+                            *maybe_subtree_error,
+                            Some(fsysmem2::Error::ConstraintsIntersectionEmpty)
+                        );
+                    }
+                    Err(other) => {
+                        *maybe_subtree_error = Some(other);
+                        done_with_subtree = true;
+                    }
+                    Ok(()) => {
+                        *maybe_subtree_error = None;
+                        done_with_subtree = true;
+                        Self::set_succeeded_late_logical_allocation_result(
+                            owner,
+                            &nodes,
+                            &all_subtree_nodes,
+                        );
+                    }
+                }
+            } else {
+                let alloc_res = Self::try_allocate(owner, &nodes);
+                match alloc_res {
+                    Err(fsysmem2::Error::ConstraintsIntersectionEmpty) => {
+                        debug_assert_eq!(
+                            *maybe_subtree_error,
+                            Some(fsysmem2::Error::ConstraintsIntersectionEmpty)
+                        );
+                    }
+                    Err(fsysmem2::Error::Pending) => {
+                        *maybe_subtree_error = Some(fsysmem2::Error::Pending);
+                        done_with_subtree = true;
+                    }
+                    Err(other) => {
+                        *maybe_subtree_error = Some(other);
+                        done_with_subtree = true;
+                    }
+                    Ok(info) => {
+                        *maybe_subtree_error = None;
+                        done_with_subtree = true;
+                        owner.borrow_mut().is_allocate_attempted = true;
+                        Self::set_allocation_result(owner, &nodes, info, &all_subtree_nodes);
+                    }
+                }
+            }
+
+            combination_ordinal += 1;
+            if !done_with_subtree {
+                owner.borrow_mut().next_group_child_selection(&groups_by_priority);
+            }
+        }
+        owner.borrow_mut().reset_group_child_selection(&groups_by_priority);
+
+        let did_something = *maybe_subtree_error != Some(fsysmem2::Error::Pending);
+        if let Some(err) = *maybe_subtree_error {
+            if err == fsysmem2::Error::Pending {
+                return did_something;
+            }
+            if was_allocate_attempted {
+                Self::set_failed_late_logical_allocation_result(owner, all_subtree_nodes[0], err);
+            } else {
+                owner.borrow().log_info("fail the initial allocation from root_ down");
+                Self::set_failed_allocation_result(owner, err);
+            }
+        }
+
+        did_something
+    }
+
+    fn try_allocate(
+        owner: &Rc<RefCell<Self>>,
+        nodes: &[NodeId],
+    ) -> Result<fsysmem2::BufferCollectionInfo, fsysmem2::Error> {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::TryAllocate");
+
+        let mut lbc = owner.borrow_mut();
+        let root_id = lbc.tree.root().expect("root exists");
+        debug_assert_ne!(lbc.tree.get(root_id).unwrap().connected_client_count(), 0);
+        debug_assert!(!lbc.tree.get(root_id).unwrap().buffers_logically_allocated());
+        debug_assert!(!nodes.is_empty());
+        debug_assert_eq!(nodes[0], root_id);
+
+        // Clone constraints so the originals remain available for future `AttachToken()` late
+        // logical allocations.
+        let mut constraints_list = Vec::new();
+        for &nid in nodes {
+            let props = lbc.tree.get(nid).expect("node exists");
+            debug_assert!(props.node_state().ready_for_allocation(props.has_constraints()));
+            if let Some(constraints) = props.buffer_collection_constraints() {
+                constraints_list.push(ConstraintsEntry {
+                    constraints: constraints.clone(),
+                    must_match_settings: props.must_match_settings().cloned(),
+                    node_id: Some(nid),
+                });
+            }
+        }
+
+        if !lbc.waiting_for_secure_allocators_ready {
+            lbc.initialize_constraint_snapshots(&constraints_list);
+        }
+
+        let is_secure_required = constraints_list.iter().any(|e| {
+            sanitized_constraints::is_secure_required(&e.constraints)
+                || e.must_match_settings
+                    .as_ref()
+                    .and_then(|s| s.buffer_settings.as_ref())
+                    .and_then(|bs| bs.is_secure)
+                    .unwrap_or(false)
+        });
+        if is_secure_required {
+            let (is_ready, was_ready) = {
+                let h = lbc.host.borrow();
+                (h.is_secure_mem_ready(), h.was_secure_mem_ready())
+            };
+            if !is_ready {
+                if !was_ready {
+                    lbc.log_info("secure_required && !is_secure_mem_ready");
+                    lbc.waiting_for_secure_allocators_ready = true;
+                    return Err(fsysmem2::Error::Pending);
+                } else {
+                    // In normal operation this won't happen, but if the `SecureMem` driver has
+                    // cleanly disconnected from sysmem (`was_secure_mem_ready == true`), we do not
+                    // expect securemem to become ready again any time soon (if ever), so fail now
+                    // rather than returning `Pending` and waiting forever.
+                    lbc.log_error(
+                        "secure_required && !is_secure_mem_ready && was_secure_mem_ready",
+                    );
+                    return Err(fsysmem2::Error::Unspecified);
+                }
+            }
+        }
+
+        sanitized_constraints::augment_constraints_list(&*lbc, &mut constraints_list);
+
+        // Notes on memory pressure:
+        //
+        // Clients can use `fuchsia.sysmem2.BufferCollection.AttachLifetimeTracking` to wait for
+        // old/failed collections' VMOs to finish deleting before allocating a replacement.
+        //
+        // `try_allocate` intentionally does NOT return `Error::Pending` to wait asynchronously for
+        // previously failed collections to finish deleting their VMOs: client threads commonly
+        // call `WaitForAllBuffersAllocated` synchronously, which can prevent that thread from
+        // closing an old VMO handle until the new allocation succeeds, risking deadlock unless a
+        // short deadline were used. With `AttachLifetimeTracking`, the caller explicitly opts in
+        // and manages its own deadlock avoidance / deadline.
+        //
+        // We also do not fail new allocations based on `fuchsia.memorypressure/Level` (WARNING or
+        // CRITICAL), since Fuchsia's memory pressure strategy uses pressure signals to reclaim old
+        // allocations ASAP rather than failing new ones.
+        //
+        // Note that even physically-contiguous or protected pools can still OOM independently of
+        // draining failed collections, because unused contiguous pages can be loaned to Zircon via
+        // VMO range decommit and re-commit is not guaranteed to succeed.
+
+        debug_assert_ne!(lbc.tree.get(root_id).unwrap().connected_client_count(), 0);
+        let Some(combined_constraints) =
+            sanitized_constraints::combine_constraints(&mut *lbc, constraints_list)
+        else {
+            lbc.log_info("CombineConstraints() failed");
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+        };
+
+        let mut buffer_collection_info =
+            match lbc.generate_unpopulated_buffer_collection_info(&combined_constraints) {
+                Ok(info) => info,
+                Err(status) => {
+                    if status != zx::Status::NOT_SUPPORTED {
+                        lbc.log_error("GenerateUnpopulatedBufferCollectionInfo() failed");
+                    }
+                    // Returning `ConstraintsIntersectionEmpty` permits any enclosing
+                    // `BufferCollectionTokenGroup` to try its next child.
+                    return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+                }
+            };
+
+        // Above here, a `BufferCollectionTokenGroup` will try its next child. Below here, any
+        // failure fails the overall allocation.
+        debug_assert!(lbc.buffer_collection_info_before_population.is_none());
+        let before_pop = match sysmem_version::v2_clone_buffer_collection_info(
+            &buffer_collection_info,
+            zx::Rights::empty(),
+        ) {
+            Ok(cloned) => cloned,
+            Err(status) => {
+                lbc.log_error(&format!("V2CloneBufferCollectionInfo() failed: {status}"));
+                return Err(fsysmem2::Error::Unspecified);
+            }
+        };
+        lbc.buffer_collection_info_before_population = Some(before_pop);
+
+        let result = lbc.allocate(owner, &combined_constraints, &mut buffer_collection_info)?;
+
+        if lbc.is_verbose_logging {
+            let indent = IndentTracker::new(0);
+            lbc.log_info(&format!("{indent}BufferCollectionInfo:"));
+            sanitized_constraints::log_buffer_collection_info(&*lbc, indent, &result);
+        }
+
+        Ok(result)
+    }
+
+    fn try_late_logical_allocation(&mut self, nodes: &[NodeId]) -> Result<(), fsysmem2::Error> {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::TryLateLogicalAllocation");
+
+        debug_assert!(self.is_allocate_attempted);
+        debug_assert!(
+            self.maybe_allocation_error.is_none() && self.allocation_result_info.is_some()
+        );
+        let root_id = self.tree.root().expect("root exists");
+        debug_assert_ne!(self.tree.get(root_id).unwrap().connected_client_count(), 0);
+
+        let mut constraints_list = Vec::new();
+
+        // 1. Constraints of all already-logically-allocated nodes (including OrphanedNodes).
+        let logically_allocated_nodes = self.tree.breadth_first_order(root_id, |_nid, props| {
+            let keep = props.buffers_logically_allocated();
+            NodeFilterResult { keep_node: keep, iterate_children: keep }
+        });
+        for nid in logically_allocated_nodes {
+            let props = self.tree.get(nid).expect("node exists");
+            if let Some(constraints) = props.buffer_collection_constraints() {
+                constraints_list.push(ConstraintsEntry {
+                    constraints: constraints.clone(),
+                    must_match_settings: props.must_match_settings().cloned(),
+                    node_id: Some(nid),
+                });
+            }
+        }
+
+        // 2. Constraints of nodes attempting to logically allocate now.
+        for &nid in nodes {
+            let props = self.tree.get(nid).expect("node exists");
+            debug_assert!(props.node_state().ready_for_allocation(props.has_constraints()));
+            if let Some(constraints) = props.buffer_collection_constraints() {
+                constraints_list.push(ConstraintsEntry {
+                    constraints: constraints.clone(),
+                    must_match_settings: props.must_match_settings().cloned(),
+                    node_id: Some(nid),
+                });
+            }
+        }
+
+        // 3. Synthetic constraints pinning buffer count, pixel format, heap, and coherency domain
+        //    to the already-allocated collection.
+        let existing = self
+            .buffer_collection_info_before_population
+            .as_ref()
+            .expect("buffer_collection_info_before_population present");
+        // Temporary porting note: matches pre-port C++ `TryLateLogicalAllocation`, which fed
+        // `existing_constraints` directly into `AugmentConstraintsList` without pre-checking
+        // `is_secure_mem_ready()`.
+        let existing_buffer_count =
+            u32::try_from(existing.buffers.as_ref().expect("buffers present").len())
+                .expect("buffer count fits u32");
+        let existing_constraints = sanitized_constraints::get_existing_constraints(
+            self,
+            existing.settings.as_ref().expect("settings present"),
+            Some(existing_buffer_count),
+            Some(existing_buffer_count),
+        );
+        if self.is_verbose_logging {
+            self.log_info("constraints from initial allocation:");
+            sanitized_constraints::log_constraints(self, None, &existing_constraints);
+        }
+        constraints_list.push(ConstraintsEntry {
+            constraints: existing_constraints,
+            must_match_settings: None,
+            node_id: None,
+        });
+
+        sanitized_constraints::augment_constraints_list(self, &mut constraints_list);
+
+        let Some(combined_constraints) =
+            sanitized_constraints::combine_constraints(self, constraints_list)
+        else {
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+        };
+
+        let unpopulated_bci =
+            match self.generate_unpopulated_buffer_collection_info(&combined_constraints) {
+                Ok(bci) => bci,
+                Err(status) => {
+                    if status != zx::Status::NOT_SUPPORTED {
+                        self.log_error(&format!(
+                            "GenerateUnpopulatedBufferCollectionInfo() failed -> \
+                             AttachToken() sequence failed - status: {status}"
+                        ));
+                    }
+                    return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+                }
+            };
+
+        let existing = self
+            .buffer_collection_info_before_population
+            .as_ref()
+            .expect("buffer_collection_info_before_population present");
+        if !Self::compare_buffer_collection_info(existing, &unpopulated_bci) {
+            self.log_info(
+                "buffer_collection_info_before_population_ is not the same as \
+                 unpopulated_buffer_collection_info",
+            );
+            log_diffs_buffer_collection_info(existing, &unpopulated_bci, &mut |line| {
+                self.log_warn(line);
+            });
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
+        }
+
+        Ok(())
+    }
+
+    fn compare_buffer_collection_info(
+        lhs: &fsysmem2::BufferCollectionInfo,
+        rhs: &fsysmem2::BufferCollectionInfo,
+    ) -> bool {
+        debug_assert!(
+            lhs.buffers
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .all(|b| b.vmo.is_none() && b.close_weak_asap.is_none())
+        );
+        debug_assert!(
+            rhs.buffers
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .all(|b| b.vmo.is_none() && b.close_weak_asap.is_none())
+        );
+        lhs == rhs
+    }
+
+    // -------------------------------------------------------------------------
+    // Delivering allocation results to nodes
+    // -------------------------------------------------------------------------
+
+    fn set_failed_allocation_result(owner: &Rc<RefCell<Self>>, error: fsysmem2::Error) {
+        let bfo = {
+            let mut lbc = owner.borrow_mut();
+            debug_assert!(!lbc.has_allocation_result);
+            debug_assert!(lbc.maybe_allocation_error.is_none());
+            debug_assert!(lbc.allocation_result_info.is_none());
+
+            lbc.creation_timer = None;
+            lbc.maybe_allocation_error = Some(error);
+            lbc.has_allocation_result = true;
+            if lbc.creation_timer_run_count != 0 {
+                let ms = (zx::MonotonicInstant::get() - lbc.create_time_monotonic).into_millis();
+                lbc.log_info(&format!("allocation eventually failed after {ms} ms"));
+            }
+            let root_id = lbc.tree.root().expect("root exists");
+            lbc.tree.breadth_first_all(root_id)
+        };
+        Self::send_allocation_result(owner, &bfo);
+    }
+
+    fn set_allocation_result(
+        owner: &Rc<RefCell<Self>>,
+        visible_pruned_sub_tree: &[NodeId],
+        info: fsysmem2::BufferCollectionInfo,
+        whole_pruned_sub_tree: &[NodeId],
+    ) {
+        {
+            let mut lbc = owner.borrow_mut();
+            debug_assert!(!lbc.has_allocation_result);
+            assert!(lbc.maybe_allocation_error.is_none());
+
+            lbc.creation_timer = None;
+            lbc.allocation_result_info = Some(Rc::new(RefCell::new(info)));
+            lbc.has_allocation_result = true;
+            if lbc.creation_timer_run_count != 0 {
+                let ms = (zx::MonotonicInstant::get() - lbc.create_time_monotonic).into_millis();
+                lbc.log_info(&format!("allocation eventually succeeded after {ms} ms"));
+            }
+        }
+
+        Self::send_allocation_result(owner, visible_pruned_sub_tree);
+        Self::fail_unselected_group_subtrees(owner, whole_pruned_sub_tree);
+    }
+
+    fn send_allocation_result(owner: &Rc<RefCell<Self>>, nodes: &[NodeId]) {
+        let maybe_error = {
+            let mut lbc = owner.borrow_mut();
+            debug_assert!(lbc.has_allocation_result);
+            let alloc_res = lbc.allocation_result();
+            let is_error = matches!(alloc_res, AllocationResult::Err(_));
+
+            for &nid in nodes {
+                let (already_allocated, is_token) = match lbc.tree.get(nid) {
+                    Some(p) => (
+                        p.buffers_logically_allocated(),
+                        matches!(p.node_state(), NodeState::Token(_)),
+                    ),
+                    None => continue,
+                };
+                debug_assert!(!already_allocated);
+                if is_token && is_error {
+                    // An unbound `AttachToken` may still exist when initial allocation fails;
+                    // `log_and_fail_root_node` below immediately closes its channel with the
+                    // error epitaph.
+                    lbc.tree.get_mut(nid).expect("node exists").set_buffers_logically_allocated();
+                    continue;
+                }
+                node::on_buffers_allocated(&mut *lbc, nid, alloc_res.clone());
+                debug_assert!(
+                    lbc.tree.get(nid).expect("node exists").buffers_logically_allocated()
+                );
+            }
+            lbc.maybe_allocation_error
+        };
+
+        if let Some(error) = maybe_error {
+            Self::log_and_fail_root_node(
+                owner,
+                error,
+                "LogicalBufferCollection::SendAllocationResult() done sending allocation \
+                 failure - now auto-failing self.",
+            );
+        }
+    }
+
+    fn set_failed_late_logical_allocation_result(
+        owner: &Rc<RefCell<Self>>,
+        tree_root: NodeId,
+        error: fsysmem2::Error,
+    ) {
+        {
+            let mut lbc = owner.borrow_mut();
+            let alloc_res = AllocationResult::Err(error);
+            let nodes_to_notify = lbc.tree.breadth_first_all(tree_root);
+            for nid in nodes_to_notify {
+                let (already_allocated, is_token) = match lbc.tree.get(nid) {
+                    Some(p) => (
+                        p.buffers_logically_allocated(),
+                        matches!(p.node_state(), NodeState::Token(_)),
+                    ),
+                    None => continue,
+                };
+                debug_assert!(!already_allocated);
+                if is_token {
+                    lbc.tree.get_mut(nid).expect("node exists").set_buffers_logically_allocated();
+                    continue;
+                }
+                node::on_buffers_allocated(&mut *lbc, nid, alloc_res.clone());
+                debug_assert!(
+                    lbc.tree.get(nid).expect("node exists").buffers_logically_allocated()
+                );
+            }
+        }
+        node::log_and_fail_down_from(
+            owner,
+            tree_root,
+            error,
+            &format!(
+                "AttachToken() sequence failed logical allocation - error: {}",
+                error.into_primitive()
+            ),
+        );
+    }
+
+    fn set_succeeded_late_logical_allocation_result(
+        owner: &Rc<RefCell<Self>>,
+        visible_pruned_sub_tree: &[NodeId],
+        whole_pruned_sub_tree: &[NodeId],
+    ) {
+        {
+            let mut lbc = owner.borrow_mut();
+            let alloc_res = lbc.allocation_result();
+            debug_assert!(matches!(alloc_res, AllocationResult::Ok(_)));
+            for &nid in visible_pruned_sub_tree {
+                debug_assert!(
+                    !lbc.tree.get(nid).expect("node exists").buffers_logically_allocated()
+                );
+                node::on_buffers_allocated(&mut *lbc, nid, alloc_res.clone());
+                debug_assert!(
+                    lbc.tree.get(nid).expect("node exists").buffers_logically_allocated()
+                );
+            }
+        }
+        Self::fail_unselected_group_subtrees(owner, whole_pruned_sub_tree);
+    }
+
+    fn fail_unselected_group_subtrees(owner: &Rc<RefCell<Self>>, whole_pruned_sub_tree: &[NodeId]) {
+        for &nid in whole_pruned_sub_tree.iter().rev() {
+            let should_fail = {
+                let mut lbc = owner.borrow_mut();
+                match lbc.tree.get_mut(nid) {
+                    None => false,
+                    Some(props) if props.buffers_logically_allocated() => false,
+                    Some(props) => {
+                        props.error_propagation_mode = ErrorPropagationMode::DoNotPropagate;
+                        true
+                    }
+                }
+            };
+            if should_fail {
+                // Use `ConstraintsIntersectionEmpty` so an unselected group child looks like a
+                // normal failed allocation from the client's perspective. This is preferable to a
+                // special "different group child chosen" error code, which would let clients branch
+                // on whether their token came from a group and cause inconsistent behavior.
+                node::fail_down_from(owner, nid, fsysmem2::Error::ConstraintsIntersectionEmpty);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // `BufferCollectionInfo` generation & VMO allocation
+    // -------------------------------------------------------------------------
+
+    #[allow(deprecated)]
+    fn generate_unpopulated_buffer_collection_info(
+        &self,
+        constraints: &fsysmem2::BufferCollectionConstraints,
+    ) -> Result<fsysmem2::BufferCollectionInfo, zx::Status> {
+        fuchsia_trace::duration!(
+            c"gfx",
+            c"LogicalBufferCollection:GenerateUnpopulatedBufferCollectionInfo"
+        );
+
+        let camping = constraints.min_buffer_count_for_camping.expect("camping defaulted");
+        let dedicated =
+            constraints.min_buffer_count_for_dedicated_slack.expect("dedicated_slack defaulted");
+        let shared = constraints.min_buffer_count_for_shared_slack.expect("shared_slack defaulted");
+        let Some(sum_min) = camping.checked_add(dedicated).and_then(|v| v.checked_add(shared))
+        else {
+            self.log_error(&format!(
+                "aggregate min_buffer_count overflowed - camping: {camping} \
+                 dedicated_slack: {dedicated} shared_slack: {shared}"
+            ));
+            return Err(zx::Status::NOT_SUPPORTED);
+        };
+        let min_buffer_count = sum_min.max(constraints.min_buffer_count.expect("min_buffer_count"));
+        let max_buffer_count = constraints.max_buffer_count.expect("max_buffer_count");
+        if min_buffer_count > max_buffer_count {
+            self.log_error(&format!(
+                "aggregate min_buffer_count > aggregate max_buffer_count - \
+                 min: {min_buffer_count} max: {max_buffer_count}"
+            ));
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        // Intentionally capped at V1's `MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS` (64) so V1/V2
+        // clients interoperate on shared collections.
+        if min_buffer_count > fsysmem::MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS {
+            self.log_error(&format!(
+                "aggregate min_buffer_count ({min_buffer_count}) > \
+                 MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS ({})",
+                fsysmem::MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS
+            ));
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        if min_buffer_count == 0 {
+            self.log_error("aggregate min_buffer_count == 0");
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+
+        let bmc = constraints.buffer_memory_constraints.as_ref().expect("bmc present");
+        let is_phys_contig = bmc.physically_contiguous_required.expect("phys_contig defaulted");
+        let is_secure = bmc.secure_required.expect("secure_required defaulted");
+        debug_assert!(!is_secure || sanitized_constraints::is_secure_permitted(self, bmc));
+
+        let heap = match sanitized_constraints::get_heap(self, bmc) {
+            Ok(h) => h,
+            Err(status) => {
+                self.log_error(&format!(
+                    "Can not find a heap permitted by buffer constraints, error {status}"
+                ));
+                return Err(status);
+            }
+        };
+
+        let mut min_size_bytes = u64::from(bmc.min_size_bytes.expect("min_size_bytes"));
+        let max_size_bytes = u64::from(bmc.max_size_bytes.expect("max_size_bytes"));
+
+        let mut buffer_settings = fsysmem2::BufferMemorySettings {
+            is_physically_contiguous: Some(is_phys_contig),
+            is_secure: Some(is_secure),
+            heap: Some(heap),
+            ..Default::default()
+        };
+
+        let Some(allocator_rc) = self.host.borrow().get_allocator(&buffer_settings) else {
+            self.log_error("No memory allocator for buffer settings");
+            return Err(zx::Status::NO_MEMORY);
+        };
+
+        let coherency_domain = {
+            let alloc = allocator_rc.borrow();
+            match sanitized_constraints::get_coherency_domain(constraints, &*alloc) {
+                Some(cd) => cd,
+                None => {
+                    self.log_error("No coherency domain found for buffer constraints");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+            }
+        };
+        buffer_settings.coherency_domain = Some(coherency_domain);
+
+        // Zero `image_format_constraints` is allowed (e.g., raw buffers). For now, pick which
+        // `PixelFormat` to use before determining whether its constraints imply a buffer size
+        // within `min_size_bytes..=max_size_bytes`.
+        let mut chosen_ifc: Option<fsysmem2::ImageFormatConstraints> = None;
+        let ifcs = constraints.image_format_constraints.as_deref().unwrap_or(&[]);
+        if !ifcs.is_empty() {
+            let host_borrow = self.host.borrow();
+            let cost_table = host_borrow.usage_pixel_format_cost();
+            let mut best_index: Option<usize> = None;
+            let mut found_unsupported_when_protected = false;
+            for (i, ifc) in ifcs.iter().enumerate() {
+                let pfm = sanitized_constraints::sanitized_pixel_format_and_modifier(ifc);
+                if is_secure && !image_format::is_compatible_with_protected_memory(&pfm) {
+                    found_unsupported_when_protected = true;
+                    continue;
+                }
+                match best_index {
+                    None => best_index = Some(i),
+                    Some(best) => {
+                        if sanitized_constraints::compare_image_format_constraints_by_index(
+                            cost_table,
+                            constraints,
+                            i,
+                            best,
+                        )
+                        .is_lt()
+                        {
+                            best_index = Some(i);
+                        }
+                    }
+                }
+            }
+            drop(host_borrow);
+
+            let Some(best) = best_index else {
+                debug_assert!(found_unsupported_when_protected);
+                self.log_error("No formats were compatible with protected memory.");
+                return Err(zx::Status::NOT_SUPPORTED);
+            };
+            let mut selected = ifcs[best].clone();
+            if !sanitized_constraints::has_alpha_or_x(selected.pixel_format.unwrap()) {
+                // Leave `is_alpha_present` unset in the allocation result when the format has no
+                // A/X channel.
+                selected.is_alpha_present = None;
+            }
+            chosen_ifc = Some(selected);
+        }
+
+        // Compute the minimum buffer size implied by `image_format_constraints`.
+        if let Some(ifc) = &chosen_ifc {
+            let pfm = sanitized_constraints::sanitized_pixel_format_and_modifier(ifc);
+            let min_size = ifc.min_size.expect("min_size present");
+            let max_size = ifc.max_size.expect("max_size present");
+            let size_alignment = ifc.size_alignment.expect("size_alignment present");
+            let max_w_times_h = ifc.max_width_times_height.expect("max_width_times_height present");
+            let color_spaces = ifc.color_spaces.as_deref().expect("color_spaces present");
+            debug_assert!(!color_spaces.is_empty());
+
+            let fallback_list = [fmath::SizeU { width: 0, height: 0 }];
+            let req_max_list = match ifc.required_max_size_list.as_deref() {
+                Some(list) if !list.is_empty() => list,
+                _ => &fallback_list[..],
+            };
+
+            for req_max in req_max_list {
+                let Some(width) =
+                    check_round_up_u32(min_size.width.max(req_max.width), size_alignment.width)
+                else {
+                    self.log_error("size_alignment.width caused size.width round_up overflow");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                };
+                if width > max_size.width {
+                    self.log_error("size_alignment.width caused size.width > max_size.width");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+
+                let Some(height) =
+                    check_round_up_u32(min_size.height.max(req_max.height), size_alignment.height)
+                else {
+                    self.log_error("size_alignment.height caused size.height round_up overflow");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                };
+                if height > max_size.height {
+                    self.log_error("size_alignment.height caused size.height > max_size.height");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+
+                let Ok(bytes_per_row) = image_format::minimum_row_bytes(ifc, width) else {
+                    self.log_error(&format!(
+                        "ImageFormatMinimumRowBytesChecked() failed for min_image.size.width={width} \
+                         (required_max_size.width={}, max_bytes_per_row={})",
+                        req_max.width,
+                        ifc.max_bytes_per_row.unwrap_or(0)
+                    ));
+                    return Err(zx::Status::NOT_SUPPORTED);
+                };
+                // Defense-in-depth: verify format-agnostic row-byte postconditions before sizing
+                // the VMO. Avoid assuming `bytes_per_row >= stride_bytes_per_width_pixel * width`
+                // here so future sub-byte-per-pixel block-compressed formats remain encapsulated
+                // in `image_format`.
+                assert!(bytes_per_row >= ifc.min_bytes_per_row.unwrap());
+                assert_eq!(bytes_per_row % ifc.bytes_per_row_divisor.unwrap(), 0);
+                assert!(bytes_per_row <= ifc.max_bytes_per_row.unwrap());
+
+                let Some(w_times_h) = width.checked_mul(height) else {
+                    self.log_error("min_image width*height failed");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                };
+                if u64::from(w_times_h) > max_w_times_h {
+                    self.log_error("min_image_width_times_height > max_width_times_height");
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+
+                let min_image = fimages2::ImageFormat {
+                    pixel_format: Some(pfm.pixel_format),
+                    pixel_format_modifier: Some(pfm.pixel_format_modifier),
+                    size: Some(fmath::SizeU { width, height }),
+                    bytes_per_row: Some(bytes_per_row),
+                    color_space: Some(color_spaces[0]),
+                    ..Default::default()
+                };
+                let Ok(image_min_size_bytes) = image_format::image_size(&min_image) else {
+                    self.log_error(&format!(
+                        "ImageFormatImageSizeChecked() failed for pixel_format={} modifier={:#x} \
+                         size={{{width}, {height}}} bytes_per_row={bytes_per_row}",
+                        pfm.pixel_format.into_primitive(),
+                        pfm.pixel_format_modifier.into_primitive(),
+                    ));
+                    return Err(zx::Status::NOT_SUPPORTED);
+                };
+
+                if image_min_size_bytes > min_size_bytes {
+                    if image_min_size_bytes > max_size_bytes {
+                        self.log_error("image_min_size_bytes > max_size_bytes");
+                        return Err(zx::Status::NOT_SUPPORTED);
+                    }
+                    min_size_bytes = image_min_size_bytes;
+                }
+            }
+        }
+
+        // Padding is not permitted to be the sole source of a non-zero buffer size.
+        if min_size_bytes == 0 {
+            self.log_error("min_size_bytes == 0 (without padding from pad_* fields)");
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        if min_size_bytes > MAX_SIZE_BYTES_PER_BUFFER {
+            self.log_error("min_size_bytes > kMaxSizeBytesPerBuffer");
+            return Err(zx::Status::NO_MEMORY);
+        }
+
+        // Finalize logical `size_bytes` before applying `pad_*` fields. Producers are required to
+        // ensure `image_format::image_size() <= buffer_settings.size_bytes`, and neither
+        // `image_size()` nor `size_bytes` includes trailing `pad_*` bytes-so applying `pad_*`
+        // strictly after this ensures producers don't eat into the padding with valid image data.
+        // Do not modify `buffer_settings.size_bytes` again below here.
+        let logical_size_bytes = min_size_bytes;
+        buffer_settings.size_bytes = Some(logical_size_bytes);
+
+        if let Some(ifc) = &chosen_ifc {
+            let pad_block = ifc.pad_for_block_size.expect("pad_for_block_size present");
+            // Temporary porting note: matches pre-port C++ `Allocate`, which called
+            // `PaddedSizeFromBlockSize` whenever `pad_block.width > 1 || pad_block.height > 1`.
+            let size_plus_pad_block = if pad_block.width > 1 || pad_block.height > 1 {
+                let mut complain_cb =
+                    |_loc: &std::panic::Location<'_>, _level: log::Level, message: &str| {
+                        self.log_error(message);
+                    };
+                let complain: ComplainFn<'_> = &mut complain_cb;
+                match padded_size_from_block_size(ifc, logical_size_bytes, complain) {
+                    Ok(padded) => padded,
+                    Err(()) => {
+                        self.log_error("PaddedSizeFromBlockSize failed - params:");
+                        let indent = IndentTracker::new(1);
+                        self.log_error(&format!(
+                            "{indent}pad_for_block_size: {{{}, {}}}",
+                            pad_block.width, pad_block.height
+                        ));
+                        self.log_error(&format!(
+                            "{indent}BufferMemorySettings.size_bytes: {logical_size_bytes}"
+                        ));
+                        self.log_error(&format!("{indent}image_format_constraints:"));
+                        sanitized_constraints::log_image_format_constraints(
+                            self, indent, None, ifc,
+                        );
+                        return Err(zx::Status::NOT_SUPPORTED);
+                    }
+                }
+            } else {
+                logical_size_bytes
+            };
+
+            if size_plus_pad_block > min_size_bytes {
+                if size_plus_pad_block > max_size_bytes {
+                    self.log_error(
+                        "BufferMemorySettings.size_bytes + pad_for_block_size_bytes > \
+                         BufferMemoryConstraints.max_size_bytes",
+                    );
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                min_size_bytes = size_plus_pad_block;
+            }
+
+            // The worst case for `pad_beyond_image_size_bytes` is simply adding those bytes to
+            // `buffer_settings.size_bytes` (`logical_size_bytes`), because by definition no
+            // `image_format::image_size` may exceed `buffer_settings.size_bytes`.
+            let pad_beyond =
+                u64::from(ifc.pad_beyond_image_size_bytes.expect("pad_beyond_image_size_bytes"));
+            let Some(size_plus_pad_beyond) = logical_size_bytes.checked_add(pad_beyond) else {
+                self.log_error(
+                    "BufferMemorySettings.size_bytes + pad_beyond_image_size_bytes overflowed u64",
+                );
+                return Err(zx::Status::NOT_SUPPORTED);
+            };
+            if size_plus_pad_beyond > min_size_bytes {
+                if size_plus_pad_beyond > max_size_bytes {
+                    self.log_error(
+                        "BufferMemorySettings.size_bytes + pad_beyond_image_size_bytes > \
+                         BufferMemoryConstraints.max_size_bytes",
+                    );
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                min_size_bytes = size_plus_pad_beyond;
+            }
+        }
+
+        let Some(raw_vmo_size) =
+            check_round_up_u64(min_size_bytes, u64::from(zx::system_get_page_size()))
+        else {
+            self.log_error("raw_vmo_size overflows when rounding to multiple of page_size");
+            return Err(zx::Status::NO_MEMORY);
+        };
+        buffer_settings.raw_vmo_size = Some(raw_vmo_size);
+
+        // For enforcing the collection total size cap, intentionally check unrounded
+        // `min_size_bytes` rather than page-rounded `raw_vmo_size`.
+        let total_size_bytes = min_size_bytes.checked_mul(u64::from(min_buffer_count));
+        if total_size_bytes.is_none_or(|t| t > MAX_TOTAL_SIZE_BYTES_PER_COLLECTION) {
+            self.log_error("total_size_bytes > kMaxTotalSizeBytesPerCollection or overflowed");
+            return Err(zx::Status::NO_MEMORY);
+        }
+        debug_assert!(min_size_bytes <= u64::from(u32::MAX));
+
+        let max_allocation_size = self.host.borrow().settings().max_allocation_size;
+        if logical_size_bytes > max_allocation_size {
+            self.log_error(&format!(
+                "GenerateUnpopulatedBufferCollectionInfo() failed because size \
+                 {logical_size_bytes} > max_allocation_size {max_allocation_size}"
+            ));
+            return Err(zx::Status::NO_MEMORY);
+        }
+
+        let buffers = (0..min_buffer_count)
+            .map(|_| fsysmem2::VmoBuffer { vmo_usable_start: Some(0), ..Default::default() })
+            .collect();
+
+        Ok(fsysmem2::BufferCollectionInfo {
+            buffer_collection_id: Some(self.buffer_collection_id),
+            settings: Some(fsysmem2::SingleBufferSettings {
+                buffer_settings: Some(buffer_settings),
+                image_format_constraints: chosen_ifc,
+                ..Default::default()
+            }),
+            buffers: Some(buffers),
+            ..Default::default()
+        })
+    }
+
+    /// Allocates backing VMOs for all buffers in `builder`.
+    ///
+    /// `RefCell` invariant: the caller (`try_allocate`) already holds `owner.borrow_mut()` as
+    /// `&mut self`; `owner` is passed strictly for `Rc::clone` / `Rc::downgrade` and MUST NOT be
+    /// borrowed inside `allocate`, `allocate_vmo`, or `create_logical_buffer`.
+    fn allocate(
+        &mut self,
+        owner: &Rc<RefCell<Self>>,
+        constraints: &fsysmem2::BufferCollectionConstraints,
+        builder: &mut fsysmem2::BufferCollectionInfo,
+    ) -> Result<fsysmem2::BufferCollectionInfo, fsysmem2::Error> {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection:Allocate");
+
+        let settings = builder.settings.as_ref().expect("settings present");
+        let buffers_mut = builder.buffers.as_mut().expect("buffers present");
+        let buffer_settings = settings.buffer_settings.as_ref().expect("buffer_settings present");
+
+        let Some(allocator_rc) = self.host.borrow().get_allocator(buffer_settings) else {
+            self.log_error("No memory allocator for buffer settings");
+            return Err(fsysmem2::Error::NoMemory);
+        };
+        self.memory_allocator = Some(Rc::downgrade(&allocator_rc));
+
+        // Register destroy callback so that if an external heap disconnects and its allocator is
+        // dropped, this collection fails from the root down.
+        //
+        // Ownership & `RefCell` invariant: captures `weak_owner` to avoid an `Rc` cycle between
+        // the allocator and `LogicalBufferCollection`. When invoked on allocator drop,
+        // `log_and_fail_root_node` mutably borrows both `lbc` and `Sysmem` (`untrack_token_koid`),
+        // which relies on `Sysmem` always dropping allocators outside `sysmem.borrow_mut()`.
+        let weak_owner = Rc::downgrade(owner);
+        let allocator_id = {
+            let mut alloc = allocator_rc.borrow_mut();
+            alloc.add_destroy_callback(
+                self.buffer_collection_id,
+                Box::new(move || {
+                    if let Some(lbc) = weak_owner.upgrade() {
+                        Self::log_and_fail_root_node(
+                            &lbc,
+                            fsysmem2::Error::Unspecified,
+                            "LogicalBufferCollection memory allocator gone - now auto-failing \
+                             self.",
+                        );
+                    }
+                }),
+            );
+            alloc.id()
+        };
+
+        // Record Inspect properties describing the allocated buffers.
+        if let Some(ifc) = &settings.image_format_constraints {
+            self.vmo_properties_uint.push(self.inspect_node.create_uint(
+                "pixel_format",
+                u64::from(ifc.pixel_format.unwrap().into_primitive()),
+            ));
+            if let Some(pm) = ifc.pixel_format_modifier {
+                self.vmo_properties_uint.push(
+                    self.inspect_node.create_uint("pixel_format_modifier", pm.into_primitive()),
+                );
+            }
+            if let Some(min_size) = ifc.min_size {
+                if min_size.width > 0 {
+                    self.vmo_properties_uint.push(
+                        self.inspect_node.create_uint("min_size_width", u64::from(min_size.width)),
+                    );
+                }
+                if min_size.height > 0 {
+                    self.vmo_properties_uint.push(
+                        self.inspect_node
+                            .create_uint("min_size_height", u64::from(min_size.height)),
+                    );
+                }
+            }
+            if let Some(req_max) = ifc.required_max_size {
+                if req_max.width > 0 {
+                    self.vmo_properties_uint.push(self.inspect_node.create_uint(
+                        "deprecated_required_max_size_width",
+                        u64::from(req_max.width),
+                    ));
+                }
+                if req_max.height > 0 {
+                    self.vmo_properties_uint.push(self.inspect_node.create_uint(
+                        "deprecated_required_max_size_height",
+                        u64::from(req_max.height),
+                    ));
+                }
+            }
+            if let Some(list) = &ifc.required_max_size_list {
+                for (index, req_max) in list.iter().enumerate() {
+                    debug_assert!(req_max.width > 0);
+                    debug_assert!(req_max.height > 0);
+                    self.vmo_properties_uint.push(self.inspect_node.create_uint(
+                        format!("required_max_size_list[{index}].width"),
+                        u64::from(req_max.width),
+                    ));
+                    self.vmo_properties_uint.push(self.inspect_node.create_uint(
+                        format!("required_max_size_list[{index}].height"),
+                        u64::from(req_max.height),
+                    ));
+                }
+            }
+        }
+
+        self.vmo_properties_uint.push(self.inspect_node.create_uint("allocator_id", allocator_id));
+        self.vmo_properties_uint
+            .push(self.inspect_node.create_uint("size_bytes", buffer_settings.size_bytes.unwrap()));
+        if let Some(heap) = &buffer_settings.heap {
+            if let Some(ht) = &heap.heap_type {
+                self.vmo_properties_string.push(self.inspect_node.create_string("heap_type", ht));
+            }
+            if let Some(hid) = heap.id {
+                self.vmo_properties_uint.push(self.inspect_node.create_uint("heap_id", hid));
+            }
+        }
+        self.vmo_properties_uint.push(self.inspect_node.create_uint(
+            "allocation_timestamp_ns",
+            zx::MonotonicInstant::get().into_nanos() as u64,
+        ));
+
+        debug_assert!(
+            buffer_settings.size_bytes.unwrap()
+                <= self.host.borrow().settings().max_allocation_size
+        );
+
+        let min_phys_align = constraints
+            .buffer_memory_constraints
+            .as_ref()
+            .and_then(|b| b.min_physical_base_alignment);
+        let buffer_count = buffers_mut.len();
+
+        for (i, vmo_buf) in buffers_mut.iter_mut().enumerate() {
+            let idx = u32::try_from(i).expect("buffer index fits u32");
+            match self.allocate_vmo(owner, &allocator_rc, settings, min_phys_align, idx) {
+                Ok(vmo) => {
+                    vmo_buf.vmo = Some(vmo);
+                    debug_assert_eq!(vmo_buf.vmo_usable_start, Some(0));
+                }
+                Err(()) => {
+                    self.log_error("AllocateVmo() failed");
+                    // Synchronously reclaim any buffers already allocated for this collection so
+                    // an immediate client retry doesn't spuriously hit OOM.
+                    self.clear_buffers();
+                    return Err(fsysmem2::Error::NoMemory);
+                }
+            }
+        }
+
+        self.vmo_count_property =
+            Some(self.inspect_node.create_uint("vmo_count", buffer_count as u64));
+        // Ensure a sufficient barrier after allocating/clearing/flushing all newly allocated VMOs
+        // from the allocator above.
+        barrier_after_flush();
+
+        Ok(std::mem::take(builder))
+    }
+
+    /// Allocates and wraps a single buffer VMO.
+    ///
+    /// `RefCell` invariant: `&mut self` is already borrowed from `owner`; `owner` is passed
+    /// strictly for `Rc::clone` / `Rc::downgrade` and MUST NOT be borrowed here.
+    fn allocate_vmo(
+        &mut self,
+        owner: &Rc<RefCell<Self>>,
+        allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
+        settings: &fsysmem2::SingleBufferSettings,
+        mut min_physical_alignment: Option<u64>,
+        index: u32,
+    ) -> Result<zx::Vmo, ()> {
+        let size_bytes = settings.buffer_settings.as_ref().unwrap().size_bytes.unwrap();
+        fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::AllocateVmo", "size_bytes" => size_bytes);
+
+        let page_size = u64::from(zx::system_get_page_size());
+        // Physical VMOs only support slices whose size (and offset) are `page_size` aligned, so
+        // `raw_vmo_size` is already rounded up to a multiple of `page_size`.
+        let rounded_size_bytes = settings.buffer_settings.as_ref().unwrap().raw_vmo_size.unwrap();
+        debug_assert_eq!(rounded_size_bytes % page_size, 0);
+
+        if let Some(align) = min_physical_alignment {
+            // Clamp to `page_size` to avoid degenerate cases in `MemoryAllocator`s; all sysmem
+            // allocators are at least page-aligned per mapping permission granularity.
+            let clamped = align.max(page_size);
+            if !clamped.is_power_of_two() {
+                self.log_error("*min_physical_alignment somehow not a power of 2");
+                return Err(());
+            }
+            min_physical_alignment = Some(clamped);
+        }
+
+        // Truncate at any embedded NUL byte before appending `:{index}` (consistent with
+        // NUL-terminated VMO names).
+        let vmo_name = self.name.as_ref().map(|n| {
+            let prefix = n.name.split('\0').next().unwrap_or("");
+            format!("{prefix}:{index}")
+        });
+        // `raw_parent_vmo` may itself be a child VMO of an allocator's overall contiguous VMO,
+        // which is an internal detail of the allocator. Zircon's `ZX_VMO_ZERO_CHILDREN` signal on
+        // `raw_parent_vmo` will only fire when all direct AND indirect child VMO kernel objects
+        // are destroyed (not merely handles closed, avoiding handle-close races and guaranteeing
+        // no mappings remain).
+        let raw_parent_vmo = match allocator_rc.borrow_mut().allocate(
+            rounded_size_bytes,
+            min_physical_alignment,
+            settings,
+            vmo_name.as_deref(),
+            self.buffer_collection_id,
+            index,
+        ) {
+            Ok(vmo) => vmo,
+            Err(status) => {
+                self.log_error(&format!(
+                    "allocator.Allocate failed - size_bytes: {rounded_size_bytes} status: {status}"
+                ));
+                return Err(());
+            }
+        };
+
+        let (logical_buffer, strong_child_vmo) =
+            match self.create_logical_buffer(owner, allocator_rc, index, raw_parent_vmo) {
+                Ok(pair) => pair,
+                Err(status) => {
+                    self.log_error(&format!("LogicalBuffer::Create() failed - status: {status}"));
+                    return Err(());
+                }
+            };
+
+        if let Some(ref name_str) = vmo_name {
+            fuchsia_trace::duration!(c"gfx", c"strong_child_vmo.set_property", "buffer_index" => index);
+            if let Err(status) = strong_child_vmo.set_name(&zx::Name::new_lossy(name_str)) {
+                self.log_info(&format!(
+                    "strong_child_vmo.set_property(name) failed (ignoring): {status}"
+                ));
+            }
+        }
+
+        let prev = self.buffers.insert(index, logical_buffer);
+        assert!(prev.is_none());
+        Ok(strong_child_vmo)
+    }
+
+    /// Initializes the 3-tier VMO hierarchy (`parent_vmo` -> `strong_parent_vmo` ->
+    /// `strong_child_vmo`), performs required zeroing & cache clean, tracks the strong child koid,
+    /// and starts `ZX_VMO_ZERO_CHILDREN` watches on both parents.
+    ///
+    /// On any error, synchronously calls `allocator.delete(parent_vmo)` before returning.
+    ///
+    /// `RefCell` invariant: `&mut self` is already borrowed from `owner`; `owner` is passed
+    /// strictly for `Rc::clone` / `Rc::downgrade` and MUST NOT be borrowed here.
+    fn create_logical_buffer(
+        &mut self,
+        owner: &Rc<RefCell<Self>>,
+        allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
+        buffer_index: u32,
+        parent_vmo: zx::Vmo,
+    ) -> Result<(LogicalBuffer, zx::Vmo), zx::Status> {
+        fuchsia_trace::duration!(c"gfx", c"LogicalBuffer::LogicalBuffer", "buffer_index" => buffer_index);
+
+        let delete_on_err = |vmo: zx::Vmo| {
+            allocator_rc.borrow_mut().delete(vmo);
+        };
+
+        let info = match parent_vmo.info() {
+            Ok(info) => info,
+            Err(status) => {
+                self.log_error(&format!(
+                    "raw_parent_vmo.get_info(ZX_INFO_VMO) failed - status {status}"
+                ));
+                delete_on_err(parent_vmo);
+                return Err(status);
+            }
+        };
+        self.create_parent_vmo_inspect(info.koid);
+
+        // Write zeroes to the VMO so the allocator doesn't need to, and flush those zeroes to RAM
+        // so the newly allocated VMO is fully zeroed in both RAM and CPU coherency domains.
+        //
+        // Performance note: this accounts for more than half of overall allocation+deallocation
+        // time (~2100us out of ~2550us per cycle for 4 MiB on astro). If needed, allocators can
+        // report pre-zeroed VMOs via `is_already_cleared_on_allocate()` or zero asynchronously
+        // during deallocation.
+        //
+        // TODO(https://fxbug.dev/42109914): Zero secure/protected VMOs.
+        let (need_clear, need_flush, already_cleared) = {
+            let alloc = allocator_rc.borrow();
+            let hp = alloc.heap_properties();
+            debug_assert!(hp.coherency_domain_support.is_some());
+            debug_assert!(hp.need_clear.is_some());
+            (
+                hp.need_clear.unwrap_or(false),
+                hp.need_flush.unwrap_or(false),
+                alloc.is_already_cleared_on_allocate(),
+            )
+        };
+
+        if need_clear && !already_cleared {
+            if let Err(status) = parent_vmo.op_range(zx::VmoOp::ZERO, 0, info.size_bytes) {
+                self.log_error(&format!(
+                    "parent_vmo.op_range(ZX_VMO_OP_ZERO) failed - status: {status}"
+                ));
+                delete_on_err(parent_vmo);
+                return Err(status);
+            }
+        }
+        // Temporary porting note: matches pre-port C++ `AllocateVmo`, which checked
+        // `need_clear || need_flush` regardless of `already_cleared`.
+        if need_clear || need_flush {
+            // Flush out the zeroes written above, or zeroes already in the pages (but not yet
+            // flushed) from `zx_vmo_create_contiguous()` or other allocator strategies.
+            // `barrier_after_flush()` is not needed here because Zircon provides its own barrier
+            // in `zx_vmo_op_range(ZX_VMO_OP_CACHE_CLEAN)`; `allocate()` calls
+            // `barrier_after_flush()` once all VMOs are allocated/cleared/flushed by the
+            // allocator.
+            if let Err(status) = parent_vmo.op_range(zx::VmoOp::CACHE_CLEAN, 0, info.size_bytes) {
+                self.log_error(&format!(
+                    "raw_parent_vmo.op_range(ZX_VMO_OP_CACHE_CLEAN) failed - status: {status}"
+                ));
+                delete_on_err(parent_vmo);
+                return Err(status);
+            }
+        }
+
+        // No duplicate of `parent_vmo` may escape this method, ensuring `TrackedParentVmo`
+        // authoritatively knows that when `parent_vmo` sees `ZX_VMO_ZERO_CHILDREN`, zero
+        // duplicated handles remain and `allocator.delete()` is coherent.
+        let strong_parent_vmo =
+            match parent_vmo.create_child(zx::VmoChildOptions::SLICE, 0, info.size_bytes) {
+                Ok(v) => v,
+                Err(status) => {
+                    self.log_error(&format!("zx::vmo::create_child() failed - status: {status}"));
+                    delete_on_err(parent_vmo);
+                    return Err(status);
+                }
+            };
+
+        // `attenuated_strong_parent_vmo` exists solely to strip `ZX_RIGHT_EXECUTE` (via
+        // `SYSMEM_VMO_RIGHTS`) from `strong_child_vmo`.
+        let attenuated_strong_parent_vmo =
+            match strong_parent_vmo.duplicate_handle(SYSMEM_VMO_RIGHTS) {
+                Ok(v) => v,
+                Err(status) => {
+                    self.log_error(&format!("zx::object::duplicate() failed - status: {status}"));
+                    drop(strong_parent_vmo);
+                    delete_on_err(parent_vmo);
+                    return Err(status);
+                }
+            };
+
+        let strong_child_vmo = match attenuated_strong_parent_vmo.create_child(
+            zx::VmoChildOptions::SLICE,
+            0,
+            info.size_bytes,
+        ) {
+            Ok(v) => v,
+            Err(status) => {
+                self.log_error(&format!("zx::vmo::create_child() failed - status: {status}"));
+                drop(attenuated_strong_parent_vmo);
+                drop(strong_parent_vmo);
+                delete_on_err(parent_vmo);
+                return Err(status);
+            }
+        };
+        // Dropping `attenuated_strong_parent_vmo` immediately is safe because `strong_child_vmo`
+        // keeps `strong_parent_vmo`'s child count > 0 for `ZX_VMO_ZERO_CHILDREN`.
+        drop(attenuated_strong_parent_vmo);
+
+        let strong_child_vmo_koid = match strong_child_vmo.koid() {
+            Ok(k) => k,
+            Err(status) => {
+                self.log_error("koid failed");
+                drop(strong_child_vmo);
+                drop(strong_parent_vmo);
+                delete_on_err(parent_vmo);
+                return Err(status);
+            }
+        };
+
+        // No fallible steps remain below here; commit state & start `ZX_VMO_ZERO_CHILDREN` waits.
+        self.host.borrow_mut().add_vmo_koid(
+            strong_child_vmo_koid,
+            VmoKoidEntry {
+                collection: Rc::downgrade(owner),
+                buffer_collection_id: self.buffer_collection_id,
+                buffer_index,
+                is_weak: false,
+            },
+        );
+        self.strong_parent_vmo_count += 1;
+
+        fuchsia_trace::instant!(
+            c"gfx",
+            c"Child VMO created",
+            fuchsia_trace::Scope::Thread,
+            "koid" => strong_child_vmo_koid.raw_koid()
+        );
+
+        let host_borrow = self.host.borrow();
+        let scope = host_borrow.scope();
+
+        // Both wait tasks hold a strong `Rc<RefCell<LogicalBufferCollection>>` so the collection
+        // remains alive to return VMOs to `MemoryAllocator` even after all FIDL channels close.
+        let owner_for_parent = Rc::clone(owner);
+        let tracked_parent =
+            TrackedParentVmo::new_and_start_wait(parent_vmo, None, None, scope, move || {
+                Self::on_parent_vmo_zero_children(&owner_for_parent, buffer_index)
+            });
+
+        // Since strong `BufferCollection` client ends effectively keep a strong VMO alive (via
+        // `strong_node_count() != 0` keeping strong VMOs in `allocation_result_info`), we know
+        // `on_strong_parent_vmo_zero_children` won't fire until all strong `BufferCollection`
+        // client ends are also gone from the server's point of view (closed from either client end
+        // or server end), or synchronous cleanup runs in a creation-time error path. When it does
+        // fire, zero sysmem strong VMO handles remain, so we can close `close_weak_asap.server_end`
+        // to signal clients holding weak VMOs to close them ASAP.
+        let owner_for_strong = Rc::clone(owner);
+        let tracked_strong = TrackedParentVmo::new_and_start_wait(
+            strong_parent_vmo,
+            Some(strong_child_vmo_koid),
+            None,
+            scope,
+            move || Self::on_strong_parent_vmo_zero_children(&owner_for_strong, buffer_index),
+        );
+        drop(host_borrow);
+
+        let logical_buffer = LogicalBuffer {
+            buffer_index,
+            parent_vmo: Some(tracked_parent),
+            strong_parent_vmo: Some(tracked_strong),
+            weak_parent_vmos: HashMap::new(),
+            next_weak_parent_id: 0,
+            close_weak_asap: None,
+            close_weak_asap_time: None,
+            complain_about_leaked_weak_timer: None,
+        };
+
+        Ok((logical_buffer, strong_child_vmo))
+    }
+
+    // -------------------------------------------------------------------------
+    // Async VMO zero-children handlers & weak VMO lifecycle
+    // -------------------------------------------------------------------------
+
+    fn on_parent_vmo_zero_children(owner: &Rc<RefCell<Self>>, buffer_index: u32) {
+        fuchsia_trace::duration!(c"gfx", c"TrackedParentVmo::OnZeroChildren");
+        // Hold a strong `Rc` for the full scope so removing the last VMO wait task inside
+        // `borrow_mut()` cannot drop `LogicalBufferCollection` while it is still borrowed.
+        let _keep_alive = Rc::clone(owner);
+
+        // Extract `LogicalBuffer` and cancel its leaked-weak timer before returning the VMO to
+        // the allocator; drop the `LogicalBuffer` outside `borrow_mut()`.
+        let removed_buffer = {
+            let mut lbc = owner.borrow_mut();
+            lbc.log_info("TrackedParentVmo::OnZeroChildren()");
+            let Some(mut buf) = lbc.buffers.remove(&buffer_index) else {
+                return;
+            };
+            buf.complain_about_leaked_weak_timer = None;
+
+            if let Some(close_weak_time) = buf.close_weak_asap_time {
+                let duration = zx::MonotonicInstant::get() - close_weak_time;
+                lbc.host.borrow_mut().metrics().log_close_weak_asap_duration(duration);
+            }
+
+            if let Some(mut parent) = buf.parent_vmo.take()
+                && let Some(vmo) = parent.cancel_and_take_vmo()
+                && let Some(alloc) = lbc.memory_allocator.as_ref().and_then(Weak::upgrade)
+            {
+                alloc.borrow_mut().delete(vmo);
+            }
+
+            lbc.sweep_lifetime_tracking();
+            buf
+        };
+        drop(removed_buffer);
+    }
+
+    fn on_strong_parent_vmo_zero_children(owner: &Rc<RefCell<Self>>, buffer_index: u32) {
+        fuchsia_trace::duration!(c"gfx", c"TrackedParentVmo::OnZeroChildren");
+        // Hold a strong `Rc` for the full scope so removing this VMO wait task inside
+        // `borrow_mut()` cannot drop `LogicalBufferCollection` while it is still borrowed.
+        let _keep_alive = Rc::clone(owner);
+
+        // Drop `old_strong_parent` OUTSIDE `borrow_mut()` so closing the `strong_parent_vmo`
+        // handle (which may immediately assert `ZX_VMO_ZERO_CHILDREN` on `parent_vmo`) happens
+        // cleanly without holding a `RefCell` borrow.
+        let old_strong_parent = {
+            let mut lbc_guard = owner.borrow_mut();
+            let lbc = &mut *lbc_guard;
+            lbc.log_info("TrackedParentVmo::OnZeroChildren()");
+            let Some(buf) = lbc.buffers.get_mut(&buffer_index) else {
+                return;
+            };
+            let Some(strong_parent) = buf.strong_parent_vmo.take() else {
+                return;
+            };
+
+            if let Some(koid) = strong_parent.child_koid() {
+                lbc.host.borrow_mut().remove_vmo_koid(koid);
+            }
+
+            // Signal clients holding weak VMOs to close them ASAP.
+            if let Some(cwa) = buf.close_weak_asap.as_mut() {
+                cwa.server_end = None;
+            }
+            // Only record `close_weak_asap_time` and schedule the 5s leaked-weak-VMO warning timer
+            // when weak VMOs are actually outstanding, so strong-only collections neither skew
+            // Cobalt `weak_vmo_histograms` low-duration buckets nor allocate/cancel a timer task.
+            if !buf.weak_parent_vmos.is_empty() {
+                buf.close_weak_asap_time = Some(zx::MonotonicInstant::get());
+                let weak_owner = Rc::downgrade(owner);
+                let timer_task = lbc.host.borrow().scope().compute_local(async move {
+                    fasync::Timer::new(fasync::MonotonicInstant::after(
+                        LEAKED_WEAK_VMO_COMPLAIN_DELAY,
+                    ))
+                    .await;
+                    if let Some(lbc) = weak_owner.upgrade() {
+                        lbc.borrow()
+                            .complain_loudly_about_still_existing_weak_vmo_handles(buffer_index);
+                    }
+                });
+                buf.complain_about_leaked_weak_timer = Some(timer_task);
+            }
+
+            debug_assert!(lbc.strong_parent_vmo_count >= 1);
+            lbc.strong_parent_vmo_count -= 1;
+            if lbc.strong_parent_vmo_count == 0 {
+                lbc.schedule_check_for_zero_strong_parent_vmo_count();
+            }
+
+            strong_parent
+        };
+        drop(old_strong_parent);
+    }
+
+    fn on_weak_parent_vmo_zero_children(
+        owner: &Rc<RefCell<Self>>,
+        buffer_index: u32,
+        weak_parent_id: u64,
+    ) {
+        fuchsia_trace::duration!(c"gfx", c"TrackedParentVmo::OnZeroChildren");
+        // Hold a strong `Rc` for the full scope so removing this VMO wait task inside
+        // `borrow_mut()` cannot drop `LogicalBufferCollection` while it is still borrowed.
+        let _keep_alive = Rc::clone(owner);
+
+        // Drop `removed_weak` OUTSIDE `borrow_mut()` so closing the per-sent weak parent VMO
+        // handle (which may immediately assert `ZX_VMO_ZERO_CHILDREN` on `parent_vmo`) happens
+        // cleanly without holding a `RefCell` borrow.
+        let removed_weak = {
+            let mut lbc = owner.borrow_mut();
+            lbc.log_info("TrackedParentVmo::OnZeroChildren()");
+            let Some(buf) = lbc.buffers.get_mut(&buffer_index) else {
+                return;
+            };
+            let Some(weak_parent) = buf.weak_parent_vmos.remove(&weak_parent_id) else {
+                return;
+            };
+            if let Some(koid) = weak_parent.child_koid() {
+                lbc.host.borrow_mut().remove_vmo_koid(koid);
+            }
+            weak_parent
+        };
+        drop(removed_weak);
+    }
+
+    fn complain_loudly_about_still_existing_weak_vmo_handles(&self, buffer_index: u32) {
+        let Some(buf) = self.buffers.get(&buffer_index) else {
+            return;
+        };
+        if buf.weak_parent_vmos.is_empty() {
+            return;
+        }
+        let collection_name = self.name().unwrap_or("Unknown");
+        for weak_parent in buf.weak_parent_vmos.values() {
+            let client_info =
+                weak_parent.client_debug_info().expect("weak_parent must have client_debug_info");
+            self.host.borrow_mut().metrics().log_close_weak_asap_taking_too_long();
+
+            let client_name =
+                if client_info.name.is_empty() { "<empty>" } else { client_info.name.as_str() };
+            // The client may have created a child VMO from the handed-out weak VMO and closed the
+            // originally handed-out VMO-which still counts as failing to close the weak VMO in a
+            // timely manner; the printed `originally-handed-out koid` may or may not still be open.
+            let child_koid = weak_parent.child_koid().map(|k| k.raw_koid()).unwrap_or(0);
+            self.log_error(
+                "#####################################################################################",
+            );
+            self.log_error(
+                "sysmem weak VMO handle still open long after close_weak_asap signalled:",
+            );
+            self.log_error(&format!(
+                "  collection: {:#x} {collection_name}",
+                self.buffer_collection_id
+            ));
+            self.log_error(&format!("  buffer_index: {}", buf.buffer_index));
+            self.log_error(&format!("  client: {client_name} (id: {:#x})", client_info.id));
+            self.log_error(&format!("  originally-handed-out koid: {child_koid:#x}"));
+            self.log_error(
+                "#####################################################################################",
+            );
+        }
+    }
+
+    /// Defers `fail_root_node` via `spawn_local` rather than calling it inline: callers
+    /// (`on_strong_parent_vmo_zero_children`, `clear_buffers`) currently hold `owner.borrow_mut()`,
+    /// and `allocate()`'s OOM path needs to return its error cleanly first.
+    fn schedule_check_for_zero_strong_parent_vmo_count(&self) {
+        let Some(rc_self) = self.self_weak.upgrade() else {
+            // Already dropping; do not schedule a task.
+            return;
+        };
+        self.host.borrow().scope().spawn_local(async move {
+            Self::fail_root_node(&rc_self, fsysmem2::Error::Unspecified);
+        });
+    }
+
+    fn clear_buffers(&mut self) {
+        let local_buffers = std::mem::take(&mut self.buffers);
+        let mut hit_zero_strong = false;
+        for (_, mut buf) in local_buffers {
+            if buf.sync_cleanup(
+                &self.host,
+                self.memory_allocator.as_ref(),
+                &mut self.strong_parent_vmo_count,
+            ) {
+                hit_zero_strong = true;
+            }
+        }
+        self.sweep_lifetime_tracking();
+        if hit_zero_strong {
+            self.schedule_check_for_zero_strong_parent_vmo_count();
+        }
+    }
+
+    /// Creates a weak child VMO for `buffer_index` (used by weak `CollectionNode`s and
+    /// `Allocator.GetVmoInfo(need_weak: true)`). Returns `Ok(None)` if zero strong VMOs remain.
+    pub fn create_weak_vmo_for_buffer(
+        &mut self,
+        buffer_index: u32,
+        client_debug_info: &ClientDebugInfo,
+    ) -> Result<Option<zx::Vmo>, zx::Status> {
+        // Read `raw_vmo_size` from `buffer_collection_info_before_population` instead of
+        // `allocation_result_info` because `allocation_result_info` is cleared on `fail_down_from`
+        // (via `on_root_failed`), whereas `buffer_collection_info_before_population` stays set
+        // (it holds no VMO handles). This keeps `Allocator.GetVmoInfo(need_weak: true)`
+        // deterministic regardless of server event ordering relative to `fail_down_from`;
+        // `close_weak_asap` still notifies the client as usual.
+        let raw_size_bytes = self
+            .buffer_collection_info_before_population
+            .as_ref()
+            .and_then(|bci| bci.settings.as_ref())
+            .and_then(|s| s.buffer_settings.as_ref())
+            .and_then(|bs| bs.raw_vmo_size)
+            .expect("raw_vmo_size present");
+        debug_assert_eq!(raw_size_bytes % u64::from(zx::system_get_page_size()), 0);
+
+        let Some(owner) = self.self_weak.upgrade() else {
+            return Ok(None);
+        };
+
+        let Some(buf) = self.buffers.get_mut(&buffer_index) else {
+            return Ok(None);
+        };
+        if buf.strong_parent_vmo.is_none() {
+            // Zero strong VMOs remain for this buffer.
+            return Ok(None);
+        }
+        let parent_vmo = buf.parent_vmo.as_ref().expect("parent_vmo present");
+
+        let per_sent_weak_parent = parent_vmo
+            .vmo()
+            .create_child(zx::VmoChildOptions::SLICE, 0, raw_size_bytes)
+            .map_err(|status| {
+                log::error!("create_child() failed: {status}");
+                status
+            })?;
+
+        let child_same_rights = per_sent_weak_parent
+            .create_child(zx::VmoChildOptions::SLICE, 0, raw_size_bytes)
+            .map_err(|status| {
+                log::error!("create_child() (2) failed: {status}");
+                status
+            })?;
+
+        // The caller will duplicate the handle to attenuate rights, which does not change the
+        // VMO's koid, so stash `child_koid` here.
+        let child_koid = child_same_rights.koid().map_err(|status| {
+            log::error!("vmo.get_info() failed: {status}");
+            status
+        })?;
+
+        let weak_parent_id = buf.next_weak_parent_id;
+        buf.next_weak_parent_id += 1;
+
+        self.host.borrow_mut().add_vmo_koid(
+            child_koid,
+            VmoKoidEntry {
+                collection: Rc::downgrade(&owner),
+                buffer_collection_id: self.buffer_collection_id,
+                buffer_index,
+                is_weak: true,
+            },
+        );
+
+        let owner_for_weak = Rc::clone(&owner);
+        let tracked_weak = TrackedParentVmo::new_and_start_wait(
+            per_sent_weak_parent,
+            Some(child_koid),
+            Some(client_debug_info.clone()),
+            self.host.borrow().scope(),
+            move || {
+                Self::on_weak_parent_vmo_zero_children(
+                    &owner_for_weak,
+                    buffer_index,
+                    weak_parent_id,
+                )
+            },
+        );
+
+        let prev = buf.weak_parent_vmos.insert(weak_parent_id, tracked_weak);
+        assert!(prev.is_none());
+
+        Ok(Some(child_same_rights))
+    }
+
+    /// Duplicates `close_weak_asap` client end for `buffer_index` (or `Ok(None)` if the buffer has
+    /// already been reclaimed).
+    pub fn dup_close_weak_asap_for_buffer(
+        &mut self,
+        buffer_index: u32,
+    ) -> Result<Option<zx::EventPair>, zx::Status> {
+        let Some(buf) = self.buffers.get_mut(&buffer_index) else {
+            return Ok(None);
+        };
+        buf.dup_close_weak_asap_client_end().map(Some).map_err(|status| {
+            self.log_error(&format!("DupCloseWeakAsapClientEnd() failed: {status}"));
+            status
+        })
+    }
+}
+
+impl ConstraintsContext for LogicalBufferCollection {
+    fn is_secure_mem_ready(&self) -> bool {
+        self.host.borrow().is_secure_mem_ready()
+    }
+
+    fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {
+        self.host.borrow().foreach_secure_heap(f);
+    }
+
+    fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
+        self.host.borrow().get_heap_properties(heap)
+    }
+
+    fn is_verbose_logging(&self) -> bool {
+        self.is_verbose_logging
+    }
+
+    fn should_log_info(&self) -> bool {
+        self.is_verbose_logging
+            || log::log_enabled!(self.log_severity_to_level(LogSeverity::InfoOrDebug))
+    }
+
+    fn set_current_node(&mut self, node_id: Option<NodeId>) {
+        self.current_node_id = node_id;
+    }
+
+    fn log_info(&self, msg: &str) {
+        LogicalBufferCollection::log_info(self, msg);
+    }
+
+    fn log_warn(&self, msg: &str) {
+        LogicalBufferCollection::log_warn(self, msg);
+    }
+
+    fn log_error(&self, msg: &str) {
+        LogicalBufferCollection::log_error(self, msg);
+    }
+
+    fn log_client_info(&self, node_id: Option<NodeId>, msg: &str) {
+        self.log_client(LogSeverity::InfoOrDebug, node_id, msg);
+    }
+}
+
+impl NodeOwner for LogicalBufferCollection {
+    fn tree(&self) -> &NodeTree {
+        &self.tree
+    }
+
+    fn tree_mut(&mut self) -> &mut NodeTree {
+        &mut self.tree
+    }
+
+    fn buffer_collection_id(&self) -> u64 {
+        self.buffer_collection_id
+    }
+
+    fn is_verbose_logging(&self) -> bool {
+        self.is_verbose_logging
+    }
+
+    fn set_name(&mut self, priority: u32, name: String) {
+        if self.name.as_ref().is_none_or(|existing| priority > existing.priority) {
+            self.name_property = Some(self.inspect_node.create_string("name", &name));
+            self.name = Some(CollectionName { priority, name });
+        }
+    }
+
+    fn set_debug_timeout_log_deadline(&mut self, deadline: zx::MonotonicInstant) {
+        // Ignored once allocation has a result, or once `creation_timer_run_count != 0` (too late
+        // to adjust the first timer deadline; the second reminder is fixed at +30s after the
+        // first).
+        if self.has_allocation_result || self.creation_timer_run_count != 0 {
+            return;
+        }
+        self.arm_creation_timer(fasync::MonotonicInstant::from_zx(deadline));
+    }
+
+    fn set_verbose_logging(&mut self) {
+        self.is_verbose_logging = true;
+        self.log_info("SetVerboseLogging()");
+    }
+
+    fn inspect_node(&self) -> &inspect::Node {
+        &self.inspect_node
+    }
+
+    fn on_dependency_ready(owner: &Rc<RefCell<Self>>) {
+        Self::maybe_allocate(owner);
+    }
+
+    fn on_strong_node_count_zero(owner: &Rc<RefCell<Self>>) {
+        let rc_self = Rc::clone(owner);
+        owner.borrow().host.borrow().scope().spawn_local(async move {
+            let need_fail_before_alloc = {
+                let lbc = rc_self.borrow();
+                if let Some(info_rc) = &lbc.allocation_result_info {
+                    // Regardless of whether allocation completed before spawning this task or raced
+                    // in before this task ran, clear sysmem's cached strong VMO handles now that
+                    // zero strong nodes remain (there can never be a strong node again). If
+                    // clients still hold strong VMOs, weak nodes keep working until all strong
+                    // VMOs close; if none were handed out yet, clearing here triggers
+                    // `ZX_VMO_ZERO_CHILDREN` on `strong_parent_vmo` and fails the collection from
+                    // the root down once `strong_parent_vmo_count == 0`.
+                    if let Some(buffers) = info_rc.borrow_mut().buffers.as_mut() {
+                        for buf in buffers.iter_mut() {
+                            buf.vmo = None;
+                        }
+                    }
+                    false
+                } else {
+                    // Pre-allocation: zero strong VMOs and zero weak VMOs exist, so
+                    // `strong_parent_vmo_count` never became non-zero (and will never trigger
+                    // root failure) and no `close_weak_asap` needs signaling. Skip straight to
+                    // `log_and_fail_root_node` if `root` is still present (avoiding redundant log
+                    // output if already failed for another reason).
+                    lbc.tree.root().is_some()
+                }
+            };
+            if need_fail_before_alloc {
+                Self::log_and_fail_root_node(
+                    &rc_self,
+                    fsysmem2::Error::Unspecified,
+                    "Zero strong nodes remaining before allocation; failing \
+                     LogicalBufferCollection",
+                );
+            }
+        });
+    }
+
+    fn on_root_failed(&mut self) {
+        // All nodes are gone, so no further strong VMOs can be vended; drop cached strong VMO
+        // handles immediately so `ZX_VMO_ZERO_CHILDREN` can fire once clients close theirs.
+        self.allocation_result_info = None;
+    }
+
+    fn attach_lifetime_tracking(&mut self, server_end: zx::EventPair, buffers_remaining: u32) {
+        self.lifetime_tracking.entry(buffers_remaining).or_default().push(server_end);
+        self.sweep_lifetime_tracking();
+    }
+
+    fn find_must_match_settings(
+        &self,
+        vmo_koid: zx::Koid,
+    ) -> Option<fsysmem2::SingleBufferSettings> {
+        let entry = self.host.borrow().find_vmo_koid(vmo_koid)?;
+        if entry.buffer_collection_id == self.buffer_collection_id {
+            // Avoid a `RefCell` re-entrant borrow when `must_match_vmo` refers to a VMO from this
+            // same collection.
+            return self.single_buffer_settings().cloned();
+        }
+        let other = entry.collection.upgrade()?;
+        let other_borrow = other.borrow();
+        other_borrow.single_buffer_settings().cloned()
+    }
+
+    fn create_weak_vmo(
+        &mut self,
+        buffer_index: u32,
+        client_debug_info: &ClientDebugInfo,
+    ) -> Result<Option<zx::Vmo>, zx::Status> {
+        self.create_weak_vmo_for_buffer(buffer_index, client_debug_info)
+    }
+
+    fn dup_close_weak_asap_client_end(
+        &mut self,
+        buffer_index: u32,
+    ) -> Result<Option<zx::EventPair>, zx::Status> {
+        self.dup_close_weak_asap_for_buffer(buffer_index)
+    }
+
+    fn track_token_koid(
+        &mut self,
+        server_koid: zx::Koid,
+        owner: &Rc<RefCell<Self>>,
+        node_id: NodeId,
+    ) -> bool {
+        self.host
+            .borrow_mut()
+            .track_token(server_koid, TokenRef { collection: Rc::downgrade(owner), node_id })
+    }
+
+    fn untrack_token_koid(&mut self, server_koid: zx::Koid) {
+        self.host.borrow_mut().untrack_token(server_koid);
+    }
+
+    fn spawn_local_task(&self, fut: impl Future<Output = ()> + 'static) -> fasync::Task<()> {
+        self.host.borrow().scope().compute_local(fut)
+    }
+
+    fn log_client_info(&self, node_id: Option<NodeId>, msg: &str) {
+        self.log_client(LogSeverity::InfoOrDebug, node_id, msg);
+    }
+
+    fn log_client_error(&self, node_id: Option<NodeId>, msg: &str) {
+        self.log_client(LogSeverity::Error, node_id, msg);
+    }
+
+    fn log_constraints(&self, node_id: NodeId) {
+        if let Some(constraints) =
+            self.tree.get(node_id).and_then(|p| p.buffer_collection_constraints())
+        {
+            sanitized_constraints::log_constraints(self, Some(node_id), constraints);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    use bind_fuchsia_sysmem_heap as sysmem_heap;
+    use fidl::endpoints::{Proxy as _, create_endpoints};
+
+    use crate::memory_allocator::{HeapKey, MemoryAllocatorOwner, SystemRamMemoryAllocator};
+    use crate::snapshot_annotation::SnapshotAnnotationRegister;
+
+    struct FakeAllocatorOwner {
+        heap_node: inspect::Node,
+        metrics: SysmemMetrics,
+    }
+
+    impl FakeAllocatorOwner {
+        fn new(inspector: &inspect::Inspector) -> Self {
+            Self {
+                heap_node: inspector.root().create_child("heaps"),
+                metrics: SysmemMetrics::new(),
+            }
+        }
+    }
+
+    impl MemoryAllocatorOwner for FakeAllocatorOwner {
+        fn heap_node(&self) -> &inspect::Node {
+            &self.heap_node
+        }
+        fn bti(&self) -> Option<&zx::Bti> {
+            None
+        }
+        fn create_physical_vmo(&self, _base: u64, _size: u64) -> Result<zx::Vmo, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+        fn snapshot_annotation_register(&mut self) -> Option<&mut SnapshotAnnotationRegister> {
+            None
+        }
+        fn metrics(&mut self) -> &mut SysmemMetrics {
+            &mut self.metrics
+        }
+    }
+
+    struct FakeSysmemHost {
+        scope: fasync::Scope,
+        _inspector: inspect::Inspector,
+        collections_node: inspect::Node,
+        cost_table: UsagePixelFormatCost,
+        settings: SysmemSettings,
+        metrics: SysmemMetrics,
+        allocators: HashMap<HeapKey, Rc<RefCell<dyn MemoryAllocator>>>,
+        collections: HashMap<u64, Weak<RefCell<LogicalBufferCollection>>>,
+        tokens: HashMap<zx::Koid, TokenRef>,
+        unfound_tokens: VecDeque<zx::Koid>,
+        vmo_koids: HashMap<zx::Koid, VmoKoidEntry>,
+    }
+
+    impl FakeSysmemHost {
+        fn new() -> Rc<RefCell<Self>> {
+            let inspector = inspect::Inspector::default();
+            let collections_node = inspector.root().create_child("collections");
+            let alloc_owner = FakeAllocatorOwner::new(&inspector);
+            let ram_alloc: Rc<RefCell<dyn MemoryAllocator>> =
+                Rc::new(RefCell::new(SystemRamMemoryAllocator::new(&alloc_owner)));
+            let mut allocators = HashMap::new();
+            allocators.insert(HeapKey::new(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0), ram_alloc);
+
+            Rc::new(RefCell::new(Self {
+                scope: fasync::Scope::new_with_name("test-sysmem"),
+                _inspector: inspector,
+                collections_node,
+                cost_table: UsagePixelFormatCost::default(),
+                settings: SysmemSettings::default(),
+                metrics: SysmemMetrics::new(),
+                allocators,
+                collections: HashMap::new(),
+                tokens: HashMap::new(),
+                unfound_tokens: VecDeque::new(),
+                vmo_koids: HashMap::new(),
+            }))
+        }
+
+        fn as_dyn(rc: &Rc<RefCell<Self>>) -> Rc<RefCell<dyn SysmemHost>> {
+            Rc::clone(rc) as Rc<RefCell<dyn SysmemHost>>
+        }
+    }
+
+    impl SysmemHost for FakeSysmemHost {
+        fn scope(&self) -> &fasync::Scope {
+            &self.scope
+        }
+        fn collections_node(&self) -> &inspect::Node {
+            &self.collections_node
+        }
+        fn usage_pixel_format_cost(&self) -> &UsagePixelFormatCost {
+            &self.cost_table
+        }
+        fn settings(&self) -> &SysmemSettings {
+            &self.settings
+        }
+        fn metrics(&mut self) -> &mut SysmemMetrics {
+            &mut self.metrics
+        }
+        fn is_secure_mem_ready(&self) -> bool {
+            true
+        }
+        fn was_secure_mem_ready(&self) -> bool {
+            true
+        }
+        fn foreach_secure_heap(&self, _f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {}
+        fn get_allocator(
+            &self,
+            settings: &fsysmem2::BufferMemorySettings,
+        ) -> Option<Rc<RefCell<dyn MemoryAllocator>>> {
+            let key = HeapKey::try_from_heap(settings.heap.as_ref()?)?;
+            self.allocators.get(&key).cloned()
+        }
+        fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
+            let key = HeapKey::try_from_heap(heap)?;
+            self.allocators.get(&key).map(|a| a.borrow().heap_properties().clone())
+        }
+        fn add_logical_buffer_collection(
+            &mut self,
+            id: u64,
+            collection: Weak<RefCell<LogicalBufferCollection>>,
+        ) {
+            self.collections.insert(id, collection);
+        }
+        fn remove_logical_buffer_collection(&mut self, id: u64) {
+            self.collections.remove(&id);
+        }
+        fn track_token(&mut self, server_koid: zx::Koid, token_ref: TokenRef) -> bool {
+            self.tokens.insert(server_koid, token_ref);
+            if let Some(pos) = self.unfound_tokens.iter().position(|&k| k == server_koid) {
+                self.unfound_tokens.remove(pos);
+                return true;
+            }
+            false
+        }
+        fn untrack_token(&mut self, server_koid: zx::Koid) {
+            self.tokens.remove(&server_koid);
+        }
+        fn find_token_by_server_channel_koid(&mut self, server_koid: zx::Koid) -> Option<TokenRef> {
+            if let Some(tr) = self.tokens.get(&server_koid).cloned() {
+                return Some(tr);
+            }
+            if server_koid.raw_koid() != 0 {
+                self.unfound_tokens.push_back(server_koid);
+                while self.unfound_tokens.len() > 8 {
+                    self.unfound_tokens.pop_front();
+                }
+            }
+            None
+        }
+        fn add_vmo_koid(&mut self, koid: zx::Koid, entry: VmoKoidEntry) {
+            self.vmo_koids.insert(koid, entry);
+        }
+        fn remove_vmo_koid(&mut self, koid: zx::Koid) {
+            self.vmo_koids.remove(&koid);
+        }
+        fn find_vmo_koid(&self, koid: zx::Koid) -> Option<VmoKoidEntry> {
+            self.vmo_koids.get(&koid).cloned()
+        }
+    }
+
+    fn bind_v2_token(
+        host: &Rc<RefCell<dyn SysmemHost>>,
+        token_client: fidl::endpoints::ClientEnd<fsysmem2::BufferCollectionTokenMarker>,
+    ) -> fsysmem2::BufferCollectionProxy {
+        let (coll_client, coll_server) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+        LogicalBufferCollection::bind_shared_collection(
+            host,
+            token_client.into_channel(),
+            CollectionServerEnd::V2(coll_server),
+            None,
+        );
+        coll_client.into_proxy()
+    }
+
+    fn basic_image_constraints(
+        min_buffers: u32,
+        pixel_format: fimages2::PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> fsysmem2::BufferCollectionConstraints {
+        fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN | fsysmem2::CPU_USAGE_WRITE_OFTEN),
+                ..Default::default()
+            }),
+            min_buffer_count_for_camping: Some(min_buffers),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                cpu_domain_supported: Some(true),
+                ram_domain_supported: Some(true),
+                ..Default::default()
+            }),
+            image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                pixel_format: Some(pixel_format),
+                pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                min_size: Some(fmath::SizeU { width, height }),
+                max_size: Some(fmath::SizeU { width: 4096, height: 4096 }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+
+    #[fuchsia::test]
+    async fn multi_participant_aggregation_and_do_not_care_fanout() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok1_client, tok1_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok1_server, None);
+        let tok1 = tok1_client.into_proxy();
+
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok1.duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(tok2_server),
+            ..Default::default()
+        })
+        .unwrap();
+        tok1.sync().await.unwrap();
+
+        let c1 = bind_v2_token(&host_dyn, tok1.into_client_end().unwrap());
+        let c2 = bind_v2_token(&host_dyn, tok2_client);
+
+        // Participant 1 offers BGRA32 (100x60) with camping=2.
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(2, fimages2::PixelFormat::B8G8R8A8, 100, 60)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Participant 2 specifies DoNotCare format + DoNotCare color space with camping=1 and
+        // min_size=128x64 + bytes_per_row_divisor=64.
+        c2.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                    ..Default::default()
+                }),
+                min_buffer_count_for_camping: Some(1),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::DoNotCare),
+                    color_spaces: Some(vec![fimages2::ColorSpace::DoNotCare]),
+                    min_size: Some(fmath::SizeU { width: 128, height: 64 }),
+                    bytes_per_row_divisor: Some(64),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let r1 = c1.wait_for_all_buffers_allocated().await.unwrap().expect("c1 allocated");
+        let r2 = c2.wait_for_all_buffers_allocated().await.unwrap().expect("c2 allocated");
+        let bci1 = r1.buffer_collection_info.unwrap();
+        let bci2 = r2.buffer_collection_info.unwrap();
+
+        assert_eq!(bci1.buffers.as_ref().unwrap().len(), 3);
+        assert_eq!(bci2.buffers.as_ref().unwrap().len(), 3);
+        let ifc = bci1.settings.as_ref().unwrap().image_format_constraints.as_ref().unwrap();
+        assert_eq!(ifc.pixel_format, Some(fimages2::PixelFormat::B8G8R8A8));
+        assert_eq!(ifc.min_size, Some(fmath::SizeU { width: 128, height: 64 }));
+        assert_eq!(ifc.bytes_per_row_divisor, Some(64));
+        // 128 * 4 = 512 bytes/row * 64 rows = 32768 bytes.
+        let bs = bci1.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap();
+        assert_eq!(bs.size_bytes, Some(32768));
+        assert_eq!(bs.coherency_domain, Some(fsysmem2::CoherencyDomain::Cpu));
+
+        // Verify VMO koids were registered and buffers are writable via c1, readable via c2.
+        let vmo1 = bci1.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        let vmo2 = bci2.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        assert!(vmo1.basic_info().unwrap().rights.contains(zx::Rights::WRITE));
+        assert!(!vmo2.basic_info().unwrap().rights.contains(zx::Rights::WRITE));
+        let koid = vmo1.koid().unwrap();
+        let entry = fake_host.borrow().find_vmo_koid(koid).expect("VMO koid tracked");
+        assert_eq!(entry.buffer_index, 0);
+        assert!(!entry.is_weak);
+    }
+
+    #[fuchsia::test]
+    async fn pad_for_block_size_and_pad_beyond_image_size() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let coll = bind_v2_token(&host_dyn, tok_client);
+
+        let mut constraints = basic_image_constraints(1, fimages2::PixelFormat::B8G8R8A8, 64, 17);
+        let ifc = &mut constraints.image_format_constraints.as_mut().unwrap()[0];
+        ifc.max_size = Some(fmath::SizeU { width: 128, height: 64 });
+        ifc.bytes_per_row_divisor = Some(64); // 16 pixels * 4 bytes = 64 bytes
+        ifc.pad_for_block_size = Some(fmath::SizeU { width: 16, height: 16 });
+        ifc.pad_beyond_image_size_bytes = Some(8192);
+
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(constraints),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = coll.wait_for_all_buffers_allocated().await.unwrap().expect("allocated");
+        let bci = res.buffer_collection_info.unwrap();
+        let bs = bci.settings.unwrap().buffer_settings.unwrap();
+        // Logical size is 64 * 4 * 17 = 4352 bytes; pad_beyond adds 8192 -> 12544; rounded up to
+        // page size (>= 16384 on 4K pages).
+        assert_eq!(bs.size_bytes, Some(64 * 4 * 17));
+        assert!(bs.raw_vmo_size.unwrap() >= 64 * 4 * 17 + 8192);
+        let vmo = bci.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        assert_eq!(vmo.get_size().unwrap(), bs.raw_vmo_size.unwrap());
+    }
+
+    #[fuchsia::test]
+    async fn group_child_selection_falls_back_to_second_child() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (root_client, root_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), root_server, None);
+        let root_tok = root_client.into_proxy();
+
+        // Duplicate a token for the fixed participant (only supports NV12).
+        let (fixed_client, fixed_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        root_tok
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(fixed_server),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Create a TokenGroup with 2 children: child 0 wants BGRA32 (incompatible), child 1 wants
+        // NV12 (compatible).
+        let (group_client, group_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        root_tok
+            .create_buffer_collection_token_group(
+                fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                    group_request: Some(group_server),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        root_tok.sync().await.unwrap();
+        let group = group_client.into_proxy();
+
+        let (ch0_client, ch0_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let (ch1_client, ch1_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        group
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(ch0_server),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        group
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(ch1_server),
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                ..Default::default()
+            })
+            .unwrap();
+        group.all_children_present().unwrap();
+        group.sync().await.unwrap();
+
+        let c_root = bind_v2_token(&host_dyn, root_tok.into_client_end().unwrap());
+        let c_fixed = bind_v2_token(&host_dyn, fixed_client);
+        let c_ch0 = bind_v2_token(&host_dyn, ch0_client);
+        let c_ch1 = bind_v2_token(&host_dyn, ch1_client);
+
+        c_root.set_constraints(Default::default()).unwrap();
+        let mut nv12 = basic_image_constraints(1, fimages2::PixelFormat::Nv12, 64, 64);
+        nv12.image_format_constraints.as_mut().unwrap()[0].color_spaces =
+            Some(vec![fimages2::ColorSpace::Rec709]);
+        c_fixed
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(nv12.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        c_ch0
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::B8G8R8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        c_ch1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(nv12),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Fixed participant & child 1 succeed with NV12; child 0 fails with
+        // ConstraintsIntersectionEmpty.
+        let r_fixed = c_fixed.wait_for_all_buffers_allocated().await.unwrap().expect("fixed ok");
+        let r_ch1 = c_ch1.wait_for_all_buffers_allocated().await.unwrap().expect("ch1 ok");
+        assert_eq!(
+            r_fixed
+                .buffer_collection_info
+                .unwrap()
+                .settings
+                .unwrap()
+                .image_format_constraints
+                .unwrap()
+                .pixel_format,
+            Some(fimages2::PixelFormat::Nv12)
+        );
+        assert_eq!(r_ch1.buffer_collection_info.unwrap().buffers.unwrap().len(), 2);
+
+        // Unselected group child 0 is failed via `node::fail_down_from(...,
+        // ConstraintsIntersectionEmpty)` (which closes V2 channels with a `zx::Status::INTERNAL`
+        // epitaph).
+        let r_ch0 = c_ch0.wait_for_all_buffers_allocated().await;
+        assert!(matches!(
+            r_ch0,
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
+                ..
+            })
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn attach_token_late_logical_allocation_and_must_match_vmo() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(2, fimages2::PixelFormat::B8G8R8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res1 = c1.wait_for_all_buffers_allocated().await.unwrap().expect("initial alloc");
+        let bci1 = res1.buffer_collection_info.unwrap();
+        let first_vmo = bci1.buffers.unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        // 1. Compatible AttachToken succeeds without changing the collection.
+        let (att_ok_client, att_ok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        c1.attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(att_ok_server),
+            ..Default::default()
+        })
+        .unwrap();
+        c1.sync().await.unwrap();
+        let c_att_ok = bind_v2_token(&host_dyn, att_ok_client);
+        c_att_ok
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                        ..Default::default()
+                    }),
+                    min_buffer_count: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let res_ok = c_att_ok.wait_for_all_buffers_allocated().await.unwrap().expect("late ok");
+        assert_eq!(res_ok.buffer_collection_info.unwrap().buffers.unwrap().len(), 2);
+
+        // 2. Incompatible AttachToken subtree (2 participants so participant A can legitimately
+        //    queue `WaitForAllBuffersAllocated` after its `SetConstraints`, then participant B
+        //    triggers late logical allocation failure) fails with `ConstraintsIntersectionEmpty`
+        //    without failing c1.
+        let (att_fail_client, att_fail_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        c1.attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(att_fail_server),
+            ..Default::default()
+        })
+        .unwrap();
+        c1.sync().await.unwrap();
+        let att_fail_tok = att_fail_client.into_proxy();
+        let (att_fail2_client, att_fail2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        att_fail_tok
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(att_fail2_server),
+                ..Default::default()
+            })
+            .unwrap();
+        att_fail_tok.sync().await.unwrap();
+
+        let c_att_fail1 = bind_v2_token(&host_dyn, att_fail_tok.into_client_end().unwrap());
+        let c_att_fail2 = bind_v2_token(&host_dyn, att_fail2_client);
+        c_att_fail1
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    5,
+                    fimages2::PixelFormat::B8G8R8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        let wait_fail = c_att_fail1.wait_for_all_buffers_allocated();
+        c_att_fail1.sync().await.unwrap();
+
+        c_att_fail2.set_constraints(Default::default()).unwrap();
+        let res_fail = wait_fail.await.unwrap();
+        assert_eq!(res_fail.unwrap_err(), fsysmem2::Error::ConstraintsIntersectionEmpty);
+
+        // c1 is still healthy!
+        c1.sync().await.unwrap();
+
+        // 3. Separate collection using `must_match_vmo` inherits c1's exact buffer settings.
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2_server, None);
+        let c2 = bind_v2_token(&host_dyn, tok2_client);
+        c2.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                ..Default::default()
+            }),
+            must_match_vmo: Some(first_vmo),
+            ..Default::default()
+        })
+        .unwrap();
+        let res2 = c2.wait_for_all_buffers_allocated().await.unwrap().expect("must_match ok");
+        let bci2 = res2.buffer_collection_info.unwrap();
+        assert_eq!(bci2.settings, bci1.settings);
+    }
+
+    #[fuchsia::test]
+    async fn weak_vmo_close_weak_asap_and_lifetime_tracking() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok1_client, tok1_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok1_server, None);
+        let collection_id = lbc.borrow().buffer_collection_id();
+        drop(lbc);
+        let tok1 = tok1_client.into_proxy();
+
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok1.duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(tok2_server),
+            ..Default::default()
+        })
+        .unwrap();
+        tok1.sync().await.unwrap();
+
+        let c_strong = bind_v2_token(&host_dyn, tok1.into_client_end().unwrap());
+        let c_weak = bind_v2_token(&host_dyn, tok2_client);
+
+        let (lt_client, lt_server) = zx::EventPair::create();
+        c_strong
+            .attach_lifetime_tracking(fsysmem2::BufferCollectionAttachLifetimeTrackingRequest {
+                server_end: Some(lt_server),
+                buffers_remaining: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+
+        c_weak.set_weak().unwrap();
+        c_strong
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(basic_image_constraints(
+                    1,
+                    fimages2::PixelFormat::B8G8R8A8,
+                    64,
+                    64,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        c_weak
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    usage: Some(fsysmem2::BufferUsage {
+                        cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let r_strong = c_strong.wait_for_all_buffers_allocated().await.unwrap().expect("strong ok");
+        let r_weak = c_weak.wait_for_all_buffers_allocated().await.unwrap().expect("weak ok");
+
+        let strong_vmo = r_strong
+            .buffer_collection_info
+            .unwrap()
+            .buffers
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .vmo
+            .unwrap();
+        let weak_buf =
+            r_weak.buffer_collection_info.unwrap().buffers.unwrap().into_iter().next().unwrap();
+        let weak_vmo = weak_buf.vmo.expect("weak vmo present");
+        let close_weak_asap = weak_buf.close_weak_asap.expect("close_weak_asap present");
+
+        // Release strong collection and drop strong VMO -> `close_weak_asap` must signal
+        // `ZX_EVENTPAIR_PEER_CLOSED`, while lifetime tracking stays open until `weak_vmo` closes!
+        c_strong.release().unwrap();
+        drop(c_strong);
+        drop(strong_vmo);
+
+        let sigs = fasync::OnSignals::new(&close_weak_asap, zx::Signals::EVENTPAIR_PEER_CLOSED)
+            .await
+            .unwrap();
+        assert!(sigs.contains(zx::Signals::EVENTPAIR_PEER_CLOSED));
+
+        // Lifetime tracking eventpair is NOT closed yet while weak_vmo is still open.
+        assert_eq!(
+            lt_client
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+
+        // Close weak VMO -> parent_vmo sees ZX_VMO_ZERO_CHILDREN -> lifetime tracking closes and
+        // LogicalBufferCollection is reclaimed!
+        drop(weak_vmo);
+        drop(c_weak);
+        let lt_sigs =
+            fasync::OnSignals::new(&lt_client, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+        assert!(lt_sigs.contains(zx::Signals::EVENTPAIR_PEER_CLOSED));
+
+        // Let the collection's final task drop and verify it was removed from `FakeSysmemHost`.
+        let scope = fake_host.borrow().scope.to_handle();
+        scope.on_no_tasks().await;
+        assert!(!fake_host.borrow().collections.contains_key(&collection_id));
+    }
+
+    #[fuchsia::test]
+    async fn max_allocation_size_limit_rejects_oversized_collection() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.max_allocation_size = 4096;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok1_client, tok1_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok1_server, None);
+        let tok1 = tok1_client.into_proxy();
+        let (tok2_client, tok2_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok1.duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(tok2_server),
+            ..Default::default()
+        })
+        .unwrap();
+        tok1.sync().await.unwrap();
+
+        let c1 = bind_v2_token(&host_dyn, tok1.into_client_end().unwrap());
+        let c2 = bind_v2_token(&host_dyn, tok2_client);
+
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(1, fimages2::PixelFormat::B8G8R8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+        // Queue `WaitForAllBuffersAllocated` after `SetConstraints` while c2 hasn't finished yet,
+        // so c1 observes the exact domain error before root failure closes the channel.
+        let wait_fut = c1.wait_for_all_buffers_allocated();
+        c1.sync().await.unwrap();
+
+        c2.set_constraints(Default::default()).unwrap();
+        let res = wait_fut.await.unwrap();
+        assert_eq!(res.unwrap_err(), fsysmem2::Error::ConstraintsIntersectionEmpty);
+    }
+}
