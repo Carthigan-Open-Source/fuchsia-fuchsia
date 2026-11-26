@@ -1636,15 +1636,40 @@ foreach(config,
   default_common_link_deps += [ "${config}_link_deps" ]
 }
 
-# Rust proc macros don't support (Thin)LTO, so always remove it.
-default_rust_proc_macro_configs = default_shared_library_configs + [
-                                    "//build/config/lto",
-                                    "//build/config/lto:thinlto",
-                                  ] -
-                                  [
-                                    "//build/config/lto",
-                                    "//build/config/lto:thinlto",
-                                  ]
+# Avoid enabling (Thin)LTO by default on Rust proc macros. Swap
+# //build/config:default_optimize in-place for
+# //build/config:default_optimize_without_lto while dropping top-level
+# //build/config/lto{,:lto,:thinlto} entries: unlike `configs -= [...]` + `+=
+# [...]`, this iteration preserves relative config ordering (so caller or
+# variant flags stay in the same precedence position). See
+# //build/config/lto/README.md ("Disabling LTO for Host, Proc-Macro, and Exec
+# Targets").
+#
+# In addition to `set_defaults("rust_proc_macro")`,
+# //build/bazel/config:bazel_default_configs_json strips the same top-level LTO
+# configs while keeping `default_optimize` so Bazel swaps it for
+# `default_optimize_without_lto` late after `disable_build_flags`.
+# `set_defaults("rustc_macro")` intentionally keeps
+# `default_shared_library_configs` so callers can still write `configs -= [
+# "//build/config:default_optimize" ]`, while //build/rust/rustc_macro.gni
+# applies the same in-place swap on `invoker.configs`.
+# LINT.IfChange(default_rust_proc_macro_configs)
+default_rust_proc_macro_configs = []
+foreach(_proc_macro_config, default_shared_library_configs) {
+  if (_proc_macro_config == "//build/config:default_optimize") {
+    default_rust_proc_macro_configs +=
+        [ "//build/config:default_optimize_without_lto" ]
+  } else if (_proc_macro_config != "//build/config/lto" &&
+             _proc_macro_config != "//build/config/lto:lto" &&
+             _proc_macro_config != "//build/config/lto:thinlto") {
+    default_rust_proc_macro_configs += [ _proc_macro_config ]
+  }
+}
+
+# LINT.ThenChange(
+#   //build/rust/rustc_macro.gni:default_rust_proc_macro_configs,
+#   //build/bazel/config/BUILD.gn:default_rust_proc_macro_configs,
+# )
 
 # Known e2e test libraries. Any tests that transitively depend on these
 # libraries are considered e2e tests.
@@ -1745,6 +1770,10 @@ set_defaults("rustc_dylib") {
   configs = default_shared_library_configs
 }
 
+# Intentionally uses default_shared_library_configs (not
+# default_rust_proc_macro_configs) so callers can still subtract
+# `//build/config:default_optimize`; //build/rust/rustc_macro.gni rewrites
+# `invoker.configs` to the non-LTO equivalent afterwards.
 set_defaults("rustc_macro") {
   configs = default_shared_library_configs
 }

@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Analysis failure tests for `build_flags_toolchain_instance()`."""
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:toolchain.bzl", "build_flags_toolchain_instance")
+load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Built in the host configuration by //build/bazel/rules/tests:quick_tests.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":verify_toolchain_missing_non_lto_source_fails",
+        ":verify_toolchain_missing_non_lto_target_fails",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+build_flags(
+    name = "opt_source",
+)
+
+build_flags(
+    name = "opt_target",
+)
+
+build_flags_toolchain_instance(
+    name = "missing_target_toolchain_instance",
+    cxx_common_build_flags = [],
+    cxx_executable_build_flags = [],
+    cxx_shared_library_build_flags = [],
+    rust_common_build_flags = [],
+    rust_executable_build_flags = [],
+    rust_non_lto_optimize_source = ":opt_source",
+    rust_shared_library_build_flags = [],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "verify_toolchain_missing_non_lto_target_fails",
+    expected_message = "rust_non_lto_optimize_source and rust_non_lto_optimize_target must both be set or both omitted.",
+    target_under_test = ":missing_target_toolchain_instance",
+)
+
+build_flags_toolchain_instance(
+    name = "missing_source_toolchain_instance",
+    cxx_common_build_flags = [],
+    cxx_executable_build_flags = [],
+    cxx_shared_library_build_flags = [],
+    rust_common_build_flags = [],
+    rust_executable_build_flags = [],
+    rust_non_lto_optimize_target = ":opt_target",
+    rust_shared_library_build_flags = [],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "verify_toolchain_missing_non_lto_source_fails",
+    expected_message = "rust_non_lto_optimize_source and rust_non_lto_optimize_target must both be set or both omitted.",
+    target_under_test = ":missing_source_toolchain_instance",
+)

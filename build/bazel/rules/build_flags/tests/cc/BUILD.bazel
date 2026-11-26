@@ -863,3 +863,65 @@ verify_build_flags_labels_test(
         "//build/config:executable_config",
     ],
 )
+
+# Verify per-target LTO opt-out (disable default_optimize while explicitly
+# adding default_optimize_without_lto) and deduplication against defaults.
+build_flags_cc_binary_host_test(
+    name = "check_fx_cc_binary_lto_opt_out",
+    srcs = ["check_cflags_cpp.cc"],
+    build_flags = [
+        ":flags1",
+        "//build/config:default_optimize_without_lto",
+    ],
+    disable_build_flags = ["//build/config:default_optimize"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_fx_cc_binary_lto_opt_out_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        ":flags1",
+        "//build/config:default_optimize_without_lto",
+    ],
+    target_under_test = ":check_fx_cc_binary_lto_opt_out_bin",
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+fx_cc_binary(
+    name = "fx_cc_binary_without_lto_dedup_for_test",
+    srcs = ["check_cflags_cpp.cc"],
+    build_flags = [
+        ":flags1",
+        "//build/config:default_optimize_without_lto",
+    ],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_fx_cc_binary_without_lto_dedup_labels",
+    expected_ordered_labels = [
+        "//build/config:default_optimize",
+        ":flags1",
+        "//build/config:default_optimize_without_lto",
+    ],
+    target_under_test = ":fx_cc_binary_without_lto_dedup_for_test",
+)
+
+fx_cc_binary(
+    name = "fx_cc_binary_exact_disable_without_lto_for_test",
+    srcs = ["check_cflags_cpp.cc"],
+    build_flags = [
+        ":flags1",
+        "//build/config:default_optimize_without_lto",
+    ],
+    disable_build_flags = ["//build/config:default_optimize_without_lto"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_fx_cc_binary_exact_disable_without_lto_labels",
+    expected_ordered_labels = [
+        "//build/config:default_optimize",
+        ":flags1",
+    ],
+    target_under_test = ":fx_cc_binary_exact_disable_without_lto_for_test",
+    unexpected_labels = ["//build/config:default_optimize_without_lto"],
+)

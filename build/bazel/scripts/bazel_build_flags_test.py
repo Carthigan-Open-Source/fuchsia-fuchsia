@@ -109,6 +109,7 @@ build_flags(
             fuchsia_set.rust_common_build_flags,
             ["//build/config:rust_compiler"],
         )
+        self.assertEqual(fuchsia_set.rust_proc_macro_build_flags, [])
         self.assertEqual(fuchsia_set.rust_shared_library_build_flags, [])
         self.assertEqual(fuchsia_set.rust_executable_build_flags, [])
 
@@ -123,6 +124,7 @@ build_flags(
         self.assertEqual(
             host_set.rust_common_build_flags, ["//build/config:rust_compiler"]
         )
+        self.assertEqual(host_set.rust_proc_macro_build_flags, [])
         self.assertEqual(host_set.rust_executable_build_flags, [])
         self.assertEqual(host_set.rust_shared_library_build_flags, [])
         self.assertEqual(host_set.target_compatible_with, "HOST_OS_CONSTRAINTS")
@@ -175,6 +177,9 @@ compiler_build_flags(
                     cxx_executable_build_flags=["//build/flags:cxx_exec1"],
                     cxx_shared_library_build_flags=["//build/flags:cxx_shlib1"],
                     rust_common_build_flags=["//build/flags:rust_common1"],
+                    rust_proc_macro_build_flags=[
+                        "//build/flags:rust_proc_macro1"
+                    ],
                     rust_executable_build_flags=["//build/flags:rust_exec1"],
                     rust_shared_library_build_flags=[
                         "//build/flags:rust_shlib1"
@@ -211,6 +216,9 @@ build_flags_toolchain_instance(
     rust_common_build_flags = [
         "@@//build/flags:rust_common1",
     ],
+    rust_proc_macro_build_flags = [
+        "@@//build/flags:rust_proc_macro1",
+    ],
     rust_executable_build_flags = [
         "@@//build/flags:rust_exec1",
     ],
@@ -236,6 +244,7 @@ build_flags_toolchain_instance(
         self.assertIn("cxx_executable_build_flags = []", generated_content)
         self.assertIn("cxx_shared_library_build_flags = []", generated_content)
         self.assertIn("rust_common_build_flags = []", generated_content)
+        self.assertIn("rust_proc_macro_build_flags = []", generated_content)
         self.assertIn("rust_executable_build_flags = []", generated_content)
         self.assertIn("rust_shared_library_build_flags = []", generated_content)
         self.assertIn('name = "target_b_toolchain"', generated_content)
@@ -353,6 +362,75 @@ compiler_build_flags(
                 "tuple_flag_a",
                 "tuple_flag_b",
             },
+        )
+
+    def test_new_from_gn_config_rust_proc_macro(self) -> None:
+        config_json: dict[str, str | list[str]] = {
+            "cxx_common": [],
+            "rust_common": [
+                "//build/config:default_optimize",
+                "//build/config:werror",
+            ],
+            "rust_proc_macro": [
+                "//build/config:default_optimize",
+                "//build/config:werror",
+                "//build/config:unknown_proc_macro_config",
+            ],
+            "non_lto_optimize_source": "//build/config:default_optimize",
+            "non_lto_optimize_target": "//build/config:default_optimize_without_lto",
+        }
+        with (self.default_configs_dir / "fuchsia.json").open("w") as f:
+            json.dump(config_json, f)
+        with (self.default_configs_dir / "host.json").open("w") as f:
+            json.dump(config_json, f)
+
+        build_config_dir = self.fuchsia_dir / "build" / "config"
+        build_config_dir.mkdir(parents=True)
+        (build_config_dir / "BUILD.bazel").write_text(
+            'build_flags(name = "default_optimize")\n'
+            'build_flags(name = "default_optimize_without_lto")\n'
+            'compiler_build_flags(name = "werror")\n'
+            'build_flags(name = "shared_library_config")\n'
+        )
+
+        build_flags_map = DefaultBuildFlagsMap.new_from_gn_config(
+            self.build_dir, self.fuchsia_dir
+        )
+
+        expected_proc_macro = (
+            "//build/config:default_optimize",
+            "//build/config:werror",
+        )
+        for target_name in ("fuchsia", "host"):
+            self.assertSequenceEqual(
+                build_flags_map[target_name].rust_proc_macro_build_flags,
+                expected_proc_macro,
+            )
+            self.assertEqual(
+                build_flags_map[target_name].rust_non_lto_optimize_source,
+                "//build/config:default_optimize",
+            )
+            self.assertEqual(
+                build_flags_map[target_name].rust_non_lto_optimize_target,
+                "//build/config:default_optimize_without_lto",
+            )
+            self.assertNotIn(
+                "//build/config:shared_library_config",
+                build_flags_map[target_name].rust_proc_macro_build_flags,
+            )
+        self.assertSequenceEqual(
+            build_flags_map.missing_configs,
+            ("//build/config:unknown_proc_macro_config",),
+        )
+
+        generated = build_flags_map.generate_bazel_toolchain_definitions()
+        self.assertIn(
+            '    rust_non_lto_optimize_source = "@@//build/config:default_optimize",',
+            generated,
+        )
+        self.assertIn(
+            '    rust_non_lto_optimize_target = "@@//build/config:default_optimize_without_lto",',
+            generated,
         )
 
 

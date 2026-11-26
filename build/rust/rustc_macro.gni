@@ -219,8 +219,29 @@ template("rustc_macro") {
       }
 
       target_type = "rust_proc_macro"
+
+      # `set_defaults("rustc_macro")` in BUILDCONFIG.gn uses
+      # `default_shared_library_configs` (containing `default_optimize`) so
+      # `rustc_macro()` targets can still do `configs -= [
+      # "//build/config:default_optimize" ]` without a GN missing-element error.
+      # Because clearing `configs` below replaces
+      # `set_defaults("rust_proc_macro")` with `invoker.configs`, replay the
+      # same in-place `default_optimize` -> `default_optimize_without_lto` swap
+      # and top-level LTO removal here to match
+      # `default_rust_proc_macro_configs`.
+      # LINT.IfChange(default_rust_proc_macro_configs)
       configs = []
-      configs = invoker.configs
+      foreach(_config, invoker.configs) {
+        if (_config == "//build/config:default_optimize") {
+          configs += [ "//build/config:default_optimize_without_lto" ]
+        } else if (_config != "//build/config/lto" &&
+                   _config != "//build/config/lto:lto" &&
+                   _config != "//build/config/lto:thinlto") {
+          configs += [ _config ]
+        }
+      }
+
+      # LINT.ThenChange(//build/config/BUILDCONFIG.gn:default_rust_proc_macro_configs)
 
       crate_root = source_root
       crate_type = "proc-macro"

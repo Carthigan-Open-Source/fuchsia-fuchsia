@@ -46,6 +46,16 @@ class DefaultBuildFlagsSet:
     rust_common_build_flags: A list of build_flags() labels whose flags will be used by
        actions of all Rust target types.
 
+    rust_proc_macro_build_flags: A list of build_flags() labels used for Rust proc-macro
+        and exec targets.
+
+    rust_non_lto_optimize_source: Optional canonical optimization build_flags()
+        label swapped for rust_non_lto_optimize_target on Rust proc-macro and
+        exec targets after disable_build_flags is applied.
+
+    rust_non_lto_optimize_target: Optional non-LTO optimization build_flags()
+        label substituted for rust_non_lto_optimize_source.
+
     rust_executable_build_flags: A list of extra build_flags() labels, used for actions of
         Rust executable targets only.
 
@@ -64,6 +74,11 @@ class DefaultBuildFlagsSet:
         default_factory=list
     )
     rust_common_build_flags: list[str] = dataclasses.field(default_factory=list)
+    rust_proc_macro_build_flags: list[str] = dataclasses.field(
+        default_factory=list
+    )
+    rust_non_lto_optimize_source: str | None = None
+    rust_non_lto_optimize_target: str | None = None
     rust_executable_build_flags: list[str] = dataclasses.field(
         default_factory=list
     )
@@ -206,6 +221,10 @@ def _check_build_flags_target_exists(fuchsia_dir: Path, label: str) -> bool:
     return target_name in build_file_targets
 
 
+def _resolve_main_label(label: str) -> str:
+    return f"@@{label}" if label.startswith("//") else label
+
+
 def _format_labels(labels: Sequence[str]) -> str:
     if not labels:
         return "[]"
@@ -227,7 +246,7 @@ def _format_labels(labels: Sequence[str]) -> str:
         plain_run.clear()
 
     for label in labels:
-        resolved = f"@@{label}" if label.startswith("//") else label
+        resolved = _resolve_main_label(label)
         if (
             variant_condition := _VARIANT_REMOVED_COMMON_CONFIGS.get(label)
         ) is not None:
@@ -275,6 +294,14 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
                     missing_configs.add(config)
             return filtered
 
+        def resolve_optional_config(config: str | None) -> str | None:
+            if config is None:
+                return None
+            if _check_build_flags_target_exists(fuchsia_dir, config):
+                return config
+            missing_configs.add(config)
+            return None
+
         result_map = DefaultBuildFlagsMap()
 
         # The current default only distinguish between Fuchsia and Linux os values,
@@ -305,6 +332,20 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
                 data = json.load(f)
 
             # LINT.IfChange(DefaultConfigsJsonSchema)
+            resolved_source = resolve_optional_config(
+                data.get("non_lto_optimize_source")
+            )
+            resolved_target = resolve_optional_config(
+                data.get("non_lto_optimize_target")
+            )
+            if resolved_source is not None and resolved_target is not None:
+                non_lto_source, non_lto_target = (
+                    resolved_source,
+                    resolved_target,
+                )
+            else:
+                non_lto_source, non_lto_target = None, None
+
             result_map[name] = DefaultBuildFlagsSet(
                 cxx_common_build_flags=resolve_and_filter_configs(
                     data.get("cxx_common", [])
@@ -318,6 +359,11 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
                 rust_common_build_flags=resolve_and_filter_configs(
                     data.get("rust_common", [])
                 ),
+                rust_proc_macro_build_flags=resolve_and_filter_configs(
+                    data.get("rust_proc_macro", [])
+                ),
+                rust_non_lto_optimize_source=non_lto_source,
+                rust_non_lto_optimize_target=non_lto_target,
                 rust_executable_build_flags=resolve_and_filter_configs(
                     data.get("rust_executable_extra", [])
                 ),
@@ -352,6 +398,23 @@ load("@@//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 """
 
         for name, info in self.items():
+            if (
+                info.rust_non_lto_optimize_source is not None
+                and info.rust_non_lto_optimize_target is not None
+            ):
+                source_label = _resolve_main_label(
+                    info.rust_non_lto_optimize_source
+                )
+                target_label = _resolve_main_label(
+                    info.rust_non_lto_optimize_target
+                )
+                optional_attrs = (
+                    f'    rust_non_lto_optimize_source = "{source_label}",\n'
+                    f'    rust_non_lto_optimize_target = "{target_label}",\n'
+                )
+            else:
+                optional_attrs = ""
+
             content += """
 build_flags_toolchain_instance(
     name = "{name}_default_build_flags",
@@ -359,9 +422,10 @@ build_flags_toolchain_instance(
     cxx_executable_build_flags = {cxx_executable_build_flags},
     cxx_shared_library_build_flags = {cxx_shared_library_build_flags},
     rust_common_build_flags = {rust_common_build_flags},
+    rust_proc_macro_build_flags = {rust_proc_macro_build_flags},
     rust_executable_build_flags = {rust_executable_build_flags},
     rust_shared_library_build_flags = {rust_shared_library_build_flags},
-)
+{optional_attrs})
 
 toolchain(
     name = "{name}_toolchain",
@@ -383,12 +447,16 @@ toolchain(
                 rust_common_build_flags=_format_labels(
                     info.rust_common_build_flags
                 ),
+                rust_proc_macro_build_flags=_format_labels(
+                    info.rust_proc_macro_build_flags
+                ),
                 rust_executable_build_flags=_format_labels(
                     info.rust_executable_build_flags
                 ),
                 rust_shared_library_build_flags=_format_labels(
                     info.rust_shared_library_build_flags
                 ),
+                optional_attrs=optional_attrs,
                 target_compatible_with=info.target_compatible_with,
             )
 

@@ -218,3 +218,65 @@ and Fuchsia targets). However, it introduces important trade-offs:
    in-tree wrapper macros (`rustc_binary`, `rustc_test`, `rustc_dylib`, `rustc_proc_macro`,
    and generated unit tests). Linked Rust targets that directly invoke `@rules_rust`
    definitions without going through these macros will not receive large worker routing.
+
+---
+
+## 4. Disabling LTO for Host, Proc-Macro, and Exec Targets
+
+Build-time tools (host tools, Rust `proc-macro` crates, and Bazel `exec`-transitioned
+dependencies) avoid default LTO/ThinLTO for three reasons:
+
+- **Link latency and worker memory**: Linking build tools with whole-program LTO slows
+  down incremental builds and risks RBE worker OOMs on standard workers.
+- **Proc-macro dynamic loading**: Prebuilt `rustc` `dlopen`s compiled proc-macro shared
+  libraries during host compilation; emitting LLVM bitcode or mismatched LTO/sanitizer
+  state breaks host plugin loading.
+- **Selective opt-out ergonomics**: Individual targets still expect
+  `configs -= [ "//build/config:default_optimize" ]` (GN) or
+  `disable_build_flags = [ "//build/config:default_optimize" ]` (Bazel) to drop
+  default optimization cleanly without leaving fallback non-LTO optimization flags active.
+
+### GN: Host Toolchains and `rust_proc_macro`
+
+1. **Host tools use `host_optimize`**:
+   In `//build/config/compiler.gni`, host toolchains (`is_host || toolchain_environment == "linux"`)
+   evaluate `compilation_settings.host_optimize` from `//build/config/compilation_modes.gni`
+   rather than `fuchsia_optimize`. For example, `balanced` and `release` modes set
+   `fuchsia_optimize = "size_thinlto_clang"` / `"size_lto"` while keeping `host_optimize = "size"`.
+   Host toolchains also ignore Fuchsia-only `select_variant` rules unless explicitly targeted.
+2. **Rust proc-macros (`default_rust_proc_macro_configs` and `//build/rust/rustc_macro.gni`)**:
+   - `//build/config/BUILD.gn` defines `//build/config:default_optimize_without_lto`, which
+     strips `_lto`, `_thinlto`, and `_thinlto_clang` suffixes from `optimize` and forwards to
+     the matching `:optimize_*` config. This keeps non-LTO compiler optimization and sibling
+     configs intact (which GN's flat `configs -= [...]` cannot do inside nested `default_optimize`).
+   - `default_rust_proc_macro_configs` (`//build/config/BUILDCONFIG.gn`) iterates
+     `default_shared_library_configs` in order, replacing `//build/config:default_optimize`
+     in-place with `//build/config:default_optimize_without_lto` and dropping top-level
+     `//build/config/lto{,:lto,:thinlto}` entries so relative flag precedence is preserved.
+   - `set_defaults("rustc_macro")` intentionally keeps `default_shared_library_configs` so
+     build files can write `configs -= [ "//build/config:default_optimize" ]`;
+     `//build/rust/rustc_macro.gni` then replays the same in-place swap late on
+     `invoker.configs`.
+
+### Bazel: Host Platform, `rustc_proc_macro`, and `exec` Targets
+
+1. **Host vs. `exec` configurations**:
+   Unlike GN's separate `host_toolchain` evaluation of `host_optimize`, Bazel passes the
+   top-level Fuchsia `optimize` build setting (`--//build/bazel/config/variables:optimize=<mode>`)
+   and variant `--features` across Bazel's `exec` transition (`-exec-` output configs). As a
+   result, evaluating `//build/config:default_optimize` directly inside an `exec` Rust action
+   during a Fuchsia LTO/ThinLTO build would otherwise inherit Fuchsia's LTO optimization mode.
+2. **Late swap in `@fuchsia_rules_common//build_flags`**:
+   - `//build/bazel/config:bazel_default_configs_json` (`//build/bazel/config/BUILD.gn`)
+     exports `rust_proc_macro` by filtering `default_shared_library_configs` to drop
+     top-level `//build/config/lto{,:lto,:thinlto}` and shared-library/executable extras while
+     retaining `//build/config:default_optimize`, alongside `non_lto_optimize_source`
+     (`//build/config:default_optimize`) and `non_lto_optimize_target`
+     (`//build/config:default_optimize_without_lto`).
+   - `//build/bazel/scripts/bazel_build_flags.py` emits these on `build_flags_toolchain_instance`
+     as `rust_proc_macro_build_flags`, `rust_non_lto_optimize_source`, and
+     `rust_non_lto_optimize_target` (carried on `DefaultBuildFlagsSetInfo`).
+   - `@fuchsia_rules_common//build_flags` provides `apply_rust_non_lto_optimize_swap()`
+     (`//build/bazel_sdk/fuchsia_rules_common/build_flags/toolchain.bzl`) so follow-up
+     Rust toolchain and target rule changes can perform the swap on `proc-macro` and
+     `exec` targets late after `disable_build_flags` has pruned disabled defaults.

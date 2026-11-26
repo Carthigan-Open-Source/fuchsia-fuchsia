@@ -132,6 +132,17 @@ DefaultBuildFlagsSetInfo = provider(
         "rust_common_infos": """
             (list[BuildFlagsInfo]) list of build flags common to all Rust target types
             (libraries, shared libraries and executables).""",
+        "rust_proc_macro_infos": """
+            (list[BuildFlagsInfo]) list of build flags used for Rust proc-macro and exec targets.
+            Keeps the canonical optimize target (see rust_non_lto_optimize_source_label) until
+            apply_rust_non_lto_optimize_swap() runs after disable_build_flags filtering.""",
+        "rust_non_lto_optimize_source_label": """
+            (Label | None) Optional canonical optimization BuildFlagsInfo label replaced on Rust
+            proc-macro and exec targets after disable_build_flags is applied (see
+            //build/config/lto/README.md).""",
+        "rust_non_lto_optimize_target_info": """
+            (BuildFlagsInfo | None) Optional non-LTO optimization BuildFlagsInfo substituted for
+            rust_non_lto_optimize_source_label on Rust proc-macro and exec targets.""",
         "rust_shared_library_infos": """
             (list[BuildFlagsInfo]) list of extra build flags used for Rust shared libraries.""",
         "rust_executable_infos": """

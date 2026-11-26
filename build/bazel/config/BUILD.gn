@@ -74,6 +74,33 @@ generated_file("bazel_default_configs_json") {
                                      "//build/config:shared_library_config",
                                    ])
 
+  # Extract configs added solely for shared libraries (e.g.
+  # //build/config:shared_library_config and :symbol_no_undefined) so both
+  # `cxx_shared_library_extra` and `rust_proc_macro` below can filter/layer
+  # them.
+  _shared_library_extra =
+      filter_exclude(default_shared_library_configs, _common_configs)
+
+  # Filter `default_shared_library_configs` (matching
+  # `default_rust_proc_macro_configs` in BUILDCONFIG.gn) while keeping
+  # `//build/config:default_optimize` in place instead of swapping early.
+  # Excluding top-level LTO, `_shared_library_extra`, and
+  # `executable_config` lets Bazel reuse `rust_proc_macro` for both
+  # `rust_proc_macro` and `exec`-transitioned targets while swapping
+  # `default_optimize` -> `default_optimize_without_lto` late after
+  # `disable_build_flags` has been applied (see //build/config/lto/README.md).
+  # LINT.IfChange(default_rust_proc_macro_configs)
+  _rust_proc_macro_configs =
+      filter_exclude(default_shared_library_configs,
+                     _shared_library_extra + [
+                           "//build/config:executable_config",
+                           "//build/config/lto",
+                           "//build/config/lto:lto",
+                           "//build/config/lto:thinlto",
+                         ])
+
+  # LINT.ThenChange(//build/config/BUILDCONFIG.gn:default_rust_proc_macro_configs)
+
   # Keep these definitions in sync with the set_defaults() calls in
   # //build/config/BUILDCONFIG.gn
   contents = {
@@ -87,17 +114,21 @@ generated_file("bazel_default_configs_json") {
         filter_exclude(default_executable_configs, _common_configs)
 
     # List of extra configs that apply to C++ shared libraries.
-    cxx_shared_library_extra =
-        filter_exclude(default_shared_library_configs, _common_configs)
+    cxx_shared_library_extra = _shared_library_extra
 
     # List of configs that apply to all Rust targets.
     rust_common = _common_configs
 
+    rust_proc_macro = _rust_proc_macro_configs
+    non_lto_optimize_source = "//build/config:default_optimize"
+    non_lto_optimize_target = "//build/config:default_optimize_without_lto"
+
     # List of extra configs that apply to Rust executables.
-    rust_executable_extra = []
+    rust_executable_extra =
+        filter_exclude(default_executable_configs, _common_configs)
 
     # List of extra configs that apply to Rust shared libraries.
-    rust_shared_library_extra = []
+    rust_shared_library_extra = _shared_library_extra
 
     # LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:DefaultConfigsJsonSchema)
   }

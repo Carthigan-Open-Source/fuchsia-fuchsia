@@ -547,6 +547,27 @@ config("default_optimize") {
   configs = [ ":optimize_${optimize}" ]
 }
 
+# Primary optimization level matching default_optimize, without LTO/ThinLTO
+# sub-configs. Modes like *_lto and *_thinlto{,_clang} nest
+# //build/config/lto:{lto,thinlto,thinlto-clang} inside default_optimize, which
+# GN's flat `configs -= [...]` cannot strip without removing default_optimize
+# altogether (and losing -Copt-level=*, :linker_string_merging, and
+# :bp-compression-sort). Stripping the LTO suffixes from `optimize` selects the
+# corresponding non-LTO `:optimize_*` config directly for Rust proc-macro and
+# Bazel exec targets. See //build/config/lto/README.md ("Disabling LTO for Host,
+# Proc-Macro, and Exec Targets").
+_optimize_without_lto =
+    string_replace(
+        string_replace(string_replace(optimize, "_thinlto_clang", ""),
+                       "_thinlto",
+                       ""),
+        "_lto",
+        "")
+
+config("default_optimize_without_lto") {
+  configs = [ ":optimize_${_optimize_without_lto}" ]
+}
+
 config("optimize_none") {
   cflags = [ "-O0" ]
   ldflags = cflags

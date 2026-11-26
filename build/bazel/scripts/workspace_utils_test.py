@@ -479,6 +479,7 @@ build_flags_toolchain_instance(
     cxx_executable_build_flags = [],
     cxx_shared_library_build_flags = [],
     rust_common_build_flags = [],
+    rust_proc_macro_build_flags = [],
     rust_executable_build_flags = [],
     rust_shared_library_build_flags = [],
 )
@@ -496,6 +497,7 @@ build_flags_toolchain_instance(
     cxx_executable_build_flags = [],
     cxx_shared_library_build_flags = [],
     rust_common_build_flags = [],
+    rust_proc_macro_build_flags = [],
     rust_executable_build_flags = [],
     rust_shared_library_build_flags = [],
 )

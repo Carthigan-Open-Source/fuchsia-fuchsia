@@ -18,6 +18,11 @@ load(":providers.bzl", "BuildFlagsInfo", "DefaultBuildFlagsSetInfo")
 #####
 
 def _build_flags_toolchain_instance_impl(ctx):
+    non_lto_source = ctx.attr.rust_non_lto_optimize_source
+    non_lto_target = ctx.attr.rust_non_lto_optimize_target
+    if (non_lto_source == None) != (non_lto_target == None):
+        fail("rust_non_lto_optimize_source and rust_non_lto_optimize_target must both be set or both omitted.")
+
     return [
         platform_common.ToolchainInfo(
             default_flags = DefaultBuildFlagsSetInfo(
@@ -37,6 +42,16 @@ def _build_flags_toolchain_instance_impl(ctx):
                     target[BuildFlagsInfo]
                     for target in ctx.attr.rust_common_build_flags
                 ],
+                rust_proc_macro_infos = [
+                    target[BuildFlagsInfo]
+                    for target in ctx.attr.rust_proc_macro_build_flags
+                ],
+                rust_non_lto_optimize_source_label = (
+                    non_lto_source[BuildFlagsInfo].label if non_lto_source != None else None
+                ),
+                rust_non_lto_optimize_target_info = (
+                    non_lto_target[BuildFlagsInfo] if non_lto_target != None else None
+                ),
                 rust_shared_library_infos = [
                     target[BuildFlagsInfo]
                     for target in ctx.attr.rust_shared_library_build_flags
@@ -48,6 +63,45 @@ def _build_flags_toolchain_instance_impl(ctx):
             ),
         ),
     ]
+
+def apply_rust_non_lto_optimize_swap(build_flags_infos, default_flags, *, disabled_labels = []):
+    """Swap canonical optimization flags for their non-LTO counterpart in-place.
+
+    Bazel exec and proc-macro targets inherit top-level `optimize` build
+    settings (which may select LTO/ThinLTO on Fuchsia builds), yet targets still
+    disable the canonical optimize target (e.g. `default_optimize`) via
+    `disable_build_flags`. Running this swap *after* `compute_final_build_flags_from()`
+    removes LTO in-place without re-introducing optimization flags on opt-out.
+    See `//build/config/lto/README.md` ("Disabling LTO for Host, Proc-Macro, and
+    Exec Targets").
+
+    Args:
+      build_flags_infos: List of BuildFlagsInfo values (after disable_build_flags filtering).
+      default_flags: DefaultBuildFlagsSetInfo from @fuchsia_rules_common//build_flags:toolchain_type.
+      disabled_labels: Optional list of disabled Label values from disable_build_flags.
+    Returns:
+      Updated list of BuildFlagsInfo values preserving first-seen label order.
+    """
+    source_label = default_flags.rust_non_lto_optimize_source_label
+    target_info = default_flags.rust_non_lto_optimize_target_info
+    if source_label == None or target_info == None:
+        return build_flags_infos
+    if target_info.label in disabled_labels:
+        return [
+            info
+            for info in build_flags_infos
+            if info.label != source_label and info.label != target_info.label
+        ]
+    result = []
+    seen_target = False
+    for info in build_flags_infos:
+        candidate = target_info if info.label == source_label else info
+        if candidate.label == target_info.label:
+            if seen_target:
+                continue
+            seen_target = True
+        result.append(candidate)
+    return result
 
 build_flags_toolchain_instance = rule(
     implementation = _build_flags_toolchain_instance_impl,
@@ -67,6 +121,19 @@ build_flags_toolchain_instance = rule(
         ),
         "rust_common_build_flags": attr.label_list(
             doc = "The build_flags() targets to use by default for all Rust targets.",
+            providers = [BuildFlagsInfo],
+        ),
+        "rust_proc_macro_build_flags": attr.label_list(
+            doc = "The build_flags() targets to use by default for Rust proc-macro and exec targets.",
+            providers = [BuildFlagsInfo],
+            default = [],
+        ),
+        "rust_non_lto_optimize_source": attr.label(
+            doc = "Optional canonical optimization build_flags() target replaced for Rust proc-macro and exec targets.",
+            providers = [BuildFlagsInfo],
+        ),
+        "rust_non_lto_optimize_target": attr.label(
+            doc = "Optional non-LTO optimization build_flags() target substituted for rust_non_lto_optimize_source.",
             providers = [BuildFlagsInfo],
         ),
         "rust_shared_library_build_flags": attr.label_list(

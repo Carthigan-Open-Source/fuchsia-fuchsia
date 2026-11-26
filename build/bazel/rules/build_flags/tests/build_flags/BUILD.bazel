@@ -2,11 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load(":host_tests.bzl", "build_flags_info_test")
+load("@rules_fuchsia//common/platforms:utils.bzl", "to_bazel_cpu_name")
+load(
+    ":host_tests.bzl",
+    "apply_rust_non_lto_optimize_swap_test",
+    "build_flags_info_test",
+    "default_optimize_without_lto_test",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -251,4 +258,188 @@ build_flags_info_test(
     expected_link_deps = [":dummy_link_dep"],
     expected_link_inputs = ["BUILD.bazel"],
     target_under_test = ":build_flags_with_extra_link_subflags",
+)
+
+platform(
+    name = "host_size_thinlto_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+        "--//build/bazel/config/variables:optimize=size_thinlto",
+        "--compilation_mode=opt",
+    ],
+)
+
+platform(
+    name = "host_speed_lto_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+        "--//build/bazel/config/variables:optimize=speed_lto",
+        "--compilation_mode=opt",
+    ],
+)
+
+platform(
+    name = "host_size_thinlto_clang_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+        "--//build/bazel/config/variables:optimize=size_thinlto_clang",
+        "--compilation_mode=opt",
+    ],
+)
+
+default_optimize_without_lto_test(
+    name = "default_optimize_without_lto_size_thinlto_test",
+    default_optimize_under_test = "//build/config:default_optimize",
+    default_optimize_without_lto_under_test = "//build/config:default_optimize_without_lto",
+    expected_present_cflags = [
+        "-Os",
+    ],
+    expected_present_rustflags = [
+        "-Copt-level=s",
+        "-Clink-arg=-Wl,-O2",
+        "-Clink-arg=-Wl,--bp-compression-sort=function",
+    ],
+    expected_stripped_cflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_stripped_rustflags = [
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    expected_with_lto_cflags = [
+        "-Os",
+        "-flto=thin",
+    ],
+    expected_with_lto_rustflags = [
+        "-Copt-level=s",
+        "-Clto=thin",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    test_platform = ":host_size_thinlto_platform",
+)
+
+default_optimize_without_lto_test(
+    name = "default_optimize_without_lto_speed_lto_test",
+    default_optimize_under_test = "//build/config:default_optimize",
+    default_optimize_without_lto_under_test = "//build/config:default_optimize_without_lto",
+    expected_present_cflags = [
+        "-O3",
+    ],
+    expected_present_rustflags = [
+        "-Copt-level=3",
+        "-Clink-arg=-Wl,-O2",
+    ],
+    expected_stripped_cflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_stripped_rustflags = [
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    expected_with_lto_cflags = [
+        "-O3",
+        "-flto",
+    ],
+    expected_with_lto_rustflags = [
+        "-Copt-level=3",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    test_platform = ":host_speed_lto_platform",
+)
+
+default_optimize_without_lto_test(
+    name = "default_optimize_without_lto_size_thinlto_clang_test",
+    default_optimize_under_test = "//build/config:default_optimize",
+    default_optimize_without_lto_under_test = "//build/config:default_optimize_without_lto",
+    expected_present_cflags = [
+        "-Os",
+    ],
+    expected_present_ldflags = [
+        "-Os",
+        "-Wl,-O2",
+        "-Wl,--bp-compression-sort=function",
+    ],
+    expected_present_rustflags = [
+        "-Copt-level=s",
+        "-Clink-arg=-Wl,-O2",
+        "-Clink-arg=-Wl,--bp-compression-sort=function",
+    ],
+    expected_stripped_cflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_stripped_ldflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_with_lto_cflags = [
+        "-Os",
+        "-flto=thin",
+    ],
+    expected_with_lto_ldflags = [
+        "-Os",
+        "-flto=thin",
+    ],
+    expected_with_lto_rustflags = [
+        "-Copt-level=s",
+    ],
+    test_platform = ":host_size_thinlto_clang_platform",
+)
+
+build_flags(
+    name = "swap_flag_a",
+    rustflags = ["-Cdebuginfo=1"],
+)
+
+build_flags(
+    name = "swap_source",
+    rustflags = ["-Clto=thin"],
+)
+
+build_flags(
+    name = "swap_target",
+    rustflags = ["-Copt-level=s"],
+)
+
+build_flags(
+    name = "swap_flag_b",
+    rustflags = ["-Dwarnings"],
+)
+
+apply_rust_non_lto_optimize_swap_test(
+    name = "apply_rust_non_lto_optimize_swap_test",
+    flag_a = ":swap_flag_a",
+    flag_b = ":swap_flag_b",
+    source = ":swap_source",
+    target = ":swap_target",
 )

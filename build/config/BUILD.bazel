@@ -646,28 +646,41 @@ compiler_build_flags(
 # applying one of
 # the configs below.
 
+_OPTIMIZE_WITHOUT_LTO = {
+    "none": "none",
+    "debug": "debug",
+    "minimal": "minimal",
+    "moderate": "moderate",
+    "moderate_lto": "moderate",
+    "moderate_thinlto": "moderate",
+    "sanitizer": "sanitizer",
+    "profile": "profile",
+    "coverage": "coverage",
+    "size": "size",
+    "size_lto": "size",
+    "size_thinlto": "size",
+    "size_thinlto_clang": "size",
+    "speed": "speed",
+    "speed_lto": "speed",
+    "speed_thinlto": "speed",
+}
+
 build_flags(
     name = "default_optimize",
     subflags = select({
         "//build/bazel/config/select/optimize:{}".format(opt): [":optimize_{}".format(opt)]
-        for opt in [
-            "none",
-            "debug",
-            "minimal",
-            "moderate",
-            "moderate_lto",
-            "moderate_thinlto",
-            "sanitizer",
-            "profile",
-            "coverage",
-            "size",
-            "size_lto",
-            "size_thinlto",
-            "size_thinlto_clang",
-            "speed",
-            "speed_lto",
-            "speed_thinlto",
-        ]
+        for opt in _OPTIMIZE_WITHOUT_LTO
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# Primary optimization level matching default_optimize, without LTO/ThinLTO
+# subflags (used for Rust proc-macro and exec targets).
+build_flags(
+    name = "default_optimize_without_lto",
+    subflags = select({
+        "//build/bazel/config/select/optimize:{}".format(opt): [":optimize_{}".format(non_lto_opt)]
+        for opt, non_lto_opt in _OPTIMIZE_WITHOUT_LTO.items()
     }),
     visibility = ["//visibility:public"],
 )
