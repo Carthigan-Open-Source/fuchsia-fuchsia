@@ -527,8 +527,10 @@ mod tests {
             max_rx_queues: u64::from(TEST_MAX_RX_QUEUES),
         });
 
-        let driver = started_driver.get_driver().expect("driver");
-        driver.reset_card().await.expect("reset card");
+        started_driver
+            .run_on_driver(async |driver| driver.reset_card().await)
+            .await
+            .expect("reset card");
         assert_data_tree!(env.read_inspect().await, root: {
             is_started: false,
             mtu: u64::from(TEST_MTU),
