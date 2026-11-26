@@ -5,7 +5,6 @@
     name: "virtual-audio-driver",
     include: [ "driver_component/driver.shard.cml" ],
     program: {
-        binary: "driver/virtual-audio-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { compat: "fuchsia,virtual-audio" },
     },

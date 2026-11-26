@@ -4,7 +4,6 @@
 {
     name: "dictionary_offers_child",
     program: {
-        binary: "driver/dictionary_offers_child.so",
         service_connect_validation: "true",
         bind: { service: "fuchsia.dictionaryoffers.test.DataService" },
     },

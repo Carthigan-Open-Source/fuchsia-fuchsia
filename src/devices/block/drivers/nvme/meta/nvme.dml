@@ -19,7 +19,6 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
                     class: "fuchsia.pci.BIND_PCI_CLASS.MASS_STORAGE",
                     subclass: "fuchsia.pci.massstorage.BIND_PCI_SUBCLASS.NVMEM",

@@ -23,7 +23,6 @@
             name: "i2c",
             service: "fuchsia.hardware.i2c.Service",
             primary: true,
-            bind: { service: "fuchsia.hardware.i2c.Service" },
         },
         {
             name: "gpio-reset",

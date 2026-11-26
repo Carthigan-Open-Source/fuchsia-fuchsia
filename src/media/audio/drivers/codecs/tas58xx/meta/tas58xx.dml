@@ -26,7 +26,6 @@
             service: "fuchsia.hardware.i2c.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.i2c.Service",
                 vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
                 did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TAS58xx",
             },

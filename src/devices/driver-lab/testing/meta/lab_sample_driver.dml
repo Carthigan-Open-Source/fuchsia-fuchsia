@@ -8,7 +8,6 @@
         "driver_component/driver.shard.cml",
     ],
     program: {
-        binary: "driver/lab_sample_driver.so",
         bind: {
             rules: { "fuchsia.driver.lab.SAMPLE_DEVICE": "fuchsia.driver.lab.SAMPLE_DEVICE.SELECTED" },
         },

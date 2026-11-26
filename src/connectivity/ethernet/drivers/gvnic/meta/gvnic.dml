@@ -4,9 +4,6 @@
 {
     name: "gvnic",
     include: [ "driver_component/driver.shard.cml" ],
-    program: {
-        binary: "driver/gvnic.so",
-    },
     capabilities: [
         { service: "fuchsia.hardware.network.driver.Service" },
     ],
@@ -16,7 +13,6 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
                     vid: "fuchsia.pci.BIND_PCI_VID.GOOGLE",
                     did: "0x0042",

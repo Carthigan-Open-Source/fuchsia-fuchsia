@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "pci-sdhci",
-    program: {},
     capabilities: [
         { service: "fuchsia.hardware.sdhci.Service" },
     ],
@@ -13,7 +12,6 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
                     class: "fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL",
                     subclass: "0x05",

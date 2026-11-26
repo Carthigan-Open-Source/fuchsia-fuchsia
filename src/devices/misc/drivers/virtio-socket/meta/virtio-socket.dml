@@ -19,7 +19,6 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
                     vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
                     did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_SOCKET",

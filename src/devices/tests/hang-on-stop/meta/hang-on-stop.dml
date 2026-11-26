@@ -4,7 +4,6 @@
 {
     name: "hang_on_stop",
     program: {
-        binary: "driver/hang_on_stop.so",
         bind: {
             rules: { "fuchsia.test.TEST_CHILD": "hang_parent" },
         },

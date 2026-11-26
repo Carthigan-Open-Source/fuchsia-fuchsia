@@ -4,7 +4,6 @@
 {
     name: "buttons",
     include: [],
-    program: {},
     capabilities: [
         { service: "fuchsia.input.report.Service" },
         {

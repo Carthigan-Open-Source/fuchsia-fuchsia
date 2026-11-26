@@ -21,7 +21,6 @@
             name: "eth-board",
             service: "fuchsia.hardware.ethernet.board.Service",
             primary: true,
-            bind: { service: "fuchsia.hardware.ethernet.board.Service" },
         },
         {
             name: "default",

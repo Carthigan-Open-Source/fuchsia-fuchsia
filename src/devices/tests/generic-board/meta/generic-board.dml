@@ -4,7 +4,6 @@
 {
     name: "generic-board",
     program: {
-        binary: "driver/generic-board.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {

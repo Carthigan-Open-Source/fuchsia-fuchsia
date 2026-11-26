@@ -23,7 +23,6 @@
             name: "codec",
             service: "fuchsia.hardware.audio.CodecService",
             primary: true,
-            bind: { service: "fuchsia.hardware.audio.CodecService" },
         },
         {
             name: "alert-gpio",

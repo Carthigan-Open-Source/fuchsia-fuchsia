@@ -4,7 +4,6 @@
 {
     name: "framebuffer-bochs-display",
     include: [ "driver_component/driver.shard.cml" ],
-    program: {},
     capabilities: [
         { service: "fuchsia.hardware.display.engine.Service" },
     ],

@@ -3,9 +3,6 @@
 // found in the LICENSE file.
 {
     name: "dictionary_offers_root",
-    program: {
-        binary: "driver/dictionary_offers_root.so",
-    },
     capabilities: [
         { service: "fuchsia.dictionaryoffers.test.ControlService" },
     ],

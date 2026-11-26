@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "aml-hrtimer",
-    program: {},
     use: [
         {
             config: "fuchsia.power.SuspendEnabled",

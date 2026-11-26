@@ -5,8 +5,6 @@
     name: "lab_root",
     include: [ "driver_component/driver.shard.cml" ],
     program: {
-        binary: "driver/lab_root.so",
-
         // Binds to a node explicitly marked for lab_root (for example one
         // added with
         // `ffx driver test-node add <name> fuchsia.driver.lab.LAB_ROOT=selected`),

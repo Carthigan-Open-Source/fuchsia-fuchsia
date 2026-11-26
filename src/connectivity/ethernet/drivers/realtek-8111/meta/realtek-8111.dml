@@ -13,7 +13,6 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
                     vid: "fuchsia.pci.BIND_PCI_VID.REALTEK",
                     did: "fuchsia.pci.BIND_PCI_DID.RTL8111",

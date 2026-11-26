@@ -5,7 +5,6 @@
     name: "msd_arm",
     include: [ "//src/graphics/drivers/msd-arm-mali/meta/msd_arm.shard.cml" ],
     program: {
-        binary: "driver/msd_arm.so",
         allowed_scheduler_roles: [
             "fuchsia.graphics.drivers.msd-arm-mali.device",
             "fuchsia.graphics.drivers.msd-arm-mali.gpu-interrupt",

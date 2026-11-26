@@ -4,7 +4,6 @@
 {
     name: "fake-usb-peripheral",
     program: {
-        binary: "driver/fake-usb-peripheral.so",
         colocate: "true",
         bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
     },

@@ -9,8 +9,6 @@
         "driver_component/driver.shard.cml",
     ],
     program: {
-        binary: "driver/lab_proxy.so",
-
         // The proxy binds only to nodes explicitly marked as proxy targets.
         // No production node carries this property, so the proxy can never
         // bind opportunistically.

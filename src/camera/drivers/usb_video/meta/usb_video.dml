@@ -5,7 +5,6 @@
     name: "usb_video",
     include: [],
     program: {
-        binary: "driver/usb_video.so",
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
