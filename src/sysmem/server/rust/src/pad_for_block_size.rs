@@ -4,11 +4,11 @@
 
 //! Upper-bound VMO size calculation for `ImageFormatConstraints.pad_for_block_size`.
 //!
-//! Setting `pad_for_block_size` requires a participant to also set `max_size.width` to a value
-//! less than `0xFFFF_FFFF` (and aggregated `max_size.width` must be less than `0x8000_0000`,
-//! otherwise constraint aggregation fails). As long as the participant sets a reasonable value for
-//! `max_size.width` considering use of blocks, that helps a lot to limit space overhead of using
-//! blocks.
+//! Setting `pad_for_block_size` with `height > 1` requires a participant to also set
+//! `max_size.width` to a value less than `0xFFFF_FFFF` (and aggregated `max_size.width` must be
+//! less than `0x8000_0000`, otherwise constraint aggregation fails). As long as the participant
+//! sets a reasonable value for `max_size.width` considering use of blocks, that helps a lot to
+//! limit space overhead of using blocks.
 //!
 //! In some cases a participant may set `max_size.width` to `0x7FFF_FFFF` (the highest value that
 //! avoids failing aggregated constraint sanitization) and if a participant is doing that, it's
@@ -316,10 +316,13 @@ fn accumulate_max_padding_bytes_from_height_lower_bound(
 /// If you're considering making this a tighter upper bound, be careful not to make it way more
 /// complicated or way slower.
 ///
+/// When `pad_for_block_size.height == 1`, returns `buffer_settings_size_bytes` unchanged, since
+/// `bytes_per_row_divisor` already aligns every row to a full block width.
+///
 /// # Panics
 /// Caller must pass already-sanitized/normalized constraints with `pad_for_block_size`,
 /// `pixel_format` (`!= DoNotCare`), `pixel_format_modifier` (`!= DoNotCare`), `min_size`,
-/// `max_size` (`width <= 0xFFFF_FFFE`), `size_alignment`,
+/// `max_size` (`width <= 0xFFFF_FFFE` when `pad_for_block_size.height > 1`), `size_alignment`,
 /// `max_bytes_per_row`, and `bytes_per_row_divisor` (a multiple of and
 /// `>= stride_bytes_per_width_pixel * block_width`) all populated, and `pixel_format_and_modifiers`
 /// empty/`None`.
@@ -368,8 +371,12 @@ pub fn padded_size_from_block_size(
     let constraints_bytes_per_row_divisor = u64::from(constraints.bytes_per_row_divisor.unwrap());
     assert!(constraints_bytes_per_row_divisor >= bytes_per_row_per_block);
     assert_eq!(constraints_bytes_per_row_divisor % bytes_per_row_per_block, 0);
-    // Temporary porting note: matches pre-port C++ `PaddedSizeFromBlockSize`, which asserted
-    // `max_size.width <= 0xFFFF_FFFE` even when `block_size_height == 1`.
+    if block_size_height == 1 {
+        // When `block_size_height == 1`, `bytes_per_row_divisor` already aligns every row to a
+        // full block width, so no extra vertical padding beyond `buffer_settings_size_bytes` is
+        // required (and `max_size.width == u32::MAX` is permitted by `fuchsia.sysmem2`).
+        return Ok(buffer_settings_size_bytes);
+    }
     // The lower `max_size.width` specified by the client, the tighter the bound on max width below.
     assert!(constraints_max_size_width <= 0xFFFF_FFFE);
 
@@ -1472,5 +1479,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[fuchsia::test]
+    fn block_height_one_allows_u32_max_width_with_zero_extra_padding() {
+        let image_constraints = fsysmem2::ImageFormatConstraints {
+            pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+            pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+            min_size: Some(fmath::SizeU { width: 450, height: 450 }),
+            max_size: Some(fmath::SizeU { width: u32::MAX, height: u32::MAX }),
+            bytes_per_row_divisor: Some(64),
+            size_alignment: Some(fmath::SizeU { width: 1, height: 1 }),
+            max_bytes_per_row: Some(u32::MAX),
+            pad_for_block_size: Some(fmath::SizeU { width: 16, height: 1 }),
+            ..Default::default()
+        };
+        let buffer_settings_size_bytes: u64 = 1856 * 450;
+        let padded = padded_size_from_block_size(
+            &image_constraints,
+            buffer_settings_size_bytes,
+            &mut complain_to_stderr,
+        )
+        .unwrap();
+        assert_eq!(padded, buffer_settings_size_bytes);
     }
 }

@@ -1220,9 +1220,34 @@ fn check_sanitize_image_format_constraints(
             constraints.bytes_per_row_divisor = Some(lcm);
         }
 
-        // Temporary porting note: matches pre-port C++ `CheckSanitizeImageFormatConstraints`,
-        // which only combined `bytes_per_row_divisor` with `stride_bytes_per_width_pixel *
-        // pad_for_block_size.width` inside `AccumulateConstraintImageFormat`.
+        // Padding for block size is active whenever `width > 1` or `height > 1`; force
+        // `bytes_per_row_divisor` to a multiple of `stride_bytes_per_width_pixel *
+        // pad_for_block_size.width` (even when `width == 1` and `height > 1`) to prevent a
+        // block-writing producer from clobbering valid pixels at the start of the next row (each
+        // block "pixel" needs its own memory location). Applied even for read-only participants to
+        // avoid unnecessary complexity, and `padded_size_from_block_size` relies on this alignment
+        // when computing padding via `image_format::image_size`. Enforced here (including for
+        // single-participant collections where `accumulate_*` does not run) before
+        // `min_bytes_per_row` / `max_bytes_per_row` rounding and validation below.
+        if pad_block.width > 1 || pad_block.height > 1 {
+            let Some(block_width_in_bytes) =
+                stride_bytes_per_width_pixel.checked_mul(pad_block.width)
+            else {
+                ctx.log_error("stride_bytes_per_width_pixel * pad_for_block_size.width overflow");
+                return false;
+            };
+            let Some(lcm) =
+                checked_lcm_u32(constraints.bytes_per_row_divisor.unwrap(), block_width_in_bytes)
+            else {
+                ctx.log_error(
+                    "bytes_per_row_divisor LCM with pad_for_block_size block width in bytes \
+                     overflowed",
+                );
+                return false;
+            };
+            constraints.bytes_per_row_divisor = Some(lcm);
+        }
+
         constraints.start_offset_divisor =
             Some(constraints.start_offset_divisor.unwrap().max(sample_alignment));
         constraints.min_bytes_per_row = Some(
@@ -1759,35 +1784,23 @@ fn accumulate_constraint_image_format(
         let c_pad = c.pad_for_block_size.unwrap();
         a_pad.width = a_pad.width.max(c_pad.width);
         a_pad.height = a_pad.height.max(c_pad.height);
-        // Padding for block size is active whenever width > 1 or height > 1; ensure
-        // `bytes_per_row_divisor` aligns `bytes_per_row` to a block-width-in-bytes boundary even
-        // when `pad_for_block_size.width == 1`.
-        if a_pad.width > 1 || a_pad.height > 1 {
-            let pfm = fsysmem2::PixelFormatAndModifier {
-                pixel_format: acc.pixel_format.unwrap(),
-                pixel_format_modifier: acc.pixel_format_modifier.unwrap(),
-            };
+    }
+    // `check_sanitize_image_format_constraints` already aligned each participant's
+    // `bytes_per_row_divisor` to `stride_bytes_per_width_pixel * pad_for_block_size.width` (and
+    // rejected `DoNotCare` / non-`Linear` formats when `pad_for_block_size > {1, 1}`), and block
+    // widths are powers of 2 so `pad_block.width` equals their LCM; therefore the accumulated LCM
+    // divisor is already a multiple of `block_width_in_bytes`.
+    #[cfg(debug_assertions)]
+    {
+        let pad_block = acc.pad_for_block_size.unwrap();
+        if pad_block.width > 1 || pad_block.height > 1 {
+            let pfm = sanitized_pixel_format_and_modifier(acc);
             let stride_bytes_per_width_pixel =
                 image_format::stride_bytes_per_width_pixel(&pfm).expect("supported format");
-            let Some(block_width_in_bytes) = stride_bytes_per_width_pixel.checked_mul(a_pad.width)
-            else {
-                ctx.log_error("stride_bytes_per_width_pixel * pad_for_block_size.width overflow");
-                return false;
-            };
-            // Force `bytes_per_row_divisor` to a multiple of `block_width_in_bytes` to prevent a
-            // block-writing producer from clobbering valid pixels at the start of the next row
-            // (each block "pixel" needs its own memory location). Applied even for read-only
-            // participants to avoid unnecessary complexity, and `padded_size_from_block_size`
-            // relies on this alignment when computing padding via `image_format::image_size`.
-            let Some(lcm) =
-                checked_lcm_u32(acc.bytes_per_row_divisor.unwrap(), block_width_in_bytes)
-            else {
-                ctx.log_error(
-                    "!combine_bytes_per_row_divisor_result.is_ok() (for pad_for_block_size.width)",
-                );
-                return false;
-            };
-            acc.bytes_per_row_divisor = Some(lcm);
+            let block_width_in_bytes = stride_bytes_per_width_pixel
+                .checked_mul(pad_block.width)
+                .expect("validated during NotAggregated sanitization");
+            debug_assert_eq!(acc.bytes_per_row_divisor.unwrap() % block_width_in_bytes, 0);
         }
     }
 

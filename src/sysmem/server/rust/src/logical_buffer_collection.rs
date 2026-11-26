@@ -2349,9 +2349,15 @@ impl LogicalBufferCollection {
 
         if let Some(ifc) = &chosen_ifc {
             let pad_block = ifc.pad_for_block_size.expect("pad_for_block_size present");
-            // Temporary porting note: matches pre-port C++ `Allocate`, which called
-            // `PaddedSizeFromBlockSize` whenever `pad_block.width > 1 || pad_block.height > 1`.
-            let size_plus_pad_block = if pad_block.width > 1 || pad_block.height > 1 {
+            // Only call `padded_size_from_block_size` when `pad_block.height > 1`:
+            // - For `{1, 1}`, no block padding was requested, so `B8G8R8`, tiled, and multi-plane
+            //   formats may not satisfy `padded_size_from_block_size` preconditions.
+            // - For `{width > 1, height: 1}`, `check_sanitize_image_format_constraints` has
+            //   already raised `bytes_per_row_divisor` to a multiple of
+            //   `stride_bytes_per_width_pixel * pad_block.width`, so every row is already aligned
+            //   to a full block width and zero extra trailing block-row bytes are needed
+            //   (`padded_size_from_block_size` also returns `logical_size_bytes` unchanged).
+            let size_plus_pad_block = if pad_block.height > 1 {
                 let mut complain_cb =
                     |_loc: &std::panic::Location<'_>, _level: log::Level, message: &str| {
                         self.log_error(message);

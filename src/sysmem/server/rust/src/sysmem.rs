@@ -2268,9 +2268,7 @@ mod tests {
                 image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
                     pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
                     pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
-                    // Temporary porting note: matches pre-port C++ `OverflowPadForBlockSize` in
-                    // `device_test.cc`, which omitted `color_spaces`; `color_spaces` is added in
-                    // the follow-up commit fixing single-participant `pad_for_block_size`.
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
                     pad_for_block_size: Some(fmath::SizeU { width: 0x4000_0000, height: 1 }),
                     ..Default::default()
                 }]),
@@ -2844,6 +2842,248 @@ mod tests {
         c2.set_constraints(Default::default()).unwrap();
         let res = wait_fut.await.unwrap();
         assert_eq!(res.unwrap_err(), fsysmem2::Error::NoMemory);
+    }
+
+    #[fuchsia::test]
+    async fn single_participant_pad_for_block_size_succeeds() {
+        let env = TestSysmem::new();
+        let coll = env.allocate_non_shared();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    min_size: Some(fmath::SizeU { width: 17, height: 5 }),
+                    max_size: Some(fmath::SizeU { width: 128, height: 64 }),
+                    pad_for_block_size: Some(fmath::SizeU { width: 16, height: 4 }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let info = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("single-participant pad_for_block_size succeeds")
+            .buffer_collection_info
+            .unwrap();
+        let ifc = info.settings.unwrap().image_format_constraints.unwrap();
+        // 16 pixels * 4 bytes/pixel = 64-byte row alignment.
+        assert_eq!(ifc.bytes_per_row_divisor, Some(64));
+    }
+
+    #[fuchsia::test]
+    async fn single_participant_pad_for_block_size_height_only_aligns_b8g8r8() {
+        let env = TestSysmem::new();
+        let coll = env.allocate_non_shared();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::B8G8R8),
+                    pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    min_size: Some(fmath::SizeU { width: 17, height: 5 }),
+                    max_size: Some(fmath::SizeU { width: 128, height: 64 }),
+                    pad_for_block_size: Some(fmath::SizeU { width: 1, height: 4 }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let info = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("single-participant B8G8R8 pad_for_block_size {1, 4} succeeds")
+            .buffer_collection_info
+            .unwrap();
+        let ifc = info.settings.unwrap().image_format_constraints.unwrap();
+        // `height > 1` activates block-size alignment even when `width == 1`:
+        // 1 pixel * 3 bytes/pixel = 3-byte row alignment.
+        assert_eq!(ifc.bytes_per_row_divisor, Some(3));
+    }
+
+    #[fuchsia::test]
+    async fn pad_for_block_size_height_one_with_unset_max_width_succeeds() {
+        let env = TestSysmem::new();
+        let page_size_u32 = zx::system_get_page_size();
+        let page_size = u64::from(page_size_u32);
+        let coll = env.allocate_non_shared();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    // 17 pixels * 4 bytes rounded up to 64 = 128 bytes/row, so
+                    // `page_size / 128` rows lands on an exact page boundary.
+                    min_size: Some(fmath::SizeU { width: 17, height: page_size_u32 / 128 }),
+                    // Intentionally leave `max_size` unset (`u32::MAX`) while `height == 1`.
+                    pad_for_block_size: Some(fmath::SizeU { width: 16, height: 1 }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let info = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("pad_for_block_size height=1 with unset max_size.width succeeds")
+            .buffer_collection_info
+            .unwrap();
+        let settings = info.settings.unwrap();
+        let ifc = settings.image_format_constraints.unwrap();
+        let buffer_settings = settings.buffer_settings.unwrap();
+        let buffers = info.buffers.unwrap();
+        let vmo = buffers[0].vmo.as_ref().unwrap();
+        assert_eq!(ifc.bytes_per_row_divisor, Some(64));
+        // Logical `size_bytes` is finalized before `pad_for_block_size`, while `raw_vmo_size` and
+        // the allocated VMO size include any trailing block padding. Because the logical size hits
+        // an exact page boundary, any extra vertical padding for `height == 1` would push
+        // `raw_vmo_size` and the VMO size above `page_size`.
+        assert_eq!(buffer_settings.size_bytes, Some(page_size));
+        assert_eq!(buffer_settings.raw_vmo_size, Some(page_size));
+        assert_eq!(vmo.get_size().unwrap(), page_size);
+    }
+
+    #[fuchsia::test]
+    async fn single_participant_pad_for_block_size_lcm_divisor() {
+        let env = TestSysmem::new();
+        let coll = env.allocate_non_shared();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    min_size: Some(fmath::SizeU { width: 17, height: 5 }),
+                    max_size: Some(fmath::SizeU { width: 128, height: 64 }),
+                    bytes_per_row_divisor: Some(96),
+                    pad_for_block_size: Some(fmath::SizeU { width: 16, height: 4 }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let info = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("single-participant pad_for_block_size LCM succeeds")
+            .buffer_collection_info
+            .unwrap();
+        let ifc = info.settings.unwrap().image_format_constraints.unwrap();
+        // lcm(96, 16 * 4) = lcm(96, 64) = 192.
+        assert_eq!(ifc.bytes_per_row_divisor, Some(192));
+    }
+
+    #[fuchsia::test]
+    async fn single_participant_pad_for_block_size_lcm_overflow_fails() {
+        let env = TestSysmem::new();
+        let coll = env.allocate_non_shared();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                    color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                    min_size: Some(fmath::SizeU { width: 17, height: 5 }),
+                    bytes_per_row_divisor: Some(3),
+                    // 4 * 0x2000_0000 = 0x8000_0000 passes `checked_mul`, then
+                    // `checked_lcm_u32(lcm(3, 4) = 12, 0x8000_0000)` overflows `u32`.
+                    pad_for_block_size: Some(fmath::SizeU { width: 0x2000_0000, height: 1 }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(coll.wait_for_all_buffers_allocated().await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn single_participant_pad_for_block_size_tight_max_bytes_per_row_rejects_collection() {
+        let env = TestSysmem::new();
+        let coll = env.allocate_non_shared();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ | fsysmem2::CPU_USAGE_WRITE),
+                    ..Default::default()
+                }),
+                image_format_constraints: Some(vec![
+                    // `pad_for_block_size.width = 16` raises `bytes_per_row_divisor` to 64 before
+                    // `max_bytes_per_row` (96 -> rounded down to 64) and `minimum_row_bytes`
+                    // (17 * 4 = 68 -> rounded up to 128 > 64) validation, so entry 0 must fail
+                    // `NotAggregated` sanitization rather than being pruned in `Aggregated` in
+                    // favor of entry 1.
+                    fsysmem2::ImageFormatConstraints {
+                        pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                        pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                        color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                        min_size: Some(fmath::SizeU { width: 17, height: 5 }),
+                        max_bytes_per_row: Some(96),
+                        pad_for_block_size: Some(fmath::SizeU { width: 16, height: 1 }),
+                        ..Default::default()
+                    },
+                    fsysmem2::ImageFormatConstraints {
+                        pixel_format: Some(fimages2::PixelFormat::B8G8R8A8),
+                        pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                        color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+                        min_size: Some(fmath::SizeU { width: 17, height: 5 }),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(coll.wait_for_all_buffers_allocated().await.is_err());
     }
 
     #[fuchsia::test]
