@@ -2,9 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":starnix_uapi-tests"],
+    visibility = ["//src/starnix/lib:__pkg__"],
+)
 
 rustc_library(
     name = "starnix_uapi",
@@ -56,7 +64,6 @@ rustc_library(
     crate_name = "starnix_uapi",
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
-    test_deps = ["//src/lib/fuchsia"],
     version = "0.1.0",
     visibility = [
         "//src/starnix/kernel:__subpackages__",
@@ -66,7 +73,6 @@ rustc_library(
         "//src/starnix/tests/selinux/bench:__pkg__",
         "//src/storage/crypt/starnix:__pkg__",
     ],
-    with_unit_tests = True,
     deps = [
         "//sdk/rust/zx-status",
         "//sdk/rust/zx-types",
@@ -82,4 +88,20 @@ rustc_library(
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+rustc_test(
+    name = "starnix_uapi_test",
+    crate = ":starnix_uapi",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "starnix_uapi-tests",
+    # Tests exercise failure cases, so ERROR logs are expected.
+    max_log_severity = "ERROR",
+    unit_tests = [":starnix_uapi_test"],
 )

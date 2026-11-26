@@ -2,11 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":starnix_ext-tests"],
+    visibility = ["//src/starnix/lib:__pkg__"],
 )
 
 rustc_library(
@@ -19,5 +27,23 @@ rustc_library(
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
     version = "0.1.0",
-    with_unit_tests = True,
+    visibility = [
+        "//src/starnix/lib:__subpackages__",
+        "//src/starnix/modules/device_mapper:__pkg__",
+        "//src/starnix/modules/loop:__pkg__",
+    ],
+)
+
+rustc_test(
+    name = "starnix_ext_test",
+    crate = ":starnix_ext",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "starnix_ext-tests",
+    # Tests exercise failure cases, so ERROR logs are expected.
+    max_log_severity = "ERROR",
+    unit_tests = [":starnix_ext_test"],
 )

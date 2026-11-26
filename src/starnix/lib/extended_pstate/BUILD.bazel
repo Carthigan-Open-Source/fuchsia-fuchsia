@@ -3,9 +3,30 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":starnix_extended_pstate-unittests"],
+    visibility = ["//src/starnix/lib:__pkg__"],
+)
 
 fx_cc_library(
     name = "aarch64_assembly",
@@ -49,13 +70,22 @@ rustc_library(
         "@platforms//cpu:riscv64": [":riscv64_assembly"],
     }),
     lint_config = "//src/starnix/build:kernel_library_config",
-    test_deps = ["//src/lib/fuchsia"],
     visibility = ["//src/starnix/kernel:__subpackages__"],
-    with_unit_tests = True,
     deps = ["//third_party/rust_crates/vendor:static_assertions"] + select({
         "@platforms//cpu:arm64": ["//sdk/rust/zx"],
         "//conditions:default": [],
     }),
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Sets only the GN output_name; bazel2gn rejects the generic "lib_test".
+    crate_name = "extended_pstate_lib_test",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
 )
 
 rustc_binary(
@@ -65,11 +95,37 @@ rustc_binary(
     crate_root = "src/benchmark.rs",
     edition = "2024",
     lint_config = "//src/starnix/config:starnix_clippy_lints",
-    with_unit_tests = True,
     deps = [
         ":lib",
         "//src/developer/fuchsia-criterion",
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:criterion",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "extended_pstate_bench",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    component_name = "extended_pstate_bench",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/extended_pstate_bench.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_unittest_package(
+    name = "starnix_extended_pstate-unittests",
+    unit_tests = [":lib_test"],
 )

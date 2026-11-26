@@ -15,18 +15,8 @@ group("benchmarks") {
   deps = [ ":extended_pstate_bench" ]
 }
 
-fuchsia_component("component") {
-  component_name = "extended_pstate_bench"
-  manifest = "meta/extended_pstate_bench.cml"
-  deps = [ ":bin" ]
-}
-
 fuchsia_package("extended_pstate") {
   deps = [ ":component" ]
-}
-
-fuchsia_unittest_package("starnix_extended_pstate-unittests") {
-  deps = [ ":lib_test" ]
 }
 
 fuchsia_component_perf_test("extended_pstate_bench") {
@@ -95,16 +85,43 @@ rustc_library("lib") {
     link_deps = [ ":riscv64_assembly" ]
   }
   lint_config = "//src/starnix/build:kernel_library_config"
-  test_deps = [ "//src/lib/fuchsia" ]
   visibility = [
     ":*",
     "//src/starnix/kernel/*",
   ]
-  with_unit_tests = true
   deps = []
   deps += [ "//third_party/rust_crates:static_assertions" ]
   if (current_cpu == "arm64") {
     deps += [ "//sdk/rust/zx" ]
+  }
+}
+if (is_fuchsia) {
+  rustc_test("lib_test") {
+    sources = []
+    sources += [ "src/lib.rs" ]
+    if (current_cpu == "x64") {
+      sources += [ "src/x86_64.rs" ]
+    } else if (current_cpu == "arm64") {
+      sources += [ "src/aarch64.rs" ]
+    } else if (current_cpu == "riscv64") {
+      sources += [ "src/riscv64.rs" ]
+    }
+    edition = "2024"
+    if (current_cpu == "x64") {
+      link_deps = [ ":x64_assembly" ]
+    } else if (current_cpu == "arm64") {
+      link_deps = [ ":aarch64_assembly" ]
+    } else if (current_cpu == "riscv64") {
+      link_deps = [ ":riscv64_assembly" ]
+    }
+    deps = []
+    deps += [ "//third_party/rust_crates:static_assertions" ]
+    if (current_cpu == "arm64") {
+      deps += [ "//sdk/rust/zx" ]
+    }
+    deps += [ "//src/lib/fuchsia" ]
+    output_name = "extended_pstate_lib_test"
+    lint_config = "//src/starnix/build:kernel_library_config"
   }
 }
 
@@ -114,11 +131,26 @@ rustc_binary("bin") {
   source_root = "src/benchmark.rs"
   edition = "2024"
   lint_config = "//src/starnix/config:starnix_clippy_lints"
-  with_unit_tests = true
   deps = [
     ":lib",
     "//src/developer/fuchsia-criterion",
     "//src/lib/fuchsia",
     "//third_party/rust_crates:criterion",
   ]
+}
+
+fuchsia_component_manifest("component_manifest") {
+  component_name = "extended_pstate_bench"
+  manifest = "meta/extended_pstate_bench.cml"
+}
+
+fuchsia_component("component") {
+  cm_label = ":component_manifest"
+  deps = [ ":bin" ]
+}
+
+fuchsia_unittest_package("starnix_extended_pstate-unittests") {
+  package_name = "starnix_extended_pstate-unittests-gn"
+  component_name = "starnix_extended_pstate-unittests"
+  deps = [ ":lib_test" ]
 }
