@@ -326,6 +326,7 @@ group("tests") {
     ":lib_test($host_toolchain)",
     "//src/storage/fxfs:type_fingerprints_golden_test",
     "//src/storage/fxfs/benches:tests",
+    "//src/storage/fxfs/serialization:tests",
     "//src/storage/fxfs/tools:tests",
     "//src/storage/fxfs/transaction_fifo:tests",
     "//src/storage/fxfs/unicode:tests",

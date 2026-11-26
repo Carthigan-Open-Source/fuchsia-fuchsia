@@ -1,0 +1,681 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Procedural derive macro for `fxfs_serialization::FxfsSerialization`.
+//!
+//! Generates `serialize_into`, `deserialize_from`, `serialized_size`, and `fingerprint`
+//! implementations for structs (named, tuple, and unit) and enums, matching `bincode`
+//! (`DefaultOptions`) wire encoding and `type-fprint` (`TypeFingerprint`) structural fingerprint
+//! strings.
+
+use proc_macro2::TokenStream;
+use quote::quote;
+use std::collections::HashSet;
+use syn::{
+    Data, DataEnum, DataStruct, DeriveInput, Fields, GenericArgument, GenericParam, Generics,
+    Ident, Index, PathArguments, ReturnType, Type, parse_macro_input,
+};
+
+/// Derives `::fxfs_serialization::FxfsSerialization` for a struct or enum.
+///
+/// # Constraints
+/// - Unions are not supported and fail to compile.
+/// - Enums are limited to at most 251 variants (tags `0..=250`) so discriminants encode as a
+///   single varint byte matching `bincode`; enums with more than 251 variants fail to compile.
+/// - Explicit Rust enum discriminant values are ignored; variants are encoded using 0-based
+///   declaration order, matching `serde` and `bincode`.
+///
+/// # Supported `#[fxfs_serialize(...)]` attributes
+/// - On enum variants: `#[fxfs_serialize(skip)]` reserves the variant's discriminant index without
+///   allowing the variant to be serialized or deserialized.
+#[proc_macro_derive(FxfsSerialization, attributes(fxfs_serialize))]
+pub fn derive_fxfs_serialization(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match derive_fxfs_serialization_impl(&input) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Inner implementation of [`derive_fxfs_serialization`], separated from the `proc_macro` entry
+/// point so it can be unit tested directly with `proc_macro2::TokenStream`.
+fn derive_fxfs_serialization_impl(input: &DeriveInput) -> syn::Result<TokenStream> {
+    match &input.data {
+        Data::Struct(data) => handle_struct(input, data),
+        Data::Enum(data) => handle_enum(input, data),
+        Data::Union(_) => Err(syn::Error::new_spanned(input, "unions are not supported")),
+    }
+}
+
+/// Returns the qualified trait projection `<T as ::fxfs_serialization::FxfsSerialization>` used to
+/// invoke serialization methods on a field of type `ty`.
+fn field_ser_ty(ty: &syn::Type) -> TokenStream {
+    quote! { <#ty as ::fxfs_serialization::FxfsSerialization> }
+}
+
+/// Collects the names of declared generic type parameters from `generics`.
+fn declared_type_params(generics: &Generics) -> HashSet<Ident> {
+    generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(type_param) => Some(type_param.ident.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Recursively walks `ty` and records any type parameter from `declared` that appears in `ty` into
+/// `used`.
+fn collect_type_params(ty: &Type, declared: &HashSet<Ident>, used: &mut HashSet<Ident>) {
+    match ty {
+        Type::Path(type_path) => {
+            if let Some(qself) = &type_path.qself {
+                collect_type_params(&qself.ty, declared, used);
+            } else if type_path.path.leading_colon.is_none()
+                && let Some(first) = type_path.path.segments.first()
+                && declared.contains(&first.ident)
+            {
+                used.insert(first.ident.clone());
+            }
+            for segment in &type_path.path.segments {
+                match &segment.arguments {
+                    PathArguments::None => {}
+                    PathArguments::AngleBracketed(args) => {
+                        for arg in &args.args {
+                            match arg {
+                                GenericArgument::Type(inner) => {
+                                    collect_type_params(inner, declared, used);
+                                }
+                                GenericArgument::AssocType(assoc) => {
+                                    collect_type_params(&assoc.ty, declared, used);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    PathArguments::Parenthesized(args) => {
+                        for input in &args.inputs {
+                            collect_type_params(&input.ty, declared, used);
+                        }
+                        if let ReturnType::Type(_, ret) = &args.output {
+                            collect_type_params(ret, declared, used);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Array(arr) => collect_type_params(&arr.elem, declared, used),
+        Type::Group(group) => collect_type_params(&group.elem, declared, used),
+        Type::Paren(paren) => collect_type_params(&paren.elem, declared, used),
+        Type::Ptr(ptr) => collect_type_params(&ptr.elem, declared, used),
+        Type::Reference(reference) => collect_type_params(&reference.elem, declared, used),
+        Type::Slice(slice) => collect_type_params(&slice.elem, declared, used),
+        Type::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                collect_type_params(elem, declared, used);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects every declared generic type parameter referenced by any field in `fields`.
+fn collect_fields_type_params(
+    fields: &Fields,
+    declared: &HashSet<Ident>,
+    used: &mut HashSet<Ident>,
+) {
+    for field in fields {
+        collect_type_params(&field.ty, declared, used);
+    }
+}
+
+/// Adds a `::fxfs_serialization::FxfsSerialization` trait bound to every generic type parameter in
+/// `used`, leaving parameters that only appear in skipped enum variants unconstrained.
+fn add_trait_bounds(mut generics: Generics, used: &HashSet<Ident>) -> Generics {
+    for param in &mut generics.params {
+        if let GenericParam::Type(ref mut type_param) = *param
+            && used.contains(&type_param.ident)
+        {
+            type_param.bounds.push(syn::parse_quote!(::fxfs_serialization::FxfsSerialization));
+        }
+    }
+    generics
+}
+
+/// Builds `push_str` statements that append `items` to `__s`, separated by `","`.
+fn push_comma_separated(items: impl IntoIterator<Item = TokenStream>) -> TokenStream {
+    let mut stmts = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if i != 0 {
+            stmts.push(quote! { __s.push_str(","); });
+        }
+        stmts.push(item);
+    }
+    quote! { #(#stmts)* }
+}
+
+/// Code fragments generated for the fields of a struct or an enum variant.
+struct ProcessedFields {
+    /// Pattern fragments for destructuring enum variant fields (`ref __f0, ref __f1, ...` for
+    /// tuple variants, or `field: ref __f0, ...` for struct variants so field names like `writer`
+    /// or `reader` never shadow generated method parameters and `match *self` handles uninhabited
+    /// enums without moving fields).
+    patterns: Vec<TokenStream>,
+    /// Statements that serialize each field in declaration order into `__writer`.
+    serialize_stmts: Vec<TokenStream>,
+    /// Expression that deserializes all fields in declaration order and constructs the struct or
+    /// enum variant via `ctor_path`.
+    construct_expr: TokenStream,
+    /// Expressions computing the serialized byte size of each field.
+    size_exprs: Vec<TokenStream>,
+    /// Statements that append each field's fingerprint fragment (`name:Type` for named fields or
+    /// `Type` for unnamed fields) to `__s`.
+    fp_fields: Vec<TokenStream>,
+}
+
+/// Rejects any `#[fxfs_serialize(...)]` attributes on items where no attribute keys are supported.
+fn reject_fxfs_serialize_attrs(attrs: &[syn::Attribute]) -> syn::Result<()> {
+    for attr in attrs {
+        if attr.path().is_ident("fxfs_serialize") {
+            return Err(syn::Error::new_spanned(attr, "unrecognized fxfs_serialize attribute"));
+        }
+    }
+    Ok(())
+}
+
+/// Generates serialization, deserialization, size, and fingerprint fragments for `fields`.
+///
+/// When `is_struct` is `true`, field accesses read from `&self.<field>`; when `false` (for enum
+/// variants), field accesses read from the destructured synthetic pattern bindings (`__f0`, ...).
+fn process_fields(
+    fields: &Fields,
+    ctor_path: TokenStream,
+    is_struct: bool,
+) -> syn::Result<ProcessedFields> {
+    let mut patterns = Vec::new();
+    let mut serialize_stmts = Vec::new();
+    let mut deser_inits = Vec::new();
+    let mut size_exprs = Vec::new();
+    let mut fp_fields = Vec::new();
+
+    match fields {
+        Fields::Named(named) => {
+            for (i, field) in named.named.iter().enumerate() {
+                reject_fxfs_serialize_attrs(&field.attrs)?;
+                let name = field.ident.as_ref().unwrap();
+                let bind = Ident::new(&format!("__f{i}"), proc_macro2::Span::call_site());
+                let ser_ty = field_ser_ty(&field.ty);
+                let access = if is_struct {
+                    quote! { &self.#name }
+                } else {
+                    quote! { #bind }
+                };
+
+                patterns.push(quote! { #name: ref #bind });
+                serialize_stmts.push(quote! { #ser_ty::serialize_into(#access, __writer)?; });
+                deser_inits.push(quote! {
+                    #name: #ser_ty::deserialize_from(__reader)?
+                });
+                size_exprs.push(quote! { #ser_ty::serialized_size(#access) });
+                let name_prefix = format!("{name}:");
+                fp_fields.push(quote! {
+                    __s.push_str(#name_prefix);
+                    __s.push_str(&#ser_ty::fingerprint());
+                });
+            }
+            let construct_expr = quote! { #ctor_path { #(#deser_inits),* } };
+            Ok(ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields })
+        }
+        Fields::Unnamed(unnamed) => {
+            for (i, field) in unnamed.unnamed.iter().enumerate() {
+                reject_fxfs_serialize_attrs(&field.attrs)?;
+                let idx = Index::from(i);
+                let bind = Ident::new(&format!("__f{i}"), proc_macro2::Span::call_site());
+                let ser_ty = field_ser_ty(&field.ty);
+                let access = if is_struct {
+                    quote! { &self.#idx }
+                } else {
+                    quote! { #bind }
+                };
+
+                patterns.push(quote! { ref #bind });
+                serialize_stmts.push(quote! { #ser_ty::serialize_into(#access, __writer)?; });
+                deser_inits.push(quote! {
+                    #ser_ty::deserialize_from(__reader)?
+                });
+                size_exprs.push(quote! { #ser_ty::serialized_size(#access) });
+                fp_fields.push(quote! { __s.push_str(&#ser_ty::fingerprint()); });
+            }
+            let construct_expr = quote! { #ctor_path(#(#deser_inits),*) };
+            Ok(ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields })
+        }
+        Fields::Unit => Ok(ProcessedFields {
+            patterns,
+            serialize_stmts,
+            construct_expr: ctor_path,
+            size_exprs,
+            fp_fields,
+        }),
+    }
+}
+
+/// Generates the `FxfsSerialization` implementation for a struct.
+fn handle_struct(input: &DeriveInput, data: &DataStruct) -> syn::Result<TokenStream> {
+    reject_fxfs_serialize_attrs(&input.attrs)?;
+    let ident = &input.ident;
+    let declared = declared_type_params(&input.generics);
+    let mut used = HashSet::new();
+    collect_fields_type_params(&data.fields, &declared, &mut used);
+    let generics = add_trait_bounds(input.generics.clone(), &used);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    let ProcessedFields { serialize_stmts, construct_expr, size_exprs, fp_fields, .. } =
+        process_fields(&data.fields, quote! { Self }, true)?;
+
+    let fp_stmts = push_comma_separated(fp_fields);
+    let fp_body = quote! {
+        let mut __s = ::std::string::String::new();
+        __s.push_str("struct {");
+        #fp_stmts
+        __s.push_str("}");
+        __s
+    };
+
+    let size_body = if size_exprs.is_empty() {
+        quote! { 0 }
+    } else {
+        quote! { #(#size_exprs)+* }
+    };
+
+    Ok(quote! {
+        #[automatically_derived]
+        impl #impl_generics ::fxfs_serialization::FxfsSerialization
+            for #ident #ty_generics #where_clause
+        {
+            #[inline]
+            fn serialize_into<__FxfsWriter: ::fxfs_serialization::Writer>(
+                &self,
+                __writer: &mut __FxfsWriter,
+            ) -> ::core::result::Result<(), ::fxfs_serialization::SerializeError> {
+                #(#serialize_stmts)*
+                ::core::result::Result::Ok(())
+            }
+
+            #[inline]
+            fn deserialize_from<__FxfsReader: ::fxfs_serialization::Reader>(
+                __reader: &mut __FxfsReader,
+            ) -> ::core::result::Result<Self, ::fxfs_serialization::DeserializeError> {
+                ::core::result::Result::Ok(#construct_expr)
+            }
+
+            #[inline]
+            fn serialized_size(&self) -> u64 {
+                #size_body
+            }
+
+            fn fingerprint() -> ::std::string::String {
+                #fp_body
+            }
+        }
+    })
+}
+
+/// Generates the `FxfsSerialization` implementation for an enum.
+///
+/// Enum variants are numbered sequentially (`0u8`, `1u8`, ...) in declaration order up to tag
+/// `250` (at most 251 variants) and encoded as a single `u8` tag followed by the variant's fields,
+/// matching single-byte `bincode` `u32` varint tags without varint decoding overhead.
+///
+/// Variants annotated with `#[fxfs_serialize(skip)]` retain their position in the discriminant
+/// sequence so that subsequent variants keep their on-disk tags, but attempting to serialize or
+/// deserialize a skipped variant returns `SkippedVariant`. In `fingerprint()`, non-trailing skipped
+/// variants are rendered as `"<skipped>"` while trailing skipped variants are omitted, matching
+/// `type-fprint`.
+fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream> {
+    reject_fxfs_serialize_attrs(&input.attrs)?;
+    if data.variants.len() > 251 {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "enums with more than 251 variants are not supported",
+        ));
+    }
+    let ident = &input.ident;
+    let declared = declared_type_params(&input.generics);
+    let mut used = HashSet::new();
+
+    let mut serialize_arms = Vec::new();
+    let mut deserialize_arms = Vec::new();
+    let mut size_arms = Vec::new();
+    let mut variant_fps: Vec<Option<TokenStream>> = Vec::new();
+
+    for (tag, variant) in data.variants.iter().enumerate() {
+        let var_name = &variant.ident;
+        let tag_u8 = tag as u8;
+
+        let mut skip = false;
+        for attr in &variant.attrs {
+            if attr.path().is_ident("fxfs_serialize") {
+                let mut parsed_any = false;
+                attr.parse_nested_meta(|meta| {
+                    parsed_any = true;
+                    if meta.path.is_ident("skip") {
+                        if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+                            return Err(meta.error("skip does not accept a value or arguments"));
+                        }
+                        skip = true;
+                    } else {
+                        return Err(meta.error("unrecognized fxfs_serialize attribute"));
+                    }
+                    Ok(())
+                })?;
+                if !parsed_any {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "empty fxfs_serialize attribute is not allowed",
+                    ));
+                }
+            }
+        }
+
+        if skip {
+            for field in &variant.fields {
+                reject_fxfs_serialize_attrs(&field.attrs)?;
+            }
+            serialize_arms.push(quote! {
+                Self::#var_name { .. } => {
+                    ::core::result::Result::Err(
+                        ::fxfs_serialization::SerializeError::SkippedVariant,
+                    )
+                }
+            });
+            deserialize_arms.push(quote! {
+                #tag_u8 => {
+                    ::core::result::Result::Err(
+                        ::fxfs_serialization::DeserializeError::SkippedVariant,
+                    )
+                }
+            });
+            size_arms.push(quote! {
+                Self::#var_name { .. } => 0,
+            });
+            variant_fps.push(None);
+            continue;
+        }
+
+        collect_fields_type_params(&variant.fields, &declared, &mut used);
+        let ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields } =
+            process_fields(&variant.fields, quote! { Self::#var_name }, false)?;
+
+        let pat = match &variant.fields {
+            Fields::Unit => quote! { Self::#var_name },
+            Fields::Unnamed(_) => quote! { Self::#var_name(#(#patterns),*) },
+            Fields::Named(_) => quote! { Self::#var_name { #(#patterns),* } },
+        };
+
+        serialize_arms.push(quote! {
+            #pat => {
+                <u8 as ::fxfs_serialization::FxfsSerialization>::serialize_into(
+                    &#tag_u8,
+                    __writer,
+                )?;
+                #(#serialize_stmts)*
+                ::core::result::Result::Ok(())
+            }
+        });
+
+        deserialize_arms.push(quote! {
+            #tag_u8 => ::core::result::Result::Ok(#construct_expr),
+        });
+
+        size_arms.push(quote! {
+            #pat => 1 #(+ #size_exprs)*,
+        });
+
+        let var_name_str = var_name.to_string();
+        let fp_stmt = if fp_fields.is_empty() {
+            quote! { __s.push_str(#var_name_str); }
+        } else {
+            let var_open = format!("{var_name}(");
+            let fp_field_stmts = push_comma_separated(fp_fields);
+            quote! {
+                __s.push_str(#var_open);
+                #fp_field_stmts
+                __s.push_str(")");
+            }
+        };
+        variant_fps.push(Some(fp_stmt));
+    }
+
+    let generics = add_trait_bounds(input.generics.clone(), &used);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    // Trailing skipped variants do not affect earlier variant tags and are omitted from the
+    // fingerprint to match `type-fprint`.
+    while matches!(variant_fps.last(), Some(None)) {
+        variant_fps.pop();
+    }
+
+    let fp_stmts = push_comma_separated(
+        variant_fps.into_iter().map(|v| v.unwrap_or_else(|| quote! { __s.push_str("<skipped>"); })),
+    );
+    let fp_body = quote! {
+        let mut __s = ::std::string::String::new();
+        __s.push_str("enum {");
+        #fp_stmts
+        __s.push_str("}");
+        __s
+    };
+
+    Ok(quote! {
+        #[automatically_derived]
+        impl #impl_generics ::fxfs_serialization::FxfsSerialization
+            for #ident #ty_generics #where_clause
+        {
+            #[inline]
+            fn serialize_into<__FxfsWriter: ::fxfs_serialization::Writer>(
+                &self,
+                __writer: &mut __FxfsWriter,
+            ) -> ::core::result::Result<(), ::fxfs_serialization::SerializeError> {
+                match *self {
+                    #(#serialize_arms)*
+                }
+            }
+
+            #[inline]
+            fn deserialize_from<__FxfsReader: ::fxfs_serialization::Reader>(
+                __reader: &mut __FxfsReader,
+            ) -> ::core::result::Result<Self, ::fxfs_serialization::DeserializeError> {
+                let __tag = <u8 as ::fxfs_serialization::FxfsSerialization>::deserialize_from(
+                    __reader,
+                )?;
+                match __tag {
+                    #(#deserialize_arms)*
+                    _ => ::core::result::Result::Err(
+                        ::fxfs_serialization::DeserializeError::InvalidEnumTag,
+                    ),
+                }
+            }
+
+            #[inline]
+            fn serialized_size(&self) -> u64 {
+                match *self {
+                    #(#size_arms)*
+                }
+            }
+
+            fn fingerprint() -> ::std::string::String {
+                #fp_body
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn derive_err(input: TokenStream) -> String {
+        let parsed: DeriveInput = syn::parse2(input).expect("failed to parse test input");
+        derive_fxfs_serialization_impl(&parsed).expect_err("expected derive error").to_string()
+    }
+
+    #[test]
+    fn test_union_rejected() {
+        let err = derive_err(quote! {
+            union MyUnion {
+                a: u32,
+                b: f32,
+            }
+        });
+        assert!(err.contains("unions are not supported"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_too_many_enum_variants_rejected() {
+        let variants: Vec<Ident> = (0..252)
+            .map(|i| Ident::new(&format!("V{i}"), proc_macro2::Span::call_site()))
+            .collect();
+        let err = derive_err(quote! {
+            enum TooBig {
+                #(#variants),*
+            }
+        });
+        assert!(
+            err.contains("enums with more than 251 variants are not supported"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_unrecognized_attrs_on_containers_and_fields() {
+        // Container-level attribute on struct
+        let err = derive_err(quote! {
+            #[fxfs_serialize(unknown)]
+            struct BadStruct(u32);
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        // Container-level attribute on enum
+        let err = derive_err(quote! {
+            #[fxfs_serialize(unknown)]
+            enum BadEnum { A }
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        // Named struct field attribute
+        let err = derive_err(quote! {
+            struct BadNamed {
+                #[fxfs_serialize(unknown)]
+                x: u32,
+            }
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        // Unnamed struct field attribute
+        let err = derive_err(quote! {
+            struct BadTuple(#[fxfs_serialize(unknown)] u32);
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        // Enum variant unrecognized attribute
+        let err = derive_err(quote! {
+            enum BadVariant {
+                #[fxfs_serialize(unknown)]
+                A,
+            }
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        // Field of normal enum variant
+        let err = derive_err(quote! {
+            enum BadVariantField {
+                A {
+                    #[fxfs_serialize(unknown)]
+                    x: u32,
+                }
+            }
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        // Field of skipped enum variant (must not be silently ignored)
+        let err = derive_err(quote! {
+            enum BadSkippedNamedField {
+                #[fxfs_serialize(skip)]
+                A {
+                    #[fxfs_serialize(typo)]
+                    x: u32,
+                }
+            }
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+
+        let err = derive_err(quote! {
+            enum BadSkippedTupleField {
+                #[fxfs_serialize(skip)]
+                A(#[fxfs_serialize(typo)] u32),
+            }
+        });
+        assert!(err.contains("unrecognized fxfs_serialize attribute"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_empty_and_malformed_variant_attrs_rejected() {
+        let err = derive_err(quote! {
+            enum EmptyAttr {
+                #[fxfs_serialize()]
+                A,
+            }
+        });
+        assert!(
+            err.contains("empty fxfs_serialize attribute is not allowed"),
+            "unexpected error: {err}"
+        );
+
+        let err = derive_err(quote! {
+            enum BareAttr {
+                #[fxfs_serialize]
+                A,
+            }
+        });
+        assert!(err.contains("expected attribute arguments"), "unexpected error: {err}");
+
+        let err = derive_err(quote! {
+            enum SkipWithValue {
+                #[fxfs_serialize(skip = true)]
+                A,
+            }
+        });
+        assert!(
+            err.contains("skip does not accept a value or arguments"),
+            "unexpected error: {err}"
+        );
+
+        let err = derive_err(quote! {
+            enum SkipWithArgs {
+                #[fxfs_serialize(skip(foo))]
+                A,
+            }
+        });
+        assert!(
+            err.contains("skip does not accept a value or arguments"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_251_variants_accepted() {
+        let variants: Vec<Ident> = (0..251)
+            .map(|i| Ident::new(&format!("V{i}"), proc_macro2::Span::call_site()))
+            .collect();
+        let parsed: DeriveInput = syn::parse2(quote! {
+            enum MaxValid {
+                #(#variants),*
+            }
+        })
+        .unwrap();
+        assert!(derive_fxfs_serialization_impl(&parsed).is_ok());
+    }
+}

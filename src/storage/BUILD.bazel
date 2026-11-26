@@ -60,6 +60,7 @@ test_suite(
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/storage/fxfs/serialization:host_tests",
         "//src/storage/fxfs/trace:fxfs-trace-host-tests",
         "//src/storage/lib/fsverity-merkle:host_tests",
         "//src/storage/lib/ptr_slice:host_tests",

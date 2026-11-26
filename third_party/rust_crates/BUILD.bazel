@@ -75,6 +75,7 @@ package_group(
     packages = [
         "//src/storage/ext4/lib/metadata",
         "//src/storage/fxfs",
+        "//src/storage/fxfs/serialization",
         "//src/storage/fxfs/transaction_fifo",
         "//src/storage/lib/mapping",
         "//src/storage/lib/sparse/rust",
