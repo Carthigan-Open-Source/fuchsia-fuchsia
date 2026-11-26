@@ -191,38 +191,13 @@ impl InputDeviceStatus {
 pub struct InputDeviceInfo {
     pub input_id: input_id,
     pub name: String,
-    /// Optional physical location string reported by `EVIOCGPHYS` and sysfs `phys`.
-    ///
-    /// Empty strings are normalized to `None` by [`Self::new_with_phys`], and unset or empty
-    /// values fall back to `starnix/<name>` via [`Self::effective_phys`].
-    pub phys: Option<String>,
 }
 
 pub type InputDeviceInfoHandle = Arc<LockDepMutex<InputDeviceInfo, InputDeviceInfoLock>>;
 
 impl InputDeviceInfo {
     pub fn new(input_id: input_id, name: String) -> InputDeviceInfoHandle {
-        Self::new_with_phys(input_id, name, None)
-    }
-
-    /// Creates a new [`InputDeviceInfoHandle`] with an optional physical location.
-    ///
-    /// Empty `phys` strings are normalized to `None`.
-    pub fn new_with_phys(
-        input_id: input_id,
-        name: String,
-        phys: Option<String>,
-    ) -> InputDeviceInfoHandle {
-        Arc::new(LockDepMutex::new(Self { input_id, name, phys: phys.filter(|p| !p.is_empty()) }))
-    }
-
-    /// Returns `phys` when non-empty, or falls back to `starnix/<name>`.
-    pub fn effective_phys(&self) -> String {
-        self.phys
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("starnix/{}", self.name))
+        Arc::new(LockDepMutex::new(Self { input_id, name }))
     }
 }
 
@@ -436,7 +411,6 @@ impl InputDevice {
     /// ```text
     /// /sys/devices/virtual/input/input0/
     /// ├── name
-    /// ├── phys
     /// ├── uevent
     /// ├── id/{bustype,vendor,product,version}
     /// └── event0/
@@ -466,14 +440,6 @@ impl InputDevice {
                 dir.entry(
                     "name",
                     BytesFile::new_node(move || Ok(format!("{}\n", name_info.lock().name))),
-                    mode!(IFREG, 0o444),
-                );
-                let phys_info = info.clone();
-                dir.entry(
-                    "phys",
-                    BytesFile::new_node(move || {
-                        Ok(format!("{}\n", phys_info.lock().effective_phys()))
-                    }),
                     mode!(IFREG, 0o444),
                 );
                 dir.subdir("id", 0o755, |dir| {
@@ -3414,14 +3380,10 @@ mod test {
             let prepopulated_input_id =
                 uapi::input_id { bustype: 25, vendor: 26, product: 27, version: 28 };
             let prepopulated_name = "prepopulated_touch_device".to_string();
-            let prepopulated_phys = Some("uinput/touch0".to_string());
-            relay_handle.device_infos.lock().insert(
+            relay_handle.update_uinput_device(
                 device_id,
-                InputDeviceInfo::new_with_phys(
-                    prepopulated_input_id,
-                    prepopulated_name.clone(),
-                    prepopulated_phys.clone(),
-                ),
+                prepopulated_input_id,
+                prepopulated_name.clone(),
             );
 
             let descriptor = fuiinput::DeviceDescriptor {
@@ -3456,7 +3418,6 @@ mod test {
                 .clone();
             assert_eq!(info.lock().input_id, prepopulated_input_id);
             assert_eq!(info.lock().name, prepopulated_name);
-            assert_eq!(info.lock().phys, prepopulated_phys);
 
             // Test ConsumerControl (standalone buttons) registration
             let buttons_device_id = 43;
@@ -3832,8 +3793,6 @@ mod test {
 
             let root = &kernel.device_registry.objects.root;
             for path in [
-                "devices/virtual/input/input7/name",
-                "devices/virtual/input/input7/phys",
                 "devices/virtual/input/input7/uevent",
                 "devices/virtual/input/input7/event7/dev",
                 "devices/virtual/input/input7/event7/uevent",
@@ -3858,7 +3817,6 @@ mod test {
                 String::from_utf8(Vec::from(&buf.data()[..bytes_read])).expect("utf8 attr")
             };
             assert_eq!(read_attr("devices/virtual/input/input7/name"), "starnix_buttons\n");
-            assert_eq!(read_attr("devices/virtual/input/input7/phys"), "starnix/starnix_buttons\n");
             assert_eq!(
                 read_attr("devices/virtual/input/input7/id/bustype"),
                 format!("{:04x}\n", KEYBOARD_INPUT_ID.bustype)
@@ -3880,17 +3838,12 @@ mod test {
             *info.lock() = InputDeviceInfo {
                 input_id: input_id { bustype: 0x0003, vendor: 0x1234, product: 0x5678, version: 9 },
                 name: "custom_uinput".to_string(),
-                phys: Some("uinput/custom".to_string()),
             };
             assert_eq!(read_attr("devices/virtual/input/input7/name"), "custom_uinput\n");
-            assert_eq!(read_attr("devices/virtual/input/input7/phys"), "uinput/custom\n");
             assert_eq!(read_attr("devices/virtual/input/input7/id/bustype"), "0003\n");
             assert_eq!(read_attr("devices/virtual/input/input7/id/vendor"), "1234\n");
             assert_eq!(read_attr("devices/virtual/input/input7/id/product"), "5678\n");
             assert_eq!(read_attr("devices/virtual/input/input7/id/version"), "0009\n");
-
-            info.lock().phys = None;
-            assert_eq!(read_attr("devices/virtual/input/input7/phys"), "starnix/custom_uinput\n");
 
             // Same-class children are created directly within their parent, without an
             // intermediate class directory.
@@ -4072,7 +4025,6 @@ mod test {
             };
 
             assert_eq!(read_attr("devices/virtual/input/input8/name"), "Pixel Touch\n");
-            assert_eq!(read_attr("devices/virtual/input/input8/phys"), "starnix/Pixel Touch\n");
             assert_eq!(
                 read_attr("devices/virtual/input/input8/id/bustype"),
                 format!("{:04x}\n", uapi::BUS_I2C)
@@ -4283,24 +4235,5 @@ mod test {
             assert!(root.lookup("class/input/input8".into()).is_none());
         })
         .await;
-    }
-
-    #[::fuchsia::test]
-    fn test_input_device_info_new_with_phys_normalizes_empty_string() {
-        let empty_phys_info = InputDeviceInfo::new_with_phys(
-            KEYBOARD_INPUT_ID,
-            "test_kbd".to_string(),
-            Some(String::new()),
-        );
-        assert_eq!(empty_phys_info.lock().phys, None);
-        assert_eq!(empty_phys_info.lock().effective_phys(), "starnix/test_kbd");
-
-        let custom_phys_info = InputDeviceInfo::new_with_phys(
-            KEYBOARD_INPUT_ID,
-            "test_kbd".to_string(),
-            Some("usb-0/input0".to_string()),
-        );
-        assert_eq!(custom_phys_info.lock().phys, Some("usb-0/input0".to_string()));
-        assert_eq!(custom_phys_info.lock().effective_phys(), "usb-0/input0");
     }
 }

@@ -403,9 +403,7 @@ impl InputEventsRelayHandle {
     ) {
         let mut device_infos = self.device_infos.lock();
         if let Some(info) = device_infos.get(&device_id) {
-            let mut locked_info = info.lock();
-            locked_info.input_id = input_id;
-            locked_info.name = name;
+            *info.lock() = InputDeviceInfo { input_id, name };
         } else {
             device_infos.insert(device_id, InputDeviceInfo::new(input_id, name));
         }
@@ -2024,11 +2022,7 @@ fn parse_input_id(
 ) -> uapi::input_id {
     if let Some(info) = info {
         uapi::input_id {
-            bustype: info
-                .bus_type
-                .map(|bus| bus.into_primitive())
-                .filter(|&bus| bus != 0)
-                .unwrap_or(fallback.bustype),
+            bustype: fallback.bustype,
             vendor: info.vendor_id.filter(|&id| id != 0).unwrap_or(fallback.vendor as u32) as u16,
             product: info.product_id.filter(|&id| id != 0).unwrap_or(fallback.product as u32)
                 as u16,
@@ -2037,10 +2031,6 @@ fn parse_input_id(
     } else {
         fallback
     }
-}
-
-fn parse_phys(info: Option<&fuiinput::DeviceInformation>) -> Option<String> {
-    info.and_then(|info| info.physical_location.as_ref()).filter(|s| !s.is_empty()).cloned()
 }
 
 fn register_and_add_device(
@@ -2095,8 +2085,7 @@ fn register_and_add_device(
         if let Some(info) = device_infos.get(&device_id) {
             info.clone()
         } else {
-            let phys = parse_phys(descriptor.device_information.as_ref());
-            let info = InputDeviceInfo::new_with_phys(default_input_id, default_name, phys);
+            let info = InputDeviceInfo::new(default_input_id, default_name);
             device_infos.insert(device_id, info.clone());
             info
         }
@@ -3392,7 +3381,9 @@ mod test {
             let (mouse_source_client_end, mut mouse_stream) =
                 fidl::endpoints::create_request_stream::<fuipointer::MouseSourceV2Marker>();
             let (keyboard_proxy, mut keyboard_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<fuiinput::KeyboardMarker>();
+                fidl::endpoints::create_sync_proxy_and_stream::<
+                    fidl_fuchsia_ui_input3::KeyboardMarker,
+                >();
             let view_ref_pair =
                 fuchsia_scenic::ViewRefPair::new().expect("Failed to create ViewRefPair");
             let (device_registry_proxy, mut device_listener_stream) =
@@ -3703,7 +3694,9 @@ mod test {
             let (mouse_source_client_end, mut mouse_source_stream) =
                 fidl::endpoints::create_request_stream::<fuipointer::MouseSourceV2Marker>();
             let (keyboard_proxy, mut keyboard_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<fuiinput::KeyboardMarker>();
+                fidl::endpoints::create_sync_proxy_and_stream::<
+                    fidl_fuchsia_ui_input3::KeyboardMarker,
+                >();
             let view_ref_pair =
                 fuchsia_scenic::ViewRefPair::new().expect("Failed to create ViewRefPair");
             let (device_registry_proxy, mut device_listener_stream) =
@@ -3903,7 +3896,9 @@ mod test {
             let (mouse_source_client_end, _mouse_source_stream) =
                 fidl::endpoints::create_request_stream::<fuipointer::MouseSourceV2Marker>();
             let (keyboard_proxy, mut keyboard_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<fuiinput::KeyboardMarker>();
+                fidl::endpoints::create_sync_proxy_and_stream::<
+                    fidl_fuchsia_ui_input3::KeyboardMarker,
+                >();
             let view_ref_pair =
                 fuchsia_scenic::ViewRefPair::new().expect("Failed to create ViewRefPair");
             let (device_registry_proxy, mut device_listener_stream) =
@@ -4117,7 +4112,9 @@ mod test {
             let (mouse_source_client_end, mut mouse_source_stream) =
                 fidl::endpoints::create_request_stream::<fuipointer::MouseSourceV2Marker>();
             let (keyboard_proxy, mut keyboard_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<fuiinput::KeyboardMarker>();
+                fidl::endpoints::create_sync_proxy_and_stream::<
+                    fidl_fuchsia_ui_input3::KeyboardMarker,
+                >();
             let view_ref_pair =
                 fuchsia_scenic::ViewRefPair::new().expect("Failed to create ViewRefPair");
             let (device_registry_proxy, mut device_listener_stream) =
@@ -4363,222 +4360,6 @@ mod test {
                     e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_B as u16 && e.value == 0
                 }),
                 "Expected KEY_B 0"
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    fn test_parse_device_information_bus_type_and_phys() {
-        // Absent DeviceInformation falls back to TOUCH_INPUT_ID and None phys.
-        assert_eq!(parse_input_id(None, TOUCH_INPUT_ID), TOUCH_INPUT_ID);
-        assert_eq!(parse_phys(None), None);
-
-        // Present bus_type and physical_location are preserved.
-        let info = fidl_fuchsia_ui_input::DeviceInformation {
-            vendor_id: Some(0x18d1),
-            product_id: Some(0x5050),
-            version: Some(3),
-            bus_type: Some(fidl_fuchsia_input::BusType::Usb),
-            physical_location: Some("usb-1-2/input0".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            parse_input_id(Some(&info), KEYBOARD_INPUT_ID),
-            uapi::input_id {
-                bustype: uapi::BUS_USB as u16,
-                vendor: 0x18d1,
-                product: 0x5050,
-                version: 3,
-            }
-        );
-        assert_eq!(parse_phys(Some(&info)), Some("usb-1-2/input0".to_string()));
-
-        // Zero bus_type and empty physical_location fall back cleanly.
-        let empty_info = fidl_fuchsia_ui_input::DeviceInformation {
-            bus_type: Some(fidl_fuchsia_input::BusType::from_primitive_allow_unknown(0)),
-            physical_location: Some(String::new()),
-            ..Default::default()
-        };
-        assert_eq!(parse_input_id(Some(&empty_info), MOUSE_INPUT_ID), MOUSE_INPUT_ID);
-        assert_eq!(parse_phys(Some(&empty_info)), None);
-    }
-
-    #[::fuchsia::test]
-    async fn test_device_listener_populates_phys_and_bus_type() {
-        spawn_kernel_and_run(async move |current_task| {
-            let kernel = current_task.kernel().clone();
-            let (touch_source_client_end, _touch_source_stream) =
-                fidl::endpoints::create_request_stream::<fuipointer::TouchSourceV2Marker>();
-            let (mouse_source_client_end, _mouse_stream) =
-                fidl::endpoints::create_request_stream::<fuipointer::MouseSourceV2Marker>();
-            let (keyboard_proxy, mut keyboard_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<fuiinput::KeyboardMarker>();
-            let view_ref_pair =
-                fuchsia_scenic::ViewRefPair::new().expect("Failed to create ViewRefPair");
-            let (device_registry_proxy, mut device_listener_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<
-                    fuipolicy::DeviceListenerRegistryMarker,
-                >();
-            let (device_listener_registry_proxy, mut input_device_registry_stream) =
-                fidl::endpoints::create_sync_proxy_and_stream::<
-                    fidl_fuchsia_ui_input::DeviceListenerRegistryMarker,
-                >();
-
-            let (relay, relay_handle) = new_input_relay();
-            relay.start_relays(
-                &kernel,
-                StartRelaysArgs {
-                    event_proxy_mode: EventProxyMode::None,
-                    touch_source_client_end,
-                    keyboard_proxy,
-                    mouse_source_client_end,
-                    view_ref: view_ref_pair.view_ref,
-                    registry_proxy: device_registry_proxy,
-                    device_listener_registry: Some(device_listener_registry_proxy),
-                    display_width: 700,
-                    display_height: 1200,
-                },
-            );
-
-            let fuiinput::KeyboardRequest::AddListener { responder, .. } =
-                keyboard_stream.next().await.unwrap().unwrap();
-            let _ = responder.send();
-
-            let fuipolicy::DeviceListenerRegistryRequest::RegisterListener { responder, .. } =
-                device_listener_stream.next().await.unwrap().unwrap()
-            else {
-                panic!("expected DeviceListenerRegistry.RegisterListener");
-            };
-            let _ = responder.send();
-
-            let fuipolicy::DeviceListenerRegistryRequest::RegisterTouchButtonsListener {
-                responder,
-                ..
-            } = device_listener_stream.next().await.unwrap().unwrap()
-            else {
-                panic!("expected DeviceListenerRegistry.RegisterTouchButtonsListener");
-            };
-            let _ = responder.send();
-
-            let fidl_fuchsia_ui_input::DeviceListenerRegistryRequest::RegisterListener {
-                listener,
-                responder,
-            } = input_device_registry_stream.next().await.unwrap().unwrap()
-            else {
-                panic!("expected ui.input.DeviceListenerRegistry.RegisterListener");
-            };
-            let (iterator_client_end, mut iterator_stream) = fidl::endpoints::create_request_stream::<
-                fidl_fuchsia_ui_input::DeviceIteratorMarker,
-            >();
-            responder.send(iterator_client_end).expect("send DeviceIterator");
-            let fidl_fuchsia_ui_input::DeviceIteratorRequest::GetNext { responder } =
-                iterator_stream.next().await.unwrap().unwrap();
-            responder.send(&[]).expect("send empty existing devices batch");
-            let device_listener_proxy = listener.into_proxy();
-
-            // 1. Device with custom physical_location and bus_type.
-            let custom_id = 100;
-            device_listener_proxy
-                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
-                    device_id: Some(custom_id),
-                    action: Some(fidl_fuchsia_ui_input::Action::Added),
-                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
-                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
-                        device_information: Some(fidl_fuchsia_ui_input::DeviceInformation {
-                            vendor_id: Some(0x18d1),
-                            product_id: Some(0x2222),
-                            version: Some(4),
-                            product_name: Some("custom_kbd".to_string()),
-                            physical_location: Some("virt-input/100".to_string()),
-                            bus_type: Some(fidl_fuchsia_input::BusType::Usb),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .expect("send OnDeviceChanged(Added)");
-
-            // 2. Device without physical_location or bus_type falls back to defaults.
-            let fallback_id = 101;
-            device_listener_proxy
-                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
-                    device_id: Some(fallback_id),
-                    action: Some(fidl_fuchsia_ui_input::Action::Added),
-                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
-                        mouse: Some(fidl_fuchsia_ui_input::MouseDescriptor::default()),
-                        device_information: Some(fidl_fuchsia_ui_input::DeviceInformation {
-                            product_name: Some("fallback_mouse".to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .expect("send OnDeviceChanged(Added)");
-
-            while relay_handle.num_devices() != 2 {
-                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
-                    zx::MonotonicDuration::from_millis(1),
-                ))
-                .await;
-            }
-
-            let custom_info =
-                relay_handle.device_infos.lock().get(&custom_id).expect("custom info").clone();
-            assert_eq!(custom_info.lock().name, "custom_kbd");
-            assert_eq!(
-                custom_info.lock().input_id,
-                uapi::input_id {
-                    bustype: uapi::BUS_USB as u16,
-                    vendor: 0x18d1,
-                    product: 0x2222,
-                    version: 4,
-                }
-            );
-            assert_eq!(custom_info.lock().phys, Some("virt-input/100".to_string()));
-            assert_eq!(custom_info.lock().effective_phys(), "virt-input/100");
-
-            let fallback_info =
-                relay_handle.device_infos.lock().get(&fallback_id).expect("fallback info").clone();
-            assert_eq!(fallback_info.lock().name, "fallback_mouse");
-            assert_eq!(fallback_info.lock().input_id, MOUSE_INPUT_ID);
-            assert_eq!(fallback_info.lock().phys, None);
-            assert_eq!(fallback_info.lock().effective_phys(), "starnix/fallback_mouse");
-
-            let sysfs_root = &kernel.device_registry.objects.root;
-            let read_attr = |path: &str| -> String {
-                let node = sysfs_root.lookup(path.into()).unwrap_or_else(|| panic!("missing {path}"));
-                let file_ops = node
-                    .create_file_ops(&current_task, OpenFlags::RDONLY)
-                    .expect("open attr");
-                let file = starnix_core::testing::anon_test_file(
-                    &current_task,
-                    file_ops,
-                    OpenFlags::RDONLY,
-                );
-                let mut buf = VecOutputBuffer::new(64);
-                let bytes_read = file.read(&current_task, &mut buf).expect("read attr");
-                String::from_utf8(Vec::from(&buf.data()[..bytes_read])).expect("utf8 attr")
-            };
-            let first_minor = crate::RELAY_MINOR_RANGE.start;
-            let second_minor = first_minor + 1;
-            assert_eq!(
-                read_attr(&format!("devices/virtual/input/input{first_minor}/phys")),
-                "virt-input/100\n"
-            );
-            assert_eq!(
-                read_attr(&format!("devices/virtual/input/input{first_minor}/id/bustype")),
-                format!("{:04x}\n", uapi::BUS_USB)
-            );
-            assert_eq!(
-                read_attr(&format!("devices/virtual/input/input{second_minor}/phys")),
-                "starnix/fallback_mouse\n"
-            );
-            assert_eq!(
-                read_attr(&format!("devices/virtual/input/input{second_minor}/id/bustype")),
-                format!("{:04x}\n", uapi::BUS_VIRTUAL)
             );
         })
         .await;
