@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use blob_writer::BlobWriter;
 use delivery_blob::{CompressionMode, DeliveryBlobType, Type1Blob, Type2Blob};
 use fidl_fuchsia_fxfs::{BlobCreatorMarker, BlobWriterProxy, CreateBlobError};
+use fuchsia_async as fasync;
 use fuchsia_component_client::connect_to_protocol_at_dir_svc;
 use fuchsia_merkle::Hash;
 use fxfs::errors::FxfsError;
@@ -89,7 +90,10 @@ impl BlobFixture for TestFixture {
 
     async fn read_blob(&self, hash: Hash) -> Vec<u8> {
         let vmo = self.get_blob_vmo(hash).await;
-        vmo.read_to_vec(0, vmo.get_stream_size().unwrap()).expect("vmo read failed")
+        fasync::unblock(move || {
+            vmo.read_to_vec(0, vmo.get_stream_size().unwrap()).expect("vmo read failed")
+        })
+        .await
     }
 
     async fn get_blob_handle(&self, name: &str) -> DataObjectHandle<FxVolume> {

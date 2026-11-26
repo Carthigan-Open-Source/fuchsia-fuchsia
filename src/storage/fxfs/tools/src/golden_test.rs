@@ -20,6 +20,7 @@ use fidl::endpoints::create_proxy;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping as fmapping;
+use fuchsia_async as fasync;
 use fuchsia_fs::directory::{DirEntry, DirentKind, open_file, read_file, readdir_inclusive};
 use fuchsia_hash::Hash;
 use fxfs::filesystem::FxFilesystem;
@@ -423,15 +424,18 @@ async fn check_data_volume(
 
 async fn check_blob(blob_pager: &BlobPagerAndVerifier, hash: Hash) -> Result<(), Error> {
     let vmo = blob_pager.create_vmo(&hash.into()).await?;
-    let size = vmo.get_size()?;
-    // Read in the whole blob to verify it.
-    const STEP_SIZE: usize = 1024 * 32;
-    let mut buf = vec![0u8; STEP_SIZE];
-    for offset in (0..size).step_by(STEP_SIZE) {
-        let len = std::cmp::min((size - offset) as usize, STEP_SIZE);
-        vmo.read(&mut buf[..len], offset)?;
-    }
-    Ok(())
+    fasync::unblock(move || -> Result<(), Error> {
+        let size = vmo.get_size()?;
+        // Read in the whole blob to verify it.
+        const STEP_SIZE: usize = 1024 * 32;
+        let mut buf = vec![0u8; STEP_SIZE];
+        for offset in (0..size).step_by(STEP_SIZE) {
+            let len = std::cmp::min((size - offset) as usize, STEP_SIZE);
+            vmo.read(&mut buf[..len], offset)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn check_blob_volume(

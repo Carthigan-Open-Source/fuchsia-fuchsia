@@ -877,7 +877,7 @@ impl FxFilesystem {
 
         self.maybe_start_flush_task();
 
-        self.hooks().on_before_commit();
+        self.hooks().on_before_commit().await;
 
         let _guard = debug_assert_not_too_long!(self.commit_mutex.lock());
         let journal_offset = if self.journal().image_builder_mode().is_some() {
@@ -1485,6 +1485,7 @@ mod tests {
     };
     use crate::range::RangeExt;
     use crate::serialized_types::{EARLIEST_SUPPORTED_VERSION, LATEST_VERSION, VersionedLatest};
+    use crate::testing::AsyncPausePoint;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
@@ -3204,15 +3205,17 @@ mod tests {
         });
         let device = format_with_old_version_target_volume(DeviceHolder::new(device)).await;
 
-        // Synchronous test callbacks (`Hooks::set_before_commit`,
-        // `ObjectStore::set_flush_callback`, and `FakeDevice` flush/write callbacks) are used
-        // solely to deterministically order the concurrent background compaction and
-        // `UpgradeVersion` tasks without timing sleeps.
-        let before_commit = PausePoint::default();
+        // Test callbacks (`Hooks::set_before_commit`, `ObjectStore::set_flush_callback`, and
+        // `FakeDevice` flush/write callbacks) are used solely to deterministically order the
+        // concurrent background compaction and `UpgradeVersion` tasks without timing sleeps.
+        let before_commit = AsyncPausePoint::default();
         let (mut hooks, hooks_handle) = Hooks::new();
         hooks.set_before_commit({
             let before_commit = before_commit.clone();
-            move || before_commit.pause()
+            move || {
+                let before_commit = before_commit.clone();
+                async move { before_commit.pause().await }
+            }
         });
         let fs = FxFilesystemBuilder::new()
             .hooks(hooks_handle)

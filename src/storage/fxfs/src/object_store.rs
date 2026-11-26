@@ -6315,15 +6315,17 @@ mod tests {
             .expect("create_child_dir failed");
         transaction.commit().await.expect("commit failed");
 
-        hooks.set_before_commit(|| {
-            if in_hook.swap(true, Ordering::Relaxed) {
+        let fs_ref = &fs;
+        let in_hook_ref = &in_hook;
+        hooks.set_before_commit(move || async move {
+            if in_hook_ref.swap(true, Ordering::Relaxed) {
                 return;
             }
 
             // Run compaction. Since this hook runs before the next transaction acquires the
             // commit lock, this compaction will flush the mutations committed above and consume
             // one cached key.
-            futures::executor::block_on(fs.journal().force_compact()).expect("compact failed");
+            fs_ref.journal().force_compact().await.expect("compact failed");
         });
 
         // Start a second transaction. When we commit this transaction, the hook we set up above
@@ -7139,16 +7141,15 @@ mod tests {
             Ok(())
         });
 
-        let ready = Arc::new(AtomicBool::new(false));
-        let go = Arc::new(AtomicBool::new(false));
-        let ready_clone = ready.clone();
-        let go_clone = go.clone();
+        let pause = testing::AsyncPausePoint::default();
+        let pause_clone = pause.clone();
         let is_end_flush_clone = is_end_flush.clone();
         hooks.set_before_commit(move || {
-            if is_end_flush_clone.swap(false, Ordering::SeqCst) {
-                ready_clone.store(true, Ordering::SeqCst);
-                while !go_clone.load(Ordering::SeqCst) {
-                    std::hint::spin_loop();
+            let pause_clone = pause_clone.clone();
+            let is_end_flush_clone = is_end_flush_clone.clone();
+            async move {
+                if is_end_flush_clone.swap(false, Ordering::SeqCst) {
+                    pause_clone.pause().await;
                 }
             }
         });
@@ -7181,8 +7182,7 @@ mod tests {
 
             store.lock().await.expect("lock failed");
             is_end_flush.store(false, Ordering::SeqCst);
-            ready.store(false, Ordering::SeqCst);
-            go.store(false, Ordering::SeqCst);
+            let (ready_rx, go_tx) = pause.arm();
             target_store_id.store(store.store_object_id(), Ordering::SeqCst);
 
             let store_clone = store.clone();
@@ -7190,10 +7190,8 @@ mod tests {
                 store_clone.flush().await.expect("flush failed");
             });
 
-            while !ready.load(Ordering::SeqCst) {
-                fasync::yield_now().await;
-            }
-            go.store(true, Ordering::SeqCst);
+            ready_rx.await.expect("flush did not reach before_commit");
+            let _ = go_tx.send(());
             for _ in 0..(i * 100) {
                 std::hint::spin_loop();
             }

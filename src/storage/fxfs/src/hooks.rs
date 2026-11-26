@@ -23,15 +23,17 @@
 use crate::object_store::transaction::Transaction;
 use anyhow::Error;
 use fuchsia_sync::Mutex;
+use futures::future::BoxFuture;
 use std::sync::{Arc, Weak, mpsc};
 
 type PreCommitHookFn<'a> = dyn Fn(&Transaction<'_>) -> Result<(), Error> + Send + Sync + 'a;
 type SyncHookFn<'a> = dyn Fn() + Send + Sync + 'a;
+type AsyncHookFn<'a> = dyn Fn() -> BoxFuture<'a, ()> + Send + Sync + 'a;
 
 #[derive(Default)]
 struct HooksTable {
     pre_commit: Option<Arc<PreCommitHookFn<'static>>>,
-    before_commit: Option<Arc<SyncHookFn<'static>>>,
+    before_commit: Option<Arc<AsyncHookFn<'static>>>,
     post_commit: Option<Arc<SyncHookFn<'static>>>,
     unlock_resources_acquired: Option<Arc<SyncHookFn<'static>>>,
     waiting_for_journal_space: Option<Arc<SyncHookFn<'static>>>,
@@ -95,12 +97,17 @@ impl<'a> Hooks<'a> {
     /// Sets the hook executed before a transaction starts committing.  This hook is called
     /// after calling `prepare_commit` on all objects involved in the transaction (which
     /// might acquire some locks/guards), but before acquiring the commit mutex.
-    pub fn set_before_commit(&mut self, hook: impl Fn() + Send + Sync + 'a) {
-        let boxed: Box<SyncHookFn<'a>> = Box::new(hook);
+    pub fn set_before_commit<F>(&mut self, hook: impl Fn() -> F + Send + Sync + 'a)
+    where
+        F: Future<Output = ()> + Send + 'a,
+    {
+        let boxed: Box<AsyncHookFn<'a>> = Box::new(move || Box::pin(hook()));
         // SAFETY: `'a` is transmuted to `'static`. This is safe because `Hooks<'a>` owns the
         // `Arc<HooksInner>` and its `detach` method (or `drop`) blocks until all `Arc<HooksInner>`
-        // references drop.
-        let static_hook: Box<SyncHookFn<'static>> = unsafe { std::mem::transmute(boxed) };
+        // references drop. `on_before_commit` holds the upgraded `Arc<HooksInner>` across
+        // `.await`, ensuring any returned `BoxFuture<'a, ()>` is dropped before `Hooks<'a>`
+        // finishes dropping.
+        let static_hook: Box<AsyncHookFn<'static>> = unsafe { std::mem::transmute(boxed) };
         if let Some(inner) = &self.inner {
             inner.table.lock().before_commit = Some(Arc::from(static_hook));
         }
@@ -193,12 +200,12 @@ impl HooksHandle {
     }
 
     /// Invokes the registered `before_commit` hook, if any.
-    pub fn on_before_commit(&self) {
+    pub async fn on_before_commit(&self) {
         if let Some(inner) = self.inner.upgrade() {
-            // The strong is held until after the hook is called.
+            // The strong reference is held across `.await` until the hook future finishes.
             let hook = inner.table.lock().before_commit.clone();
             if let Some(hook) = hook {
-                hook();
+                hook().await;
             }
         }
     }
@@ -253,34 +260,34 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[test]
-    fn test_hooks_basic() {
+    #[fuchsia::test]
+    async fn test_hooks_basic() {
         let called = AtomicBool::new(false);
         let (mut hooks, handle) = Hooks::new();
 
         let called_ref = &called;
-        hooks.set_before_commit(move || {
+        hooks.set_before_commit(move || async move {
             called_ref.store(true, Ordering::Relaxed);
         });
 
-        handle.on_before_commit();
+        handle.on_before_commit().await;
         assert!(called.load(Ordering::Relaxed));
     }
 
-    #[test]
-    fn test_hooks_detached_on_drop() {
+    #[fuchsia::test]
+    async fn test_hooks_detached_on_drop() {
         let called = AtomicBool::new(false);
         let handle = {
             let (mut hooks, handle) = Hooks::new();
             let called_ref = &called;
-            hooks.set_before_commit(move || {
+            hooks.set_before_commit(move || async move {
                 called_ref.store(true, Ordering::Relaxed);
             });
             handle
         };
 
         // hooks dropped here
-        handle.on_before_commit();
+        handle.on_before_commit().await;
         assert!(!called.load(Ordering::Relaxed));
     }
 

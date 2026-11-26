@@ -7,6 +7,7 @@ use crate::hooks::Hooks;
 use fuchsia_async::Task;
 use fuchsia_sync::Mutex;
 use futures::FutureExt as _;
+use futures::channel::oneshot;
 use futures::lock::MutexGuard;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,7 +24,7 @@ pub struct BlockCommitGuard<'a, 'h> {
 
 impl Drop for BlockCommitGuard<'_, '_> {
     fn drop(&mut self) {
-        self.hooks.set_before_commit(|| {});
+        self.hooks.set_before_commit(|| async {});
         self.held.lock().take();
     }
 }
@@ -44,8 +45,30 @@ pub fn block_nth_commit<'a, 'h>(
         if count.fetch_add(1, Ordering::SeqCst) + 1 == n {
             *held_clone.lock() = Some(fs.lock_commits().now_or_never().unwrap());
         }
+        async {}
     });
     BlockCommitGuard { hooks, held }
+}
+
+/// An async pause point for async test hooks such as `Hooks::set_before_commit`.
+#[derive(Clone, Default)]
+pub struct AsyncPausePoint(Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>);
+
+impl AsyncPausePoint {
+    pub fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (paused_sender, paused) = oneshot::channel();
+        let (resume, resume_receiver) = oneshot::channel();
+        *self.0.lock() = Some((paused_sender, resume_receiver));
+        (paused, resume)
+    }
+
+    pub async fn pause(&self) {
+        let armed = self.0.lock().take();
+        if let Some((paused, resume)) = armed {
+            let _ = paused.send(());
+            let _ = resume.await;
+        }
+    }
 }
 
 // The executor won't immediately wake threads to run tasks in parallel.  This

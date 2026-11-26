@@ -346,13 +346,12 @@ async fn test_mapper_no_verification_on_gpt_partition() -> Result<(), Error> {
         log::info!("Reading blob {idx} data back from paged VMO...");
         let expected_len = blob.data.len();
         let paged_vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let reader_thread = std::thread::spawn(move || {
+        let read_data = fasync::unblock(move || {
             let mut read_buf = vec![0u8; expected_len];
             paged_vmo_reader.read(&mut read_buf, 0).expect("paged vmo read failed");
             read_buf
-        });
-
-        let read_data = reader_thread.join().unwrap();
+        })
+        .await;
         assert_eq!(&read_data, &blob.data, "Blob {idx} data readback mismatch!");
 
         vmo_provider.unregister_vmo(key);
@@ -411,13 +410,12 @@ async fn test_mapper_with_verification_on_gpt_partition() -> Result<(), Error> {
         log::info!("Reading blob {idx} data back from verified paged VMO...");
         let expected_len = blob.data.len();
         let paged_vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let reader_thread = std::thread::spawn(move || {
+        let read_data = fasync::unblock(move || {
             let mut read_buf = vec![0u8; expected_len];
             paged_vmo_reader.read(&mut read_buf, 0).expect("paged vmo read failed");
             read_buf
-        });
-
-        let read_data = reader_thread.join().unwrap();
+        })
+        .await;
         assert_eq!(&read_data, &blob.data, "Blob {idx} data readback mismatch!");
         drop(paged_vmo);
         log::info!("Blob {idx} verified and closed successfully.");
@@ -507,11 +505,11 @@ async fn test_mapper_with_verification_corrupted_block_on_gpt_partition() -> Res
         .context("Failed to create paged VMO for test blob")?;
 
     let paged_vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-    let reader_thread = std::thread::spawn(move || {
+    let read_result = fasync::unblock(move || {
         let mut read_buf = vec![0u8; 4096];
         paged_vmo_reader.read(&mut read_buf, 0)
-    });
-    let read_result = reader_thread.join().unwrap();
+    })
+    .await;
     assert_eq!(
         read_result.expect_err("Paging corrupted block must fail verification!"),
         zx::Status::IO_DATA_INTEGRITY
@@ -570,12 +568,12 @@ async fn test_unlink_open_blob() -> Result<(), Error> {
     log::info!("Reading Blob A from paged VMO...");
     let expected_len = blob_a.data.len();
     let paged_vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-    let reader_thread = std::thread::spawn(move || {
+    let read_data = fasync::unblock(move || {
         let mut read_buf = vec![0u8; expected_len];
         paged_vmo_reader.read(&mut read_buf, 0).map(|_| read_buf)
-    });
-
-    let read_data = reader_thread.join().unwrap().context("read failed on paged VMO")?;
+    })
+    .await
+    .context("read failed on paged VMO")?;
 
     ensure!(read_data == blob_a.data, "Paged VMO read corrupted data");
 
@@ -611,12 +609,13 @@ async fn test_profile_record_and_replay() -> Result<(), Error> {
     for blob in [&blob_a, &blob_b, &blob_c] {
         let vmo = blob_pager_1.create_vmo(&blob.hash.into()).await?;
         let expected_len = blob.data.len();
-        let reader_thread = std::thread::spawn(move || {
+        let read_data = fasync::unblock(move || {
             let mut buf = vec![0u8; expected_len];
             vmo.read(&mut buf, 0).expect("paged vmo read failed");
             buf
-        });
-        assert_eq!(reader_thread.join().expect("reader_thread panicked"), blob.data);
+        })
+        .await;
+        assert_eq!(read_data, blob.data);
     }
 
     recording_1.stop().await.context("Failed to stop profile recording (run 1)")?;
@@ -839,13 +838,12 @@ async fn test_overwrite_open_blob() -> Result<(), Error> {
     // Fault in only the first 64 KiB before overwriting the blob.
     let first_half_len = 64 * 1024;
     let vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-    let first_read = std::thread::spawn(move || {
+    let first_read = fasync::unblock(move || {
         let mut buf = vec![0u8; first_half_len];
         vmo_reader.read(&mut buf, 0).expect("paged vmo read of first 64 KiB failed");
         buf
     })
-    .join()
-    .expect("first_read thread panicked");
+    .await;
     assert_eq!(&first_read[..], &raw_data[..first_half_len]);
 
     // Overwrite the blob in place with a Type 3 compressed delivery blob while `paged_vmo` is
@@ -878,13 +876,12 @@ async fn test_overwrite_open_blob() -> Result<(), Error> {
     // before the overwrite) and verify the entire 256 KiB matches `raw_data`.
     let total_len = raw_data.len();
     let vmo_reader2 = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-    let full_read = std::thread::spawn(move || {
+    let full_read = fasync::unblock(move || {
         let mut buf = vec![0u8; total_len];
         vmo_reader2.read(&mut buf, 0).expect("paged vmo read after overwrite failed");
         buf
     })
-    .join()
-    .expect("full_read thread panicked");
+    .await;
     assert_eq!(&full_read[..], &raw_data[..]);
 
     drop(paged_vmo);
