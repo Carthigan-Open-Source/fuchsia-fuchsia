@@ -2,26 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load(
-    "@rules_fuchsia//fuchsia:defs.bzl",
-    "fuchsia_bind_cc_library",
-    "fuchsia_bind_library",
-)
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-fuchsia_bind_library(
+bind_library(
     name = "fuchsia.goldfish.platform.sysmem.heap",
-    srcs = [
-        "fuchsia.goldfish.platform.sysmem.heap.bind",
-    ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
+    # Also Graphics
+    sdk_area = "Media",
+    sdk_category = "partner",
+    source = "fuchsia.goldfish.platform.sysmem.heap.bind",
     visibility = ["//:__subpackages__"],
 )
 
-fuchsia_bind_cc_library(
+# Temporary alias while in-tree callers migrate to `:fuchsia.goldfish.platform.sysmem.heap_cpp`.
+# @bazel2gn:skip
+alias(
     name = "fuchsia.goldfish.platform.sysmem.heap_cc",
-    library = "fuchsia.goldfish.platform.sysmem.heap",
-    target_compatible_with = ["@platforms//os:fuchsia"],
+    actual = ":fuchsia.goldfish.platform.sysmem.heap_cpp",
     visibility = ["//:__subpackages__"],
 )
