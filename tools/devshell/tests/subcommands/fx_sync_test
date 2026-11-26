@@ -23,7 +23,6 @@ declare fx
 
 declare -ra _PLATFORM_HOOKS=(
   "scripts/devshell/lib/add_symlink_to_bin.sh"
-  "sdk/ctf/build/internal/create_ctf_releases_gni.sh"
   "build/info/create_jiri_hook_files.sh"
   "tools/build/scripts/extract_protobuf_py3_wheel.sh"
   "tools/build/scripts/extract_pydantic_core_wheel.sh"
@@ -133,7 +132,7 @@ EOF
   BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1
   BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${out}" "noisy stdout from"
   BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/integration/MILESTONE"
-  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/integration/ctf/all"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/integration/ctf/all"
   BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/.fxsync/manifest_state"
   BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/.jiri_manifest"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" '<localimport file="manifests/third_party/all"/>'

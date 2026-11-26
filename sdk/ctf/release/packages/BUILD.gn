@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 import("//sdk/ctf/build/internal/ctf.gni")
-import("//sdk/ctf/build/internal/ctf_releases.gni")
+import("//sdk/ctf/build/internal/ctf_releases_from_manifest.gni")
 
 # Store accumulated packages.
 all_package_targets = []

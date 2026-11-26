@@ -149,13 +149,11 @@ if [[ "${force}" == false && -f "${manifest_state_file}" && "$(<"${manifest_stat
 fi
 
 # Create the .fxsync marker directory and a minimal stub integration/ directory
-# for Jiri hooks and GN/Bazel build files that read //integration/MILESTONE and
-# //integration/ctf/all. Use "0" as a placeholder milestone for local
-# non-release checkouts.
+# for GN/Bazel build files that read //integration/MILESTONE. Use "0" as a
+# placeholder milestone for local non-release checkouts.
 mkdir -p \
   "${fxsync_dir}" \
-  "${FUCHSIA_DIR}/integration/ctf"
-touch "${FUCHSIA_DIR}/integration/ctf/all"
+  "${FUCHSIA_DIR}/integration"
 echo "0" > "${FUCHSIA_DIR}/integration/MILESTONE"
 
 # Bootstrap the Jiri binary into .jiri_root/bin/jiri if not already present,
@@ -248,7 +246,6 @@ fi
 # LINT.IfChange(platform_hooks)
 declare -ra platform_hooks=(
   "scripts/devshell/lib/add_symlink_to_bin.sh"
-  "sdk/ctf/build/internal/create_ctf_releases_gni.sh"
   "build/info/create_jiri_hook_files.sh"
   "tools/build/scripts/extract_protobuf_py3_wheel.sh"
   "tools/build/scripts/extract_pydantic_core_wheel.sh"
