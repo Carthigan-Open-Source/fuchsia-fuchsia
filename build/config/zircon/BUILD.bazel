@@ -211,25 +211,17 @@ build_flags(
 # LINT.ThenChange(BUILD.gn:pure_and_rodso)
 
 # LINT.IfChange(tiny)
-build_flags(
+compiler_build_flags(
     name = "tiny",
-    cflags = ["-mcmodel=tiny"],
-    # NOTE: asmflags is not supported. Bazel uses cflags.
-    # asmflags = ["-mcmodel=tiny"],
-    ldflags = ["-mcmodel=tiny"],
+    c_family_flags = ["-mcmodel=tiny"],
+    rustflags = ["-Ccode-model=tiny"],
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:tiny)
 
 # LINT.IfChange(static-pie)
-# Statically linked position independent executable.
-build_flags(
-    name = "static-pie-compile",
-    cflags = ["-fPIE"],
-    visibility = ["//visibility:public"],
-)
-
-build_flags(
+# Link a statically linked position independent executable.
+compiler_build_flags(
     name = "static-pie-link",
     subflags = [
         ":link-pie",

@@ -423,12 +423,22 @@ variant("rodso") {
 # LINT.ThenChange(BUILD.bazel:pure_and_rodso)
 
 # LINT.IfChange(tiny)
-# This has to be variant() rather than config() to be used in the toolchain
-# configs list.
-variant("tiny") {
-  cflags = [ "-mcmodel=tiny" ]
-  asmflags = cflags
-  ldflags = cflags
+# Use the tiny code model.  In Rust custom-target environments this must be
+# reached via the environment's root compiler_config() (see below) so that it
+# edits the custom target rather than being a mere command-line switch.
+compiler_config("tiny") {
+  c_family_flags = [ "-mcmodel=tiny" ]
+  if (rust_custom_target) {
+    rust_target_edits = [
+      {
+        key = "code-model"
+        action = "set"
+        value = "tiny"
+      },
+    ]
+  } else {
+    rustflags = [ "-Ccode-model=tiny" ]
+  }
 }
 
 # LINT.ThenChange(BUILD.bazel:tiny)
@@ -436,12 +446,8 @@ variant("tiny") {
 # LINT.IfChange(static-pie)
 # Statically linked position independent executable.
 #
-# These have to be variant() rather than config() to be used in the toolchain
+# This has to be variant() rather than config() to be used in the toolchain
 # configs list.
-variant("static-pie-compile") {
-  cflags = [ "-fPIE" ]
-}
-
 variant("static-pie-link") {
   configs = [
     ":link-pie",

@@ -26,9 +26,9 @@ if (toolchain_environment == "kernel") {
   # Apply the global override for the optimization level to use, if set.
   if (optimize != false) {
     # Only use the following optimize modes with the kernel toolchain(s)
-    if (optimize == "sanitizer" || optimize == "profile" ||
-        optimize == "size_lto" || optimize == "size_thinlto" ||
-        optimize == "minimal") {
+    if (optimize == "coverage" || optimize == "minimal" ||
+        optimize == "profile" || optimize == "sanitizer" ||
+        optimize == "size_lto" || optimize == "size_thinlto") {
       _optimize = optimize
     } else {
       _optimize = "moderate"
