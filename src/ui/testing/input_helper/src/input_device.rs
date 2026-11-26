@@ -5,11 +5,7 @@
 use crate::input_reports_reader::InputReportsReaderV2;
 use anyhow::Error;
 use async_utils::event::Event as AsyncEvent;
-use fidl_fuchsia_input::BusType;
-use fidl_fuchsia_input_injection::{
-    InputDeviceRegistryMarker, InputDeviceRegistryProxy,
-    InputDeviceRegistryRegisterSyntheticDeviceRequest, RegisterSyntheticDeviceError,
-};
+use fidl_fuchsia_input_injection::{InputDeviceRegistryMarker, InputDeviceRegistryProxy};
 use fidl_fuchsia_input_report::{
     DeviceDescriptor, FeatureReport, InputDeviceMarker, InputDeviceRequest,
     InputDeviceRequestStream, InputReport,
@@ -61,7 +57,7 @@ pub(crate) struct InputDevice {
     flush_sender: Option<futures::channel::oneshot::Sender<()>>,
 
     /// Active state for Starnix reader, populated when Starnix registers and opens a reader.
-    pub(crate) starnix_sender: Arc<Mutex<StarnixSenderState>>,
+    starnix_sender: Arc<Mutex<StarnixSenderState>>,
 
     /// `Task` to keep serving the Starnix `fuchsia.input.report.InputDevice` protocol.
     _starnix_input_device_task: Arc<Mutex<Option<fasync::Task<()>>>>,
@@ -79,56 +75,6 @@ pub(crate) struct InputDevice {
 
 pub(crate) const STARNIX_REGISTRATION_TIMEOUT: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(10);
-
-/// Metadata attached when registering a secondary synthetic input device with Starnix.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct StarnixAttachMetadata {
-    /// Optional primary registry `device_id` passed as an opaque cross-registry correlation key.
-    pub source_device_id: Option<DeviceId>,
-    /// Optional physical location of the device (e.g., Linux `phys` string).
-    pub physical_location: Option<String>,
-    /// Optional bus type of the device.
-    pub bus_type: Option<BusType>,
-}
-
-enum StarnixAttachOutcome {
-    Attached(DeviceId),
-    MissingDeviceId,
-    RegistrationError(RegisterSyntheticDeviceError),
-    FidlError(fidl::Error),
-    TimedOut,
-}
-
-/// Drop guard that cancels an unattached `serve_starnix_device` task and resets
-/// `starnix_slot` to `StarnixSenderState::Inactive` if `RegisterSyntheticDevice` fails,
-/// times out, omits `device_id`, or is cancelled while Starnix already opened a reader.
-struct UnattachedStarnixTaskGuard {
-    task: Option<fasync::Task<()>>,
-    slot: Arc<Mutex<StarnixSenderState>>,
-}
-
-impl UnattachedStarnixTaskGuard {
-    fn new(task: fasync::Task<()>, slot: Arc<Mutex<StarnixSenderState>>) -> Self {
-        Self { task: Some(task), slot }
-    }
-
-    fn disarm(mut self) -> fasync::Task<()> {
-        self.task.take().expect("starnix task already taken")
-    }
-}
-
-impl Drop for UnattachedStarnixTaskGuard {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            // Drop the task first so `serve_starnix_device` cannot mutate `slot`
-            // after we reset it to `Inactive`.
-            std::mem::drop(task);
-            if let Ok(mut guard) = self.slot.lock() {
-                *guard = StarnixSenderState::Inactive;
-            }
-        }
-    }
-}
 
 impl InputDevice {
     /// Creates a new `InputDevice` that will create a task to:
@@ -170,96 +116,53 @@ impl InputDevice {
         }
     }
 
-    async fn try_register_starnix_device(
+    /// Best-effort attaches a secondary device registration to Starnix's `InputDeviceRegistry`.
+    /// Returns true if registration succeeded and device_id was returned, false otherwise.
+    pub(super) async fn attach_starnix(
+        &mut self,
         starnix_proxy: &InputDeviceRegistryProxy,
         descriptor: DeviceDescriptor,
-        starnix_slot: &Arc<Mutex<StarnixSenderState>>,
-        starnix_task_slot: &Arc<Mutex<Option<fasync::Task<()>>>>,
-        metadata: StarnixAttachMetadata,
         timeout: zx::MonotonicDuration,
-    ) -> StarnixAttachOutcome {
+    ) -> bool {
         let (starnix_client_end, starnix_request_stream) =
             fidl::endpoints::create_request_stream::<InputDeviceMarker>();
+        let starnix_slot = self.starnix_sender.clone();
         let starnix_task = fasync::Task::local(Self::serve_starnix_device(
             starnix_request_stream,
             descriptor,
             starnix_slot.clone(),
         ));
-        let starnix_task_guard =
-            UnattachedStarnixTaskGuard::new(starnix_task, starnix_slot.clone());
 
         let registration_res = starnix_proxy
-            .register_synthetic_device(InputDeviceRegistryRegisterSyntheticDeviceRequest {
-                device: Some(starnix_client_end),
-                source_device_id: metadata.source_device_id,
-                physical_location: metadata.physical_location,
-                bus_type: metadata.bus_type,
-                ..Default::default()
-            })
+            .register_and_get_device_info(starnix_client_end)
             .map(Some)
             .on_timeout(fasync::MonotonicInstant::after(timeout), || None)
             .await;
 
         match registration_res {
-            Some(Ok(Ok(info))) => match info.device_id {
+            Some(Ok(info)) => match info.device_id {
                 Some(device_id) => {
-                    let starnix_task = starnix_task_guard.disarm();
+                    info!(
+                        "Registered synthetic device with Starnix input registry (device_id={device_id})"
+                    );
                     if let Ok(mut guard) = starnix_slot.lock() {
                         if matches!(*guard, StarnixSenderState::Inactive) {
                             *guard = StarnixSenderState::Buffering(VecDeque::new());
                         }
                     }
-                    if let Ok(mut task_guard) = starnix_task_slot.lock() {
+                    if let Ok(mut task_guard) = self._starnix_input_device_task.lock() {
                         *task_guard = Some(starnix_task);
                     }
-                    StarnixAttachOutcome::Attached(device_id)
+                    true
                 }
-                None => StarnixAttachOutcome::MissingDeviceId,
+                None => {
+                    warn!(
+                        "Starnix input registry replied without a device_id; registration failed"
+                    );
+                    false
+                }
             },
-            Some(Ok(Err(e))) => StarnixAttachOutcome::RegistrationError(e),
-            Some(Err(e)) => StarnixAttachOutcome::FidlError(e),
-            None => StarnixAttachOutcome::TimedOut,
-        }
-    }
-
-    /// Best-effort attaches a secondary device registration to Starnix's `InputDeviceRegistry`.
-    ///
-    /// `metadata.source_device_id` forwards the primary registry `device_id` for cross-registry
-    /// device correlation; `metadata.physical_location` and `metadata.bus_type` provide normalized
-    /// device transport metadata.
-    ///
-    /// Returns `true` if registration succeeded and `device_id` was returned, `false` otherwise.
-    pub(super) async fn attach_starnix(
-        &self,
-        starnix_proxy: &InputDeviceRegistryProxy,
-        metadata: StarnixAttachMetadata,
-        timeout: zx::MonotonicDuration,
-    ) -> bool {
-        match Self::try_register_starnix_device(
-            starnix_proxy,
-            self.descriptor.clone(),
-            &self.starnix_sender,
-            &self._starnix_input_device_task,
-            metadata,
-            timeout,
-        )
-        .await
-        {
-            StarnixAttachOutcome::Attached(device_id) => {
-                info!(
-                    "Registered synthetic device with Starnix input registry (device_id={device_id})"
-                );
-                true
-            }
-            StarnixAttachOutcome::MissingDeviceId => {
-                warn!("Starnix input registry replied without a device_id; registration failed");
-                false
-            }
-            StarnixAttachOutcome::RegistrationError(e) => {
-                warn!("Starnix input registry rejected synthetic device registration: {:?}", e);
-                false
-            }
-            StarnixAttachOutcome::FidlError(e) => {
+            Some(Err(e)) => {
                 if e.is_closed() {
                     info!("Starnix input registry channel closed: {:?}", e);
                 } else {
@@ -270,7 +173,7 @@ impl InputDevice {
                 }
                 false
             }
-            StarnixAttachOutcome::TimedOut => {
+            None => {
                 warn!(
                     "Timed out waiting for Starnix input registry registration; registration failed"
                 );
@@ -281,13 +184,9 @@ impl InputDevice {
 
     /// Spawns a background task that periodically attempts to reconnect to Starnix
     /// and register the device if initial registration was unavailable or failed.
-    ///
-    /// Forwards `metadata.source_device_id` (the primary registry `device_id` for cross-registry
-    /// correlation), `metadata.physical_location`, and `metadata.bus_type` on each retry attempt.
     pub(super) fn start_starnix_retry_task(
         &mut self,
         connector: StarnixConnector,
-        metadata: StarnixAttachMetadata,
         timeout: zx::MonotonicDuration,
     ) {
         let descriptor = self.descriptor.clone();
@@ -348,21 +247,40 @@ impl InputDevice {
                     continue;
                 };
 
-                if let StarnixAttachOutcome::Attached(device_id) =
-                    Self::try_register_starnix_device(
-                        &proxy,
-                        descriptor.clone(),
-                        &starnix_slot,
-                        &starnix_task_slot,
-                        metadata.clone(),
-                        timeout,
-                    )
-                    .await
-                {
-                    info!(
-                        "Successfully attached to Starnix input registry via retry (device_id={device_id})"
-                    );
-                    break;
+                let (starnix_client_end, starnix_request_stream) =
+                    fidl::endpoints::create_request_stream::<InputDeviceMarker>();
+                let task_slot_clone = starnix_slot.clone();
+                let starnix_task = fasync::Task::local(Self::serve_starnix_device(
+                    starnix_request_stream,
+                    descriptor.clone(),
+                    task_slot_clone,
+                ));
+
+                let registration_res = proxy
+                    .register_and_get_device_info(starnix_client_end)
+                    .map(Some)
+                    .on_timeout(fasync::MonotonicInstant::after(timeout), || None)
+                    .await;
+
+                match registration_res {
+                    Some(Ok(info)) if info.device_id.is_some() => {
+                        info!(
+                            "Successfully attached to Starnix input registry via retry (device_id={:?})",
+                            info.device_id
+                        );
+                        if let Ok(mut guard) = starnix_slot.lock() {
+                            if matches!(*guard, StarnixSenderState::Inactive) {
+                                *guard = StarnixSenderState::Buffering(VecDeque::new());
+                            }
+                        }
+                        if let Ok(mut task_guard) = starnix_task_slot.lock() {
+                            *task_guard = Some(starnix_task);
+                        }
+                        break;
+                    }
+                    _ => {
+                        // Registration failed or channel closed; continue retrying on next tick.
+                    }
                 }
             }
         }));
@@ -1098,174 +1016,6 @@ mod tests {
             assert_eq!(cloned_wake_lease.koid().expect("cloned koid"), original_koid);
             assert!(!orig_wake_lease.is_invalid());
             assert!(!cloned_wake_lease.is_invalid());
-        }
-    }
-
-    mod starnix_registration_tests {
-        use super::utils::make_touchscreen_descriptor;
-        use super::*;
-        use fidl_fuchsia_input_injection::{
-            InputDeviceRegistryRegisterSyntheticDeviceResponse, InputDeviceRegistryRequest,
-        };
-        use fidl_fuchsia_input_report::InputReportsReaderV2Marker;
-        use test_case::test_case;
-
-        #[derive(Clone, Copy)]
-        enum StarnixFailureMode {
-            MissingDeviceId,
-            RegistrationFailed,
-            TimedOut,
-        }
-
-        #[test_case(StarnixFailureMode::MissingDeviceId; "missing_device_id")]
-        #[test_case(StarnixFailureMode::RegistrationFailed; "registration_failed")]
-        #[test_case(StarnixFailureMode::TimedOut; "timed_out")]
-        #[fuchsia::test]
-        async fn concurrent_reader_before_failed_registration_resets_to_inactive_and_retries(
-            failure_mode: StarnixFailureMode,
-        ) {
-            let (primary_proxy, primary_stream) =
-                endpoints::create_proxy_and_stream::<InputDeviceMarker>();
-            let mut input_device =
-                InputDevice::new(primary_stream, make_touchscreen_descriptor(), AsyncEvent::new());
-
-            // Open and close the primary reader so `primary_sender` transitions to `Closed`.
-            let (primary_reader_proxy, primary_reader_server_end) =
-                endpoints::create_proxy::<InputReportsReaderV2Marker>();
-            primary_proxy
-                .get_input_reports_reader_v2(primary_reader_server_end, 10)
-                .await
-                .expect("primary get reader");
-            std::mem::drop(primary_reader_proxy);
-            while !matches!(
-                *input_device.primary_sender.lock().unwrap(),
-                PrimarySenderState::Closed
-            ) {
-                fasync::Timer::new(fasync::MonotonicInstant::after(
-                    zx::MonotonicDuration::from_millis(1),
-                ))
-                .await;
-            }
-
-            let (starnix_proxy, mut starnix_stream) =
-                endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
-            let metadata = StarnixAttachMetadata {
-                source_device_id: Some(10),
-                physical_location: Some("virt/0".to_string()),
-                bus_type: Some(BusType::Virtual),
-            };
-            let timeout = zx::MonotonicDuration::from_millis(30);
-
-            let attach_fut = input_device.attach_starnix(&starnix_proxy, metadata.clone(), timeout);
-            let starnix_fake = async {
-                let req = starnix_stream.next().await.unwrap().unwrap();
-                match req {
-                    InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
-                        let starnix_dev_proxy = payload.device.unwrap().into_proxy();
-                        // Race: Starnix opens InputReportsReaderV2 before RegisterSyntheticDevice
-                        // finishes and fails.
-                        let (starnix_reader_proxy, starnix_reader_server_end) =
-                            endpoints::create_proxy::<InputReportsReaderV2Marker>();
-                        starnix_dev_proxy
-                            .get_input_reports_reader_v2(starnix_reader_server_end, 10)
-                            .await
-                            .expect("starnix get reader concurrently");
-                        assert!(matches!(
-                            *input_device.starnix_sender.lock().unwrap(),
-                            StarnixSenderState::Active(_)
-                        ));
-
-                        let held_responder = match failure_mode {
-                            StarnixFailureMode::MissingDeviceId => {
-                                responder
-                                    .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
-                                        device_id: None,
-                                        ..Default::default()
-                                    }))
-                                    .unwrap();
-                                None
-                            }
-                            StarnixFailureMode::RegistrationFailed => {
-                                responder
-                                    .send(Err(RegisterSyntheticDeviceError::RegistrationFailed))
-                                    .unwrap();
-                                None
-                            }
-                            StarnixFailureMode::TimedOut => Some(responder),
-                        };
-                        (starnix_dev_proxy, starnix_reader_proxy, held_responder)
-                    }
-                    _ => panic!("unexpected request"),
-                }
-            };
-
-            let (attached, _held) = futures::join!(attach_fut, starnix_fake);
-            assert!(!attached);
-
-            // Guard must reset `starnix_sender` to `Inactive` so closed primary reader is not masked.
-            assert!(matches!(
-                *input_device.starnix_sender.lock().unwrap(),
-                StarnixSenderState::Inactive
-            ));
-            assert!(input_device.send_input_report(InputReport::default()).is_err());
-
-            // Retry task should still attach on a subsequent attempt and deliver reports.
-            let (retry_starnix_proxy, mut retry_starnix_stream) =
-                endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
-            let retry_proxy_holder = Arc::new(Mutex::new(Some(retry_starnix_proxy)));
-            let connector = StarnixConnector::Test(Arc::new(move || {
-                retry_proxy_holder
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .ok_or_else(|| anyhow::format_err!("already connected"))
-            }));
-            input_device.start_starnix_retry_task(connector, metadata, timeout);
-
-            // Waking retry via send_input_report (returns Err because primary is still closed).
-            assert!(input_device.send_input_report(InputReport::default()).is_err());
-
-            let retry_req = retry_starnix_stream.next().await.unwrap().unwrap();
-            let retry_dev_proxy = match retry_req {
-                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
-                    assert_eq!(payload.source_device_id, Some(10));
-                    assert_eq!(payload.physical_location.as_deref(), Some("virt/0"));
-                    assert_eq!(payload.bus_type, Some(BusType::Virtual));
-                    responder
-                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
-                            device_id: Some(77),
-                            ..Default::default()
-                        }))
-                        .unwrap();
-                    payload.device.unwrap().into_proxy()
-                }
-                _ => panic!("unexpected retry request"),
-            };
-
-            // Once retry attaches, sending an input report succeeds and delivers to Starnix reader.
-            let (retry_reader_proxy, retry_reader_server_end) =
-                endpoints::create_proxy::<InputReportsReaderV2Marker>();
-            retry_dev_proxy
-                .get_input_reports_reader_v2(retry_reader_server_end, 10)
-                .await
-                .expect("retry get reader");
-
-            input_device
-                .send_input_report(InputReport { event_time: Some(888), ..Default::default() })
-                .expect("send report after retry attach should succeed");
-
-            let mut retry_events = retry_reader_proxy.take_event_stream();
-            match retry_events.next().await.unwrap().unwrap() {
-                fidl_fuchsia_input_report::InputReportsReaderV2Event::OnInputReports {
-                    reports,
-                    ..
-                } => {
-                    assert_eq!(reports.len(), 1);
-                    assert_eq!(reports[0].event_time, Some(888));
-                }
-                _ => panic!("unexpected event"),
-            }
-            std::mem::drop(primary_proxy);
         }
     }
 
