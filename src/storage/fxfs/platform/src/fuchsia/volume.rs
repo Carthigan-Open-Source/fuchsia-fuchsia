@@ -278,7 +278,6 @@ impl FxVolume {
         let vmo = zx::Vmo::create(aligned_size as u64)?;
         let buf_size = std::cmp::min(aligned_size, IO_SIZE);
         let mut io_buf = handle.allocate_buffer(buf_size).await;
-        let mut temp_buf = vec![0u8; buf_size];
         let mut offset = 0;
         while offset < file_size {
             let actual = handle
@@ -288,8 +287,7 @@ impl FxVolume {
             if actual == 0 {
                 break;
             }
-            io_buf.subslice(0..actual).copy_to_slice(&mut temp_buf[..actual]);
-            vmo.write(&temp_buf[..actual], offset as u64)?;
+            io_buf.subslice(0..actual).copy_to_vmo(&vmo, offset as u64)?;
             offset += actual;
         }
         Ok(vmo)
@@ -314,12 +312,10 @@ impl FxVolume {
         if vmo_size > 0 {
             let buf_size = std::cmp::min(vmo_size, IO_SIZE);
             let mut io_buf = recording_handle.allocate_buffer(buf_size).await;
-            let mut temp_buf = vec![0u8; buf_size];
             let mut offset = 0;
             while offset < vmo_size {
                 let chunk_len = std::cmp::min(vmo_size - offset, io_buf.len());
-                recorded_vmo.read(&mut temp_buf[..chunk_len], offset as u64)?;
-                io_buf.as_mut().subslice_mut(0..chunk_len).copy_from_slice(&temp_buf[..chunk_len]);
+                io_buf.subslice_mut(0..chunk_len).copy_from_vmo(&recorded_vmo, offset as u64)?;
                 recording_handle
                     .append(io_buf.subslice(0..chunk_len))
                     .await
