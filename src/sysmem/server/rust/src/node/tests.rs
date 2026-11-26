@@ -722,6 +722,54 @@ async fn v2_wait_before_set_constraints_and_double_set_constraints_fail() {
 }
 
 #[fuchsia::test]
+async fn set_dispensable_after_release_or_close_fails() {
+    {
+        let owner = MockOwner::new(703);
+        let root = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok, srv) = create_proxy::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root, TokenServerEnd::V2(srv));
+        tok.release().unwrap();
+        tok.set_dispensable().unwrap();
+        let mut events = tok.take_event_stream();
+        let ev = events.next().await;
+        assert!(
+            matches!(
+                ev,
+                Some(Err(fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
+                    ..
+                }))
+            ),
+            "expected ZX_ERR_INTERNAL epitaph for V2 SetDispensable after Release, got {ev:?}"
+        );
+        assert!(owner.borrow().tree().root().is_none());
+    }
+
+    #[allow(deprecated)]
+    {
+        let owner = MockOwner::new(704);
+        let root = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok, srv) = create_proxy::<fsysmem::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root, TokenServerEnd::V1(srv));
+        tok.close().unwrap();
+        tok.set_dispensable().unwrap();
+        let mut events = tok.take_event_stream();
+        let ev = events.next().await;
+        assert!(
+            matches!(
+                ev,
+                Some(Err(fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::BAD_STATE)),
+                    ..
+                }))
+            ),
+            "expected ZX_ERR_BAD_STATE epitaph for V1 SetDispensable after Close, got {ev:?}"
+        );
+        assert!(owner.borrow().tree().root().is_none());
+    }
+}
+
+#[fuchsia::test]
 async fn fail_down_from_closes_sibling_channel_before_attach_node_tracking_eventpair() {
     let owner = MockOwner::new(800);
     let root_id = owner.borrow_mut().tree_mut().new_root(None);
@@ -763,4 +811,170 @@ async fn fail_down_from_closes_sibling_channel_before_attach_node_tracking_event
         .to_result()
         .expect("sibling FIDL channel must already be peer-closed when node tracking closes");
     assert!(ch_sigs.contains(zx::Signals::CHANNEL_PEER_CLOSED));
+}
+
+#[fuchsia::test]
+async fn remove_leaf_adjusts_which_child_and_is_visible_does_not_panic() {
+    let owner = MockOwner::new(900);
+    let root_id = owner.borrow_mut().tree_mut().new_root(None);
+    let (root_tok, root_srv) = create_proxy::<fsysmem2::BufferCollectionTokenMarker>();
+    token::create_token(&owner, root_id, TokenServerEnd::V2(root_srv));
+
+    let (group, group_srv) = create_proxy::<fsysmem2::BufferCollectionTokenGroupMarker>();
+    root_tok
+        .create_buffer_collection_token_group(
+            fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                group_request: Some(group_srv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let resp = group
+        .create_children_sync(&fsysmem2::BufferCollectionTokenGroupCreateChildrenSyncRequest {
+            rights_attenuation_masks: Some(vec![
+                zx::Rights::SAME_RIGHTS,
+                zx::Rights::SAME_RIGHTS,
+                zx::Rights::SAME_RIGHTS,
+                zx::Rights::SAME_RIGHTS,
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut children = resp.tokens.unwrap().into_iter();
+    let ch0 = children.next().unwrap().into_proxy();
+    let ch1 = children.next().unwrap().into_proxy();
+    let ch2 = children.next().unwrap().into_proxy();
+    let ch3 = children.next().unwrap().into_proxy();
+    ch3.sync().await.unwrap();
+
+    let (group_id, ch0_id, ch1_id, ch2_id, ch3_id) = {
+        let mut o = owner.borrow_mut();
+        let root_props = o.tree().get(root_id).unwrap();
+        assert_eq!(root_props.connected_client_count(), 6);
+        let group_id = root_props.child(0);
+        let group_props = o.tree().get(group_id).unwrap();
+        let ch0_id = group_props.child(0);
+        let ch1_id = group_props.child(1);
+        let ch2_id = group_props.child(2);
+        let ch3_id = group_props.child(3);
+        o.tree_mut().get_mut(group_id).unwrap().set_which_child(1);
+        assert!(!o.tree().is_visible(ch0_id));
+        assert!(o.tree().is_visible(ch1_id));
+        assert!(!o.tree().is_visible(ch2_id));
+        assert!(!o.tree().is_visible(ch3_id));
+        (group_id, ch0_id, ch1_id, ch2_id, ch3_id)
+    };
+
+    // Remove a later sibling (`w < pos_u32`): `which_child` stays `Some(1)` and visibility is
+    // unchanged.
+    let (removed3, _) = owner.borrow_mut().tree_mut().remove_leaf(ch3_id);
+    drop(removed3);
+    {
+        let o = owner.borrow();
+        assert_eq!(o.tree().get(group_id).unwrap().which_child(), Some(1));
+        assert!(!o.tree().is_visible(ch0_id));
+        assert!(o.tree().is_visible(ch1_id));
+        assert!(!o.tree().is_visible(ch2_id));
+    }
+
+    // Remove an earlier sibling (`w > pos_u32`): `which_child` shifts to `Some(0)` so
+    // `is_visible(ch1_id)` stays `true` without out-of-bounds panic.
+    let (removed0, _) = owner.borrow_mut().tree_mut().remove_leaf(ch0_id);
+    drop(removed0);
+    {
+        let o = owner.borrow();
+        assert_eq!(o.tree().get(group_id).unwrap().which_child(), Some(0));
+        assert!(o.tree().is_visible(ch1_id));
+        assert!(!o.tree().is_visible(ch2_id));
+    }
+
+    // Remove the currently selected child (`w == pos_u32`): `which_child` resets to `None` and the
+    // remaining sibling becomes visible.
+    let (removed1, _) = owner.borrow_mut().tree_mut().remove_leaf(ch1_id);
+    drop(removed1);
+    {
+        let o = owner.borrow();
+        assert_eq!(o.tree().get(group_id).unwrap().which_child(), None);
+        assert!(o.tree().is_visible(ch2_id));
+    }
+
+    drop(ch0);
+    drop(ch1);
+    drop(ch2);
+    drop(ch3);
+    drop(group);
+    root_tok.release().unwrap();
+}
+
+#[fuchsia::test]
+async fn token_fail_async_sends_internal_epitaph_for_v2_and_bad_state_for_v1() {
+    // V2 token: calling `set_buffer_collection_request` twice invokes `fail_async(BAD_STATE)`
+    // and must close the V2 channel with `ZX_ERR_INTERNAL` (V2 epitaph normalization).
+    {
+        let owner = MockOwner::new(910);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok, srv) = create_proxy::<fsysmem2::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V2(srv));
+
+        // Establish `last_seen_version == Version2`.
+        tok.sync().await.unwrap();
+
+        let (_bc_client1, bc_srv1) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+        let (_bc_client2, bc_srv2) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+        {
+            let mut o = owner.borrow_mut();
+            let token_node =
+                o.tree_mut().get_mut(root_id).unwrap().node_state_mut().as_token_mut().unwrap();
+            assert!(token_node.set_buffer_collection_request(CollectionServerEnd::V2(bc_srv1)));
+            assert!(!token_node.set_buffer_collection_request(CollectionServerEnd::V2(bc_srv2)));
+        }
+
+        let err = tok.sync().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
+                    ..
+                }
+            ),
+            "expected V2 TokenNode::fail_async to send ZX_ERR_INTERNAL, got {err:?}"
+        );
+    }
+
+    // V1 token: calling `set_buffer_collection_request` twice invokes `fail_async(BAD_STATE)` and
+    // must preserve `ZX_ERR_BAD_STATE`.
+    #[allow(deprecated)]
+    {
+        let owner = MockOwner::new(911);
+        let root_id = owner.borrow_mut().tree_mut().new_root(None);
+        let (tok, srv) = create_proxy::<fsysmem::BufferCollectionTokenMarker>();
+        token::create_token(&owner, root_id, TokenServerEnd::V1(srv));
+
+        // Establish `last_seen_version == Version1`.
+        tok.sync().await.unwrap();
+
+        let (_bc_client1, bc_srv1) = create_endpoints::<fsysmem::BufferCollectionMarker>();
+        let (_bc_client2, bc_srv2) = create_endpoints::<fsysmem::BufferCollectionMarker>();
+        {
+            let mut o = owner.borrow_mut();
+            let token_node =
+                o.tree_mut().get_mut(root_id).unwrap().node_state_mut().as_token_mut().unwrap();
+            assert!(token_node.set_buffer_collection_request(CollectionServerEnd::V1(bc_srv1)));
+            assert!(!token_node.set_buffer_collection_request(CollectionServerEnd::V1(bc_srv2)));
+        }
+
+        let err = tok.sync().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::BAD_STATE)),
+                    ..
+                }
+            ),
+            "expected V1 TokenNode::fail_async to send ZX_ERR_BAD_STATE, got {err:?}"
+        );
+    }
 }

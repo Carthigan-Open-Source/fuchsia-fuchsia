@@ -136,16 +136,24 @@ impl TokenNode {
     /// Initiates asynchronous failure on this token channel (idempotent).
     ///
     /// Calling `shutdown_with_epitaph` wakes the token's serving task, which will observe stream
-    /// EOF, drop the stream, and run `handle_token_closed` with `status`.
+    /// EOF, drop the stream, and run `handle_token_closed` with `status` (stored in
+    /// `async_failure_result`).
+    ///
+    /// The epitaph sent to the client follows the same rule as `close_server_binding`: `status` is
+    /// sent if the last seen message was V1, else `ZX_ERR_INTERNAL` for V2 or before any message
+    /// is seen (since V2 reports structured errors via method responses rather than epitaphs).
     pub fn fail_async(&mut self, status: zx::Status, msg: &str) {
         log::warn!("[BufferCollectionToken] {msg}");
         let Some(ch) = self.control_handle.take() else {
             return;
         };
         self.common.async_failure_result = Some(status);
-        // Temporary porting note: matches pre-port C++ `BufferCollectionToken::FailAsync`, which
-        // closed the binding with `status` regardless of V1 vs V2.
-        ch.shutdown_with_epitaph(status);
+        let epitaph = if self.last_seen_version == ConnectionVersion::Version1 {
+            status
+        } else {
+            zx::Status::INTERNAL
+        };
+        ch.shutdown_with_epitaph(epitaph);
     }
 }
 
@@ -426,13 +434,10 @@ fn handle_token_request<O: NodeOwner>(
             create_token(owner, child_id, TokenServerEnd::V1(server_end));
             RequestOutcome::Continue
         }
-        Req::SetDispensableV1 { .. } => {
+        Req::SetDispensableV1 { control_handle } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version1);
-            // Temporary porting note: matches pre-port C++ `SetDispensableInternal`, which did not
-            // check `is_done_`.
-            set_dispensable_internal(&mut *o, node_id);
-            RequestOutcome::Continue
+            handle_set_dispensable(&mut *o, node_id, ConnectionVersion::Version1, &control_handle)
         }
         Req::CreateBufferCollectionTokenGroupV1 { group_request, control_handle } => {
             fuchsia_trace::duration!(
@@ -709,13 +714,10 @@ fn handle_token_request<O: NodeOwner>(
             create_token(owner, child_id, TokenServerEnd::V2(token_request));
             RequestOutcome::Continue
         }
-        Req::SetDispensableV2 { .. } => {
+        Req::SetDispensableV2 { control_handle } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
-            // Temporary porting note: matches pre-port C++ `SetDispensableInternal`, which did not
-            // check `is_done_`.
-            set_dispensable_internal(&mut *o, node_id);
-            RequestOutcome::Continue
+            handle_set_dispensable(&mut *o, node_id, ConnectionVersion::Version2, &control_handle)
         }
         Req::CreateBufferCollectionTokenGroupV2 { payload, control_handle } => {
             fuchsia_trace::duration!(
@@ -858,7 +860,22 @@ fn common_create_group_stage1<O: NodeOwner>(
     Ok(owner.tree_mut().new_child(node_id))
 }
 
-fn set_dispensable_internal<O: NodeOwner>(owner: &mut O, node_id: NodeId) {
+fn handle_set_dispensable<O: NodeOwner>(
+    owner: &mut O,
+    node_id: NodeId,
+    version: ConnectionVersion,
+    control_handle: &impl fidl::endpoints::ControlHandle,
+) -> RequestOutcome {
+    if is_node_done(owner, node_id) {
+        return fail_sync(
+            owner,
+            node_id,
+            version,
+            control_handle,
+            zx::Status::BAD_STATE,
+            "BufferCollectionToken::SetDispensable() attempted when is_done_",
+        );
+    }
     if let Some(props) = owner.tree_mut().get_mut(node_id) {
         // Relies on `ErrorPropagationMode` variant ordering
         // (`Propagate < PropagateBeforeAllocation < DoNotPropagate`) so `SetDispensable()` never
@@ -867,6 +884,7 @@ fn set_dispensable_internal<O: NodeOwner>(owner: &mut O, node_id: NodeId) {
             props.error_propagation_mode = ErrorPropagationMode::PropagateBeforeAllocation;
         }
     }
+    RequestOutcome::Continue
 }
 
 /// Handles channel close / error on `TokenNode`.

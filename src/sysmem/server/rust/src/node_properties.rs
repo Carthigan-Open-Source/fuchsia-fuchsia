@@ -163,7 +163,9 @@ pub struct NodeProperties {
     logical_node_type: LogicalNodeType,
 
     /// Only ever `Some` on a `LogicalNodeType::Group` node while enumerating group child
-    /// selections (`None` means all children are visible).
+    /// selections (`None` means all children are visible). `remove_leaf` keeps this index
+    /// pointing at the same child when an earlier sibling is removed, and resets it to `None` if
+    /// the selected child itself is removed.
     which_child: Option<u32>,
 
     /// Event whose koid proves a client obtained a handle from this specific `Node`.
@@ -496,6 +498,12 @@ impl NodeTree {
     ///   last to signal `ZX_EVENTPAIR_PEER_CLOSED`).
     /// * Invoke [`crate::node::NodeOwner::on_strong_node_count_zero`] if `strong_nodes_hit_zero`
     ///   is `true`.
+    ///
+    /// If the parent is a group with `which_child` set, adjusts `which_child` so it still refers to
+    /// the same child after removal (decrementing it when an earlier sibling is removed), or resets
+    /// it to `None` if the removed node was the selected child. Group child enumeration in
+    /// `LogicalBufferCollection` runs synchronously, so a removal can't interleave with an
+    /// in-progress enumeration.
     pub fn remove_leaf(&mut self, id: NodeId) -> (NodeProperties, bool) {
         let (parent_id, old_counts, is_weak, koid) = {
             let props = self.arena.get(id).expect("node_id must exist");
@@ -522,9 +530,15 @@ impl NodeTree {
                 .iter()
                 .rposition(|&c| c == id)
                 .expect("child must be in parent.children");
-            // Temporary porting note: matches pre-port C++ `NodeProperties::RemoveFromTree`,
-            // which erased the child from `children_` without adjusting `which_child_`.
             parent.children.remove(pos);
+            let pos_u32 = u32::try_from(pos).expect("child index fits in u32");
+            if let Some(w) = parent.which_child {
+                if w == pos_u32 {
+                    parent.which_child = None;
+                } else if w > pos_u32 {
+                    parent.which_child = Some(w - 1);
+                }
+            }
         } else {
             debug_assert_eq!(self.root, Some(id));
             self.root = None;
