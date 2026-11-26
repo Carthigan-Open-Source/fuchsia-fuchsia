@@ -30,6 +30,7 @@ bringup_platform_aib_names = [
     "driver_framework_common",
     "driver_framework_rust",
     "driver_framework_no_instrumentation",
+    "driver_framework_no_gn_libvfs",
     "no_full_drivers",
 
     # Power

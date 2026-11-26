@@ -8,6 +8,10 @@ export_fuchsia_package_to_bazel("package") {
   package = "//src/devices/bin/driver_manager:package"
 }
 
+export_fuchsia_package_to_bazel("package_without_gn_libvfs") {
+  package = "//src/devices/bin/driver_manager:package_without_gn_libvfs"
+}
+
 export_fuchsia_package_to_bazel("package_with_heapdump") {
   package = "//src/devices/bin/driver_manager:package_with_heapdump"
 }

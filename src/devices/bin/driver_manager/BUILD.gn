@@ -201,8 +201,11 @@ fuchsia_component("component_with_heapdump") {
   deps = [ ":driver_manager_with_heapdump" ]
 }
 
-# List of shared libraries used by drivers.
-group("driver_shared_libraries") {
+# List of shared libraries used by drivers, excluding GN-built libvfs_rust.so.
+# TODO(https://fxbug.dev/584340499): Merge back into driver_shared_libraries
+# once all production Rust drivers are built with Bazel and GN libvfs_rust.so
+# can be removed globally.
+group("driver_shared_libraries_without_gn_libvfs") {
   deps = [
     "//build/toolchain/runtime:shared-rust-libstd-deps",
     "//sdk/lib/async-default",
@@ -213,9 +216,22 @@ group("driver_shared_libraries") {
     "//src/devices/bin/driver_runtime",
     "//src/devices/lib/driver",
     "//src/security/lib/tee/tee-client-api",
-    "//src/storage/lib/vfs/rust:vfs",
     "//third_party/boringssl:crypto-shared",
     "//zircon/system/ulib/trace-engine",
+  ]
+
+  metadata = {
+    # Prevent Rust auxiliary targets from collecting dependencies from runtime
+    # deps.
+    rust_barrier = []
+  }
+}
+
+# List of shared libraries used by drivers.
+group("driver_shared_libraries") {
+  deps = [
+    ":driver_shared_libraries_without_gn_libvfs",
+    "//src/storage/lib/vfs/rust:vfs",
   ]
 
   metadata = {
@@ -230,6 +246,14 @@ fuchsia_package("package") {
   deps = [
     ":component",
     ":driver_shared_libraries",
+  ]
+}
+
+fuchsia_package("package_without_gn_libvfs") {
+  package_name = "driver_manager"
+  deps = [
+    ":component",
+    ":driver_shared_libraries_without_gn_libvfs",
   ]
 }
 

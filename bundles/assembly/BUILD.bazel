@@ -2862,6 +2862,19 @@ assembly_input_bundle(
     ],
 )
 
+# Driver Framework Support without GN-built libvfs_rust.so in driver_manager,
+# for boards whose Rust drivers are all built with Bazel.
+# TODO(https://fxbug.dev/584340499): Remove once all production Rust drivers
+# are built with Bazel and driver_framework_no_instrumentation drops GN libvfs.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "driver_framework_no_gn_libvfs",
+    bootfs_packages = [
+        "//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager:package_without_gn_libvfs",
+        "//bundles/assembly/bazel_inputs/src/devices/bin/driver-host:package",
+    ],
+)
+
 # This AIB contains Driver Manager and Driver Host linked with the Heapdump
 # instrumentation library for memory profiling.
 # buildifier: leave-alone

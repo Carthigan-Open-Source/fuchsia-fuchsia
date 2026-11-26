@@ -69,7 +69,7 @@ sdk_shared_library("vfs_internal") {
     # VFS source set, it needs to bring in this shared library, through the
     # "driver_shared_libraries" group. For more info
     # See https://fuchsia-review.googlesource.com/c/fuchsia/+/1448640/comment/faeba132_4fe87785/
-    "//src/devices/bin/driver_manager:driver_shared_libraries",
+    "//src/devices/bin/driver_manager:driver_shared_libraries_without_gn_libvfs",
   ]
 }
 

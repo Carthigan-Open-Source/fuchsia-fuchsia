@@ -57,6 +57,11 @@ pub enum BoardFeature {
     KeysafeTa,
     /// ARM Mali GPU driver support.
     MaliGpu,
+    /// Omit GN-built `libvfs_rust.so` from `driver_manager`'s shared library
+    /// fallback for boards whose Rust drivers are all built with Bazel.
+    /// TODO(https://fxbug.dev/584340499): Remove once all production Rust
+    /// drivers are built with Bazel.
+    NoDriverManagerGnLibvfs,
     /// Support for running as a guest in a virtual machine.
     Paravirtualization,
     /// Device flashing and paving utilities support.
@@ -158,6 +163,7 @@ impl AsRef<str> for BoardFeature {
             Self::Keymint => "fuchsia::keymint",
             Self::KeysafeTa => "fuchsia::keysafe_ta",
             Self::MaliGpu => "fuchsia::mali_gpu",
+            Self::NoDriverManagerGnLibvfs => "fuchsia::no_driver_manager_gn_libvfs",
             Self::Paravirtualization => "fuchsia::paravirtualization",
             Self::Paver => "fuchsia::paver",
             Self::PmmChecker => "fuchsia::pmm_checker",

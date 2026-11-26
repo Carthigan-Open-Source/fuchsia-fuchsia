@@ -15,6 +15,11 @@ prebuilt_package(
 )
 
 prebuilt_package(
+    name = "package_without_gn_libvfs",
+    archive = "@gn_targets//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager:package_without_gn_libvfs",
+)
+
+prebuilt_package(
     name = "package_with_heapdump",
     archive = "@gn_targets//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager:package_with_heapdump",
 )

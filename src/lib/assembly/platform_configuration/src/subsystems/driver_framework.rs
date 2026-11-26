@@ -48,21 +48,20 @@ impl
 
         let rust_driver_manager =
             context.board_config.provides_feature(BoardFeature::RustDriverManager);
+        let no_driver_manager_gn_libvfs =
+            context.board_config.provides_feature(BoardFeature::NoDriverManagerGnLibvfs);
         let heapdump = development_support.heapdump.driver_framework;
-        match (rust_driver_manager, heapdump) {
-            (true, true) => {
-                builder.platform_bundle("driver_framework_rust_with_heapdump")?;
-            }
-            (true, false) => {
-                builder.platform_bundle("driver_framework_rust")?;
-            }
-            (false, true) => {
-                builder.platform_bundle("driver_framework_with_heapdump")?;
-            }
-            (false, false) => {
-                builder.platform_bundle("driver_framework_no_instrumentation")?;
-            }
-        }
+        // `no_driver_manager_gn_libvfs` only applies to the production C++
+        // non-heapdump variant; heapdump and Rust driver_manager builds do not
+        // need a separate AIB permutation.
+        let bundle = match (rust_driver_manager, heapdump, no_driver_manager_gn_libvfs) {
+            (true, true, _) => "driver_framework_rust_with_heapdump",
+            (true, false, _) => "driver_framework_rust",
+            (false, true, _) => "driver_framework_with_heapdump",
+            (false, false, true) => "driver_framework_no_gn_libvfs",
+            (false, false, false) => "driver_framework_no_instrumentation",
+        };
+        builder.platform_bundle(bundle)?;
 
         let enable_ephemeral_drivers = match (context.build_type, context.feature_set_level) {
             (BuildType::Eng, FeatureSetLevel::Standard) => {
