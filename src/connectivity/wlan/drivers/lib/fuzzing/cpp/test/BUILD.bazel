@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":wlan-drivers-fuzzing-lib-tests"],
+    visibility = ["//src/connectivity/wlan:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "wlan_drivers_fuzzing_lib_test",
+    srcs = ["simple_randomness.cc"],
+    tags = ["manual"],
+    deps = [
+        "//src/connectivity/wlan/drivers/lib/fuzzing/cpp",
+        "//src/connectivity/wlan/drivers/lib/log/cpp",
+        "//src/devices/testing/no_ddk",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlan-drivers-fuzzing-lib-tests",
+    unit_tests = [":wlan_drivers_fuzzing_lib_test"],
+)
