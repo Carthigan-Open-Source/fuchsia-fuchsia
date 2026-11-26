@@ -84,8 +84,9 @@ fn build_volume_instance_dir(
 /// DFv2 NVMe driver entry point and owned framework handles.
 pub struct NvmeDriver {
     // Must remain declared BEFORE `outgoing_scope`, `service_scope`, and `controller` so Rust's
-    // top-to-bottom field drop order wakes any blocked session or `Mapper` pager threads before
-    // `service_scope` or `SessionManager::drop` waits for threads to exit.
+    // top-to-bottom field drop order wakes any blocked session or `Mapper` pager threads and
+    // quarantines live I/O DMA before `service_scope` synchronously joins `Mapper` pager threads
+    // and `controller` drops.
     _io_drop_guard: IoProcessorDropGuard<DriverMmio>,
     outgoing_scope: ExecutionScope,
     service_scope: Scope,

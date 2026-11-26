@@ -165,6 +165,8 @@ struct IoProcessorState<M: Mmio> {
     halted_status: Option<Status>,
     halting_dma: bool,
     watchdog_bme_disabled: bool,
+    #[cfg(test)]
+    on_slot_wait: Option<oneshot::Sender<()>>,
 }
 
 impl<M: Mmio> IoProcessorState<M> {
@@ -228,6 +230,8 @@ impl<M: Mmio> IoProcessor<M> {
                 halted_status: None,
                 halting_dma: false,
                 watchdog_bme_disabled: false,
+                #[cfg(test)]
+                on_slot_wait: None,
             }),
             accepting_submissions: AtomicBool::new(false),
             slot_available: Condvar::new(),
@@ -238,6 +242,15 @@ impl<M: Mmio> IoProcessor<M> {
             command_timeout_ns: AtomicI64::new(command_timeout.into_nanos()),
             irq_failed: AtomicBool::new(false),
         })
+    }
+
+    /// Registers a one-shot notification that fires under `self.state` right before the next
+    /// submission parks on `slot_available`.
+    #[cfg(test)]
+    pub fn notify_next_slot_wait(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().on_slot_wait = Some(tx);
+        rx
     }
 
     /// Updates the overdue-command diagnostic threshold.
@@ -531,21 +544,23 @@ impl<M: Mmio> IoProcessor<M> {
     /// Failsafe invoked by [`IoProcessorDropGuard`] when the driver is dropped without awaiting
     /// graceful `stop()`.
     ///
-    /// Wakes any session threads parked in `submit_io`, quarantines the shared `Mapper`
-    /// [`PinnedBufferAllocator`] pool, and fails any uncompleted request or `Mapper` tokens
-    /// WITHOUT unpinning `io_queue`, so live DMA mappings remain safely quarantined on the BTI
-    /// when the controller drops.
+    /// Wakes any session threads parked in `submit_io`, takes and drops `io_queue` without
+    /// unpinning (moving all live I/O DMA mappings into Zircon BTI quarantine immediately even if
+    /// an open session thread still retains `Arc<IoProcessor>`), quarantines the shared `Mapper`
+    /// [`PinnedBufferAllocator`] pool, and fails any uncompleted request or `Mapper` tokens.
     pub fn abort_for_unclean_drop(&self) {
-        let pending = {
+        let (pending, quarantined_queue) = {
             let mut guard = self.state.lock();
             guard.closed = true;
             guard.halting_dma = false;
             self.accepting_submissions.store(false, Ordering::Release);
             let pending = guard.take_all_in_flight();
+            let quarantined_queue = guard.io_queue.take();
             self.slot_available.notify_all();
             self.drain_waker.wake();
-            pending
+            (pending, quarantined_queue)
         };
+        drop(quarantined_queue);
         self.quarantine_mapper_allocator();
         self.complete_failed_batch(pending, Status::PEER_CLOSED);
     }
@@ -821,6 +836,10 @@ impl<M: Mmio> IoProcessor<M> {
                         drop(prepared);
                         self.complete_in_flight(namespace_id, completion, Err(Status::IO));
                         return;
+                    }
+                    #[cfg(test)]
+                    if let Some(tx) = guard.on_slot_wait.take() {
+                        let _: Result<(), ()> = tx.send(());
                     }
                     self.slot_available.wait(&mut guard);
                 }
@@ -1588,7 +1607,9 @@ mod tests {
 
         // Data VMO and queue rings remain pinned/quarantined when aborted via
         // `IoProcessorDropGuard`.
-        assert!(bti.info().expect("bti info").pmo_count > pinned_initial);
+        let bti_info = bti.info().expect("bti info");
+        assert!(bti_info.pmo_count > pinned_initial);
+        assert_eq!(bti_info.quarantine_count, bti_info.pmo_count);
         let _ = client.close().await;
         drop(client);
         scope.cancel().await;
@@ -1845,7 +1866,9 @@ mod tests {
 
         assert_eq!(wedged_rx.await.expect("wedged rx").unwrap_err(), Status::PEER_CLOSED);
         assert_eq!(dispatcher.allocate_mapper_buffer(4096).unwrap_err(), Status::PEER_CLOSED);
-        assert_eq!(bti.info().expect("bti info").pmo_count, steady_pmo_count);
+        let bti_info = bti.info().expect("bti info");
+        assert_eq!(bti_info.pmo_count, steady_pmo_count);
+        assert_eq!(bti_info.quarantine_count, steady_pmo_count);
     }
 
     #[fuchsia::test]

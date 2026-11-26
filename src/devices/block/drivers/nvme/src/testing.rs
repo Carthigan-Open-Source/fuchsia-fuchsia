@@ -792,32 +792,28 @@ async fn unclean_drop_unblocks_parked_session_and_quarantines_dma() {
     let pinned_in_flight = ctrl.bti().info().expect("bti info with full SQ 1").pmo_count;
     assert!(pinned_in_flight >= 255);
 
-    // Push additional requests until the kernel FIFO returns `SHOULD_WAIT` and wait until the
-    // `nvme-ns1-session` thread has pinned its 1 unsubmitted `PreparedDma` while the SQ is full.
-    loop {
-        let req = BlockFifoRequest {
-            command: BlockFifoCommand {
-                opcode: fblock::BlockOpcode::Read.into_primitive(),
-                ..Default::default()
-            },
-            reqid: num_requests,
-            vmoid: vmo_id.id,
-            length: 1,
-            vmo_offset: 0,
-            dev_offset: 0,
+    // Submit one additional request (`reqid = 255`) while SQ 1 is full and wait until the
+    // `nvme-ns1-session` thread has pinned its 1 unsubmitted `PreparedDma` and is about to park on
+    // `slot_available` under `IoProcessor::state`.
+    let slot_wait_rx = controller.io_processor().notify_next_slot_wait();
+    OnSignals::new(&fifo, Signals::FIFO_WRITABLE).await.expect("fifo writable");
+    let parked_req = BlockFifoRequest {
+        command: BlockFifoCommand {
+            opcode: fblock::BlockOpcode::Read.into_primitive(),
             ..Default::default()
-        };
-        match fifo.write(&[req]) {
-            Ok(n) if n.get() == 1 => num_requests += 1,
-            Ok(_) => unreachable!(),
-            Err(Status::SHOULD_WAIT) => break,
-            Err(other) => panic!("Unexpected FIFO write error: {other}"),
-        }
-    }
-    assert!(num_requests > 255);
-    while ctrl.bti().info().expect("bti info").pmo_count < pinned_in_flight + 1 {
-        fasync::Timer::new(BootInstant::after(BootDuration::from_millis(1))).await;
-    }
+        },
+        reqid: num_requests,
+        vmoid: vmo_id.id,
+        length: 1,
+        vmo_offset: 0,
+        dev_offset: 0,
+        ..Default::default()
+    };
+    assert_eq!(fifo.write(&[parked_req]).expect("write parked req").get(), 1);
+    num_requests += 1;
+    assert_eq!(num_requests, 256);
+
+    slot_wait_rx.await.expect("session thread parked waiting for SQ 1 slot");
     assert_eq!(
         ctrl.bti().info().expect("bti info with parked waiter").pmo_count,
         pinned_in_flight + 1
@@ -825,15 +821,50 @@ async fn unclean_drop_unblocks_parked_session_and_quarantines_dma() {
 
     // Synchronously drop in `NvmeDriver` field declaration order WITHOUT calling `teardown()`,
     // while keeping the client `session` and `fifo` open. `io_drop_guard` must wake the parked
-    // session thread (cleanly unpinning its 1 unsubmitted `PreparedDma`) and fail pending tokens
-    // so `SessionManager::drop()` joins cleanly without deadlocking, while `NvmeController::drop`
-    // clears `CC.EN` and quarantines all hardware-exposed DMA mappings (`pinned_in_flight`).
+    // `nvme-ns1-session` thread (allowing it to unwind `submit_prepared_io` and cleanly unpin its
+    // 1 unsubmitted `PreparedDma`), fail pending tokens, and quarantine the live I/O queue, while
+    // `NvmeController::drop` clears `CC.EN` and quarantines the admin queue (`pinned_in_flight`
+    // total hardware-exposed DMA mappings).
     drop(io_drop_guard);
     drop(scope);
     drop(controller);
 
     assert!(!ctrl.registers().cc().enabled());
-    assert_eq!(ctrl.bti().info().expect("bti info after unclean drop").pmo_count, pinned_in_flight);
+
+    // Because the running `nvme-ns1-session` thread retains an `Arc<Session>` whose
+    // `Session::helper` holds a strong `Arc<SessionManager>`, `drop(controller)` does not run
+    // `SessionManager::drop()` or synchronously join `nvme-ns1-session`. In
+    // `IoProcessor::submit_prepared_io`, `drop(prepared)` runs strictly before
+    // `complete_in_flight(..., Err(Status::PEER_CLOSED))`, so draining all `num_requests`
+    // `PEER_CLOSED` responses from `fifo` deterministically synchronizes with the unsubmitted
+    // `PreparedDma` being unpinned before querying `ctrl.bti().info()`.
+    let mut seen_reqids = vec![false; num_requests as usize];
+    let mut received = 0u32;
+    let mut resp_buf = [BlockFifoResponse::default(); 16];
+    while received < num_requests {
+        OnSignals::new(&fifo, Signals::FIFO_READABLE).await.expect("fifo readable");
+        match fifo.read(&mut resp_buf) {
+            Ok(count) => {
+                for resp in &resp_buf[..count.get()] {
+                    assert_eq!(zx_ok(resp.status), Err(Status::PEER_CLOSED));
+                    let idx = usize::try_from(resp.reqid).expect("valid reqid");
+                    assert!(
+                        !std::mem::replace(&mut seen_reqids[idx], true),
+                        "duplicate FIFO response for reqid {}",
+                        resp.reqid
+                    );
+                    received += 1;
+                }
+            }
+            Err(Status::SHOULD_WAIT) => {}
+            Err(other) => panic!("Unexpected FIFO read error: {other}"),
+        }
+    }
+    assert!(seen_reqids.into_iter().all(|seen| seen));
+
+    let bti_info = ctrl.bti().info().expect("bti info after unclean drop");
+    assert_eq!(bti_info.pmo_count, pinned_in_flight);
+    assert_eq!(bti_info.quarantine_count, pinned_in_flight);
 
     drop(fifo);
     drop(session);
