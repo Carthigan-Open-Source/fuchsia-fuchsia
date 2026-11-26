@@ -10,6 +10,8 @@
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
+#include <lib/sync/completion.h>
+#include <lib/zx/time.h>
 
 #include <atomic>
 #include <memory>
@@ -166,6 +168,25 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   const usb_hci_protocol_t* proto() { return &proto_; }
   uint8_t configuration() const { return selected_configuration_.load(); }
   usb::BorrowedRequestQueue<void> pending_requests() { return std::move(pending_requests_); }
+  std::optional<usb::BorrowedRequest<void>> pop_pending_request() {
+    return pending_requests_.pop();
+  }
+  // Waits for a pending request from a single concurrent waiter (multi-waiter
+  // calls may race on `sync_completion_reset`).
+  std::optional<usb::BorrowedRequest<void>> WaitForPendingRequest(
+      zx::duration timeout = zx::duration::infinite()) {
+    const zx::time deadline = zx::deadline_after(timeout);
+    while (true) {
+      sync_completion_reset(&request_queued_completion_);
+      if (std::optional<usb::BorrowedRequest<void>> req = pending_requests_.pop()) {
+        return req;
+      }
+      if (sync_completion_wait_deadline(&request_queued_completion_, deadline.get()) ==
+          ZX_ERR_TIMED_OUT) {
+        return std::nullopt;
+      }
+    }
+  }
   void set_custom_control_handling(bool enabled) { custom_control_.store(enabled); }
   void set_include_endpoints_in_config(bool enabled) {
     include_endpoints_in_config_.store(enabled);
@@ -178,8 +199,42 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
     enable_endpoint_hook_.Set(std::move(hook));
   }
 
+  void set_reset_endpoint_hook(
+      fit::function<zx_status_t(uint32_t device_id, uint8_t ep_address)> hook) {
+    reset_endpoint_hook_.Set(std::move(hook));
+  }
+
+  // Overrides default `pending_requests().CompleteAll(ZX_ERR_CANCELED, 0)`; an
+  // observer hook returning `ZX_OK` must complete pending requests itself.
+  void set_cancel_all_hook(
+      fit::function<zx_status_t(uint32_t device_id, uint8_t ep_address)> hook) {
+    cancel_all_hook_.Set(std::move(hook));
+  }
+
+  void set_connect_to_endpoint_hook(
+      fit::function<zx_status_t(uint32_t device_id, uint8_t ep_address)> hook) {
+    connect_to_endpoint_hook_.Set(std::move(hook));
+  }
+
+  void ClearHooks() {
+    enable_endpoint_hook_.Set(nullptr);
+    reset_endpoint_hook_.Set(nullptr);
+    cancel_all_hook_.Set(nullptr);
+    connect_to_endpoint_hook_.Set(nullptr);
+  }
+
+  // Last banjo `ResetEndpoint` ep address for `kDeviceId` (count covers all).
   uint8_t reset_endpoint() const { return reset_endpoint_.load(); }
+  size_t reset_endpoint_count() const { return reset_endpoint_count_.load(); }
   bool device_reset() const { return device_reset_.load(); }
+  size_t cancel_all_count() const { return cancel_all_count_.load(); }
+  std::optional<std::pair<uint32_t, uint8_t>> last_cancel_all() const {
+    fbl::AutoLock lock(&cancel_all_lock_);
+    return last_cancel_all_;
+  }
+  // Counts all `UsbHciRequestQueue` calls (including errors and control).
+  size_t request_queue_count() const { return request_queue_count_.load(); }
+  size_t connect_to_endpoint_count() const { return connect_to_endpoint_count_.load(); }
   ddk::UsbBusInterfaceProtocolClient& bus_intf() { return bus_intf_; }
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface>& hci_interface_client() {
     return hci_interface_client_;
@@ -204,11 +259,21 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   std::atomic<uint8_t> selected_configuration_ = 0;
   usb_hci_protocol_t proto_;
   std::atomic<uint8_t> reset_endpoint_ = 0;
+  std::atomic<size_t> reset_endpoint_count_ = 0;
+  std::atomic<size_t> cancel_all_count_ = 0;
+  mutable fbl::Mutex cancel_all_lock_;
+  std::optional<std::pair<uint32_t, uint8_t>> last_cancel_all_ __TA_GUARDED(cancel_all_lock_);
+  std::atomic<size_t> request_queue_count_ = 0;
+  std::atomic<size_t> connect_to_endpoint_count_ = 0;
   ThreadSafeHook<zx_status_t(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
                              const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable)>
       enable_endpoint_hook_;
+  ThreadSafeHook<zx_status_t(uint32_t device_id, uint8_t ep_address)> reset_endpoint_hook_;
+  ThreadSafeHook<zx_status_t(uint32_t device_id, uint8_t ep_address)> cancel_all_hook_;
+  ThreadSafeHook<zx_status_t(uint32_t device_id, uint8_t ep_address)> connect_to_endpoint_hook_;
   // Internally synchronized.
   usb::BorrowedRequestQueue<void> pending_requests_;
+  sync_completion_t request_queued_completion_;
   // Not synchronized: tests read these only after the synchronous calls that write them return.
   std::optional<uint32_t> configured_hub_id_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_added_;
@@ -219,6 +284,17 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
 
 class FakeTimer : public UsbWaiterInterface {
  public:
+  // When non-null, `*destroyed` is set to true in `~FakeTimer()` after clearing
+  // `timeout_handler_`.
+  explicit FakeTimer(std::shared_ptr<std::atomic<bool>> destroyed = nullptr)
+      : destroyed_(std::move(destroyed)) {}
+  ~FakeTimer() override {
+    timeout_handler_.Set(nullptr);
+    if (destroyed_ != nullptr) {
+      destroyed_->store(true);
+    }
+  }
+
   zx_status_t Wait(sync_completion_t* completion, zx_duration_t duration) override {
     auto handler = timeout_handler_.Load();
     if (!handler) {
@@ -234,6 +310,7 @@ class FakeTimer : public UsbWaiterInterface {
   }
 
  private:
+  const std::shared_ptr<std::atomic<bool>> destroyed_;
   ThreadSafeHook<zx_status_t(sync_completion_t*, zx_duration_t)> timeout_handler_;
 };
 

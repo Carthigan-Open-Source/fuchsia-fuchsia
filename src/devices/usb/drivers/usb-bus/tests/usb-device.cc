@@ -9,7 +9,9 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/zx/time.h>
 
 #include <thread>
 
@@ -60,11 +62,14 @@ class DeviceTest : public zxtest::Test {
   }
 
   void TearDown() override {
-    auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
-      device_->DdkAsyncRemove();
-      mock_ddk::ReleaseFlaggedDevices(root_.get());
-    });
-    EXPECT_TRUE(result.is_ok());
+    hci_->ClearHooks();
+    timer_->set_timeout_handler(nullptr);
+    auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
+                                           [&] { device_->DdkAsyncRemove(); });
+    EXPECT_OK(result);
+    if (result.is_ok()) {
+      EXPECT_OK(mock_ddk::ReleaseFlaggedDevices(root_.get(), (*dispatcher_)->async_dispatcher()));
+    }
     hci_.reset();
     dispatcher_.reset();
   }
@@ -1081,11 +1086,10 @@ TEST_F(DeviceTest, UsbServiceEnableAndConnectToEndpoint) {
   EXPECT_EQ(fail_res->error_value(), ZX_ERR_IO_REFUSED);
   next_enable_status = ZX_OK;
 
-  zx::result tear_res = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&] {
-    custom_dev->DdkAsyncRemove();
-    mock_ddk::ReleaseFlaggedDevices(custom_root.get());
-  });
-  ASSERT_TRUE(tear_res.is_ok());
+  zx::result tear_res = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
+                                                 [&] { custom_dev->DdkAsyncRemove(); });
+  ASSERT_OK(tear_res);
+  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(custom_root.get(), (*dispatcher_)->async_dispatcher()));
   hci_loop.Shutdown();
 }
 
@@ -1498,11 +1502,10 @@ TEST_F(EvilDeviceTest, InitRetriesTransientDescriptorFailures) {
   EXPECT_EQ(flaky_hci->config_full_attempts(), 3u);
   EXPECT_EQ(flaky_hci->set_config_attempts(), 1u);
 
-  auto remove_result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
-    raw_device->DdkAsyncRemove();
-    mock_ddk::ReleaseFlaggedDevices(root.get());
-  });
-  ASSERT_TRUE(remove_result.is_ok());
+  auto remove_result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
+                                                [&] { raw_device->DdkAsyncRemove(); });
+  ASSERT_OK(remove_result);
+  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(root.get(), (*dispatcher_)->async_dispatcher()));
 }
 
 TEST_F(EvilDeviceTest, InitDoesNotRetrySetConfigurationStall) {
@@ -1646,6 +1649,371 @@ TEST(TestFakes, ThreadSafeHookKeepsReplacedHookAliveWhileRunning) {
   EXPECT_EQ((*current)(), 2);
   hook.Set(nullptr);
   EXPECT_TRUE(hook.Load() == nullptr);
+}
+
+TEST(TestFakes, FakeTimerRecordsDestructionWhenFlagProvided) {
+  auto destroyed = std::make_shared<std::atomic<bool>>(false);
+  bool destroyed_when_handler_freed = true;
+  {
+    auto timer = fbl::MakeRefCounted<FakeTimer>(destroyed);
+    auto guard = fit::defer([&] { destroyed_when_handler_freed = destroyed->load(); });
+    timer->set_timeout_handler(
+        [guard = std::move(guard)](sync_completion_t*, zx_duration_t) { return ZX_OK; });
+    EXPECT_FALSE(destroyed->load());
+  }
+  EXPECT_TRUE(destroyed->load());
+  EXPECT_FALSE(destroyed_when_handler_freed);
+}
+
+TEST(TestFakes, FakeHciPopAndWaitForPendingRequestReturnsPreQueuedAndCountsAllQueues) {
+  FakeHci hci(nullptr);
+  auto complete_remaining =
+      fit::defer([&hci] { hci.pending_requests().CompleteAll(ZX_ERR_CANCELED, 0); });
+
+  const size_t req_size = hci.UsbHciGetRequestSize();
+  const usb_request_complete_callback_t noop_release_cb = {
+      .callback = [](void*, usb_request_t* r) { usb_request_release(r); },
+      .ctx = nullptr,
+  };
+
+  EXPECT_FALSE(hci.pop_pending_request().has_value());
+  EXPECT_EQ(hci.request_queue_count(), 0u);
+
+  // Non-empty `pop_pending_request()` drains the request and leaves queue empty.
+  {
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    EXPECT_EQ(hci.request_queue_count(), 1u);
+    std::optional<usb::BorrowedRequest<void>> got = hci.pop_pending_request();
+    ASSERT_TRUE(got.has_value());
+    if (!got.has_value()) {
+      return;
+    }
+    std::move(*got).Complete(ZX_OK, 0);
+    EXPECT_FALSE(hci.pop_pending_request().has_value());
+  }
+
+  // Pre-queued fast path returns without waiting for a signal.
+  {
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    EXPECT_EQ(hci.request_queue_count(), 2u);
+    std::optional<usb::BorrowedRequest<void>> got = hci.WaitForPendingRequest(zx::sec(10));
+    ASSERT_TRUE(got.has_value());
+    if (!got.has_value()) {
+      return;
+    }
+    std::move(*got).Complete(ZX_OK, 0);
+  }
+
+  // `request_queue_count()` also counts immediate error, empty, and EP0 calls.
+  {
+    hci.SetErrorState(ZX_ERR_IO);
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    EXPECT_EQ(hci.request_queue_count(), 3u);
+    EXPECT_FALSE(hci.pop_pending_request().has_value());
+    hci.SetErrorState(ZX_OK);
+  }
+  {
+    hci.SetEmptyState(true);
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    EXPECT_EQ(hci.request_queue_count(), 4u);
+    EXPECT_FALSE(hci.pop_pending_request().has_value());
+    hci.SetEmptyState(false);
+  }
+  {
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 0, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    req->request()->setup.bm_request_type = 0;
+    req->request()->setup.b_request = 0;
+    hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    EXPECT_EQ(hci.request_queue_count(), 5u);
+    EXPECT_FALSE(hci.pop_pending_request().has_value());
+  }
+}
+
+TEST(TestFakes, FakeHciWaitForPendingRequestResetsCompletionAndWakesAsync) {
+  FakeHci hci(nullptr);
+  auto complete_remaining =
+      fit::defer([&hci] { hci.pending_requests().CompleteAll(ZX_ERR_CANCELED, 0); });
+
+  const size_t req_size = hci.UsbHciGetRequestSize();
+  const usb_request_complete_callback_t noop_release_cb = {
+      .callback = [](void*, usb_request_t* r) { usb_request_release(r); },
+      .ctx = nullptr,
+  };
+
+  {
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    std::optional<usb::BorrowedRequest<void>> got = hci.pop_pending_request();
+    ASSERT_TRUE(got.has_value());
+    if (!got.has_value()) {
+      return;
+    }
+    std::move(*got).Complete(ZX_OK, 0);
+  }
+
+  // Prior queue signaled `request_queued_completion_`. Verify empty timeout
+  // resets the completion instead of spinning past the deadline.
+  EXPECT_FALSE(hci.WaitForPendingRequest(zx::msec(1)).has_value());
+
+  // Bounded wait fails fast if `request_queued_completion_` is not signaled.
+  // 20ms delay normally lets the waiter block first, though scheduling jitter
+  // may hit the fast path.
+  {
+    std::optional<usb::Request<void>> req;
+    ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, req_size));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    std::thread queuer([&] {
+      zx::nanosleep(zx::deadline_after(zx::msec(20)));
+      hci.UsbHciRequestQueue(req->take(), &noop_release_cb);
+    });
+    auto join_queuer = fit::defer([&] {
+      if (queuer.joinable()) {
+        queuer.join();
+      }
+    });
+    std::optional<usb::BorrowedRequest<void>> popped = hci.WaitForPendingRequest(zx::sec(10));
+    queuer.join();
+    EXPECT_EQ(hci.request_queue_count(), 2u);
+    ASSERT_TRUE(popped.has_value());
+    if (!popped.has_value()) {
+      return;
+    }
+    std::move(*popped).Complete(ZX_OK, 0);
+  }
+}
+
+TEST(TestFakes, FakeHciTracksResetEndpointHookAndCounter) {
+  std::optional<std::pair<uint32_t, uint8_t>> reset_args;
+  FakeHci hci(nullptr);
+  auto clear_hooks = fit::defer([&hci] { hci.ClearHooks(); });
+
+  hci.set_reset_endpoint_hook([&](uint32_t device_id, uint8_t ep_address) {
+    reset_args = std::make_pair(device_id, ep_address);
+    return ZX_ERR_IO;
+  });
+  EXPECT_EQ(hci.UsbHciResetEndpoint(kDeviceId, 0x81), ZX_ERR_IO);
+  EXPECT_EQ(hci.reset_endpoint(), 0x81);
+  EXPECT_EQ(hci.reset_endpoint_count(), 1u);
+  EXPECT_EQ(reset_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0x81}}));
+
+  EXPECT_EQ(hci.UsbHciResetEndpoint(kDeviceId + 1, 0x02), ZX_ERR_IO);
+  EXPECT_EQ(hci.reset_endpoint(), 0x81);
+  EXPECT_EQ(hci.reset_endpoint_count(), 2u);
+  EXPECT_EQ(reset_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId + 1, 0x02}}));
+
+  hci.set_reset_endpoint_hook(nullptr);
+  EXPECT_EQ(hci.UsbHciResetEndpoint(kDeviceId, 0x03), ZX_OK);
+  EXPECT_EQ(hci.reset_endpoint(), 0x03);
+  EXPECT_EQ(hci.reset_endpoint_count(), 3u);
+  EXPECT_EQ(reset_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId + 1, 0x02}}));
+}
+
+TEST(TestFakes, FakeHciTracksCancelAllHookAndCounter) {
+  std::optional<std::pair<uint32_t, uint8_t>> cancel_args;
+  std::atomic<zx_status_t> completed_status = ZX_ERR_SHOULD_WAIT;
+  FakeHci hci(nullptr);
+  auto clear_hooks = fit::defer([&hci] { hci.ClearHooks(); });
+  auto complete_remaining =
+      fit::defer([&hci] { hci.pending_requests().CompleteAll(ZX_ERR_CANCELED, 0); });
+
+  const usb_request_complete_callback_t record_cb = {
+      .callback =
+          [](void* ctx, usb_request_t* r) {
+            static_cast<std::atomic<zx_status_t>*>(ctx)->store(r->response.status);
+            usb_request_release(r);
+          },
+      .ctx = &completed_status,
+  };
+  std::optional<usb::Request<void>> req;
+  ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, hci.UsbHciGetRequestSize()));
+  ASSERT_TRUE(req.has_value());
+  if (!req.has_value()) {
+    return;
+  }
+  hci.UsbHciRequestQueue(req->take(), &record_cb);
+
+  EXPECT_EQ(hci.last_cancel_all(), std::nullopt);
+  hci.set_cancel_all_hook([&](uint32_t device_id, uint8_t ep_address) {
+    cancel_args = std::make_pair(device_id, ep_address);
+    return ZX_ERR_TIMED_OUT;
+  });
+  EXPECT_EQ(hci.UsbHciCancelAll(kDeviceId, 0x02), ZX_ERR_TIMED_OUT);
+  EXPECT_EQ(hci.cancel_all_count(), 1u);
+  EXPECT_EQ(hci.last_cancel_all(),
+            (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0x02}}));
+  EXPECT_EQ(cancel_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0x02}}));
+  // With a hook installed, pending requests stay queued until unhooked.
+  EXPECT_EQ(completed_status.load(), ZX_ERR_SHOULD_WAIT);
+
+  hci.set_cancel_all_hook(nullptr);
+  EXPECT_EQ(hci.UsbHciCancelAll(kDeviceId, 0x02), ZX_OK);
+  EXPECT_EQ(hci.cancel_all_count(), 2u);
+  EXPECT_EQ(completed_status.load(), ZX_ERR_CANCELED);
+}
+
+TEST(TestFakes, FakeHciTracksConnectToEndpointHookAndCounter) {
+  std::optional<std::pair<uint32_t, uint8_t>> connect_args;
+  async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(loop.StartThread("fake-hci-connect-hook-test"));
+  FakeHci hci(loop.dispatcher());
+  auto clear_hooks = fit::defer([&hci] { hci.ClearHooks(); });
+  auto shutdown_loop = fit::defer([&loop] { loop.Shutdown(); });
+
+  auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(hci_endpoints.server), &hci);
+  fidl::WireSyncClient<fuchsia_hardware_usb_hci::UsbHci> client(std::move(hci_endpoints.client));
+
+  hci.set_connect_to_endpoint_hook([&](uint32_t device_id, uint8_t ep_address) {
+    connect_args = std::make_pair(device_id, ep_address);
+    return ZX_ERR_BAD_STATE;
+  });
+  {
+    auto ep_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    auto connect_res = client->ConnectToEndpoint(kDeviceId, 0x81, std::move(ep_endpoints.server));
+    ASSERT_OK(connect_res.status());
+    ASSERT_TRUE(connect_res->is_error());
+    EXPECT_EQ(connect_res->error_value(), ZX_ERR_BAD_STATE);
+    EXPECT_EQ(hci.connect_to_endpoint_count(), 1u);
+    EXPECT_EQ(connect_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0x81}}));
+  }
+
+  hci.set_connect_to_endpoint_hook([&](uint32_t device_id, uint8_t ep_address) {
+    connect_args = std::make_pair(device_id, ep_address);
+    return ZX_OK;
+  });
+  {
+    auto ep_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    auto connect_res = client->ConnectToEndpoint(kDeviceId, 0x04, std::move(ep_endpoints.server));
+    ASSERT_OK(connect_res.status());
+    EXPECT_TRUE(connect_res->is_ok());
+    EXPECT_EQ(hci.connect_to_endpoint_count(), 2u);
+    EXPECT_EQ(connect_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0x04}}));
+  }
+
+  hci.set_connect_to_endpoint_hook(nullptr);
+  {
+    auto ep_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    auto connect_res = client->ConnectToEndpoint(kDeviceId, 0x05, std::move(ep_endpoints.server));
+    ASSERT_OK(connect_res.status());
+    EXPECT_TRUE(connect_res->is_ok());
+    EXPECT_EQ(hci.connect_to_endpoint_count(), 3u);
+    EXPECT_EQ(connect_args, (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0x04}}));
+  }
+}
+
+TEST(TestFakes, FakeHciClearHooksRestoresDefaultBehavior) {
+  std::atomic<size_t> hook_calls = 0;
+  std::atomic<zx_status_t> completed_status = ZX_ERR_SHOULD_WAIT;
+  async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(loop.StartThread("fake-hci-clear-hooks-test"));
+  FakeHci hci(loop.dispatcher());
+  auto clear_hooks = fit::defer([&hci] { hci.ClearHooks(); });
+  auto complete_remaining =
+      fit::defer([&hci] { hci.pending_requests().CompleteAll(ZX_ERR_CANCELED, 0); });
+  auto shutdown_loop = fit::defer([&loop] { loop.Shutdown(); });
+
+  hci.set_enable_endpoint_hook(
+      [&](uint32_t, const usb_endpoint_descriptor_t*, const usb_ss_ep_comp_descriptor_t*, bool) {
+        hook_calls.fetch_add(1);
+        return ZX_OK;
+      });
+  hci.set_reset_endpoint_hook([&](uint32_t, uint8_t) {
+    hook_calls.fetch_add(1);
+    return ZX_ERR_IO;
+  });
+  hci.set_cancel_all_hook([&](uint32_t, uint8_t) {
+    hook_calls.fetch_add(1);
+    return ZX_ERR_TIMED_OUT;
+  });
+  hci.set_connect_to_endpoint_hook([&](uint32_t, uint8_t) {
+    hook_calls.fetch_add(1);
+    return ZX_ERR_BAD_STATE;
+  });
+
+  const usb_endpoint_descriptor_t ep_desc{};
+  auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(hci_endpoints.server), &hci);
+  fidl::WireSyncClient<fuchsia_hardware_usb_hci::UsbHci> client(std::move(hci_endpoints.client));
+
+  // Verify each installed hook runs before calling `ClearHooks()`.
+  EXPECT_EQ(hci.UsbHciEnableEndpoint(kDeviceId, &ep_desc, nullptr, true), ZX_OK);
+  EXPECT_EQ(hci.UsbHciResetEndpoint(kDeviceId, 0x81), ZX_ERR_IO);
+  EXPECT_EQ(hci.UsbHciCancelAll(kDeviceId, 0x02), ZX_ERR_TIMED_OUT);
+  {
+    auto ep_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    auto res = client->ConnectToEndpoint(kDeviceId, 0x81, std::move(ep_endpoints.server));
+    ASSERT_OK(res.status());
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+  }
+  EXPECT_EQ(hook_calls.load(), 4u);
+
+  const usb_request_complete_callback_t record_cb = {
+      .callback =
+          [](void* ctx, usb_request_t* r) {
+            static_cast<std::atomic<zx_status_t>*>(ctx)->store(r->response.status);
+            usb_request_release(r);
+          },
+      .ctx = &completed_status,
+  };
+  std::optional<usb::Request<void>> req;
+  ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, hci.UsbHciGetRequestSize()));
+  ASSERT_TRUE(req.has_value());
+  if (!req.has_value()) {
+    return;
+  }
+  hci.UsbHciRequestQueue(req->take(), &record_cb);
+
+  hci.ClearHooks();
+
+  EXPECT_EQ(hci.UsbHciEnableEndpoint(kDeviceId, &ep_desc, nullptr, true), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(hci.UsbHciResetEndpoint(kDeviceId, 0x81), ZX_OK);
+  EXPECT_EQ(hci.UsbHciCancelAll(kDeviceId, 0x02), ZX_OK);
+  EXPECT_EQ(completed_status.load(), ZX_ERR_CANCELED);
+  {
+    auto ep_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    auto res = client->ConnectToEndpoint(kDeviceId, 0x81, std::move(ep_endpoints.server));
+    ASSERT_OK(res.status());
+    EXPECT_TRUE(res->is_ok());
+  }
+  EXPECT_EQ(hook_calls.load(), 4u);
 }
 
 }  // namespace

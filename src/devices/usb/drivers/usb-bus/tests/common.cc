@@ -21,6 +21,10 @@ zx_status_t FakeHci::UsbHciResetEndpoint(uint32_t device_id, uint8_t ep_address)
   if (device_id == kDeviceId) {
     reset_endpoint_.store(ep_address);
   }
+  reset_endpoint_count_.fetch_add(1);
+  if (auto hook = reset_endpoint_hook_.Load()) {
+    return (*hook)(device_id, ep_address);
+  }
   return ZX_OK;
 }
 
@@ -32,6 +36,14 @@ zx_status_t FakeHci::UsbHciResetDevice(uint32_t hub_address, uint32_t device_id)
 }
 
 zx_status_t FakeHci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
+  {
+    fbl::AutoLock lock(&cancel_all_lock_);
+    last_cancel_all_ = {device_id, ep_address};
+  }
+  cancel_all_count_.fetch_add(1);
+  if (auto hook = cancel_all_hook_.Load()) {
+    return (*hook)(device_id, ep_address);
+  }
   auto requests = pending_requests();
   requests.CompleteAll(ZX_ERR_CANCELED, 0);
   return ZX_OK;
@@ -39,6 +51,7 @@ zx_status_t FakeHci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
 
 void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
                                  const usb_request_complete_callback_t* complete_cb_) {
+  request_queue_count_.fetch_add(1);
   usb::BorrowedRequest<void> request(usb_request_, *complete_cb_, sizeof(usb_request_t));
   zx_status_t err = error_state_.load();
   if (err != ZX_OK) {
@@ -224,6 +237,7 @@ void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
     return;
   }
   pending_requests_.push(std::move(request));
+  sync_completion_signal(&request_queued_completion_);
 }
 
 zx_status_t FakeHci::UsbHciEnableEndpoint(uint32_t device_id,
@@ -244,6 +258,14 @@ void FakeHci::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::
 
 void FakeHci::ConnectToEndpoint(ConnectToEndpointRequest& request,
                                 ConnectToEndpointCompleter::Sync& completer) {
+  connect_to_endpoint_count_.fetch_add(1);
+  if (auto hook = connect_to_endpoint_hook_.Load()) {
+    zx_status_t status = (*hook)(request.device_id(), request.ep_addr());
+    if (status != ZX_OK) {
+      completer.Reply(zx::error(status));
+      return;
+    }
+  }
   completer.Reply(zx::ok());
 }
 

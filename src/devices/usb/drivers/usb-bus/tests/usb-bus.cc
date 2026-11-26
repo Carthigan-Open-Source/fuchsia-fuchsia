@@ -72,21 +72,22 @@ class BusTest : public zxtest::Test {
   }
 
   void TearDown() override {
-    [[maybe_unused]] auto result =
-        fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [this]() {
-          auto* bus_dev = parent_->GetLatestChild();
-          if (bus_dev) {
-            device_async_remove(bus_dev);
-          }
-          mock_ddk::ReleaseFlaggedDevices(parent_.get());
-        });
-    ASSERT_OK(result);
+    hci_->ClearHooks();
+    auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [this] {
+      auto* bus_dev = parent_->GetLatestChild();
+      if (bus_dev) {
+        device_async_remove(bus_dev);
+      }
+    });
+    EXPECT_OK(result);
+    if (result.is_ok()) {
+      EXPECT_OK(mock_ddk::ReleaseFlaggedDevices(parent_.get(), (*dispatcher_)->async_dispatcher()));
+    }
 
-    [[maybe_unused]] auto result2 =
-        fdf::RunOnDispatcherSync((*hci_dispatcher_)->async_dispatcher(), [this]() {
-          hci_.reset();
-          outgoing_.reset();
-        });
+    auto result2 = fdf::RunOnDispatcherSync((*hci_dispatcher_)->async_dispatcher(), [this] {
+      hci_.reset();
+      outgoing_.reset();
+    });
     ASSERT_OK(result2);
   }
 
@@ -208,9 +209,7 @@ TEST_F(BusTest, FidlRemoveDeviceAlreadyInProgress) {
   ASSERT_NOT_NULL(usb_dev);
 
   runtime()->RunUntilIdle();
-  auto result_rel = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                             [&] { mock_ddk::ReleaseFlaggedDevices(bus_dev); });
-  ASSERT_OK(result_rel);
+  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(bus_dev, (*dispatcher_)->async_dispatcher()));
 
   completion1.Wait();
   ASSERT_EQ(bus_dev->child_count(), 0);
@@ -260,9 +259,7 @@ TEST_F(BusTest, FidlReinitializeDevice) {
   // Wait for the device to be flagged for removal by ReinitializeDevice processing.
   ASSERT_OK(usb_dev->WaitUntilAsyncRemoveCalled());
 
-  auto result4 = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                          [&] { mock_ddk::ReleaseFlaggedDevices(bus_dev); });
-  ASSERT_OK(result4);
+  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(bus_dev, (*dispatcher_)->async_dispatcher()));
 
   runtime()->RunUntilIdle();
   completion.Wait();
@@ -298,9 +295,7 @@ TEST_F(BusTest, BanjoRemoveDevice) {
   ASSERT_OK(result2);
 
   runtime()->RunUntilIdle();
-  auto result4 = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                          [&] { mock_ddk::ReleaseFlaggedDevices(bus_dev); });
-  ASSERT_OK(result4);
+  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(bus_dev, (*dispatcher_)->async_dispatcher()));
 
   runtime()->RunUntilIdle();
   ASSERT_EQ(bus_dev->child_count(), 0);
@@ -339,9 +334,7 @@ TEST_F(BusTest, OperationsWhileUnbindingRejected) {
 
   // 4. Release children and complete teardown cleanly.
   runtime()->RunUntilIdle();
-  auto release_result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                                 [&] { mock_ddk::ReleaseFlaggedDevices(bus_dev); });
-  ASSERT_TRUE(release_result.is_ok());
+  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(bus_dev, (*dispatcher_)->async_dispatcher()));
   runtime()->RunUntilIdle();
 }
 
