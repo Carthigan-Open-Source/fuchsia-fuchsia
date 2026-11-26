@@ -67,6 +67,13 @@ CRATE_ANNOTATION_OVERWRITES = {
             gen_build_script = False,
         ),
     ],
+    "constant_time_eq": [
+        crate.annotation(
+            version = "*",
+            # Build script uses rustversion::cfg!(), which is not provided by empty/rustversion.
+            gen_build_script = False,
+        ),
+    ],
     "nix": [
         crate.annotation(
             version = "*",

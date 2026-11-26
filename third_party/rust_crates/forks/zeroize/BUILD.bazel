@@ -55,9 +55,28 @@ rust_library(
     crate_features = [
         "alloc",
         "default",
-    ],
+    ] + select({
+        "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
+            "derive",  # aarch64-unknown-linux-gnu
+            "zeroize_derive",  # aarch64-unknown-linux-gnu
+        ],
+        "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [
+            "derive",  # x86_64-unknown-linux-gnu
+            "zeroize_derive",  # x86_64-unknown-linux-gnu
+        ],
+        "//conditions:default": [],
+    }),
     crate_root = "src/lib.rs",
     edition = "2024",
+    proc_macro_deps = select({
+        "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
+            "//third_party/rust_crates/vendor/zeroize_derive-1.5.0:zeroize_derive",  # aarch64-unknown-linux-gnu
+        ],
+        "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [
+            "//third_party/rust_crates/vendor/zeroize_derive-1.5.0:zeroize_derive",  # x86_64-unknown-linux-gnu
+        ],
+        "//conditions:default": [],
+    }),
     rustc_flags = [
         "--cap-lints=allow",
     ],

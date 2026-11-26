@@ -73,6 +73,15 @@ CRATE_ANNOTATIONS = {
             ],
         ),
     ],
+    "constant_time_eq": [
+        crate.annotation(
+            version = "0.6.1",
+            gen_build_script = False,
+            rustc_flags = [
+                "--cfg=inline_asm_is_stable",
+            ],
+        ),
+    ],
     "crc32fast": [
         crate.annotation(
             version = "1.5.5",
@@ -644,9 +653,9 @@ CRATE_ANNOTATIONS = {
     ],
     "zip": [
         crate.annotation(
-            version = "9.4.1",
+            version = "9.5.1",
             rustc_env = {
-                "CARGO_PKG_VERSION": "9.4.1",
+                "CARGO_PKG_VERSION": "9.5.1",
             },
         ),
     ],

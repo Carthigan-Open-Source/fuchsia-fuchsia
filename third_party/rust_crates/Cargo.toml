@@ -388,7 +388,7 @@ term_grid = "0.2.0"
 tokio = { version = "=1.54.1", default-features = false }
 tokio-stream = "0.1.19"
 xattr = "1.7.0"
-zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
 # keep-sorted end
 
 # For crates we don't want to vendor, follow instructions at
@@ -475,6 +475,7 @@ bt-common = { path = "forks/bluetooth/bt-common" }
 bt-gatt = { path = "forks/bluetooth/bt-gatt" }
 bt-pacs = { path = "forks/bluetooth/bt-pacs" }
 bt-vcs = { path = "forks/bluetooth/bt-vcs" }
+constant_time_eq = { path = "forks/constant_time_eq" }
 errno = { path = "forks/errno-0.3.14" }
 fatfs = { path = "forks/fatfs" }
 fuse3 = { path = "forks/fuse3" }
@@ -637,6 +638,10 @@ rustflags = [
   "--cfg=pathbuf_const_new",
   "--cfg=try_reserve_2",
 ]
+
+[gn.package.constant_time_eq."0.6.1"]
+license_files = ["LICENSE-APACHE"]
+rustflags = ["--cfg=inline_asm_is_stable"]
 
 [gn.package.crc-catalog."2.5.0"]
 license_files = ["LICENSES/Apache-2.0.txt"]
@@ -1440,8 +1445,8 @@ rustflags = [ "--cfg=zerocopy_derive_union_into_bytes" ]
 [gn.package.zeroize."1.9.1"]
 group_visibility = { import = "//third_party/rust_crates/visibility.gni", variable = "zeroize_visibility" }
 
-[gn.package.zip."9.4.1"]
-env_vars = [ "CARGO_PKG_VERSION=9.4.1" ]
+[gn.package.zip."9.5.1"]
+env_vars = [ "CARGO_PKG_VERSION=9.5.1" ]
 
 [gn.package.zmij."1.0.23"]
 rustflags = ["--cfg=opt_level=\\\"s\\\""]
