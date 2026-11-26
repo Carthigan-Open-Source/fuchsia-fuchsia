@@ -573,6 +573,7 @@ VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
 
 std::optional<vk::BufferCollectionFUCHSIA> VkRenderer::GetAllocatedVulkanBufferCollection(
     const allocation::GlobalBufferCollectionId collection_id, const BufferCollectionUsage usage) {
+  std::scoped_lock lock(lock_);
   // Make sure that the collection that will back this image's memory
   // is actually registered with the renderer.
   std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData>& collections =
@@ -726,6 +727,9 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
           return;
         }
 
+        // TODO(https://fxbug.dev/42120738): Convert this to a lock-free structure.
+        std::scoped_lock lock(lock_);
+
         std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData>& collections =
             GetBufferCollectionsFor(usage);
         const auto [_, emplace_success] = collections.emplace(
@@ -750,6 +754,9 @@ void VkRenderer::ReleaseBufferCollection(GlobalBufferCollectionId collection_id,
   FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   TRACE_DURATION("gfx", "flatland::VkRenderer::ReleaseBufferCollection");
 
+  // TODO(https://fxbug.dev/42120738): Convert this to a lock-free structure.
+  std::scoped_lock lock(lock_);
+
   std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData>& collections =
       GetBufferCollectionsFor(usage);
   const auto collection_itr = collections.find(collection_id);
@@ -773,6 +780,7 @@ void VkRenderer::ReleaseBufferCollection(GlobalBufferCollectionId collection_id,
 
 bool VkRenderer::ImageIsAlreadyRegisteredForUsage(const allocation::GlobalImageId image_id,
                                                   const BufferCollectionUsage usage) {
+  std::scoped_lock lock(lock_);
   switch (usage) {
     case BufferCollectionUsage::kRenderTarget:
       return render_target_map_.find(image_id) != render_target_map_.end();
@@ -785,8 +793,12 @@ bool VkRenderer::ImageIsAlreadyRegisteredForUsage(const allocation::GlobalImageI
 }
 bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metadata,
                                          const vk::BufferCollectionFUCHSIA vk_collection) {
-  const bool needs_readback =
-      readback_collections_.find(metadata.collection_id) != readback_collections_.end();
+  bool needs_readback = false;
+  {
+    std::scoped_lock lock(lock_);
+    needs_readback =
+        readback_collections_.find(metadata.collection_id) != readback_collections_.end();
+  }
 
   // Image usage flags need to be modified if the client needs to read back from the render target.
   const vk::ImageUsageFlags kRenderTargetReadbackFlags =
@@ -817,6 +829,7 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
     return false;
   }
 
+  std::scoped_lock lock(lock_);
   render_target_map_[metadata.identifier] = RenderTarget{
       .image = std::move(image),
       .framebuffer = std::move(framebuffer),
@@ -836,6 +849,7 @@ bool VkRenderer::ImportReadbackImage(const allocation::ImageMetadata& metadata,
     return false;
   }
 
+  std::scoped_lock lock(lock_);
   readback_image_map_[metadata.identifier] = readback_image;
   return true;
 }
@@ -885,6 +899,7 @@ void VkRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(image_id != allocation::kInvalidImageId);
 
+  std::scoped_lock lock(lock_);
   if (render_target_map_.contains(image_id)) {
     render_target_map_.erase(image_id);
     readback_image_map_.erase(image_id);
@@ -1023,36 +1038,58 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "VkRenderer::Render");
 
+  // Minimize time that `lock_` is held by making local copies of collections.
   utils::PmrStackArena<8192> arena;
 
-  if (render_args.apply_color_conversion) {
-    auto it = render_target_map_.find(render_target.identifier);
-    if (it != render_target_map_.end() && !it->second.color_conversion_framebuffer) {
-      escher::ImagePtr matching_transient_image = nullptr;
-      const auto& target_image = it->second.image;
-      for (const auto& [id, rt] : render_target_map_) {
-        if (rt.color_conversion_framebuffer) {
-          auto candidate =
-              escher::RectangleCompositor::GetTransientImage(rt.color_conversion_framebuffer);
-          if (escher::RectangleCompositor::CanShareTransientImage(candidate, target_image)) {
-            matching_transient_image = std::move(candidate);
-            break;
+  std::pmr::unordered_map<GlobalImageId, RenderTarget> local_render_target_map(arena.resource());
+  std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> local_readback_image_map(
+      arena.resource());
+  std::pmr::set<GlobalImageId> local_pending_render_targets(arena.resource());
+  {
+    TRACE_DURATION("gfx", "LockAndCopyDataStructs");
+    std::scoped_lock lock(lock_);
+
+    if (render_args.apply_color_conversion) {
+      auto it = render_target_map_.find(render_target.identifier);
+      if (it != render_target_map_.end() && !it->second.color_conversion_framebuffer) {
+        escher::ImagePtr matching_transient_image = nullptr;
+        const auto& target_image = it->second.image;
+        for (const auto& [id, rt] : render_target_map_) {
+          if (rt.color_conversion_framebuffer) {
+            auto candidate =
+                escher::RectangleCompositor::GetTransientImage(rt.color_conversion_framebuffer);
+            if (escher::RectangleCompositor::CanShareTransientImage(candidate, target_image)) {
+              matching_transient_image = std::move(candidate);
+              break;
+            }
           }
         }
+        auto output_image_view = escher::ImageView::New(target_image);
+        auto depth_texture = CreateDepthTexture(escher_.get(), target_image);
+        it->second.color_conversion_framebuffer = compositor_.CreateColorConversionFramebuffer(
+            std::move(output_image_view), std::move(depth_texture),
+            std::move(matching_transient_image));
       }
-      auto output_image_view = escher::ImageView::New(target_image);
-      auto depth_texture = CreateDepthTexture(escher_.get(), target_image);
-      it->second.color_conversion_framebuffer = compositor_.CreateColorConversionFramebuffer(
-          std::move(output_image_view), std::move(depth_texture),
-          std::move(matching_transient_image));
     }
+
+    local_render_target_map.reserve(render_target_map_.size());
+    local_readback_image_map.reserve(readback_image_map_.size());
+
+    local_render_target_map.insert(render_target_map_.begin(), render_target_map_.end());
+    local_readback_image_map.insert(readback_image_map_.begin(), readback_image_map_.end());
+
+    // `reserve()` is only necessary for unordered containers (like above), not these ordered sets.
+    local_pending_render_targets.insert(pending_render_targets_.begin(),
+                                        pending_render_targets_.end());
+    pending_render_targets_.clear();
   }
 
   // If the |render_target| is protected, we should switch to a protected escher::Frame. Otherwise,
   // we should ensure that there is no protected content in |images|.
-  FX_DCHECK(render_target_map_.find(render_target.identifier) != render_target_map_.end());
+  FX_DCHECK(local_render_target_map.find(render_target.identifier) !=
+            local_render_target_map.end());
   const bool render_in_protected_mode =
-      render_target_map_.at(render_target.identifier).image->use_protected_memory();
+      local_render_target_map.at(render_target.identifier).image->use_protected_memory();
 
   // Escher's frame class acts as a command buffer manager that we use to create a
   // command buffer and submit it to the device queue once we are done.
@@ -1068,14 +1105,13 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   // TODO(https://fxbug.dev/42129471): The way we are transitioning image layouts here and in the
   // rest of Scenic is incorrect for "external" images. It just happens to be working by luck on our
   // current hardware.
-  for (auto target_id : pending_render_targets_) {
-    FX_DCHECK(render_target_map_.find(target_id) != render_target_map_.end());
-    const auto& target = render_target_map_.at(target_id);
+  for (auto target_id : local_pending_render_targets) {
+    FX_DCHECK(local_render_target_map.find(target_id) != local_render_target_map.end());
+    const auto& target = local_render_target_map.at(target_id);
     command_buffer->impl()->TransitionImageLayout(
         target.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
         VK_QUEUE_FAMILY_FOREIGN_EXT, escher_->device()->vk_main_queue_family());
   }
-  pending_render_targets_.clear();
 
   TRACE_DURATION_BEGIN("gfx", "VkRenderer::Render[transform_display_list]");
   std::pmr::vector<escher::Rectangle2D> normalized_rects(arena.resource());
@@ -1159,7 +1195,7 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   TRACE_DURATION_END("gfx", "VkRenderer::Render[transform_display_list]");
 
   // Grab the output image and framebuffer.
-  const auto& target = render_target_map_.at(render_target.identifier);
+  const auto& target = local_render_target_map.at(render_target.identifier);
   const auto& output_image = target.image;
   const auto& framebuffer =
       render_args.apply_color_conversion ? target.color_conversion_framebuffer : target.framebuffer;
@@ -1212,9 +1248,9 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
     GetDebugFont()->Blit(command_buffer, frame_number_string, output_image, {x_offset, 40}, 4);
   }
 
-  const auto readback_image_it = readback_image_map_.find(render_target.identifier);
+  const auto readback_image_it = local_readback_image_map.find(render_target.identifier);
   // Copy to the readback image if there is a readback image.
-  if (readback_image_it != readback_image_map_.end()) {
+  if (readback_image_it != local_readback_image_map.end()) {
     BlitRenderTarget(command_buffer, output_image, &render_image_layout, readback_image_it->second,
                      render_target);
   }

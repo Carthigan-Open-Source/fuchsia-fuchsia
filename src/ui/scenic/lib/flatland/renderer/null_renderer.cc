@@ -28,12 +28,9 @@ struct NullGpuImage final : public Renderer::GpuImage {
 
 }  // namespace
 
-NullRenderer::~NullRenderer() { FX_DCHECK(thread_checker_.is_thread_valid()); }
-
 fit::result<ImportImageError, std::unique_ptr<Renderer::GpuCollection>>
 NullRenderer::CreateGpuCollection(allocation::GlobalBufferCollectionId collection_id,
                                   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
   if (collection_id == allocation::kInvalidId || !token.is_valid()) {
     return fit::error(ImportImageError::kCollectionFailed);
   }
@@ -67,11 +64,11 @@ fpromise::promise<> NullRenderer::ImportBufferCollection(
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
     std::optional<fuchsia_math::SizeU> size) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
   FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   FX_DCHECK(collection_id != allocation::kInvalidId);
   FX_DCHECK(token.is_valid());
 
+  std::scoped_lock lock(lock_);
   auto& map = GetBufferCollectionInfosFor(usage);
   if (map.find(collection_id) != map.end()) {
     FX_LOGS(ERROR) << "Duplicate GlobalBufferCollectionID: " << collection_id;
@@ -96,14 +93,20 @@ fpromise::promise<> NullRenderer::ImportBufferCollection(
     return fpromise::make_error_promise();
   }
 
+  // Multiple threads may be attempting to read/write from |map| so we
+  // lock this function here.
+  // TODO(https://fxbug.dev/42120738): Convert this to a lock-free structure.
   map[collection_id] = std::move(result.value());
   return fpromise::make_ok_promise();
 }
 
 void NullRenderer::ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
                                            BufferCollectionUsage usage) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
   FX_CHECK(usage != BufferCollectionUsage::kClientImage);
+  // Multiple threads may be attempting to read/write from the various maps,
+  // lock this function here.
+  // TODO(https://fxbug.dev/42120738): Convert this to a lock-free structure.
+  std::scoped_lock lock(lock_);
   auto& map = GetBufferCollectionInfosFor(usage);
 
   auto collection_itr = map.find(collection_id);
@@ -119,7 +122,6 @@ void NullRenderer::ReleaseBufferCollection(allocation::GlobalBufferCollectionId 
 
 fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetadata& metadata,
                                                     BufferCollectionUsage usage) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
   FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   // The metadata can't have an invalid collection id.
   if (metadata.collection_id == allocation::kInvalidId) {
@@ -133,6 +135,7 @@ fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetad
     return fpromise::make_error_promise();
   }
 
+  std::scoped_lock lock(lock_);
   auto& map = GetBufferCollectionInfosFor(usage);
 
   const auto& collection_itr = map.find(metadata.collection_id);
@@ -179,20 +182,16 @@ fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetad
 }
 
 void NullRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
   FX_DCHECK(image_id != display::kInvalidImageId);
 }
 
 void NullRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
                                             const fidl::Array<float, 3>& preoffsets,
-                                            const fidl::Array<float, 3>& postoffsets) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
-}
+                                            const fidl::Array<float, 3>& postoffsets) {}
 
 // Check that the client images passed in have reached a terminal GPU state.
 void NullRenderer::Render(const allocation::ImageMetadata& render_target,
                           std::span<const ResolvedLayer> layers, const RenderArgs& render_args) {
-  FX_DCHECK(thread_checker_.is_thread_valid());
   for (const auto& layer : layers) {
     if (std::holds_alternative<ResolvedLayer::SolidColorContent>(layer.content)) {
       // Solid color layer.
