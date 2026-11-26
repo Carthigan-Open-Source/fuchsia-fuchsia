@@ -5,12 +5,14 @@
 #include "src/graphics/display/lib/fake-display-stack/fake-sysmem-device-hierarchy.h"
 
 #include <fidl/fuchsia.io/cpp/fidl.h>
-#include <fidl/fuchsia.sysmem/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/component/incoming/cpp/service.h>
 #include <lib/device-watcher/cpp/device-watcher.h>
 #include <lib/fdio/directory.h>
+#include <lib/zx/time.h>
+#include <zircon/errors.h>
 #include <zircon/syscalls/object.h>
+#include <zircon/types.h>
 
 #include <gtest/gtest.h>
 
@@ -67,6 +69,30 @@ TEST(FakeSysmemDeviceHierarchy, OpenAllocatorV2) {
 
   fit::result<fidl::OneWayError> release_result = fidl::Call(collection_client)->Release();
   ASSERT_TRUE(release_result.is_ok()) << allocation_result.error_value().FormatDescription();
+}
+
+TEST(FakeSysmemDeviceHierarchy, TeardownClosesAllocatorChannel) {
+  zx::result<std::unique_ptr<FakeSysmemDeviceHierarchy>> create_result =
+      FakeSysmemDeviceHierarchy::Create();
+  ASSERT_OK(create_result);
+  std::unique_ptr<FakeSysmemDeviceHierarchy> fake_sysmem_device_hierarchy =
+      std::move(create_result).value();
+
+  zx::result<fidl::ClientEnd<fuchsia_sysmem2::Allocator>> allocator_v2_result =
+      fake_sysmem_device_hierarchy->ConnectAllocator2();
+  ASSERT_OK(allocator_v2_result);
+  fidl::ClientEnd<fuchsia_sysmem2::Allocator> allocator_client =
+      std::move(allocator_v2_result).value();
+  ASSERT_TRUE(allocator_client.is_valid());
+
+  ASSERT_STATUS(allocator_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
+                                                    zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  fake_sysmem_device_hierarchy.reset();
+
+  EXPECT_OK(allocator_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(),
+                                                nullptr));
 }
 
 }  // namespace

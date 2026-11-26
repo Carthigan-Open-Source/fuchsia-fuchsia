@@ -4,7 +4,6 @@
 
 #include "src/graphics/display/drivers/coordinator/testing/base.h"
 
-#include <fidl/fuchsia.hardware.sysmem/cpp/fidl.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>

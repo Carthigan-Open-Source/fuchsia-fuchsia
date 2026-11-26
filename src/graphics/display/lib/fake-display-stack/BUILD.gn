@@ -152,25 +152,10 @@ source_set("fake-sysmem-device-hierarchy") {
   ]
   public_deps = [
     ":sysmem-service-provider",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/component/outgoing/cpp",
-    "//src/devices/testing/mock-ddk",
-    "//src/sysmem/server:sysmem_common_srcs",
-
-    # sysmem_common_srcs leaves the choice of image-format implementation to
-    # the binaries that include it. The display stack uses the C++
-    # implementation.
-    "//zircon/system/ulib/image-format",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//zircon/system/ulib/zx",
   ]
-  deps = [
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//zircon/system/ulib/ddk-platform-defs",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/sync:sync-cpp",
-  ]
+  deps = [ "//src/sysmem/server/rust/ffi" ]
 }
 
 test("fake-sysmem-device-hierarchy-unittest") {
@@ -184,6 +169,7 @@ test("fake-sysmem-device-hierarchy-unittest") {
     "//sdk/lib/fdio",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//zircon/system/ulib/zx",
   ]
 }
 
