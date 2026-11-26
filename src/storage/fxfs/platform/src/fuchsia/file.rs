@@ -833,6 +833,10 @@ impl File for FxFile {
     }
 
     async fn sync(&self, mode: SyncMode) -> Result<(), Status> {
+        if mode == SyncMode::PreClose && self.load_state().to_be_purged() {
+            return Ok(());
+        }
+
         self.handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
 
         // TODO(https://fxbug.dev/42178163): at the moment, this doesn't send a flush to the device, which
@@ -907,16 +911,23 @@ impl PagerBacked for FxFile {
                     // If there's a whole batch worth to write. Just write it. Spurious failures
                     // here are fine. This is best effort so keep it cheap.
                     if dirty_bytes > BACKGROUND_FLUSH_THRESHOLD
-                        && !self.background_flush_running.swap(true, Ordering::Relaxed)
+                        && !self.background_flush_running.load(Ordering::Relaxed)
                     {
-                        let owner = self.handle.owner().clone();
-                        owner.spawn(async move {
-                            // Ignore the result, the flush call already logs the errors.
-                            let _ = self.handle.flush(FlushType::Background).await;
-                            // If this future gets dropped before resetting this it means the
-                            // volume is shutting down anyways.
-                            self.background_flush_running.store(false, Ordering::Relaxed);
-                        });
+                        if let Some(opened_node) = self.clone().into_opened_node() {
+                            if !self.background_flush_running.swap(true, Ordering::Release) {
+                                let owner = opened_node.handle.owner().clone();
+                                owner.spawn(async move {
+                                    // Ignore the result, the flush call already logs the errors.
+                                    let _ =
+                                        FxFile::flush(&opened_node, FlushType::Background).await;
+                                    let file = opened_node.0.clone();
+                                    drop(opened_node);
+                                    // If this future gets dropped before resetting this it means
+                                    // the volume is shutting down anyways.
+                                    file.background_flush_running.store(false, Ordering::Release);
+                                });
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -986,10 +997,10 @@ mod tests {
     use rand::{RngExt as _, rng};
     use std::pin::pin;
     use std::sync::Arc;
-    use std::sync::atomic::{self, AtomicBool};
+    use std::sync::atomic::{self, AtomicBool, AtomicUsize};
     use std::time::Duration;
     use storage_device::DeviceHolder;
-    use storage_device::fake_device::FakeDevice;
+    use storage_device::fake_device::{FakeDevice, Op};
     use storage_units::page_size;
     use vfs::directory::entry_container::MutableDirectory;
     use vfs::name::Name;
@@ -5280,5 +5291,333 @@ mod tests {
         assert_eq!(file::read(&file).await.expect("read failed"), b"new");
         close_file_checked(file).await;
         reopened.close().await;
+    }
+
+    async fn wait_for_open_count(file: &FxFile, expected: u64) {
+        const MAX_WAIT: Duration = Duration::from_secs(10);
+        let wait_increment = Duration::from_millis(10);
+        let mut total_waited = Duration::ZERO;
+        while file.load_state().open_count() != expected {
+            total_waited += wait_increment;
+            assert!(
+                total_waited < MAX_WAIT,
+                "Timed out waiting for open_count == {expected} (current: {})",
+                file.load_state().open_count()
+            );
+            fasync::Timer::new(wait_increment).await;
+        }
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_unlinked_file_skips_preclose_flush() {
+        let mut device = FakeDevice::new(8192, 512);
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let write_count_clone = write_count.clone();
+        device.set_op_callback(Box::new(move |op| {
+            if matches!(op, Op::Write) {
+                write_count_clone.fetch_add(1, atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }));
+
+        let fixture = TestFixture::open(
+            DeviceHolder::new(device),
+            TestFixtureOptions { format: true, ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+        let store_id = fixture.volume().volume().store().store_object_id();
+        let allocator = fixture.fs().allocator();
+
+        let (file, file_id) = open_rw_file_and_id(&root, "doomed").await;
+        let file_obj = cached_node::<FxFile>(&fixture, file_id);
+
+        let data = vec![0xab; 16 * page_size().get() as usize];
+        file::write(&file, &data).await.expect("write failed");
+        wait_for_open_count(&file_obj, 1).await;
+
+        assert!(allocator.owner_allocation_info(store_id).0 > 0);
+        assert_eq!(allocator.get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0), 0);
+
+        root.unlink("doomed", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("unlink failed");
+        fixture
+            .fs()
+            .sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        let writes_before = write_count.load(atomic::Ordering::Relaxed);
+        file.close()
+            .await
+            .expect("FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("close failed");
+
+        assert_eq!(write_count.load(atomic::Ordering::Relaxed), writes_before);
+        assert_eq!(allocator.get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0), 0);
+        assert_eq!(allocator.owner_allocation_info(store_id).0, 0);
+
+        drop(file_obj);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_unnamed_temporary_preclose_flush() {
+        let mut device = FakeDevice::new(8192, 512);
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let write_count_clone = write_count.clone();
+        device.set_op_callback(Box::new(move |op| {
+            if matches!(op, Op::Write) {
+                write_count_clone.fetch_add(1, atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }));
+
+        let data = vec![0xcd; 16 * page_size().get() as usize];
+        let post_link_data = vec![0xef; page_size().get() as usize];
+        let reused_device = {
+            let fixture = TestFixture::open(
+                DeviceHolder::new(device),
+                TestFixtureOptions { format: true, ..Default::default() },
+            )
+            .await;
+            let root = fixture.root();
+            let store_id = fixture.volume().volume().store().store_object_id();
+            let allocator = fixture.fs().allocator();
+
+            // A 1-connection unnamed temporary skips PreClose flush on close.
+            let single_tmp = open_file_checked(
+                &root,
+                ".",
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let single_tmp_id = single_tmp
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes failed")
+                .1
+                .id
+                .expect("id missing");
+            let single_tmp_obj = cached_node::<FxFile>(&fixture, single_tmp_id);
+
+            file::write(&single_tmp, &data).await.expect("write failed");
+            wait_for_open_count(&single_tmp_obj, 1).await;
+            assert!(allocator.owner_allocation_info(store_id).0 > 0);
+            assert_eq!(
+                allocator.get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0),
+                0
+            );
+            fixture
+                .fs()
+                .sync(SyncOptions { flush_device: true, ..Default::default() })
+                .await
+                .expect("sync failed");
+
+            let writes_before = write_count.load(atomic::Ordering::Relaxed);
+            single_tmp
+                .close()
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("close failed");
+
+            assert_eq!(write_count.load(atomic::Ordering::Relaxed), writes_before);
+            assert_eq!(
+                allocator.get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0),
+                0
+            );
+            assert_eq!(allocator.owner_allocation_info(store_id).0, 0);
+            drop(single_tmp_obj);
+
+            // Closing 1 of 2 connections on an unnamed temporary skips PreClose flush while
+            // still unnamed; linking via the second connection flushes the existing dirty data
+            // and clears TO_BE_PURGED so subsequent writes flush on PreClose.
+            let tmp1 = open_file_checked(
+                &root,
+                ".",
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &fio::Options::default(),
+            )
+            .await;
+            let (tmp2, tmp2_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+            tmp1.clone(tmp2_server.into_channel().into()).expect("clone failed");
+            // Ensure the cloned connection is registered on the server before closing `tmp1`.
+            let tmp_id = tmp2
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_attributes failed")
+                .1
+                .id
+                .expect("id missing");
+            let tmp_obj = cached_node::<FxFile>(&fixture, tmp_id);
+
+            file::write(&tmp1, &data).await.expect("write failed");
+            wait_for_open_count(&tmp_obj, 2).await;
+            fixture
+                .fs()
+                .sync(SyncOptions { flush_device: true, ..Default::default() })
+                .await
+                .expect("sync failed");
+
+            let writes_before = write_count.load(atomic::Ordering::Relaxed);
+            tmp1.close()
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("close failed");
+
+            assert_eq!(write_count.load(atomic::Ordering::Relaxed), writes_before);
+            assert_eq!(
+                allocator.get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0),
+                0
+            );
+
+            let (status, dst_token) = root.deprecated_get_token().await.expect("FIDL call failed");
+            Status::ok(status).expect("get_token failed");
+            tmp2.link_into(
+                zx::Event::from(dst_token.unwrap()),
+                "linked",
+                &fio::LinkIntoOptions::default(),
+            )
+            .await
+            .expect("link_into wire message failed")
+            .map_err(Status::err_from_raw)
+            .expect("link_into failed");
+
+            // Write additional data after link_into so tmp2.close() exercises PreClose flush
+            // once TO_BE_PURGED has been cleared.
+            file::write(&tmp2, &post_link_data).await.expect("post-link write failed");
+            let writes_before_close = write_count.load(atomic::Ordering::Relaxed);
+            tmp2.close()
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("close failed");
+            assert!(write_count.load(atomic::Ordering::Relaxed) > writes_before_close);
+            assert!(
+                allocator.get_owner_allocated_bytes().get(&store_id).copied().unwrap_or(0)
+                    >= data.len() as u64
+            );
+
+            drop(tmp_obj);
+            fixture.close().await
+        };
+
+        let fixture = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        let linked = open_file_checked(
+            fixture.root(),
+            "linked",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        let readback = file::read(&linked).await.expect("read failed");
+        let mut expected = data;
+        expected[..post_link_data.len()].copy_from_slice(&post_link_data);
+        assert_eq!(readback, expected);
+
+        close_file_checked(linked).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_doomed_file_with_background_flush_in_flight() {
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(65536, 512)),
+            TestFixtureOptions::default(),
+        )
+        .await;
+        {
+            let root = fixture.root();
+            let store_id = fixture.volume().volume().store().store_object_id();
+            let allocator = fixture.fs().allocator();
+
+            let (file, file_id) = open_rw_file_and_id(&root, "doomed_bg").await;
+            let stream = file.describe().await.expect("describe failed").stream.unwrap();
+            let file_obj = cached_node::<FxFile>(&fixture, file_id);
+
+            // Unlink before acquiring truncate_guard (unlink takes object/truncate locks).
+            root.unlink("doomed_bg", &fio::UnlinkOptions::default())
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("unlink failed");
+
+            // Hold truncate_guard so the spawned background flush cannot enter flush_locked yet.
+            let truncate_guard = fixture.fs().truncate_guard(store_id, file_id).await;
+            let file_clone = file_obj.clone();
+            unblock(move || {
+                let page_size = page_size().get();
+                let mut offset: u64 = 0;
+                while !file_clone.background_flush_running.load(atomic::Ordering::Acquire) {
+                    assert!(
+                        offset <= BACKGROUND_FLUSH_THRESHOLD * 2,
+                        "Background flush not triggering"
+                    );
+                    stream
+                        .write_at(zx::StreamWriteOptions::empty(), offset, &[0xab; 16])
+                        .expect("write should succeed");
+                    offset += page_size;
+                }
+                // Dirty one more page so there is a non-batch-aligned tail (< FLUSH_BATCH_SIZE)
+                // that FlushType::Background leaves behind in `FlushState::finish`.
+                if offset % FLUSH_BATCH_SIZE == 0 {
+                    stream
+                        .write_at(zx::StreamWriteOptions::empty(), offset, &[0xcd; 16])
+                        .expect("trailing write should succeed");
+                }
+            })
+            .await;
+
+            // Wait for mark_dirty's temporary OpenedNode to drop, leaving only the client
+            // connection and the in-flight background flush's OpenedNode.
+            wait_for_open_count(&file_obj, 2).await;
+
+            // Closing the doomed file skips PreClose (does not block on truncate_guard), while
+            // the background flush's OpenedNode keeps open_count == 1 until flush finishes.
+            file.close()
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("close failed");
+            assert_eq!(file_obj.load_state().open_count(), 1);
+
+            drop(truncate_guard);
+            const MAX_WAIT: Duration = Duration::from_secs(10);
+            let wait_increment = Duration::from_millis(10);
+            let mut total_waited = Duration::ZERO;
+            while file_obj.background_flush_running.load(atomic::Ordering::Acquire) {
+                total_waited += wait_increment;
+                assert!(total_waited < MAX_WAIT, "Timed out waiting for background flush");
+                fasync::Timer::new(wait_increment).await;
+            }
+
+            assert_eq!(file_obj.load_state().open_count(), 0);
+            fixture.fs().graveyard().flush().await;
+            assert_eq!(allocator.owner_allocation_info(store_id).0, 0);
+            drop(file_obj);
+        }
+
+        fixture.close().await;
     }
 }
