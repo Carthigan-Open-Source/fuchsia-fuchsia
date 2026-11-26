@@ -9,10 +9,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <barrier>
 #include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -682,6 +685,151 @@ TEST(VmspliceTest, UnmapAfterPartialReadPreservesData) {
   char remaining[10] = {};
   ASSERT_EQ(read(pipe.ReadSide().get(), remaining, sizeof(remaining)), 10) << strerror(errno);
   EXPECT_EQ(std::string_view(remaining, sizeof(remaining)), "6789abcdef");
+}
+
+TEST(VmspliceTest, TeePrivateAnonymousThenOverwritePreservesData) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  test_helper::ScopedPipe pipe_a;
+  test_helper::ScopedPipe pipe_b;
+  constexpr std::string_view kPayload = "0123456789abcdef";
+  constexpr size_t kTeeLen = 8;
+
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+  ASSERT_TRUE(mapping.is_ok()) << strerror(mapping.error_value());
+  volatile char* buf = static_cast<volatile char*>(mapping->mapping());
+
+  std::fill_n(buf, page_size, 'A');
+  std::copy(kPayload.begin(), kPayload.end(), buf);
+
+  iovec iov = {.iov_base = mapping->mapping(), .iov_len = kPayload.size()};
+  ASSERT_EQ(vmsplice(pipe_a.WriteSide().get(), &iov, 1, 0), static_cast<ssize_t>(kPayload.size()))
+      << strerror(errno);
+  ASSERT_EQ(tee(pipe_a.ReadSide().get(), pipe_b.WriteSide().get(), kTeeLen, 0),
+            static_cast<ssize_t>(kTeeLen))
+      << strerror(errno);
+
+  // Overwriting the private anonymous mapping after `tee(2)` must snapshot both payloads.
+  ASSERT_EQ(mmap(mapping->mapping(), page_size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+            mapping->mapping())
+      << strerror(errno);
+  std::fill_n(buf, page_size, 'Z');
+
+  char read_b[kTeeLen] = {};
+  ASSERT_EQ(read(pipe_b.ReadSide().get(), read_b, sizeof(read_b)),
+            static_cast<ssize_t>(sizeof(read_b)))
+      << strerror(errno);
+  EXPECT_EQ(std::string_view(read_b, sizeof(read_b)), kPayload.substr(0, kTeeLen));
+
+  char read_a[kPayload.size()] = {};
+  ASSERT_EQ(read(pipe_a.ReadSide().get(), read_a, sizeof(read_a)),
+            static_cast<ssize_t>(sizeof(read_a)))
+      << strerror(errno);
+  EXPECT_EQ(std::string_view(read_a, sizeof(read_a)), kPayload);
+}
+
+TEST(VmspliceTest, ConcurrentSplitCloneAndOverwritePreservesData) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  constexpr size_t kIterations = 64;
+  constexpr size_t kChunkSize = 256;
+  constexpr char kOverwriteByte = 'Z';
+  ASSERT_GT(page_size, kChunkSize);
+
+  test_helper::ScopedPipe pipe_a;
+  test_helper::ScopedPipe pipe_b;
+
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+  ASSERT_TRUE(mapping.is_ok()) << strerror(mapping.error_value());
+  volatile char* buf = static_cast<volatile char*>(mapping->mapping());
+
+  std::barrier sync(2);
+  std::atomic<bool> stop{false};
+  std::atomic<bool> worker_mmap_failed{false};
+
+  std::thread worker([&]() {
+    for (size_t iter = 0; iter < kIterations; ++iter) {
+      sync.arrive_and_wait();
+      if (stop.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (mmap(mapping->mapping(), page_size, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == mapping->mapping()) {
+        std::fill_n(buf, page_size, kOverwriteByte);
+      } else {
+        worker_mmap_failed.store(true, std::memory_order_relaxed);
+      }
+      sync.arrive_and_wait();
+    }
+  });
+  auto join_worker = fit::defer([&]() {
+    stop.store(true, std::memory_order_release);
+    sync.arrive_and_drop();
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  auto drain_and_verify = [](int fd, size_t expected_len, char expected_byte) {
+    std::vector<char> out(expected_len);
+    size_t total = 0;
+    while (total < expected_len) {
+      ssize_t n = read(fd, out.data() + total, expected_len - total);
+      ASSERT_GT(n, 0) << strerror(errno);
+      total += static_cast<size_t>(n);
+    }
+    EXPECT_THAT(out, testing::Each(expected_byte));
+  };
+
+  for (size_t iter = 0; iter < kIterations; ++iter) {
+    const char expected_byte = static_cast<char>('A' + (iter % 25));
+    std::fill_n(buf, page_size, expected_byte);
+
+    iovec iov = {.iov_base = mapping->mapping(), .iov_len = page_size};
+    ASSERT_EQ(vmsplice(pipe_a.WriteSide().get(), &iov, 1, 0), static_cast<ssize_t>(page_size))
+        << strerror(errno);
+
+    sync.arrive_and_wait();
+
+    // Race one split/clone syscall per iteration against the concurrent `MAP_FIXED` overwrite.
+    std::vector<char> chunk(kChunkSize);
+    size_t remaining_a = page_size - kChunkSize;
+    size_t remaining_b = 0;
+    switch (iter % 3) {
+      case 0:
+        EXPECT_EQ(tee(pipe_a.ReadSide().get(), pipe_b.WriteSide().get(), kChunkSize, 0),
+                  static_cast<ssize_t>(kChunkSize))
+            << strerror(errno);
+        remaining_a = page_size;
+        remaining_b = kChunkSize;
+        break;
+      case 1:
+        EXPECT_EQ(read(pipe_a.ReadSide().get(), chunk.data(), chunk.size()),
+                  static_cast<ssize_t>(kChunkSize))
+            << strerror(errno);
+        break;
+      case 2:
+        EXPECT_EQ(splice(pipe_a.ReadSide().get(), nullptr, pipe_b.WriteSide().get(), nullptr,
+                         kChunkSize, 0),
+                  static_cast<ssize_t>(kChunkSize))
+            << strerror(errno);
+        remaining_b = kChunkSize;
+        break;
+    }
+
+    sync.arrive_and_wait();
+    ASSERT_FALSE(worker_mmap_failed.load(std::memory_order_relaxed));
+
+    if (iter % 3 == 1) {
+      EXPECT_THAT(chunk, testing::Each(expected_byte));
+    }
+    if (remaining_b > 0) {
+      ASSERT_NO_FATAL_FAILURE(
+          drain_and_verify(pipe_b.ReadSide().get(), remaining_b, expected_byte));
+    }
+    ASSERT_NO_FATAL_FAILURE(drain_and_verify(pipe_a.ReadSide().get(), remaining_a, expected_byte));
+  }
+  join_worker.cancel();
+  worker.join();
 }
 
 }  // namespace
