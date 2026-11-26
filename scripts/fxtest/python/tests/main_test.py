@@ -224,6 +224,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             | None
         ) = None,
         stdout: str = "",
+        was_timeout: bool = False,
     ) -> mock.MagicMock:
         async def handler(
             *args: typing.Any, **kwargs: typing.Any
@@ -234,7 +235,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                 return_code=return_code,
                 stdout=stdout,
                 stderr="",
-                was_timeout=False,
+                was_timeout=was_timeout,
             )
 
         m = mock.AsyncMock(side_effect=handler)
@@ -1226,15 +1227,26 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             call_prefixes,
         )
 
-        hash_params_found: int = 0
-        for prefix_list in call_prefixes:
-            entry: str
-            for entry in prefix_list:
-                if "?hash=" in entry:
-                    hash_params_found += 1
+        test_run_hash_params = sum(
+            "?hash=" in entry
+            for call in command_mock.call_args_list
+            if "test" in call.args and "run" in call.args
+            for entry in call.args
+        )
+        resolve_hash_params = sum(
+            "?hash=" in entry
+            for call in command_mock.call_args_list
+            if "resolve" in call.args
+            for entry in call.args
+        )
 
         self.assertEqual(
-            hash_params_found,
+            test_run_hash_params,
+            expected_hash_matches,
+            f"Prefixes were\n{self.prettyFormatPrefixes(call_prefixes)}",
+        )
+        self.assertEqual(
+            resolve_hash_params,
             expected_hash_matches,
             f"Prefixes were\n{self.prettyFormatPrefixes(call_prefixes)}",
         )
@@ -3229,7 +3241,19 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             3,
             sum(
                 [
-                    "foo-test?hash=" in " ".join(v[0])
+                    "test" in v[0]
+                    and "run" in v[0]
+                    and "foo-test?hash=" in " ".join(v[0])
+                    for v in command_mock.call_args_list
+                ]
+            ),
+            command_mock.call_args_list,
+        )
+        self.assertEqual(
+            1,
+            sum(
+                [
+                    "resolve" in v[0] and "foo-test?hash=" in " ".join(v[0])
                     for v in command_mock.call_args_list
                 ]
             ),
@@ -3239,10 +3263,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_count_with_timeout(self) -> None:
         """Test that we abort running the rest of the tests in a --count group if a timeout occurs."""
 
-        command_mock = self._mock_run_command(1)
-        command_mock.return_value = command.CommandOutput(
-            "", "", 1, 10, None, was_timeout=True
-        )
+        command_mock = self._mock_run_command(1, was_timeout=True)
 
         self._mock_has_package_server_connected_to_device(True)
         self._mock_has_tests_in_base([])
@@ -3274,7 +3295,9 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             1,
             sum(
                 [
-                    "foo-test?hash=" in " ".join(v[0])
+                    "test" in v[0]
+                    and "run" in v[0]
+                    and "foo-test?hash=" in " ".join(v[0])
                     for v in command_mock.call_args_list
                 ]
             ),
@@ -3284,10 +3307,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_no_fail_by_group(self) -> None:
         """Test that we continue running the rest of the tests in a --count group if one fails and --no-fail-by-group is passed."""
 
-        command_mock = self._mock_run_command(1)
-        command_mock.return_value = command.CommandOutput(
-            "", "", 1, 10, None, was_timeout=True
-        )
+        command_mock = self._mock_run_command(1, was_timeout=True)
 
         self._mock_has_package_server_connected_to_device(True)
         self._mock_has_tests_in_base([])
@@ -3320,7 +3340,9 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             3,
             sum(
                 [
-                    "foo-test?hash=" in " ".join(v[0])
+                    "test" in v[0]
+                    and "run" in v[0]
+                    and "foo-test?hash=" in " ".join(v[0])
                     for v in command_mock.call_args_list
                 ]
             ),
@@ -5377,6 +5399,318 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(ret, 0)
         mock_get_dev_env.assert_awaited_once()
+
+    async def test_package_resolution_timeout_secs_used_for_pre_resolution(
+        self,
+    ) -> None:
+        """Test that tests.json package_resolution_timeout_secs drives pre-resolution outside test execution timeout."""
+        tests_json_path = os.path.join(self.out_dir, "tests.json")
+        with open(tests_json_path) as f:
+            tests_data = json.load(f)
+        for entry in tests_data:
+            if entry["test"].get("package_url"):
+                entry["test"]["os"] = "linux"
+                entry["test"]["path"] = "foo_test_wrapper.sh"
+                entry["test"]["timeout_secs"] = 30
+                entry["test"]["package_resolution_timeout_secs"] = 660
+        with open(tests_json_path, "w") as f:
+            json.dump(tests_data, f)
+
+        command_mock = self._mock_run_command(0)
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+        self._mock_get_device_environment(
+            environment.DeviceEnvironment(
+                "127.0.0.1", "8022", "fuchsia-target", "/foo.key"
+            )
+        )
+
+        ret = await main.async_main_wrapper(
+            args.parse_args(["--simple", "--no-build", "--device"])
+        )
+        self.assertEqual(ret, 0)
+
+        resolve_calls = tuple(
+            (i, call)
+            for i, call in enumerate(command_mock.call_args_list)
+            if "resolve" in call.args
+        )
+        wrapper_calls = tuple(
+            (i, call)
+            for i, call in enumerate(command_mock.call_args_list)
+            if call.args and call.args[0].endswith("foo_test_wrapper.sh")
+        )
+        self.assertEqual(len(resolve_calls), 1, command_mock.call_args_list)
+        self.assertEqual(len(wrapper_calls), 1, command_mock.call_args_list)
+
+        resolve_idx, resolve_call = resolve_calls[0]
+        wrapper_idx, wrapper_call = wrapper_calls[0]
+        self.assertLess(resolve_idx, wrapper_idx)
+        self.assertSequenceEqual(
+            resolve_call.args,
+            (
+                "fx",
+                "--dir",
+                self.out_dir,
+                "ffx",
+                "target",
+                "package",
+                "resolve",
+                "fuchsia-pkg://fuchsia.com/foo-test",
+            ),
+        )
+        self.assertEqual(resolve_call.kwargs["timeout"], 660)
+        self.assertEqual(
+            resolve_call.kwargs["env"],
+            {"FUCHSIA_DEVICE_ADDR": "127.0.0.1:8022"},
+        )
+        self.assertIn("--timeout=30", wrapper_call.args)
+        self.assertEqual(wrapper_call.kwargs["timeout"], 45.0)
+
+    @parameterized.expand(
+        (
+            ("launch_error_none", None, None, "failed to run command"),
+            (
+                "nonzero_exit",
+                command.CommandOutput(
+                    "", "PackageNotFound\n", 1, 0.1, None, was_timeout=False
+                ),
+                1,
+                "exit code 1",
+            ),
+        )
+    )
+    async def test_package_resolution_failure_records_message_in_events_and_summary(
+        self,
+        _name: str,
+        resolve_output: command.CommandOutput | None,
+        expected_exit_code: int | None,
+        expected_message_substring: str,
+    ) -> None:
+        """Test that package resolution failures propagate a clear message into events and summary.json."""
+
+        async def handler(
+            *cmd_args: typing.Any, **_kwargs: typing.Any
+        ) -> typing.Any:
+            if "resolve" in cmd_args:
+                return resolve_output
+            return command.CommandOutput("", "", 0, 0.1, None)
+
+        command_mock = self._mock_run_command(0)
+        command_mock.side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        summary_path = os.path.join(self.out_dir, "summary.json")
+        recorder = event.EventRecorder()
+        ret = await main.async_main_wrapper(
+            args.parse_args(
+                [
+                    "--simple",
+                    "--no-build",
+                    "--device",
+                    "--summary-json",
+                    summary_path,
+                ]
+            ),
+            recorder=recorder,
+        )
+        self.assertEqual(ret, 1)
+
+        ended_events = [
+            e.payload.test_suite_ended
+            async for e in recorder.iter()
+            if e.payload is not None and e.payload.test_suite_ended is not None
+        ]
+        self.assertEqual(len(ended_events), 1)
+        self.assertEqual(ended_events[0].status, event.TestSuiteStatus.FAILED)
+        assert ended_events[0].message is not None
+        self.assertIn(expected_message_substring, ended_events[0].message)
+
+        with open(summary_path) as f:
+            summary_data = json.load(f)
+        self.assertEqual(len(summary_data["tests"]), 1)
+        test_summary = summary_data["tests"][0]
+        self.assertEqual(test_summary["outcome"], "FAILED")
+        self.assertEqual(test_summary.get("exit_code"), expected_exit_code)
+        self.assertIn(expected_message_substring, test_summary["message"])
+
+    @parameterized.expand(
+        (
+            ("sigterm_minus_15", -15),
+            ("zero_on_abort", 0),
+        )
+    )
+    async def test_package_resolution_abort_under_fail_records_aborted_without_output(
+        self,
+        _name: str,
+        resolve_return_code: int,
+    ) -> None:
+        """Test that aborting package resolution under --fail records ABORTED with exit_code=None."""
+        foo_started = asyncio.Event()
+
+        async def command_handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            command_str = " ".join(str(a) for a in cmd_args)
+            if "resolve" in cmd_args and "foo-test" in command_str:
+                abort_sig = kwargs.get("abort_signal")
+                assert abort_sig is not None
+                foo_started.set()
+                await abort_sig.wait()
+                return command.CommandOutput(
+                    "resolve stdout that must not leak",
+                    "",
+                    resolve_return_code,
+                    0.1,
+                    None,
+                )
+            elif "bar_test" in command_str:
+                await foo_started.wait()
+                return command.CommandOutput(
+                    "bar_test failed", "", 1, 0.1, None
+                )
+            return command.CommandOutput("", "", 0, 0.1, None)
+
+        command_mock = self._mock_run_command(0)
+        command_mock.side_effect = command_handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        summary_path = os.path.join(self.out_dir, "summary.json")
+        recorder = event.EventRecorder()
+        ret = await main.async_main_wrapper(
+            args.parse_args(
+                [
+                    "--simple",
+                    "--no-build",
+                    "--fail",
+                    "--parallel",
+                    "2",
+                    "--summary-json",
+                    summary_path,
+                ]
+            ),
+            recorder=recorder,
+        )
+        self.assertEqual(ret, 1)
+
+        with open(summary_path) as f:
+            summary_data = json.load(f)
+        by_name = {t["name"]: t for t in summary_data["tests"]}
+        foo_result = by_name[
+            "fuchsia-pkg://fuchsia.com/foo-test#meta/foo_test.cm"
+        ]
+        self.assertEqual(foo_result["outcome"], "ABORTED")
+        self.assertEqual(
+            foo_result["message"], "Test suite aborted due to another failure"
+        )
+        self.assertNotIn("exit_code", foo_result)
+        self.assertNotIn("stdout_log_path", foo_result)
+
+        # Ensure ffx test run was never started for the aborted test.
+        ffx_test_runs = [
+            call
+            for call in command_mock.call_args_list
+            if "test" in call.args and "run" in call.args
+        ]
+        self.assertEqual(ffx_test_runs, [])
+
+    async def test_multi_component_package_coalesces_pre_resolution_in_parallel(
+        self,
+    ) -> None:
+        """Test that concurrent hermetic components in the same package share one resolve call."""
+        comp_a = "fuchsia-pkg://fuchsia.com/foo-test#meta/comp_a.cm"
+        comp_b = "fuchsia-pkg://fuchsia.com/foo-test#meta/comp_b.cm"
+        tests_json_path = os.path.join(self.out_dir, "tests.json")
+        with open(tests_json_path, "w") as f:
+            json.dump(
+                [
+                    {
+                        "environments": [
+                            {"dimensions": {"device_type": "AEMU"}}
+                        ],
+                        "test": {
+                            "name": comp_a,
+                            "label": "//src/sys:comp_a",
+                            "os": "linux",
+                            "path": "comp_a.sh",
+                            "package_url": comp_a,
+                        },
+                    },
+                    {
+                        "environments": [
+                            {"dimensions": {"device_type": "AEMU"}}
+                        ],
+                        "test": {
+                            "name": comp_b,
+                            "label": "//src/sys:comp_b",
+                            "os": "linux",
+                            "path": "comp_b.sh",
+                            "package_url": comp_b,
+                        },
+                    },
+                ],
+                f,
+            )
+
+        with open(self.test_list_input) as f:
+            test_list_data = json.load(f)
+        test_list_data["data"] = [
+            {
+                "name": comp_a,
+                "labels": ["//src/sys:comp_a"],
+                "tags": [{"key": "hermetic", "value": "true"}],
+                "execution": {"component_url": comp_a},
+            },
+            {
+                "name": comp_b,
+                "labels": ["//src/sys:comp_b"],
+                "tags": [{"key": "hermetic", "value": "true"}],
+                "execution": {"component_url": comp_b},
+            },
+        ]
+        custom_test_list = os.path.join(self.out_dir, "custom-test-list.json")
+        with open(custom_test_list, "w") as f:
+            json.dump(test_list_data, f)
+        self.test_list_input = custom_test_list
+
+        async def command_handler(
+            *cmd_args: typing.Any, **_kwargs: typing.Any
+        ) -> command.CommandOutput:
+            if "resolve" in cmd_args:
+                # Yield so both parallel workers join the same in-flight resolution.
+                await asyncio.sleep(0.02)
+            return command.CommandOutput("", "", 0, 0.1, None)
+
+        command_mock = self._mock_run_command(0)
+        command_mock.side_effect = command_handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        ret = await main.async_main_wrapper(
+            args.parse_args(
+                ["--simple", "--no-build", "--device", "--parallel", "2"]
+            )
+        )
+        self.assertEqual(ret, 0)
+
+        resolve_calls = [
+            call
+            for call in command_mock.call_args_list
+            if "resolve" in call.args
+        ]
+        wrapper_calls = [
+            call
+            for call in command_mock.call_args_list
+            if call.args
+            and (
+                call.args[0].endswith("comp_a.sh")
+                or call.args[0].endswith("comp_b.sh")
+            )
+        ]
+        self.assertEqual(len(resolve_calls), 1, command_mock.call_args_list)
+        self.assertEqual(len(wrapper_calls), 2, command_mock.call_args_list)
 
     async def test_non_hermetic_test_worker_not_starved_when_hermetic_queue_empty(
         self,

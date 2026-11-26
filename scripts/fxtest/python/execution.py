@@ -4,6 +4,7 @@
 
 import asyncio
 from collections.abc import Sequence
+import dataclasses
 import ipaddress
 import math
 import os
@@ -26,8 +27,21 @@ import test_list_file
 # values in build files, but most tests use this default timeout of 5 minutes.
 DEFAULT_TIMEOUT = 5 * 60
 
+# Default timeout in seconds for pre-resolving a test's fuchsia-pkg:// package (and transitive
+# subpackages) before starting the per-test execution timeout. Matches
+# defaultPackageResolutionTimeout in //tools/testing/testrunner/tester.go.
+DEFAULT_PACKAGE_RESOLUTION_TIMEOUT = 2 * 60
+
 # Bounded timeout for target device discovery, address resolution, and ssh key lookups.
 _DEVICE_PROBE_TIMEOUT_SECONDS: float = 30.0
+
+_PackageResolutionKey = tuple[str, tuple[str, str | None, str | None]]
+
+
+def _extract_package_resolve_url(package_url: str | None) -> str | None:
+    if package_url is None or not package_url.startswith("fuchsia-pkg://"):
+        return None
+    return package_url.split("#", 1)[0]
 
 
 def _format_skip_message(
@@ -82,8 +96,188 @@ class TestFailed(TestExecutionError):
     """The test ran, but returned a failure error code."""
 
 
+class TestPackageResolutionFailed(TestFailed):
+    """Pre-resolving the test's package failed before the test ran."""
+
+
+class TestAborted(TestExecutionError):
+    """The test was aborted before completion."""
+
+
 class TestTimeout(TestExecutionError):
     """The test timed out."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _PackageResolutionOutcome:
+    resolve_url: str
+    resolution_timeout: float | None
+    output: command.CommandOutput | None
+    aborted: bool
+
+
+@dataclasses.dataclass
+class _InFlightResolution:
+    task: asyncio.Task[_PackageResolutionOutcome]
+    flight_abort: asyncio.Event
+    waiters: int = 0
+
+
+class PackageResolutionCache:
+    """Run-scoped cache and single-flight coalescer for package pre-resolution."""
+
+    def __init__(self) -> None:
+        self._resolved: set[_PackageResolutionKey] = set()
+        self._in_flight: dict[_PackageResolutionKey, _InFlightResolution] = {}
+
+    async def resolve(
+        self,
+        key: _PackageResolutionKey,
+        resolve_url: str,
+        resolve_cmd: Sequence[str],
+        resolve_env: dict[str, str] | None,
+        resolution_timeout: float | None,
+        recorder: event.EventRecorder,
+        parent: event.Id,
+        abort_signal: asyncio.Event | None,
+    ) -> _PackageResolutionOutcome | None:
+        """Resolve a package once per key, coalescing concurrent callers.
+
+        Returns None when the package was already resolved and cached, or the
+        outcome of the resolution attempt otherwise.
+        """
+        if abort_signal is not None and abort_signal.is_set():
+            raise TestAborted(f"Aborted resolving package {resolve_url}")
+        if key in self._resolved:
+            return None
+
+        flight = self._in_flight.get(key)
+        if flight is None or flight.task.done():
+            flight_abort = asyncio.Event()
+            created_flight: _InFlightResolution
+
+            async def _run_resolve() -> _PackageResolutionOutcome:
+                try:
+                    output = await run_command(
+                        *resolve_cmd,
+                        recorder=recorder,
+                        parent=parent,
+                        print_verbatim=False,
+                        env=resolve_env,
+                        timeout=resolution_timeout,
+                        abort_signal=flight_abort,
+                    )
+                    was_aborted = flight_abort.is_set()
+                    if (
+                        not was_aborted
+                        and output is not None
+                        and not output.was_timeout
+                        and output.return_code == 0
+                    ):
+                        self._resolved.add(key)
+                    elif (
+                        not was_aborted
+                        and output is not None
+                        and output.was_timeout
+                    ):
+                        # If package resolution times out, warn and continue to
+                        # run the test. Any blobs still in flight continue
+                        # resolving via pkg-resolver's work queue and coalesce
+                        # with the test run's resolution.
+                        timeout_desc = (
+                            f" after {resolution_timeout} seconds"
+                            if resolution_timeout is not None
+                            else ""
+                        )
+                        recorder.emit_warning_message(
+                            f"Timed out resolving package {resolve_url}{timeout_desc}; "
+                            "continuing to run the test."
+                        )
+                    return _PackageResolutionOutcome(
+                        resolve_url=resolve_url,
+                        resolution_timeout=resolution_timeout,
+                        output=output,
+                        aborted=was_aborted,
+                    )
+                finally:
+                    if self._in_flight.get(key) is created_flight:
+                        del self._in_flight[key]
+
+            task = asyncio.create_task(_run_resolve())
+            created_flight = _InFlightResolution(
+                task=task, flight_abort=flight_abort
+            )
+            flight = created_flight
+            self._in_flight[key] = flight
+
+        flight.waiters += 1
+        released = False
+
+        def _release_waiter() -> bool:
+            nonlocal released
+            if released:
+                return False
+            released = True
+            flight.waiters -= 1
+            if flight.waiters == 0:
+                if self._in_flight.get(key) is flight:
+                    del self._in_flight[key]
+                return True
+            return False
+
+        try:
+            if abort_signal is None:
+                return await asyncio.shield(flight.task)
+
+            shielded_task = asyncio.ensure_future(asyncio.shield(flight.task))
+            abort_wait_task = asyncio.create_task(abort_signal.wait())
+            wait_futures: Sequence[asyncio.Future[typing.Any]] = (
+                shielded_task,
+                abort_wait_task,
+            )
+            try:
+                _done, pending = await asyncio.wait(
+                    wait_futures,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.wait(pending)
+            except asyncio.CancelledError:
+                if shielded_task.done() and not shielded_task.cancelled():
+                    shielded_task.exception()
+                shielded_task.cancel()
+                abort_wait_task.cancel()
+                raise
+
+            if abort_signal.is_set():
+                if shielded_task.done() and not shielded_task.cancelled():
+                    # Retrieve any exception so asyncio does not warn about an
+                    # unretrieved Future exception when aborting.
+                    shielded_task.exception()
+                is_last = _release_waiter()
+                if is_last and not flight.task.done():
+                    flight.flight_abort.set()
+                    try:
+                        await flight.task
+                    except asyncio.CancelledError:
+                        pass
+                raise TestAborted(f"Aborted resolving package {resolve_url}")
+
+            return shielded_task.result()
+        except asyncio.CancelledError:
+            is_last = _release_waiter()
+            if is_last and not flight.task.done():
+                flight.flight_abort.set()
+                flight.task.cancel()
+                try:
+                    await flight.task
+                except asyncio.CancelledError:
+                    pass
+            raise
+        finally:
+            _release_waiter()
 
 
 # Unique number suffix for output subdirectories.
@@ -100,6 +294,7 @@ class TestExecution:
         flags: args.Flags,
         run_suffix: int | None = None,
         device_env: environment.DeviceEnvironment | None = None,
+        package_resolution_cache: PackageResolutionCache | None = None,
     ):
         """Initialize the test execution wrapper.
 
@@ -113,6 +308,8 @@ class TestExecution:
                 If set, this contains information on how to connect to
                 a device. Otherwise if this is a host test it may not
                 connect to a device.
+            package_resolution_cache (PackageResolutionCache, optional):
+                Shared run-scoped cache for coalescing package pre-resolution.
         """
         global UNIQUE_OUTPUT_SUFFIX
         self._test = test
@@ -120,6 +317,7 @@ class TestExecution:
         self._flags = flags
         self._run_suffix = run_suffix
         self._device_env = device_env
+        self._package_resolution_cache = package_resolution_cache
         self._cached_host_runner: host_runner.HostTestRunner | None = None
         self._host_runner_resolved = False
         if self._flags.artifact_output_directory is not None:
@@ -654,6 +852,125 @@ class TestExecution:
         extra_runner_args.extend(filter_args)
         return tuple(extra_runner_args)
 
+    def _get_package_resolve_url(self) -> str | None:
+        if not self._is_pure_device_test():
+            return None
+        if (
+            _extract_package_resolve_url(self._test.build.test.package_url)
+            is None
+        ):
+            return None
+        if (
+            not self._test.build.test.path
+            and self._test.info.execution is not None
+        ):
+            return _extract_package_resolve_url(self._get_component_url())
+        return _extract_package_resolve_url(self._test.build.test.package_url)
+
+    def _package_resolution_environment(self) -> dict[str, str] | None:
+        """Build a minimal environment overlay for `ffx target package resolve`.
+
+        Avoids CWD (which breaks `fx` fallback when out_dir is outside
+        FUCHSIA_DIR), test-pilot-only variables, and user `-e` overrides
+        intended for the test binary.
+        """
+        env: dict[str, str] = {}
+        if self._device_env is not None and not os.environ.get(
+            "FUCHSIA_NODENAME"
+        ):
+            target_addr = _format_target_address(
+                self._device_env.address, self._device_env.port
+            )
+            if target_addr:
+                env["FUCHSIA_DEVICE_ADDR"] = target_addr
+        return env if env else None
+
+    async def _resolve_test_package(
+        self,
+        recorder: event.EventRecorder,
+        flags: args.Flags,
+        parent: event.Id,
+        *,
+        abort_signal: asyncio.Event | None,
+    ) -> None:
+        """Pre-resolve a fuchsia-pkg:// test package before starting the test timeout."""
+        resolve_url = self._get_package_resolve_url()
+        if resolve_url is None:
+            return
+        if abort_signal is not None and abort_signal.is_set():
+            raise TestAborted(f"Aborted resolving package {resolve_url}")
+
+        resolution_timeout = self._calculate_package_resolution_timeout()
+        resolve_cmd = self._exec_env.fx_cmd_line(
+            "ffx", "target", "package", "resolve", resolve_url
+        )
+        resolve_env = self._package_resolution_environment()
+        target_key = (
+            self._exec_env.out_dir,
+            os.environ.get("FUCHSIA_NODENAME"),
+            (
+                resolve_env.get("FUCHSIA_DEVICE_ADDR")
+                if resolve_env is not None
+                else os.environ.get("FUCHSIA_DEVICE_ADDR")
+            ),
+        )
+        cache = (
+            self._package_resolution_cache
+            if self._package_resolution_cache is not None
+            else PackageResolutionCache()
+        )
+        outcome = await cache.resolve(
+            key=(resolve_url, target_key),
+            resolve_url=resolve_url,
+            resolve_cmd=resolve_cmd,
+            resolve_env=resolve_env,
+            resolution_timeout=resolution_timeout,
+            recorder=recorder,
+            parent=parent,
+            abort_signal=abort_signal,
+        )
+        if outcome is None:
+            return
+
+        if outcome.aborted or (
+            abort_signal is not None and abort_signal.is_set()
+        ):
+            raise TestAborted(f"Aborted resolving package {resolve_url}")
+
+        resolve_output = outcome.output
+        if resolve_output is None:
+            failure_message = (
+                f"Failed to resolve package {resolve_url}: "
+                "failed to run command."
+            )
+            recorder.emit_info_message(
+                f"\n{statusinfo.error_highlight(self._test.name(), style=flags.style)}:\n"
+            )
+            recorder.emit_verbatim_message(failure_message)
+            raise TestPackageResolutionFailed(failure_message)
+
+        if resolve_output.was_timeout:
+            return
+
+        if resolve_output.return_code != 0:
+            failure_message = (
+                f"Failed to resolve package {resolve_url} "
+                f"(exit code {resolve_output.return_code})."
+            )
+            recorder.emit_info_message(
+                f"\n{statusinfo.error_highlight(self._test.name(), style=flags.style)}:\n"
+            )
+            if resolve_output.stdout:
+                recorder.emit_verbatim_message(resolve_output.stdout)
+            if resolve_output.stderr:
+                recorder.emit_verbatim_message(resolve_output.stderr)
+            if not resolve_output.stdout and not resolve_output.stderr:
+                recorder.emit_verbatim_message(failure_message)
+            raise TestPackageResolutionFailed(
+                failure_message,
+                command_output=resolve_output,
+            )
+
     async def run(
         self,
         recorder: event.EventRecorder,
@@ -672,6 +989,7 @@ class TestExecution:
             abort_event (asyncio.Event, optional): If set and signaled, abort this test.
 
         Raises:
+            TestAborted: If the test was aborted before completion.
             TestFailed: If the test reported failure.
             TestTimeout: If the test timed out.
             TestSkipped: If the test should not run or exited with skip status.
@@ -709,6 +1027,12 @@ class TestExecution:
         )
 
         command = self.command_line(extra_runner_args=extra_runner_args)
+        await self._resolve_test_package(
+            recorder,
+            flags,
+            parent,
+            abort_signal=abort_signal,
+        )
         env = self.environment() or {}
 
         outdir = self._outdir
@@ -912,6 +1236,18 @@ class TestExecution:
             return self._flags.timeout
         else:
             return None
+
+    def _calculate_package_resolution_timeout(self) -> float | None:
+        # Disable package resolution timeout when timeouts are explicitly disabled
+        # (e.g. --timeout=0 or during a debugging session).
+        if self._flags.timeout is not None and self._flags.timeout <= 0:
+            return None
+        configured_timeout = (
+            self._test.build.test.package_resolution_timeout_secs
+        )
+        if configured_timeout is not None and configured_timeout > 0:
+            return configured_timeout
+        return DEFAULT_PACKAGE_RESOLUTION_TIMEOUT
 
 
 class DeviceConfigError(Exception):

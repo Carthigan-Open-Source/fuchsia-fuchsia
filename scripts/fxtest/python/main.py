@@ -2241,6 +2241,7 @@ class AsyncMain:
 
         run_condition = asyncio.Condition()
         run_state = RunState()
+        package_resolution_cache = execution.PackageResolutionCache()
 
         for test in tests.selected:
             execs = [
@@ -2252,6 +2253,7 @@ class AsyncMain:
                     device_env=(
                         None if not test.needs_device() else device_environment
                     ),
+                    package_resolution_cache=package_resolution_cache,
                 )
                 for i in range(flags.count)
             ]
@@ -2380,6 +2382,7 @@ class AsyncMain:
                     event.TestSuiteStatus.FAILED_TO_START
                 )
                 message: str | None = None
+                command_output: command.CommandOutput | None = None
                 start_time = time.monotonic()
                 try:
                     if not to_run.abort_group.is_set():
@@ -2416,7 +2419,6 @@ class AsyncMain:
                             # Propagate cancellations
                             await asyncio.wait(pending)
 
-                        command_output = None
                         for r in done:
                             # Re-throw exceptions.
                             exc = r.exception()
@@ -2456,6 +2458,16 @@ class AsyncMain:
                     status = event.TestSuiteStatus.SKIPPED
                     message = str(e)
                     skipped_count += 1
+                except execution.TestAborted as e:
+                    status = event.TestSuiteStatus.ABORTED
+                    if self._end_execution_request_event.is_set():
+                        message = "Test suite aborted due to user interrupt."
+                    elif abort_all_tests_event.is_set():
+                        message = "Test suite aborted due to another failure"
+                    elif to_run.abort_group.is_set():
+                        message = "Aborted re-runs due to another failure"
+                    else:
+                        message = str(e)
                 except (execution.TestTimeout, execution.TestFailed) as e:
                     if isinstance(e, execution.TestTimeout):
                         status = event.TestSuiteStatus.TIMEOUT
@@ -2467,6 +2479,8 @@ class AsyncMain:
                         message = "Test suite aborted due to user interrupt."
                     else:
                         status = event.TestSuiteStatus.FAILED
+                        if isinstance(e, execution.TestPackageResolutionFailed):
+                            message = str(e)
                         test_failure_observed = True
 
                     # Abort other tests in this group.

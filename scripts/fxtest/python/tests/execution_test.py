@@ -2376,3 +2376,983 @@ class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
                     recorder, missing_flags, event.GLOBAL_RUN_ID
                 )
             mock_run_command.assert_not_called()
+
+
+class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {}, clear=False)
+        patch.start()
+        os.environ.pop("FUCHSIA_NODENAME", None)
+        self.addCleanup(patch.stop)
+
+    def _make_command_output(
+        self,
+        stdout: str = "",
+        stderr: str = "",
+        return_code: int = 0,
+        was_timeout: bool = False,
+    ) -> command.CommandOutput:
+        return command.CommandOutput(
+            stdout, stderr, return_code, 0.1, None, was_timeout=was_timeout
+        )
+
+    def _make_device_test(
+        self,
+        *,
+        package_url: str
+        | None = "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+        path: str | None = "bin/foo_test_wrapper.sh",
+        os_name: str = "linux",
+        timeout_secs: int | None = None,
+        package_resolution_timeout_secs: int | None = None,
+        component_url: str
+        | None = "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+    ) -> test_list_file.Test:
+        execution_entry = (
+            test_list_file.TestListExecutionEntry(component_url)
+            if component_url is not None
+            else None
+        )
+        return test_list_file.Test(
+            tests_json_file.TestEntry(
+                tests_json_file.TestSection(
+                    "foo",
+                    "//foo",
+                    os_name,
+                    package_url=package_url,
+                    path=path,
+                    timeout_secs=timeout_secs,
+                    package_resolution_timeout_secs=package_resolution_timeout_secs,
+                )
+            ),
+            test_list_file.TestListEntry("foo", [], execution=execution_entry),
+        )
+
+    @parameterized.expand(
+        (
+            ("none", None, None),
+            ("empty", "", None),
+            ("bootfs_url", "fuchsia-boot:///foo#meta/foo_test.cm", None),
+            (
+                "component_url",
+                "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                "fuchsia-pkg://fuchsia.com/foo",
+            ),
+            (
+                "bare_package_url",
+                "fuchsia-pkg://fuchsia.com/foo",
+                "fuchsia-pkg://fuchsia.com/foo",
+            ),
+            (
+                "hashed_component_url",
+                "fuchsia-pkg://fuchsia.com/foo?hash=abc123#meta/foo_test.cm",
+                "fuchsia-pkg://fuchsia.com/foo?hash=abc123",
+            ),
+        )
+    )
+    def test_extract_package_resolve_url(
+        self,
+        _name: str,
+        package_url: str | None,
+        expected: str | None,
+    ) -> None:
+        self.assertEqual(
+            execution._extract_package_resolve_url(package_url), expected
+        )
+
+    @parameterized.expand(
+        (
+            (
+                "default",
+                None,
+                None,
+                execution.DEFAULT_PACKAGE_RESOLUTION_TIMEOUT,
+            ),
+            (
+                "zero_configured_uses_default",
+                None,
+                0,
+                execution.DEFAULT_PACKAGE_RESOLUTION_TIMEOUT,
+            ),
+            ("explicit_configured", None, 660, 660),
+            (
+                "cli_timeout_does_not_override_default",
+                30,
+                None,
+                execution.DEFAULT_PACKAGE_RESOLUTION_TIMEOUT,
+            ),
+            ("cli_timeout_does_not_override_configured", 30, 660, 660),
+            ("zero_cli_timeout_disables_default", 0, None, None),
+            ("zero_cli_timeout_disables_configured", 0, 660, None),
+        )
+    )
+    def test_calculate_package_resolution_timeout(
+        self,
+        _name: str,
+        cli_timeout: float | None,
+        configured_timeout: int | None,
+        expected: float | None,
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(
+            ["--timeout", str(cli_timeout)] if cli_timeout is not None else []
+        )
+        test = execution.TestExecution(
+            self._make_device_test(
+                package_resolution_timeout_secs=configured_timeout
+            ),
+            exec_env,
+            flags,
+        )
+        self.assertEqual(test._calculate_package_resolution_timeout(), expected)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_pre_resolves_package_before_test_pilot_with_separate_timeout(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        test = execution.TestExecution(
+            self._make_device_test(
+                timeout_secs=30,
+                package_resolution_timeout_secs=660,
+            ),
+            exec_env,
+            flags,
+        )
+        mock_run_command.side_effect = (
+            self._make_command_output("Successfully resolved"),
+            self._make_command_output("PASSED"),
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        output = await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        self.assertEqual(output.stdout, "PASSED")
+        self.assertEqual(mock_run_command.call_count, 2)
+
+        resolve_call = mock_run_command.call_args_list[0]
+        self.assertSequenceEqual(
+            resolve_call.args,
+            (
+                "fx",
+                "--dir",
+                "/out/fuchsia",
+                "ffx",
+                "target",
+                "package",
+                "resolve",
+                "fuchsia-pkg://fuchsia.com/foo",
+            ),
+        )
+        self.assertEqual(resolve_call.kwargs["timeout"], 660)
+        self.assertFalse(resolve_call.kwargs["print_verbatim"])
+        self.assertEqual(resolve_call.kwargs["parent"], event.GLOBAL_RUN_ID)
+
+        test_call = mock_run_command.call_args_list[1]
+        self.assertSequenceEqual(
+            test_call.args,
+            ("/out/fuchsia/bin/foo_test_wrapper.sh", "--timeout=30"),
+        )
+        self.assertEqual(
+            test_call.kwargs["timeout"], 30 + flags.timeout_grace_period
+        )
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_pre_resolves_package_with_default_timeout_for_legacy_ffx_test(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        test = execution.TestExecution(
+            self._make_device_test(
+                path=None,
+                os_name="fuchsia",
+                package_resolution_timeout_secs=None,
+            ),
+            exec_env,
+            flags,
+        )
+        mock_run_command.side_effect = (
+            self._make_command_output("Successfully resolved"),
+            self._make_command_output("PASSED"),
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        output = await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        self.assertEqual(output.stdout, "PASSED")
+        self.assertEqual(mock_run_command.call_count, 2)
+        self.assertSequenceEqual(
+            mock_run_command.call_args_list[0].args,
+            (
+                "fx",
+                "--dir",
+                "/out/fuchsia",
+                "ffx",
+                "target",
+                "package",
+                "resolve",
+                "fuchsia-pkg://fuchsia.com/foo",
+            ),
+        )
+        self.assertEqual(
+            mock_run_command.call_args_list[0].kwargs["timeout"],
+            execution.DEFAULT_PACKAGE_RESOLUTION_TIMEOUT,
+        )
+        self.assertSequenceEqual(
+            mock_run_command.call_args_list[1].args[:6],
+            ("fx", "--dir", "/out/fuchsia", "ffx", "test", "run"),
+        )
+        self.assertEqual(
+            mock_run_command.call_args_list[1].kwargs["timeout"],
+            execution.DEFAULT_TIMEOUT + flags.timeout_grace_period,
+        )
+
+    @parameterized.expand(
+        (
+            (
+                "host_test",
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo", "//foo", "linux", path="host_x64/foo"
+                    )
+                ),
+                None,
+                (),
+            ),
+            (
+                "e2e_test",
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo", "//foo", "linux", path="host_x64/foo_e2e"
+                    ),
+                    environments=[
+                        tests_json_file.EnvironmentEntry(
+                            dimensions=tests_json_file.DimensionsEntry(
+                                device_type="AEMU"
+                            )
+                        )
+                    ],
+                ),
+                None,
+                ("--e2e",),
+            ),
+            (
+                "bootfs_component_test",
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "fuchsia",
+                        package_url="fuchsia-boot:///foo#meta/foo_test.cm",
+                    )
+                ),
+                test_list_file.TestListExecutionEntry(
+                    "fuchsia-boot:///foo#meta/foo_test.cm"
+                ),
+                ("--no-use-package-hash",),
+            ),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_skips_pre_resolution_for_non_fuchsia_pkg_tests(
+        self,
+        _name: str,
+        entry: tests_json_file.TestEntry,
+        execution_entry: test_list_file.TestListExecutionEntry | None,
+        cli_flags: tuple[str, ...],
+        mock_run_command: mock.AsyncMock,
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(list(cli_flags))
+        test = execution.TestExecution(
+            test_list_file.Test(
+                entry,
+                test_list_file.TestListEntry(
+                    "foo", [], execution=execution_entry
+                ),
+            ),
+            exec_env,
+            flags,
+        )
+        mock_run_command.return_value = self._make_command_output("PASSED")
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        mock_run_command.assert_called_once()
+        self.assertNotIn("resolve", mock_run_command.call_args.args)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_resolution_timeout_warns_and_continues_to_run_test(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        test = execution.TestExecution(
+            self._make_device_test(timeout_secs=45),
+            exec_env,
+            flags,
+        )
+        mock_run_command.side_effect = (
+            self._make_command_output(return_code=-15, was_timeout=True),
+            self._make_command_output("PASSED"),
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        output = await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        self.assertEqual(output.stdout, "PASSED")
+        self.assertEqual(mock_run_command.call_count, 2)
+
+        warning_messages = tuple(
+            [
+                e.payload.user_message.value
+                async for e in recorder.iter()
+                if e.payload is not None
+                and e.payload.user_message is not None
+                and e.payload.user_message.level == event.MessageLevel.WARNING
+            ]
+        )
+        self.assertTrue(
+            any(
+                "Timed out resolving package fuchsia-pkg://fuchsia.com/foo "
+                f"after {execution.DEFAULT_PACKAGE_RESOLUTION_TIMEOUT} seconds"
+                in msg
+                for msg in warning_messages
+            ),
+            warning_messages,
+        )
+
+    @parameterized.expand(
+        (
+            (
+                "nonzero_with_stderr",
+                command.CommandOutput(
+                    "", "PackageNotFound\n", 1, 0.1, None, was_timeout=False
+                ),
+                "PackageNotFound",
+                "exit code 1",
+            ),
+            (
+                "nonzero_empty_output",
+                command.CommandOutput("", "", 1, 0.1, None, was_timeout=False),
+                "exit code 1",
+                "exit code 1",
+            ),
+            (
+                "launch_error_none",
+                None,
+                "failed to run command",
+                "failed to run command",
+            ),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_resolution_failure_raises_test_failed_without_running_test(
+        self,
+        _name: str,
+        resolve_output: command.CommandOutput | None,
+        expected_verbatim_substring: str,
+        expected_error_substring: str,
+        mock_run_command: mock.AsyncMock,
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        test = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+        )
+        mock_run_command.return_value = resolve_output
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with self.assertRaises(execution.TestPackageResolutionFailed) as cm:
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        mock_run_command.assert_called_once()
+        self.assertIsInstance(cm.exception, execution.TestFailed)
+        self.assertIs(cm.exception.command_output, resolve_output)
+        self.assertIn(expected_error_substring, str(cm.exception))
+
+        verbatim_messages = tuple(
+            [
+                e.payload.user_message.value
+                async for e in recorder.iter()
+                if e.payload is not None
+                and e.payload.user_message is not None
+                and e.payload.user_message.level == event.MessageLevel.VERBATIM
+            ]
+        )
+        self.assertTrue(
+            any(
+                expected_verbatim_substring in msg for msg in verbatim_messages
+            ),
+            verbatim_messages,
+        )
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_resolution_respects_abort_signal_before_and_during_resolve(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        test = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+        )
+
+        # Case 1: abort_signal already set before resolution begins.
+        pre_aborted = asyncio.Event()
+        pre_aborted.set()
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with self.assertRaises(execution.TestAborted) as cm:
+            await test.run(
+                recorder, flags, event.GLOBAL_RUN_ID, abort_signal=pre_aborted
+            )
+        recorder.emit_end()
+        self.assertIsNone(cm.exception.command_output)
+        mock_run_command.assert_not_called()
+
+        # Case 2: abort_signal becomes set while resolve times out; must raise
+        # TestAborted with no command_output, not warn and continue.
+        abort_on_timeout = asyncio.Event()
+
+        async def timeout_with_abort(
+            *_args: str, **_kwargs: typing.Any
+        ) -> command.CommandOutput:
+            abort_on_timeout.set()
+            return self._make_command_output(return_code=-15, was_timeout=True)
+
+        mock_run_command.side_effect = timeout_with_abort
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with self.assertRaises(execution.TestAborted) as cm:
+            await test.run(
+                recorder,
+                flags,
+                event.GLOBAL_RUN_ID,
+                abort_signal=abort_on_timeout,
+            )
+        recorder.emit_end()
+        self.assertIsNone(cm.exception.command_output)
+        mock_run_command.assert_called_once()
+
+        # Case 3: abort_signal becomes set as resolve returns 0; must raise
+        # TestAborted (never returning resolve_output) without running the test.
+        mock_run_command.reset_mock()
+        abort_on_success = asyncio.Event()
+        ok_output = self._make_command_output("Successfully resolved")
+
+        async def success_with_abort(
+            *_args: str, **_kwargs: typing.Any
+        ) -> command.CommandOutput:
+            abort_on_success.set()
+            return ok_output
+
+        mock_run_command.side_effect = success_with_abort
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with self.assertRaises(execution.TestAborted) as cm:
+            await test.run(
+                recorder,
+                flags,
+                event.GLOBAL_RUN_ID,
+                abort_signal=abort_on_success,
+            )
+        recorder.emit_end()
+        self.assertIsNone(cm.exception.command_output)
+        mock_run_command.assert_called_once()
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_resolution_propagates_task_cancellation(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        test = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+        )
+        mock_run_command.side_effect = asyncio.CancelledError()
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with self.assertRaises(asyncio.CancelledError):
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        mock_run_command.assert_called_once()
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_pre_resolves_pinned_package_hash_for_legacy_ffx_test(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repos_file = os.path.join(tmp, "package-repositories.json")
+            with open(repos_file, "w") as f:
+                json.dump([{"targets": "targets.json"}], f)
+            with open(os.path.join(tmp, "targets.json"), "w") as f:
+                json.dump(
+                    {
+                        "signed": {
+                            "targets": {
+                                "foo/0": {"custom": {"merkle": "deadbeef"}},
+                            }
+                        }
+                    },
+                    f,
+                )
+
+            exec_env = environment.ExecutionEnvironment(
+                fuchsia_dir="/fuchsia",
+                out_dir="/out/fuchsia",
+                test_json_file="",
+                disabled_ctf_tests_file="",
+                log_file=None,
+                test_list_file="",
+                package_repositories_file=repos_file,
+            )
+
+            # 1. Legacy ffx test run with default --use-package-hash pins ?hash=.
+            pinned_flags = args.parse_args([])
+            legacy_test = execution.TestExecution(
+                self._make_device_test(path=None, os_name="fuchsia"),
+                exec_env,
+                pinned_flags,
+            )
+            mock_run_command.side_effect = (
+                self._make_command_output("Successfully resolved"),
+                self._make_command_output("PASSED"),
+            )
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+            await legacy_test.run(recorder, pinned_flags, event.GLOBAL_RUN_ID)
+            recorder.emit_end()
+
+            self.assertEqual(mock_run_command.call_count, 2)
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[0].args,
+                (
+                    "fx",
+                    "--dir",
+                    "/out/fuchsia",
+                    "ffx",
+                    "target",
+                    "package",
+                    "resolve",
+                    "fuchsia-pkg://fuchsia.com/foo?hash=deadbeef",
+                ),
+            )
+            self.assertIn(
+                "fuchsia-pkg://fuchsia.com/foo?hash=deadbeef#meta/foo_test.cm",
+                mock_run_command.call_args_list[1].args,
+            )
+
+            # 2. Test-pilot wrapper resolves the unpinned package URL matching test-pilot.
+            mock_run_command.reset_mock()
+            mock_run_command.side_effect = (
+                self._make_command_output("Successfully resolved"),
+                self._make_command_output("PASSED"),
+            )
+            pilot_test = execution.TestExecution(
+                self._make_device_test(
+                    path="bin/foo_test_wrapper.sh", os_name="linux"
+                ),
+                exec_env,
+                pinned_flags,
+            )
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+            await pilot_test.run(recorder, pinned_flags, event.GLOBAL_RUN_ID)
+            recorder.emit_end()
+
+            self.assertEqual(mock_run_command.call_count, 2)
+            self.assertSequenceEqual(
+                mock_run_command.call_args_list[0].args,
+                (
+                    "fx",
+                    "--dir",
+                    "/out/fuchsia",
+                    "ffx",
+                    "target",
+                    "package",
+                    "resolve",
+                    "fuchsia-pkg://fuchsia.com/foo",
+                ),
+            )
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_resolution_uses_minimal_environment_without_cwd_or_test_overrides(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = environment.ExecutionEnvironment(
+            fuchsia_dir="/fuchsia",
+            out_dir="/outside/checkout/out",
+            test_json_file="",
+            disabled_ctf_tests_file="",
+            log_file=None,
+            test_list_file="",
+            usb_socket_path="/tmp/usb.sock",
+        )
+        device_env = environment.DeviceEnvironment(
+            address="127.0.0.1",
+            port="39259",
+            name="fuchsia-target",
+            private_key_path="/path/to/fuchsia_ed25519",
+        )
+        flags = args.parse_args(
+            [
+                "--no-use-package-hash",
+                "-e",
+                "PATH=/custom/path",
+                "-e",
+                "LD_PRELOAD=/custom/lib.so",
+                "-e",
+                "FUCHSIA_NODENAME=ignored-override",
+                "--",
+                "--test-arg",
+            ]
+        )
+        test = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+            device_env=device_env,
+        )
+        mock_run_command.side_effect = (
+            self._make_command_output("Successfully resolved"),
+            self._make_command_output("PASSED"),
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        self.assertEqual(mock_run_command.call_count, 2)
+        resolve_env = mock_run_command.call_args_list[0].kwargs["env"]
+        self.assertEqual(
+            resolve_env,
+            {"FUCHSIA_DEVICE_ADDR": "127.0.0.1:39259"},
+        )
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_resolution_propagates_fuchsia_nodename_without_device_addr_shadow(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        device_env = environment.DeviceEnvironment(
+            address="127.0.0.1",
+            port="39259",
+            name="my-target",
+            private_key_path="/path/to/fuchsia_ed25519",
+        )
+        test = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+            device_env=device_env,
+        )
+        mock_run_command.side_effect = (
+            self._make_command_output("Successfully resolved"),
+            self._make_command_output("PASSED"),
+        )
+
+        with mock.patch.dict(os.environ, {"FUCHSIA_NODENAME": "my-target"}):
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+            recorder.emit_end()
+
+        self.assertEqual(mock_run_command.call_count, 2)
+        resolve_call = mock_run_command.call_args_list[0]
+        self.assertSequenceEqual(
+            resolve_call.args,
+            (
+                "fx",
+                "--dir",
+                "/out/fuchsia",
+                "-t",
+                "my-target",
+                "ffx",
+                "target",
+                "package",
+                "resolve",
+                "fuchsia-pkg://fuchsia.com/foo",
+            ),
+        )
+        # Do not inject FUCHSIA_DEVICE_ADDR when FUCHSIA_NODENAME is set in os.environ.
+        self.assertIsNone(resolve_call.kwargs["env"])
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_package_resolution_cache_reuses_resolved_package_across_components(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        cache = execution.PackageResolutionCache()
+
+        test_a = execution.TestExecution(
+            self._make_device_test(
+                package_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_a.cm",
+                path="bin/comp_a.sh",
+                component_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_a.cm",
+            ),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+        test_b = execution.TestExecution(
+            self._make_device_test(
+                package_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_b.cm",
+                path="bin/comp_b.sh",
+                component_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_b.cm",
+            ),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+        mock_run_command.side_effect = (
+            self._make_command_output("Successfully resolved"),
+            self._make_command_output("PASSED A"),
+            self._make_command_output("PASSED B"),
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        out_a = await test_a.run(recorder, flags, event.GLOBAL_RUN_ID)
+        out_b = await test_b.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        self.assertEqual(out_a.stdout, "PASSED A")
+        self.assertEqual(out_b.stdout, "PASSED B")
+        self.assertEqual(mock_run_command.call_count, 3)
+        resolve_calls = tuple(
+            c for c in mock_run_command.call_args_list if "resolve" in c.args
+        )
+        self.assertEqual(len(resolve_calls), 1)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_package_resolution_cache_coalesces_concurrent_waiters(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        cache = execution.PackageResolutionCache()
+
+        resolve_started = asyncio.Event()
+        release_resolve = asyncio.Event()
+        resolve_count = 0
+
+        async def fake_run(
+            *cmd_args: str, **_kwargs: typing.Any
+        ) -> command.CommandOutput:
+            nonlocal resolve_count
+            if "resolve" in cmd_args:
+                resolve_count += 1
+                resolve_started.set()
+                await release_resolve.wait()
+                return self._make_command_output("Successfully resolved")
+            return self._make_command_output(f"PASSED:{cmd_args[0]}")
+
+        mock_run_command.side_effect = fake_run
+
+        test_a = execution.TestExecution(
+            self._make_device_test(
+                package_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_a.cm",
+                path="bin/comp_a.sh",
+                component_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_a.cm",
+            ),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+        test_b = execution.TestExecution(
+            self._make_device_test(
+                package_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_b.cm",
+                path="bin/comp_b.sh",
+                component_url="fuchsia-pkg://fuchsia.com/shared-pkg#meta/comp_b.cm",
+            ),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        task_a = asyncio.create_task(
+            test_a.run(recorder, flags, event.GLOBAL_RUN_ID)
+        )
+        task_b = asyncio.create_task(
+            test_b.run(recorder, flags, event.GLOBAL_RUN_ID)
+        )
+        await resolve_started.wait()
+        await asyncio.sleep(0)
+        release_resolve.set()
+        out_a, out_b = await asyncio.gather(task_a, task_b)
+        recorder.emit_end()
+
+        self.assertEqual(resolve_count, 1)
+        self.assertIn("comp_a.sh", out_a.stdout)
+        self.assertIn("comp_b.sh", out_b.stdout)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_package_resolution_cache_canceling_one_waiter_keeps_sibling_alive(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        cache = execution.PackageResolutionCache()
+
+        resolve_started = asyncio.Event()
+        release_resolve = asyncio.Event()
+        flight_abort_ref: asyncio.Event | None = None
+
+        async def fake_run(
+            *cmd_args: str, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            nonlocal flight_abort_ref
+            if "resolve" in cmd_args:
+                flight_abort_ref = kwargs["abort_signal"]
+                resolve_started.set()
+                await release_resolve.wait()
+                return self._make_command_output("Successfully resolved")
+            return self._make_command_output("PASSED")
+
+        mock_run_command.side_effect = fake_run
+
+        test_a = execution.TestExecution(
+            self._make_device_test(path="bin/comp_a.sh"),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+        test_b = execution.TestExecution(
+            self._make_device_test(path="bin/comp_b.sh"),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        task_a = asyncio.create_task(
+            test_a.run(recorder, flags, event.GLOBAL_RUN_ID)
+        )
+        task_b = asyncio.create_task(
+            test_b.run(recorder, flags, event.GLOBAL_RUN_ID)
+        )
+        await resolve_started.wait()
+        await asyncio.sleep(0)
+
+        task_a.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task_a
+
+        assert flight_abort_ref is not None
+        self.assertFalse(flight_abort_ref.is_set())
+
+        release_resolve.set()
+        out_b = await task_b
+        recorder.emit_end()
+        self.assertEqual(out_b.stdout, "PASSED")
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_package_resolution_cache_does_not_cache_aborted_resolution(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        cache = execution.PackageResolutionCache()
+
+        abort_event = asyncio.Event()
+        resolve_calls = 0
+
+        async def fake_run(
+            *cmd_args: str, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            nonlocal resolve_calls
+            if "resolve" in cmd_args:
+                resolve_calls += 1
+                if resolve_calls == 1:
+                    abort_event.set()
+                    await kwargs["abort_signal"].wait()
+                    return self._make_command_output(return_code=-15)
+                return self._make_command_output("Successfully resolved")
+            return self._make_command_output("PASSED")
+
+        mock_run_command.side_effect = fake_run
+
+        test = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+            package_resolution_cache=cache,
+        )
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with self.assertRaises(execution.TestAborted):
+            await test.run(
+                recorder, flags, event.GLOBAL_RUN_ID, abort_signal=abort_event
+            )
+
+        out = await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+        self.assertEqual(resolve_calls, 2)
+        self.assertEqual(out.stdout, "PASSED")
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_package_resolution_cache_separates_different_targets(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+        cache = execution.PackageResolutionCache()
+
+        test_target_1 = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+            device_env=environment.DeviceEnvironment(
+                "127.0.0.1", "8022", "dev1", "/key"
+            ),
+            package_resolution_cache=cache,
+        )
+        test_target_2 = execution.TestExecution(
+            self._make_device_test(),
+            exec_env,
+            flags,
+            device_env=environment.DeviceEnvironment(
+                "127.0.0.1", "8023", "dev2", "/key"
+            ),
+            package_resolution_cache=cache,
+        )
+        mock_run_command.return_value = self._make_command_output("OK")
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        await test_target_1.run(recorder, flags, event.GLOBAL_RUN_ID)
+        await test_target_2.run(recorder, flags, event.GLOBAL_RUN_ID)
+        recorder.emit_end()
+
+        resolve_calls = tuple(
+            c for c in mock_run_command.call_args_list if "resolve" in c.args
+        )
+        self.assertEqual(len(resolve_calls), 2)

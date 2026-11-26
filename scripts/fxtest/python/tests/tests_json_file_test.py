@@ -224,3 +224,42 @@ class TestFileTest(unittest.TestCase):
             self.assertEqual(entries[0].test.skipped_test_exit_code, 77)
             self.assertEqual(entries[1].test.skipped_test_exit_code, 0)
             self.assertIsNone(entries[2].test.skipped_test_exit_code)
+
+    def test_package_resolution_timeout_secs_parsing(self) -> None:
+        """Ensure package_resolution_timeout_secs field is parsed correctly from tests.json."""
+        contents = (
+            {
+                "test": {
+                    "name": "test_explicit",
+                    "label": "//src:test_explicit",
+                    "os": "linux",
+                    "package_resolution_timeout_secs": 660,
+                },
+            },
+            {
+                "test": {
+                    "name": "test_zero",
+                    "label": "//src:test_zero",
+                    "os": "linux",
+                    "package_resolution_timeout_secs": 0,
+                },
+            },
+            {
+                "test": {
+                    "name": "test_unset",
+                    "label": "//src:test_unset",
+                    "os": "linux",
+                },
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tests.json")
+            with open(path, "w") as f:
+                json.dump(contents, f)
+
+            entries = TestEntry.from_file(path)
+            self.assertEqual(
+                entries[0].test.package_resolution_timeout_secs, 660
+            )
+            self.assertEqual(entries[1].test.package_resolution_timeout_secs, 0)
+            self.assertIsNone(entries[2].test.package_resolution_timeout_secs)
