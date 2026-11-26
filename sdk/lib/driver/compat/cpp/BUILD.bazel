@@ -5,14 +5,11 @@
 # driver_compat library used by drivers to communicate with DFv1 drivers.
 # This library will be removed when DF team can move off this library.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "cpp",
     srcs = [
         "banjo_client.cc",
@@ -28,16 +25,16 @@ cc_library(
         "include/lib/driver/compat/cpp/device_server.h",
         "include/lib/driver/compat/cpp/metadata.h",
         "include/lib/driver/compat/cpp/service_offers.h",
-        "include/lib/driver/compat/cpp/symbols.h",
     ],
-    includes = [
-        "include",
-    ],
+    includes = ["include"],
+    public_configs = [":includes"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
+        ":symbols",
         "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
         "//sdk/lib/driver/async-helpers/cpp",
-        "//src/devices/bind/fuchsia:fuchsia_cc",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
     ] + select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
@@ -45,33 +42,48 @@ cc_library(
             "//sdk/lib/component/outgoing/cpp",
             "//sdk/lib/driver/component/cpp",
         ],
-        "//conditions:default": [
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/component_incoming_cpp",
+            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/component_outgoing_cpp",
+            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/driver_component_cpp",
         ],
+        "//conditions:default": [],
     }),
+    alwayslink = True,
 )
 
-cc_library(
+fx_cc_library(
     name = "logging",
-    srcs = [
-        "logging.cc",
-    ],
-    hdrs = [
-        "include/lib/driver/compat/cpp/logging.h",
-    ],
-    includes = [
-        "include",
-    ],
+    srcs = ["logging.cc"],
+    hdrs = ["include/lib/driver/compat/cpp/logging.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/lib/driver/logging/cpp",
         ],
-        "//conditions:default": [
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/driver_logging_cpp",
         ],
+        "//conditions:default": [],
     }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "symbols",
+    hdrs = ["include/lib/driver/compat/cpp/symbols.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    alwayslink = True,
 )
