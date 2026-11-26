@@ -86,9 +86,9 @@ mod tests {
         }));
         let mut harness = setup_test_harness(state);
         let started_driver = harness.start_driver().await.expect("driver should start");
-        let driver = started_driver.get_driver().expect("driver instance");
-
-        let mut queue = SendQueue::new(driver.serial().clone(), driver.scope());
+        let mut queue = started_driver
+            .run_on_driver(async |driver| SendQueue::new(driver.serial().clone(), driver.scope()))
+            .await;
 
         assert_eq!(queue.queue_packet(PacketType::COMMAND, vec![0x03, 0x0c, 0x00]), Ok(()));
         assert_eq!(
@@ -132,9 +132,9 @@ mod tests {
 
         let mut harness = setup_test_harness(state);
         let started_driver = harness.start_driver().await.expect("driver should start");
-        let driver = started_driver.get_driver().expect("driver instance");
-
-        let mut queue = SendQueue::new(driver.serial().clone(), driver.scope());
+        let mut queue = started_driver
+            .run_on_driver(async |driver| SendQueue::new(driver.serial().clone(), driver.scope()))
+            .await;
 
         // First packet write will fail with ZX_ERR_IO and be dropped.
         assert_eq!(queue.queue_packet(PacketType::COMMAND, vec![0x01]), Ok(()));
@@ -151,10 +151,10 @@ mod tests {
         let state = Arc::new(Mutex::new(FakeSerialState::default()));
         let mut harness = setup_test_harness(state);
         let started_driver = harness.start_driver().await.expect("driver should start");
-        let driver = started_driver.get_driver().expect("driver instance");
+        let serial = started_driver.run_on_driver(async |driver| driver.serial().clone()).await;
 
         let scope = fasync::Scope::new();
-        let mut queue = SendQueue::new(driver.serial().clone(), &scope);
+        let mut queue = SendQueue::new(serial, &scope);
 
         // futures::channel::mpsc::channel(SEND_QUEUE_LIMIT) has capacity SEND_QUEUE_LIMIT + 1
         // (one extra slot for the single sender).
@@ -173,10 +173,10 @@ mod tests {
         let state = Arc::new(Mutex::new(FakeSerialState::default()));
         let mut harness = setup_test_harness(state);
         let started_driver = harness.start_driver().await.expect("driver should start");
-        let driver = started_driver.get_driver().expect("driver instance");
+        let serial = started_driver.run_on_driver(async |driver| driver.serial().clone()).await;
 
         let scope = fasync::Scope::new();
-        let mut queue = SendQueue::new(driver.serial().clone(), &scope);
+        let mut queue = SendQueue::new(serial, &scope);
 
         scope.cancel().await;
 

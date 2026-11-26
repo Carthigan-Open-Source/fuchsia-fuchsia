@@ -48,8 +48,10 @@ async fn test_driver_lifecycle_start_and_stop() {
         assert_eq!(state_guard.cancel_all_count, 0, "cancel_all should not be called yet");
     }
 
-    let driver = started_driver.get_driver().expect("driver instance");
-    assert_eq!(driver.serial_pid(), FAKE_SERIAL_PID);
+    assert_eq!(
+        started_driver.run_on_driver(async |driver| driver.serial_pid()).await,
+        FAKE_SERIAL_PID
+    );
 
     started_driver.stop_driver().await;
 
@@ -196,7 +198,7 @@ async fn test_serial_connection_read() {
 
     let mut harness = setup_test_harness(state);
     let started_driver = harness.start_driver().await.expect("driver should start successfully");
-    let serial = started_driver.get_driver().expect("driver instance").serial().clone();
+    let serial = started_driver.run_on_driver(async |driver| driver.serial().clone()).await;
 
     assert_eq!(serial.read().await, Ok(vec![0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00]));
     assert_eq!(serial.read().await, Err(zx::Status::IO));
@@ -218,7 +220,7 @@ async fn test_serial_connection_write() {
 
     let mut harness = setup_test_harness(state.clone());
     let started_driver = harness.start_driver().await.expect("driver should start successfully");
-    let serial = started_driver.get_driver().expect("driver instance").serial().clone();
+    let serial = started_driver.run_on_driver(async |driver| driver.serial().clone()).await;
 
     let payload = [0x01, 0x03, 0x0c, 0x00];
     assert_eq!(serial.write(&payload).await, Ok(()));
