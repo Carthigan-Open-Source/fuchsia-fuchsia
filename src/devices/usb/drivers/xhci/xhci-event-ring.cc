@@ -106,6 +106,7 @@ zx_status_t EventRing::Init(size_t page_size, const zx::bti& bti, fdf::MmioBuffe
   if (interrupter_node != nullptr) {
     total_event_trbs_ = interrupter_node->CreateUint("Total Event TRBs", 0);
     max_single_irq_event_trbs_ = interrupter_node->CreateUint("Max single IRQ event TRBs", 0);
+    avoid_yield_loops_ = interrupter_node->CreateUint("Avoid yield loops", 0);
     events_ = interrupter_node->CreateChild("Events");
   }
 
@@ -688,7 +689,11 @@ std::optional<Control> EventRing::CurrentErdp() {
 
 zx_paddr_t EventRing::UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_count,
                                     bool clear_ehb) {
-  if (last_phys != erdp_phys_) {
+  // Also run when reevaluate_ is true (the clear_ehb=false call requires
+  // CurrentErdp().has_value(), which implies !reevaluate_): a batch write or
+  // a prior avoid_yield pass can leave last_phys == erdp_phys_ with EHB set
+  // in hardware when AdvanceErdp() sets reevaluate_ without moving erdp_phys_.
+  if (last_phys != erdp_phys_ || reevaluate_) {
     if (async_id_.has_value()) {
       TRACE_ASYNC_END("UsbXhci", "EventRing::UpdateErdpReg", async_id_.value(),
                       "processed_trb_count", processed_trb_count);
@@ -722,18 +727,18 @@ zx_paddr_t EventRing::UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_c
 }
 
 zx_status_t EventRing::HandleIRQ() {
-  iman_reg_.set_IP(1).set_IE(0).WriteTo(mmio_);
   bool avoid_yield = false;
+  size_t avoid_yield_loops = 0;
   zx_paddr_t last_phys = 0;
   uint64_t processed_trbs{0};
 
   auto update_inspect_data = fit::defer([&processed_trbs, this] {
-    if (processed_trbs == 0) {
-      fbl::AutoLock l(&segment_mutex_);
-      erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(1);
-      hci_->Write64Reg(mmio_, erdp_reg_);
+    // Only restore IMAN.IE=1 while active so it stays masked once running_ is
+    // cleared on Stop()/Shutdown() (any narrow race with HaltController()'s
+    // IMAN write is benign because HaltController() first clears INTE=0).
+    if (hci_->Running()) {
+      iman_reg_.set_IP(0).set_IE(1).WriteTo(mmio_);
     }
-    iman_reg_.set_IP(0).set_IE(1).WriteTo(mmio_);
     total_event_trbs_.Add(processed_trbs);
     if (max_single_irq_event_trbs_value_ < processed_trbs) {
       max_single_irq_event_trbs_value_ = processed_trbs;
@@ -741,15 +746,22 @@ zx_status_t EventRing::HandleIRQ() {
     }
   });
 
-  // avoid_yield is used to indicate that we are in "realtime mode". When in this mode, we should
-  // avoid yielding our timeslice to the scheduler if at all possible, because yielding could result
-  // in us getting behind on our deadlines. Currently; we only ever need this on systems that don't
-  // support cache coherency where we may have to go through the loop several times due to stale
-  // values in the cache (after invalidating of course). On systems with a coherent cache this isn't
-  // necessary. Additionally; if we had a guarantee from the scheduler that we would be woken up in
-  // <125 microseconds (length of USB frame), we could safely yield after flushing our caches and
-  // wouldn't need this loop.
+  // avoid_yield drains follow-on Event TRBs inline for up to
+  // kMaxAvoidYieldLoops extra passes before yielding (xHCI 1.2 §§4.9.4,
+  // 4.17.2, 5.5.2.1, 5.5.2.2, 5.5.2.3.3 Table 5-42):
+  // - Non-coherent hosts: invalidating the page at erdp_virt_ refreshes later
+  //   TRBs in that page hidden by stale CPU cache entries.
+  // - All hosts: UpdateErdpReg() runs executor_.run_until_idle() before
+  //   writing ERDP with EHB=1 (RW1C); TRBs produced in that window (e.g. from
+  //   executor_ work) see EHB=1, delaying new IP assertion until ERDP is
+  //   updated. Yielding on every follow-on TRB could wait up to an IMODI
+  //   interval (~1 ms default), exceeding <125 us USB microframes; capping at
+  //   kMaxAvoidYieldLoops avoids starving other interrupter tasks while leaving
+  //   IMAN.IP=1 / IE=1 for the next IRQ (after irq_.ack() / IMODC=0).
   do {
+    // Mask IMAN.IE and clear IMAN.IP (RW1C) for the initial IRQ entry or any
+    // IP re-latched when the prior pass cleared EHB while TRBs remained.
+    iman_reg_.set_IP(1).set_IE(0).WriteTo(mmio_);
     avoid_yield = false;
     size_t batch_trbs{0};
 
@@ -807,11 +819,17 @@ zx_status_t EventRing::HandleIRQ() {
     }
 
     last_phys = UpdateErdpReg(last_phys, batch_trbs, /*clear_ehb=*/true);
-    if (!hci_->HasCoherentState()) {
-      // Check for stale value in cache
-      InvalidatePageCache(erdp_virt_, ZX_CACHE_FLUSH_INVALIDATE | ZX_CACHE_FLUSH_DATA);
-      if (CurrentErdp().has_value()) {
+    // Re-check CurrentErdp() on all hosts in case executor_.run_until_idle()
+    // or concurrent DMA produced new Event TRBs, up to kMaxAvoidYieldLoops.
+    if (avoid_yield_loops < kMaxAvoidYieldLoops) {
+      if (!hci_->HasCoherentState()) {
+        // Check for stale value in cache
+        InvalidatePageCache(erdp_virt_, ZX_CACHE_FLUSH_INVALIDATE | ZX_CACHE_FLUSH_DATA);
+      }
+      if (CurrentErdp().has_value() && !hci_->IsHaltedOrStopping()) {
         avoid_yield = true;
+        ++avoid_yield_loops;
+        avoid_yield_loops_.Add(1);
       }
     }
   } while (avoid_yield);

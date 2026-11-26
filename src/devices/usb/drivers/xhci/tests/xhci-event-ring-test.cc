@@ -11,6 +11,8 @@
 #include <lib/fit/defer.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
+#include <lib/inspect/cpp/inspector.h>
+#include <lib/inspect/cpp/reader.h>
 
 #include <atomic>
 #include <thread>
@@ -129,6 +131,17 @@ class InterrupterTestPeer {
   }
 };
 
+class EventRingTestPeer {
+ public:
+  static constexpr size_t kMaxAvoidYieldLoops = EventRing::kMaxAvoidYieldLoops;
+
+  static zx_status_t AddSegment(EventRing& ring) {
+    fbl::AutoLock l(&ring.segment_mutex_);
+    return ring.AddSegment();
+  }
+  static bool Reevaluate(const EventRing& ring) { return ring.reevaluate_; }
+};
+
 namespace {
 
 class FakeActivityGovernor
@@ -243,6 +256,9 @@ class EventRingHarness : public ::testing::Test {
       erdp_reg_state_.value = reg.Pointer();
       erdp_writes_.push_back(reg);
       last_erdp_ = reg;
+      if (erdp_write_hook_) {
+        (*erdp_write_hook_)(reg);
+      }
     });
     BindSplit64Reg(*region_, kErstba1, &erstba1_reg_state_,
                    [this](uint64_t full) { erstba1_reg_state_.value = full; });
@@ -518,6 +534,63 @@ class EventRingHarness : public ::testing::Test {
     port_sc_write_hook_ = std::move(hook);
   }
   void SetPortScReadHook(fit::function<void()> hook) { port_sc_read_hook_ = std::move(hook); }
+  void SetErdpWriteHook(fit::function<void(const ERDP&)> hook) {
+    erdp_write_hook_ = std::move(hook);
+  }
+  void ClearErdpWriteHook() { erdp_write_hook_.reset(); }
+  fit::deferred_callback InstallIman0Model(uint32_t* iman0_val, zx_paddr_t expected_tail,
+                                           std::vector<uint32_t>* writes = nullptr,
+                                           fit::function<void(const ERDP&)> on_erdp = {}) {
+    const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+    const zx_off_t iman0_addr = IMAN::Get(regoffset, 0).addr();
+    mmio_region()[iman0_addr].SetReadCallback([iman0_val] { return *iman0_val; });
+    mmio_region()[iman0_addr].SetWriteCallback([iman0_val, writes, regoffset](uint64_t val) {
+      const uint32_t raw = static_cast<uint32_t>(val);
+      if (writes != nullptr) {
+        writes->push_back(raw);
+      }
+      auto written = IMAN::Get(regoffset, 0).FromValue(raw);
+      auto cur = IMAN::Get(regoffset, 0).FromValue(*iman0_val);
+      if (written.IP()) {
+        cur.set_IP(0);
+      }
+      cur.set_IE(written.IE());
+      *iman0_val = cur.reg_value();
+    });
+    SetErdpWriteHook(
+        [iman0_val, expected_tail, regoffset, on_erdp = std::move(on_erdp)](const ERDP& reg) {
+          if (on_erdp) {
+            on_erdp(reg);
+          }
+          // Model xHCI 1.2 §4.17.2: clearing EHB=1 while ERDP < Enqueue sets
+          // IMAN.IP=1.
+          if (reg.EHB() && reg.Pointer() < expected_tail) {
+            *iman0_val = IMAN::Get(regoffset, 0).FromValue(*iman0_val).set_IP(1).reg_value();
+          }
+        });
+    return fit::defer_callback([this, iman0_addr] {
+      ClearErdpWriteHook();
+      mmio_region()[iman0_addr].SetReadCallback([] { return 0u; });
+      mmio_region()[iman0_addr].SetWriteCallback([](uint64_t) {});
+    });
+  }
+
+  zx_paddr_t AdvanceRingToSegment7Offset(size_t seg7_trbs) {
+    auto* erst = ddk_fake::PhysToVirt<ERSTEntry*>(ring_->erst());
+    const zx_paddr_t seg0 =
+        (static_cast<uint64_t>(erst[0].address_high) << 32u) | erst[0].address_low;
+    EXPECT_EQ(erdp_paddr(), seg0);
+    for (size_t seg = 0; seg < 7; ++seg) {
+      const zx_paddr_t seg_phys =
+          (static_cast<uint64_t>(erst[seg].address_high) << 32u) | erst[seg].address_low;
+      InsertHostControllerEvents(256, seg_phys);
+    }
+    const zx_paddr_t seg7_phys =
+        (static_cast<uint64_t>(erst[7].address_high) << 32u) | erst[7].address_low;
+    InsertHostControllerEvents(seg7_trbs, seg7_phys);
+    Interrupt();
+    return seg7_phys;
+  }
   EventRing* event_ring() { return ring_; }
   size_t erdp_write_count() const { return erdp_reg_state_.write_count; }
   const std::vector<ERDP>& erdp_writes() const { return erdp_writes_; }
@@ -602,6 +675,7 @@ class EventRingHarness : public ::testing::Test {
       short_packet_handler_;
   std::optional<fit::function<void(const PORTSC&)>> port_sc_write_hook_;
   std::optional<fit::function<void()>> port_sc_read_hook_;
+  std::optional<fit::function<void(const ERDP&)>> erdp_write_hook_;
   size_t port_sc_write_count_ = 0;
   size_t port_sc_read_count_ = 0;
   std::vector<ERDP> erdp_writes_;
@@ -2206,6 +2280,334 @@ TEST_F(EventRingHarness, UpdatesErdpAtMultipleBatchBoundariesAcrossSegments) {
   EXPECT_EQ(erdp_writes()[before_multi_batch + 2].Pointer(), seg1 + (4 * sizeof(TRB)));
   EXPECT_EQ(erdp_writes()[before_multi_batch + 2].DESI(), 1u);
   EXPECT_TRUE(erdp_writes()[before_multi_batch + 2].EHB());
+}
+
+TEST_F(EventRingHarness, HandleIrqDrainsNewlyProducedTrbsOnCoherentHost) {
+  // Verify coherent hosts re-check CurrentErdp() after UpdateErdpReg() clears
+  // EHB and drains TRBs produced during executor_.run_until_idle().
+  auto restore_coherency = fit::defer(
+      [this] { driver_test().driver()->SetHasCoherentCacheForTesting(/*coherent=*/false); });
+  driver_test().driver()->SetHasCoherentCacheForTesting(/*coherent=*/true);
+  Reset64BitWriteTracking();
+
+  const uint64_t initial_erdp = erdp_paddr();
+  InsertHostControllerEvents(1);
+
+  size_t task_runs = 0;
+  event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    ++task_runs;
+    ConnectDevice();
+    InsertPortStatusChangeEvent();
+    return fpromise::ok();
+  }));
+
+  Interrupt();
+  EXPECT_EQ(task_runs, 1u);
+  EXPECT_TRUE(PortResetPending());
+  ASSERT_EQ(erdp_write_count(), 2u);
+  EXPECT_EQ(erdp_writes()[0].Pointer(), initial_erdp + sizeof(TRB));
+  EXPECT_TRUE(erdp_writes()[0].EHB());
+  EXPECT_EQ(erdp_writes()[1].Pointer(), initial_erdp + (2 * sizeof(TRB)));
+  EXPECT_TRUE(erdp_writes()[1].EHB());
+}
+
+TEST_F(EventRingHarness, HandleIrqClearsEhbOnceOnEmptyRing) {
+  // Verify an empty-ring IRQ clears ERDP.EHB=1 in a single ERDP write via
+  // UpdateErdpReg() and acknowledges IMAN.IP before restoring IMAN.IE=1.
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  const zx_paddr_t initial_erdp = erdp_paddr();
+  uint32_t iman0_val = IMAN::Get(regoffset, 0).FromValue(0).set_IP(1).set_IE(1).reg_value();
+  std::vector<uint32_t> iman0_writes;
+  auto clear_callbacks = InstallIman0Model(&iman0_val, initial_erdp, &iman0_writes);
+  Reset64BitWriteTracking();
+
+  Interrupt();
+  ASSERT_EQ(erdp_write_count(), 1u);
+  EXPECT_EQ(erdp_writes()[0].Pointer(), initial_erdp);
+  EXPECT_TRUE(erdp_writes()[0].EHB());
+  ASSERT_EQ(iman0_writes.size(), 2u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[0]).IP(), 1u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[0]).IE(), 0u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[1]).IP(), 0u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[1]).IE(), 1u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 0u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 1u);
+}
+
+TEST_F(EventRingHarness, HandleIrqClearsImanIpAcrossAvoidYieldPasses) {
+  // Verify each avoid_yield pass clears IMAN.IP (RW1C) with IMAN.IE masked
+  // when clearing ERDP.EHB=1 with unread TRBs re-latches IMAN.IP=1, on both
+  // coherent and non-coherent hosts.
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  auto restore_coherency = fit::defer(
+      [this] { driver_test().driver()->SetHasCoherentCacheForTesting(/*coherent=*/false); });
+
+  for (bool coherent : {false, true}) {
+    SCOPED_TRACE(coherent ? "coherent" : "non-coherent");
+    driver_test().driver()->SetHasCoherentCacheForTesting(coherent);
+    const zx_paddr_t cursor = event_ring()->erdp_phys();
+    const zx_paddr_t expected_tail = cursor + (2 * sizeof(TRB));
+    uint32_t iman0_val = IMAN::Get(regoffset, 0).FromValue(0).set_IP(1).reg_value();
+    std::vector<uint32_t> iman0_writes;
+    auto clear_callbacks = InstallIman0Model(&iman0_val, expected_tail, &iman0_writes);
+
+    InsertHostControllerEvents(1, cursor);
+    event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+      InsertHostControllerEvents(1, cursor + sizeof(TRB));
+      return fpromise::ok();
+    }));
+
+    Interrupt();
+    EXPECT_EQ(event_ring()->erdp_phys(), expected_tail);
+    ASSERT_EQ(iman0_writes.size(), 3u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[0]).IP(), 1u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[0]).IE(), 0u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[1]).IP(), 1u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[1]).IE(), 0u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[2]).IP(), 0u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_writes[2]).IE(), 1u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 0u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 1u);
+  }
+}
+
+TEST_F(EventRingHarness, HandleIrqStopsDrainLoopWhenControllerHaltedOrDisabled) {
+  // Verify HCHalted and !USBCMD.ENABLE stop avoid_yield re-draining while
+  // still restoring IMAN.IE=1 when Running() remains true.
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  auto restore_state = fit::defer([this] {
+    SetControllerHalted(false);
+    SetControllerEnabled(true);
+  });
+
+  enum class StopMode : uint8_t { kHalted, kDisabled };
+  for (StopMode mode : {StopMode::kHalted, StopMode::kDisabled}) {
+    SetControllerHalted(false);
+    SetControllerEnabled(true);
+    Reset64BitWriteTracking();
+
+    const zx_paddr_t cursor = event_ring()->erdp_phys();
+    const zx_paddr_t expected_erdp = cursor + sizeof(TRB);
+    uint32_t iman0_val = IMAN::Get(regoffset, 0).FromValue(0).set_IE(1).reg_value();
+    auto clear_callbacks = InstallIman0Model(&iman0_val, expected_erdp + sizeof(TRB));
+    SCOPED_TRACE(mode == StopMode::kHalted ? "kHalted" : "kDisabled");
+
+    InsertHostControllerEvents(1, cursor);
+    event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+      if (mode == StopMode::kHalted) {
+        SetControllerHalted(true);
+      } else {
+        SetControllerEnabled(false);
+      }
+      InsertHostControllerEvents(1, expected_erdp);
+      return fpromise::ok();
+    }));
+
+    Interrupt();
+    EXPECT_EQ(erdp_write_count(), 1u);
+    EXPECT_EQ(event_ring()->erdp_phys(), expected_erdp);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 1u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 1u);
+
+    // Drain the queued TRB before the next sub-case.
+    SetControllerHalted(false);
+    SetControllerEnabled(true);
+    Interrupt();
+    ASSERT_EQ(erdp_write_count(), 2u);
+    ASSERT_EQ(event_ring()->erdp_phys(), expected_erdp + sizeof(TRB));
+  }
+}
+
+TEST_F(EventRingHarness, HandleIrqKeepsImanIeMaskedWhenNotRunning) {
+  // Verify !Running() (Stop()/Shutdown()) both stops avoid_yield re-draining
+  // and keeps IMAN.IE=0 masked on exit.
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  auto restore_running = fit::defer([this] { driver_test().driver()->SetRunningForTesting(true); });
+
+  const zx_paddr_t cursor = event_ring()->erdp_phys();
+  const zx_paddr_t expected_erdp = cursor + sizeof(TRB);
+  uint32_t iman0_val = IMAN::Get(regoffset, 0).FromValue(0).set_IE(1).reg_value();
+  auto clear_callbacks = InstallIman0Model(&iman0_val, expected_erdp + sizeof(TRB));
+  Reset64BitWriteTracking();
+
+  InsertHostControllerEvents(1, cursor);
+  event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    driver_test().driver()->SetRunningForTesting(false);
+    InsertHostControllerEvents(1, expected_erdp);
+    return fpromise::ok();
+  }));
+
+  Interrupt();
+  EXPECT_EQ(erdp_write_count(), 1u);
+  EXPECT_EQ(event_ring()->erdp_phys(), expected_erdp);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 1u);
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 0u);
+}
+
+TEST_F(EventRingHarness, HandleIrqClearsEhbWhenBatchBoundaryHitsReevaluate) {
+  // Verify UpdateErdpReg() still flushes executor_ and clears ERDP.EHB=1 when
+  // a 128-TRB batch update leaves last_phys == erdp_phys_ on the 129th TRB
+  // hitting AdvanceErdp() -> reevaluate_ = true.
+  const zx_paddr_t seg7_phys = AdvanceRingToSegment7Offset(127);
+
+  ASSERT_OK(EventRingTestPeer::AddSegment(*event_ring()));
+  Reset64BitWriteTracking();
+  const zx_paddr_t seg7_cursor = seg7_phys + (127 * sizeof(TRB));
+  const zx_paddr_t trb255_phys = seg7_phys + (255 * sizeof(TRB));
+  InsertHostControllerEvents(129, seg7_cursor);
+
+  bool post_batch_task_ran = false;
+  bool post_batch_task_ran_before_second_write = false;
+  auto clear_hook = fit::defer([this] { ClearErdpWriteHook(); });
+  SetErdpWriteHook([&](const ERDP& reg) {
+    if (!reg.EHB()) {
+      // Schedule work after write 1's run_until_idle(); only the reevaluate_
+      // UpdateErdpReg() flush can run this before write 2 clears EHB.
+      event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+        post_batch_task_ran = true;
+        return fpromise::ok();
+      }));
+    } else {
+      post_batch_task_ran_before_second_write = post_batch_task_ran;
+    }
+  });
+
+  Interrupt();
+  EXPECT_TRUE(EventRingTestPeer::Reevaluate(*event_ring()));
+  EXPECT_TRUE(post_batch_task_ran_before_second_write);
+  ASSERT_EQ(erdp_write_count(), 2u);
+  EXPECT_EQ(erdp_writes()[0].Pointer(), trb255_phys);
+  EXPECT_FALSE(erdp_writes()[0].EHB());
+  EXPECT_EQ(erdp_writes()[1].Pointer(), trb255_phys);
+  EXPECT_TRUE(erdp_writes()[1].EHB());
+}
+
+TEST_F(EventRingHarness, HandleIrqClearsEhbWhenAvoidYieldHitsReevaluate) {
+  // Verify UpdateErdpReg() flushes executor_ and clears ERDP.EHB=1 on pass >= 2
+  // when avoid_yield drains a single TRB that sets reevaluate_ = true without
+  // advancing erdp_phys_ beyond the prior pass's last_phys.
+  const zx_paddr_t seg7_phys = AdvanceRingToSegment7Offset(254);
+
+  ASSERT_OK(EventRingTestPeer::AddSegment(*event_ring()));
+  Reset64BitWriteTracking();
+  const zx_paddr_t trb254_phys = seg7_phys + (254 * sizeof(TRB));
+  const zx_paddr_t trb255_phys = seg7_phys + (255 * sizeof(TRB));
+  InsertHostControllerEvents(1, trb254_phys);
+
+  bool pass1_task_ran = false;
+  bool pass1_task_ran_before_second_write = false;
+  auto clear_hook = fit::defer([this] { ClearErdpWriteHook(); });
+  SetErdpWriteHook([&](const ERDP&) {
+    if (erdp_write_count() == 1u) {
+      // Produce trb255 and queue work after pass 0's run_until_idle(); pass 1
+      // must flush executor_ before writing EHB=1 despite equal ERDP.
+      InsertHostControllerEvents(1, trb255_phys);
+      event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+        pass1_task_ran = true;
+        return fpromise::ok();
+      }));
+    } else if (erdp_write_count() == 2u) {
+      pass1_task_ran_before_second_write = pass1_task_ran;
+    }
+  });
+
+  Interrupt();
+  EXPECT_TRUE(EventRingTestPeer::Reevaluate(*event_ring()));
+  EXPECT_TRUE(pass1_task_ran_before_second_write);
+  ASSERT_EQ(erdp_write_count(), 2u);
+  EXPECT_EQ(erdp_writes()[0].Pointer(), trb255_phys);
+  EXPECT_TRUE(erdp_writes()[0].EHB());
+  EXPECT_EQ(erdp_writes()[1].Pointer(), trb255_phys);
+  EXPECT_TRUE(erdp_writes()[1].EHB());
+}
+
+TEST_F(EventRingHarness, HandleIrqUpdatesAvoidYieldLoopsInspectProperty) {
+  // Verify "Avoid yield loops" starts at 0, stays 0 on a single-pass IRQ, and
+  // increments once when avoid_yield runs a second pass. Use interrupter 1 so
+  // EventRing::Init() leaves ring_'s interrupter 0 MMIO tracking intact.
+  inspect::Inspector inspector;
+  inspect::Node node = inspector.GetRoot().CreateChild("interrupter");
+  EventRing ring;
+  fdf::MmioBuffer* buffer = mmio_buffer();
+  const auto regoffset = RuntimeRegisterOffset::Get().ReadFrom(buffer);
+  ASSERT_OK(ring.Init(
+      zx_system_get_page_size(), kFakeBti, buffer, false, kErstMax,
+      ERSTSZ::Get(regoffset, 1).ReadFrom(buffer), ERDP::Get(regoffset, 1).ReadFrom(buffer),
+      IMAN::Get(regoffset, 1).ReadFrom(buffer), CapLength::Get().ReadFrom(buffer).Length(),
+      HCSPARAMS1::Get().ReadFrom(buffer), nullptr, DoorbellOffset::Get().ReadFrom(buffer),
+      driver_test().driver(), HCCPARAMS1::Get().ReadFrom(buffer), dcbaa(), 1, &node));
+  ASSERT_OK(ring.AddSegmentIfNoneLock());
+
+  auto expect_avoid_yield_loops = [&](uint64_t expected) {
+    auto res = inspect::ReadFromVmo(inspector.DuplicateVmo());
+    ASSERT_TRUE(res.is_ok());
+    const auto* interrupter = res.value().GetByPath({"interrupter"});
+    ASSERT_NE(interrupter, nullptr);
+    const auto* prop =
+        interrupter->node().get_property<inspect::UintPropertyValue>("Avoid yield loops");
+    ASSERT_NE(prop, nullptr);
+    EXPECT_EQ(prop->value(), expected);
+  };
+
+  expect_avoid_yield_loops(0u);
+  EXPECT_OK(ring.HandleIRQ());
+  expect_avoid_yield_loops(0u);
+
+  const zx_paddr_t cursor = ring.erdp_phys();
+  InsertHostControllerEvents(1, cursor);
+  ring.ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    InsertHostControllerEvents(1, cursor + sizeof(TRB));
+    return fpromise::ok();
+  }));
+  EXPECT_OK(ring.HandleIRQ());
+  expect_avoid_yield_loops(1u);
+}
+
+TEST_F(EventRingHarness, HandleIrqCapsAvoidYieldPassesAtMaxAndYieldsWithImanIp) {
+  // Verify HandleIRQ() caps extra avoid_yield passes at kMaxAvoidYieldLoops,
+  // exits with IMAN.IP=1 / IMAN.IE=1 without starving other dispatcher tasks,
+  // and drains remaining Event TRBs on the next Interrupt() for both hosts.
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  constexpr size_t kMaxExtraPasses = EventRingTestPeer::kMaxAvoidYieldLoops;
+  static_assert(kMaxExtraPasses > 0u);
+  constexpr size_t kTotalWaves = kMaxExtraPasses + 2;
+  auto restore_coherency = fit::defer(
+      [this] { driver_test().driver()->SetHasCoherentCacheForTesting(/*coherent=*/false); });
+
+  for (bool coherent : {false, true}) {
+    SCOPED_TRACE(coherent ? "coherent" : "non-coherent");
+    driver_test().driver()->SetHasCoherentCacheForTesting(coherent);
+    const zx_paddr_t initial_erdp = event_ring()->erdp_phys();
+    const zx_paddr_t expected_tail = initial_erdp + (kTotalWaves * sizeof(TRB));
+    uint32_t iman0_val = IMAN::Get(regoffset, 0).FromValue(0).set_IP(1).reg_value();
+    size_t waves_inserted = 0;
+
+    auto clear_callbacks =
+        InstallIman0Model(&iman0_val, expected_tail, nullptr, [&](const ERDP& reg) {
+          if (reg.EHB() && waves_inserted < kTotalWaves) {
+            InsertHostControllerEvents(1, initial_erdp + (waves_inserted * sizeof(TRB)));
+            ++waves_inserted;
+          }
+        });
+
+    InsertHostControllerEvents(1, initial_erdp);
+    waves_inserted = 1;
+    Reset64BitWriteTracking();
+
+    Interrupt();
+    ASSERT_EQ(erdp_write_count(), kMaxExtraPasses + 1);
+    EXPECT_EQ(erdp_writes().back().Pointer(), initial_erdp + ((kMaxExtraPasses + 1) * sizeof(TRB)));
+    EXPECT_TRUE(erdp_writes().back().EHB());
+    EXPECT_EQ(event_ring()->erdp_phys(), initial_erdp + ((kMaxExtraPasses + 1) * sizeof(TRB)));
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 1u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 1u);
+
+    Interrupt();
+    ASSERT_EQ(erdp_write_count(), kTotalWaves);
+    EXPECT_EQ(event_ring()->erdp_phys(), expected_tail);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 0u);
+    EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 1u);
+  }
 }
 
 }  // namespace

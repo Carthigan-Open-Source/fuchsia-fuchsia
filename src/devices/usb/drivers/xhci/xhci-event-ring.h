@@ -84,6 +84,7 @@ struct PortStatusChangeState : public fbl::RefCounted<PortStatusChangeState> {
 // Keeps track of events received from the XHCI controller
 class UsbXhci;
 class CommandRing;
+class EventRingTestPeer;
 class EventRing {
  public:
   // Adds a segment to the event ring.
@@ -115,6 +116,12 @@ class EventRing {
   void ClearPendingPortStatusChanges();
 
  private:
+  friend class EventRingTestPeer;
+
+  // Bound inline follow-on drain passes per HandleIRQ() call so sustained TRB
+  // bursts cannot starve other realtime interrupter dispatcher tasks.
+  static constexpr size_t kMaxAvoidYieldLoops = 8;
+
   void SchedulePortStatusChange(uint8_t port_id, bool preempt = false);
   fpromise::promise<void, zx_status_t> HandlePortStatusChangeEvent(uint8_t port_id);
   fpromise::promise<void, zx_status_t> WaitForPortStatusChange(uint8_t port_id);
@@ -227,6 +234,7 @@ class EventRing {
   // observed value in order to properly update the published value.
   inspect::UintProperty total_event_trbs_;
   inspect::UintProperty max_single_irq_event_trbs_;
+  inspect::UintProperty avoid_yield_loops_;
   uint64_t max_single_irq_event_trbs_value_{0};
   inspect::Node events_;
   std::optional<inspect::UintProperty> port_status_change_event_;
