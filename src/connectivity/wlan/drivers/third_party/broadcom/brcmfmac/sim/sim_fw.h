@@ -18,6 +18,7 @@
 #define SRC_CONNECTIVITY_WLAN_DRIVERS_THIRD_PARTY_BROADCOM_BRCMFMAC_SIM_SIM_FW_H_
 
 #include <fidl/fuchsia.wlan.ieee80211/cpp/fidl.h>
+#include <lib/stdcompat/span.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <zircon/types.h>
@@ -404,6 +405,11 @@ class SimFirmware {
   std::optional<drivers::components::Frame> GetRxFrame();
   void SetHighWmeRxErrorRate() { wme_high_rx_fail_ = true; }
   void ClearHighWmeRxErrorRate() { wme_high_rx_fail_ = false; }
+  // Sets the raw payload returned by the "counters" iovar. When unset, a zeroed version 11 struct
+  // is returned.
+  void SetFwCounters(cpp20::span<const uint8_t> counters) {
+    fw_counters_.assign(counters.begin(), counters.end());
+  }
 
   zx_status_t SetupIovarTable();
   zx_status_t SetupInternalVmo();
@@ -448,6 +454,7 @@ class SimFirmware {
   zx_status_t IovarWsecKeyGet(SimIovarGetReq* req);
   zx_status_t IovarWstatsCountersGet(SimIovarGetReq* req);
   zx_status_t IovarWmeCounterGet(SimIovarGetReq* req);
+  zx_status_t IovarCountersGet(SimIovarGetReq* req);
   zx_status_t IovarBwCapGet(SimIovarGetReq* req);
   zx_status_t IovarChanspecsGet(SimIovarGetReq* req);
 
@@ -738,6 +745,8 @@ class SimFirmware {
   uint64_t wme_rx_be_bad_cnt_ = 0;           // Count of bad WME BE rx packets.
   bool wme_high_rx_fail_ =
       false;  // When set to true, sim-fw returns high rx fail count in wme counters.
+  // Raw payload returned by the "counters" iovar; empty means a zeroed version 11 struct.
+  std::vector<uint8_t> fw_counters_;
 
   // This vmo and tx frame storage are used only internally
   // Note that this VMO id should not conflict with the ones used by SimDataPath

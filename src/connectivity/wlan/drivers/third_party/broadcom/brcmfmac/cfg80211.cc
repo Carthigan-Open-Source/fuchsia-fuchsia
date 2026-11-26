@@ -58,6 +58,7 @@
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/defs.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/device.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/feature.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fw_counters.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fweh.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fwil.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fwil_types.h"
@@ -2637,22 +2638,30 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
       // into inspect again).
       ndev->stats.low_data_rate_count = 0;
     }
-    // The version # in the counters struct returned by FW is set to 10 currently but its
-    // corresponding struct definition is not available. It appears each new version is a superset
-    // of the previous one. So tell FW the size of the struct is that of wl_cnt_ver_11_t which is >=
-    // "wl_cnt_ver_10_t".
+    // Versions 6, 10 and 11 of the counters struct are handled by brcmf_parse_fw_counters(). Ask
+    // for the largest of them so a newer firmware can fill in everything it has.
     err = brcmf_fil_iovar_data_get(ifp, "counters", cnt_buf, sizeof(wl_cnt_ver_11_t), &fw_err);
     if (err != ZX_OK) {
       BRCMF_WARN("Unable to get fw counters err: %s fw_err %d", zx_status_get_string(err), fw_err);
+    } else if (auto parsed = brcmf_parse_fw_counters(cpp20::span<const uint8_t>(cnt_buf));
+               !parsed.has_value()) {
+      if (!ndev->stats.fw_counters_version_logged) {
+        uint16_t version = 0;
+        uint16_t length = 0;
+        memcpy(&version, cnt_buf, sizeof(version));
+        memcpy(&length, cnt_buf + sizeof(version), sizeof(length));
+        BRCMF_WARN("Unsupported fw counters version %u length %u", version, length);
+        ndev->stats.fw_counters_version_logged = true;
+      }
     } else {
-      wl_cnt_ver_6_t* counters = reinterpret_cast<wl_cnt_ver_6_t*>(cnt_buf);
+      const wl_cnt_ver_6_t* counters = parsed->common;
 
       BRCMF_INFO(
-          "FW Err Counts: Tx: retrans: %u err %u serr %u nobuf %u runt %u uflo %u "
+          "FW Err Counts (ver %u len %u): Tx: retrans: %u err %u serr %u nobuf %u runt %u uflo %u "
           "phyerr %u fail %u noassoc %u noack %u",
-          counters->txretrans, counters->txerror, counters->txserr, counters->txnobuf,
-          counters->txrunt, counters->txuflo, counters->txphyerr, counters->txfail,
-          counters->txnoassoc, counters->txnoack);
+          parsed->version, parsed->length, counters->txretrans, counters->txerror, counters->txserr,
+          counters->txnobuf, counters->txrunt, counters->txuflo, counters->txphyerr,
+          counters->txfail, counters->txnoassoc, counters->txnoack);
       BRCMF_INFO(
           "FW Err Counts: Rx: err %u oflo %u nobuf %u runt %u fragerr %u badplcp %u "
           "crsglitch %u badfcs %u giant %u noscb %u badsrcmac %u",
@@ -2665,6 +2674,12 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
           counters->rxundec, counters->tkipmicfaill, counters->tkipcntrmsr, counters->tkipreplay,
           counters->ccmpfmterr, counters->ccmpreplay, counters->ccmpundec, counters->fourwayfail,
           counters->tkipicverr);
+      BRCMF_INFO(
+          "FW Rx Frame Counts: rxdup %u rxmulti %u rxdfrmmcast %u rxmfrmmcast %u rxdfrmocast %u "
+          "ccmpreplay_mcst %u rxundec_mcst %u",
+          counters->rxdup, counters->rxmulti, counters->rxdfrmmcast, counters->rxmfrmmcast,
+          counters->rxdfrmocast, parsed->ccmpreplay_mcst.value_or(0),
+          parsed->rxundec_mcst.value_or(0));
     }
   }
   ndev->client_stats_log_count++;
@@ -5376,6 +5391,13 @@ void brcmf_if_query_telemetry_support(net_device* ndev,
   inspect_counter_configs.push_back(CounterConfigs::SDIO_RX_PACKETS_READ.toFidl(arena));
   inspect_counter_configs.push_back(CounterConfigs::SDIO_TX_PACKETS_WRITE.toFidl(arena));
   inspect_counter_configs.push_back(CounterConfigs::BT_COEX_WLAN_PREEMPT_COUNT.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_DUP.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_MCAST.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_DATA_MCAST.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_MGMT_MCAST.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_DATA_OCAST.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_CCMP_REPLAY.toFidl(arena));
+  inspect_counter_configs.push_back(CounterConfigs::FW_RX_CCMP_REPLAY_MCAST.toFidl(arena));
 
   std::vector<fuchsia_wlan_stats::wire::InspectGaugeConfig> inspect_gauge_configs;
   inspect_gauge_configs.push_back(GaugeConfigs::SDIO_TX_SEQ.toFidl(arena));
@@ -5722,15 +5744,28 @@ zx_status_t brcmf_if_get_iface_stats(net_device* ndev,
   }
 
   uint8_t cnt_buf[BRCMF_DCMD_MAXLEN] = {0};
-  // The version # in the counters struct returned by FW is set to 10 currently but its
-  // corresponding struct definition is not available. It appears each new version is a superset
-  // of the previous one. So tell FW the size of the struct is that of wl_cnt_ver_11_t which is >=
-  // "wl_cnt_ver_10_t".
+  // Versions 6, 10 and 11 of the counters struct are handled by brcmf_parse_fw_counters(). Ask
+  // for the largest of them so a newer firmware can fill in everything it has.
   status = brcmf_fil_iovar_data_get(ifp, "counters", cnt_buf, sizeof(wl_cnt_ver_11_t), &fw_err);
   if (status != ZX_OK) {
     BRCMF_WARN("Unable to get fw counters err: %s fw_err %d", zx_status_get_string(status), fw_err);
+  } else if (auto parsed = brcmf_parse_fw_counters(cpp20::span<const uint8_t>(cnt_buf));
+             !parsed.has_value()) {
+    if (!ndev->stats.fw_counters_version_logged) {
+      uint16_t version = 0;
+      uint16_t length = 0;
+      memcpy(&version, cnt_buf, sizeof(version));
+      memcpy(&length, cnt_buf + sizeof(version), sizeof(length));
+      BRCMF_WARN("Unsupported fw counters version %u length %u, skipping fw counters", version,
+                 length);
+      ndev->stats.fw_counters_version_logged = true;
+    }
   } else {
-    wl_cnt_ver_6_t* counters = reinterpret_cast<wl_cnt_ver_6_t*>(cnt_buf);
+    const wl_cnt_ver_6_t* counters = parsed->common;
+    if (!ndev->stats.fw_counters_version_logged) {
+      BRCMF_INFO("FW counters version %u length %u", parsed->version, parsed->length);
+      ndev->stats.fw_counters_version_logged = true;
+    }
     connection_counters.push_back(CounterConfigs::FW_TX_RETRANSMITS.unnamed(counters->txretrans));
     connection_counters.push_back(CounterConfigs::FW_TX_DATA_ERRORS.unnamed(counters->txerror));
     connection_counters.push_back(CounterConfigs::FW_TX_STATUS_ERRORS.unnamed(counters->txserr));
@@ -5755,6 +5790,16 @@ zx_status_t brcmf_if_get_iface_stats(net_device* ndev,
     connection_counters.push_back(CounterConfigs::FW_RX_BAD_SRC_MAC.unnamed(counters->rxbadsrcmac));
     connection_counters.push_back(
         CounterConfigs::FW_RX_DECRYPT_FAILURES.unnamed(counters->rxundec));
+    connection_counters.push_back(CounterConfigs::FW_RX_DUP.unnamed(counters->rxdup));
+    connection_counters.push_back(CounterConfigs::FW_RX_MCAST.unnamed(counters->rxmulti));
+    connection_counters.push_back(CounterConfigs::FW_RX_DATA_MCAST.unnamed(counters->rxdfrmmcast));
+    connection_counters.push_back(CounterConfigs::FW_RX_MGMT_MCAST.unnamed(counters->rxmfrmmcast));
+    connection_counters.push_back(CounterConfigs::FW_RX_DATA_OCAST.unnamed(counters->rxdfrmocast));
+    connection_counters.push_back(CounterConfigs::FW_RX_CCMP_REPLAY.unnamed(counters->ccmpreplay));
+    if (parsed->ccmpreplay_mcst.has_value()) {
+      connection_counters.push_back(
+          CounterConfigs::FW_RX_CCMP_REPLAY_MCAST.unnamed(parsed->ccmpreplay_mcst.value()));
+    }
   }
 
   connection_stats_builder.driver_specific_counters(fidl::VectorView(arena, connection_counters));

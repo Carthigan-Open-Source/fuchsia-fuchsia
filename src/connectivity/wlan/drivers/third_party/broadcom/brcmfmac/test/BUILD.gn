@@ -137,6 +137,16 @@ cc_test_executable("device_inspect_test") {
   ]
 }
 
+cc_test_executable("fw_counters_test") {
+  output_name = "fw_counters_test"
+  testonly = true
+  sources = [ "fw_counters_test.cc" ]
+  deps = [
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+}
+
 cc_test_executable("intrusive_list_test") {
   output_name = "intrusive_list_test"
   testonly = true
@@ -192,6 +202,7 @@ _tests = [
   "brcmu_utils_test",
   "channel_conversion_test",
   "cfg80211_test",
+  "fw_counters_test",
   "intrusive_list_test",
   "task_queue_test",
   "timer_test",

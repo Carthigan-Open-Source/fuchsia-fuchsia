@@ -40,6 +40,7 @@
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/common.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/core.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/debug.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fw_counters.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fweh.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fwil.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fwil_types.h"
@@ -214,6 +215,7 @@ zx_status_t SimFirmware::SetupIovarTable() {
       {"buf_key_b4_m4", sizeof(uint32_t), &SimFirmware::IovarSet, &SimFirmware::IovarGet,
        std::nullopt, &buf_key_b4_m4_},
       {"wme_counters", sizeof(wl_wme_cnt_t), nullptr, &SimFirmware::IovarWmeCounterGet},
+      {"counters", std::nullopt, nullptr, &SimFirmware::IovarCountersGet},
       {"ldpc_cap", sizeof(uint32_t), &SimFirmware::IovarSet, &SimFirmware::IovarGet, std::nullopt,
        &capability_iovars_.ldpc_cap},
       {"stbc_rx", sizeof(uint32_t), &SimFirmware::IovarSet, &SimFirmware::IovarGet, std::nullopt,
@@ -3089,6 +3091,19 @@ zx_status_t SimFirmware::IovarWmeCounterGet(SimIovarGetReq* req) {
   wme_cnt->version = version;
   wme_cnt->length = length;
 
+  return ZX_OK;
+}
+
+zx_status_t SimFirmware::IovarCountersGet(SimIovarGetReq* req) {
+  memset(req->value, 0, req->value_len);
+  if (fw_counters_.empty()) {
+    wl_cnt_ver_11_t counters = {};
+    counters.version = WL_CNT_VERSION_11;
+    counters.length = sizeof(counters);
+    memcpy(req->value, &counters, std::min(sizeof(counters), req->value_len));
+    return ZX_OK;
+  }
+  memcpy(req->value, fw_counters_.data(), std::min(fw_counters_.size(), req->value_len));
   return ZX_OK;
 }
 

@@ -330,6 +330,9 @@ struct net_device {
     // data rate goes higher and also when the client disconnects).
     int low_data_rate_count;
 
+    // Whether the firmware counters struct version has been logged for this connection.
+    bool fw_counters_version_logged;
+
     // rssi histogram, index = -(rssi), For ex, -128 => 128....-1 => 1
     std::array<uint64_t, RSSI_HISTOGRAM_LEN> rssi_buckets;
     brcmf_pktcnt_le fw_pktcnt;

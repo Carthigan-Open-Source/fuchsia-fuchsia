@@ -18,11 +18,14 @@
 #include "src/connectivity/wlan/drivers/testing/lib/sim-fake-ap/sim-fake-ap.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/cfg80211.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/common.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fw_counters.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fweh.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fwil.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim/sim.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim/test/sim_test.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/stats.h"
 #include "src/devices/lib/broadcom/commands.h"
+#include "third_party/bcmdhd/crossdriver/wlioctl.h"
 
 using ::wlan::common::MacAddr;
 
@@ -736,6 +739,22 @@ TEST_F(ConnectTest, GetIfaceStatsTest_Connected) {
                         fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, 0);
   ap.EnableBeacon(zx::msec(100));
 
+  // The sim firmware reports counters version 11, so fill in the version 11 layout.
+  wl_cnt_ver_11_t injected_counters = {};
+  injected_counters.version = WL_CNT_VERSION_11;
+  injected_counters.length = sizeof(injected_counters);
+  injected_counters.rxdup = 11;
+  injected_counters.rxmulti = 22;
+  injected_counters.rxdfrmmcast = 33;
+  injected_counters.rxmfrmmcast = 44;
+  injected_counters.rxdfrmocast = 55;
+  injected_counters.ccmpreplay = 66;
+  injected_counters.ccmpreplay_mcst = 77;
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    device->GetSim()->sim_fw->SetFwCounters(cpp20::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(&injected_counters), sizeof(injected_counters)));
+  });
+
   context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
   fuchsia_wlan_stats::wire::IfaceStats stats = {};
 
@@ -764,6 +783,94 @@ TEST_F(ConnectTest, GetIfaceStatsTest_Connected) {
   EXPECT_EQ(connection_stats.tx_total(), fw_tx_good + fw_tx_bad);
   ASSERT_TRUE(connection_stats.has_tx_drop());
   EXPECT_EQ(connection_stats.tx_drop(), fw_tx_bad);
+
+  ASSERT_TRUE(connection_stats.has_driver_specific_counters());
+  std::map<uint16_t, uint64_t> driver_counters;
+  for (const auto& counter : connection_stats.driver_specific_counters()) {
+    driver_counters[counter.id] = counter.count;
+  }
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_DUP.id()], 11U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_MCAST.id()], 22U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_DATA_MCAST.id()], 33U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_MGMT_MCAST.id()], 44U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_DATA_OCAST.id()], 55U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_CCMP_REPLAY.id()], 66U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_CCMP_REPLAY_MCAST.id()], 77U);
+}
+
+// Counters version 6 places the multicast security counters at different offsets than versions 10
+// and 11; make sure they are read from the right place.
+TEST_F(ConnectTest, GetIfaceStatsTest_ConnectedCountersVersion6) {
+  Init();
+
+  simulation::FakeAp ap(env_.get(), kDefaultBssid, kDefaultSsid, kDefaultChannel,
+                        fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, 0);
+  ap.EnableBeacon(zx::msec(100));
+
+  wl_cnt_ver_6_t injected_counters = {};
+  injected_counters.version = WL_CNT_VERSION_6;
+  injected_counters.length = sizeof(injected_counters);
+  injected_counters.rxdup = 11;
+  injected_counters.ccmpreplay = 66;
+  injected_counters.ccmpreplay_mcst = 77;
+  // This sits at the version 11 offset of ccmpreplay_mcst; it must not be picked up.
+  static_assert(offsetof(wl_cnt_ver_6_t, pktengrxdmcast) ==
+                offsetof(wl_cnt_ver_11_t, ccmpreplay_mcst));
+  injected_counters.pktengrxdmcast = 99;
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    device->GetSim()->sim_fw->SetFwCounters(cpp20::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(&injected_counters), sizeof(injected_counters)));
+  });
+
+  context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
+  fuchsia_wlan_stats::wire::IfaceStats stats = {};
+  env_->ScheduleNotification(std::bind(&ConnectTest::StartConnect, this), zx::msec(10));
+  env_->ScheduleNotification(std::bind(&ConnectTest::GetIfaceStats, this, &stats), zx::msec(30));
+  env_->Run(kTestDuration);
+
+  ASSERT_TRUE(stats.has_connection_stats());
+  auto connection_stats = stats.connection_stats();
+  ASSERT_TRUE(connection_stats.has_driver_specific_counters());
+  std::map<uint16_t, uint64_t> driver_counters;
+  for (const auto& counter : connection_stats.driver_specific_counters()) {
+    driver_counters[counter.id] = counter.count;
+  }
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_DUP.id()], 11U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_CCMP_REPLAY.id()], 66U);
+  EXPECT_EQ(driver_counters[CounterConfigs::FW_RX_CCMP_REPLAY_MCAST.id()], 77U);
+}
+
+// An unrecognized counters version (for example the XTLV encoding) must not be interpreted as a
+// fixed layout; the firmware counters are skipped entirely.
+TEST_F(ConnectTest, GetIfaceStatsTest_ConnectedCountersUnsupportedVersion) {
+  Init();
+
+  simulation::FakeAp ap(env_.get(), kDefaultBssid, kDefaultSsid, kDefaultChannel,
+                        fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, 0);
+  ap.EnableBeacon(zx::msec(100));
+
+  wl_cnt_ver_11_t injected_counters = {};
+  injected_counters.version = WL_CNT_VERSION_XTLV;
+  injected_counters.length = sizeof(injected_counters);
+  injected_counters.rxdup = 11;
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    device->GetSim()->sim_fw->SetFwCounters(cpp20::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(&injected_counters), sizeof(injected_counters)));
+  });
+
+  context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
+  fuchsia_wlan_stats::wire::IfaceStats stats = {};
+  env_->ScheduleNotification(std::bind(&ConnectTest::StartConnect, this), zx::msec(10));
+  env_->ScheduleNotification(std::bind(&ConnectTest::GetIfaceStats, this, &stats), zx::msec(30));
+  env_->Run(kTestDuration);
+
+  ASSERT_TRUE(stats.has_connection_stats());
+  auto connection_stats = stats.connection_stats();
+  ASSERT_TRUE(connection_stats.has_driver_specific_counters());
+  for (const auto& counter : connection_stats.driver_specific_counters()) {
+    EXPECT_NE(counter.id, CounterConfigs::FW_RX_DUP.id());
+    EXPECT_NE(counter.id, CounterConfigs::FW_RX_CCMP_REPLAY_MCAST.id());
+  }
 }
 
 // Test that on a new connection, the connection ID returned by GetIfaceStats is updated.

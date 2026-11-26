@@ -19,6 +19,7 @@
 class CounterConfig {
  public:
   constexpr CounterConfig(uint16_t id, const char* name) : id_(id), name_(name) {}
+  constexpr uint16_t id() const { return id_; }
   fuchsia_wlan_stats::wire::InspectCounterConfig toFidl(fidl::AnyArena& arena) const {
     return fuchsia_wlan_stats::wire::InspectCounterConfig::Builder(arena)
         .counter_id(id_)
@@ -100,6 +101,13 @@ struct CounterConfigs {
   static constexpr CounterConfig SDIO_TX_QUEUE_FULL_COUNT{61, "sdio_tx_queue_full_count"};
   static constexpr CounterConfig SDIO_TX_ENQUEUE_COUNT{62, "sdio_tx_enqueue_count"};
   static constexpr CounterConfig BT_COEX_WLAN_PREEMPT_COUNT{63, "bt_coex_wlan_preempt_count"};
+  static constexpr CounterConfig FW_RX_DUP{64, "fw_rx_dup"};
+  static constexpr CounterConfig FW_RX_MCAST{65, "fw_rx_mcast"};
+  static constexpr CounterConfig FW_RX_DATA_MCAST{66, "fw_rx_data_mcast"};
+  static constexpr CounterConfig FW_RX_MGMT_MCAST{67, "fw_rx_mgmt_mcast"};
+  static constexpr CounterConfig FW_RX_DATA_OCAST{68, "fw_rx_data_ocast"};
+  static constexpr CounterConfig FW_RX_CCMP_REPLAY{69, "fw_rx_ccmp_replay"};
+  static constexpr CounterConfig FW_RX_CCMP_REPLAY_MCAST{70, "fw_rx_ccmp_replay_mcast"};
 };
 
 template <size_t N>
