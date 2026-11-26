@@ -37,6 +37,10 @@ namespace usb_bus {
 class UsbWaiterInterface : public fbl::RefCounted<UsbWaiterInterface> {
  public:
   virtual zx_status_t Wait(sync_completion_t* completion, zx_duration_t duration) = 0;
+  // Waits for callback-thread work; overridden only by test fakes for deterministic stopping.
+  virtual zx_status_t WaitForCallback(sync_completion_t* completion, zx_duration_t duration) {
+    return sync_completion_wait(completion, duration);
+  }
   virtual ~UsbWaiterInterface() = default;
 };
 
@@ -126,7 +130,7 @@ class UsbDevice : public UsbDeviceType,
   zx_status_t UsbSetConfiguration(uint8_t configuration);
   zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
                                 const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable);
-  zx_status_t UsbResetEndpoint(uint8_t ep_address);
+  zx_status_t UsbResetEndpoint(uint8_t ep_address) __TA_EXCLUDES(ep0_reset_lock_);
   zx_status_t UsbResetDevice();
   size_t UsbGetMaxTransferSize(uint8_t ep_address);
   uint32_t UsbGetDeviceId();
@@ -139,7 +143,7 @@ class UsbDevice : public UsbDeviceType,
   zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
                                      uint8_t* out_string_buffer, size_t string_size,
                                      size_t* out_string_actual);
-  zx_status_t UsbCancelAll(uint8_t ep_address);
+  zx_status_t UsbCancelAll(uint8_t ep_address) __TA_EXCLUDES(ep0_reset_lock_);
   uint64_t UsbGetCurrentFrame();
   size_t UsbGetRequestSize();
 
@@ -247,7 +251,8 @@ class UsbDevice : public UsbDeviceType,
     fbl::Mutex lock;
   };
 
-  int CallbackThread();
+  void CompleteCallbackRequest(UnownedRequest req) __TA_EXCLUDES(callback_lock_, ep0_reset_lock_);
+  int CallbackThread() __TA_EXCLUDES(ep0_reset_lock_);
   void StartCallbackThread();
   void StopCallbackThread();
 
@@ -262,9 +267,16 @@ class UsbDevice : public UsbDeviceType,
   void RequestComplete(usb_request_t* req);
   void QueueCallback(usb_request_t* req);
   static void ControlComplete(void* ctx, usb_request_t* req);
+  // Issues a synchronous control transfer on endpoint 0. On `ZX_ERR_IO_REFUSED` or
+  // `ZX_ERR_IO_INVALID`, resets EP0 via `UsbResetEndpoint(0)`: `ZX_OK`, `ZX_ERR_INVALID_ARGS`
+  // (not stalled), and `ZX_ERR_NOT_SUPPORTED` preserve the transfer status, while
+  // `ZX_ERR_IO_NOT_PRESENT` and other reset errors overwrite it so STALL-probing callers (e.g.
+  // `UsbDevice::Init()`, `usb-mass-storage` `GetMaxLun`, and `UsbGetStringDescriptor()`) observe
+  // unrecovered EP0 resets rather than treating them as a device STALL.
   zx_status_t Control(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                       zx_duration_t timeout, const void* write_buffer, size_t write_size,
-                      void* out_read_buffer, size_t read_size, size_t* out_read_actual);
+                      void* out_read_buffer, size_t read_size, size_t* out_read_actual)
+      __TA_EXCLUDES(ep0_reset_lock_);
   const usb_configuration_descriptor_t* GetConfigDesc(uint8_t config);
 
   // ID assigned by host controller driver.
@@ -291,6 +303,10 @@ class UsbDevice : public UsbDeviceType,
   bool resetting_ __TA_GUARDED(state_lock_) = false;
   // mutex that protects the resetting state member
   fbl::Mutex state_lock_;
+  // Serializes `usb-bus` EP0 resets (`UsbResetEndpoint(0)`). Assumes `hci_.ResetEndpoint(0)`
+  // does not synchronously re-enter `UsbResetEndpoint(0)`, `Control()`, or `state_lock_`;
+  // holding across `CallbackThread()` reset completions can briefly delay other completions.
+  fbl::Mutex ep0_reset_lock_ __TA_ACQUIRED_AFTER(state_lock_);
 
   Endpoint eps_[USB_MAX_EPS];
 

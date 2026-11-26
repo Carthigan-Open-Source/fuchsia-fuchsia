@@ -11,8 +11,11 @@
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/zx/clock.h>
+#include <lib/zx/thread.h>
 #include <lib/zx/time.h>
 
+#include <string_view>
 #include <thread>
 
 #include <fbl/ref_counted.h>
@@ -64,6 +67,7 @@ class DeviceTest : public zxtest::Test {
   void TearDown() override {
     hci_->ClearHooks();
     timer_->set_timeout_handler(nullptr);
+    timer_->set_callback_wait_handler(nullptr);
     auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
                                            [&] { device_->DdkAsyncRemove(); });
     EXPECT_OK(result);
@@ -2014,6 +2018,736 @@ TEST(TestFakes, FakeHciClearHooksRestoresDefaultBehavior) {
     EXPECT_TRUE(res->is_ok());
   }
   EXPECT_EQ(hook_calls.load(), 4u);
+}
+
+constexpr zx::duration kTestTimeout = zx::sec(10);
+
+// Polls until `thread` enters `ZX_THREAD_STATE_BLOCKED_FUTEX` (waiting on `ep0_reset_lock_`, which
+// has no internal hook seam; mutual exclusion itself is asserted via `reset0_calls` and
+// `max_concurrent_ep0_ops`), or fails immediately if `unexpected_progress` fires.
+void WaitForThreadBlocked(const zx::thread& thread, const std::atomic<bool>& unexpected_progress) {
+  ASSERT_TRUE(thread.is_valid());
+  const zx::time deadline = zx::deadline_after(kTestTimeout);
+  while (true) {
+    ASSERT_FALSE(unexpected_progress.load());
+    zx_info_thread_t info = {};
+    ASSERT_OK(thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr));
+    if (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) {
+      return;
+    }
+    ASSERT_NE(info.state, ZX_THREAD_STATE_DEAD);
+    ASSERT_LT(zx::clock::get_monotonic(), deadline);
+    zx::nanosleep(zx::deadline_after(zx::usec(100)));
+  }
+}
+
+struct StandaloneUsbDevice {
+  async_dispatcher_t* dispatcher = nullptr;
+  std::unique_ptr<FakeHci> hci;
+  fbl::RefPtr<FakeTimer> timer;
+  std::shared_ptr<MockDevice> root;
+  UsbDevice* dev = nullptr;
+  std::optional<fidl::ServerBinding<fuchsia_hardware_usb_device::Device>> dev_binding;
+  fidl::ClientEnd<fuchsia_hardware_usb_device::Device> dev_client_end;
+  bool released = false;
+
+  void Init(async_dispatcher_t* disp) {
+    dispatcher = disp;
+    hci = std::make_unique<FakeHci>(dispatcher);
+    timer = fbl::MakeRefCounted<FakeTimer>();
+    root = MockDevice::FakeRootParent();
+
+    auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
+    auto dev_endpoints = fidl::Endpoints<fuchsia_hardware_usb_device::Device>::Create();
+    dev_client_end = std::move(dev_endpoints.client);
+
+    zx::result init_res = fdf::RunOnDispatcherSync(dispatcher, [&] {
+      auto device = fbl::MakeRefCounted<UsbDevice>(
+          root.get(), ddk::UsbHciProtocolClient(hci->proto()), std::move(hci_endpoints.client),
+          kDeviceId, kHubId, kDeviceSpeed, timer, dispatcher);
+      ASSERT_OK(device->Init(dispatcher));
+      dev = device.get();
+      dev_binding.emplace(dispatcher, std::move(dev_endpoints.server), dev,
+                          fidl::kIgnoreBindingClosure);
+    });
+    ASSERT_TRUE(init_res.is_ok());
+    ASSERT_NE(dev, nullptr);
+  }
+
+  void Release() {
+    if (released || !dev) {
+      return;
+    }
+    released = true;
+    hci->ClearHooks();
+    timer->set_timeout_handler(nullptr);
+    timer->set_callback_wait_handler(nullptr);
+    zx::result res = fdf::RunOnDispatcherSync(dispatcher, [&] {
+      dev_binding.reset();
+      dev->DdkAsyncRemove();
+    });
+    EXPECT_OK(res);
+    if (res.is_ok()) {
+      EXPECT_OK(mock_ddk::ReleaseFlaggedDevices(root.get(), dispatcher));
+    }
+    dev = nullptr;
+  }
+
+  ~StandaloneUsbDevice() { Release(); }
+};
+
+class StandaloneDeviceTest : public zxtest::Test {
+ public:
+  void SetUp() override {
+    auto* runtime = fdf_testing::DriverRuntime::GetInstance();
+    dispatcher_ =
+        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime->StartBackgroundDispatcher());
+  }
+
+  void TearDown() override { dispatcher_.reset(); }
+
+  async_dispatcher_t* dispatcher() const { return (*dispatcher_)->async_dispatcher(); }
+
+ private:
+  // Keeps the process-wide `DriverRuntime` initialized for `StartBackgroundDispatcher()`.
+  std::shared_ptr<MockDevice> root_{MockDevice::FakeRootParent()};
+  std::unique_ptr<fdf::UnownedSynchronizedDispatcher> dispatcher_;
+};
+
+void CompleteStringControl(usb::BorrowedRequest<void> req, std::string_view text) {
+  const size_t len = 2u + (text.size() * 2u);
+  if (len > 255u) {
+    std::move(req).Complete(ZX_ERR_INVALID_ARGS, 0);
+    ASSERT_LE(len, 255u);
+    return;
+  }
+  uint8_t buf[256] = {};
+  buf[0] = static_cast<uint8_t>(len);
+  buf[1] = static_cast<uint8_t>(fdescriptor::DescriptorType::kString);
+  for (size_t i = 0; i < text.size(); ++i) {
+    buf[2u + (i * 2u)] = static_cast<uint8_t>(text[i]);
+    buf[2u + (i * 2u) + 1u] = 0;
+  }
+  void* mapped = nullptr;
+  if (req.Mmap(&mapped) == ZX_OK) {
+    memcpy(mapped, buf, len);
+    std::move(req).Complete(ZX_OK, len);
+  } else {
+    std::move(req).Complete(ZX_ERR_INTERNAL, 0);
+  }
+}
+
+auto MakeXhciResetHook(std::atomic<bool>& ep0_stalled) {
+  return [&ep0_stalled](uint32_t device_id, uint8_t ep_address) {
+    EXPECT_EQ(device_id, kDeviceId);
+    EXPECT_EQ(ep_address, 0u);
+    return ep0_stalled.exchange(false) ? ZX_OK : ZX_ERR_INVALID_ARGS;
+  };
+}
+
+TEST_F(StandaloneDeviceTest, GetStringDescriptorLangIdStallResetsEp0OnceAndFallsBackToUsEnglish) {
+  std::atomic<bool> ep0_stalled = false;
+  std::atomic<size_t> wait_calls = 0;
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  fixture.hci->set_reset_endpoint_hook(MakeXhciResetHook(ep0_stalled));
+  fixture.hci->set_custom_control_handling(true);
+  fixture.timer->set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+    const size_t idx = wait_calls.fetch_add(1);
+    std::optional<usb::BorrowedRequest<void>> req = fixture.hci->pop_pending_request();
+    EXPECT_TRUE(req.has_value());
+    if (req.has_value()) {
+      if (idx == 0) {
+        ep0_stalled.store(true);
+        std::move(*req).Complete(ZX_ERR_IO_REFUSED, 0);
+      } else {
+        EXPECT_EQ(le16toh(req->request()->setup.w_index), 0x0409u);
+        CompleteStringControl(std::move(*req), "OK");
+      }
+    }
+    return sync_completion_wait(completion, kTestTimeout.get());
+  });
+
+  fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> dev_client(
+      std::move(fixture.dev_client_end));
+  auto res = dev_client->GetStringDescriptor(1, MakeConstant<uint16_t, 2>("ES"));
+  ASSERT_TRUE(res.ok());
+  EXPECT_OK(res.value().s);
+  EXPECT_EQ(res.value().actual_lang_id, 0x0409);
+  EXPECT_EQ(std::string_view(res.value().desc.data(), res.value().desc.size()), "OK");
+  EXPECT_EQ(fixture.hci->reset_endpoint_count(), 1u);
+}
+
+TEST_F(StandaloneDeviceTest, GetStringDescriptorTransientStallRetriesOnce) {
+  std::atomic<bool> ep0_stalled = false;
+  std::atomic<size_t> stall_budget = 1;
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> dev_client(
+      std::move(fixture.dev_client_end));
+
+  auto warm = dev_client->GetStringDescriptor(1, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(warm.ok());
+  ASSERT_OK(warm.value().s);
+
+  fixture.hci->set_reset_endpoint_hook(MakeXhciResetHook(ep0_stalled));
+  fixture.hci->set_custom_control_handling(true);
+  fixture.timer->set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+    std::optional<usb::BorrowedRequest<void>> req = fixture.hci->pop_pending_request();
+    EXPECT_TRUE(req.has_value());
+    if (req.has_value()) {
+      if (stall_budget.load() > 0) {
+        stall_budget.fetch_sub(1);
+        ep0_stalled.store(true);
+        std::move(*req).Complete(ZX_ERR_IO_REFUSED, 0);
+      } else {
+        CompleteStringControl(std::move(*req), "Hi");
+      }
+    }
+    return sync_completion_wait(completion, kTestTimeout.get());
+  });
+
+  auto transient = dev_client->GetStringDescriptor(2, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(transient.ok());
+  EXPECT_OK(transient.value().s);
+  EXPECT_EQ(std::string_view(transient.value().desc.data(), transient.value().desc.size()), "Hi");
+  EXPECT_EQ(fixture.hci->reset_endpoint_count(), 1u);
+}
+
+TEST_F(StandaloneDeviceTest, GetStringDescriptorPersistentStallFailsAfterRetry) {
+  std::atomic<bool> ep0_stalled = false;
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> dev_client(
+      std::move(fixture.dev_client_end));
+
+  auto warm = dev_client->GetStringDescriptor(1, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(warm.ok());
+  ASSERT_OK(warm.value().s);
+
+  fixture.hci->set_reset_endpoint_hook(MakeXhciResetHook(ep0_stalled));
+  fixture.hci->set_custom_control_handling(true);
+  fixture.timer->set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+    std::optional<usb::BorrowedRequest<void>> req = fixture.hci->pop_pending_request();
+    EXPECT_TRUE(req.has_value());
+    if (req.has_value()) {
+      ep0_stalled.store(true);
+      std::move(*req).Complete(ZX_ERR_IO_REFUSED, 0);
+    }
+    return sync_completion_wait(completion, kTestTimeout.get());
+  });
+
+  const size_t queued_before = fixture.hci->request_queue_count();
+  auto persistent = dev_client->GetStringDescriptor(2, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(persistent.ok());
+  EXPECT_EQ(persistent.value().s, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(fixture.hci->request_queue_count(), queued_before + 2u);
+  EXPECT_EQ(fixture.hci->reset_endpoint_count(), 2u);
+}
+
+TEST_F(StandaloneDeviceTest, GetStringDescriptorDisconnectDuringEp0ResetPropagatesNotPresent) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> dev_client(
+      std::move(fixture.dev_client_end));
+
+  auto warm = dev_client->GetStringDescriptor(1, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(warm.ok());
+  ASSERT_OK(warm.value().s);
+
+  fixture.hci->set_reset_endpoint_hook([](uint32_t, uint8_t) { return ZX_ERR_IO_NOT_PRESENT; });
+  fixture.hci->set_custom_control_handling(true);
+  fixture.timer->set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+    std::optional<usb::BorrowedRequest<void>> req = fixture.hci->pop_pending_request();
+    EXPECT_TRUE(req.has_value());
+    if (req.has_value()) {
+      std::move(*req).Complete(ZX_ERR_IO_REFUSED, 0);
+    }
+    return sync_completion_wait(completion, kTestTimeout.get());
+  });
+
+  const size_t queued_before = fixture.hci->request_queue_count();
+  auto disconnected = dev_client->GetStringDescriptor(2, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(disconnected.ok());
+  EXPECT_EQ(disconnected.value().s, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(fixture.hci->request_queue_count(), queued_before + 1u);
+  EXPECT_EQ(fixture.hci->reset_endpoint_count(), 1u);
+}
+
+TEST_F(StandaloneDeviceTest, GetStringDescriptorResetEndpointFailureMatrix) {
+  struct Case {
+    zx_status_t transfer_status;
+    zx_status_t reset_status;
+    zx_status_t expected_status;
+  };
+  const Case kCases[] = {
+      {
+          .transfer_status = ZX_ERR_IO_REFUSED,
+          .reset_status = ZX_ERR_IO_NOT_PRESENT,
+          .expected_status = ZX_ERR_IO_NOT_PRESENT,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_INVALID,
+          .reset_status = ZX_ERR_IO_NOT_PRESENT,
+          .expected_status = ZX_ERR_IO_NOT_PRESENT,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_REFUSED,
+          .reset_status = ZX_ERR_IO,
+          .expected_status = ZX_ERR_IO,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_INVALID,
+          .reset_status = ZX_ERR_IO,
+          .expected_status = ZX_ERR_IO,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_REFUSED,
+          .reset_status = ZX_ERR_INVALID_ARGS,
+          .expected_status = ZX_OK,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_INVALID,
+          .reset_status = ZX_ERR_INVALID_ARGS,
+          .expected_status = ZX_ERR_IO_INVALID,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_REFUSED,
+          .reset_status = ZX_ERR_NOT_SUPPORTED,
+          .expected_status = ZX_OK,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_INVALID,
+          .reset_status = ZX_ERR_NOT_SUPPORTED,
+          .expected_status = ZX_ERR_IO_INVALID,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_REFUSED,
+          .reset_status = ZX_OK,
+          .expected_status = ZX_OK,
+      },
+      {
+          .transfer_status = ZX_ERR_IO_INVALID,
+          .reset_status = ZX_OK,
+          .expected_status = ZX_ERR_IO_INVALID,
+      },
+  };
+  for (const Case& c : kCases) {
+    StandaloneUsbDevice fixture;
+    ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+    fixture.hci->set_reset_endpoint_hook(
+        [reset_status = c.reset_status](uint32_t, uint8_t) { return reset_status; });
+    fixture.hci->set_custom_control_handling(true);
+    fixture.timer->set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+      std::optional<usb::BorrowedRequest<void>> req = fixture.hci->pop_pending_request();
+      EXPECT_TRUE(req.has_value());
+      if (req.has_value()) {
+        std::move(*req).Complete(c.transfer_status, 0);
+      }
+      return sync_completion_wait(completion, kTestTimeout.get());
+    });
+    const size_t queued_before = fixture.hci->request_queue_count();
+    fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> dev_client(
+        std::move(fixture.dev_client_end));
+    auto res = dev_client->GetStringDescriptor(0, 0);
+    ASSERT_TRUE(res.ok());
+    EXPECT_EQ(res.value().s, c.expected_status);
+    EXPECT_EQ(fixture.hci->reset_endpoint_count(), 1u);
+    EXPECT_EQ(fixture.hci->request_queue_count(), queued_before + 1u);
+    if (c.expected_status == ZX_OK) {
+      ASSERT_EQ(res.value().desc.size(), 2u);
+      EXPECT_EQ(static_cast<uint8_t>(res.value().desc[0]), 0x09u);
+      EXPECT_EQ(static_cast<uint8_t>(res.value().desc[1]), 0x04u);
+    } else {
+      EXPECT_TRUE(res.value().desc.empty());
+    }
+  }
+}
+
+TEST_F(StandaloneDeviceTest, GetStringDescriptorNonStallErrorDoesNotRetry) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> dev_client(
+      std::move(fixture.dev_client_end));
+  auto warm = dev_client->GetStringDescriptor(1, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(warm.ok());
+  ASSERT_OK(warm.value().s);
+
+  fixture.hci->set_reset_endpoint_hook([](uint32_t, uint8_t) { return ZX_ERR_INVALID_ARGS; });
+  fixture.hci->set_custom_control_handling(true);
+  fixture.timer->set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+    std::optional<usb::BorrowedRequest<void>> req = fixture.hci->pop_pending_request();
+    EXPECT_TRUE(req.has_value());
+    if (req.has_value()) {
+      std::move(*req).Complete(ZX_ERR_IO_INVALID, 0);
+    }
+    return sync_completion_wait(completion, kTestTimeout.get());
+  });
+  const size_t queued_before = fixture.hci->request_queue_count();
+  auto res = dev_client->GetStringDescriptor(2, MakeConstant<uint16_t, 2>("EN"));
+  ASSERT_TRUE(res.ok());
+  EXPECT_EQ(res.value().s, ZX_ERR_IO_INVALID);
+  EXPECT_TRUE(res.value().desc.empty());
+  EXPECT_EQ(fixture.hci->request_queue_count(), queued_before + 1u);
+  EXPECT_EQ(fixture.hci->reset_endpoint_count(), 1u);
+}
+
+struct Ep0ResetGateState {
+  sync_completion_t reset0_entered;
+  sync_completion_t release_reset0;
+  std::atomic<size_t> reset0_calls = 0;
+  std::atomic<size_t> reset_nonzero_calls = 0;
+  std::atomic<size_t> active_ep0_ops = 0;
+  std::atomic<size_t> max_concurrent_ep0_ops = 0;
+  fbl::Mutex thread_ids_lock;
+  std::optional<std::thread::id> reset0_thread_id __TA_GUARDED(thread_ids_lock);
+  std::optional<std::thread::id> reset1_thread_id __TA_GUARDED(thread_ids_lock);
+};
+
+struct ResetCbState {
+  sync_completion_t done;
+  std::atomic<zx_status_t> status{ZX_ERR_INTERNAL};
+};
+
+using ProbeRequest = usb::CallbackRequest<sizeof(max_align_t)>;
+
+zx_status_t AllocResetProbeRequest(size_t req_size, uint8_t ep_address,
+                                   std::optional<ProbeRequest>* out_req,
+                                   std::shared_ptr<ResetCbState>* out_state) {
+  auto cb_state = std::make_shared<ResetCbState>();
+  const zx_status_t status =
+      ProbeRequest::Alloc(out_req, 0, 0, req_size, [cb_state](ProbeRequest r) {
+        cb_state->status.store(r.request()->response.status);
+        sync_completion_signal(&cb_state->done);
+      });
+  if (status != ZX_OK) {
+    return status;
+  }
+  if (!out_req->has_value()) {
+    return ZX_ERR_NO_MEMORY;
+  }
+  ProbeRequest& req = **out_req;
+  req.request()->reset = true;
+  req.request()->reset_address = ep_address;
+  *out_state = std::move(cb_state);
+  return ZX_OK;
+}
+
+std::shared_ptr<Ep0ResetGateState> InstallEp0ResetGateHook(FakeHci* hci) {
+  auto state = std::make_shared<Ep0ResetGateState>();
+  hci->set_reset_endpoint_hook([state](uint32_t, uint8_t ep_address) {
+    if (ep_address == 1) {
+      {
+        fbl::AutoLock lock(&state->thread_ids_lock);
+        if (!state->reset1_thread_id.has_value()) {
+          state->reset1_thread_id = std::this_thread::get_id();
+        }
+      }
+      state->reset_nonzero_calls.fetch_add(1);
+      return ZX_OK;
+    }
+    if (ep_address == 3) {
+      return ZX_ERR_BAD_STATE;
+    }
+    if (ep_address != 0) {
+      return ZX_OK;
+    }
+    {
+      fbl::AutoLock lock(&state->thread_ids_lock);
+      if (!state->reset0_thread_id.has_value()) {
+        state->reset0_thread_id = std::this_thread::get_id();
+      }
+    }
+    const size_t active = state->active_ep0_ops.fetch_add(1) + 1;
+    size_t prev_max = state->max_concurrent_ep0_ops.load();
+    while (active > prev_max &&
+           !state->max_concurrent_ep0_ops.compare_exchange_weak(prev_max, active)) {
+    }
+    state->reset0_calls.fetch_add(1);
+    sync_completion_signal(&state->reset0_entered);
+    EXPECT_OK(sync_completion_wait(&state->release_reset0, kTestTimeout.get()));
+    state->active_ep0_ops.fetch_sub(1);
+    return ZX_OK;
+  });
+  return state;
+}
+
+void AssertReset0ContenderBlocks(ddk::UsbProtocolClient usb_proto,
+                                 const std::shared_ptr<Ep0ResetGateState>& state) {
+  std::atomic<bool> contender_done = false;
+  std::atomic<zx_status_t> contender_status = ZX_ERR_INTERNAL;
+  sync_completion_t contender_started;
+  zx::thread contender_handle;
+  std::thread t_contender;
+  auto join_contender = fit::defer([&] {
+    sync_completion_signal(&state->release_reset0);
+    if (t_contender.joinable()) {
+      t_contender.join();
+    }
+  });
+  t_contender = std::thread([&] {
+    EXPECT_OK(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &contender_handle));
+    sync_completion_signal(&contender_started);
+    contender_status.store(usb_proto.ResetEndpoint(0));
+    contender_done.store(true);
+  });
+  ASSERT_OK(sync_completion_wait(&contender_started, kTestTimeout.get()));
+  ASSERT_NO_FATAL_FAILURE(WaitForThreadBlocked(contender_handle, contender_done));
+  EXPECT_EQ(state->reset0_calls.load(), 1u);
+
+  sync_completion_signal(&state->release_reset0);
+  t_contender.join();
+  join_contender.cancel();
+  EXPECT_OK(contender_status.load());
+}
+
+TEST_F(StandaloneDeviceTest, UsbResetEndpointZeroSerializesAndAllowsNonZeroEndpoints) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  usb_protocol_t raw_usb = {};
+  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
+  ddk::UsbProtocolClient usb_proto(&raw_usb);
+
+  std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
+  std::atomic<zx_status_t> first_reset_status = ZX_ERR_INTERNAL;
+  std::thread t_first;
+  auto join_first = fit::defer([&] {
+    sync_completion_signal(&state->release_reset0);
+    if (t_first.joinable()) {
+      t_first.join();
+    }
+  });
+
+  t_first = std::thread([&] { first_reset_status.store(usb_proto.ResetEndpoint(0)); });
+  ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
+
+  EXPECT_OK(usb_proto.ResetEndpoint(1));
+  EXPECT_EQ(state->reset_nonzero_calls.load(), 1u);
+
+  ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
+  t_first.join();
+  join_first.cancel();
+  EXPECT_OK(first_reset_status.load());
+  EXPECT_EQ(state->reset0_calls.load(), 2u);
+  EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
+}
+
+TEST_F(StandaloneDeviceTest, CallbackThreadResetZeroSerializesUnderEp0ResetLock) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  usb_protocol_t raw_usb = {};
+  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
+  ddk::UsbProtocolClient usb_proto(&raw_usb);
+
+  std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
+  std::shared_ptr<ResetCbState> cb_state;
+  std::optional<ProbeRequest> reset0_req;
+  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 0, &reset0_req, &cb_state));
+  if (!reset0_req.has_value()) {
+    return;
+  }
+
+  auto release_reset0 = fit::defer([&] { sync_completion_signal(&state->release_reset0); });
+  reset0_req->Queue(usb_proto);
+  ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
+
+  ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
+  release_reset0.cancel();
+  ASSERT_OK(sync_completion_wait(&cb_state->done, kTestTimeout.get()));
+  EXPECT_OK(cb_state->status.load());
+  EXPECT_EQ(state->reset0_calls.load(), 2u);
+  EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
+}
+
+TEST_F(StandaloneDeviceTest, ControlErrorRecoveryResetZeroSerializesUnderEp0ResetLock) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  usb_protocol_t raw_usb = {};
+  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
+  ddk::UsbProtocolClient usb_proto(&raw_usb);
+
+  std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
+  fixture.hci->SetErrorState(ZX_ERR_IO_REFUSED);
+
+  std::atomic<zx_status_t> control_status = ZX_ERR_INTERNAL;
+  std::thread t_control;
+  auto join_control = fit::defer([&] {
+    fixture.hci->SetErrorState(ZX_OK);
+    sync_completion_signal(&state->release_reset0);
+    if (t_control.joinable()) {
+      t_control.join();
+    }
+  });
+
+  t_control = std::thread([&] {
+    uint8_t buf[sizeof(usb_device_descriptor_t)] = {};
+    size_t actual = 0;
+    control_status.store(usb_proto.ControlIn(
+        kStandardDeviceIn, fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice, 0), 0, kTestTimeout.get(), buf,
+        sizeof(buf), &actual));
+  });
+  ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
+
+  ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
+  t_control.join();
+  join_control.cancel();
+  fixture.hci->SetErrorState(ZX_OK);
+  EXPECT_EQ(control_status.load(), ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(state->reset0_calls.load(), 2u);
+  EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
+}
+
+TEST_F(StandaloneDeviceTest, UsbCancelAllDrainsResetRequestsUnderEp0ResetLock) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
+  usb_protocol_t raw_usb = {};
+  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
+  ddk::UsbProtocolClient usb_proto(&raw_usb);
+
+  std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
+
+  std::shared_ptr<ResetCbState> drain_reset0_state;
+  std::optional<ProbeRequest> drain_reset0_req;
+  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 0, &drain_reset0_req,
+                                   &drain_reset0_state));
+  if (!drain_reset0_req.has_value()) {
+    return;
+  }
+  ProbeRequest& drain_reset0 = *drain_reset0_req;
+
+  std::shared_ptr<ResetCbState> drain_reset1_state;
+  std::optional<ProbeRequest> drain_reset1_req;
+  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 1, &drain_reset1_req,
+                                   &drain_reset1_state));
+  if (!drain_reset1_req.has_value()) {
+    return;
+  }
+  ProbeRequest& drain_reset1 = *drain_reset1_req;
+
+  // Queued once `StopCallbackThread()` wakes `CallbackThread()` after setting
+  // `callback_thread_stop_ = true`, so `CallbackThread()` runs `drain_trigger` on its final
+  // `done == true` iteration and leaves `drain_reset0`/`drain_reset1` for `UsbCancelAll()`.
+  std::optional<ProbeRequest> drain_trigger_req;
+  ASSERT_OK(ProbeRequest::Alloc(&drain_trigger_req, 0, 0, fixture.dev->UsbGetRequestSize(),
+                                [&](ProbeRequest) {
+                                  drain_reset0.Queue(usb_proto);
+                                  drain_reset1.Queue(usb_proto);
+                                }));
+  ASSERT_TRUE(drain_trigger_req.has_value());
+  if (!drain_trigger_req.has_value()) {
+    return;
+  }
+  ProbeRequest& drain_trigger = *drain_trigger_req;
+  drain_trigger.request()->reset = true;
+  drain_trigger.request()->reset_address = 2;
+
+  struct DrainWaitState {
+    fbl::RefPtr<FakeTimer> timer;
+    ddk::UsbProtocolClient usb_proto;
+    ProbeRequest* drain_trigger = nullptr;
+    sync_completion_t callback_parked;
+    std::atomic<bool> skip_or_done_drain{false};
+  };
+  auto drain_wait = std::make_shared<DrainWaitState>();
+  drain_wait->timer = fixture.timer;
+  drain_wait->usb_proto = usb_proto;
+  drain_wait->drain_trigger = &drain_trigger;
+
+  std::optional<ProbeRequest> kick_req;
+  ASSERT_OK(ProbeRequest::Alloc(
+      &kick_req, 0, 0, fixture.dev->UsbGetRequestSize(), [drain_wait](ProbeRequest) {
+        // Runs on `CallbackThread()` after `callback_thread_completion_` reset
+        // and before the next `WaitForCallback()` wait, ensuring no stale
+        // signal wakes `callback_wait_handler` early.
+        drain_wait->timer->set_callback_wait_handler(
+            [drain_wait](sync_completion_t* completion, zx_duration_t) {
+              sync_completion_signal(&drain_wait->callback_parked);
+              const zx_status_t wait_status = sync_completion_wait(completion, kTestTimeout.get());
+              if (wait_status == ZX_OK && !drain_wait->skip_or_done_drain.exchange(true)) {
+                drain_wait->drain_trigger->Queue(drain_wait->usb_proto);
+              }
+              return wait_status;
+            });
+      }));
+  ASSERT_TRUE(kick_req.has_value());
+  if (!kick_req.has_value()) {
+    return;
+  }
+  ProbeRequest& kick = *kick_req;
+  kick.request()->reset = true;
+  kick.request()->reset_address = 2;
+
+  std::shared_ptr<ResetCbState> extra_reset_state;
+  std::optional<ProbeRequest> extra_reset_req;
+  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 3, &extra_reset_req,
+                                   &extra_reset_state));
+  if (!extra_reset_req.has_value()) {
+    return;
+  }
+  ProbeRequest& extra_reset = *extra_reset_req;
+
+  std::atomic<zx_status_t> cancel_status = ZX_ERR_INTERNAL;
+  std::thread t_cancel;
+  // Declared before `join_cancel` (so destroyed after `join_cancel` joins `t_cancel`), ensuring
+  // `fixture.Release()` stops `CallbackThread()` before `kick`, `drain_reset*`, and `extra_reset`
+  // unwind even on early failure.
+  auto release_fixture = fit::defer([&] { fixture.Release(); });
+  auto join_cancel = fit::defer([&] {
+    drain_wait->skip_or_done_drain.store(true);
+    fixture.timer->set_callback_wait_handler(nullptr);
+    sync_completion_signal(&state->release_reset0);
+    if (t_cancel.joinable()) {
+      t_cancel.join();
+    }
+  });
+
+  kick.Queue(usb_proto);
+  ASSERT_OK(sync_completion_wait(&drain_wait->callback_parked, kTestTimeout.get()));
+  // Clear now so the restarted `CallbackThread()` after `UsbCancelAll()` uses the default wait.
+  fixture.timer->set_callback_wait_handler(nullptr);
+
+  t_cancel = std::thread([&] { cancel_status.store(usb_proto.CancelAll(0)); });
+  const std::thread::id expected_tid = t_cancel.get_id();
+
+  ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
+
+  // Verify `UsbCancelAll()` dropped `callback_lock_` before calling `CompleteCallbackRequest()`:
+  // `Queue(usb_proto)` acquires `callback_lock_` via `RequestComplete()` -> `QueueCallback()`.
+  extra_reset.Queue(usb_proto);
+
+  ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
+  t_cancel.join();
+  join_cancel.cancel();
+  ASSERT_OK(sync_completion_wait(&drain_reset0_state->done, kTestTimeout.get()));
+  ASSERT_OK(sync_completion_wait(&drain_reset1_state->done, kTestTimeout.get()));
+  ASSERT_OK(sync_completion_wait(&extra_reset_state->done, kTestTimeout.get()));
+  EXPECT_OK(cancel_status.load());
+  EXPECT_OK(drain_reset0_state->status.load());
+  EXPECT_OK(drain_reset1_state->status.load());
+  EXPECT_EQ(extra_reset_state->status.load(), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(state->reset0_calls.load(), 2u);
+  EXPECT_EQ(state->reset_nonzero_calls.load(), 1u);
+  EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
+
+  {
+    fbl::AutoLock lock(&state->thread_ids_lock);
+    EXPECT_EQ(state->reset0_thread_id, expected_tid);
+    EXPECT_EQ(state->reset1_thread_id, expected_tid);
+  }
+}
+
+TEST_F(DeviceTest, GetStringDescriptorLanguageTableNullBufferBounds) {
+  auto usb = get_usb_protocol();
+  size_t actual = 99;
+  EXPECT_OK(usb.GetStringDescriptor(0, 0, nullptr, nullptr, 0, &actual));
+  EXPECT_EQ(actual, 0u);
+
+  actual = 99;
+  EXPECT_EQ(usb.GetStringDescriptor(0, 0, nullptr, nullptr, 1, &actual), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(actual, 99u);
+  EXPECT_EQ(usb.GetStringDescriptor(0, 0, nullptr, nullptr, 4, &actual), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(actual, 99u);
 }
 
 }  // namespace

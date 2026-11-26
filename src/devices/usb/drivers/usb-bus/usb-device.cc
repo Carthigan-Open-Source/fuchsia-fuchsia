@@ -68,6 +68,16 @@ static const UsbConfigOverride config_overrides[] = {
     {0, 0, 0},
 };
 
+void UsbDevice::CompleteCallbackRequest(UnownedRequest req) {
+  if (req.operation()->reset) {
+    req.Complete(UsbResetEndpoint(req.operation()->reset_address), 0,
+                 req.private_storage()->silent_completions_count);
+    return;
+  }
+  const auto& response = req.request()->response;
+  req.Complete(response.status, response.actual, req.private_storage()->silent_completions_count);
+}
+
 // This thread is for calling the usb request completion callback for requests received from our
 // client. We do this on a separate thread because it is unsafe to call out on our own completion
 // callback, which is called on the main thread of the USB HCI driver.
@@ -78,7 +88,7 @@ int UsbDevice::CallbackThread() {
     UnownedRequestQueue temp_queue;
 
     // Wait for new usb requests to complete or for signal to exit this thread.
-    sync_completion_wait(&callback_thread_completion_, ZX_TIME_INFINITE);
+    waiter_->WaitForCallback(&callback_thread_completion_, ZX_TIME_INFINITE);
     sync_completion_reset(&callback_thread_completion_);
 
     {
@@ -92,14 +102,7 @@ int UsbDevice::CallbackThread() {
 
     // Call completion callbacks outside of the lock.
     for (auto req = temp_queue.pop(); req; req = temp_queue.pop()) {
-      if (req->operation()->reset) {
-        req->Complete(hci_.ResetEndpoint(device_id_, req->operation()->reset_address), 0,
-                      req->private_storage()->silent_completions_count);
-        continue;
-      }
-      const auto& response = req->request()->response;
-      req->Complete(response.status, response.actual,
-                    req->private_storage()->silent_completions_count);
+      CompleteCallbackRequest(std::move(*req));
     }
   }
 
@@ -412,11 +415,29 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
   }
 
   if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_IO_INVALID) {
-    zxlogf(ERROR, "Control transfer failed with %s; resetting endpoint 0",
-           zx_status_get_string(status));
-    zx_status_t reset_status = hci_.ResetEndpoint(device_id_, 0);
-    if (reset_status != ZX_OK) {
-      zxlogf(ERROR, "Failed to reset endpoint 0: %s", zx_status_get_string(reset_status));
+    // See `Control()` in `usb-device.h` for status preservation vs. reset-error propagation.
+    // TODO(https://fxbug.dev/489061889): Recover halted xHCI EP0 on Babble/Transaction Errors so
+    // `ResetEndpoint(0)` does not skip non-STALL halts.
+    const zx_status_t reset_status = UsbResetEndpoint(0);
+    if (reset_status == ZX_OK || reset_status == ZX_ERR_INVALID_ARGS ||
+        reset_status == ZX_ERR_NOT_SUPPORTED) {
+      if (status == ZX_ERR_IO_INVALID) {
+        zxlogf(WARNING, "Control transfer failed with %s; endpoint 0 reset returned %s",
+               zx_status_get_string(status), zx_status_get_string(reset_status));
+      } else {
+        zxlogf(DEBUG, "Control transfer failed with %s; endpoint 0 reset returned %s",
+               zx_status_get_string(status), zx_status_get_string(reset_status));
+      }
+    } else {
+      if (reset_status == ZX_ERR_IO_NOT_PRESENT) {
+        zxlogf(DEBUG,
+               "Control transfer failed with %s during disconnect; endpoint 0 reset returned %s",
+               zx_status_get_string(status), zx_status_get_string(reset_status));
+      } else {
+        zxlogf(ERROR, "Control transfer failed with %s; failed to reset endpoint 0: %s",
+               zx_status_get_string(status), zx_status_get_string(reset_status));
+      }
+      status = reset_status;
     }
   }
   if (status == ZX_OK && !out) {
@@ -548,6 +569,11 @@ zx_status_t UsbDevice::UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_des
 }
 
 zx_status_t UsbDevice::UsbResetEndpoint(uint8_t ep_address) {
+  if (ep_address == 0) {
+    // Serialize EP0 resets under `ep0_reset_lock_` (see invariant in `usb-device.h`).
+    fbl::AutoLock reset_op_lock(&ep0_reset_lock_);
+    return hci_.ResetEndpoint(device_id_, ep_address);
+  }
   return hci_.ResetEndpoint(device_id_, ep_address);
 }
 
@@ -630,6 +656,9 @@ void UsbDevice::UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
 zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
                                               uint16_t* out_actual_lang_id, uint8_t* buf,
                                               size_t buflen, size_t* out_actual) {
+  if (buflen > 0 && buf == nullptr) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   fbl::AutoLock lock(&state_lock_);
   //  If we have never attempted to load our language ID table, do so now.
   if (!lang_ids_.has_value()) {
@@ -637,18 +666,12 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
     size_t actual = 0;
     auto result = GetDescriptor(fdescriptor::DescriptorType::kString, 0, 0, &id_desc,
                                 sizeof(id_desc), &actual);
-    if (result == ZX_ERR_IO_REFUSED || result == ZX_ERR_IO_INVALID) {
+    if (result == ZX_ERR_IO_REFUSED) {
       zxlogf(WARNING,
-             "Failed to get string descriptor language list due to error %s. Resetting endpoint.",
+             "Failed to get string descriptor language list due to error %s; assuming US English.",
              zx_status_get_string(result));
-      // some devices do not support fetching language list
-      // in that case assume US English (0x0409)
-      zx_status_t reset_result = hci_.ResetEndpoint(device_id_, 0);
-      if (reset_result != ZX_OK) {
-        zxlogf(ERROR, "failed to reset endpoint, err: %d", reset_result);
-        return result;
-      }
-      zxlogf(INFO, "Reset endpoint complete with status %s", zx_status_get_string(reset_result));
+      // `Control()` already attempted endpoint-0 reset after the STALL; some devices do not
+      // support fetching the language list, in which case assume US English (0x0409).
       id_desc.b_length = 4;
       id_desc.w_lang_ids[0] = htole16(0x0409);
       actual = 4;
@@ -678,7 +701,9 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
     size_t table_sz = (lang_ids_->b_length << 1);
     buflen &= ~1;
     size_t actual = (table_sz < buflen ? table_sz : buflen);
-    memcpy(buf, lang_ids_->w_lang_ids, actual);
+    if (actual > 0) {
+      memcpy(buf, lang_ids_->w_lang_ids, actual);
+    }
     *out_actual = actual;
     return ZX_OK;
   }
@@ -702,24 +727,19 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
   auto result = GetDescriptor(fdescriptor::DescriptorType::kString, desc_id, le16toh(lang_id),
                               &string_desc, sizeof(string_desc), &actual);
 
-  if (result == ZX_ERR_IO_REFUSED || result == ZX_ERR_IO_INVALID) {
-    zxlogf(WARNING, "Fetching string descriptor failed with error %s",
+  // Retry only on STALL (`ZX_ERR_IO_REFUSED`, where `Control()` already attempted EP0 reset).
+  // Non-STALL transfer errors (`ZX_ERR_IO_INVALID`) do not mark xHCI's transfer ring stalled, so
+  // `ResetEndpoint(0)` returns `ZX_ERR_INVALID_ARGS` and retrying with `ZX_TIME_INFINITE` would
+  // submit onto an unrecovered EP0 ring.
+  if (result == ZX_ERR_IO_REFUSED) {
+    zxlogf(WARNING, "Fetching string descriptor failed with error %s; retrying",
            zx_status_get_string(result));
-    zx_status_t reset_result = hci_.ResetEndpoint(device_id_, 0);
-    if (reset_result != ZX_OK) {
-      zxlogf(ERROR, "failed to reset endpoint, err: %d", reset_result);
-      return result;
-    }
+    // `Control()` already attempted endpoint-0 reset after the STALL.
     result = GetDescriptor(fdescriptor::DescriptorType::kString, desc_id, le16toh(lang_id),
                            &string_desc, sizeof(string_desc), &actual);
-    if (result == ZX_ERR_IO_REFUSED || result == ZX_ERR_IO_INVALID) {
-      zxlogf(WARNING, "Fetching string descriptor after reset failed with error %s",
+    if (result == ZX_ERR_IO_REFUSED) {
+      zxlogf(WARNING, "Fetching string descriptor after retry failed with error %s",
              zx_status_get_string(result));
-      reset_result = hci_.ResetEndpoint(device_id_, 0);
-      if (reset_result != ZX_OK) {
-        zxlogf(ERROR, "failed to reset endpoint, err: %d", reset_result);
-        return result;
-      }
     }
   }
 
@@ -770,14 +790,7 @@ zx_status_t UsbDevice::UsbCancelAll(uint8_t ep_address) {
   }
   // Call completion callbacks outside of the lock.
   for (auto req = temp_queue.pop(); req; req = temp_queue.pop()) {
-    if (req->operation()->reset) {
-      req->Complete(hci_.ResetEndpoint(device_id_, req->operation()->reset_address), 0,
-                    req->private_storage()->silent_completions_count);
-      continue;
-    }
-    const auto& response = req->request()->response;
-    req->Complete(response.status, response.actual,
-                  req->private_storage()->silent_completions_count);
+    CompleteCallbackRequest(std::move(*req));
   }
 
   // TODO(jocelyndang): after cancelling, we should check if the ep pending_reqs has any items.

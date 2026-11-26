@@ -290,6 +290,7 @@ class FakeTimer : public UsbWaiterInterface {
       : destroyed_(std::move(destroyed)) {}
   ~FakeTimer() override {
     timeout_handler_.Set(nullptr);
+    callback_wait_handler_.Set(nullptr);
     if (destroyed_ != nullptr) {
       destroyed_->store(true);
     }
@@ -304,14 +305,29 @@ class FakeTimer : public UsbWaiterInterface {
     return (*handler)(completion, duration);
   }
 
+  zx_status_t WaitForCallback(sync_completion_t* completion, zx_duration_t duration) override {
+    auto handler = callback_wait_handler_.Load();
+    if (!handler) {
+      return sync_completion_wait(completion, duration);
+    }
+    return (*handler)(completion, duration);
+  }
+
   // Passing `nullptr` restores the default, real wait on the completion.
   void set_timeout_handler(fit::function<zx_status_t(sync_completion_t*, zx_duration_t)> handler) {
     timeout_handler_.Set(std::move(handler));
   }
 
+  // Passing `nullptr` restores the default wait in `CallbackThread()`.
+  void set_callback_wait_handler(
+      fit::function<zx_status_t(sync_completion_t*, zx_duration_t)> handler) {
+    callback_wait_handler_.Set(std::move(handler));
+  }
+
  private:
   const std::shared_ptr<std::atomic<bool>> destroyed_;
   ThreadSafeHook<zx_status_t(sync_completion_t*, zx_duration_t)> timeout_handler_;
+  ThreadSafeHook<zx_status_t(sync_completion_t*, zx_duration_t)> callback_wait_handler_;
 };
 
 }  // namespace usb_bus
