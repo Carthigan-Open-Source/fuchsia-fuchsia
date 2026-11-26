@@ -86,7 +86,7 @@ zx_status_t Devnode::VnodeImpl::ConnectService(zx::channel channel) {
   if (!target_.has_value()) {
     return ZX_ERR_NOT_SUPPORTED;
   }
-  return (*target_->device_connect.get())(std::move(channel));
+  return target_->callbacks->device_connect(std::move(channel));
 }
 
 zx::result<fs::VnodeAttributes> Devnode::VnodeImpl::GetAttributes() const {
@@ -139,8 +139,8 @@ Devnode::Devnode(Devfs& devfs, PseudoDir& parent, Target target, fbl::String nam
   if (target.has_value()) {
     children().AddEntry(
         fuchsia_device_fs::wire::kDeviceControllerName,
-        fbl::MakeRefCounted<fs::Service>([passthrough = target](zx::channel channel) {
-          return (*passthrough->controller_connect.get())(
+        fbl::MakeRefCounted<fs::Service>([callbacks = target->callbacks](zx::channel channel) {
+          return callbacks->controller_connect(
               fidl::ServerEnd<fuchsia_device::Controller>(std::move(channel)));
         }));
     children().AddEntry(fuchsia_device_fs::wire::kDeviceTopologyName,
@@ -149,11 +149,11 @@ Devnode::Devnode(Devfs& devfs, PseudoDir& parent, Target target, fbl::String nam
                           return ZX_OK;
                         }));
 
-    children().AddEntry(
-        fuchsia_device_fs::wire::kDeviceProtocolName,
-        fbl::MakeRefCounted<fs::Service>([passthrough = target](zx::channel channel) {
-          return (*passthrough->device_connect.get())(std::move(channel));
-        }));
+    children().AddEntry(fuchsia_device_fs::wire::kDeviceProtocolName,
+                        fbl::MakeRefCounted<fs::Service>(
+                            [callbacks = std::move(target->callbacks)](zx::channel channel) {
+                              return callbacks->device_connect(std::move(channel));
+                            }));
   }
 }
 
@@ -322,8 +322,11 @@ zx_status_t Devnode::TryAddService(std::string_view class_name, Target target,
   }
   auto& [key, service] = *name_iterator;
   std::string path = "svc/" + service.service_name + "/" + std::string(instance_name);
-  component::AnyHandler handler = [passthrough = target](zx::channel channel) {
-    (*passthrough->device_connect.get())(std::move(channel));
+  component::AnyHandler handler = [callbacks = target ? std::move(target->callbacks)
+                                                      : nullptr](zx::channel channel) {
+    if (callbacks) {
+      callbacks->device_connect(std::move(channel));
+    }
   };
   zx::result result =
       devfs_.outgoing().AddUnmanagedProtocolAt(std::move(handler), path, service.member_name);

@@ -63,22 +63,26 @@ class Devnode {
   // the channel and the connection type to a callback function.
   struct PassThrough {
     // The Device connect callback is for accessing the /dev/class/xxx protocol for the device
-    using DeviceConnectCallback = fit::function<zx_status_t(zx::channel)>;
+    using DeviceConnectCallback = fit::function<zx_status_t(zx::channel), 24>;
     // The controller callback is for accessing the fuchsia.device/Controller
     // interface associated with the device.
     using ControllerConnectCallback =
-        fit::function<zx_status_t(fidl::ServerEnd<fuchsia_device::Controller>)>;
+        fit::function<zx_status_t(fidl::ServerEnd<fuchsia_device::Controller>), 24>;
+
+    struct Callbacks {
+      DeviceConnectCallback device_connect;
+      ControllerConnectCallback controller_connect;
+    };
+
     // Create a Passthrough class. The client must make sure that any captures in the callback
     // live as long as the passthrough class (for this reason it's strongly recommended to use
     // owned captures).
     explicit PassThrough(DeviceConnectCallback device_callback,
                          ControllerConnectCallback controller_callback)
-        : device_connect(std::make_shared<DeviceConnectCallback>(std::move(device_callback))),
-          controller_connect(
-              std::make_shared<ControllerConnectCallback>(std::move(controller_callback))) {}
+        : callbacks(std::make_shared<Callbacks>(std::move(device_callback),
+                                                std::move(controller_callback))) {}
 
-    std::shared_ptr<DeviceConnectCallback> device_connect;
-    std::shared_ptr<ControllerConnectCallback> controller_connect;
+    std::shared_ptr<Callbacks> callbacks;
   };
 
   using Target = std::optional<PassThrough>;

@@ -3425,26 +3425,26 @@ Devnode::Target Node::CreateDevfsPassthrough(
       std::move(controller_connector), weak_from_this(), dispatcher_, class_name);
   devfs_connector_ = std::move(connector);
   return Devnode::PassThrough(
-      [node = weak_from_this(), node_name = name_](zx::channel server_end) {
+      [node = weak_from_this()](zx::channel server_end) {
         std::shared_ptr locked_node = node.lock();
         if (!locked_node) {
-          fdf_log::error("Node was freed before it was used for {}.", node_name);
+          fdf_log::error("Node was freed before it was used.");
           return ZX_ERR_BAD_STATE;
         }
         return locked_node->ConnectDeviceInterface(std::move(server_end));
       },
-      [node = weak_from_this(), allow_controller_connection,
-       node_name = name_](fidl::ServerEnd<fuchsia_device::Controller> server_end) {
+      [node = weak_from_this(),
+       allow_controller_connection](fidl::ServerEnd<fuchsia_device::Controller> server_end) {
+        std::shared_ptr locked_node = node.lock();
         if (!allow_controller_connection) {
           fdf_log::warn(
               "Connection to {} controller interface failed, as that node did not"
               " include controller support in its DevAddArgs",
-              node_name);
+              locked_node ? std::string_view(locked_node->name()) : "<freed>");
           return ZX_ERR_PROTOCOL_NOT_SUPPORTED;
         }
-        std::shared_ptr locked_node = node.lock();
         if (!locked_node) {
-          fdf_log::error("Node was freed before it was used for {}.", node_name);
+          fdf_log::error("Node was freed before it was used.");
           return ZX_ERR_BAD_STATE;
         }
         return locked_node->controller_allowlist_passthrough_->Connect(std::move(server_end));
