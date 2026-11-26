@@ -43,6 +43,11 @@ use zx::{
     system_get_page_size,
 };
 
+/// Returns the driver's controller, which is `Send` and `Sync` and so can be used from the test.
+async fn get_controller(started: &DriverUnderTest<'_, NvmeDriver>) -> Arc<NvmeController> {
+    started.run_on_driver(async |driver| Arc::clone(driver.controller())).await
+}
+
 fn connect_namespace_volume(
     started_driver: &DriverUnderTest<'_, NvmeDriver>,
     instance: &str,
@@ -144,8 +149,8 @@ async fn namespace_block_info() {
     assert_eq!(info.block_count, 1024);
     assert!(info.flags.contains(fblock::DeviceFlag::FUA_SUPPORT));
 
-    let driver = started.get_driver().expect("driver");
-    assert_data_tree!(driver.inspector(), root: {
+    let controller = get_controller(&started).await;
+    assert_data_tree!(controller.inspector(), root: {
         nvme: contains {
             "namespace-1": contains {
                 block_size_bytes: 512i64,
@@ -635,7 +640,7 @@ async fn pcie_surprise_removal_aborts_promptly_and_quarantines_dma() {
 
     let (mut harness, _inspect_rx) = ctrl.make_harness(None);
     let started = harness.start_driver().await.expect("start driver");
-    let nvme_ctrl = Arc::clone(started.get_driver().expect("driver").controller());
+    let nvme_ctrl = get_controller(&started).await;
 
     let client = Arc::new(
         RemoteBlockClient::new(connect_namespace_volume(&started, "namespace-1"))
@@ -998,8 +1003,8 @@ async fn namespace_with_seventeen_lba_formats_binds_lbaf16() {
     assert_eq!(out, payload);
     client.close().await.expect("close");
 
-    let driver = started.get_driver().expect("driver");
-    assert_data_tree!(driver.inspector(), root: {
+    let controller = get_controller(&started).await;
+    assert_data_tree!(controller.inspector(), root: {
         nvme: contains {
             "namespace-1": contains {
                 active_lba_format_index: 16i64,
@@ -1222,9 +1227,9 @@ async fn two_vector_msix_uses_dedicated_io_vector_and_avoids_admin_addr_reads() 
     assert_eq!(ctrl.io_cq_interrupt_vector(), Some(1));
     assert_eq!(ctrl.registers().admin_queue_addr_reads(), 0);
 
-    let driver = started.get_driver().expect("driver");
-    assert_eq!(driver.controller().irq_mode(), InterruptMode::MsiX);
-    assert_eq!(driver.controller().io_irq_vector(), 1);
+    let controller = get_controller(&started).await;
+    assert_eq!(controller.irq_mode(), InterruptMode::MsiX);
+    assert_eq!(controller.io_irq_vector(), 1);
 
     let client = RemoteBlockClient::new(connect_namespace_volume(&started, "namespace-1"))
         .await
@@ -1233,7 +1238,7 @@ async fn two_vector_msix_uses_dedicated_io_vector_and_avoids_admin_addr_reads() 
     client.read_at(MutableBufferSlice::Memory(&mut buf), 0).await.expect("read");
     client.close().await.expect("close");
 
-    assert_data_tree!(driver.inspector(), root: {
+    assert_data_tree!(controller.inspector(), root: {
         nvme: contains {
             interrupt_mode: 3u64,
             io_irq_vector: 1u64,
@@ -1256,7 +1261,7 @@ async fn single_vector_msix_fallback_uses_vector_zero() {
     assert_eq!(ctrl.configured_irq_count(), 1);
     assert_eq!(ctrl.mapped_irq_vector(), Some(0));
     assert_eq!(ctrl.io_cq_interrupt_vector(), Some(0));
-    assert_eq!(started.get_driver().unwrap().controller().io_irq_vector(), 0);
+    assert_eq!(get_controller(&started).await.io_irq_vector(), 0);
 
     let client = RemoteBlockClient::new(connect_namespace_volume(&started, "namespace-1"))
         .await
@@ -1281,11 +1286,11 @@ async fn multi_vector_msi_falls_back_to_single_shared_vector_zero() {
     assert_eq!(ctrl.configured_irq_count(), 1);
     assert_eq!(ctrl.mapped_irq_vector(), Some(0));
     assert_eq!(ctrl.io_cq_interrupt_vector(), Some(0));
-    let driver = started.get_driver().expect("driver");
-    assert_eq!(driver.controller().irq_mode(), InterruptMode::Msi);
-    assert_eq!(driver.controller().io_irq_vector(), 0);
+    let controller = get_controller(&started).await;
+    assert_eq!(controller.irq_mode(), InterruptMode::Msi);
+    assert_eq!(controller.io_irq_vector(), 0);
 
-    assert_data_tree!(driver.inspector(), root: {
+    assert_data_tree!(controller.inspector(), root: {
         nvme: contains {
             interrupt_mode: 2u64,
             io_irq_vector: 0u64,
@@ -1318,11 +1323,11 @@ async fn legacy_irq_shared_vector_bringup_and_latched_pending_completion() {
     let (mut harness, _inspect_rx) = ctrl.make_harness(None);
     let started = harness.start_driver().await.expect("start driver in Legacy IRQ mode");
 
-    let driver = started.get_driver().expect("driver");
-    assert_eq!(driver.controller().irq_mode(), InterruptMode::Legacy);
-    assert_eq!(driver.controller().io_irq_vector(), 0);
+    let controller = get_controller(&started).await;
+    assert_eq!(controller.irq_mode(), InterruptMode::Legacy);
+    assert_eq!(controller.io_irq_vector(), 0);
     assert_eq!(ctrl.registers().pending_irq_mask(), 0);
-    assert_data_tree!(driver.inspector(), root: {
+    assert_data_tree!(controller.inspector(), root: {
         nvme: contains {
             interrupt_mode: 1u64,
             io_irq_vector: 0u64,
@@ -1498,7 +1503,7 @@ async fn admin_command_matches_cid_and_skips_invalid_completions() {
     let ctrl = FakeController::new();
     let (mut harness, _inspect_rx) = ctrl.make_harness(None);
     let started = harness.start_driver().await.expect("start driver");
-    let nvme_ctrl = Arc::clone(started.get_driver().unwrap().controller());
+    let nvme_ctrl = get_controller(&started).await;
 
     // Inject a CQE for an inactive CID ahead of the real CQE and verify `do_admin_command` skips
     // the unexpected completion.
@@ -1588,7 +1593,7 @@ async fn teardown_performs_normal_shutdown_and_cancels_submitted_in_flight_io() 
 
     let (mut harness, _inspect_rx) = ctrl.make_harness(None);
     let started = harness.start_driver().await.expect("start driver");
-    let nvme_ctrl = Arc::clone(started.get_driver().unwrap().controller());
+    let nvme_ctrl = get_controller(&started).await;
 
     let client = Arc::new(
         RemoteBlockClient::new(connect_namespace_volume(&started, "namespace-1"))

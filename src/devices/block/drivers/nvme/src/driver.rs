@@ -105,12 +105,6 @@ impl NvmeDriver {
         &self.controller
     }
 
-    /// Returns the driver's [`Inspector`].
-    #[cfg(test)]
-    pub fn inspector(&self) -> &Inspector {
-        self.controller.inspector()
-    }
-
     fn publish_inspect(
         context: &DriverContext,
         inspector: &Inspector,
