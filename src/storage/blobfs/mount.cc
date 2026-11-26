@@ -30,7 +30,8 @@ zx::result<> StartComponent(ComponentOptions options, fidl::ServerEnd<fuchsia_io
   async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
   trace::TraceProviderWithFdio provider(loop.dispatcher());
 
-  runner = std::make_unique<ComponentRunner>(loop, options);
+  runner = std::make_unique<ComponentRunner>(loop.dispatcher(), options);
+  runner->SetUnmountCallback([&loop]() { loop.Quit(); });
   auto status = runner->ServeRoot(std::move(root), std::move(lifecycle));
   if (status.is_error()) {
     return status;

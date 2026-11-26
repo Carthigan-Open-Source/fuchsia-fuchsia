@@ -24,6 +24,7 @@
 #include "src/storage/blobfs/compression/external_decompressor.h"
 #include "src/storage/blobfs/mount.h"
 #include "src/storage/blobfs/test/unit/local_decompressor_creator.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/paged_vfs.h"
 
 namespace blobfs {
@@ -43,8 +44,7 @@ constexpr FilesystemOptions DefaultFilesystemOptions() {
 // derived class' destructors so the loop gets destroyed last.
 class BlobfsTestSetupBase {
  public:
-  async::Loop& loop() { return GetLoop(); }
-  async_dispatcher_t* dispatcher() { return GetLoop().dispatcher(); }
+  virtual async_dispatcher_t* dispatcher() = 0;
 
   // These pointers will be null when not mounted.
   fs::PagedVfs* vfs() { return vfs_.get(); }
@@ -69,9 +69,6 @@ class BlobfsTestSetupBase {
   zx_status_t Remount(const MountOptions& options = MountOptions());
 
  protected:
-  // Provided by the derived classes that set up the loop.
-  virtual async::Loop& GetLoop() = 0;
-
   virtual void ShutdownVfs() = 0;
 
   std::unique_ptr<LocalDecompressorCreator> decompressor_connector_;
@@ -87,8 +84,10 @@ class BlobfsTestSetup : public BlobfsTestSetupBase {
   BlobfsTestSetup() = default;
   ~BlobfsTestSetup();
 
+  async::Loop& loop() { return loop_; }
+  async_dispatcher_t* dispatcher() override { return loop_.dispatcher(); }
+
  private:
-  async::Loop& GetLoop() override { return loop_; }
   void ShutdownVfs() override;
 
   async::Loop loop_{&kAsyncLoopConfigAttachToCurrentThread};
@@ -99,16 +98,17 @@ class BlobfsTestSetup : public BlobfsTestSetupBase {
 // to be made that are not possible when running on only one thread.
 class BlobfsTestSetupWithThread : public BlobfsTestSetupBase {
  public:
-  BlobfsTestSetupWithThread();
+  BlobfsTestSetupWithThread() = default;
   ~BlobfsTestSetupWithThread();
 
+  async_dispatcher_t* dispatcher() override { return loop_.dispatcher(); }
   std::unique_ptr<BlockDevice> Unmount() final;
 
  protected:
   template <typename T>
   void RunOnDispatcherThread(T task) {
     libsync::Completion completion;
-    ZX_ASSERT(async::PostTask(loop().dispatcher(), [&completion, task = std::move(task)]() mutable {
+    ZX_ASSERT(async::PostTask(dispatcher(), [&completion, task = std::move(task)]() mutable {
                 task();
                 completion.Signal();
               }) == ZX_OK);
@@ -116,11 +116,10 @@ class BlobfsTestSetupWithThread : public BlobfsTestSetupBase {
   }
 
  private:
-  async::Loop& GetLoop() override { return loop_; }
   void ShutdownVfs() override;
   std::unique_ptr<BlockDevice> ShutdownBlobfs();
 
-  async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  storage::BackgroundLoop loop_{"blobfs-async-loop"};
 };
 
 }  // namespace blobfs

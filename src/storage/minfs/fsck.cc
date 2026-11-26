@@ -54,9 +54,7 @@
 
 #ifdef __Fuchsia__
 
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
-
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/block_client/cpp/reader_writer.h"
 #include "src/storage/lib/buffer/owned_vmoid.h"
 
@@ -1154,12 +1152,8 @@ zx::result<> ReconstructAllocCounts(fs::TransactionHandler* transaction_handler,
 zx::result<std::unique_ptr<Bcache>> Fsck(std::unique_ptr<Bcache> bc, const FsckOptions& options) {
   FuchsiaDispatcher dispatcher = nullptr;  // Use null for the dispatcher on host.
 #ifdef __Fuchsia__
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop("minfs-fsck");
   dispatcher = loop.dispatcher();
-  if (zx_status_t status = loop.StartThread(); status != ZX_OK) {
-    FX_LOGS(ERROR) << "Cannot initialize dispatch loop: " << zx_status_get_string(status);
-    return zx::error(status);
-  }
 #endif
 
   auto chk_or = MinfsChecker::Create(dispatcher, std::move(bc), options);
@@ -1201,17 +1195,6 @@ zx::result<std::unique_ptr<Bcache>> Fsck(std::unique_ptr<Bcache> bc, const FsckO
   chk_or->DumpStats();
 
   bc = MinfsChecker::Destroy(std::move(chk_or.value()));
-
-#ifdef __Fuchsia__
-  // All of the Fsck checks were run on the current thread but a separate loop was created in order
-  // to construct the |Minfs| object. Minfs starts serving inspect nodes on that loop. Calling
-  // loop.Quit(), loop.Shutdown(), or ~Loop() from the current thread could cause a crash if a
-  // request is simultaneously being handled on the loop's thread and it tries to bind a FIDL server
-  // to the loop's dispatcher. Posting a task to the loop that quits the loop guarantees that no
-  // other tasks are running and no other tasks will run after it.
-  async::PostTask(dispatcher, [&loop] { loop.Quit(); });
-  loop.JoinThreads();
-#endif
 
   return zx::ok(std::move(bc));
 }

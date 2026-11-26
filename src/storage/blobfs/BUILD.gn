@@ -165,7 +165,6 @@ static_library("blobfs") {
       "//sdk/fidl/fuchsia.storage.blobfs:fuchsia.storage.blobfs_cpp",
       "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
       "//sdk/lib/async",
-      "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/fidl/cpp/wire",
       "//sdk/lib/inspect/component/cpp",
       "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
@@ -201,6 +200,7 @@ static_library("blobfs") {
       "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
       "//src/storage/fvm:client",
       "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_cpp",
+      "//src/storage/lib/background_loop",
       "//src/storage/lib/block_client/cpp",
       "//src/storage/lib/block_client/cpp:interface",
       "//src/storage/lib/buffer",
@@ -297,6 +297,7 @@ executable("decompressor") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/storage/lib/background_loop",
     "//zircon/system/ulib/trace-provider",
     "//zircon/system/ulib/zx",
   ]

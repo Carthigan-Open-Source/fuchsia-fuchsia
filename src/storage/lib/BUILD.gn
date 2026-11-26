@@ -17,6 +17,7 @@ group("lib") {
 group("tests") {
   testonly = true
   deps = [
+    "background_loop:tests",
     "blob_metadata:tests",
     "blob_pager_and_verifier:tests",
     "blob_writer:tests",

@@ -4,13 +4,12 @@
 
 #include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.kernel/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/async/dispatcher.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fidl/cpp/wire/string_view.h>
 #include <lib/fidl/cpp/wire/wire_messaging_declarations.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/internal/result.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/object.h>
@@ -31,6 +30,7 @@
 
 #include <zxtest/zxtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/memfs/memfs.h"
 #include "src/storage/memfs/vnode_dir.h"  // IWYU pragma: keep
 
@@ -53,7 +53,7 @@ zx_rights_t get_rights(const zx::object_base& handle) {
 // 2) Wait for the closure to be invoked, and for |completion| to be signalled. This implies
 // that Shutdown no longer relies on the dispatch loop, nor will it attempt to continue
 // accessing |completion|.
-// 3) Shutdown the dispatch loop (happens automatically when the async::Loop goes out of scope).
+// 3) Shutdown the dispatch loop (happens automatically when the BackgroundLoop goes out of scope).
 //
 // If the dispatch loop is terminated too before the vfs shutdown task completes, it may see
 // "ZX_ERR_CANCELED" posted to the "vfs.Shutdown" closure instead.
@@ -67,8 +67,7 @@ void shutdown_vfs(std::unique_ptr<memfs::Memfs> vfs) {
 }
 
 TEST(VmofileTests, ReadOnly) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_OK(loop.StartThread());
+  storage::BackgroundLoop loop;
   async_dispatcher_t* dispatcher = loop.dispatcher();
 
   auto directory_endpoints = fidl::Endpoints<fio::Directory>::Create();
@@ -76,6 +75,7 @@ TEST(VmofileTests, ReadOnly) {
   zx::result result = memfs::Memfs::Create(dispatcher, "<tmp>");
   ASSERT_OK(result);
   auto& [vfs, root] = result.value();
+  auto cleanup = fit::defer([&vfs = vfs]() { shutdown_vfs(std::move(vfs)); });
 
   zx::vmo read_only_vmo;
   ASSERT_OK(zx::vmo::create(64, 0, &read_only_vmo));
@@ -152,13 +152,10 @@ TEST(VmofileTests, ReadOnly) {
     ASSERT_TRUE(response.is_ok(), "%s", zx_status_get_string(response.error_value()));
     ASSERT_EQ(response.value()->offset_from_start, 7u);
   }
-
-  shutdown_vfs(std::move(vfs));
 }
 
 TEST(VmofileTests, Executable) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_OK(loop.StartThread());
+  storage::BackgroundLoop loop;
   async_dispatcher_t* dispatcher = loop.dispatcher();
 
   auto directory_endpoints = fidl::Endpoints<fio::Directory>::Create();
@@ -166,6 +163,7 @@ TEST(VmofileTests, Executable) {
   zx::result result = memfs::Memfs::Create(dispatcher, "<tmp>");
   ASSERT_OK(result);
   auto& [vfs, root] = result.value();
+  auto cleanup = fit::defer([&vfs = vfs]() { shutdown_vfs(std::move(vfs)); });
 
   zx::vmo read_exec_vmo;
   ASSERT_OK(zx::vmo::create(64, 0, &read_exec_vmo));
@@ -228,8 +226,6 @@ TEST(VmofileTests, Executable) {
     const std::string_view protocol{reinterpret_cast<const char*>(data.data()), data.size_bytes()};
     ASSERT_EQ(protocol, std::string_view{fidl::DiscoverableProtocolName<fuchsia_io::File>});
   }
-
-  shutdown_vfs(std::move(vfs));
 }
 
 }  // namespace

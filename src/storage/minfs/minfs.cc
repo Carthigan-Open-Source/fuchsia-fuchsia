@@ -584,13 +584,21 @@ void Minfs::Terminate() {
 #ifdef __Fuchsia__
   // Try to cancel any scheduled syncs, if it can't then if the dispatcher is running on another
   // thread, ensure that there isn't a sync running by pushing another task into it.
+  //
+  // Skipping the wait when `async::PostTask()` returns an error assumes the dispatcher only
+  // transitions to `ASYNC_LOOP_SHUTDOWN` after the worker thread exits `Run()` (as
+  // `storage::BackgroundLoop` guarantees), so `ZX_ERR_BAD_STATE` implies no `journal_sync_task_`
+  // handler is still executing.
   if (dispatcher_ && journal_sync_task_.Cancel() != ZX_OK &&
       dispatcher_ != async_get_default_dispatcher()) {
     sync_completion_t completion;
-    async::TaskClosure finish_periodic_sync(
-        [&completion]() { sync_completion_signal(&completion); });
-    finish_periodic_sync.Post(dispatcher_);
-    sync_completion_wait(&completion, ZX_TIME_INFINITE);
+    // Use `fit::defer` so `completion` is signaled whether the task runs (`ZX_OK`) or is canceled
+    // during dispatcher shutdown (`ZX_ERR_CANCELED`).
+    auto signal = fit::defer([&completion] { sync_completion_signal(&completion); });
+    if (async::PostTask(dispatcher_, [signal = std::move(signal)] mutable { signal.call(); }) ==
+        ZX_OK) {
+      sync_completion_wait(&completion, ZX_TIME_INFINITE);
+    }
   }
   StopWriteback();
   dispatcher_ = nullptr;

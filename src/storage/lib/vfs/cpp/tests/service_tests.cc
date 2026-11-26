@@ -26,6 +26,7 @@
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/service.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
@@ -114,7 +115,7 @@ TEST(Service, OpenAsDirectoryShouldFail) {
   // Set up the server
   auto [root_client, root_server] = fidl::Endpoints<fio::Directory>::Create();
 
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
   fs::SynchronousVfs vfs(loop.dispatcher());
 
   auto directory = fbl::MakeRefCounted<fs::PseudoDir>();
@@ -132,7 +133,6 @@ TEST(Service, OpenAsDirectoryShouldFail) {
 
   // Open the service through FIDL with the directory flag, which should fail.
   auto [client, server] = fidl::Endpoints<fio::Node>::Create();
-  loop.StartThread();
 
   auto open_result =
       fidl::WireCall(root_client)
@@ -155,15 +155,13 @@ TEST(Service, OpenAsDirectoryShouldFail) {
   fidl::Status handler_result = event_handler.HandleOneEvent(client);
   ASSERT_TRUE(handler_result.is_peer_closed());
   ASSERT_EQ(handler_result.status(), ZX_ERR_NOT_DIR);
-
-  loop.Shutdown();
 }
 
 TEST(Service, OpenAsNode) {
   // Set up the server
   auto [root_client, root_server] = fidl::Endpoints<fio::Directory>::Create();
 
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
   fs::SynchronousVfs vfs(loop.dispatcher());
 
   auto directory = fbl::MakeRefCounted<fs::PseudoDir>();
@@ -175,8 +173,6 @@ TEST(Service, OpenAsNode) {
   ASSERT_EQ(vfs.ServeDirectory(directory, std::move(root_server)), ZX_OK);
 
   auto [client, server] = fidl::Endpoints<fio::Node>::Create();
-
-  loop.StartThread();
 
   ASSERT_EQ(
       fidl::WireCall(root_client)
@@ -191,8 +187,6 @@ TEST(Service, OpenAsNode) {
   const std::span data = response.protocol.get();
   const std::string_view protocol{reinterpret_cast<const char*>(data.data()), data.size_bytes()};
   ASSERT_EQ(protocol, std::string_view{fidl::DiscoverableProtocolName<fuchsia_io::Node>});
-
-  loop.Shutdown();
 }
 
 }  // namespace

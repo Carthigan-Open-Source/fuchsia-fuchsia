@@ -9,20 +9,15 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace-provider/provider.h>
 #include <lib/zx/result.h>
-#include <zircon/errors.h>
-#include <zircon/types.h>
 
 #include <cstdlib>
 #include <memory>
 
 #include "src/storage/blobfs/compression/decompressor_sandbox/decompressor_impl.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 
 int main(int argc, const char** argv) {
-  async::Loop trace_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  zx_status_t status = trace_loop.StartThread();
-  if (status != ZX_OK) {
-    return EXIT_FAILURE;
-  }
+  storage::BackgroundLoop trace_loop("decompressor-trace");
   trace::TraceProviderWithFdio trace_provider(trace_loop.dispatcher());
 
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);

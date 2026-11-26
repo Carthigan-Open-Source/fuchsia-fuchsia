@@ -54,7 +54,8 @@ class BlobfsComponentRunnerTest : public testing::Test {
   void TearDown() override {}
 
   void StartServe() {
-    runner_ = std::make_unique<ComponentRunner>(loop_, config_);
+    runner_ = std::make_unique<ComponentRunner>(loop_.dispatcher(), config_);
+    runner_->SetUnmountCallback([this]() { loop_.Quit(); });
     auto status = runner_->ServeRoot(std::move(server_end_),
                                      fidl::ServerEnd<fuchsia_process_lifecycle::Lifecycle>());
     ASSERT_OK(status.status_value());

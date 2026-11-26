@@ -4,8 +4,6 @@
 
 #include <fcntl.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fdio/directory.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/zx/result.h>
@@ -19,7 +17,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include "src/lib/fxl/strings/substitute.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/remote_dir.h"
 #include "src/storage/memfs/mounted_memfs.h"
 
@@ -40,22 +38,15 @@ const ssize_t FILE_SIZE = 1024;
 
 class FlockTest : public testing::Test {
  public:
-  FlockTest() : memfs_loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {}
-
   void SetUp() override {
-    ASSERT_EQ(memfs_loop_.StartThread(), ZX_OK);
-
     zx::result memfs = MountedMemfs::Create(memfs_loop_.dispatcher(), kTmpfsPath);
     ASSERT_EQ(memfs.status_value(), ZX_OK);
     memfs_.emplace(std::move(memfs.value()));
   }
 
   void TearDown() override {
-    if (std::optional memfs = std::exchange(memfs_, std::nullopt); memfs.has_value()) {
-      std::promise<zx_status_t> promise;
-      memfs.value()->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-      ASSERT_EQ(promise.get_future().get(), ZX_OK);
-    }
+    memfs_.reset();
+    memfs_loop_.Shutdown();
   }
 
  protected:
@@ -102,7 +93,7 @@ class FlockTest : public testing::Test {
   std::vector<int> fds_;
   bool use_first_fd_;
 
-  async::Loop memfs_loop_;
+  storage::BackgroundLoop memfs_loop_;
   std::optional<MountedMemfs> memfs_;
 };
 

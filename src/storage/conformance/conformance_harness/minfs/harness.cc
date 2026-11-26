@@ -15,12 +15,14 @@
 #include <zircon/types.h>
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <fbl/ref_ptr.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "src/storage/lib/vfs/cpp/vfs_types.h"
 #include "src/storage/minfs/bcache.h"
@@ -41,9 +43,7 @@ constexpr uint64_t kBlockCount = 1 << 13;
 
 class MinfsHarness : public fidl::Server<fio_test::TestHarness> {
  public:
-  explicit MinfsHarness() : vfs_loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {
-    vfs_loop_.StartThread("vfs_thread");
-
+  explicit MinfsHarness() : vfs_loop_("vfs_thread") {
     auto device = std::make_unique<block_client::FakeBlockDevice>(kBlockCount, kMinfsBlockSize);
 
     auto bcache = Bcache::Create(std::move(device), kBlockCount);
@@ -64,10 +64,16 @@ class MinfsHarness : public fidl::Server<fio_test::TestHarness> {
   }
 
   ~MinfsHarness() override {
-    // The runner shutdown takes care of shutting everything down in the right order, including the
-    // async loop.
-    runner_->Shutdown([](zx_status_t status) { ZX_ASSERT(status == ZX_OK); });
-    vfs_loop_.JoinThreads();
+    // Shut down the runner while `vfs_loop_` is still running, then shut down `vfs_loop_` on its
+    // own thread before destroying `runner_` (whose `admin_bindings_` must not be destroyed while
+    // the dispatcher is active).
+    std::promise<zx_status_t> promise;
+    std::future<zx_status_t> future = promise.get_future();
+    runner_->Shutdown(
+        [promise = std::move(promise)](zx_status_t status) mutable { promise.set_value(status); });
+    ZX_ASSERT(future.get() == ZX_OK);
+    vfs_loop_.Shutdown();
+    runner_.reset();
   }
 
   void GetConfig(GetConfigCompleter::Sync& completer) final {
@@ -172,7 +178,7 @@ class MinfsHarness : public fidl::Server<fio_test::TestHarness> {
   }
 
  private:
-  async::Loop vfs_loop_;
+  storage::BackgroundLoop vfs_loop_;
   std::unique_ptr<Runner> runner_;
 
   // Used to create a new unique directory within minfs for every call to |CreateDirectory|.

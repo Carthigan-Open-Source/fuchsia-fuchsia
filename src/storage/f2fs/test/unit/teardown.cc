@@ -24,6 +24,7 @@
 
 #include "src/storage/f2fs/f2fs.h"
 #include "src/storage/f2fs/vnode.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "unit_lib.h"
 
 namespace f2fs {
@@ -68,7 +69,7 @@ TEST(Teardown, ShutdownOnNoConnections) {
   std::unique_ptr<f2fs::BcacheMapper> bc;
   FileTester::MkfsOnFakeDev(&bc);
 
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
 
   MountOptions options{};
   ASSERT_EQ(options.SetValue(MountOption::kDiscard, 1), ZX_OK);
@@ -79,7 +80,6 @@ TEST(Teardown, ShutdownOnNoConnections) {
   auto fs = (*fs_or).get();
   auto on_unmount = []() { FX_LOGS(INFO) << "shutdown complete"; };
   vfs_or->SetUnmountCallback(std::move(on_unmount));
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
 
   sync_completion_t root_completions[3], child_completions[3];
 

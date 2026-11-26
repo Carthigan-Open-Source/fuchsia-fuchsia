@@ -19,23 +19,28 @@
 // A wrapper around memfs that automatically mounts and unmounts itself at a given path.
 class MountedMemfs {
  public:
-  MountedMemfs(MountedMemfs&&) = default;
-  ~MountedMemfs() { [[maybe_unused]] zx_status_t status = fdio_ns_unbind(ns_, path_.c_str()); }
+  MountedMemfs(MountedMemfs&& other) noexcept;
+  MountedMemfs& operator=(MountedMemfs&& other) noexcept;
+  ~MountedMemfs();
 
-  const std::unique_ptr<memfs::Memfs>& operator->() const { return memfs_; }
+  MountedMemfs(const MountedMemfs&) = delete;
+  MountedMemfs& operator=(const MountedMemfs&) = delete;
 
-  // Create and automatically mount a memfs instance at the given path in the local namespace. This
-  // will be unmounted on cleanup.
+  // Create and automatically mount a memfs instance at the given path in the local namespace. On
+  // destruction, the filesystem is unbound from the namespace and shut down synchronously.
   //
-  // Memfs will run on the given dispatcher.
+  // Memfs will run on the given dispatcher, which must be running on a different thread from where
+  // `Create()` and `~MountedMemfs()` execute.
   static zx::result<MountedMemfs> Create(async_dispatcher_t* dispatcher, const char* path);
 
  private:
   MountedMemfs(std::unique_ptr<memfs::Memfs> memfs, fdio_ns_t* ns, const char* path)
       : memfs_(std::move(memfs)), ns_(ns), path_(path) {}
 
+  void Reset();
+
   std::unique_ptr<memfs::Memfs> memfs_;
-  fdio_ns_t* ns_;
+  fdio_ns_t* ns_ = nullptr;
   std::string path_;
 };
 

@@ -26,6 +26,7 @@
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/managed_vfs.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
 #include "src/storage/lib/vfs/cpp/vnode.h"
@@ -91,10 +92,9 @@ class AsyncTearDownVnode : public FdCountVnode {
 // the connection to the client in the middle of the async callback.
 //
 // This helps tests get ready to try handling a tricky teardown.
-void SyncStart(AsyncTearDownSync& completions, async::Loop* loop,
+void SyncStart(AsyncTearDownSync& completions, storage::BackgroundLoop* loop,
                std::unique_ptr<fs::ManagedVfs>* vfs, zx_status_t status_for_sync = ZX_OK) {
   *vfs = std::make_unique<fs::ManagedVfs>(loop->dispatcher());
-  ASSERT_EQ(loop->StartThread(), ZX_OK);
 
   auto vn = fbl::AdoptRef(new AsyncTearDownVnode(completions, status_for_sync));
   auto [client_end, server_end] = fidl::Endpoints<fuchsia_io::Node>::Create();
@@ -112,7 +112,7 @@ void SyncStart(AsyncTearDownSync& completions, async::Loop* loop,
 }
 
 void CommonTestUnpostedTeardown(zx_status_t status_for_sync) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
   AsyncTearDownSync completions;
   std::unique_ptr<fs::ManagedVfs> vfs;
 
@@ -140,7 +140,7 @@ TEST(Teardown, UnpostedTeardown) { CommonTestUnpostedTeardown(ZX_OK); }
 TEST(Teardown, UnpostedTeardownSyncError) { CommonTestUnpostedTeardown(ZX_ERR_INVALID_ARGS); }
 
 void CommonTestPostedTeardown(zx_status_t status_for_sync) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
   AsyncTearDownSync completions;
   std::unique_ptr<fs::ManagedVfs> vfs;
 
@@ -177,7 +177,7 @@ TEST(Teardown, PostedTeardownSyncError) {
 
 // Test a case where the VFS object destroyed inside the callback to Shutdown.
 TEST(Teardown, TeardownDeleteThis) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
   AsyncTearDownSync completions;
   std::unique_ptr<fs::ManagedVfs> vfs;
 
@@ -199,12 +199,11 @@ TEST(Teardown, TeardownDeleteThis) {
 }
 
 TEST(Teardown, SynchronousTeardown) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
   zx::channel client;
 
   {
     // Tear down the VFS while the async loop is running.
+    storage::BackgroundLoop loop;
     auto vfs = std::make_unique<fs::SynchronousVfs>(loop.dispatcher());
     auto vn = fbl::AdoptRef(new FdCountVnode());
     zx::channel server;
@@ -212,7 +211,8 @@ TEST(Teardown, SynchronousTeardown) {
     ASSERT_EQ(vfs->Serve(vn, std::move(server), {}), ZX_OK);
   }
 
-  loop.Quit();
+  // Use a single-threaded, non-running loop so Shutdown() runs on this thread.
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
 
   {
     // Tear down the VFS while the async loop is not running.

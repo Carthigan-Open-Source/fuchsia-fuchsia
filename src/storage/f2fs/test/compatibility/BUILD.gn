@@ -20,6 +20,7 @@ test_sources = [
 test_deps = [
   "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
   "//src/storage/f2fs",
+  "//src/storage/lib/background_loop",
   "//src/storage/lib/block_client/cpp",
   "//src/virtualization/tests/lib",
   "//src/virtualization/tests/lib:test_main",

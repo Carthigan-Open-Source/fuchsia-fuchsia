@@ -76,7 +76,11 @@ source_set("cpp") {
   public = [ "mounted_memfs.h" ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/lib/async-default",
     "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit",
+    "//sdk/lib/zircon-assert",
+    "//zircon/system/ulib/sync",
   ]
   visibility = [
     ":*",

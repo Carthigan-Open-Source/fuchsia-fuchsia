@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.blobfs.internal/cpp/wire.h>
 #include <lib/async/cpp/task.h>
 #include <lib/fidl/cpp/wire/channel.h>
+#include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
@@ -53,37 +54,36 @@ zx::result<std::unique_ptr<LocalDecompressorCreator>> LocalDecompressorCreator::
           fidl::ServerEnd<fuchsia_blobfs_internal::DecompressorCreator> remote_channel) {
         return decompressor->RegisterChannel(std::move(remote_channel));
       });
-  if (zx_status_t status = decompressor->loop_.StartThread(); status != ZX_OK) {
-    return zx::error(status);
-  }
   return zx::ok(std::move(decompressor));
 }
 
 LocalDecompressorCreator::~LocalDecompressorCreator() {
-  sync_completion_t done;
-  // Unbind everything from the server thread and prevent future bindings.
-  ZX_ASSERT(ZX_OK == async::PostTask(loop_.dispatcher(), [this, &done]() {
+  // Unbind everything from the server thread and prevent future bindings, then shut down the loop
+  // on the server thread before destroying `bindings_` and `decompressor_`.
+  ZX_ASSERT(ZX_OK == async::PostTask(loop_.dispatcher(), [this]() {
               this->shutting_down_ = true;
               this->bindings_.RemoveAll();
-              sync_completion_signal(&done);
             }));
-
-  sync_completion_wait(&done, ZX_TIME_INFINITE);
+  loop_.Shutdown();
 }
 
 zx_status_t LocalDecompressorCreator::RegisterChannel(
     fidl::ServerEnd<fuchsia_blobfs_internal::DecompressorCreator> channel) {
   // Pushing binding management onto the server thread since the bindings are not thread safe.
-  zx_status_t bind_status = ZX_OK;
+  zx_status_t bind_status = ZX_ERR_CANCELED;
   sync_completion_t done;
-  zx_status_t post_status = async::PostTask(loop_.dispatcher(), [&]() mutable {
-    if (this->shutting_down_) {
-      bind_status = ZX_ERR_CANCELED;
-    } else {
-      this->RegisterChannelOnServerThread(std::move(channel));
-    }
-    sync_completion_signal(&done);
-  });
+  // Use `fit::defer` so `done` is signaled even if the task is canceled during loop shutdown (in
+  // which case `bind_status` remains `ZX_ERR_CANCELED`).
+  auto signal = fit::defer([&done] { sync_completion_signal(&done); });
+  zx_status_t post_status = async::PostTask(
+      loop_.dispatcher(),
+      [this, &bind_status, channel = std::move(channel), signal = std::move(signal)] mutable {
+        if (!this->shutting_down_) {
+          this->RegisterChannelOnServerThread(std::move(channel));
+          bind_status = ZX_OK;
+        }
+        signal.call();
+      });
   if (post_status != ZX_OK) {
     return post_status;
   }

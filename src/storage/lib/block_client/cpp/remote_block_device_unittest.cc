@@ -5,8 +5,6 @@
 #include "src/storage/lib/block_client/cpp/remote_block_device.h"
 
 #include <fidl/fuchsia.storage.block/cpp/wire_test_base.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fzl/fifo.h>
 #include <lib/zx/vmo.h>
 
@@ -21,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include "src/devices/lib/block/block.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/buffer/owned_vmoid.h"
 
 namespace block_client {
@@ -34,10 +33,9 @@ constexpr uint64_t kBlockCount = 10;
 // and the Node API.
 class MockBlockDevice final : public fidl::testing::WireTestBase<fuchsia_storage_block::Block> {
  public:
-  explicit MockBlockDevice() : loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {
+  explicit MockBlockDevice() {
     // Create buffer for read / write calls
     buffer_.resize(kBlockSize * kBlockCount);
-    ZX_ASSERT(loop_.StartThread() == ZX_OK);
   }
 
   ~MockBlockDevice() override {
@@ -153,7 +151,7 @@ class MockBlockDevice final : public fidl::testing::WireTestBase<fuchsia_storage
 
   MockSession session_;
   std::vector<uint8_t> buffer_;
-  async::Loop loop_;
+  storage::BackgroundLoop loop_;
 
   zx_status_t query_slices_status_ = ZX_OK;
   fidl::Array<fuchsia_storage_block::wire::VsliceRange,

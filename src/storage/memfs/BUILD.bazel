@@ -66,7 +66,11 @@ fx_cc_library(
     hdrs = ["mounted_memfs.h"],
     implementation_deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-default",
         "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
+        "//sdk/lib/zircon-assert",
+        "//zircon/system/ulib/sync",
     ],
     # TODO(https://fxbug.dev/293618742): Remove uses of memfs as a library. Tests should use /tmp in
     # tests instead of running their own memfs instances.

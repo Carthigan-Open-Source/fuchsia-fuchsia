@@ -40,6 +40,7 @@
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/predicates/status.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/vfs_types.h"
 #include "src/storage/lib/vfs/cpp/vnode.h"
 #include "src/storage/memfs/memfs.h"
@@ -60,23 +61,26 @@ zx_status_t GetMaxFileSize(uint64_t* size) {
   return vmo.get_size(size);
 }
 
+zx_status_t ShutdownMemfs(memfs::Memfs& memfs) {
+  std::promise<zx_status_t> promise;
+  std::future<zx_status_t> future = promise.get_future();
+  memfs.Shutdown(
+      [promise = std::move(promise)](zx_status_t status) mutable { promise.set_value(status); });
+  return future.get();
+}
+
 TEST(MemfsTests, TestMemfsBasic) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
 
   // Create a memfs filesystem, acquire a file descriptor
   zx::result result = memfs::Memfs::Create(loop.dispatcher(), "<tmp>");
   ASSERT_TRUE(result.is_ok()) << result.status_string();
   auto& [memfs, root] = result.value();
-  auto shutdown = fit::defer([&memfs = memfs]() {
-    std::promise<zx_status_t> promise;
-    memfs->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-    ASSERT_EQ(promise.get_future().get(), ZX_OK);
-  });
+  auto shutdown = fit::defer([&memfs = memfs] { ASSERT_EQ(ShutdownMemfs(*memfs), ZX_OK); });
 
   auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
 
   ASSERT_EQ(memfs->ServeDirectory(std::move(root), std::move(server)), ZX_OK);
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
 
   fbl::unique_fd fd;
   ASSERT_EQ(fdio_fd_create(client.TakeChannel().release(), fd.reset_and_get_address()), ZX_OK);
@@ -110,22 +114,17 @@ TEST(MemfsTests, TestMemfsBasic) {
 }
 
 TEST(MemfsTests, TestMemfsAppend) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
 
   // Create a memfs filesystem, acquire a file descriptor
   zx::result result = memfs::Memfs::Create(loop.dispatcher(), "<tmp>");
   ASSERT_TRUE(result.is_ok()) << result.status_string();
   auto& [memfs, root] = result.value();
-  auto shutdown = fit::defer([&memfs = memfs]() {
-    std::promise<zx_status_t> promise;
-    memfs->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-    ASSERT_EQ(promise.get_future().get(), ZX_OK);
-  });
+  auto shutdown = fit::defer([&memfs = memfs] { ASSERT_EQ(ShutdownMemfs(*memfs), ZX_OK); });
 
   auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
 
   ASSERT_EQ(memfs->ServeDirectory(std::move(root), std::move(server)), ZX_OK);
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
 
   fbl::unique_fd fd;
   ASSERT_EQ(fdio_fd_create(client.TakeChannel().release(), fd.reset_and_get_address()), ZX_OK);
@@ -165,22 +164,17 @@ TEST(MemfsTests, TestMemfsAppend) {
 
 TEST(MemfsTests, TestMemfsCloseDuringAccess) {
   for (int i = 0; i < 100; i++) {
-    async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+    storage::BackgroundLoop loop;
 
     // Create a memfs filesystem, acquire a file descriptor
     zx::result result = memfs::Memfs::Create(loop.dispatcher(), "<tmp>");
     ASSERT_TRUE(result.is_ok()) << result.status_string();
     auto& [memfs, root] = result.value();
-    auto shutdown = fit::defer([&memfs = memfs]() {
-      std::promise<zx_status_t> promise;
-      memfs->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-      ASSERT_EQ(promise.get_future().get(), ZX_OK);
-    });
+    auto shutdown = fit::defer([&memfs = memfs] { ASSERT_EQ(ShutdownMemfs(*memfs), ZX_OK); });
 
     auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
 
     ASSERT_EQ(memfs->ServeDirectory(std::move(root), std::move(server)), ZX_OK);
-    ASSERT_EQ(loop.StartThread(), ZX_OK);
 
     fbl::unique_fd fd;
     ASSERT_EQ(fdio_fd_create(client.TakeChannel().release(), fd.reset_and_get_address()), ZX_OK);
@@ -228,22 +222,17 @@ TEST(MemfsTests, TestMemfsCloseDuringAccess) {
 }
 
 TEST(MemfsTests, TestMemfsOverflow) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
 
   // Create a memfs filesystem, acquire a file descriptor
   zx::result result = memfs::Memfs::Create(loop.dispatcher(), "<tmp>");
   ASSERT_TRUE(result.is_ok()) << result.status_string();
   auto& [memfs, root] = result.value();
-  auto shutdown = fit::defer([&memfs = memfs]() {
-    std::promise<zx_status_t> promise;
-    memfs->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-    ASSERT_EQ(promise.get_future().get(), ZX_OK);
-  });
+  auto shutdown = fit::defer([&memfs = memfs] { ASSERT_EQ(ShutdownMemfs(*memfs), ZX_OK); });
 
   auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
 
   ASSERT_EQ(memfs->ServeDirectory(std::move(root), std::move(server)), ZX_OK);
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
 
   fbl::unique_fd root_fd;
   ASSERT_EQ(fdio_fd_create(client.TakeChannel().release(), root_fd.reset_and_get_address()), ZX_OK);
@@ -267,22 +256,17 @@ TEST(MemfsTests, TestMemfsOverflow) {
 }
 
 TEST(MemfsTests, TestMemfsDetachLinkedFilesystem) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  storage::BackgroundLoop loop;
 
   // Create a memfs filesystem, acquire a file descriptor
   zx::result result = memfs::Memfs::Create(loop.dispatcher(), "<tmp>");
   ASSERT_TRUE(result.is_ok()) << result.status_string();
   auto& [memfs, root] = result.value();
-  auto shutdown = fit::defer([&memfs = memfs]() {
-    std::promise<zx_status_t> promise;
-    memfs->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-    ASSERT_EQ(promise.get_future().get(), ZX_OK);
-  });
+  auto shutdown = fit::defer([&memfs = memfs] { ASSERT_EQ(ShutdownMemfs(*memfs), ZX_OK); });
 
   auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
 
   ASSERT_EQ(memfs->ServeDirectory(std::move(root), std::move(server)), ZX_OK);
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
 
   fbl::unique_fd root_fd;
   ASSERT_EQ(fdio_fd_create(client.TakeChannel().release(), root_fd.reset_and_get_address()), ZX_OK);

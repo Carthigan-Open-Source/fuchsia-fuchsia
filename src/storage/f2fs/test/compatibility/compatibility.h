@@ -25,6 +25,7 @@
 // clang-format on
 #include "src/storage/f2fs/f2fs.h"
 #include "src/storage/f2fs/test/compatibility/file_backed_block_device.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 
 namespace f2fs {
 
@@ -167,13 +168,8 @@ class FuchsiaOperator : public CompatibilityTestOperator {
     if (bc_or.is_ok()) {
       bc_ = std::move(*bc_or);
     }
-    loop_.StartThread();
   }
-  ~FuchsiaOperator() override {
-    loop_.RunUntilIdle();
-    loop_.Quit();
-    loop_.JoinThreads();
-  }
+  ~FuchsiaOperator() override = default;
 
   void Mkfs() final { Mkfs(MkfsOptions{}); }
   void Mkfs(MkfsOptions opt);
@@ -199,7 +195,7 @@ class FuchsiaOperator : public CompatibilityTestOperator {
   size_t block_count_;
   size_t block_size_;
   std::unique_ptr<BcacheMapper> bc_;
-  async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  storage::BackgroundLoop loop_;
   std::unique_ptr<F2fs> fs_;
   fbl::RefPtr<VnodeF2fs> root_;
 };

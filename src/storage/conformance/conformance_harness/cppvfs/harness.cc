@@ -7,6 +7,7 @@
 #include <fidl/test.placeholders/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/async/cpp/task.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
@@ -15,10 +16,12 @@
 #include <zircon/types.h>
 
 #include <cstdlib>
+#include <future>
 #include <memory>
 
 #include <fbl/ref_ptr.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/managed_vfs.h"
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/remote_dir.h"
@@ -37,22 +40,22 @@ class EchoServer : public fidl::Server<test_placeholders::Echo> {
 
 class TestHarness : public fidl::Server<fio_test::TestHarness> {
  public:
-  explicit TestHarness() : vfs_loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {
-    vfs_loop_.StartThread("vfs_thread");
+  explicit TestHarness() : vfs_loop_("vfs_thread") {
     vfs_ = std::make_unique<fs::ManagedVfs>(vfs_loop_.dispatcher());
   }
 
   ~TestHarness() override {
     // |fs::ManagedVfs| must be shutdown first before stopping its dispatch loop.
-    // Here we asynchronously post the shutdown request, then synchronously join
-    // the |vfs_loop_| thread.
-    vfs_->Shutdown([this](zx_status_t status) mutable {
-      async::PostTask(vfs_loop_.dispatcher(), [this] {
+    std::promise<zx_status_t> promise;
+    std::future<zx_status_t> future = promise.get_future();
+    vfs_->Shutdown([this, promise = std::move(promise)](zx_status_t status) mutable {
+      async::PostTask(vfs_loop_.dispatcher(), [this, promise = std::move(promise), status] mutable {
         vfs_.reset();
-        vfs_loop_.Quit();
+        promise.set_value(status);
       });
     });
-    vfs_loop_.JoinThreads();
+    ZX_ASSERT(future.get() == ZX_OK);
+    vfs_loop_.Shutdown();
   }
 
   void GetConfig(GetConfigCompleter::Sync& completer) final {
@@ -144,8 +147,8 @@ class TestHarness : public fidl::Server<fio_test::TestHarness> {
   }
 
  private:
+  storage::BackgroundLoop vfs_loop_;
   std::unique_ptr<fs::ManagedVfs> vfs_;
-  async::Loop vfs_loop_;
 };
 
 int main(int argc, const char** argv) {

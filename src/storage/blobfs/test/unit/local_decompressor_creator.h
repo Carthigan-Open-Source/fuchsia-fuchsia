@@ -7,8 +7,6 @@
 #define SRC_STORAGE_BLOBFS_TEST_UNIT_LOCAL_DECOMPRESSOR_CREATOR_H_
 
 #include <fidl/fuchsia.blobfs.internal/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/zx/result.h>
 #include <zircon/types.h>
@@ -17,6 +15,7 @@
 
 #include "src/storage/blobfs/compression/decompressor_sandbox/decompressor_impl.h"
 #include "src/storage/blobfs/compression/external_decompressor.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 
 namespace blobfs {
 
@@ -32,7 +31,7 @@ class LocalDecompressorCreator {
   DecompressorCreatorConnector& GetDecompressorConnector() { return *connector_; }
 
  private:
-  LocalDecompressorCreator() : loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {}
+  LocalDecompressorCreator() = default;
 
   // Called on the server thread. Removes dead channels then binds the new one.
   void RegisterChannelOnServerThread(
@@ -43,7 +42,7 @@ class LocalDecompressorCreator {
       fidl::ServerEnd<fuchsia_blobfs_internal::DecompressorCreator> channel);
 
   blobfs::DecompressorImpl decompressor_;
-  async::Loop loop_;
+  storage::BackgroundLoop loop_;
   std::unique_ptr<DecompressorCreatorConnector> connector_;
   // Track existing bindings. Only accessed from the server thread.
   fidl::ServerBindingGroup<fuchsia_blobfs_internal::DecompressorCreator> bindings_;

@@ -25,6 +25,7 @@ test_deps = [
   "//src/lib/chunked-compression",
   "//src/lib/fxl/test:gtest_main",
   "//src/storage/f2fs",
+  "//src/storage/lib/background_loop",
   "//src/storage/lib/block_client/cpp:fake_device",
   "//src/storage/lib/buffer",
   "//src/storage/lib/fs_management",

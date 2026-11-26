@@ -6,8 +6,6 @@
 #include <fidl/fuchsia.fs.startup/cpp/wire.h>
 #include <fidl/fuchsia.fs/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/directory.h>
 
@@ -119,9 +117,6 @@ TEST_F(MinfsComponentTest, FormatCheckStart) {
 }
 
 TEST_F(MinfsComponentTest, RequestsBeforeStartupAreQueuedAndServicedAfter) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  loop.StartThread("minfs caller test thread");
-
   fuchsia_fs_startup::wire::FormatOptions format_options;
   auto format_res = startup_client()->Format(block_client(), format_options);
   ASSERT_EQ(format_res.status(), ZX_OK);

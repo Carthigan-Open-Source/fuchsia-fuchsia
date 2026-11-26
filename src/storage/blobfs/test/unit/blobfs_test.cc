@@ -241,9 +241,8 @@ TEST_F(BlobfsOverwriteStatusTest, ChangeOverwriteConfig) {
   auto svc_dir = fbl::MakeRefCounted<fs::PseudoDir>();
   svc_dir->AddEntry(fidl::DiscoverableProtocolName<fuchsia_fxfs::BlobCreator>,
                     fbl::MakeRefCounted<BlobCreator>(*blobfs()));
-  svc_dir->AddEntry(
-      fidl::DiscoverableProtocolName<fuchsia_storage_blobfs::OverwriteConfiguration>,
-      fbl::MakeRefCounted<OverwriteConfigurationService>(loop().dispatcher(), *blobfs()));
+  svc_dir->AddEntry(fidl::DiscoverableProtocolName<fuchsia_storage_blobfs::OverwriteConfiguration>,
+                    fbl::MakeRefCounted<OverwriteConfigurationService>(dispatcher(), *blobfs()));
 
   auto svc_endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
   ASSERT_OK(vfs()->ServeDirectory(std::move(svc_dir), std::move(svc_endpoints->server)));
@@ -310,9 +309,8 @@ TEST_F(BlobfsOverwriteStatusTest, AlwaysReturnsNotFoundForUnfinishedBlob) {
   auto svc_dir = fbl::MakeRefCounted<fs::PseudoDir>();
   svc_dir->AddEntry(fidl::DiscoverableProtocolName<fuchsia_fxfs::BlobCreator>,
                     fbl::MakeRefCounted<BlobCreator>(*blobfs()));
-  svc_dir->AddEntry(
-      fidl::DiscoverableProtocolName<fuchsia_storage_blobfs::OverwriteConfiguration>,
-      fbl::MakeRefCounted<OverwriteConfigurationService>(loop().dispatcher(), *blobfs()));
+  svc_dir->AddEntry(fidl::DiscoverableProtocolName<fuchsia_storage_blobfs::OverwriteConfiguration>,
+                    fbl::MakeRefCounted<OverwriteConfigurationService>(dispatcher(), *blobfs()));
 
   auto svc_endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
   ASSERT_OK(vfs()->ServeDirectory(std::move(svc_dir), std::move(svc_endpoints->server)));

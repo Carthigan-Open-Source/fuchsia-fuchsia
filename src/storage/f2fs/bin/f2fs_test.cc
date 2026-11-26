@@ -6,8 +6,6 @@
 #include <fidl/fuchsia.fs.startup/cpp/wire.h>
 #include <fidl/fuchsia.fs/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/directory.h>
 
@@ -124,9 +122,6 @@ TEST_F(F2fsComponentTest, FormatCheckStart) {
 }
 
 TEST_F(F2fsComponentTest, RequestsBeforeStartupAreQueuedAndServicedAfter) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  loop.StartThread("f2fs caller test thread");
-
   CreateRamDisk();
   fuchsia_fs_startup::wire::FormatOptions format_options;
   auto format_res = startup_client()->Format(block_client(), format_options);

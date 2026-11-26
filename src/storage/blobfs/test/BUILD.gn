@@ -31,6 +31,7 @@ source_set("test_utils") {
   ]
   deps = [
     "//sdk/lib/fdio",
+    "//sdk/lib/fit",
     "//sdk/lib/sys/cpp",
     "//src/lib/digest",
     "//src/storage/blobfs:delivery_blob",
@@ -47,6 +48,7 @@ source_set("test_utils") {
     "//src/storage/blobfs",
     "//src/storage/blobfs:decompressor_impl",
     "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_cpp",
+    "//src/storage/lib/background_loop",
     "//src/storage/lib/block_client/cpp:fake_device",
     "//zircon/system/ulib/id_allocator",
     "//zircon/system/ulib/sync:sync-cpp",
@@ -101,6 +103,7 @@ test("blobfs_unittest") {
     "//src/storage/blobfs:decompressor_impl",
     "//src/storage/blobfs:delivery_blob",
     "//src/storage/blobfs:fuchsia.blobfs.internal_cpp",
+    "//src/storage/lib/background_loop",
     "//src/storage/lib/block_client/cpp:fake_device",
     "//src/storage/lib/buffer",
     "//src/storage/lib/fs_management",
@@ -147,10 +150,11 @@ fuchsia_library_fuzzer("blob-fuzzer") {
   sources = [ "unit/blob_fuzzer.cc" ]
   deps = [
     ":test_utils",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/async:async-cpp",
     "//src/storage/blobfs",
+    "//src/storage/lib/background_loop",
     "//src/storage/lib/block_client/cpp:fake_device",
+    "//zircon/system/ulib/zx",
   ]
 }
 

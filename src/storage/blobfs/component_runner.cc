@@ -11,8 +11,8 @@
 #include <fidl/fuchsia.process.lifecycle/cpp/markers.h>
 #include <fidl/fuchsia.storage.blobfs/cpp/wire.h>
 #include <fidl/fuchsia.update.verify/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
+#include <lib/async/dispatcher.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fidl/cpp/wire/connect_service.h>
 #include <lib/fit/function.h>
@@ -49,8 +49,8 @@
 
 namespace blobfs {
 
-ComponentRunner::ComponentRunner(async::Loop& loop, ComponentOptions config)
-    : fs::PagedVfs(loop.dispatcher(), config.pager_threads), loop_(loop), config_(config) {
+ComponentRunner::ComponentRunner(async_dispatcher_t* dispatcher, ComponentOptions config)
+    : fs::PagedVfs(dispatcher, config.pager_threads), config_(config) {
   outgoing_ = fbl::MakeRefCounted<fs::PseudoDir>();
   auto startup = fbl::MakeRefCounted<fs::PseudoDir>();
   outgoing_->AddEntry("startup", startup);
@@ -58,7 +58,7 @@ ComponentRunner::ComponentRunner(async::Loop& loop, ComponentOptions config)
   FX_LOGS(INFO) << "setting up services";
 
   auto startup_svc = fbl::MakeRefCounted<StartupService>(
-      dispatcher(), config_,
+      dispatcher, config_,
       [this](std::unique_ptr<BlockDevice> device, const MountOptions& options) {
         FX_LOGS(INFO) << "configure callback is called";
         zx::result<> status = Configure(std::move(device), options);
@@ -115,7 +115,9 @@ void ComponentRunner::Shutdown(fs::FuchsiaVfs::ShutdownCallback cb) {
       blobfs_ = nullptr;
 
       // Tell the mounting thread that the filesystem has terminated.
-      loop_.Quit();
+      if (on_unmount_) {
+        on_unmount_();
+      }
 
       // Tell the unmounting channel that we've completed teardown. This *must* be the last thing
       // we do because after this, the caller can assume that it's safe to destroy the runner.

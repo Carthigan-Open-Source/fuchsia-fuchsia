@@ -9,7 +9,7 @@
 #include <fidl/fuchsia.io/cpp/markers.h>
 #include <fidl/fuchsia.process.lifecycle/cpp/wire.h>
 #include <fidl/fuchsia.update.verify/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
+#include <lib/async/dispatcher.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fidl/cpp/wire/client.h>
 #include <lib/fit/function.h>
@@ -41,7 +41,7 @@ class ComponentRunner final
       public fidl::WireServer<fuchsia_fs::Admin>,
       public fidl::WireServer<fuchsia_update_verify::ComponentOtaHealthCheck> {
  public:
-  ComponentRunner(async::Loop& loop, ComponentOptions config);
+  ComponentRunner(async_dispatcher_t* dispatcher, ComponentOptions config);
 
   ComponentRunner(const ComponentRunner&) = delete;
   ComponentRunner& operator=(const ComponentRunner&) = delete;
@@ -62,8 +62,10 @@ class ComponentRunner final
                          fidl::ServerEnd<fuchsia_process_lifecycle::Lifecycle> lifecycle);
   zx::result<> Configure(std::unique_ptr<BlockDevice> device, const MountOptions& options);
 
+  void SetUnmountCallback(fit::closure on_unmount) { on_unmount_ = std::move(on_unmount); }
+
  private:
-  async::Loop& loop_;
+  fit::closure on_unmount_;
   ComponentOptions config_;
 
   // These are initialized when ServeRoot is called.

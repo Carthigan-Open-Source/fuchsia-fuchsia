@@ -36,6 +36,7 @@
 #include <fbl/string.h>
 #include <gtest/gtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/pseudo_file.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
@@ -116,7 +117,7 @@ class VfsTestSetup : public testing::Test {
  public:
   // Setup file structure with one directory and one file. Note: On creation directories and files
   // have no flags and rights.
-  VfsTestSetup() : loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {
+  VfsTestSetup() {
     vfs_.SetDispatcher(loop_.dispatcher());
     root_ = fbl::MakeRefCounted<fs::PseudoDir>();
     dir_ = fbl::MakeRefCounted<fs::PseudoDir>();
@@ -138,13 +139,8 @@ class VfsTestSetup : public testing::Test {
 
   void SetReadonly() { vfs_.SetReadonly(true); }
 
- protected:
-  void SetUp() override { loop_.StartThread(); }
-
-  void TearDown() override { loop_.RunUntilIdle(); }
-
  private:
-  async::Loop loop_;
+  storage::BackgroundLoop loop_;
   fs::SynchronousVfs vfs_;
   fbl::RefPtr<fs::PseudoDir> root_;
   fbl::RefPtr<fs::PseudoDir> dir_;
@@ -571,7 +567,7 @@ TEST_F(ConnectionClosingTest, ClosingChannelImpliesClosingNode) {
   ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
 }
 
-TEST_F(ConnectionClosingTest, ClosingNodeLeadsToClosingServerEndChannel) {
+TEST_F(ConnectionTest, ClosingNodeLeadsToClosingServerEndChannel) {
   // Create connection to vfs.
   auto root = fidl::Endpoints<fio::Directory>::Create();
   ASSERT_EQ(ConnectClient(std::move(root.server)), ZX_OK);
@@ -581,7 +577,6 @@ TEST_F(ConnectionClosingTest, ClosingNodeLeadsToClosingServerEndChannel) {
                                                              zx::time::infinite_past(), &observed));
   ASSERT_FALSE(observed & ZX_CHANNEL_PEER_CLOSED);
 
-  ASSERT_EQ(loop().StartThread(), ZX_OK);
   auto result = fidl::WireCall(root.client)->Close();
   ASSERT_EQ(result.status(), ZX_OK);
   ASSERT_TRUE(result->is_ok()) << zx_status_get_string(result->error_value());
@@ -590,8 +585,6 @@ TEST_F(ConnectionClosingTest, ClosingNodeLeadsToClosingServerEndChannel) {
   ASSERT_EQ(root.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed),
             ZX_OK);
   ASSERT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
-
-  loop().Shutdown();
 }
 
 }  // namespace

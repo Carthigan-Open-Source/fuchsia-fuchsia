@@ -4,18 +4,18 @@
 
 #include <fidl/fuchsia.io/cpp/markers.h>
 #include <fidl/fuchsia.io/cpp/wire_types.h>
-#include <fidl/fuchsia.process.lifecycle/cpp/markers.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
+#include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/directory.h>
 #include <lib/fdio/fd.h>
 #include <lib/fidl/cpp/wire/channel.h>
+#include <lib/zx/result.h>
 #include <unistd.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -29,6 +29,7 @@
 #include "src/storage/blobfs/mount.h"
 #include "src/storage/blobfs/test/blob_utils.h"
 #include "src/storage/blobfs/test/unit/local_decompressor_creator.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 
 namespace blobfs {
@@ -38,14 +39,6 @@ constexpr uint32_t kBlockDeviceSize = 128 * 1024 * 1024;
 constexpr uint32_t kMaxBlobSize = 96 * 1024 * 1024;
 constexpr uint32_t kBlockSize = 512;
 constexpr uint32_t kNumBlocks = kBlockDeviceSize / kBlockSize;
-
-fidl::ClientEnd<fuchsia_io::Directory> ServeOutgoingDirectory(ComponentRunner& runner) {
-  auto root_endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
-  auto status = runner.ServeRoot(std::move(root_endpoints.server),
-                                 fidl::ServerEnd<fuchsia_process_lifecycle::Lifecycle>());
-  ZX_ASSERT(status.is_ok());
-  return std::move(root_endpoints.client);
-}
 
 fidl::ClientEnd<fuchsia_io::Directory> GetRootDirectory(
     fidl::ClientEnd<fuchsia_io::Directory>& outgoing) {
@@ -62,21 +55,32 @@ fidl::ClientEnd<fuchsia_io::Directory> GetRootDirectory(
 class BlobfsInstance {
  public:
   explicit BlobfsInstance()
-      : loop_(&kAsyncLoopConfigNoAttachToCurrentThread),
-        runner_(loop_, ComponentOptions{.pager_threads = 1}),
-        local_decompressor_creator_(LocalDecompressorCreator::Create().value()) {
-    loop_.StartThread();
+      : local_decompressor_creator_(LocalDecompressorCreator::Create().value()) {
     auto device = std::make_unique<block_client::FakeBlockDevice>(kNumBlocks, kBlockSize);
     ZX_ASSERT(FormatFilesystem(device.get(), FilesystemOptions{}) == ZX_OK);
-    auto outgoing = ServeOutgoingDirectory(runner_);
-    ZX_ASSERT(runner_
-                  .Configure(std::move(device),
-                             MountOptions{
-                                 .decompression_connector =
-                                     &local_decompressor_creator_->GetDecompressorConnector(),
-                                 .paging_threads = 1,
-                             })
-                  .is_ok());
+
+    auto [outgoing, outgoing_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    std::promise<zx::result<>> setup_promise;
+    std::future<zx::result<>> setup_future = setup_promise.get_future();
+    ZX_ASSERT(async::PostTask(loop_.dispatcher(), [this, device = std::move(device),
+                                                   outgoing_server = std::move(outgoing_server),
+                                                   promise = std::move(setup_promise)] mutable {
+                runner_ = std::make_unique<ComponentRunner>(loop_.dispatcher(),
+                                                            ComponentOptions{.pager_threads = 1});
+                zx::result<> status = runner_->ServeRoot(std::move(outgoing_server), {});
+                if (status.is_ok()) {
+                  status = runner_->Configure(
+                      std::move(device),
+                      MountOptions{
+                          .decompression_connector =
+                              &local_decompressor_creator_->GetDecompressorConnector(),
+                          .paging_threads = 1,
+                      });
+                }
+                promise.set_value(status);
+              }) == ZX_OK);
+    ZX_ASSERT(setup_future.get().is_ok());
+
     auto root = GetRootDirectory(outgoing);
     ZX_ASSERT(fdio_fd_create(root.TakeChannel().release(), root_fd_.reset_and_get_address()) ==
               ZX_OK);
@@ -93,9 +97,9 @@ class BlobfsInstance {
   const BlobReaderWrapper& blob_reader() const { return *blob_reader_; }
 
  private:
-  async::Loop loop_;
-  ComponentRunner runner_;
+  storage::BackgroundLoop loop_;
   std::unique_ptr<LocalDecompressorCreator> local_decompressor_creator_;
+  std::unique_ptr<ComponentRunner> runner_;
   fbl::unique_fd root_fd_;
   std::unique_ptr<BlobCreatorWrapper> blob_creator_;
   std::unique_ptr<BlobReaderWrapper> blob_reader_;

@@ -101,8 +101,6 @@ void BlobfsTestSetup::ShutdownVfs() {
   vfs()->TearDown();
 }
 
-BlobfsTestSetupWithThread::BlobfsTestSetupWithThread() { loop_.StartThread("blobfs-async-loop"); }
-
 std::unique_ptr<BlockDevice> BlobfsTestSetupWithThread::ShutdownBlobfs() {
   std::unique_ptr<BlockDevice> block_device;
   RunOnDispatcherThread(
@@ -117,11 +115,15 @@ BlobfsTestSetupWithThread::~BlobfsTestSetupWithThread() {
   if (blobfs_) {
     ShutdownBlobfs();
   }
+  vfs_.reset();
+  loop_.Shutdown();
 }
 
 std::unique_ptr<BlockDevice> BlobfsTestSetupWithThread::Unmount() {
   ShutdownVfs();
-  return ShutdownBlobfs();
+  auto block_device = ShutdownBlobfs();
+  vfs_.reset();
+  return block_device;
 }
 
 void BlobfsTestSetupWithThread::ShutdownVfs() {

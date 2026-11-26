@@ -4,10 +4,9 @@
 
 #include <fidl/fuchsia.io/cpp/common_types.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fidl/cpp/wire/wire_messaging_declarations.h>
+#include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
@@ -22,6 +21,7 @@
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/managed_vfs.h"
 #include "src/storage/lib/vfs/cpp/vfs_types.h"
 
@@ -46,10 +46,17 @@ class TestVNode : public fs::Vnode {
 };
 
 TEST(ConnectionRightsTest, GetBackingMemory) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_EQ(loop.StartThread(), ZX_OK);
+  storage::BackgroundLoop loop;
 
   std::unique_ptr<fs::ManagedVfs> vfs = std::make_unique<fs::ManagedVfs>(loop.dispatcher());
+  auto shutdown_vfs = fit::defer([&vfs]() {
+    sync_completion_t completion;
+    vfs->Shutdown([&completion](zx_status_t status) {
+      EXPECT_EQ(status, ZX_OK);
+      sync_completion_signal(&completion);
+    });
+    sync_completion_wait(&completion, zx::time::infinite().get());
+  });
 
   struct TestCase {
     fio::Flags serve_flags;
@@ -117,15 +124,8 @@ TEST(ConnectionRightsTest, GetBackingMemory) {
     }
   }
 
-  // Tear down the VFS. On completion, it will no longer rely on the async loop. Then, tear down the
-  // async loop.
-  sync_completion_t completion;
-  vfs->Shutdown([&completion](zx_status_t status) {
-    EXPECT_EQ(status, ZX_OK);
-    sync_completion_signal(&completion);
-  });
-  sync_completion_wait(&completion, zx::time::infinite().get());
-  loop.Shutdown();
+  // Tear down the VFS before `loop` shuts down on its own thread.
+  shutdown_vfs.call();
 }
 
 }  // namespace

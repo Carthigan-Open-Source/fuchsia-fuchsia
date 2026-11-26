@@ -5,7 +5,6 @@
 #ifndef SRC_STORAGE_BLOBFS_TEST_INTEGRATION_FDIO_TEST_H_
 #define SRC_STORAGE_BLOBFS_TEST_INTEGRATION_FDIO_TEST_H_
 
-#include <lib/async-loop/cpp/loop.h>
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/zx/resource.h>
 #include <zircon/types.h>
@@ -24,6 +23,7 @@
 #include "src/storage/blobfs/mount.h"
 #include "src/storage/blobfs/test/blob_utils.h"
 #include "src/storage/blobfs/test/unit/local_decompressor_creator.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 
 namespace blobfs {
@@ -32,13 +32,12 @@ namespace blobfs {
 class FdioTest : public testing::Test {
  public:
   FdioTest() = default;
+  ~FdioTest() override { loop_.Shutdown(); }
 
   void SetUp() override;
   void TearDown() override;
 
  protected:
-  async::Loop* loop() { return loop_.get(); }
-
   int outgoing_dir_fd() const { return outgoing_dir_fd_.get(); }
   // get a clone of the outgoing dir in handle form
   zx_handle_t outgoing_dir();
@@ -71,10 +70,12 @@ class FdioTest : public testing::Test {
   MountOptions mount_options_;
   fbl::unique_fd outgoing_dir_fd_;
   fbl::unique_fd root_fd_;
-  std::unique_ptr<ComponentRunner> runner_;
+  // Declared before `runner_` so `~BackgroundLoop()` runs after `~ComponentRunner()`;
+  // `~FdioTest()` explicitly calls `loop_.Shutdown()` before member destruction so the worker
+  // thread stops before `runner_` is destroyed.
+  storage::BackgroundLoop loop_{"blobfs test dispatcher"};
   std::unique_ptr<LocalDecompressorCreator> decompressor_creator_;
-
-  std::unique_ptr<async::Loop> loop_;  // Must be destroyed after the runner.
+  std::unique_ptr<ComponentRunner> runner_;
   std::unique_ptr<BlobCreatorWrapper> blob_creator_;
   std::unique_ptr<BlobReaderWrapper> blob_reader_;
 };

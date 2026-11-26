@@ -10,8 +10,6 @@
 #include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <fidl/fuchsia.unknown/cpp/markers.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/fd.h>
 #include <lib/fidl/cpp/wire/channel.h>
@@ -23,8 +21,8 @@
 #include <zircon/types.h>
 
 #include <cstring>
+#include <future>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +32,7 @@
 #include <gtest/gtest.h>
 #include <ramdevice-client/ramdisk.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/block_client/cpp/remote_block_device.h"
 #include "src/storage/lib/fs_management/cpp/admin.h"
 #include "src/storage/lib/fs_management/cpp/component.h"
@@ -49,6 +48,20 @@ namespace {
 template <bool repairable>
 class MountTestTemplate : public testing::Test {
  public:
+  ~MountTestTemplate() override {
+    if (runner_) {
+      // Ensure `runner_` has shut down before stopping `loop_` and destroying `runner_`. Closing
+      // `root_client_end_` triggers `Runner::OnNoConnections()` if shutdown was not already
+      // initiated (e.g., if `Unmount()` failed before `Admin::Shutdown`), without calling the
+      // non-idempotent `Runner::Shutdown()` a second time if `OnNoConnections()` or
+      // `Admin::Shutdown` already started shutdown.
+      root_client_end_.reset();
+      unmount_future_.wait();
+    }
+    loop_.Shutdown();
+    runner_.reset();
+  }
+
   void SetUp() final {
     ramdisk_ =
         ramdevice_client::Ramdisk::Create(/*block_size=*/512, /*block_count=*/1 << 16).value();
@@ -71,7 +84,6 @@ class MountTestTemplate : public testing::Test {
     auto endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
     root_client_end_ = std::move(endpoints.client);
     root_server_end_ = std::move(endpoints.server);
-    ASSERT_EQ(loop_.StartThread("minfs test dispatcher"), ZX_OK);
   }
 
   void ReadSuperblock(minfs::Superblock* out) {
@@ -83,14 +95,14 @@ class MountTestTemplate : public testing::Test {
   }
 
   void Unmount() {
-    if (unmounted_) {
+    if (unmounted_ || !runner_) {
       return;
     }
     // Unmount the filesystem, thereby terminating the minfs instance.
     auto admin_client = component::ConnectAt<fuchsia_fs::Admin>(root_client_end_.borrow());
     ASSERT_EQ(admin_client.status_value(), ZX_OK);
-    EXPECT_EQ(fidl::WireCall(*admin_client)->Shutdown().status(), ZX_OK);
     unmounted_ = true;
+    EXPECT_EQ(fidl::WireCall(*admin_client)->Shutdown().status(), ZX_OK);
   }
 
   void TearDown() final { Unmount(); }
@@ -129,17 +141,20 @@ class MountTestTemplate : public testing::Test {
     return root_fd;
   }
 
-  async::Loop& loop() { return loop_; }
-
   zx_status_t MountAndServe() {
-    auto runner = minfs::Runner::Create(loop().dispatcher(), bcache(), mount_options());
+    auto runner = minfs::Runner::Create(loop_.dispatcher(), bcache(), mount_options());
     if (runner.is_error()) {
       return runner.error_value();
     }
+    std::promise<void> unmount_promise;
+    std::future<void> unmount_future = unmount_promise.get_future();
+    runner->SetUnmountCallback(
+        [promise = std::move(unmount_promise)] mutable { promise.set_value(); });
     zx::result status = runner->ServeRoot(std::move(root_server_end_));
     if (status.is_error()) {
       return status.error_value();
     }
+    unmount_future_ = std::move(unmount_future);
     runner_ = *std::move(runner);
     return ZX_OK;
   }
@@ -151,8 +166,9 @@ class MountTestTemplate : public testing::Test {
   std::unique_ptr<minfs::Bcache> bcache_ = nullptr;
   fidl::ClientEnd<fuchsia_io::Directory> root_client_end_;
   fidl::ServerEnd<fuchsia_io::Directory> root_server_end_;
+  std::future<void> unmount_future_;
+  storage::BackgroundLoop loop_{"minfs test dispatcher"};
   std::unique_ptr<Runner> runner_;
-  async::Loop loop_ = async::Loop(&kAsyncLoopConfigNoAttachToCurrentThread);
 };
 
 using MountTest = MountTestTemplate<false>;

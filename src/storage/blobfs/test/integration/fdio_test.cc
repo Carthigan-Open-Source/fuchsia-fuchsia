@@ -6,9 +6,8 @@
 
 #include <fidl/fuchsia.fs/cpp/wire.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/async/cpp/executor.h>
+#include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/directory.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/diagnostics/reader/cpp/archive_reader.h>
@@ -19,11 +18,13 @@
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/channel.h>
+#include <lib/zx/result.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -48,8 +49,6 @@ constexpr uint64_t kBlockSize = 512;
 constexpr uint64_t kNumBlocks = 8192;
 
 void FdioTest::SetUp() {
-  loop_ = std::make_unique<async::Loop>(&kAsyncLoopConfigNoAttachToCurrentThread);
-
   auto device = std::make_unique<block_client::FakeBlockDevice>(kNumBlocks, kBlockSize);
   block_device_ = device.get();
   ASSERT_OK(FormatFilesystem(block_device_, FilesystemOptions{
@@ -64,13 +63,21 @@ void FdioTest::SetUp() {
   decompressor_creator_ = LocalDecompressorCreator::Create().value();
   mount_options_.decompression_connector = &decompressor_creator_->GetDecompressorConnector();
 
-  runner_ = std::make_unique<ComponentRunner>(
-      *loop_, ComponentOptions{.pager_threads = mount_options_.paging_threads});
-  ASSERT_OK(runner_->ServeRoot(std::move(outgoing_dir_server), {}));
-
-  ASSERT_OK(runner_->Configure(std::move(device), mount_options_));
-
-  ASSERT_OK(loop_->StartThread("blobfs test dispatcher"));
+  std::promise<zx::result<>> setup_promise;
+  std::future<zx::result<>> setup_future = setup_promise.get_future();
+  ASSERT_OK(async::PostTask(
+      loop_.dispatcher(), [this, outgoing_dir_server = std::move(outgoing_dir_server),
+                           device = std::move(device), promise = std::move(setup_promise)] mutable {
+        runner_ = std::make_unique<ComponentRunner>(
+            loop_.dispatcher(), ComponentOptions{.pager_threads = mount_options_.paging_threads});
+        runner_->SetUnmountCallback([this] { loop_.Quit(); });
+        zx::result<> status = runner_->ServeRoot(std::move(outgoing_dir_server), {});
+        if (status.is_ok()) {
+          status = runner_->Configure(std::move(device), mount_options_);
+        }
+        promise.set_value(status);
+      }));
+  ASSERT_OK(setup_future.get());
 
   auto root_client_or = fs_management::FsRootHandle(outgoing_dir_client);
   ASSERT_OK(root_client_or);
@@ -106,8 +113,7 @@ zx_handle_t FdioTest::outgoing_dir() {
 }
 
 void FdioTest::TakeSnapshot(inspect::Hierarchy* output) {
-  async::Loop loop = async::Loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  loop.StartThread("metric-collection-thread");
+  storage::BackgroundLoop loop("metric-collection-thread");
   async::Executor executor(loop.dispatcher());
 
   async_dispatcher_t* dispatcher = executor.dispatcher();
@@ -156,8 +162,7 @@ void FdioTest::TakeSnapshot(inspect::Hierarchy* output) {
     std::unique_lock<std::mutex> lock(m);
     cv.wait(lock, [&] { return done; });
   }
-  loop.Quit();
-  loop.JoinThreads();
+  loop.Shutdown();
 }
 
 void FdioTest::GetUintMetricFromHierarchy(const inspect::Hierarchy& hierarchy,

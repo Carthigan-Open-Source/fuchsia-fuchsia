@@ -5,8 +5,6 @@
 #include <fcntl.h>
 #include <fidl/fuchsia.fs/cpp/common_types.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fdio/cpp/caller.h>
 #include <lib/fdio/directory.h>
 #include <lib/fidl/cpp/wire/channel.h>
@@ -20,7 +18,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <future>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -28,6 +25,7 @@
 #include <fbl/unique_fd.h>
 #include <zxtest/zxtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/memfs/mounted_memfs.h"
 
 namespace {
@@ -35,8 +33,7 @@ namespace {
 namespace fio = fuchsia_io;
 
 TEST(FidlTests, TestFidlBasic) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_OK(loop.StartThread());
+  storage::BackgroundLoop loop;
 
   zx::result memfs = MountedMemfs::Create(loop.dispatcher(), "/fidltmp");
   ASSERT_OK(memfs);
@@ -69,17 +66,10 @@ TEST(FidlTests, TestFidlBasic) {
   ASSERT_FALSE(describe_result.value().has_observer());
   ASSERT_OK(fidl::WireCall(client)->Close());
   client.TakeChannel();
-
-  std::promise<zx_status_t> promise;
-  memfs.value()->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-  ASSERT_EQ(promise.get_future().get(), ZX_OK);
-
-  loop.Shutdown();
 }
 
 TEST(FidlTests, TestFidlOpenReadOnly) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_OK(loop.StartThread());
+  storage::BackgroundLoop loop;
 
   zx::result memfs = MountedMemfs::Create(loop.dispatcher(), "/fidltmp-ro");
   ASSERT_OK(memfs);
@@ -103,12 +93,6 @@ TEST(FidlTests, TestFidlOpenReadOnly) {
                                         fio::wire::Flags::kPermReadBytes |
                                         fio::wire::Flags::kPermGetAttributes);
   endpoints.client.TakeChannel().reset();
-
-  std::promise<zx_status_t> promise;
-  memfs.value()->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-  ASSERT_EQ(promise.get_future().get(), ZX_OK);
-
-  loop.Shutdown();
 }
 
 void QueryInfo(const char* path, fuchsia_io::wire::FilesystemInfo* info) {
@@ -131,8 +115,7 @@ void QueryInfo(const char* path, fuchsia_io::wire::FilesystemInfo* info) {
 }
 
 TEST(FidlTests, TestFidlQueryFilesystem) {
-  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  ASSERT_OK(loop.StartThread());
+  storage::BackgroundLoop loop;
 
   zx::result memfs = MountedMemfs::Create(loop.dispatcher(), "/fidltmp-basic");
   ASSERT_OK(memfs);
@@ -145,12 +128,6 @@ TEST(FidlTests, TestFidlQueryFilesystem) {
 
   ASSERT_EQ(info.total_bytes, zx_system_get_physmem());
   ASSERT_EQ(info.used_bytes, 0);
-
-  std::promise<zx_status_t> promise;
-  memfs.value()->Shutdown([&promise](zx_status_t status) { promise.set_value(status); });
-  ASSERT_EQ(promise.get_future().get(), ZX_OK);
-
-  loop.Shutdown();
 }
 
 }  // namespace

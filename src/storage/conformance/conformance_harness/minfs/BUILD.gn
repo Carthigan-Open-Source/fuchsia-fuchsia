@@ -15,6 +15,7 @@ executable("bin") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/storage/lib/background_loop",
     "//src/storage/lib/block_client/cpp:fake_device",
     "//src/storage/lib/vfs/cpp",
     "//src/storage/minfs",

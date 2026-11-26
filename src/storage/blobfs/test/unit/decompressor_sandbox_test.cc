@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.blobfs.internal/cpp/wire.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fzl/owned-vmo-mapper.h>
 #include <lib/zx/fifo.h>
@@ -34,6 +32,7 @@
 #include "src/storage/blobfs/compression/external_decompressor.h"
 #include "src/storage/blobfs/compression/seekable_decompressor.h"
 #include "src/storage/blobfs/compression_settings.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 
 namespace blobfs {
 namespace {
@@ -90,8 +89,7 @@ class DecompressorSandboxTest : public ::testing::Test {
     ASSERT_EQ(ZX_OK,
               zx::fifo::create(16, sizeof(wire::DecompressRequest), 0, &fifo_, &remote_fifo));
 
-    async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-    loop.StartThread();
+    storage::BackgroundLoop loop;
     zx::result endpoints = fidl::CreateEndpoints<fuchsia_blobfs_internal::DecompressorCreator>();
     ASSERT_TRUE(endpoints.is_ok());
     auto binding =
@@ -102,8 +100,6 @@ class DecompressorSandboxTest : public ::testing::Test {
     ASSERT_TRUE(result.ok());
     ASSERT_EQ(ZX_OK, result->status);
     binding.Unbind();
-    loop.Quit();
-    loop.JoinThreads();
   }
 
   void TearDown() override {

@@ -14,10 +14,12 @@ fx_cc_binary(
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.io.test:fuchsia.io.test_cpp",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/syslog/cpp",
+        "//src/storage/lib/background_loop",
         "//src/storage/lib/vfs/cpp",
         "//src/testing/fidl:placeholders_cpp",
         "//zircon/system/ulib/fbl",

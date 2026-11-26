@@ -4,8 +4,6 @@
 
 #include "src/storage/fs_test/test_filesystem.h"
 
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/diagnostics/reader/cpp/archive_reader.h>
 #include <lib/fdio/cpp/caller.h>
@@ -17,6 +15,7 @@
 
 #include "sdk/lib/syslog/cpp/macros.h"
 #include "src/storage/fs_test/crypt_service.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 
 namespace fs_test {
 
@@ -112,8 +111,7 @@ void TestFilesystem::TakeSnapshot(std::optional<InspectData>* out) const {
   ASSERT_NE(nullptr, out) << "out parameter must be non-null";
   ASSERT_EQ(std::nullopt, *out) << "out parameter will overwrite value already held";
 
-  async::Loop loop = async::Loop(&kAsyncLoopConfigNoAttachToCurrentThread);
-  loop.StartThread("inspect-snapshot-thread");
+  storage::BackgroundLoop loop("inspect-snapshot-thread");
   async::Executor executor(loop.dispatcher());
 
   std::condition_variable cv;
@@ -142,8 +140,7 @@ void TestFilesystem::TakeSnapshot(std::optional<InspectData>* out) const {
     std::unique_lock<std::mutex> lock(m);
     cv.wait(lock, [&done]() { return done; });
   }
-  loop.Quit();
-  loop.JoinThreads();
+  loop.Shutdown();
 
   ASSERT_TRUE(data_or_err.is_ok())
       << "Failed to obtain inspect tree snapshot: " << data_or_err.take_error();

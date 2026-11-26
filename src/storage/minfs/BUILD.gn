@@ -132,6 +132,7 @@ static_library("minfs") {
       "//sdk/lib/syslog/cpp",
       "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
       "//src/storage/fvm:client",
+      "//src/storage/lib/background_loop",
       "//src/storage/lib/vfs/cpp/journal",
       "//zircon/system/ulib/fzl",
       "//zircon/system/ulib/inspect",

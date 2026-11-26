@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.io/cpp/markers.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/loop.h>
 #include <lib/fdio/namespace.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/zx/result.h>
@@ -15,11 +13,13 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <future>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "src/storage/fs_test/fs_test.h"
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/fs_management/cpp/mount.h"
 #include "src/storage/lib/fs_management/cpp/options.h"
 #include "src/storage/memfs/memfs.h"
@@ -29,7 +29,7 @@ namespace {
 
 class MemfsInstance : public fs_test::FilesystemInstance {
  public:
-  MemfsInstance() : loop_(&kAsyncLoopConfigNeverAttachToThread) {}
+  MemfsInstance() = default;
   ~MemfsInstance() override { Shutdown(); }
 
   zx::result<> Format(const fs_test::TestFilesystemOptions&) override {
@@ -48,9 +48,6 @@ class MemfsInstance : public fs_test::FilesystemInstance {
 
     if (zx_status_t status = memfs->ServeDirectory(std::move(root), std::move(server.value()));
         status != ZX_OK) {
-      return zx::error(status);
-    }
-    if (zx_status_t status = loop_.StartThread(); status != ZX_OK) {
       return zx::error(status);
     }
     memfs_ = std::move(memfs);
@@ -87,15 +84,22 @@ class MemfsInstance : public fs_test::FilesystemInstance {
 
  private:
   void Shutdown() {
-    loop_.Quit();
-    loop_.JoinThreads();
-    zx_status_t status = loop_.ResetQuit();
-    ZX_ASSERT_MSG(status == ZX_OK, "%s", zx_status_get_string(status));
+    root_.reset();
+    if (memfs_) {
+      std::promise<zx_status_t> promise;
+      std::future<zx_status_t> future = promise.get_future();
+      memfs_->Shutdown([promise = std::move(promise)](zx_status_t status) mutable {
+        promise.set_value(status);
+      });
+      zx_status_t status = future.get();
+      ZX_ASSERT_MSG(status == ZX_OK, "%s", zx_status_get_string(status));
+      memfs_.reset();
+    }
   }
 
-  fidl::ClientEnd<fuchsia_io::Directory> root_;
+  storage::BackgroundLoop loop_{"memfs-fs-test"};
   std::unique_ptr<memfs::Memfs> memfs_;
-  async::Loop loop_;
+  fidl::ClientEnd<fuchsia_io::Directory> root_;
 };
 
 class MemfsFilesystem : public fs_test::FilesystemImpl<MemfsFilesystem> {

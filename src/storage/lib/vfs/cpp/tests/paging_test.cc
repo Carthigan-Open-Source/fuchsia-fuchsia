@@ -6,8 +6,6 @@
 #include <fidl/fuchsia.io/cpp/common_types.h>
 #include <fidl/fuchsia.io/cpp/markers.h>
 #include <fidl/fuchsia.io/cpp/wire_types.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/fdio/fd.h>
 #include <lib/fdio/fdio.h>
 #include <lib/fdio/io.h>
@@ -33,7 +31,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,6 +38,7 @@
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
+#include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/paged_vfs.h"
 #include "src/storage/lib/vfs/cpp/paged_vnode.h"
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
@@ -227,9 +225,7 @@ const char kFileDirtyErrName[] = "file_dirty_err";
 
 class PagingTest : public testing::Test {
  public:
-  PagingTest()
-      : main_loop_(&kAsyncLoopConfigNoAttachToCurrentThread),
-        vfs_loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {
+  PagingTest() {
     // Generate contents for the canned file. This uses a repeating pattern of an odd number of
     // bytes so we don't get a page-aligned pattern.
     file1_contents_.resize(kFile1Size);
@@ -252,20 +248,25 @@ class PagingTest : public testing::Test {
         sync_completion_signal(&completion);
       });
       sync_completion_wait(&completion, zx::time::infinite().get());
-      vfs_->TearDown();
     }
 
-    if (vfs_thread_) {
-      vfs_loop_.Quit();
-      vfs_thread_->join();
+    // Shut down and join `vfs_loop_` before `TearDown()` and destroying `vfs_`, so pending
+    // `ZX_VMO_ZERO_CHILDREN` waits are canceled on the dispatcher thread and cannot race with
+    // `TearDown()` or access a freed `PagedVfs`.
+    vfs_loop_.Shutdown();
+
+    if (vfs_) {
+      vfs_->TearDown();
+      root_.reset();
+      file1_.reset();
+      file_err_.reset();
+      file_dirty_err_.reset();
+      vfs_.reset();
     }
   }
 
   // Creates the VFS and returns an FD to the root directory.
   int CreateVfs(int num_pager_threads) {
-    // Start the VFS worker thread.
-    vfs_thread_ = std::make_unique<std::thread>([this]() { VfsThreadProc(); });
-
     // Start the VFS and pager objects.
     vfs_ = std::make_unique<PagedVfs>(vfs_loop_.dispatcher(), num_pager_threads);
     EXPECT_TRUE(vfs_->Init().is_ok());
@@ -313,15 +314,9 @@ class PagingTest : public testing::Test {
   fbl::RefPtr<PagingTestFile> file_dirty_err_;
 
  private:
-  // The VFS needs to run on a separate thread to handle the FIDL requests from the test because
-  // the FDIO calls from the main thread are blocking.
-  void VfsThreadProc() { vfs_loop_.Run(); }
-
   // This test requires two threads because the main thread needs to make blocking calls that are
   // serviced by the VFS on the background thread.
-  async::Loop main_loop_;
-  std::unique_ptr<std::thread> vfs_thread_;
-  async::Loop vfs_loop_;
+  storage::BackgroundLoop vfs_loop_{"paging-test-vfs"};
 
   fbl::RefPtr<PseudoDir> root_;
 };
