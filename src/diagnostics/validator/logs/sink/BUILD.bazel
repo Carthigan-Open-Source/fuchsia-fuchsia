@@ -1,0 +1,187 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":log-sink-validator-cpp",
+        ":log-sink-validator-rust",
+        ":sink-validator-tests",
+    ],
+    visibility = ["//src/diagnostics:__pkg__"],
+)
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "sink_validator",
+    crate_name = "sink_validator",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:proptest-derive",
+    ],
+    # In GN, `testonly = true` targets omit `clippy_warn_production` (which
+    # enables `clippy::redundant_clone`), whereas Bazel `clippy_warn_all`
+    # bakes `CLIPPY_WARN_PRODUCTION` in and trips `redundant_clone` in
+    # `src/main.rs:580`.
+    rustc_flags = ["-Aclippy::redundant_clone"],
+    # Fuchsia-only: uses //sdk/rust/zx, //src/diagnostics/lib/ring-buffer, and RealmBuilder.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/rust/zx",
+        "//src/diagnostics/lib/ring-buffer",
+        "//src/diagnostics/validator/logs/fidl:fuchsia.validate.logs_rust",
+        "//src/diagnostics/validator/logs/rust/utils",
+        "//src/lib/diagnostics/log/encoding/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:proptest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "sink_validator",
+)
+
+rustc_test(
+    name = "sink_validator_bin_test",
+    crate = ":bin",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # Same as `:bin`: GN `testonly` targets omit `clippy_warn_production`.
+    rustc_flags = ["-Aclippy::redundant_clone"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_component(
+    name = "sink-validator-tests_component",
+    binary = ":sink_validator_bin_test",
+    component_name = "sink-validator-tests",
+)
+
+fx_package(
+    name = "sink-validator-tests_package",
+    package_name = "sink-validator-tests",
+    testonly = True,
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":sink-validator-tests_component"],
+)
+
+fx_test(
+    name = "sink-validator-tests",
+    max_log_severity = "ERROR",
+    package = ":sink-validator-tests_package",
+)
+
+### C++ ###
+
+fx_component_manifest(
+    name = "sink-validator-for-cpp_manifest",
+    testonly = True,
+    component_name = "sink-validator-for-cpp",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/validator-cpp.cml",
+)
+
+fx_test_component(
+    name = "sink-validator-for-cpp",
+    compiled_manifest = ":sink-validator-for-cpp_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "log-sink-validator-cpp_package",
+    package_name = "log-sink-validator-cpp",
+    testonly = True,
+    components = [
+        "//src/diagnostics/validator/logs/sink/puppet/cpp:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":sink-validator-for-cpp"],
+)
+
+fx_test(
+    name = "log-sink-validator-cpp",
+    max_log_severity = "ERROR",
+    package = ":log-sink-validator-cpp_package",
+)
+
+### Rust ###
+
+fx_component_manifest(
+    name = "sink-validator-for-rust_manifest",
+    testonly = True,
+    component_name = "sink-validator-for-rust",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/validator-rust.cml",
+)
+
+fx_test_component(
+    name = "sink-validator-for-rust",
+    compiled_manifest = ":sink-validator-for-rust_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "log-sink-validator-rust_package",
+    package_name = "log-sink-validator-rust",
+    testonly = True,
+    components = [
+        "//src/diagnostics/validator/logs/sink/puppet/rust:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":sink-validator-for-rust"],
+)
+
+fx_test(
+    name = "log-sink-validator-rust",
+    max_log_severity = "ERROR",
+    package = ":log-sink-validator-rust_package",
+)

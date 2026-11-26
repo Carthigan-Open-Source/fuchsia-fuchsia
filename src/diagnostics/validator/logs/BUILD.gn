@@ -12,6 +12,5 @@ group("tests") {
   deps = [
     "ddk:tests",
     "encoding:tests",
-    "sink:tests",
   ]
 }

@@ -38,5 +38,6 @@ test_suite(
         "//src/diagnostics/lib/validating-log-listener:tests",
         "//src/diagnostics/log_listener:tests",
         "//src/diagnostics/tests/inspect-system:tests",
+        "//src/diagnostics/validator/logs/sink:tests",
     ],
 )
