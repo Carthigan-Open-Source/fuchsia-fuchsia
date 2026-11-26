@@ -1296,6 +1296,9 @@ impl PagedObjectHandle {
         if range.start == range.end {
             return Err(anyhow!(FxfsError::InvalidArgs));
         }
+        // Allocate can grow the file to `range.end`, so it must respect the same limit as truncate.
+        // MAX_FILE_SIZE is page aligned, so the block-aligned allocation end stays within it too.
+        ensure!(range.end <= MAX_FILE_SIZE, FxfsError::TooBig);
 
         // We want to make sure that flushing, truncate, and allocate are all mutually exclusive,
         // so they all grab the same truncate lock.
@@ -2100,6 +2103,16 @@ mod tests {
 
         file.resize(MAX_FILE_SIZE).await.unwrap().expect("resize should succeed");
         file.resize(MAX_FILE_SIZE + 1).await.unwrap().expect_err("resize should fail");
+        let status = file
+            .allocate(MAX_FILE_SIZE, 1, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect_err("allocate past MAX_FILE_SIZE should fail");
+        assert_eq!(status, zx::Status::FILE_BIG);
+        let node_attrs =
+            get_attributes_checked(&file, fio::NodeAttributesQuery::CONTENT_SIZE).await;
+        assert_eq!(node_attrs.immutable_attributes.content_size.unwrap(), MAX_FILE_SIZE);
 
         close_file_checked(file).await;
         fixture.close().await;
