@@ -46,10 +46,7 @@ rustc_library("bitrs") {
     ":*",
     "//src/lib/bitrs/examples:*",
     "//src/performance/lib/fxt/rust:*",
-    "//zircon/kernel/dev/coresight:*",
-    "//zircon/kernel/dev/hw_rng/qcom_rng:*",
-    "//zircon/kernel/lib/arch:*",
-    "//zircon/kernel/object:*",
+    "//zircon/kernel/*",
   ]
   with_unit_tests = true
   deps = [ "//third_party/rust_crates:zerocopy" ]
