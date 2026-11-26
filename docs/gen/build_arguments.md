@@ -1779,7 +1779,7 @@ Enable compression of debug sections.
 
 **Current value (from the default):** `"zstd"`
 
-From //build/config/compiler.gni:140
+From //build/config/compiler.gni:145
 
 ### config_have_heap
 
@@ -1993,7 +1993,7 @@ From //src/storage/fshost/generated_fshost_config.gni:12
 
 **Current value (from the default):** `"debug"`
 
-From //build/config/compiler.gni:93
+From //build/config/compiler.gni:98
 
 ### default_configs
 
@@ -3456,7 +3456,7 @@ Explicitly specify DWARF version used.
 
 **Current value (from the default):** `5`
 
-From //build/config/compiler.gni:114
+From //build/config/compiler.gni:119
 
 ### e2e_test_labels
 
