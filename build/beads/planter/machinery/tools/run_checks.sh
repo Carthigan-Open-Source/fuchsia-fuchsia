@@ -665,11 +665,31 @@ def _format_script_blocking_summary(findings_list):
     )
 
 
+# Build a CoderReport.modified_files reminder when HEAD already holds the task commit.
+def _format_committed_head_modified_files_note(changed_list):
+    files_preview = ", ".join(f"`{p}`" for p in changed_list[:8])
+    if len(changed_list) > 8:
+        files_preview += f", ... ({len(changed_list)} total)"
+    return (
+        "Because `HEAD` already holds this task's committed migration "
+        "(`HEAD~1..HEAD`), list all `HEAD~1..HEAD` changed files in "
+        f"`CoderReport.modified_files` ({files_preview}) -- NEVER `[]`, "
+        "even after a rebase or commit-message-only `git commit --amend` "
+        "with a clean working tree, or Planter's upload gate will reject "
+        "it with `migration_sanity/empty_migration_diff`."
+    )
+
+
 # Format the clean-pass footer, distinguishing an intentionally unmigrated
 # blocked or upstream-relocated target (where Planter's post-turn upload gate
 # emits expected empty_migration_diff) from a normal non-empty migration diff.
-def _format_clean_pass_summary(findings_list, changed_raw):
-    has_changed = bool((changed_raw or "").strip())
+def _format_clean_pass_summary(
+    findings_list, changed_raw, resolved_base="", wdir=""
+):
+    changed_list = [
+        f.strip() for f in (changed_raw or "").splitlines() if f.strip()
+    ]
+    has_changed = bool(changed_list)
     is_blocked_unmigrated = any(
         f.get("category")
         in (
@@ -706,11 +726,23 @@ def _format_clean_pass_summary(findings_list, changed_raw):
             "disputed). Otherwise author the migration edits in "
             "`$PLANTER_WORKDIR` and re-run `run_checks.sh` before reporting."
         )
-    return (
+    base_pass = (
         "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` "
         "checks. Set `disputed_findings` to `[]` in `CoderReport` (drop any "
         "prior-patchset or Gerrit thread disputes for checks that now pass; "
         "never run in-tree `build/beads/` check scripts directly)."
+    )
+    is_committed_head = resolved_base == "HEAD~1" or (
+        bool(wdir)
+        and os.path.isdir(wdir)
+        and not pcl.has_uncommitted_worktree_edits(wdir)
+    )
+    if is_committed_head:
+        return base_pass + " " + _format_committed_head_modified_files_note(
+            changed_list
+        )
+    return base_pass + (
+        " List all changed migration files in `CoderReport.modified_files`."
     )
 
 
@@ -805,10 +837,27 @@ if blocking_findings:
                 "Gerrit review thread, so write a short, factual message addressed to "
                 "a human."
             )
+            if resolved_changed_files and (
+                change_base == "HEAD~1"
+                or (
+                    bool(workdir)
+                    and os.path.isdir(workdir)
+                    and not pcl.has_uncommitted_worktree_edits(workdir)
+                )
+            ):
+                print(
+                    "NOTE: "
+                    + _format_committed_head_modified_files_note(
+                        resolved_changed_files
+                    )
+                )
 else:
     print(
         _format_clean_pass_summary(
-            all_findings, os.environ.get("PLANTER_CHANGED_FILES", "")
+            all_findings,
+            os.environ.get("PLANTER_CHANGED_FILES", ""),
+            resolved_base=change_base,
+            wdir=workdir,
         )
     )
 if any(f["category"] == "workspace_write_error" for f in blocking_findings):

@@ -620,7 +620,11 @@ _GN_NON_LIBRARY_VIS_RULES = frozenset(
         "cc_test_executable",
         "rustc_test",
         "go_test",
+        "go_library",
+        "go_binary",
         "python_host_test",
+        "python_library",
+        "python_binary",
         "host_test",
         "host_test_data",
         "fuchsia_unittest_package",
@@ -637,11 +641,35 @@ _GN_NON_LIBRARY_VIS_RULES = frozenset(
     }
 )
 
+# Auxiliary test, example, benchmark, script, skill, and tool subdirectories nested
+# under //sdk/lib or //zircon/system/ulib are not public SDK/ulib library packages.
+_NON_PUBLIC_SDK_ULIB_SUBDIRS = frozenset(
+    {
+        "bench",
+        "benchmarks",
+        "example",
+        "examples",
+        "scripts",
+        "skills",
+        "test",
+        "tests",
+        "tools",
+    }
+)
+
 
 def is_public_sdk_or_ulib_pkg(pkg_path):
     """Returns True for SDK and Zircon ulib library packages intended for tree-wide callers."""
     p = (pkg_path or "").strip("/")
-    return p.startswith(("sdk/lib/", "zircon/system/ulib/"))
+    if p.startswith("sdk/lib/"):
+        rest = p[len("sdk/lib/") :].split("/")
+    elif p.startswith("zircon/system/ulib/"):
+        rest = p[len("zircon/system/ulib/") :].split("/")
+    else:
+        return False
+    return bool(rest and rest[0]) and not (
+        _NON_PUBLIC_SDK_ULIB_SUBDIRS.intersection(rest)
+    )
 
 
 def get_orig_gn_unrestricted_targets(workdir, pkg_path, change_base=None):
@@ -860,7 +888,19 @@ def recommend_visibility(
         and target_name not in non_gn_synced_targets
         and orig_gn_unrestricted_targets
         and target_name in orig_gn_unrestricted_targets
-        and (target_name in idk_targets or is_public_sdk_or_ulib_pkg(pkg_norm))
+        and (
+            target_name in idk_targets
+            or (
+                is_public_sdk_or_ulib_pkg(pkg_norm)
+                and (
+                    bool(pkgs)
+                    or not workdir
+                    or os.path.isfile(
+                        os.path.join(workdir, pkg_norm, "BUILD.gn")
+                    )
+                )
+            )
+        )
     ):
         return ["//:__subpackages__"]
     if target_name and not globally_used and orig_gn_vis_map and workdir:

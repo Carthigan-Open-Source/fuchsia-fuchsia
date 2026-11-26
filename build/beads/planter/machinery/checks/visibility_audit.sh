@@ -1612,10 +1612,19 @@ for rel_path in sorted(candidate_files):
             and len(distinct_areas) >= 2
         ) or is_shard_rule
 
+        # Host scripting rules (py_library, go_library) are not public SDK or Zircon ulib APIs.
         is_public_lib_rule = (
             func_name.startswith("idk_")
-            or func_name.endswith(("_library", "_library_zx", "_headers"))
+            or (
+                func_name.endswith(("_library", "_library_zx", "_headers"))
+                and func_name not in ("py_library", "go_library")
+            )
             or func_name == "alias"
+        )
+        has_pkg_gn_file = os.path.isfile(
+            os.path.join(workdir, pkg_path, "BUILD.gn")
+            if pkg_path
+            else os.path.join(workdir, "BUILD.gn")
         )
         is_unrestricted_public_lib = (
             not is_test_rule
@@ -1627,7 +1636,17 @@ for rel_path in sorted(candidate_files):
             and is_public_lib_rule
             # testonly libraries are never tree-wide SDK API, so narrowing them is allowed.
             and not (is_testonly and not func_name.startswith("idk_"))
-            and (func_name.startswith("idk_") or rl.is_public_sdk_or_ulib_pkg(pkg_path))
+            and (
+                func_name.startswith("idk_")
+                or (
+                    rl.is_public_sdk_or_ulib_pkg(pkg_path)
+                    and (
+                        bool(target_rdeps)
+                        or has_macro_injected_rdeps
+                        or has_pkg_gn_file
+                    )
+                )
+            )
         )
         # Allow `//:__subpackages__` on non-test GN-synced `fostr_fidl` formatting
         # libraries whose base GN target had unrestricted visibility so callers across
@@ -2113,17 +2132,42 @@ for rel_path in sorted(candidate_files):
                     and not allow_broad_test_vis
                     and not allow_unrestricted_gn_subpkgs
                 ):
+                    b2g_step = (
+                        " and re-run fx bazel2gn"
+                        if is_gn_synced_target and has_pkg_gn_file
+                        else ""
+                    )
+                    if not rec_target_vis and len(target_rdeps) == 0:
+                        if func_name in PUBLIC_BY_DEFAULT_TYPES:
+                            disguised_rem = (
+                                f"Replace '//:__subpackages__' on '{target_name}' with "
+                                'visibility = ["//visibility:private"] as no external '
+                                f"packages depend on it{b2g_step}."
+                            )
+                        else:
+                            disguised_rem = (
+                                f"Omit 'visibility' on '{target_name}' (default "
+                                "package-private) as no external packages depend on "
+                                f"it{b2g_step}."
+                            )
+                    else:
+                        disguised_rem = (
+                            f"Replace '//:__subpackages__' with "
+                            f"{json.dumps(rec_target_vis)}{b2g_step}."
+                        )
                     emit_finding(
                         "disguised_public_visibility",
                         "error",
                         rel_path,
                         lineno,
                         (
-                            f"Target '{target_name}' uses '//:__subpackages__' in visibility, but only "
-                            f"{len(target_rdeps)} package(s) across {len(distinct_areas)} area(s) depend on '{target_name}'. "
-                            "Reserve '//:__subpackages__' for foundational libraries with widespread tree-wide usage."
+                            f"Target '{target_name}' uses '//:__subpackages__' in visibility, "
+                            f"but only {len(target_rdeps)} package(s) across "
+                            f"{len(distinct_areas)} area(s) depend on '{target_name}'. "
+                            "Reserve '//:__subpackages__' for foundational libraries with "
+                            "widespread tree-wide usage."
                         ),
-                        f"Replace '//:__subpackages__' with {json.dumps(rec_target_vis)} and re-run fx bazel2gn.",
+                        disguised_rem,
                     )
             else:
                 if val.startswith("//" + rl.VG_ROOT + "/") or (

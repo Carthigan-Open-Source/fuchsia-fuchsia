@@ -76,6 +76,13 @@ set -euo pipefail
 #      `alwayslink = True`.
 #   5. static_library_with_alwayslink (error): a former static_library sets
 #      `alwayslink = True`.
+# - If a convertible non-test base GN target is missing from both BUILD.bazel
+#   and BUILD.gn, emit `missing_migrated_target` (error), unless the dropped
+#   target is provably unbuildable dead code (declares pre-existing missing
+#   static source files at both change base and working tree, or transitively
+#   depends on such a dropped target in the same package, with zero external or
+#   live same-package callers), in which case emit
+#   `dropped_unbuildable_dead_target` (INFO).
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -93,6 +100,10 @@ try:
     import planter_check_lib as pcl
 except ImportError:
     pcl = None
+try:
+    import rdeps_lib as _rl
+except ImportError:
+    _rl = None
 
 workdir = os.path.abspath(sys.argv[1])
 target_dir = sys.argv[2].strip().strip("/")
@@ -1015,6 +1026,376 @@ def check_renamed_cc_test_executable_lto_config(
                 )
 
 
+# Check whether `rel_path` existed in git at `ref` (fail closed on git error).
+def _git_path_exists_at_ref(ref, rel_path):
+    try:
+        res = subprocess.run(
+            ["git", "-C", workdir, "cat-file", "-e", f"{ref}:{rel_path}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+    except OSError:
+        return True
+
+
+# Return only top-level statements inside a GN target `{...}` body (excluding
+# nested `if`/`foreach` blocks) so conditional source lists are ignored.
+def _top_level_gn_body_code(body):
+    out = []
+    depth, in_quote, i = 0, False, 0
+    n = len(body)
+    while i < n:
+        c = body[i]
+        if in_quote:
+            if depth == 1:
+                out.append(c)
+            if c == "\\" and i + 1 < n:
+                if depth == 1:
+                    out.append(body[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_quote = False
+        elif c == '"':
+            in_quote = True
+            if depth == 1:
+                out.append(c)
+        elif c == "{":
+            depth += 1
+            if depth == 1:
+                out.append(c)
+        elif c == "}":
+            if depth == 1:
+                out.append(c)
+            depth = max(0, depth - 1)
+        elif depth == 1:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+# Return pre-existing missing unconditional static source files declared by base GN
+# target `target_name` (absent both in `workdir` and at `change_base`). Returns []
+# if any definition of `target_name` has no missing static sources.
+def _missing_static_gn_sources(before_gn, pkg, target_name):
+    if not before_gn:
+        return []
+    code = blank_comments(before_gn)
+    tmpl_spans = [
+        (tm.start(), call_end(code, tm.end() - 1))
+        for tm in GN_TEMPLATE.finditer(code)
+    ]
+    pat = re.compile(
+        r'\b([A-Za-z_]\w*)\(\s*"' + re.escape(target_name) + r'"\s*\)\s*\{'
+    )
+    found_defs = 0
+    all_missing = set()
+    for m in pat.finditer(code):
+        if m.group(1) in NOT_TARGETS or any(s <= m.start() < e for s, e in tmpl_spans):
+            continue
+        found_defs += 1
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        top = _top_level_gn_body_code(body)
+        static_srcs = []
+        for sm in re.finditer(
+            r"(?<![\w.])(?:sources|public)\s*\+?=\s*\[([^\]]*)\]", top
+        ):
+            static_srcs.extend(re.findall(r'"([^"]+)"', sm.group(1)))
+        for sm in re.finditer(
+            r'(?<![\w.])(?:source|source_root|rules)\s*=\s*"([^"]+)"', top
+        ):
+            static_srcs.append(sm.group(1))
+        def_missing = []
+        for src in static_srcs:
+            src = src.strip()
+            if not src or "$" in src or "*" in src or src.startswith("/"):
+                continue
+            rel_src = os.path.normpath(os.path.join(pkg, src)).replace(os.sep, "/")
+            if rel_src.startswith("..") or os.path.isabs(rel_src):
+                continue
+            abs_src = os.path.join(workdir, rel_src)
+            if not os.path.exists(abs_src) and not _git_path_exists_at_ref(
+                change_base, rel_src
+            ):
+                def_missing.append(src)
+        if not def_missing:
+            return []
+        all_missing.update(def_missing)
+    return sorted(all_missing) if found_defs > 0 else []
+
+
+# Check whether target label component `ref_t` names `target_name` or one of its
+# generated subtargets (such as `<target>_cpp`), without attributing another live
+# target with a shared prefix to `target_name`.
+def _matches_target_or_subtarget(ref_t, target_name, live_target_names):
+    if not ref_t or ref_t in ("*", "__pkg__", "__subpackages__"):
+        return False
+    if ref_t == target_name:
+        return True
+    if any(ref_t.startswith(target_name + sep) for sep in ("_", "-", ".")):
+        if ref_t in live_target_names:
+            return False
+        if any(
+            ln != target_name
+            and len(ln) > len(target_name)
+            and any(ref_t.startswith(ln + sep) for sep in ("_", "-", "."))
+            for ln in live_target_names
+        ):
+            return False
+        return True
+    return False
+
+
+# Scan GN or Starlark `text` (at directory `ref_dir`) for label references to
+# `//<pkg>:<target_name>` or its generated subtargets.
+def _text_refs_target(
+    text, ref_dir, pkg, target_name, live_target_names, same_pkg_only=False
+):
+    if not text:
+        return False
+    code = blank_comments(text)
+    for m in re.finditer(r'"([^"]+)"', code):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        lbl = raw.split("(", 1)[0].strip()
+        if lbl.startswith("@//"):
+            lbl = lbl[1:]
+        if not lbl or lbl.startswith("@"):
+            continue
+        if lbl.startswith(":"):
+            ref_pkg = ref_dir
+            ref_t = lbl[1:]
+        elif lbl.startswith("//"):
+            rest = lbl[2:]
+            if ":" in rest:
+                ref_pkg, ref_t = rest.split(":", 1)
+            else:
+                ref_pkg = rest.strip("/")
+                ref_t = os.path.basename(ref_pkg)
+        else:
+            if same_pkg_only:
+                continue
+            if ":" not in lbl and "/" not in lbl:
+                prefix = code[: m.start()].rstrip()
+                if not prefix or prefix[-1] not in "[,":
+                    continue
+            if ":" in lbl:
+                r_pkg, ref_t = lbl.split(":", 1)
+                ref_pkg = os.path.normpath(os.path.join(ref_dir, r_pkg)).strip("/")
+            else:
+                ref_pkg = os.path.normpath(os.path.join(ref_dir, lbl)).strip("/")
+                ref_t = os.path.basename(ref_pkg)
+        ref_pkg = ref_pkg.strip("/")
+        if ref_pkg != pkg:
+            continue
+        if "$" in ref_t:
+            return True
+        if _matches_target_or_subtarget(ref_t, target_name, live_target_names):
+            return True
+    return False
+
+
+# Check whether base GN target `src_target` references same-package `dst_target`
+# (or a generated subtarget such as `:<dst_target>_cpp`).
+def _target_body_refs_same_pkg_target(
+    before_gn, pkg, src_target, dst_target, live_target_names
+):
+    if not before_gn:
+        return False
+    code = blank_comments(before_gn)
+    tmpl_spans = [
+        (tm.start(), call_end(code, tm.end() - 1))
+        for tm in GN_TEMPLATE.finditer(code)
+    ]
+    pat = re.compile(
+        r'\b([A-Za-z_]\w*)\(\s*"' + re.escape(src_target) + r'"\s*\)\s*\{'
+    )
+    for m in pat.finditer(code):
+        if m.group(1) in NOT_TARGETS or any(s <= m.start() < e for s, e in tmpl_spans):
+            continue
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        dep_body = re.sub(
+            r"(?<![\w.])(?:visibility|friend|assert_no_deps)\s*[+\-]?=\s*\[[^\]]*\]",
+            "",
+            body,
+        )
+        if _text_refs_target(
+            dep_body, pkg, pkg, dst_target, live_target_names, same_pkg_only=True
+        ):
+            return True
+    return False
+
+
+# Check whether `//<pkg>:<target_name>` (or a generated subtarget) is referenced
+# by remaining same-package targets or by any external build file across the checkout.
+def _has_any_live_target_refs(pkg, target_name, after_gn, bazel_text, live_target_names):
+    if _text_refs_target(
+        after_gn, pkg, pkg, target_name, live_target_names, same_pkg_only=True
+    ):
+        return True
+    if _text_refs_target(
+        bazel_text, pkg, pkg, target_name, live_target_names, same_pkg_only=True
+    ):
+        return True
+    pkg_base = os.path.basename(pkg)
+    parent_dir = os.path.dirname(pkg)
+    pattern_args = ["-e", f"{pkg_base}:{target_name}"]
+    if target_name == pkg_base:
+        pattern_args.extend(["-e", f"//{pkg}"])
+        if parent_dir:
+            pattern_args.extend(["-e", f"{os.path.basename(parent_dir)}/{pkg_base}"])
+    file_globs = [
+        "BUILD.gn",
+        "BUILD.bazel",
+        "*.gni",
+        "*.bzl",
+        "**/BUILD.gn",
+        "**/BUILD.bazel",
+        "**/*.gni",
+        "**/*.bzl",
+    ]
+    candidate_abs = set()
+    if _rl is not None:
+        candidate_abs.update(_rl.grep_checkout_files(workdir, pattern_args, file_globs))
+    else:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", workdir, "grep", "--untracked", "-l", "--fixed-strings"]
+                + pattern_args
+                + ["--"]
+                + file_globs,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            for line in proc.stdout.splitlines():
+                if line.strip():
+                    candidate_abs.add(os.path.join(workdir, line.strip()))
+        except OSError:
+            return True
+    # Also scan parent, immediate sibling, and immediate child build files to catch
+    # bare relative references (`"pkg"`, `"../pkg"`, `"..:target"`).
+    nearby_dirs = [os.path.join(workdir, parent_dir) if parent_dir else workdir]
+    if parent_dir:
+        parent_abs = os.path.join(workdir, parent_dir)
+        try:
+            for entry in os.listdir(parent_abs):
+                if entry.startswith("."):
+                    continue
+                sib_abs = os.path.join(parent_abs, entry)
+                if os.path.isdir(sib_abs):
+                    nearby_dirs.append(sib_abs)
+        except OSError:
+            pass
+    pkg_abs = os.path.join(workdir, pkg)
+    try:
+        for entry in os.listdir(pkg_abs):
+            if entry.startswith("."):
+                continue
+            child_abs = os.path.join(pkg_abs, entry)
+            if os.path.isdir(child_abs):
+                nearby_dirs.append(child_abs)
+    except OSError:
+        pass
+    for ndir in nearby_dirs:
+        for bname in ("BUILD.gn", "BUILD.bazel"):
+            cand = os.path.join(ndir, bname)
+            if os.path.isfile(cand):
+                candidate_abs.add(cand)
+    own_files = {f"{pkg}/BUILD.gn", f"{pkg}/BUILD.bazel"}
+    for abs_p in sorted(candidate_abs):
+        rel = os.path.relpath(abs_p, workdir).replace(os.sep, "/")
+        if rel in own_files:
+            continue
+        try:
+            with open(abs_p, encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
+        ref_dir = os.path.dirname(rel)
+        if _text_refs_target(
+            txt, ref_dir, pkg, target_name, live_target_names, same_pkg_only=False
+        ):
+            return True
+    return False
+
+
+# Identify dropped base GN targets that are provably unbuildable dead code:
+# they declare pre-existing missing static source files (or transitively depend
+# on a same-package dropped target that does) and have zero live or external callers.
+def find_dropped_unbuildable_dead_targets(
+    pkg, before_gn, after_gn, bazel_text, old_map, new_map, bazel_names
+):
+    if not before_gn or not bazel_text:
+        return {}
+    live_target_names = set(new_map.keys()) | set(bazel_names)
+    all_target_names = set(old_map.keys()) | live_target_names
+    dropped = [
+        tname
+        for tname in sorted(old_map.keys())
+        if tname not in new_map and tname not in bazel_names
+    ]
+    if not dropped:
+        return {}
+    unbuildable_reasons = {}
+    for tname in dropped:
+        missing = _missing_static_gn_sources(before_gn, pkg, tname)
+        if missing:
+            formatted = ", ".join(f"`{s}`" for s in missing)
+            unbuildable_reasons[tname] = (
+                f"pre-existing missing source file(s): {formatted}"
+            )
+    if not unbuildable_reasons:
+        return {}
+    changed_loop = True
+    while changed_loop:
+        changed_loop = False
+        for tname in dropped:
+            if tname in unbuildable_reasons:
+                continue
+            for dep_t in sorted(unbuildable_reasons.keys()):
+                if _target_body_refs_same_pkg_target(
+                    before_gn, pkg, tname, dep_t, all_target_names
+                ):
+                    unbuildable_reasons[tname] = (
+                        f"depends on unbuildable dead target `:{dep_t}` "
+                        f"({unbuildable_reasons[dep_t]})"
+                    )
+                    changed_loop = True
+                    break
+    ext_referenced = {
+        tname
+        for tname in unbuildable_reasons
+        if _has_any_live_target_refs(
+            pkg, tname, after_gn, bazel_text, live_target_names
+        )
+    }
+    needed_by_ext = set(ext_referenced)
+    ext_changed = True
+    while ext_changed:
+        ext_changed = False
+        for tname in unbuildable_reasons:
+            if tname in needed_by_ext:
+                continue
+            if any(
+                _target_body_refs_same_pkg_target(
+                    before_gn, pkg, ext_t, tname, all_target_names
+                )
+                for ext_t in needed_by_ext
+            ):
+                needed_by_ext.add(tname)
+                ext_changed = True
+    return {
+        tname: reason
+        for tname, reason in unbuildable_reasons.items()
+        if tname not in needed_by_ext
+    }
+
+
 findings = []
 for pkg in sorted(candidate_dirs):
     gn_rel, bazel_rel = f"{pkg}/BUILD.gn", f"{pkg}/BUILD.bazel"
@@ -1040,6 +1421,9 @@ for pkg in sorted(candidate_dirs):
     )
     folded_from_group, folded_into_group = find_folded_forwarding_groups(
         before, old, new, bazel_names, pkg
+    )
+    dropped_unbuildable_dead = find_dropped_unbuildable_dead_targets(
+        pkg, before, after, bazel_text, old, new, bazel_names
     )
     for name, (old_types, _) in sorted(old.items()):
         if name in folded_into_group:
@@ -1379,20 +1763,35 @@ for pkg in sorted(candidate_dirs):
             and not is_testonly_target(before, name)
         ):
             was = "/".join(sorted(old_types))
-            _emit(
-                findings,
-                "missing_migrated_target",
-                "ERROR",
-                bazel_rel,
-                1,
-                f"`{label}` (GN `{was}`) existed in `{gn_rel}` in base GN but is missing from both "
-                f"`{bazel_rel}` and `{gn_rel}`. Every convertible non-test GN target must have a "
-                f"corresponding target in `{bazel_rel}` (or remain in `{gn_rel}` above the BAZEL2GN SENTINEL "
-                "if blocked by a GN-only attribute).",
-                f"Migrate `{name}` (`{was}`) to `{bazel_rel}` and run `fx bazel2gn -d {pkg}` (or restore it "
-                f"in `{gn_rel}` if it cannot be migrated). If dropping `{label}` was intentional because it "
-                "had zero reverse dependencies and is dead code, dispute this finding in the CoderReport.",
-            )
+            dead_reason = dropped_unbuildable_dead.get(orig_name)
+            if dead_reason:
+                _emit(
+                    findings,
+                    "dropped_unbuildable_dead_target",
+                    "INFO",
+                    bazel_rel,
+                    1,
+                    f"`{label}` (GN `{was}`) existed in `{gn_rel}` in base GN but was\n"
+                    f"omitted from `{bazel_rel}` and `{gn_rel}`; verified unbuildable\n"
+                    f"dead code ({dead_reason}) with zero callers across the checkout.",
+                    "None needed; do not dispute or work around this INFO. Mention the\n"
+                    "removed dead target(s) in the commit message.",
+                )
+            else:
+                _emit(
+                    findings,
+                    "missing_migrated_target",
+                    "ERROR",
+                    bazel_rel,
+                    1,
+                    f"`{label}` (GN `{was}`) existed in `{gn_rel}` in base GN but is missing from both "
+                    f"`{bazel_rel}` and `{gn_rel}`. Every convertible non-test GN target must have a "
+                    f"corresponding target in `{bazel_rel}` (or remain in `{gn_rel}` above the BAZEL2GN SENTINEL "
+                    "if blocked by a GN-only attribute).",
+                    f"Migrate `{name}` (`{was}`) to `{bazel_rel}` and run `fx bazel2gn -d {pkg}` (or restore it "
+                    f"in `{gn_rel}` if it cannot be migrated). If dropping `{label}` was intentional because it "
+                    "had zero reverse dependencies and is dead code, dispute this finding in the CoderReport.",
+                )
 
     check_renamed_cc_test_executable_lto_config(
         findings, before, after, old, new, bazel_text, bazel_names, gn_rel

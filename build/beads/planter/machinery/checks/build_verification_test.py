@@ -223,6 +223,111 @@ class BuildVerificationTest(unittest.TestCase):
             self._shac_check_remediation(new_sources),
         )
 
+    def test_preexisting_host_test_failure_allows_host_build_footer(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == bazel && "$2" == test ]]; then\n'
+                "  echo \"ERROR: missing input file '//third_party/broken:missing.h'\"\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'source_set("foo") {}\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "src" / "BUILD.bazel").write_text(
+                'load("//build/bazel/rules/cc:host_cc_test.bzl", "host_cc_test")\n'
+                'host_cc_test(name = "foo_test", srcs = ["foo_test.cc"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "foo_test.cc").write_text(
+                "int main() { return 0; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            build_footer_msg = (
+                "[bazel_migration] //src\n\n"
+                "Bazel-Migration-Target: //src:foo_test\n"
+                "Test: fx bazel build --config=host //src:all\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345680\n"
+            )
+            subprocess.run(
+                ["git", "commit", "-q", "-m", build_footer_msg],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_NO_REUSE": "1",
+            }
+            out_build = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            cats_build = {f["category"] for f in out_build}
+            self.assertIn(
+                "preexisting_failure_bazel_test_host", cats_build, out_build
+            )
+            self.assertNotIn(
+                "test_footer_external_repo_failure", cats_build, out_build
+            )
+
+            test_footer_msg = (
+                "[bazel_migration] //src\n\n"
+                "Bazel-Migration-Target: //src:foo_test\n"
+                "Test: fx bazel test --config=host //src:all\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345680\n"
+            )
+            subprocess.run(
+                ["git", "commit", "--amend", "-q", "-m", test_footer_msg],
+                cwd=repo,
+                check=True,
+            )
+            out_test = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            cats_test = {f["category"] for f in out_test}
+            self.assertIn(
+                "test_footer_external_repo_failure", cats_test, out_test
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

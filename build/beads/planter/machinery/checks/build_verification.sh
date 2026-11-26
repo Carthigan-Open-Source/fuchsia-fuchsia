@@ -2358,22 +2358,22 @@ if reused is not None or (skip_build and not dry_run):
 
 # Check that commit Test: footers do not run a Bazel config blocked by an external repo failure.
 def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs):
-    ext_cfgs = set()
+    ext_cfgs = {}
     for item in step_items or []:
         if not isinstance(item, dict):
             continue
         cat = item.get("category", "")
         if cat == "preexisting_failure_bazel_build_fuchsia":
-            ext_cfgs.add("fuchsia_platform")
+            ext_cfgs["fuchsia_platform"] = r"\bfx\s+bazel\s+(?:build|test)\b"
         elif cat == "preexisting_failure_bazel_build_host":
-            ext_cfgs.add("host")
+            ext_cfgs["host"] = r"\bfx\s+bazel\s+(?:build|test)\b"
+        elif cat == "preexisting_failure_bazel_test_host":
+            ext_cfgs.setdefault("host", r"\bfx\s+bazel\s+test\b")
     if not ext_cfgs or not footer_lines:
         return
     for m_line in footer_lines:
-        for cfg in sorted(ext_cfgs):
-            if f"--config={cfg}" not in m_line or not re.search(
-                r"\bfx\s+bazel\s+(?:build|test)\b", m_line
-            ):
+        for cfg, cmd_re in sorted(ext_cfgs.items()):
+            if f"--config={cfg}" not in m_line or not re.search(cmd_re, m_line):
                 continue
             if any(f"//{d}" in m_line for d in target_pkg_dirs):
                 findings.append({
@@ -3164,6 +3164,163 @@ def wired_suite_external_repo_remediation(step_name, output):
     )
 
 
+# Match Bazel action/source missing-input-file errors and their summary count lines.
+_BAZEL_MISSING_INPUT_FILE = re.compile(
+    r"^ERROR:\s+(?:(?P<build_file>[^:\s]+):\d+:\d+:?\s+.*?\bfailed:\s+)?"
+    r"missing input file '(?P<label>(?:@@?[\w.~+-]*)?//[^']+)'\s*$"
+)
+_BAZEL_MISSING_INPUT_COUNT = re.compile(
+    r"^ERROR:\s+(?P<build_file>[^:\s]+):\d+:\d+:?\s+.*?\bfailed:\s+"
+    r"\d+\s+input file\(s\) do not exist\b"
+)
+_BAZEL_REPO_LABEL = re.compile(
+    r"^(?:@@?(?P<repo>[\w.~+-]*))?//(?P<pkg>[^:]*):(?P<target>.+)$"
+)
+
+
+# Check that a Bazel BUILD file path in a missing-input-file error is untouched and outside
+# the changed packages (or inside an external repository when MODULE.bazel is unchanged).
+def _is_untouched_unrelated_bazel_build_file(raw_bf, changed_pkgs):
+    norm_bf = _norm_regenerator_workspace_path(raw_bf)
+    if not norm_bf:
+        return False
+    if norm_bf.startswith("external/") or "/external/" in f"/{norm_bf}":
+        return "MODULE.bazel" not in changed_set
+    if norm_bf.startswith(("out/", "bazel-out/")):
+        return False
+    bf_pkg = os.path.dirname(norm_bf).strip("/")
+    if norm_bf in changed_set or (bf_pkg and bf_pkg in changed_pkgs):
+        return False
+    if bf_pkg and any(bf_pkg == d or bf_pkg.startswith(d + "/") for d in dirs):
+        return False
+    if git_lines(["diff", "--name-only", change_base, "--", norm_bf]):
+        return False
+    if _existed_at_change_base(norm_bf):
+        return True
+    abs_bf = os.path.join(workdir, norm_bf)
+    if not os.path.isfile(abs_bf):
+        return False
+    main_top = "".join(git_lines(["rev-parse", "--show-toplevel"]))
+    try:
+        bf_top = subprocess.check_output(
+            ["git", "-C", os.path.dirname(abs_bf), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        return False
+    return bool(
+        bf_top and main_top and os.path.realpath(bf_top) != os.path.realpath(main_top)
+    )
+
+
+# Validate a missing-input-file label is outside the change and absent on disk, returning
+# a display path or None if the missing file could be caused by this change.
+def _resolve_unrelated_missing_input(raw_label, changed_pkgs):
+    m_lbl = _BAZEL_REPO_LABEL.match((raw_label or "").strip())
+    if not m_lbl:
+        return None
+    repo_name = (m_lbl.group("repo") or "").strip()
+    if repo_name:
+        return raw_label if "MODULE.bazel" not in changed_set else None
+    pkg_dir = m_lbl.group("pkg").strip("/")
+    file_part = m_lbl.group("target").lstrip("/")
+    if not file_part:
+        return None
+    rel_file = (
+        os.path.normpath(os.path.join(pkg_dir, file_part)).strip("/")
+        if pkg_dir
+        else os.path.normpath(file_part).strip("/")
+    )
+    if not rel_file or rel_file.startswith(".."):
+        return None
+    if os.path.exists(os.path.join(workdir, rel_file)):
+        return None
+    if _existed_at_change_base(rel_file):
+        return None
+    if rel_file in changed_set or (pkg_dir and pkg_dir in changed_pkgs):
+        return None
+    if any(
+        rel_file == d
+        or rel_file.startswith(d + "/")
+        or (pkg_dir and (pkg_dir == d or pkg_dir.startswith(d + "/")))
+        for d in dirs
+    ):
+        return None
+    if git_lines(["diff", "--name-only", change_base, "--", rel_file]):
+        return None
+    return rel_file
+
+
+# Check whether a Bazel step (or Ninja-invoked Bazel action) failed solely on missing
+# input source file(s) in untouched package(s) outside the changed packages (for example,
+# an out-of-sync submodule or subrepository in the checkout).
+def unrelated_bazel_missing_input_file(output, require_bazel_ninja_failed=False):
+    if any(
+        p.endswith((".bzl", "MODULE.bazel"))
+        and p not in ("sdk/atom_lists.bzl", "build/bazel/rules/rust/generate_unit_tests.bzl")
+        for p in changed
+    ):
+        return None
+    if re.search(
+        r"Analysis of target .* failed|Traceback \(most recent call last\)",
+        output,
+        re.I,
+    ):
+        return None
+    lines = output.splitlines()
+    if require_bazel_ninja_failed:
+        failed_indices = [i for i, l in enumerate(lines) if l.startswith("FAILED:")]
+        if not failed_indices:
+            return None
+        for idx in failed_indices:
+            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+            if "bazel_ninja_delayed_actions.py" not in nxt and "bazel_action.py" not in nxt:
+                return None
+    err_lines = [
+        l.strip()
+        for l in lines
+        if l.strip().startswith("ERROR:")
+        and not l.strip().startswith("ERROR: Build did NOT complete successfully")
+    ]
+    if not err_lines:
+        return None
+    changed_pkgs = {_owning_pkg_dir(f) for f in changed_set}
+    missing_files = []
+    for line_txt in err_lines:
+        m_file = _BAZEL_MISSING_INPUT_FILE.match(line_txt)
+        if m_file:
+            raw_bf = m_file.group("build_file")
+            if raw_bf and not _is_untouched_unrelated_bazel_build_file(raw_bf, changed_pkgs):
+                return None
+            resolved = _resolve_unrelated_missing_input(m_file.group("label"), changed_pkgs)
+            if not resolved:
+                return None
+            if resolved not in missing_files:
+                missing_files.append(resolved)
+            continue
+        m_cnt = _BAZEL_MISSING_INPUT_COUNT.match(line_txt)
+        if m_cnt:
+            if not _is_untouched_unrelated_bazel_build_file(
+                m_cnt.group("build_file"), changed_pkgs
+            ):
+                return None
+            continue
+        return None
+    if not missing_files:
+        return None
+    shown = " ".join(missing_files)
+    return (
+        f"Bazel failed on missing input file(s) ({shown}) in untouched package(s) "
+        "outside the changed packages (out-of-sync submodule or subrepository in the "
+        "checkout). Do not edit unrelated packages or report this pre-existing failure "
+        "in `disputed_findings` (keep only verified `review_diff` disputes if any, "
+        "otherwise set `disputed_findings` to `[]`), and list only exit-0 verification "
+        "commands in commit `Test:` footers and `CoderReport.test_footers`; the "
+        "changed packages are still verified by the remaining steps."
+    )
+
+
 def unrelated_bazel_failure(output):
     """Returns a note when `fx build` failed only in Bazel actions of targets that live in another git
     repository than the change and have no Bazel dependency path to any changed package (typically a
@@ -3176,6 +3333,11 @@ def unrelated_bazel_failure(output):
             return ext_note
     targets = sorted(set(FROM_TARGET.findall(output)))
     if not targets:
+        missing_note = unrelated_bazel_missing_input_file(
+            output, require_bazel_ninja_failed=True
+        )
+        if missing_note:
+            return missing_note
         return unrelated_gn_ninja_failure(output)
     if not bazel_dirs:
         return None
@@ -4305,6 +4467,92 @@ def build_rbe_auth_error_finding(cmd, code, summary_text):
     }
 
 
+# Count commits on `origin/main` missing from `HEAD` so build failure remediation
+# prompts a rebase when the branch lags upstream (e.g. after a prerequisite merges).
+def _commits_behind_origin_main():
+    origin_ref = (
+        git_lines(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]) or [""]
+    )[0]
+    if not origin_ref:
+        return 0
+    counts = git_lines(["rev-list", "--count", "HEAD..origin/main"])
+    if not counts:
+        return 0
+    try:
+        return max(0, int(counts[0]))
+    except ValueError:
+        return 0
+
+
+# Check whether a build failure location belongs to an untouched path outside the
+# migrated/changed packages so remediation requires concrete verification before disputing.
+def _is_untouched_outside_change_path(fail_file):
+    if not fail_file or fail_file == "COMMIT_MSG":
+        return False
+    norm_f = os.path.normpath(fail_file.replace("../../", "", 1)).strip("/")
+    if not norm_f or norm_f.startswith(("..", "out/", "bazel-out/")):
+        return False
+    if norm_f in changed_set:
+        return False
+    if any(norm_f == d or norm_f.startswith(d + "/") for d in dirs):
+        return False
+    changed_pkgs = {_owning_pkg_dir(f) for f in changed_set if f}
+    fail_pkg = _owning_pkg_dir(norm_f) or os.path.dirname(norm_f).strip("/")
+    if fail_pkg and (
+        fail_pkg in changed_pkgs
+        or any(fail_pkg == d or fail_pkg.startswith(d + "/") for d in dirs)
+    ):
+        return False
+    if git_lines(["diff", "--name-only", change_base, "--", norm_f]):
+        return False
+    return True
+
+
+# Append rebase-and-reproduce guidance to build_failure_* remediation so agents do not
+# blindly dispute unexplained or stale build failures without rebasing onto origin/main
+# and concretely verifying that the failure still reproduces.
+def augment_build_failure_remediation(step_name, step_cmd, fail_file, base_rem):
+    if step_name not in (
+        "gn_build",
+        "gn_build_dependents",
+        "bazel_build_fuchsia",
+        "bazel_build_host",
+        "bazel_test_host",
+    ):
+        return base_rem
+    extra = []
+    behind_main = _commits_behind_origin_main()
+    outside_change = _is_untouched_outside_change_path(fail_file)
+    cmd_str = fmt_cmd(step_cmd)
+    if behind_main > 0:
+        extra.append(
+            f" Note: `HEAD` is {behind_main} commit(s) behind `origin/main` (where a "
+            "merged prerequisite or upstream fix may already resolve this failure). "
+            "Rebase onto `origin/main` (`git fetch origin main && git rebase "
+            "origin/main`, or `refs/planter/composite/<task>` if stacked on unlanded "
+            f"prerequisites) and re-run `{cmd_str}`."
+        )
+    if outside_change:
+        extra.append(
+            f" Because `{fail_file}` is outside the changed packages, do not dispute "
+            f"`build_failure_{step_name}` as unrelated or attribute it to a prerequisite "
+            "without first rebasing onto `origin/main`, verifying why the migrated "
+            f"targets reach `{fail_file}` (or whether it reproduces on the clean rebased "
+            f"tree), and re-running `{cmd_str}`. Only dispute "
+            f"`build_failure_{step_name}` if it still reproduces after rebasing, and "
+            "include concrete verification (exact command, dependency chain, and "
+            "reproduced error) in the dispute reason."
+        )
+    else:
+        extra.append(
+            f" Never dispute `build_failure_{step_name}` without first fetching/rebasing "
+            "onto `origin/main` (if behind or if a prerequisite has merged), re-running "
+            f"`{cmd_str}`, and providing concrete verification of the reproduced failure "
+            "if it persists."
+        )
+    return base_rem + "".join(extra)
+
+
 failed = set()
 step_findings_start = len(findings)
 gn_build_scoped = False
@@ -4535,10 +4783,15 @@ for name, cmd in steps:
                 ),
             })
             continue
-    if name in ("bazel_build_fuchsia", "bazel_build_host") and code != "timeout":
-        note = unrelated_upstream_bazel_compile_failure(
-            name, output
-        ) or unrelated_stacked_parent_bazel_load_failure(name, output)
+    if name in ("bazel_build_fuchsia", "bazel_build_host", "bazel_test_host") and code != "timeout":
+        if name == "bazel_test_host":
+            note = unrelated_bazel_missing_input_file(output)
+        else:
+            note = (
+                unrelated_upstream_bazel_compile_failure(name, output)
+                or unrelated_stacked_parent_bazel_load_failure(name, output)
+                or unrelated_bazel_missing_input_file(output)
+            )
         if note:
             text, file, line = summarize(output, LOCATION)
             findings.append({
@@ -4559,8 +4812,11 @@ for name, cmd in steps:
         else (BUILD_FILE_LOCATION if name == "gn_build_dependents" else LOCATION)
     )
     text, file, line = summarize(output, loc_re)
+    wired_rem = wired_suite_external_repo_remediation(name, output)
     step_remediation = (
-        wired_suite_external_repo_remediation(name, output) or REMEDIATION[name]
+        wired_rem
+        if wired_rem
+        else augment_build_failure_remediation(name, cmd, file, REMEDIATION[name])
     )
     findings.append({
         "source": "build_verification",
@@ -4592,13 +4848,35 @@ if reuse_key and not any(f.get("severity") in STEP_BLOCKING for f in step_findin
         except (OSError, ValueError):
             pass
         now = time.time()
-        entries[reuse_key] = {"time": now, "findings": step_findings}
+        tree_sha = _worktree_tree(workdir).decode("ascii", "ignore").strip()
+        jiri_digest = _file_digest(
+            os.path.join(workdir, ".jiri_root", "update_history", "latest")
+        )
+        entry_record = {
+            "time": now,
+            "findings": step_findings,
+            "tree": tree_sha,
+            "dirs": sorted(dirs),
+            "jiri": jiri_digest,
+        }
+        entries[reuse_key] = entry_record
         if len(entries) > 20:
             newest = sorted(entries.items(), key=lambda kv: kv[1].get("time", 0), reverse=True)[:20]
             entries = dict(newest)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(reuse_path), prefix=".planter-build-verification.")
         with os.fdopen(fd, "w") as f:
-            json.dump({"key": reuse_key, "time": now, "findings": step_findings, "entries": entries}, f)
+            json.dump(
+                {
+                    "key": reuse_key,
+                    "time": now,
+                    "findings": step_findings,
+                    "tree": tree_sha,
+                    "dirs": sorted(dirs),
+                    "jiri": jiri_digest,
+                    "entries": entries,
+                },
+                f,
+            )
         os.replace(tmp, reuse_path)
     except (OSError, ValueError, subprocess.CalledProcessError):
         pass

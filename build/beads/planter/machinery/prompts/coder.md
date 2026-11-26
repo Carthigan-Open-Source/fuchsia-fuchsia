@@ -487,23 +487,23 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    `--hard`/`git restore`/`git clean`/`git stash`).
 3. Run **one** final `run_checks.sh` (no flags; never run `build/beads/` scripts directly) in
    `$PLANTER_WORKDIR`; do not edit after. Set `disputed_findings: []` if fixable/un-integrated
-   checks fail, `outside_changes` are pending (per-leaf pass), `--skip-build`/`--only` ran, budget
-   expires, or it exits 0 (drop prior-patchset disputes that now pass). Never dispute
-   `INFO`/`Waiver:`, `empty_migration_diff`, `premature_pre_upload_git_commit`, `outside_changes`,
-   `task_prompt`, or dropped tests. Else list **all** applicable items (one per
-   `(source, category, file)`): check contradictions, `test_suite_layout/expanded_empty_test_suite`,
-   missing-aggregation-`test_suite()`, or blocking `review_diff` false positives (drop stale
-   entries except `expanded_empty_test_suite`), with a human-facing `reason` (no
-   `$PLANTER_PROJECT_DIR` and no literal internal vendor subpath label: say "downstream vendor
-   targets" plus the builders/shac rule).
+   checks fail, `outside_changes` pending, `--skip-build`/`--only` ran, budget expires, or exit 0
+   (drop passing disputes). Never dispute `INFO`/`Waiver:`, `empty_migration_diff`,
+   `premature_pre_upload_git_commit`, `outside_changes`, `task_prompt`, dropped tests, or
+   `build_failure_*` unless rebased on `origin/main`, re-run, and verified to reproduce. Else
+   list **all** `(source, category, file)`: check contradictions,
+   `test_suite_layout/expanded_empty_test_suite`, missing-aggregation-`test_suite()`, or blocking
+   `review_diff` false positives (keep `expanded_empty_test_suite`; drop stale ones), with
+   human-facing `reason` (no `$PLANTER_PROJECT_DIR`/vendor subpath: say "downstream vendor
+   targets" + builders/shac rule).
 4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else ALWAYS include a
    passing `fx bazel test --config=host @//<dir>:<test>` or `fx bazel build --config=host|--config=fuchsia_platform @//<dir>[:<target>]`
    (omit `:<target>` when `<target>` matches `<dir>`'s leaf name) alongside Task Note `Test:` or
    `fx test //<dir>:<test>` (only when `fx test --dry` succeeds; never pass unpackaged
    `fx_cc_test_binary`/`cc_test_executable`/`fx_unittest_component` targets to `fx test`) and
    `"fx lint"` last.
-5. List files changed vs. `$PLANTER_CHANGE_BASE` (or `HEAD~1..HEAD` if `HEAD` has `TAG: planter`) in
-   `modified_files`. Keep commit/summary text ASCII (`<= 65` subject, `<= 72` body; no `NO_IFTTT=...`).
+5. Put changed files vs. `$PLANTER_CHANGE_BASE` (or `HEAD~1..HEAD` for `TAG: planter` `HEAD`, never
+   `[]` on amend/rebase) in `modified_files`. ASCII (`<= 65` subj, `<= 72` body; no `NO_IFTTT=...`).
 
 Always output a final JSON block matching CoderReport (`cutover_phase` and `cutover_dispositions`
 only for a package cutover, see **Package cutover (two phases)**):

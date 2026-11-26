@@ -23,7 +23,7 @@ TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 
 python3 - "$WORKDIR" "$TARGET_DIRS" "$BASE" "$SCRIPT_DIR" <<'PYEOF'
-import collections, json, os, re, subprocess, sys, tempfile
+import ast, collections, hashlib, json, os, re, subprocess, sys, tempfile, time
 
 workdir, target_dir, base = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, sys.argv[4])
@@ -3019,7 +3019,263 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         requires_bmt_footer = bool(
             dirs or migrated_targets or required_bmt_targets or m_tag or m_none
         )
-        # Require at least one Bazel build/test verification footer when targets are migrated.
+        # Compute a SHA-256 hex digest matching build_verification.sh's cache key helper.
+        def _file_sha256_digest(path):
+            h = hashlib.sha256()
+            try:
+                if os.path.islink(path):
+                    h.update(b"link:" + os.readlink(path).encode())
+                else:
+                    with open(path, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+            except OSError:
+                h.update(b"missing")
+            return h.hexdigest()
+
+        # Read Bazel configs (`fuchsia_platform`, `host`) recorded as pre-existing failures
+        # outside the change by `build_verification` in `<git_dir>/planter-build-verification.json`.
+        def _read_preexisting_blocked_bazel_cfgs(pkg_dirs):
+            git_dir = git("rev-parse", "--absolute-git-dir")
+            if not git_dir:
+                return set()
+            reuse_path = os.path.join(git_dir, "planter-build-verification.json")
+            try:
+                with open(reuse_path, encoding="utf-8") as fh:
+                    rec = json.load(fh)
+            except (OSError, ValueError):
+                return set()
+            if not isinstance(rec, dict):
+                return set()
+            try:
+                ttl = int(os.environ.get("PLANTER_BUILD_REUSE_TTL", "21600") or "21600")
+            except ValueError:
+                ttl = 21600
+            now = time.time()
+            candidates = []
+            entries = rec.get("entries")
+            if isinstance(entries, dict):
+                for ent in entries.values():
+                    if isinstance(ent, dict):
+                        candidates.append(ent)
+            if isinstance(rec.get("findings"), list):
+                candidates.append(rec)
+            fresh = [
+                e
+                for e in candidates
+                if isinstance(e.get("findings"), list)
+                and isinstance(e.get("time"), (int, float))
+                and 0 <= now - e["time"] <= ttl
+            ]
+            if not fresh:
+                return set()
+
+            def _extract_blocked_cfgs(ent):
+                cfgs = set()
+                for item in ent.get("findings", []):
+                    if not isinstance(item, dict):
+                        continue
+                    cat = item.get("category", "")
+                    if cat == "preexisting_failure_bazel_build_fuchsia":
+                        cfgs.add("fuchsia_platform")
+                    elif cat == "preexisting_failure_bazel_build_host":
+                        cfgs.add("host")
+                return cfgs
+
+            pkg_set = {d.strip("/") for d in (pkg_dirs or []) if d.strip("/")}
+            cur_jiri = _file_sha256_digest(
+                os.path.join(workdir, ".jiri_root", "update_history", "latest")
+            )
+
+            def _entry_jiri_and_dirs_ok(ent):
+                ent_jiri = ent.get("jiri")
+                if ent_jiri and cur_jiri and ent_jiri != cur_jiri:
+                    return False
+                ent_dirs = ent.get("dirs")
+                if pkg_set and isinstance(ent_dirs, list) and ent_dirs:
+                    if not (pkg_set <= {str(d).strip("/") for d in ent_dirs}):
+                        return False
+                return True
+
+            head_tree = git("rev-parse", "--verify", f"{head}^{{tree}}") if head else ""
+            if head_tree:
+                tree_matches = [
+                    e
+                    for e in fresh
+                    if e.get("tree") == head_tree and _entry_jiri_and_dirs_ok(e)
+                ]
+                if tree_matches:
+                    newest_tree = max(tree_matches, key=lambda e: e["time"])
+                    return _extract_blocked_cfgs(newest_tree)
+
+            if not pkg_set:
+                return set()
+            max_time = max(e["time"] for e in fresh)
+
+            def _entry_matches_pkgs(ent):
+                if head_tree and ent.get("tree") and ent.get("tree") != head_tree:
+                    return False
+                if not _entry_jiri_and_dirs_ok(ent):
+                    return False
+                ent_dirs = ent.get("dirs")
+                if isinstance(ent_dirs, list) and ent_dirs:
+                    return True
+                if ent["time"] < max_time:
+                    return False
+                for item in ent.get("findings", []):
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("category") in (
+                        "preexisting_failure_bazel_build_fuchsia",
+                        "preexisting_failure_bazel_build_host",
+                    ):
+                        msg_s = str(item.get("message", ""))
+                        if any(
+                            re.search(r"//" + re.escape(d) + r"(?=:|\s|[`'\"]|$)", msg_s)
+                            for d in pkg_set
+                        ):
+                            return True
+                return False
+
+            pkg_matches = [e for e in fresh if _entry_matches_pkgs(e)]
+            if not pkg_matches:
+                return set()
+            newest_pkg = max(pkg_matches, key=lambda e: e["time"])
+            return _extract_blocked_cfgs(newest_pkg)
+
+        # Determine which Bazel build configs (`fuchsia_platform`, `host`) apply to the
+        # migrated targets in `pkg_dirs`.
+        def _collect_applicable_bazel_cfgs(pkg_dirs, target_labels):
+            host_only_rules = {
+                "host_rustc_test",
+                "wrap_host_rust_test",
+                "host_go_test",
+                "host_py_test",
+                "host_test",
+                "host_test_data",
+                "host_cc_test",
+                "host_shac_test",
+                "golden_test",
+                "ffx_plugin",
+                "idk_ffx_plugin",
+                "ffx_tool",
+                "idk_ffx_tool",
+            }
+            meta_rules = {
+                "load",
+                "package",
+                "licenses",
+                "exports_files",
+                "test_suite",
+                "filegroup",
+                "alias",
+                "copy_file",
+                "write_file",
+            }
+            names_by_dir = collections.defaultdict(set)
+            for lbl in target_labels or []:
+                clean = lbl.lstrip("@")
+                if not clean.startswith("//"):
+                    continue
+                if ":" in clean:
+                    p_dir, t_nm = clean[2:].split(":", 1)
+                else:
+                    p_dir = clean[2:].strip("/")
+                    t_nm = p_dir.rsplit("/", 1)[-1]
+                if p_dir and t_nm:
+                    names_by_dir[p_dir.strip("/")].add(t_nm)
+
+            def _call_cfgs(call_node):
+                fn = (
+                    call_node.func.id
+                    if isinstance(call_node.func, ast.Name)
+                    else (
+                        call_node.func.attr
+                        if isinstance(call_node.func, ast.Attribute)
+                        else ""
+                    )
+                )
+                if not fn or fn in meta_rules:
+                    return set(), ""
+                kws = {kw.arg: kw.value for kw in call_node.keywords if kw.arg}
+                if "name" not in kws:
+                    return set(), ""
+                nm_node = kws.get("name")
+                t_name = (
+                    nm_node.value
+                    if isinstance(nm_node, ast.Constant) and isinstance(nm_node.value, str)
+                    else ""
+                )
+                tcw = kws.get("target_compatible_with")
+                is_host_only_tcw = isinstance(tcw, ast.Name) and tcw.id in (
+                    "HOST_CONSTRAINTS",
+                    "HOST_OS_CONSTRAINTS",
+                )
+                has_host_tcw = False
+                has_select_tcw = False
+                if tcw is not None:
+                    for sub in ast.walk(tcw):
+                        if isinstance(sub, ast.Name) and sub.id in (
+                            "HOST_CONSTRAINTS",
+                            "HOST_OS_CONSTRAINTS",
+                        ):
+                            has_host_tcw = True
+                        elif (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Name)
+                            and sub.func.id == "select"
+                        ):
+                            has_select_tcw = True
+                if (
+                    fn in host_only_rules
+                    or fn.endswith("_host_tool")
+                    or is_host_only_tcw
+                    or (has_host_tcw and not has_select_tcw)
+                ):
+                    return {"host"}, t_name
+                cfgs = {"fuchsia_platform"}
+                if has_host_tcw:
+                    cfgs.add("host")
+                w_host = kws.get("with_host_unit_tests")
+                w_ut = kws.get("with_unit_tests")
+                if (isinstance(w_host, ast.Constant) and w_host.value is True) or (
+                    isinstance(w_ut, ast.Constant) and w_ut.value in ("host", "both")
+                ):
+                    cfgs.add("host")
+                return cfgs, t_name
+
+            applicable = set()
+            for d_pkg in pkg_dirs or []:
+                btxt = read_committed_or_wt(f"{d_pkg}/BUILD.bazel")
+                if not btxt.strip():
+                    continue
+                try:
+                    tree = ast.parse(btxt)
+                except SyntaxError:
+                    applicable.add("fuchsia_platform")
+                    continue
+                pkg_target_names = names_by_dir.get(d_pkg.strip("/"), set())
+                matched_cfgs = set()
+                all_pkg_cfgs = set()
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    c_cfgs, t_name = _call_cfgs(node)
+                    if not c_cfgs:
+                        continue
+                    all_pkg_cfgs.update(c_cfgs)
+                    if pkg_target_names and t_name and (
+                        t_name in pkg_target_names
+                        or f"{t_name}_test" in pkg_target_names
+                    ):
+                        matched_cfgs.update(c_cfgs)
+                applicable.update(matched_cfgs or all_pkg_cfgs)
+            return applicable or {"fuchsia_platform"}
+
+        # Require at least one Bazel build/test verification footer when targets are migrated,
+        # unless `build_verification` recorded pre-existing failure(s) outside the change
+        # blocking every applicable Bazel config (in which case `build_verification` forbids
+        # listing those failing commands in `Test:` footers).
         def check_bazel_verification_test_footer():
             if nothing_migrated or not (required_bmt_targets or migrated_targets):
                 return
@@ -3045,6 +3301,36 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 re.search(r"\bfx\s+build\b", raw_tl) for _, raw_tl in test_lines
             ):
                 return
+
+            cand_bmt = required_bmt_targets or migrated_targets
+            check_pkg_dirs = bmt_dirs or dirs
+            blocked_cfgs = _read_preexisting_blocked_bazel_cfgs(check_pkg_dirs)
+            applicable_cfgs = _collect_applicable_bazel_cfgs(check_pkg_dirs, cand_bmt)
+            runnable_cfgs = applicable_cfgs - blocked_cfgs
+            if blocked_cfgs and not runnable_cfgs and test_lines:
+                blocked_str = ", ".join(
+                    f"`--config={cfg}`" for cfg in sorted(blocked_cfgs)
+                )
+                waive_msg = (
+                    "All applicable Bazel build config(s) for the migrated target(s) "
+                    f"({blocked_str}) hit a pre-existing failure outside the change in "
+                    "`build_verification`, so omitting `Test: fx bazel build/test` is "
+                    "allowed while other exit-0 `Test:` footer(s) (e.g. `Test: fx lint`) "
+                    "are present."
+                )
+                waive_rem = (
+                    "Keep only exit-0 `Test:` footers and note the pre-existing "
+                    "checkout or upstream Bazel build limitation in the commit body."
+                )
+                add(
+                    "bazel_test_footer_waived_preexisting_failure",
+                    footer_ln,
+                    waive_msg,
+                    waive_rem,
+                    severity="info",
+                )
+                return
+
             def _format_bazel_cli_label(raw_lbl):
                 clean_lbl = raw_lbl.lstrip("@")
                 if ":" not in clean_lbl:
@@ -3054,13 +3340,17 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     return f"@//{pkg_part}"
                 return f"@//{pkg_part}:{tgt_part}"
 
-            cand_bmt = required_bmt_targets or migrated_targets
             sample_lbls = (
                 list(dict.fromkeys(_format_bazel_cli_label(t) for t in cand_bmt[:4]))
                 or [f"@//{d_pkg}" for d_pkg in bmt_dirs[:4]]
                 or [f"@//{first}"]
             )
-            sample_cmd = "fx bazel build --config=fuchsia_platform " + " ".join(sample_lbls)
+            pref_cfg = (
+                "host"
+                if ("host" in runnable_cfgs and "fuchsia_platform" not in runnable_cfgs)
+                else "fuchsia_platform"
+            )
+            sample_cmd = f"fx bazel build --config={pref_cfg} " + " ".join(sample_lbls)
             msg_text = (
                 "Commit message migrates Bazel target(s) without any `Test: fx bazel "
                 "build ...` or `Test: fx bazel test ...` footer verifying the migrated "

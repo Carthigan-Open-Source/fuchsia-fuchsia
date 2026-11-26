@@ -1529,6 +1529,117 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             )
             self.assertEqual(type_res, [], type_res)
 
+    def test_rust_crates_dep_not_treated_as_blocked_testonly_above_sentinel(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "third_party/rust_crates/BUILD.gn": 'group("serde") {}\n',
+                    "third_party/rust_crates/BUILD.bazel": (
+                        'package_group(name = "serde_visibility")\n'
+                    ),
+                    "src/foo/BUILD.gn": HEADER
+                    + 'source_set("foo") {\n  sources = [ "foo.cc" ]\n}\n'
+                    + 'rustc_library("test_helper") {\n'
+                    + "  testonly = true\n"
+                    + '  deps = [ "//third_party/rust_crates:serde" ]\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/foo/BUILD.bazel",
+                HEADER + 'fx_cc_library(name = "foo", srcs = ["foo.cc"])\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/foo/BUILD.gn",
+                HEADER
+                + 'rustc_library("test_helper") {\n'
+                + "  testonly = true\n"
+                + '  deps = [ "//third_party/rust_crates:serde" ]\n'
+                + "}\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'source_set("foo") {\n  sources = [ "foo.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/foo",
+                ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+            )
+            unmigrated = tuple(
+                f
+                for f in findings
+                if f["category"] == "duplicate_target_above_sentinel"
+                and "test_helper" in f.get("message", "")
+            )
+            self.assertEqual(len(unmigrated), 1, findings)
+
+    def test_dead_gn_target_parity_ignores_prefix_sibling_and_non_dep_attrs(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/pkg/live.cc": "int live() { return 0; }\n",
+                    "src/pkg/helper.cc": "int helper() { return 0; }\n",
+                    "src/pkg/consumer.cc": "int consumer() { return 0; }\n",
+                    "src/pkg/friend.cc": "int friend_fn() { return 0; }\n",
+                    "src/pkg/BUILD.gn": HEADER
+                    + 'source_set("live") {\n  sources = [ "live.cc" ]\n}\n'
+                    + 'source_set("foo") {\n  sources = [ "missing.cc" ]\n}\n'
+                    + 'source_set("foo_helper") {\n  sources = [ "helper.cc" ]\n}\n'
+                    + 'source_set("consumer_of_helper") {\n'
+                    + '  sources = [ "consumer.cc" ]\n'
+                    + '  deps = [ ":foo_helper" ]\n'
+                    + "}\n"
+                    + 'source_set("friend_of_foo") {\n'
+                    + '  sources = [ "friend.cc" ]\n'
+                    + '  visibility = [ ":foo" ]\n'
+                    + '  friend = [ ":foo" ]\n'
+                    + '  assert_no_deps = [ ":foo" ]\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/pkg/BUILD.bazel",
+                HEADER + 'fx_cc_library(name = "live", srcs = ["live.cc"])\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/pkg/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'source_set("live") {\n  sources = [ "live.cc" ]\n}\n',
+            )
+            findings = _run_check_script(
+                "gn_target_type_parity.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                ["src/pkg/BUILD.bazel", "src/pkg/BUILD.gn"],
+            )
+            dead_info = tuple(
+                f
+                for f in findings
+                if f["category"] == "dropped_unbuildable_dead_target"
+            )
+            missing_err = tuple(
+                f
+                for f in findings
+                if f["category"] == "missing_migrated_target"
+            )
+            self.assertEqual(len(dead_info), 1, findings)
+            self.assertIn("`//src/pkg:foo`", dead_info[0]["message"])
+            missing_msgs = "\n".join(f["message"] for f in missing_err)
+            for name in ("foo_helper", "consumer_of_helper", "friend_of_foo"):
+                self.assertIn(f"`//src/pkg:{name}`", missing_msgs, findings)
+
 
 if __name__ == "__main__":
     unittest.main()

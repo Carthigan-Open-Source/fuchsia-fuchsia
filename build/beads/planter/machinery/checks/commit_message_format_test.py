@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 
 SCRIPT = os.path.join(
@@ -24,7 +25,7 @@ def _git(repo: str, *args: str) -> str:
 
 def _init_repo(tmpdir: str, files: dict[str, str], message: str) -> str:
     _git(tmpdir, "init", "-q")
-    _git(tmpdir, "config", "user.email", "test@example.com")
+    _git(tmpdir, "config", "user.email", "planter-test")
     _git(tmpdir, "config", "user.name", "Test User")
     for rel_path, content in files.items():
         full_path = os.path.join(tmpdir, rel_path)
@@ -339,6 +340,196 @@ Change-Id: I1234567890
                 if f["category"] == "test_footer_bazel2gn_form"
             ]
             self.assertEqual(len(bad2), 1, findings2)
+
+    def test_missing_bazel_test_footer_waived_on_preexisting_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": 'source_set("foo") {}\n',
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n\n'
+                    "fx_cc_library(\n"
+                    '    name = "foo",\n'
+                    '    srcs = ["a.cc"],\n'
+                    '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+                    ")\n"
+                )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n\n"
+                    'source_set("foo") {}\n'
+                )
+            _git(tmpdir, "add", "src/foo/BUILD.bazel", "src/foo/BUILD.gn")
+            msg = """[bazel_migration] //src/foo
+
+Omit fx bazel build --config=fuchsia_platform from Test: because an
+unrelated checkout dependency fails outside the migrated target.
+
+Test: fx lint
+Bazel-Migration-Target: //src/foo:foo
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            git_dir = _git(tmpdir, "rev-parse", "--absolute-git-dir")
+            head_tree = _git(tmpdir, "rev-parse", "HEAD^{tree}")
+            cache_path = os.path.join(
+                git_dir, "planter-build-verification.json"
+            )
+            fuchsia_blocked = (
+                {
+                    "source": "build_verification",
+                    "category": "preexisting_failure_bazel_build_fuchsia",
+                    "severity": "INFO",
+                    "message": "`fx bazel build --config=fuchsia_platform //src/foo:all` failed outside the change",
+                },
+            )
+            jiri_latest = os.path.join(
+                tmpdir, ".jiri_root", "update_history", "latest"
+            )
+            os.makedirs(os.path.dirname(jiri_latest), exist_ok=True)
+            with open(jiri_latest, "w", encoding="utf-8") as fh:
+                fh.write("snapshot-1\n")
+
+            def write_cache(
+                key,
+                tree,
+                cached_findings,
+                dirs=("src/foo",),
+                jiri=None,
+            ):
+                payload = {
+                    "key": key,
+                    "time": time.time(),
+                    "dirs": list(dirs),
+                    "findings": list(cached_findings),
+                    "entries": {},
+                }
+                if tree is not None:
+                    payload["tree"] = tree
+                if jiri is not None:
+                    payload["jiri"] = jiri
+                with open(cache_path, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+
+            def run_missing(
+                changed_files=("src/foo/BUILD.bazel", "src/foo/BUILD.gn"),
+            ):
+                findings = _run_commit_message_format(
+                    tmpdir, base, list(changed_files)
+                )
+                missing = tuple(
+                    f
+                    for f in findings
+                    if f["category"] == "missing_bazel_test_footer"
+                )
+                return findings, missing
+
+            write_cache("k1", head_tree, fuchsia_blocked)
+            findings, missing = run_missing()
+            waived = tuple(
+                f
+                for f in findings
+                if f["category"]
+                == "bazel_test_footer_waived_preexisting_failure"
+            )
+            self.assertSequenceEqual(missing, (), findings)
+            self.assertEqual(len(waived), 1, findings)
+
+            # A clean cached build for the same tree must still require the footer.
+            write_cache("k2", head_tree, ())
+            findings_clean, missing_clean = run_missing()
+            self.assertEqual(len(missing_clean), 1, findings_clean)
+
+            # A cached failure recorded against a different tree hash must not
+            # waive the footer on the current tree.
+            write_cache("k2_stale", "0" * 40, fuchsia_blocked)
+            findings_stale, missing_stale = run_missing()
+            self.assertEqual(len(missing_stale), 1, findings_stale)
+
+            # A same-tree cache entry from an older jiri snapshot must not waive.
+            write_cache("k2_jiri", head_tree, fuchsia_blocked, jiri="0" * 64)
+            findings_jiri, missing_jiri = run_missing()
+            self.assertEqual(len(missing_jiri), 1, findings_jiri)
+
+            # A cache entry covering only a subset of changed packages (whether
+            # tree-matched or legacy) must not waive the footer for the whole change.
+            os.makedirs(os.path.join(tmpdir, "src/bar"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "src/bar/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n\n'
+                    "fx_cc_library(\n"
+                    '    name = "bar",\n'
+                    '    srcs = ["b.cc"],\n'
+                    '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+                    ")\n"
+                )
+            two_pkg_files = (
+                "src/foo/BUILD.bazel",
+                "src/foo/BUILD.gn",
+                "src/bar/BUILD.bazel",
+            )
+            write_cache("k2_partial_tree", head_tree, fuchsia_blocked)
+            findings_partial_tree, missing_partial_tree = run_missing(
+                two_pkg_files
+            )
+            self.assertEqual(
+                len(missing_partial_tree), 1, findings_partial_tree
+            )
+
+            write_cache("k2_partial", None, fuchsia_blocked)
+            findings_partial, missing_partial = run_missing(two_pkg_files)
+            self.assertEqual(len(missing_partial), 1, findings_partial)
+
+            # A target that is also host-compatible must still require `--config=host`
+            # when only `fuchsia_platform` is blocked (even if `bazel_test_host`
+            # failed, since `fx bazel build --config=host` remains runnable).
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'load("//build/bazel/rules/rust:defs.bzl", "rustc_library")\n\n'
+                    "rustc_library(\n"
+                    '    name = "foo",\n'
+                    '    srcs = ["lib.rs"],\n'
+                    '    with_unit_tests = "both",\n'
+                    ")\n"
+                )
+            _git(tmpdir, "add", "src/foo/BUILD.bazel")
+            _git(tmpdir, "commit", "-q", "--amend", "-m", msg)
+            head_tree_both = _git(tmpdir, "rev-parse", "HEAD^{tree}")
+            write_cache(
+                "k3",
+                head_tree_both,
+                fuchsia_blocked
+                + (
+                    {
+                        "source": "build_verification",
+                        "category": "preexisting_failure_bazel_test_host",
+                        "severity": "INFO",
+                        "message": "`fx bazel test --config=host //src/foo:all` failed outside the change",
+                    },
+                ),
+            )
+            findings_both, missing_both = run_missing()
+            self.assertEqual(len(missing_both), 1, findings_both)
+            self.assertIn("--config=host", missing_both[0]["remediation"])
 
 
 if __name__ == "__main__":

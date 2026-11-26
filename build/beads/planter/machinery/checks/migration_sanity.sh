@@ -452,6 +452,7 @@ def _get_pkg_bazel_targets_map(pdir):
                 tname = kw.value.value
             elif kw.arg not in (
                 "visibility",
+                "friend",
                 "package_name",
                 "component_name",
                 "test_deps",
@@ -1440,7 +1441,7 @@ def parse_bazel_targets(bazel_path, pkg_dir="", text=None):
                         local_test_refs.append(kw.value.value[1:])
             elif kw.arg in ("with_unit_tests", "with_host_unit_tests") and isinstance(kw.value, ast.Constant):
                 unit_tests = unit_tests or kw.value.value is True or kw.value.value in ("fuchsia", "host", "both")
-            if kw.arg not in ("name", "visibility", "package_name"):
+            if kw.arg not in ("name", "visibility", "friend", "package_name"):
                 for sub in ast.walk(kw.value):
                     if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                         sval = sub.value
@@ -2548,6 +2549,59 @@ def inspect_gn_target_deps(
                 except Exception:
                     pass
     return unmigrated_deps, declare_args_deps, gn_blocked_dep
+
+
+# Check whether a pre-sentinel testonly library target in a dual-built BUILD.gn is
+# blocked from Bazel conversion by unmigrated first-party/third-party dependencies
+# or GN-only toolchain/test-data constructs while no Bazel target depends on it.
+def is_blocked_testonly_gn_target_above_sentinel(
+    tname,
+    ttmpl,
+    tbody,
+    gn_info_dict,
+    btargets,
+    bnames,
+    unmig_deps,
+    gn_blocked,
+):
+    if not gn_info_dict.get("post_targets") or tname in bnames:
+        return False
+    if ttmpl not in ("source_set", "static_library", "rustc_library", "go_library"):
+        return False
+    clean_body = re.sub(r"#[^\n]*", "", tbody)
+    if not re.search(r"\btestonly\s*=\s*true\b", clean_body):
+        return False
+    if any(tname in bt.get("dep_refs", set()) for bt in btargets):
+        return False
+    if unmig_deps or gn_blocked or GN_BLOCKED_CONSTRUCT_RE.search(clean_body):
+        return True
+    if re.search(r'"[^"]*\(\$[^")]+\)"', clean_body):
+        return True
+    tp_mapped = {"//third_party/googletest", "//third_party/rust_crates"}
+    tp_json = os.path.join(workdir, "build/tools/bazel2gn/third_party_target_map.json")
+    if os.path.isfile(tp_json):
+        try:
+            with open(tp_json, encoding="utf-8") as tf:
+                tp_mapped.update(json.load(tf).values())
+        except Exception:
+            pass
+    for m in re.finditer(r'"(//third_party/([^":(\s]+)(?::([^"(\s]+))?)"', clean_body):
+        full_lbl, tp_pkg = m.group(1), "third_party/" + m.group(2).strip("/")
+        tp_target = m.group(3) or os.path.basename(tp_pkg)
+        if full_lbl in tp_mapped or f"//{tp_pkg}" in tp_mapped:
+            continue
+        tp_gn = os.path.join(workdir, tp_pkg, "BUILD.gn")
+        tp_bz = os.path.join(workdir, tp_pkg, "BUILD.bazel")
+        if os.path.isfile(tp_gn) and not os.path.isfile(tp_bz):
+            return True
+        if os.path.isfile(tp_gn) and os.path.isfile(tp_bz):
+            try:
+                tp_bz_txt = open(tp_bz, encoding="utf-8").read()
+                if not _bazel_pkg_has_target(tp_bz_txt, tp_target, tp_gn):
+                    return True
+            except Exception:
+                pass
+    return False
 
 
 def has_skip_comment(lines, lineno):
@@ -5795,6 +5849,17 @@ for pkg_dir in sorted(candidate_dirs):
                 unmigrated_deps, declare_args_deps, gn_blocked_dep = inspect_gn_target_deps(
                     gbody, pkg_dir, gn_info["pre_targets"], bazel_names
                 )
+                if is_blocked_testonly_gn_target_above_sentinel(
+                    gname,
+                    gtmpl,
+                    gbody,
+                    gn_info,
+                    bazel_targets,
+                    bazel_names,
+                    unmigrated_deps,
+                    gn_blocked_dep,
+                ):
+                    continue
 
                 attr_hints = []
                 if gtmpl == "cm":

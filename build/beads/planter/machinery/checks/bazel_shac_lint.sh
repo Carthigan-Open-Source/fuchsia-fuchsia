@@ -16,6 +16,7 @@ WORKDIR="${PLANTER_WORKDIR:-.}"
 CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 
 python3 - "$WORKDIR" "$CHANGE_BASE" <<'PYEOF'
+import ast
 import json
 import os
 import re
@@ -63,6 +64,11 @@ REMEDIATION_BY_RULE = {
 DEFAULT_REMEDIATION = (
     "Fix the reported Bazel lint finding in the file (the same rule fails CQ\n"
     "static-checks); run `fx lint --only=<rule> <file>` to confirm."
+)
+PREEXISTING_WARNING_REMEDIATION = (
+    "Pre-existing shac warning on an untouched line/target of a pre-existing file;\n"
+    "it does not block Gerrit CQ. Do not edit untouched pre-existing targets to\n"
+    "silence it."
 )
 
 
@@ -112,15 +118,20 @@ def load_unchanged_warning_rules():
 
 UNCHANGED_WARNING_RULES = load_unchanged_warning_rules()
 changed_lines_cache = {}
+starlark_spans_cache = {}
 
 
-def get_changed_lines(rel_path):
+# Collect added/modified line numbers and pure-deletion anchors for `rel_path`
+# relative to `change_base`. Returns `(None, None)` when the file did not exist
+# at `change_base` (newly added file: every line is considered changed).
+def get_file_diff_lines(rel_path):
     if rel_path in changed_lines_cache:
         return changed_lines_cache[rel_path]
     if not git_ok(["cat-file", "-e", f"{change_base}:{rel_path}"]):
-        changed_lines_cache[rel_path] = None  # Newly added file: all lines changed.
-        return None
+        changed_lines_cache[rel_path] = (None, None)
+        return None, None
     changed = set()
+    deletion_anchors = set()
     for raw in git_lines(["diff", "-U0", change_base, "--", rel_path]):
         m = HUNK_RE.match(raw)
         if not m:
@@ -129,8 +140,63 @@ def get_changed_lines(rel_path):
         count = 1 if m.group(2) is None else int(m.group(2))
         if count > 0:
             changed.update(range(start, start + count))
-    changed_lines_cache[rel_path] = changed
-    return changed
+        elif start > 0:
+            # Pure deletion occurring strictly between `start` and `start + 1`.
+            deletion_anchors.add(start)
+    changed_lines_cache[rel_path] = (changed, deletion_anchors)
+    return changed, deletion_anchors
+
+
+# Collect top-level Starlark statement line spans so pre-existing warnings on
+# untouched targets are distinguished from warnings on modified targets.
+def get_top_level_starlark_spans(rel_path):
+    if rel_path in starlark_spans_cache:
+        return starlark_spans_cache[rel_path]
+    spans = []
+    full = os.path.join(workdir, rel_path)
+    try:
+        with open(full, encoding="utf-8", errors="replace") as f:
+            tree = ast.parse(f.read())
+        for stmt in tree.body:
+            start_ln = getattr(stmt, "lineno", 0) or 0
+            end_ln = getattr(stmt, "end_lineno", start_ln) or start_ln
+            if start_ln > 0:
+                spans.append((start_ln, max(start_ln, end_ln)))
+    except (OSError, SyntaxError):
+        pass
+    starlark_spans_cache[rel_path] = spans
+    return spans
+
+
+# Downgrade non-blocking pre-existing shac findings on unchanged lines/targets
+# of pre-existing files to `info` (matching shac + build_verification):
+# 1. `unchanged_lines_warning_only` rules when `main.py` emits `error` on
+#    unchanged lines (shac downgrades them to non-blocking warnings).
+# 2. Rules that directly emit `warning` (such as
+#    `bazel_test_suite_target_compatible_with`, `bazel_package_default_visibility`,
+#    or `bazel_load_visibility`) when neither the finding's span nor its enclosing
+#    top-level Starlark statement was modified.
+def should_downgrade_to_info(rule, level, filepath, raw_line, end_line):
+    if not raw_line or not filepath:
+        return False
+    changed_lines, deletion_anchors = get_file_diff_lines(filepath)
+    if changed_lines is None:
+        return False  # Newly added file: all findings belong to this change.
+    end_ln = end_line or raw_line
+    if any(ln in changed_lines for ln in range(raw_line, end_ln + 1)):
+        return False
+    if rule in UNCHANGED_WARNING_RULES and level == "error":
+        return True
+    if level == "warning":
+        for stmt_start, stmt_end in get_top_level_starlark_spans(filepath):
+            if stmt_start <= end_ln and raw_line <= stmt_end:
+                if any(stmt_start <= ln <= stmt_end for ln in changed_lines):
+                    return False
+                if any(stmt_start <= ln < stmt_end for ln in deletion_anchors):
+                    return False
+                return True
+        return True
+    return False
 
 
 # Read ignored directory prefixes from shac.textproto so bazel_shac_lint matches shac.
@@ -236,22 +302,19 @@ if files and os.path.isfile(main_py):
                 continue
             filepath = f.get("filepath", "")
             raw_line = f.get("line")
-            if (
-                rule in UNCHANGED_WARNING_RULES
-                and level == "error"
-                and raw_line
-                and filepath
-            ):
-                changed_set = get_changed_lines(filepath)
-                if changed_set is not None:
-                    end_ln = f.get("end_line") or raw_line
-                    if not any(
-                        ln in changed_set for ln in range(raw_line, end_ln + 1)
-                    ):
-                        level = "info"
+            downgraded = should_downgrade_to_info(
+                rule, level, filepath, raw_line, f.get("end_line")
+            )
+            if downgraded:
+                level = "info"
             message = f.get("message", "")
             if f.get("url"):
                 message += f" See {f['url']}."
+            remediation = (
+                PREEXISTING_WARNING_REMEDIATION
+                if downgraded
+                else REMEDIATION_BY_RULE.get(rule, DEFAULT_REMEDIATION)
+            )
             findings.append({
                 "source": "bazel_shac_lint",
                 "category": rule,
@@ -259,7 +322,7 @@ if files and os.path.isfile(main_py):
                 "file": filepath,
                 "line": raw_line or 1,
                 "message": f"[shac {rule}] {message}",
-                "remediation": REMEDIATION_BY_RULE.get(rule, DEFAULT_REMEDIATION),
+                "remediation": remediation,
             })
 
 print(json.dumps(findings, indent=2))

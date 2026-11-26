@@ -3457,8 +3457,17 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
             else:
                 rem_parts.append(
                     "Run `git fetch origin main && git rebase origin/main` so git drops the "
-                    "already-landed prerequisite commit(s) and rebases onto `origin/main`."
+                    "already-landed prerequisite commit(s) and rebases onto `origin/main`, "
+                    "then re-run the build and `run_checks.sh` (dropping any stale "
+                    "`build_failure_*` dispute that no longer reproduces)."
                 )
+        if stale_depends_on and not landed_ancestors and merge_base != origin_main:
+            rem_parts.append(
+                "Run `git fetch origin main && git rebase origin/main` so `HEAD` picks up "
+                "the landed prerequisite and current `origin/main`, then re-run the build "
+                "and `run_checks.sh` (dropping any stale `build_failure_*` dispute that no "
+                "longer reproduces)."
+            )
         if stale_depends_on:
             if unlanded_depends_on:
                 keep_desc = ", ".join(unlanded_depends_on)
