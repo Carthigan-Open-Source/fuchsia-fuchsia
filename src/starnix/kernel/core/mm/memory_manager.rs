@@ -31,8 +31,8 @@ use smallvec::SmallVec;
 use starnix_lifecycle::DropNotifier;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, MemoryManagerCachedStatsLock,
-    MemoryManagerStateLock, assert_lock_level,
+    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
+    MemoryManagerCachedStatsLock, MemoryManagerStateLock, assert_lock_level,
 };
 use starnix_types::arch::ArchWidth;
 use starnix_types::futex_address::FutexAddress;
@@ -4789,7 +4789,7 @@ pub struct MemoryManager {
     /// [`Self::get_stats`] walks the Zircon mappings without holding the state lock, and uses this
     /// to avoid caching stats computed from a snapshot of the mappings taken before an
     /// invalidation.
-    cached_stats_invalidations: AtomicU64,
+    cached_stats_invalidations: LockGuarded<AtomicU64, Option<(zx::MonotonicInstant, MemoryStats)>>,
 }
 
 impl ArchSpecific for MemoryManager {
@@ -4869,7 +4869,7 @@ impl MemoryManager {
     /// Invalidates `cached_stats`, so that the next `get_stats` call computes the stats again.
     fn invalidate_cached_stats(&self) {
         let mut cached_stats = self.cached_stats.lock();
-        self.cached_stats_invalidations.fetch_add(1, Ordering::Relaxed);
+        self.cached_stats_invalidations.write(&cached_stats).fetch_add(1, Ordering::Relaxed);
         *cached_stats = None;
     }
 
@@ -4969,7 +4969,7 @@ impl MemoryManager {
             arch_width,
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
-            cached_stats_invalidations: AtomicU64::new(0),
+            cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
         }))
     }
 
@@ -5278,7 +5278,7 @@ impl MemoryManager {
             arch_width,
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
-            cached_stats_invalidations: AtomicU64::new(0),
+            cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
         });
         target.membarrier_registrations.inherit_from(&source_mm.membarrier_registrations);
 

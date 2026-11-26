@@ -31,9 +31,7 @@ use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
-use starnix_uapi::mount_flags::{
-    AtomicMountpointFlags, FileSystemFlags, MountFlags, MountpointFlags,
-};
+use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::unmount_flags::UnmountFlags;
 use starnix_uapi::vfs::{FdEvents, ResolveFlags};
@@ -43,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 /// A mount namespace.
@@ -264,6 +262,10 @@ impl FileOps for MountNamespaceFile {
 /// if there are any active clients of the mount.
 type MountClientMarker = Arc<()>;
 
+/// Marker state for [`Mount::flags_lock`], serializing updates to [`Mount::flags`].
+#[derive(Default)]
+struct MountFlagsLockState;
+
 /// An instance of a filesystem mounted in a namespace.
 ///
 /// At a mount, path traversal switches from one filesystem to another.
@@ -276,11 +278,11 @@ pub struct Mount {
     root: DirEntryHandle,
     fs: FileSystemHandle,
 
-    /// Holds the flags specific to this mount of the underlying filesystem.
-    flags: AtomicMountpointFlags,
+    /// Holds the flags specific to this mount of the underlying filesystem (`MountpointFlags`).
+    flags: LockGuarded<AtomicU32, MountFlagsLockState>,
 
     /// Lock used to serialize updates of `flags` to ensure consistency during remount operations.
-    flags_lock: LockDepMutex<(), NamespaceFlagsLock>,
+    flags_lock: LockDepMutex<MountFlagsLockState, NamespaceFlagsLock>,
 
     /// A unique identifier for this mount reported in /proc/pid/mountinfo.
     id: u64,
@@ -551,7 +553,9 @@ impl Mount {
         let kernel = fs.kernel.upgrade().expect("can't create mount without kernel");
         Arc::new(Self {
             id: kernel.get_next_mount_id(),
-            flags: (flags & MountpointFlags::STORED_ON_MOUNT).into(),
+            flags: LockGuarded::new(AtomicU32::new(
+                (flags & MountpointFlags::STORED_ON_MOUNT).bits(),
+            )),
             flags_lock: Default::default(),
             root,
             active_client_counter: Default::default(),
@@ -777,7 +781,7 @@ impl Mount {
 
     /// Returns the mount flags stored unique to this `Mount`.
     fn mount_flags(&self) -> MountpointFlags {
-        self.flags.load(Ordering::Relaxed)
+        MountpointFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed))
     }
 
     /// Returns the mount flags for the `FileSystem` of this `Mount`.
@@ -788,14 +792,14 @@ impl Mount {
     /// Updates the `Mount` with the per-mount flags specified in `flags`, while preserving the
     /// existing access-time flag if no access-time flag is set in `flags`.
     pub fn update_flags(self: &MountHandle, mut flags: MountpointFlags) {
-        let _lock = self.flags_lock.lock();
+        let guard = self.flags_lock.lock();
         // Since Linux 3.17, if none of MS_NOATIME, MS_NODIRATIME,
         // MS_RELATIME, or MS_STRICTATIME is specified in mountflags, then
         // the remount operation preserves the existing values of these
         // flags (rather than defaulting to MS_RELATIME).
-        flags.default_atime_from(self.flags.load(Ordering::Relaxed));
+        flags.default_atime_from(self.mount_flags());
         flags &= MountpointFlags::STORED_ON_MOUNT;
-        self.flags.store(flags, Ordering::Relaxed);
+        self.flags.write(&guard).store(flags.bits(), Ordering::Relaxed);
     }
 
     /// The number of active clients of this mount.

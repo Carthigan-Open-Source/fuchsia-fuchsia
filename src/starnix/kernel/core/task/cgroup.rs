@@ -13,7 +13,7 @@ use crate::vfs::{FsStr, FsString, PathBuilder};
 use starnix_logging::{CATEGORY_STARNIX, log_warn, track_stub};
 use starnix_sync::{
     CgroupChildrenLock, CgroupPidTableLock, CgroupStateLock, CgroupV1Level, LockDepGuard,
-    LockDepMutex, allow_subclass,
+    LockDepMutex, LockGuarded, allow_subclass,
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::SIGKILL;
@@ -175,7 +175,7 @@ impl KernelCgroups {
             cgroup1.controllers.insert(*c, root.clone());
         }
         if controllers.contains(&ControllerType::Cpuset) {
-            self.cgroup2.v1_cpuset_mounted.store(true, Ordering::Relaxed);
+            self.cgroup2.v1_cpuset_mounted.write(&cgroup1).store(true, Ordering::Relaxed);
         }
         if let Some(n) = name {
             cgroup1.named.insert(n.to_string(), root.clone());
@@ -467,7 +467,7 @@ pub struct CgroupRoot {
     pub controllers: BTreeSet<ControllerType>,
 
     /// Set on the cgroup v2 root once a cgroup v1 `cpuset` hierarchy is mounted.
-    v1_cpuset_mounted: AtomicBool,
+    v1_cpuset_mounted: LockGuarded<AtomicBool, CgroupV1State>,
 
     /// Look up cgroup by pid. Must be locked before child states.
     pid_table: LockDepMutex<CgroupPidTable, CgroupPidTableLock>,
@@ -487,7 +487,7 @@ impl CgroupRoot {
         Arc::new_cyclic(|weak_self| Self {
             hierarchy_id,
             controllers,
-            v1_cpuset_mounted: AtomicBool::new(false),
+            v1_cpuset_mounted: LockGuarded::new(AtomicBool::new(false)),
             pid_table: Default::default(),
             children: Default::default(),
             weak_self: weak_self.clone(),

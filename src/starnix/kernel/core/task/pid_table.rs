@@ -11,7 +11,7 @@ use crate::task::{Task, ThreadGroup, ThreadGroupLinkAdapter, ThreadGroupLinkNode
 use fuchsia_rcu::subtle::{RcuPtr, RcuPtrRef};
 use fuchsia_rcu::{RcuDroppable, RcuOptionBox, RcuReadScope, RcuWeak, rcu_drop};
 use fuchsia_rcu_collections::rcu_intrusive_list::RcuIntrusiveList;
-use starnix_sync::PidTableLock;
+use starnix_sync::{LockGuarded, PidTableLock, WriteProof};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::Signal;
 use starnix_uapi::{errno, error, pid_t};
@@ -435,12 +435,16 @@ fn actual_pid_limit_with_cpus(limit: pid_t, num_cpus: u32) -> pid_t {
     limit.max(cpu_limit).min(PID_MAX_LIMIT)
 }
 
+/// Marker token proving exclusive write access to [`PidTable`] fields serialized by
+/// [`PidTableGuard`].
+struct PidTableWriteToken;
+
 pub struct PidTable {
     /// The most-recently allocated pid in this table.
-    last_pid: AtomicI32,
+    last_pid: LockGuarded<AtomicI32, PidTableWriteToken>,
 
     /// The number of live tasks in this table.
-    num_tasks: AtomicUsize,
+    num_tasks: LockGuarded<AtomicUsize, PidTableWriteToken>,
 
     /// The tasks in this table, organized by pid_t using an IDR radix tree.
     idr: Idr<PidEntry, PidTableLock>,
@@ -455,8 +459,8 @@ impl Default for PidTable {
         idr.set_max(actual_pid_limit(PID_MAX_DEFAULT) as u32);
         idr.lock().reserve_id(0);
         Self {
-            last_pid: AtomicI32::new(0),
-            num_tasks: AtomicUsize::new(0),
+            last_pid: LockGuarded::new(AtomicI32::new(0)),
+            num_tasks: LockGuarded::new(AtomicUsize::new(0)),
             idr,
             thread_group_notifier: Default::default(),
         }
@@ -479,6 +483,8 @@ pub struct PidTableGuard<'a> {
     table: &'a PidTable,
     idr: IdrGuard<'a, PidEntry, PidTableLock>,
 }
+
+impl WriteProof<PidTableWriteToken> for PidTableGuard<'_> {}
 
 impl<'a> std::ops::Deref for PidTableGuard<'a> {
     type Target = PidTable;
@@ -504,7 +510,7 @@ impl<'a> PidTableGuard<'a> {
         assert_eq!(entry.task.strong_count(&scope), 0);
         if task.is_leader() {
             assert!(entry.process.is_none(&scope));
-            self.table.last_pid.store(task.tid.id, Ordering::Relaxed);
+            self.table.last_pid.write(self).store(task.tid.id, Ordering::Relaxed);
             // Publish process before task so lock-free RCU readers that look up a task
             // first (e.g. /proc/<pid> lookups) always observe its process entry populated
             // for a leader. Readers that check process first and fall back to task (such as
@@ -514,7 +520,7 @@ impl<'a> PidTableGuard<'a> {
                 .update(Some(ProcessEntry::ThreadGroup(Arc::downgrade(task.thread_group()))));
         }
         entry.task.update(Arc::downgrade(&task));
-        self.table.num_tasks.fetch_add(1, Ordering::Relaxed);
+        self.table.num_tasks.write(self).fetch_add(1, Ordering::Relaxed);
 
         if task.is_leader() {
             // Notify thread group changes.
@@ -539,7 +545,7 @@ impl<'a> PidTableGuard<'a> {
     }
 
     pub fn remove_task(&mut self, tid: &Pid) {
-        self.table.num_tasks.fetch_sub(1, Ordering::Relaxed);
+        self.table.num_tasks.write(self).fetch_sub(1, Ordering::Relaxed);
         self.remove_item(tid, |entry| {
             let scope = RcuReadScope::new();
             assert!(entry.task.strong_count(&scope) > 0);

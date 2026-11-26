@@ -41,9 +41,12 @@
 use fuchsia_rcu::{RcuDroppable, RcuDroppableArc, RcuOptionBox};
 use smallvec::SmallVec;
 use starnix_rcu::RcuReadScope;
-use starnix_sync::{LockDepGuard, LockDepMutex, LockLevel};
+use starnix_sync::{LockDepGuard, LockDepMutex, LockGuarded, LockLevel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Exclusive writer state guarded by [`Idr::writer_lock`], holding the cyclic allocation cursor.
+struct IdrCursor(u32);
 
 /// The number of bits consumed per layer of the tree structure.
 /// Chosen as 6 because 2^6 = 64, mapping perfectly to a 64-bit word (`u64`)
@@ -74,9 +77,9 @@ pub enum IdrAllocMode {
 /// IDs to objects. Optimized for massively contended reads.
 pub struct Idr<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> {
     /// Serializes all mutating writes (allocations and removals) modifying the
-    /// tree structure. The protected `u32` value tracks the starting cursor for
+    /// tree structure. The protected cursor tracks the starting position for
     /// cyclic allocations.
-    writer_lock: LockDepMutex<u32, L>,
+    writer_lock: LockDepMutex<IdrCursor, L>,
     /// The top-level entry point descending into the tree. Atomically replaced
     /// whenever the structure grows upwards.
     root: RcuDroppableArc<IdrNode<T>>,
@@ -96,7 +99,7 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
     /// Creates a new `Idr` radix tree with the specified allocation mode.
     pub fn new(alloc_mode: IdrAllocMode) -> Self {
         Self {
-            writer_lock: LockDepMutex::new(0),
+            writer_lock: LockDepMutex::new(IdrCursor(0)),
             root: RcuDroppableArc::new(Arc::new(IdrNode::new(0))),
             alloc_mode,
             max: AtomicU32::new(u32::MAX),
@@ -158,6 +161,7 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
     /// Populates `path` with the `(node, child_index)` sequence from root to leaf.
     fn find_free_slot<'a>(
         &self,
+        guard: &LockDepGuard<'_, IdrCursor>,
         start_id: u32,
         max_id: u32,
         path: &mut SmallVec<[(&'a IdrNode<T>, usize); MAX_DEPTH as usize]>,
@@ -238,7 +242,7 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
             let is_min_constrained = top.min_constrained && (index == node.index_for_id(start_id));
             let is_max_constrained = top.max_constrained && (index == node.index_for_id(max_id));
 
-            let child = node.get_or_create_child(index, scope);
+            let child = node.get_or_create_child(guard, index, scope);
             let mut child_free_bits = child.free_bitmap.load(Ordering::Relaxed);
             if is_min_constrained {
                 let child_cursor = child.index_for_id(start_id);
@@ -267,25 +271,31 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
         None
     }
 
-    /// When a node transitions to having 0 free bits, mark it full in its parent
-    /// The caller MUST hold the `writer_lock`.
-    fn propagate_fullness(&self, path: &[(&IdrNode<T>, usize)]) {
+    /// When a node transitions to having 0 free bits, mark it full in its parent.
+    fn propagate_fullness(
+        &self,
+        guard: &LockDepGuard<'_, IdrCursor>,
+        path: &[(&IdrNode<T>, usize)],
+    ) {
         for i in (0..path.len() - 1).rev() {
             let (parent, parent_index) = &path[i];
-            if !parent.mark_allocated(*parent_index) {
+            if !parent.mark_allocated(guard, *parent_index) {
                 // Parent still has other free slots. Stop propagating.
                 break;
             }
         }
     }
 
-    /// When a node transitions from having 0 free bits to > 0, mark it free in its parent
-    /// The caller MUST hold the `writer_lock`.
-    fn propagate_availability(&self, path: &[(&IdrNode<T>, usize)]) {
+    /// When a node transitions from having 0 free bits to > 0, mark it free in its parent.
+    fn propagate_availability(
+        &self,
+        guard: &LockDepGuard<'_, IdrCursor>,
+        path: &[(&IdrNode<T>, usize)],
+    ) {
         for i in (0..path.len() - 1).rev() {
             let (parent, parent_index) = &path[i];
 
-            if !parent.mark_freed(*parent_index) {
+            if !parent.mark_freed(guard, *parent_index) {
                 // Parent already had other free slots. Stop propagating.
                 break;
             }
@@ -293,8 +303,11 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
     }
 
     /// Grows the tree by adding a new layer on top of the root.
-    /// The caller MUST hold the `writer_lock`.
-    fn grow_tree_by_one_layer(&self, root_arc: &Arc<IdrNode<T>>) -> Option<Arc<IdrNode<T>>> {
+    fn grow_tree_by_one_layer(
+        &self,
+        guard: &LockDepGuard<'_, IdrCursor>,
+        root_arc: &Arc<IdrNode<T>>,
+    ) -> Option<Arc<IdrNode<T>>> {
         let next_layer = root_arc.layer + 1;
         if next_layer >= MAX_DEPTH {
             return None;
@@ -302,9 +315,9 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
 
         let new_root = Arc::new(IdrNode::new(next_layer));
         if root_arc.free_bitmap.load(Ordering::Relaxed) == 0 {
-            new_root.free_bitmap.fetch_and(!1, Ordering::Relaxed);
+            new_root.free_bitmap.write(guard).fetch_and(!1, Ordering::Relaxed);
         }
-        new_root.mark_present(0);
+        new_root.mark_present(guard, 0);
         new_root.children[0].update(Some(IdrEntry::Node(root_arc.clone())));
         self.root.update(new_root.clone());
         Some(new_root)
@@ -317,7 +330,7 @@ impl<T: RcuDroppable + Send + Sync + 'static, L: LockLevel> Idr<T, L> {
 /// to the radix tree while allowing concurrent lock-free reads.
 pub struct IdrGuard<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> {
     idr: &'a Idr<T, L>,
-    cursor: LockDepGuard<'a, u32>,
+    cursor: LockDepGuard<'a, IdrCursor>,
 }
 
 impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> std::ops::Deref
@@ -348,7 +361,7 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
         };
 
         let (start_id, wrapped) = if is_cyclic {
-            if *self.cursor > max_id { (wrap_min, true) } else { (*self.cursor, false) }
+            if self.cursor.0 > max_id { (wrap_min, true) } else { (self.cursor.0, false) }
         } else {
             (0, false)
         };
@@ -368,7 +381,7 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
             || (root_arc.free_bitmap.load(Ordering::Relaxed) == 0
                 && root_arc.capacity() <= (max_id as u64))
         {
-            if let Some(new_root) = self.idr.grow_tree_by_one_layer(&root_arc) {
+            if let Some(new_root) = self.idr.grow_tree_by_one_layer(&self.cursor, &root_arc) {
                 root_arc = new_root;
             } else {
                 // Tree reached maximum allowable depth and cannot grow further.
@@ -379,16 +392,19 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
         let scope = RcuReadScope::new();
         let mut path = SmallVec::<[(&IdrNode<T>, usize); MAX_DEPTH as usize]>::new();
         // First attempt: search for a free slot >= `start_id` and <= `max_id`.
-        let id_opt = self.idr.find_free_slot(start_id, max_id, &mut path, &scope).or_else(|| {
-            // If cyclic allocation failed to find a slot between `start_id`
-            // and `max_id`, wrap around to search from `wrap_min` up to `max_id`.
-            if is_cyclic && !wrapped && start_id > wrap_min && wrap_min <= max_id {
-                path.clear();
-                self.idr.find_free_slot(wrap_min, max_id, &mut path, &scope)
-            } else {
-                None
-            }
-        });
+        let id_opt = self
+            .idr
+            .find_free_slot(&self.cursor, start_id, max_id, &mut path, &scope)
+            .or_else(|| {
+                // If cyclic allocation failed to find a slot between `start_id`
+                // and `max_id`, wrap around to search from `wrap_min` up to `max_id`.
+                if is_cyclic && !wrapped && start_id > wrap_min && wrap_min <= max_id {
+                    path.clear();
+                    self.idr.find_free_slot(&self.cursor, wrap_min, max_id, &mut path, &scope)
+                } else {
+                    None
+                }
+            });
 
         let id = id_opt?;
         let (leaf_node, leaf_index) = path.last().expect("path should not be empty");
@@ -397,19 +413,19 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
 
         // Install the newly constructed leaf item at the target slot.
         leaf_node.children[leaf_index].update(Some(IdrEntry::Leaf(item.clone())));
-        leaf_node.mark_present(leaf_index);
+        leaf_node.mark_present(&self.cursor, leaf_index);
 
         // Mark the leaf slot as allocated in its free bitmap. If this clears the final free bit
         // in the leaf node, propagate the full state up the ancestor chain via `propagate_fullness`.
-        if leaf_node.mark_allocated(leaf_index) {
-            self.idr.propagate_fullness(&path);
+        if leaf_node.mark_allocated(&self.cursor, leaf_index) {
+            self.idr.propagate_fullness(&self.cursor, &path);
         }
 
         // For cyclic allocations, advance the cursor to `id + 1`, wrapping to `wrap_min` when
         // exceeding `max_id` or on u32 overflow.
         if is_cyclic {
             let next_cursor = id.wrapping_add(1);
-            *self.cursor = if next_cursor > max_id || (next_cursor == 0 && wrap_min > 0) {
+            self.cursor.0 = if next_cursor > max_id || (next_cursor == 0 && wrap_min > 0) {
                 wrap_min
             } else {
                 next_cursor
@@ -428,7 +444,7 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
             if (id as u64) < capacity {
                 break;
             }
-            if let Some(new_root) = self.idr.grow_tree_by_one_layer(&root_arc) {
+            if let Some(new_root) = self.idr.grow_tree_by_one_layer(&self.cursor, &root_arc) {
                 root_arc = new_root;
             } else {
                 return; // Exceeded max depth
@@ -447,14 +463,14 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
             // Reached a leaf node. Claim the slot.
             if current_node.layer == 0 {
                 // If it was previously free, and this clears the last free bit, propagate fullness
-                if current_node.mark_allocated(index) {
-                    self.idr.propagate_fullness(&path);
+                if current_node.mark_allocated(&self.cursor, index) {
+                    self.idr.propagate_fullness(&self.cursor, &path);
                 }
                 return;
             }
 
             // Descend to the next layer.
-            current_node = current_node.get_or_create_child(index, &scope);
+            current_node = current_node.get_or_create_child(&self.cursor, index, &scope);
         }
     }
 
@@ -482,9 +498,9 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
 
             if current_node.layer == 0 {
                 current_node.children[index].update(None);
-                current_node.mark_absent(index);
-                if current_node.mark_freed(index) {
-                    self.idr.propagate_availability(&path);
+                current_node.mark_absent(&self.cursor, index);
+                if current_node.mark_freed(&self.cursor, index) {
+                    self.idr.propagate_availability(&self.cursor, &path);
                 }
                 return;
             } else {
@@ -499,13 +515,13 @@ impl<'a, T: RcuDroppable + Send + Sync + 'static, L: LockLevel> IdrGuard<'a, T, 
     /// Returns the current cursor position for cyclic allocations.
     #[cfg(test)]
     fn cursor(&self) -> u32 {
-        *self.cursor
+        self.cursor.0
     }
 
     /// Sets the cursor position for cyclic allocations.
     #[cfg(test)]
     fn set_cursor(&mut self, cursor: u32) {
-        *self.cursor = cursor;
+        self.cursor.0 = cursor;
     }
 }
 
@@ -578,12 +594,12 @@ struct IdrNode<T: RcuDroppable + Send + Sync + 'static> {
     /// Tracks allocation capacity across the 64 sub-slots. A `1` bit indicates the
     /// corresponding slot (or its sub-branch) still has open IDs available. A `0`
     /// bit signifies the branch or leaf is at 100% capacity (or reserved).
-    free_bitmap: AtomicU64,
+    free_bitmap: LockGuarded<AtomicU64, IdrCursor>,
 
     /// Tracks structural instantiation of the 64 sub-slots. A `1` bit indicates an
     /// intermediate branch node has physically been allocated into memory. Used strictly
     /// by the lock-free iterator to gracefully skip over uninstantiated memory gaps.
-    presence_bitmap: AtomicU64,
+    presence_bitmap: LockGuarded<AtomicU64, IdrCursor>,
 
     /// The contiguous memory array branching off this node, storing inner `IdrNode`
     /// branches (when layer > 0) or underlying `Arc<T>` leaf items (when layer == 0).
@@ -601,8 +617,8 @@ impl<T: RcuDroppable + Send + Sync + 'static> IdrNode<T> {
         let children = std::array::from_fn(|_| RcuOptionBox::new(None));
         Self {
             layer,
-            free_bitmap: AtomicU64::new(!0), // all 1s means all free
-            presence_bitmap: AtomicU64::new(0),
+            free_bitmap: LockGuarded::new(AtomicU64::new(!0)), // all 1s means all free
+            presence_bitmap: LockGuarded::new(AtomicU64::new(0)),
             children,
         }
     }
@@ -630,8 +646,8 @@ impl<T: RcuDroppable + Send + Sync + 'static> IdrNode<T> {
     /// Clears the `index` free bit.
     /// Returns true if this transition caused the node to become completely full (0).
     #[inline]
-    fn mark_allocated(&self, index: usize) -> bool {
-        let old_free = self.free_bitmap.fetch_and(!(1 << index), Ordering::Relaxed);
+    fn mark_allocated(&self, guard: &LockDepGuard<'_, IdrCursor>, index: usize) -> bool {
+        let old_free = self.free_bitmap.write(guard).fetch_and(!(1 << index), Ordering::Relaxed);
         old_free == (1 << index)
     }
 
@@ -639,27 +655,32 @@ impl<T: RcuDroppable + Send + Sync + 'static> IdrNode<T> {
     /// Returns true if this transition caused the node to transition from completely
     /// full (0) to having capacity.
     #[inline]
-    fn mark_freed(&self, index: usize) -> bool {
-        let old_free = self.free_bitmap.fetch_or(1 << index, Ordering::Relaxed);
+    fn mark_freed(&self, guard: &LockDepGuard<'_, IdrCursor>, index: usize) -> bool {
+        let old_free = self.free_bitmap.write(guard).fetch_or(1 << index, Ordering::Relaxed);
         old_free == 0
     }
 
     /// Marks the `index` slot as populated with a branch or leaf.
     #[inline]
-    fn mark_present(&self, index: usize) {
-        self.presence_bitmap.fetch_or(1 << index, Ordering::Relaxed);
+    fn mark_present(&self, guard: &LockDepGuard<'_, IdrCursor>, index: usize) {
+        self.presence_bitmap.write(guard).fetch_or(1 << index, Ordering::Relaxed);
     }
 
     /// Marks the `index` slot as physically empty/removed.
     #[inline]
-    fn mark_absent(&self, index: usize) {
-        self.presence_bitmap.fetch_and(!(1 << index), Ordering::Relaxed);
+    fn mark_absent(&self, guard: &LockDepGuard<'_, IdrCursor>, index: usize) {
+        self.presence_bitmap.write(guard).fetch_and(!(1 << index), Ordering::Relaxed);
     }
 
     /// Descends into the specific child branch index. If the branch is currently
     /// entirely empty and uninstantiated, it constructs the next layer.
     /// Must never be called on layer 0.
-    fn get_or_create_child<'a>(&'a self, index: usize, scope: &'a RcuReadScope) -> &'a IdrNode<T> {
+    fn get_or_create_child<'a>(
+        &'a self,
+        guard: &LockDepGuard<'_, IdrCursor>,
+        index: usize,
+        scope: &'a RcuReadScope,
+    ) -> &'a IdrNode<T> {
         debug_assert!(self.layer > 0);
         if let Some(IdrEntry::Node(n)) = self.children[index].as_ref(scope) {
             return &**n;
@@ -667,7 +688,7 @@ impl<T: RcuDroppable + Send + Sync + 'static> IdrNode<T> {
 
         let new_node = Arc::new(IdrNode::new(self.layer - 1));
         self.children[index].update(Some(IdrEntry::Node(new_node)));
-        self.mark_present(index);
+        self.mark_present(guard, index);
         match self.children[index].as_ref(scope).unwrap() {
             IdrEntry::Node(n) => &**n,
             _ => unreachable!("Tree corruption: expected a Node entry here"),

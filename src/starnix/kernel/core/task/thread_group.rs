@@ -26,7 +26,7 @@ use fuchsia_rcu_collections::rcu_intrusive_list::{Link, RcuListAdapter, rcu_list
 use itertools::Itertools;
 use macro_rules_attribute::apply;
 use starnix_lifecycle::{AtomicCounter, DropNotifier};
-use starnix_logging::{log_debug, log_info, log_warn, track_stub};
+use starnix_logging::{SyscallLogFilter, log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepRwLock, LockGuarded, ThreadGroupLimits, ThreadGroupMutableStateLock,
     ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock, allow_subclass,
@@ -350,7 +350,7 @@ pub struct ThreadGroup {
     pub start_time: zx::MonotonicInstant,
 
     /// Whether to log syscalls at INFO level for this thread group.
-    log_syscalls_as_info: AtomicBool,
+    log_syscalls_as_info: LockGuarded<AtomicBool, Vec<SyscallLogFilter>>,
 
     /// Whether this process was created during shutdown, which only deferred shutdown processes
     /// may do. See `create_zircon_process()`.
@@ -377,7 +377,8 @@ impl ThreadGroup {
         let command = self.read().leader_command();
         let filters = self.kernel.syscall_log_filters.lock();
         let should_log = filters.iter().any(|f| f.matches(&command));
-        let prev_should_log = self.log_syscalls_as_info.swap(should_log, Ordering::Relaxed);
+        let prev_should_log =
+            self.log_syscalls_as_info.write(&filters).swap(should_log, Ordering::Relaxed);
         let change_str = match (should_log, prev_should_log) {
             (true, false) => Some("Enabled"),
             (false, true) => Some("Disabled"),
@@ -702,7 +703,7 @@ impl ThreadGroup {
                     notifier: None,
                 }
                 .into(),
-                log_syscalls_as_info: AtomicBool::new(false),
+                log_syscalls_as_info: LockGuarded::new(AtomicBool::new(false)),
                 created_during_shutdown: AtomicBool::new(false),
             };
 
