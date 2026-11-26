@@ -9,7 +9,6 @@ import("//build/test.gni")
 
 fuchsia_driver_dml("virtio_input-cpp-dml") {
   dml = "meta/virtio_input-cpp.dml"
-  golden_bind = "meta/virtio_input.bind"
   driver_name = "virtio_input-cpp"
   component_name = "virtio_input"
 }

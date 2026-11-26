@@ -66,16 +66,12 @@ fuchsia_driver_dml("goodix-gt6853-cpp-dml") {
   dml = "meta/goodix-gt6853-cpp.dml"
   driver_name = "goodix-gt6853-cpp"
   component_name = "goodix-gt6853"
-  golden_cml = "meta/goodix-gt6853-cpp.cml"
-  golden_bind = "meta/goodix-gt6853.bind"
 }
 
 fuchsia_driver_dml("goodix-gt6853-rust-dml") {
   dml = "meta/goodix-gt6853-rust.dml"
   driver_name = "goodix-gt6853-rust"
   component_name = "goodix-gt6853"
-  golden_cml = "meta/goodix-gt6853-rust.cml"
-  golden_bind = "meta/goodix-gt6853.bind"
 }
 
 driver_bind_rules("goodix-gt6853-bind") {

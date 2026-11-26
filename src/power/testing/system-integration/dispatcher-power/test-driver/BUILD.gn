@@ -7,8 +7,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("driver_dml") {
   dml = "meta/driver.dml"
   driver_name = "dispatcher-power-test-driver"
-  golden_bind = "meta/driver.bind"
-  golden_cml = "meta/driver.cml"
 }
 
 driver_bind_rules("bind") {

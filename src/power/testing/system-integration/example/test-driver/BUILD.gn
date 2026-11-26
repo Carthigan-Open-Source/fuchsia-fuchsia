@@ -7,8 +7,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("test-driver_dml") {
   dml = "meta/test-driver.dml"
   driver_name = "power-system-integration-example-test-driver"
-  golden_bind = "meta/test-driver.bind"
-  golden_cml = "meta/test-driver.cml"
 }
 
 driver_bind_rules("bind") {

@@ -20,32 +20,24 @@ fuchsia_driver_dml("focaltech-cpp-dml") {
   dml = "meta/focaltech-cpp.dml"
   driver_name = "focaltech-cpp"
   component_name = "focaltech"
-  golden_cml = "meta/focaltech-cpp.cml"
-  golden_bind = "meta/focaltech.bind"
 }
 
 fuchsia_driver_dml("focaltech-rust-dml") {
   dml = "meta/focaltech-rust.dml"
   driver_name = "focaltech-rust"
   component_name = "focaltech"
-  golden_cml = "meta/focaltech-rust.cml"
-  golden_bind = "meta/focaltech.bind"
 }
 
 fuchsia_driver_dml("focaltech-sherlock-cpp-dml") {
   dml = "meta/focaltech-sherlock-cpp.dml"
   driver_name = "focaltech-sherlock-cpp"
   component_name = "focaltech-sherlock"
-  golden_cml = "meta/focaltech-sherlock-cpp.cml"
-  golden_bind = "meta/focaltech.bind"
 }
 
 fuchsia_driver_dml("focaltech-sherlock-rust-dml") {
   dml = "meta/focaltech-sherlock-rust.dml"
   driver_name = "focaltech-sherlock-rust"
   component_name = "focaltech-sherlock"
-  golden_cml = "meta/focaltech-sherlock-rust.cml"
-  golden_bind = "meta/focaltech.bind"
 }
 
 driver_bind_rules("focaltech_touch_bind") {

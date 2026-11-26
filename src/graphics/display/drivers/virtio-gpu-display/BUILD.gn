@@ -17,14 +17,12 @@ declare_args() {
 
 fuchsia_driver_dml("virtio-gpu-display-cpp-dml") {
   dml = "meta/virtio-gpu-display-cpp.dml"
-  golden_bind = "meta/virtio-gpu-display.bind"
   driver_name = "virtio-gpu-display-cpp"
   component_name = "virtio-gpu-display"
 }
 
 fuchsia_driver_dml("virtio-gpu-display-rust-dml") {
   dml = "meta/virtio-gpu-display-rust.dml"
-  golden_bind = "meta/virtio-gpu-display.bind"
   driver_name = "virtio-gpu-display-rust"
   component_name = "virtio-gpu-display"
 }

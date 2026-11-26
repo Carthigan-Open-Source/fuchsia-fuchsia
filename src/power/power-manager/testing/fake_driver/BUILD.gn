@@ -26,14 +26,12 @@ fuchsia_driver_dml("fake-temperature-dml") {
   dml = "meta/fake-temperature-driver.dml"
   driver_name = "fake-temperature-driver"
   component_name = "fake-temperature"
-  golden_bind = "meta/bind-to-platform.bind"
 }
 
 fuchsia_driver_dml("fake-temperature2-dml") {
   dml = "meta/fake-temperature2-driver.dml"
   driver_name = "fake-temperature2-driver"
   component_name = "fake-temperature2"
-  golden_bind = "meta/bind-to-temp.bind"
 }
 
 # Uses the bind rules generated from `fake-temperature2-dml`.

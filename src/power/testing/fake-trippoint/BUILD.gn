@@ -16,8 +16,6 @@ fidl("test.trippoint") {
 fuchsia_driver_dml("fake_trippoint_dml") {
   dml = "meta/fake-trippoint.dml"
   driver_name = "fake-trippoint"
-  golden_bind = "meta/fake-trippoint.bind"
-  golden_cml = "meta/fake-trippoint.cml"
 }
 
 driver_bind_rules("bind") {
