@@ -13,6 +13,7 @@ load(
 )
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -65,4 +66,51 @@ fx_packaged_binary(
     name = "bootstrap-dhcpd-bin.packaged",
     binary = ":bootstrap-dhcpd-bin",
     binary_name = "bootstrap_dhcpd_bin",
+)
+
+fx_component_manifest(
+    name = "test-component_manifest",
+    testonly = True,
+    component_name = "test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test.cml",
+)
+
+fx_component(
+    name = "test-component",
+    testonly = True,
+    compiled_manifest = ":test-component_manifest",
+    visibility = ["//vendor/google:__subpackages__"],
+    deps = [":test-bin.packaged"],
+)
+
+rustc_test(
+    name = "test-bin",
+    srcs = ["src/test.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":delegated-provisioning-constants",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test-bin.packaged",
+    testonly = True,
+    binary = ":test-bin",
+    binary_name = "test_bin",
 )

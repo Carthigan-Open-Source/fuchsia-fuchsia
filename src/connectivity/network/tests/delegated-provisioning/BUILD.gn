@@ -2,36 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
-
-# TODO(https://fxbug.dev/570694755): Migrate test-component and test-bin once
-# the enclosing netemul test package in //vendor/google/... moves to Bazel.
-fuchsia_test_component("test-component") {
-  component_name = "test"
-  manifest = "meta/test.cml"
-  deps = [ ":test-bin" ]
-}
-
-rustc_test("test-bin") {
-  edition = "2024"
-  name = "test_bin"
-  deps = [
-    ":delegated-provisioning-constants",
-    "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
-    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component",
-    "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:log",
-  ]
-  source_root = "src/test.rs"
-  sources = [ "src/test.rs" ]
-  configs += [ "//build/config/rust/lints:deny_unused_results" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -111,4 +81,39 @@ rustc_binary("bootstrap-dhcpd-bin") {
     "//src/lib/fuchsia-component",
     "//third_party/rust_crates:log",
   ]
+}
+
+fuchsia_component_manifest("test-component_manifest") {
+  testonly = true
+  component_name = "test"
+  manifest = "meta/test.cml"
+}
+
+fuchsia_component("test-component") {
+  testonly = true
+  cm_label = ":test-component_manifest"
+  visibility = [
+    ":*",
+    "//vendor/google/*",
+  ]
+  deps = [ ":test-bin" ]
+}
+if (is_fuchsia) {
+  rustc_test("test-bin") {
+    sources = [ "src/test.rs" ]
+    configs += [ "//build/config/rust/lints:deny_unused_results" ]
+    source_root = "src/test.rs"
+    edition = "2024"
+    deps = [
+      ":delegated-provisioning-constants",
+      "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+      "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
+      "//third_party/rust_crates:futures",
+      "//third_party/rust_crates:log",
+    ]
+  }
 }
