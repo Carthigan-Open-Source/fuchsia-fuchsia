@@ -77,11 +77,6 @@ fx_cc_test_binary(
     # relative to the workspace root.
     # @bazel2gn:skip
     copts = ["-I."],
-    # Propagate `libdriver.so` runtime shared library runfiles to
-    # `fx_unittest_package` (`//src/devices/lib/driver` is a
-    # `system_provided = True` stub for DFv1 drivers).
-    # @bazel2gn:skip
-    data = ["//src/devices/lib/driver:driver_shlib"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",

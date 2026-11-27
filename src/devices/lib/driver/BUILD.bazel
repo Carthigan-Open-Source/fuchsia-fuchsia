@@ -25,10 +25,6 @@ fx_cc_shared_library(
     name = "driver_shlib",
     shared_lib_name = "libdriver.so",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = [
-        "//src/devices/acpi/drivers/intel-thermal:__pkg__",
-        "//src/devices/lib/acpi/test:__pkg__",
-    ],
     deps = [":driver_impl"],
 )
 
@@ -44,10 +40,13 @@ fx_cc_shared_library(
 # New Fuchsia drivers must use `cc_driver()` or `rust_driver()`. Only existing
 # legacy drivers in `//build/bazel/rules/drivers:legacy_dfv1_allowlist.bzl` may
 # depend on this target.
+#
+# Like GN's `shared_library("driver")`, this packages the `libdriver.so` stub
+# wherever it is linked. In driver hosts, compat's `loader_overrides` resolve
+# `libdriver.so` to `driver/compat.so` instead, so the packaged stub is unused.
 cc_import(
     name = "driver",
-    interface_library = ":driver_shlib",
-    system_provided = True,
+    shared_library = ":driver_shlib",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = DEPRECATED_LEGACY_DFV1_TARGET_VISIBILITY,
 )
