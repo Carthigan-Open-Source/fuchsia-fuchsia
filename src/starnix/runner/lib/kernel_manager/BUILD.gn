@@ -2,20 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("tests") {
   testonly = true
 
-  deps = [ ":starnix_kernel_manager-tests" ]
-}
-
-# starnix_kernel_manager-tests cannot be migrated to Bazel yet due to
-# //src/starnix/kernel/core's GN-only //src/starnix/kernel/vdso runtime
-# dependency.
-fuchsia_unittest_package("starnix_kernel_manager-tests") {
-  deps = [ ":kernel_manager_test" ]
-  manifest = "meta/kernel_manager_tests.cml"
+  deps = [ ":starnix_kernel_manager-tests-package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -92,46 +82,63 @@ rustc_library("kernel_manager") {
     forward_variables_from(_concurrent_jobs.vars, "*")
   }
 }
+if (is_fuchsia) {
+  rustc_test("kernel_manager_test") {
+    sources = [
+      "src/kernels.rs",
+      "src/lib.rs",
+      "src/pager.rs",
+      "src/proxy.rs",
+      "src/suspend.rs",
+    ]
+    edition = "2024"
+    deps =
+        [
+          "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+          "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+          "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
+          "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+          "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+          "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
+          "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+          "//sdk/lib/scheduler/rust",
+          "//sdk/rust/zx",
+          "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
+          "//src/lib/fidl/rust/fidl",
+          "//src/lib/fuchsia-async",
+          "//src/lib/fuchsia-component",
+          "//src/lib/fuchsia-runtime",
+          "//src/lib/trace/rust:trace",
+          "//src/memory/attribution/refaults_vmo",
+          "//src/starnix/kernel/core",
+          "//src/starnix/lib/starnix_logging",
+          "//src/starnix/lib/starnix_sync",
+          "//src/starnix/lib/starnix_uapi",
+          "//src/storage/lib/vfs/rust:vfs",
+          "//third_party/rust_crates:anyhow",
+          "//third_party/rust_crates:async-channel",
+          "//third_party/rust_crates:futures",
+          "//third_party/rust_crates:log",
+          "//third_party/rust_crates:rand",
+          "//third_party/rust_crates:scopeguard",
+        ] + [ "//src/lib/fuchsia" ]
+    output_name = "kernel_manager_lib_test"
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
+  }
+}
 
-rustc_test("kernel_manager_test") {
-  sources = [
-    "src/kernels.rs",
-    "src/lib.rs",
-    "src/pager.rs",
-    "src/proxy.rs",
-    "src/suspend.rs",
-  ]
-  edition = "2024"
-  deps =
-      [
-        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
-        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
-        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
-        "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
-        "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
-        "//sdk/lib/scheduler/rust",
-        "//sdk/rust/zx",
-        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
-        "//src/lib/fidl/rust/fidl",
-        "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-component",
-        "//src/lib/fuchsia-runtime",
-        "//src/lib/trace/rust:trace",
-        "//src/memory/attribution/refaults_vmo",
-        "//src/starnix/kernel/core",
-        "//src/starnix/lib/starnix_logging",
-        "//src/starnix/lib/starnix_sync",
-        "//src/starnix/lib/starnix_uapi",
-        "//src/storage/lib/vfs/rust:vfs",
-        "//third_party/rust_crates:anyhow",
-        "//third_party/rust_crates:async-channel",
-        "//third_party/rust_crates:futures",
-        "//third_party/rust_crates:log",
-        "//third_party/rust_crates:rand",
-        "//third_party/rust_crates:scopeguard",
-      ] + [ "//src/lib/fuchsia" ]
-  output_name = "kernel_manager_lib_test"
-  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
+fuchsia_component_manifest("starnix_kernel_manager-tests_manifest") {
+  testonly = true
+  component_name = "starnix_kernel_manager-tests"
+  manifest = "meta/kernel_manager_tests.cml"
+}
+
+fuchsia_test_component("starnix_kernel_manager-tests_component") {
+  cm_label = ":starnix_kernel_manager-tests_manifest"
+  deps = [ ":kernel_manager_test" ]
+}
+
+fuchsia_test_package("starnix_kernel_manager-tests-package") {
+  package_name = "starnix_kernel_manager-tests-gn"
+  test_components = [ ":starnix_kernel_manager-tests_component" ]
 }

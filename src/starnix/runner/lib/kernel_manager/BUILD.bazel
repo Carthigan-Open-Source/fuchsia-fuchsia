@@ -2,10 +2,27 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":starnix_kernel_manager-tests"],
+    visibility = ["//src/starnix:__pkg__"],
+)
 
 # LTO OOMs out on RBE default workers, so use bigger workers.
 # @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
@@ -52,13 +69,48 @@ rustc_library(
     ],
 )
 
-# Bazel test packaging blocked: //src/starnix/kernel/core depends on GN-only
-# //src/starnix/kernel/vdso runtime resource.
 rustc_test(
     name = "kernel_manager_test",
     crate = ":kernel_manager",
     crate_name = "kernel_manager_lib_test",
     edition = "2024",
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = ["//src/lib/fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "kernel_manager_test_packaged_bin",
+    testonly = True,
+    binary = ":kernel_manager_test",
+    binary_name = "kernel_manager_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix_kernel_manager-tests_manifest",
+    testonly = True,
+    component_name = "starnix_kernel_manager-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:create_raw_processes.shard.cml",
+    ],
+    manifest = "meta/kernel_manager_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix_kernel_manager-tests_component",
+    compiled_manifest = ":starnix_kernel_manager-tests_manifest",
+    deps = [":kernel_manager_test_packaged_bin"],
+)
+
+fx_package(
+    name = "starnix_kernel_manager-tests-package",
+    package_name = "starnix_kernel_manager-tests",
+    test_components = [":starnix_kernel_manager-tests_component"],
+)
+
+fx_test(
+    name = "starnix_kernel_manager-tests",
+    package = ":starnix_kernel_manager-tests-package",
 )

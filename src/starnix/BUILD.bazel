@@ -11,6 +11,7 @@ test_suite(
         "//src/starnix/modules/kgsl:tests",
         "//src/starnix/modules/perfetto_consumer:tests",
         "//src/starnix/psi_provider:psi_provider-tests",
+        "//src/starnix/runner/lib/kernel_manager:tests",
     ],
 )
 
