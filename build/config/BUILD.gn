@@ -1272,7 +1272,6 @@ config("Wno-conversion") {
     "//third_party/tpm2-tss/*",
     "//third_party/zstd:*",
     "//vendor/*",
-    "//zircon/system/ulib/image-format:*",
     "//zircon/third_party/lib/jitterentropy",
     "//zircon/third_party/uapp/fsck-msdosfs:*",
     "//zircon/third_party/uapp/mkfs-msdosfs:*",
