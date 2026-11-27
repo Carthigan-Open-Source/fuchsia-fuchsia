@@ -32,6 +32,7 @@ cml_shard(
         "//sdk/ctf/tests:__subpackages__",
         "//sdk/lib/fdio/tests/getaddrinfo:__pkg__",
         "//src:__subpackages__",
+        "//zircon/system/utest/pty:__pkg__",
     ],
 )
 

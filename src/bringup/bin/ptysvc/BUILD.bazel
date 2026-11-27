@@ -107,5 +107,8 @@ fx_package(
     name = "package",
     package_name = "ptysvc",
     components = [":component"],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//zircon/system/utest/pty:__pkg__",
+    ],
 )
