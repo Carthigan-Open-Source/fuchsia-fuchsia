@@ -10,7 +10,6 @@ fuchsia_driver_dml("metadata_retriever_test_driver-dml") {
   testonly = true
   dml = "meta/metadata_retriever_test_driver.dml"
   driver_name = "metadata_retriever_test_driver"
-  golden_bind = "metadata_retriever_test_driver.bind"
 }
 
 driver_bind_rules("bind") {

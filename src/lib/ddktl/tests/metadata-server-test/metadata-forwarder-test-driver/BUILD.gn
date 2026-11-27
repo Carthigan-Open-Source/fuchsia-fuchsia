@@ -10,7 +10,6 @@ fuchsia_driver_dml("metadata_forwarder_test_driver-dml") {
   testonly = true
   dml = "meta/metadata_forwarder_test_driver.dml"
   driver_name = "metadata_forwarder_test_driver"
-  golden_bind = "metadata_forwarder_test_driver.bind"
 }
 
 driver_bind_rules("bind") {

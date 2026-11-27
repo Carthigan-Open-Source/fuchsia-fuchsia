@@ -14,13 +14,11 @@ import("//build/toolchain/variant_tags.gni")
 # TDM driver.
 fuchsia_driver_dml("aml-g12-tdm-dml") {
   dml = "meta/aml-g12-tdm.dml"
-  golden_bind = "meta/aml_tdm.bind"
   driver_name = "aml-g12-tdm"
 }
 
 fuchsia_driver_dml("aml-g12-tdm-dai-dml") {
   dml = "meta/aml-g12-tdm-dai.dml"
-  golden_bind = "meta/aml_tdm_dai.bind"
   driver_name = "aml-g12-tdm-dai"
 }
 
