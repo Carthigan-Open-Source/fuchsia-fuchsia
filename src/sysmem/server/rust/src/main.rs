@@ -15,6 +15,7 @@ async fn main() {
         expect_structured_config: true,
         connect_ambient_services: true,
         set_scheduler_profile: true,
+        disable_inspect_and_config: false,
     };
 
     let server = SysmemServer::create(create_args)

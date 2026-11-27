@@ -3,7 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/fuzz.gni")
-import("//build/test.gni")
+import("//build/rust/rustc_fuzzer.gni")
+import("//build/rust/rustc_library.gni")
 
 group("fuzz") {
   testonly = true
@@ -32,50 +33,54 @@ fuchsia_fuzzer_component("sysmem-fuzzer-multi-component") {
 }
 
 fuchsia_fuzzer_package("sysmem-fuzz") {
-  # Fuzzers are defined for each supported language
-  cpp_fuzzer_components = [
+  rust_fuzzer_components = [
     ":sysmem-fuzzer-component",
     ":sysmem-fuzzer-multi-component",
   ]
 }
 
-# Unlike the production sysmem binary, the fuzzers use the std-backed
-# image-format variant so that SanitizerCoverage and ASan/UBSan fuzzer
-# instrumentation work without hermetic_source_set symbol/init restrictions.
-# The implementations define the same symbols, so only one may be linked.
-_image_format = "//zircon/system/ulib/image-format/rust-backed:rust-backed"
-_no_other_image_format = [
-  "//zircon/system/ulib/image-format:image-format",
-  "//zircon/system/ulib/image-format/rust-backed:rust-backed-no-std",
-]
-
-fuchsia_library_fuzzer("sysmem_fuzzer") {
+rustc_library("sysmem_fuzz_common") {
   testonly = true
-  output_name = "sysmem_fuzzer"
-  assert_no_deps = _no_other_image_format
-  sources = [ "sysmem_fuzz.cc" ]
+  visibility = [ ":*" ]
+  edition = "2024"
+  source_root = "src/common.rs"
+  sources = [ "src/common.rs" ]
   deps = [
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/sysmem/server:sysmem_common_srcs",
-    "//zircon/system/ulib/sync:sync-cpp",
-    _image_format,
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//src/sysmem/server/rust:sysmem_server",
+    "//third_party/rust_crates:arbitrary",
+    "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
   ]
 }
 
-fuchsia_library_fuzzer("sysmem_fuzzer_multi") {
-  testonly = true
-  output_name = "sysmem_fuzzer_multi"
-  assert_no_deps = _no_other_image_format
-  sources = [ "sysmem_fuzz_multi.cc" ]
-
+rustc_fuzzer("sysmem_fuzzer") {
+  edition = "2024"
+  source_root = "src/sysmem_fuzzer.rs"
+  sources = [ "src/sysmem_fuzzer.rs" ]
   deps = [
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/sysmem/server:sysmem_common_srcs",
-    "//zircon/system/ulib/sync:sync-cpp",
-    _image_format,
+    ":sysmem_fuzz_common",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//src/lib/fidl/rust/fidl",
+    "//third_party/rust_crates:arbitrary",
+  ]
+}
+
+rustc_fuzzer("sysmem_fuzzer_multi") {
+  edition = "2024"
+  source_root = "src/sysmem_fuzzer_multi.rs"
+  sources = [ "src/sysmem_fuzzer_multi.rs" ]
+  deps = [
+    ":sysmem_fuzz_common",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//third_party/rust_crates:arbitrary",
   ]
 }

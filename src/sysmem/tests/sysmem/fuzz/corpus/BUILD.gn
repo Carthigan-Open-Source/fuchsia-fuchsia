@@ -28,7 +28,10 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 resource("corpus") {
-  sources = [ "sysmem_fuzz_corpus_buffer_collecton_constraints.dat" ]
+  sources = [
+    "sysmem_fuzz_corpus_buffer_collecton_constraints.dat",
+    "sysmem_fuzz_corpus_v2_buffer_collection_constraints.dat",
+  ]
   outputs = [ "data/src/sysmem/tests/sysmem/fuzz/corpus/{{source_file_part}}" ]
   visibility = [
     ":*",

@@ -7,7 +7,6 @@
         args: [
             "test/sysmem_fuzzer_multi",
             "data/src/sysmem/tests/sysmem/fuzz/corpus_multi",
-            "-max_len=20000",
         ],
     },
 }

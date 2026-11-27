@@ -62,7 +62,8 @@ const MAX_UNFOUND_TOKEN_COUNT: usize = 8;
 
 /// Arguments controlling which real-system capabilities [`crate::SysmemServer::create`] acquires.
 ///
-/// Production (`main.rs`) enables all four; unit tests default all four to `false`.
+/// Production (`main.rs`) enables the four real-system capability flags (leaving
+/// `disable_inspect_and_config` `false`); unit tests default all fields to `false`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CreateArgs {
     /// Whether to obtain a real `zx::Bti` from the platform/IOMMU for contiguous and protected
@@ -77,6 +78,9 @@ pub struct CreateArgs {
     pub connect_ambient_services: bool,
     /// Whether to apply the production scheduler role profile to the sysmem server thread.
     pub set_scheduler_profile: bool,
+    /// Whether to use a no-op Inspect VMO and skip loading `/sysmem-config` and emitting init logs
+    /// (useful for high-frequency in-process fuzzing).
+    pub disable_inspect_and_config: bool,
 }
 
 /// Thin newtype implementing [`zx::AsHandleRef`] for `Rc<P>` where `P: SynchronousProxy`,
@@ -299,7 +303,9 @@ pub struct Sysmem {
 impl Sysmem {
     /// Creates and initializes a `Sysmem` instance according to `create_args`.
     pub fn create(create_args: CreateArgs) -> Result<Rc<RefCell<Self>>, zx::Status> {
-        log::debug!("Sysmem::create()");
+        if !create_args.disable_inspect_and_config {
+            log::debug!("Sysmem::create()");
+        }
 
         if create_args.set_scheduler_profile {
             // On the single-threaded Rust `LocalExecutor`, the main thread handles all sysmem
@@ -309,12 +315,17 @@ impl Sysmem {
             Self::set_thread_role("fuchsia.sysmem.loop")?;
         }
 
-        let inspector = inspect::Inspector::default();
-        let inspect_controller = if create_args.connect_ambient_services {
-            inspect_runtime::publish(&inspector, inspect_runtime::PublishOptions::default())
+        let inspector = if create_args.disable_inspect_and_config {
+            inspect::Inspector::new(inspect::InspectorConfig::default().no_op())
         } else {
-            None
+            inspect::Inspector::default()
         };
+        let inspect_controller =
+            if create_args.connect_ambient_services && !create_args.disable_inspect_and_config {
+                inspect_runtime::publish(&inspector, inspect_runtime::PublishOptions::default())
+            } else {
+                None
+            };
 
         // Put everything under a child node called "sysmem" (preserving Inspect selector paths).
         let sysmem_root = inspector.root().create_child("sysmem");
@@ -333,21 +344,25 @@ impl Sysmem {
             None
         };
 
-        let mut config_from_file = match Self::get_config_from_file() {
-            Ok(cfg) => cfg,
-            Err(status) => {
-                log::warn!("sysmem-config - GetConfigFromFile() failed: {status}");
-                fsysmem2::Config::default()
-            }
-        };
-        let format_costs = match config_from_file.format_costs.take() {
-            Some(costs) => {
-                log::info!("sysmem-config - format_costs.size(): {}", costs.len());
-                costs
-            }
-            None => {
-                log::warn!("sysmem-config - missing format_costs");
-                Vec::new()
+        let format_costs = if create_args.disable_inspect_and_config {
+            Vec::new()
+        } else {
+            let mut config_from_file = match Self::get_config_from_file() {
+                Ok(cfg) => cfg,
+                Err(status) => {
+                    log::warn!("sysmem-config - GetConfigFromFile() failed: {status}");
+                    fsysmem2::Config::default()
+                }
+            };
+            match config_from_file.format_costs.take() {
+                Some(costs) => {
+                    log::info!("sysmem-config - format_costs.size(): {}", costs.len());
+                    costs
+                }
+                None => {
+                    log::warn!("sysmem-config - missing format_costs");
+                    Vec::new()
+                }
             }
         };
         let usage_pixel_format_cost = UsagePixelFormatCost::new(format_costs);
@@ -563,7 +578,9 @@ impl Sysmem {
             sysmem.borrow_mut()._log_collections_task = Some(task);
         }
 
-        log::info!("sysmem finished initialization");
+        if !create_args.disable_inspect_and_config {
+            log::info!("sysmem finished initialization");
+        }
         Ok(sysmem)
     }
 

@@ -47,7 +47,6 @@ if (is_fuchsia) {
       ":*",
       "//src/media/drivers/amlogic_decoder:*",
       "//src/media/lib/codec_impl:*",
-      "//src/sysmem/server:*",
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",

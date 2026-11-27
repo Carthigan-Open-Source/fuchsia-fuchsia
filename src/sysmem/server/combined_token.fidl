@@ -133,7 +133,7 @@ open protocol CombinedBufferCollectionToken {
         1: node_ref zx.Handle:EVENT;
     }) -> (table {
         1: is_alternate bool;
-    }) error zx.Status;
+    }) error fuchsia.sysmem2.Error;
     @selector("fuchsia.sysmem2/Node.GetBufferCollectionId")
     flexible GetBufferCollectionIdV2() -> (table {
         1: buffer_collection_id uint64;
@@ -301,7 +301,3 @@ closed protocol ServerBufferCollectionTokenGroupV1 {
     strict AllChildrenPresent();
     // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem/collection.fidl:v1_token_group)
 };
-
-/// Stand-in protocol retained while the C++ sysmem server coexists with the
-/// Rust server.
-open protocol EmptyCombinedServerEnd {};

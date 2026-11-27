@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/dist/renamed_binary.gni")
 import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 
@@ -78,7 +77,7 @@ rustc_library("sysmem_server") {
 }
 
 rustc_binary("bin") {
-  output_name = "sysmem_rust"
+  output_name = "sysmem"
   edition = "2024"
 
   sources = [ "src/main.rs" ]
@@ -89,12 +88,6 @@ rustc_binary("bin") {
     "//src/lib/trace/rust:trace-provider",
     "//third_party/rust_crates:log",
   ]
-}
-
-renamed_binary("bin_packaged") {
-  source = "$root_out_dir/sysmem_rust"
-  source_deps = [ ":bin" ]
-  dest = "bin/sysmem"
 }
 
 fuchsia_unittest_package("sysmem-rust-unittest") {

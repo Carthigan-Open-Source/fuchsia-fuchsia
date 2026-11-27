@@ -30,7 +30,6 @@ fx_cc_library(
     visibility = [
         "//src/media/drivers/amlogic_decoder:__pkg__",
         "//src/media/lib/codec_impl:__pkg__",
-        "//src/sysmem/server:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",

@@ -587,12 +587,11 @@ fn handle_token_request<O: NodeOwner>(
                     RequestOutcome::Continue
                 }
                 IsAlternateOutcome::InvalidArgs => {
-                    let _ = responder
-                        .send(Err(fsysmem2::Error::ProtocolDeviation.into_primitive() as i32));
+                    let _ = responder.send(Err(fsysmem2::Error::ProtocolDeviation));
                     RequestOutcome::Continue
                 }
                 IsAlternateOutcome::NotFound => {
-                    let _ = responder.send(Err(fsysmem2::Error::NotFound.into_primitive() as i32));
+                    let _ = responder.send(Err(fsysmem2::Error::NotFound));
                     RequestOutcome::Continue
                 }
                 IsAlternateOutcome::FailedSync(s) => RequestOutcome::FailedSync(s),
