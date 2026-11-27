@@ -6,12 +6,7 @@ import("//build/host.gni")
 import("//build/rust/rustc_library.gni")
 import("//src/developer/ffx/build/ffx_tool.gni")
 import("//src/developer/ffx/lib/version/build/ffx_apply_version.gni")
-
-declare_args() {
-  # The console tool is intended only for developers. Disabled by default to
-  # prevent automated use.
-  starnix_enable_console_tool = false
-}
+import("//src/developer/ffx/tools/starnix/args.gni")
 
 rustc_library("lib") {
   name = "ffx_starnix"

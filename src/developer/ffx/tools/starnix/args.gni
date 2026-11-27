@@ -1,0 +1,13 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+declare_args() {
+  # LINT.IfChange(starnix_enable_console_tool)
+
+  # The console tool is intended only for developers. Disabled by default to
+  # prevent automated use.
+  starnix_enable_console_tool = false
+
+  # LINT.ThenChange(//build/bazel/BUILD.gn:starnix_enable_console_tool)
+}

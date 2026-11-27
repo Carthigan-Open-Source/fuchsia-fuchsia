@@ -170,6 +170,20 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//src/starnix/build/args.gni:starnix_enable_trace_and_debug_logs_in_release)
 
+  # LINT.IfChange(starnix_enable_console_tool)
+  declaration = "//src/developer/ffx/tools/starnix/args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "starnix_enable_console_tool"
+      value = starnix_enable_console_tool
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/developer/ffx/tools/starnix/args.gni:starnix_enable_console_tool)
+
   # LINT.IfChange(starnix_kgsl)
   declaration = "//src/starnix/modules/kgsl/build/args.gni"
   import(declaration)
