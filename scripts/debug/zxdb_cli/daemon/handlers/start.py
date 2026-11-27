@@ -66,11 +66,15 @@ async def handle(daemon: Daemon, req: StartRequest) -> Response[Any]:
             if daemon.dap_proc:
                 daemon.dap_proc.terminate()
                 daemon.dap_proc = None
-            if daemon.package_server_proc:
-                daemon.package_server_proc.terminate()
-                await daemon.package_server_proc.wait()
+            if (
+                daemon.package_server_proc is not None
+                or daemon.repo_name is not None
+            ):
+                proc = daemon.package_server_proc
+                repo_name = daemon.repo_name
                 daemon.package_server_proc = None
-
-                if daemon.repo_name:
-                    await package_server.stop(daemon.repo_name)
-                    daemon.repo_name = None
+                daemon.repo_name = None
+                await package_server.cleanup_foreground_server(
+                    proc,
+                    repo_name,
+                )

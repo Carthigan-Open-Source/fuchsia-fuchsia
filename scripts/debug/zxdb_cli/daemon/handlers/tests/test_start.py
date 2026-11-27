@@ -79,6 +79,51 @@ class TestStartHandler(DaemonTestCase):
             self.assertTrue(resp4.success)
             self.assertEqual(daemon4.port, 9999)
 
+    async def test_start_handler_cleans_up_package_server_on_failure(
+        self,
+    ) -> None:
+        daemon = Daemon(port=54321)
+        pkg_proc = Mock()
+        daemon.package_server_proc = pkg_proc
+        daemon.repo_name = "zxdb-123"
+
+        def assert_cleared_before_cleanup(*_args: object) -> None:
+            self.assertIsNone(daemon.package_server_proc)
+            self.assertIsNone(daemon.repo_name)
+
+        with (
+            patch.object(start, "package_server", autospec=True) as mock_pkg,
+            patch.object(
+                daemon,
+                "_check_already_running",
+                autospec=True,
+                return_value=None,
+            ),
+            patch.object(
+                daemon,
+                "_start_dap_server",
+                autospec=True,
+                return_value=None,
+            ),
+            patch.object(
+                daemon,
+                "_connect_to_dap",
+                autospec=True,
+                return_value=False,
+            ),
+        ):
+            mock_pkg.cleanup_foreground_server.side_effect = (
+                assert_cleared_before_cleanup
+            )
+            resp = await start.handle(daemon, StartRequest(connect=False))
+
+        self.assertFalse(resp.success)
+        mock_pkg.cleanup_foreground_server.assert_awaited_once_with(
+            pkg_proc, "zxdb-123"
+        )
+        self.assertIsNone(daemon.package_server_proc)
+        self.assertIsNone(daemon.repo_name)
+
 
 if __name__ == "__main__":
     unittest.main()

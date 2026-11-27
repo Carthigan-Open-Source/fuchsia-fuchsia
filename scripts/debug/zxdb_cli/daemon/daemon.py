@@ -458,12 +458,15 @@ class Daemon:
         if self.dap_proc:
             self.dap_proc.terminate()
 
-        if self.package_server_proc:
-            self.package_server_proc.terminate()
-            await self.package_server_proc.wait()
-
-            if self.repo_name:
-                await package_server.stop(self.repo_name)
+        if self.package_server_proc is not None or self.repo_name is not None:
+            proc = self.package_server_proc
+            repo_name = self.repo_name
+            self.package_server_proc = None
+            self.repo_name = None
+            await package_server.cleanup_foreground_server(
+                proc,
+                repo_name,
+            )
 
     async def run(self) -> int:
         if UDS_PATH.exists():

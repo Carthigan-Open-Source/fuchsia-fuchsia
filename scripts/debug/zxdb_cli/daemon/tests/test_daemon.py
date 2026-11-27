@@ -7,6 +7,7 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+from daemon import daemon as daemon_mod
 from daemon.daemon import CommandHandlerRegistry, Daemon
 from daemon.state import Process, Thread
 from daemon.tests.helpers import DaemonTestCase
@@ -515,6 +516,32 @@ class TestDaemonCore(DaemonTestCase):
         assert resp is not None
         self.assertFalse(resp.success)
         self.assertEqual(resp.message, "zxdb exited early with code 123")
+
+    @patch.object(daemon_mod, "package_server", autospec=True)
+    async def test_teardown_resources_cleans_up_package_server(
+        self, mock_package_server: Mock
+    ) -> None:
+        daemon = Daemon(port=15678)
+        pkg_proc = Mock()
+        daemon.package_server_proc = pkg_proc
+        daemon.repo_name = "zxdb-123"
+
+        def assert_cleared_before_cleanup(*_args: object) -> None:
+            self.assertIsNone(daemon.package_server_proc)
+            self.assertIsNone(daemon.repo_name)
+
+        mock_package_server.cleanup_foreground_server.side_effect = (
+            assert_cleared_before_cleanup
+        )
+
+        with patch.object(daemon.dap_client, "close", autospec=True):
+            await daemon._teardown_resources()
+
+        mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
+            pkg_proc, "zxdb-123"
+        )
+        self.assertIsNone(daemon.package_server_proc)
+        self.assertIsNone(daemon.repo_name)
 
 
 if __name__ == "__main__":

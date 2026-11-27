@@ -3,18 +3,23 @@
 # found in the LICENSE file.
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import shlex
+import signal
+import time
 from collections.abc import Collection, Sequence, Set
-from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable, Literal, Protocol
 
 import build_dir
 from async_utils.command import AsyncCommand, AsyncCommandError, CommandOutput
 from ffx_cmd import FfxCmd
 from fx_cmd import FxCmd
+
+_LOGGER = logging.getLogger(__name__)
 
 _DEFAULT_SERVER_STARTUP_TIMEOUT = 30
 _DEFAULT_BACKGROUND_STARTUP_TIMEOUT = 60
@@ -23,6 +28,9 @@ _DEFAULT_PROBE_TIMEOUT = 15.0
 _DEFAULT_DEREGISTER_TIMEOUT = 5.0
 _DEFAULT_SERVER_STOP_TIMEOUT = 10.0
 _DEFAULT_ABORT_GRACE_PERIOD = 5.0
+_FOREGROUND_CLEANUP_GRACE_PERIOD = 1.0
+_FOREGROUND_STOP_TIMEOUT = 4.0
+_PGID_EXIT_POLL_INTERVAL = 0.05
 
 
 class CommandRunner(Protocol):
@@ -181,15 +189,22 @@ async def _run_ffx_machine_list(
     return entries
 
 
+def _extract_running_server_name(entry: object) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    return name if isinstance(name, str) and name else None
+
+
 def _parse_running_server_names(
     entries: Collection[object], expected_repo_path: str
 ) -> Set[str]:
     matching_names = []
     for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("name")
-        if not isinstance(name, str) or not name:
+        if (
+            not isinstance(entry, dict)
+            or (name := _extract_running_server_name(entry)) is None
+        ):
             continue
         repo_path = entry.get("repo_path")
         if isinstance(repo_path, dict):
@@ -614,24 +629,27 @@ async def wait_for_package_server(
     # This task represents a False condition: When `timeout` has been reached.
     timeout_task = asyncio.create_task(wait_for_timeout(timeout))
 
-    # Race the three tasks, we use the value of whichever task completes first.
-    all_tasks = [poll_task, process_task, timeout_task]
-    finished_task, _ = await asyncio.wait(
-        all_tasks,
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-
-    is_serving = finished_task.pop().result() if finished_task else False
-
-    # Cleanup other tasks.
-    for task in all_tasks:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-    return is_serving
+    # Race the three tasks; prioritize exceptions, then process exit over polling/timeout.
+    all_tasks = (poll_task, process_task, timeout_task)
+    try:
+        finished_task, _ = await asyncio.wait(
+            all_tasks,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in all_tasks:
+            if task in finished_task and (
+                task.cancelled() or task.exception() is not None
+            ):
+                task.result()
+        for task in (process_task, poll_task, timeout_task):
+            if task in finished_task:
+                return task.result()
+        return False
+    finally:
+        for task in all_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*all_tasks, return_exceptions=True)
 
 
 def is_package_repository_built() -> bool:
@@ -722,47 +740,311 @@ async def get_arguments(
     # LINT.ThenChange(//tools/devshell/serve)
 
 
+def _is_pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _resolve_isolated_pgid(
+    process: asyncio.subprocess.Process,
+) -> int | None:
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    current_pgrp = os.getpgrp()
+    if pid == current_pgrp:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return pid if _is_pgid_alive(pid) else None
+    except PermissionError:
+        return None
+    if process.returncode is not None:
+        return None
+    return pgid if pgid == pid else None
+
+
+async def _wait_for_pgid_exit(pgid: int) -> None:
+    while _is_pgid_alive(pgid):
+        await asyncio.sleep(_PGID_EXIT_POLL_INTERVAL)
+
+
+async def _wait_for_foreground_exit(
+    process: asyncio.subprocess.Process, pgid: int | None
+) -> None:
+    if process.returncode is None:
+        await process.wait()
+    if pgid is not None:
+        await _wait_for_pgid_exit(pgid)
+
+
+def _signal_foreground_target(
+    process: asyncio.subprocess.Process,
+    pgid: int | None,
+    sig: signal.Signals,
+) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        if pgid is not None:
+            os.killpg(pgid, sig)
+        elif process.returncode is None:
+            if sig == signal.SIGTERM:
+                process.terminate()
+            elif sig == signal.SIGKILL:
+                process.kill()
+            else:
+                raise ValueError(f"Unsupported signal: {sig}")
+
+
+async def cleanup_foreground_server(
+    process: asyncio.subprocess.Process | None,
+    repo_name: str | None = None,
+    *,
+    allow_stop_by_name: bool = True,
+) -> None:
+    """Terminates a foreground package server process group and stops its repo.
+
+    Signals the isolated process group (falling back to `process.terminate()`
+    and `process.kill()` if `process` is not in its own process group) with
+    `SIGTERM`, escalates to `SIGKILL` after a grace period if it does not exit,
+    and then stops `repo_name` via `stop(repo_name)` when `repo_name` is not
+    None and `allow_stop_by_name` is True.
+
+    Shields cleanup against cancellation; if `asyncio.CancelledError` arrives
+    while the foreground process or process group is still running, sends
+    `SIGKILL` immediately and waits for cleanup to finish before re-raising
+    `asyncio.CancelledError`.
+
+    Args:
+        process (asyncio.subprocess.Process | None): Foreground package server
+            process handle (for example from `start()`), or None if no process
+            needs termination.
+        repo_name (str | None): Repository name to pass to `stop()`. When None,
+            `stop()` is not called.
+        allow_stop_by_name (bool): Whether to invoke `stop(repo_name)` after
+            terminating `process` when `repo_name` is not None.
+    """
+    should_stop = allow_stop_by_name and repo_name is not None
+    if process is None and not should_stop:
+        return
+
+    pgid = _resolve_isolated_pgid(process) if process is not None else None
+    foreground_exited = process is None or (
+        pgid is None and process.returncode is not None
+    )
+
+    async def _cleanup() -> None:
+        nonlocal foreground_exited
+        if process is not None and (
+            pgid is not None or process.returncode is None
+        ):
+            try:
+                _signal_foreground_target(process, pgid, signal.SIGTERM)
+                try:
+                    async with asyncio.timeout(
+                        _FOREGROUND_CLEANUP_GRACE_PERIOD
+                    ):
+                        await _wait_for_foreground_exit(process, pgid)
+                    foreground_exited = True
+                except TimeoutError:
+                    _signal_foreground_target(process, pgid, signal.SIGKILL)
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(
+                            _FOREGROUND_CLEANUP_GRACE_PERIOD
+                        ):
+                            await _wait_for_foreground_exit(process, pgid)
+                        foreground_exited = True
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Failed to terminate foreground package server process for %s: %s",
+                    repo_name or "<unnamed>",
+                    exc,
+                )
+        if should_stop:
+            assert repo_name is not None
+            try:
+                async with asyncio.timeout(_FOREGROUND_STOP_TIMEOUT):
+                    stop_output = await stop(repo_name)
+                if stop_output.return_code != 0:
+                    detail = (
+                        stop_output.stderr.strip() or stop_output.stdout.strip()
+                    )
+                    combined_output = (
+                        f"{stop_output.stderr}\n{stop_output.stdout}".lower()
+                    )
+                    if "no running server" not in combined_output:
+                        detail_suffix = f": {detail}" if detail else ""
+                        _LOGGER.warning(
+                            "Package server %s stop exited with code %d%s.",
+                            repo_name,
+                            stop_output.return_code,
+                            detail_suffix,
+                        )
+            except TimeoutError:
+                _LOGGER.warning(
+                    "Timed out waiting for package server %s to stop during cleanup.",
+                    repo_name,
+                )
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Failed to stop package server %s during cleanup: %s",
+                    repo_name,
+                    exc,
+                )
+
+    cleanup_task = asyncio.create_task(_cleanup())
+    deferred_cancel: asyncio.CancelledError | None = None
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError as cancel_exc:
+            deferred_cancel = cancel_exc
+            if process is not None and not foreground_exited:
+                try:
+                    _signal_foreground_target(process, pgid, signal.SIGKILL)
+                except Exception as kill_exc:
+                    _LOGGER.warning(
+                        "Failed to kill foreground package server process for %s: %s",
+                        repo_name or "<unnamed>",
+                        kill_exc,
+                    )
+    if deferred_cancel is not None:
+        raise deferred_cancel
+
+
+async def _get_all_running_server_names_or_none(
+    timeout: float,
+) -> Set[str] | None:
+    try:
+        entries = await _run_ffx_machine_list(
+            _default_command_runner(),
+            ("repository", "server", "list"),
+            timeout=timeout,
+            description="running package servers",
+        )
+    except PackageServingException:
+        return None
+    return frozenset(
+        name
+        for entry in entries
+        if (name := _extract_running_server_name(entry)) is not None
+    )
+
+
 async def start(
     name: str | None = None,
     timeout: float = _DEFAULT_SERVER_STARTUP_TIMEOUT,
 ) -> asyncio.subprocess.Process:
     """
-    Starts a package server.
+    Starts a foreground package server in an isolated session.
+
+    Checks that the package repository is built, probes running servers via
+    `ffx repository server list` (bounded by `min(timeout, 15.0)` seconds) to
+    reject startup if `repo_name` is already running, and launches
+    `fx ffx repository server start --foreground` with `start_new_session=True`.
+    Running in a detached session isolates the child from the controlling
+    terminal (so closing the terminal does not deliver `SIGHUP` to the child)
+    and puts the wrapper and server in a dedicated process group for teardown.
+
+    On startup failure, timeout, or cancellation, `cleanup_foreground_server()`
+    terminates the child process group (`SIGTERM`, escalating to `SIGKILL` after
+    a grace period) and calls `stop()` only if preflight server listing
+    succeeded and the process had not already exited.
+    Callers are responsible for cleaning up the returned process on shutdown
+    (for example, via `cleanup_foreground_server()`).
 
     Args:
-        name (str | None): Optionally specify the main repository name for this server.
-        timeout (float): The maximum amount of time (in seconds) to wait for the package server.
+        name (str | None): Optionally specify the main repository name for this
+            server. Defaults to an ephemeral name derived from the active build
+            directory.
+        timeout (float): The maximum amount of time (in seconds) to wait for the
+            package server.
 
     Returns:
-        Process: An asyncio Process instance for the package server.
+        asyncio.subprocess.Process: An asyncio Process instance for the package
+            server.
+
+    Raises:
+        PackageServingException: If the package repository is not built, the
+            repository name is already running, the server exits prematurely, or
+            startup times out after `timeout` seconds.
+        build_dir.GetBuildDirectoryError: If no active build directory can be
+            determined when resolving the repository name or command arguments.
     """
     if not is_package_repository_built():
         raise PackageServingException("The package repository is not built!")
 
+    start_time = time.monotonic()
     repo_name = name or ephemeral_repository_name()
     fx = FxCmd()
     ffx = FfxCmd()
     args = await get_arguments(repo_name)
+    timeout_error = (
+        f"The package server didn't start within {timeout}s."
+        + f"\nCommand: {shlex.join(args)}"
+    )
+
+    def _remaining_budget() -> float:
+        return timeout - (time.monotonic() - start_time)
+
+    def _require_remaining_budget() -> float:
+        remaining = _remaining_budget()
+        if remaining <= 0:
+            raise PackageServingException(timeout_error)
+        return remaining
+
+    remaining = _require_remaining_budget()
+    pre_running_names = await _get_all_running_server_names_or_none(
+        min(remaining, _DEFAULT_PROBE_TIMEOUT)
+    )
+    if pre_running_names is not None and repo_name in pre_running_names:
+        raise PackageServingException(
+            f"Package server {repo_name} is already running."
+        )
+    _require_remaining_budget()
+    allow_stop_by_name = pre_running_names is not None
+    # Run the wrapper and child ffx server in their own session and process
+    # group so cleanup can signal both together and interactive terminal SIGINT
+    # does not prematurely terminate the server.
     process = await asyncio.create_subprocess_exec(
         *fx.command_line(*ffx.command_line(*args)),
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
     )
 
-    if await wait_for_package_server(
-        process, timeout, _CHECK_SERVER_POLLING_INTERVAL
-    ):
-        return process
+    try:
+        remaining = _remaining_budget()
+        if remaining > 0 and await wait_for_package_server(
+            process, remaining, _CHECK_SERVER_POLLING_INTERVAL
+        ):
+            return process
+    except BaseException:
+        await cleanup_foreground_server(
+            process,
+            repo_name,
+            allow_stop_by_name=(
+                allow_stop_by_name and process.returncode is None
+            ),
+        )
+        raise
 
-    errmsg: str
-    if process.returncode is None:
-        errmsg = f"The package server didn't start within {timeout}s."
-        process.terminate()
-        await process.wait()
-        await stop(repo_name)
-    else:
-        errmsg = f"The package server exited with code {process.returncode}."
-    raise PackageServingException(errmsg + f"\nCommand: {shlex.join(args)}")
+    timed_out = process.returncode is None
+    return_code = process.returncode
+    await cleanup_foreground_server(
+        process,
+        repo_name,
+        allow_stop_by_name=allow_stop_by_name and timed_out,
+    )
+    if timed_out:
+        raise PackageServingException(timeout_error)
+    raise PackageServingException(
+        f"The package server exited with code {return_code}."
+        + f"\nCommand: {shlex.join(args)}"
+    )
 
 
 async def _get_running_server_names_or_empty(
@@ -867,13 +1149,16 @@ async def start_background(
     return True
 
 
-async def stop(name: str | None = None) -> None:
+async def stop(name: str | None = None) -> CommandOutput:
     """
     Stops running package servers.
 
     Args:
         name (str | None): Optionally specify the repository name of the server to terminate.
             If omitted, all package servers will be stopped.
+
+    Returns:
+        CommandOutput: Output from `ffx repository server stop`.
     """
     process = await FfxCmd().start(
         "repository",
@@ -881,10 +1166,14 @@ async def stop(name: str | None = None) -> None:
         "stop",
         *([name] if name else []),
     )
-    await process.run_to_completion()
+    try:
+        return await process.run_to_completion()
+    except BaseException:
+        process.kill()
+        raise
 
 
-@asynccontextmanager
+@contextlib.asynccontextmanager
 async def run_and_stop_on_exit() -> AsyncGenerator[None, None]:
     """
     Starts a package server for the duration of the context block, if one is not currently running,
@@ -913,9 +1202,4 @@ async def run_and_stop_on_exit() -> AsyncGenerator[None, None]:
         try:
             await deregister(repo_name)
         finally:
-            server.terminate()
-            await server.wait()
-
-            # Sending SIGTERM doesn't seem to clean up child processes, so use `ffx` to stop the
-            # package server we just started for good measure.
-            await stop(repo_name)
+            await cleanup_foreground_server(server, repo_name)
