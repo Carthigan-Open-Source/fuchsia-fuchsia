@@ -66,7 +66,6 @@ if (is_fuchsia) {
       "//src/devices/usb/drivers/dwc3:*",
       "//src/firmware/lib/fastboot/test:*",
       "//src/power/testing/system-integration/*",
-      "//src/sysmem/server:*",
       "//src/ui/scenic/bin:*",
       "//vendor/google/*",
     ]

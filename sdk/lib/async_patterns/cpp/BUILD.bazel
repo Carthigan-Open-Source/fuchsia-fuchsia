@@ -47,7 +47,6 @@ idk_cc_source_library(
         "//src/devices/usb/drivers/dwc3:__pkg__",
         "//src/firmware/lib/fastboot/test:__pkg__",
         "//src/power/testing/system-integration:__subpackages__",
-        "//src/sysmem/server:__pkg__",
         "//src/ui/scenic/bin:__pkg__",
         "//vendor/google:__subpackages__",
     ],
