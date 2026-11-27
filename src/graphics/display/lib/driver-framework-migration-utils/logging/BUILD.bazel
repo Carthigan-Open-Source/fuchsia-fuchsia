@@ -15,12 +15,16 @@ load(
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    tests = [":logging-dfv2-tests-test"],
+    tests = [
+        ":logging-dfv1-tests",
+        ":logging-dfv2-tests-test",
+    ],
     visibility = ["//src/graphics/display:__pkg__"],
 )
 
@@ -85,6 +89,31 @@ fx_cc_library(
     ],
     deps = [":logging"],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "logging-dfv1-tests-bin",
+    srcs = [
+        "logging-dfv1-driver-test.cc",
+        "logging-dfv1-hardware-module-test.cc",
+    ],
+    gn_output_name = "logging-dfv1-tests",
+    deps = [
+        ":logging-dfv1",
+        "//src/devices/testing/mock-ddk",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging/testing:dfv1-driver-with-logging",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging/testing:logging-hardware-module",
+        "//src/lib/ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "logging-dfv1-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":logging-dfv1-tests-bin"],
 )
 
 fx_cc_test_binary(
