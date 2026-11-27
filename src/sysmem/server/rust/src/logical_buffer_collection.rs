@@ -1888,11 +1888,8 @@ impl LogicalBufferCollection {
 
         // `get_existing_constraints` relaxes `max_size_bytes` to `raw_vmo_size`, so verify exact
         // `SingleBufferSettings` equality against every `must_match_vmo` after generation.
-        for expected in &must_match_settings_list {
-            if buffer_collection_info.settings.as_ref() != Some(expected) {
-                lbc.log_info("generated settings do not exactly match must_match_vmo settings");
-                return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
-            }
+        if !lbc.check_must_match_settings(&must_match_settings_list, &buffer_collection_info) {
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
         }
 
         // Above here, a `BufferCollectionTokenGroup` will try its next child. Below here, any
@@ -2027,13 +2024,8 @@ impl LogicalBufferCollection {
 
         // `get_existing_constraints` relaxes `max_size_bytes` to `raw_vmo_size`, so verify exact
         // `SingleBufferSettings` equality against every `must_match_vmo` after generation.
-        for expected in &must_match_settings_list {
-            if unpopulated_bci.settings.as_ref() != Some(expected) {
-                self.log_info(
-                    "late logical allocation settings do not exactly match must_match_vmo settings",
-                );
-                return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
-            }
+        if !self.check_must_match_settings(&must_match_settings_list, &unpopulated_bci) {
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
         }
 
         let existing = self
@@ -2052,6 +2044,33 @@ impl LogicalBufferCollection {
         }
 
         Ok(())
+    }
+
+    /// Returns whether `bci.settings` exactly equals every entry in `must_match_settings_list`
+    /// (from `SetConstraintsRequest.must_match_vmo`), logging the field differences on the first
+    /// mismatch.
+    fn check_must_match_settings(
+        &self,
+        must_match_settings_list: &[fsysmem2::SingleBufferSettings],
+        bci: &fsysmem2::BufferCollectionInfo,
+    ) -> bool {
+        let Some(expected) = must_match_settings_list
+            .iter()
+            .find(|expected| bci.settings.as_ref() != Some(*expected))
+        else {
+            return true;
+        };
+        self.log_info("generated settings do not exactly match must_match_vmo settings");
+        let expected_bci = fsysmem2::BufferCollectionInfo {
+            settings: Some(expected.clone()),
+            ..Default::default()
+        };
+        let generated_bci =
+            fsysmem2::BufferCollectionInfo { settings: bci.settings.clone(), ..Default::default() };
+        log_diffs_buffer_collection_info(&expected_bci, &generated_bci, &mut |line| {
+            self.log_warn(line);
+        });
+        false
     }
 
     fn compare_buffer_collection_info(
@@ -4682,6 +4701,109 @@ mod tests {
         c_att1.sync().await.unwrap();
         c_att2.set_constraints(Default::default()).unwrap();
         assert_eq!(wait_att.await.unwrap().unwrap_err(), fsysmem2::Error::Unspecified);
+        c1.sync().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn must_match_vmo_secure_after_secure_mem_unready_fails_with_unspecified() {
+        let fake_host = FakeSysmemHost::new();
+        let secure_heap = add_mock_secure_heap(
+            &fake_host,
+            "HEAP_TYPE.TEST_SECURE_MUST_MATCH_UNSPECIFIED",
+            /*need_flush=*/ false,
+            /*already_cleared=*/ true,
+        );
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok1_client, tok1_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc1 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok1_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok1_client);
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(4096),
+                    secure_required: Some(true),
+                    inaccessible_domain_supported: Some(true),
+                    permitted_heaps: Some(vec![secure_heap]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let bci1 = c1
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("secure alloc ok")
+            .buffer_collection_info
+            .unwrap();
+        assert_eq!(
+            bci1.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap().is_secure,
+            Some(true),
+            "collection must be secure for this test to be meaningful"
+        );
+        let secure_vmo = bci1.buffers.as_ref().unwrap()[0]
+            .vmo
+            .as_ref()
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        // Model a clean `UnregisterSecureMem()` (`!is_secure_mem_ready() && was_secure_mem_ready()`).
+        fake_host.borrow_mut().secure_mem_ready = false;
+
+        // A separate collection referencing the secure VMO via `must_match_vmo` with unset
+        // `secure_required` relies on the `must_match_settings` arm of
+        // `any_entry_requires_secure()` in `try_allocate()` to fail with `Unspecified` instead of
+        // hitting the `is_secure_mem_ready()` debug_assert in `combine_constraints()`.
+        let (tok2a_client, tok2a_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc2 = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok2a_server, None);
+        let tok2a = tok2a_client.into_proxy();
+        let (tok2b_client, tok2b_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok2a
+            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+                token_request: Some(tok2b_server),
+                ..Default::default()
+            })
+            .unwrap();
+        tok2a.sync().await.unwrap();
+        let c2a = bind_v2_token(&host_dyn, tok2a.into_client_end().unwrap());
+        let c2b = bind_v2_token(&host_dyn, tok2b_client);
+
+        c2a.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    inaccessible_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            must_match_vmo: Some(secure_vmo),
+            ..Default::default()
+        })
+        .unwrap();
+        // Queue `WaitForAllBuffersAllocated` before `c2b` triggers `try_allocate()` failure so
+        // `c2a` observes the domain error before channel closure.
+        let wait_c2 = c2a.wait_for_all_buffers_allocated();
+        c2a.sync().await.unwrap();
+        c2b.set_constraints(Default::default()).unwrap();
+        assert_eq!(wait_c2.await.unwrap().unwrap_err(), fsysmem2::Error::Unspecified);
         c1.sync().await.unwrap();
     }
 
