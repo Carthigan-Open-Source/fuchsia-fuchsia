@@ -21,10 +21,7 @@ driver_bind_rules("sdmmc-bind") {
   dml_label = ":sdmmc-dml"
   bind_output = "sdmmc.bindbc"
   tests = "meta/sdmmc-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.sdmmc",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("sdmmc-driver-source") {

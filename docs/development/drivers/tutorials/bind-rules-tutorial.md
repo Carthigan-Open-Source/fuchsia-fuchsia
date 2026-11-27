@@ -76,7 +76,7 @@ Most of the old node property keys and values are defined in [binding_priv.h](/s
 `protodefs.h` contains hardcoded ID values for device protocols.
 
 ### Device protocol bind library
-Each device protocol in `protodefs.h` is expected to have its own bind library that contains its protocol ID and related properties. One example is the [fuchsia.i2c bind library](/src/devices/bind/fuchsia.i2c/fuchsia.i2c.bind), which not only defines the protocol ID values, but also other i2c related properties:
+Each device protocol in `protodefs.h` is expected to have its own bind library that contains its protocol ID and related properties. For example, a protocol bind library can define protocol ID values along with bus-specific properties:
 
 ```
 library fuchsia.i2c;

@@ -20,10 +20,7 @@ driver_bind_rules("wlansoftmac-bind") {
   dml_label = ":wlansoftmac-dml"
   bind_output = "wlansoftmac.bindbc"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.wlan",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("source_set") {

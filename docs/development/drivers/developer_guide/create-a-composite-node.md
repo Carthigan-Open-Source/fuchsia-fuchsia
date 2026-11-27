@@ -285,7 +285,7 @@ node:
 To see which property values are acceptable, you can look up the bind libraries
 in the Fuchsia codebase (for example, in the [`src/devices/bind`][bind-dir]
 directory). In this example, since the node is an I2C node, the property values
-are found in the [`fuchsia.i2c`][fuchsia-i2c] bind library as shown below:
+are found in the `fuchsia.i2c` bind library as shown below:
 
 ```none {:.devsite-disable-click-to-copy}
 extend uint fuchsia.BIND_I2C_BUS_ID {
@@ -639,7 +639,6 @@ For more information on the `ffx driver` command, see
 [ticket-01]: https://g-issues.fuchsia.dev/issues/42058532
 [bind-rules-tutorial]: /docs/development/drivers/tutorials/bind-rules-tutorial.md
 [bind-dir]: https://cs.opensource.google/fuchsia/fuchsia/+/main:/src/devices/bind/
-[fuchsia-i2c]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/bind/fuchsia.i2c/
 [bind-libraries-codegen-tutorial]: /docs/development/drivers/tutorials/bind-libraries-codegen.md
 [composite-node-spec-fidl]: https://cs.opensource.google/fuchsia/fuchsia/+/main:/sdk/fidl/fuchsia.driver.framework/composite_node_spec.fidl
 [composite-node-spec-h-sdk]: https://cs.opensource.google/fuchsia/fuchsia/+/main:/sdk/lib/driver/component/cpp/composite_node_spec.h

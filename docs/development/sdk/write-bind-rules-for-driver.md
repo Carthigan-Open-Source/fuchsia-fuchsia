@@ -198,5 +198,4 @@ type NodeAddArgs = table {
 [driver-binding]: /docs/concepts/drivers/driver_binding.md
 [binding-prev-h]: /src/lib/ddk/include/lib/ddk/binding_priv.h
 [protodefs-h]: /src/lib/ddk/include/lib/ddk/protodefs.h
-[fuchsia-i2c-bind-library]: /src/devices/bind/fuchsia.i2c/fuchsia.i2c.bind
 [bind-library-tutorial]: /docs/development/sdk/create-new-bind-library-for-driver.md

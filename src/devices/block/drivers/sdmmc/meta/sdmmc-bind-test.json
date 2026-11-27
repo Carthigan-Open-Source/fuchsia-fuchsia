@@ -7,21 +7,6 @@
         }
     },
     {
-        "name": "Banjo protocol is also offered",
-        "expected": "match",
-        "device": {
-            "fuchsia.Service": "\"fuchsia.hardware.sdmmc.SdmmcService\"",
-            "fuchsia.BIND_PROTOCOL": "fuchsia.sdmmc.BIND_PROTOCOL.SDMMC"
-        }
-    },
-    {
-        "name": "Only Banjo protocol is offered",
-        "expected": "abort",
-        "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.sdmmc.BIND_PROTOCOL.SDMMC"
-        }
-    },
-    {
         "name": "Bad protocol",
         "expected": "abort",
         "device": {

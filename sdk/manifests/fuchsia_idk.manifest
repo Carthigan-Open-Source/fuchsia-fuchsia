@@ -6,7 +6,6 @@ bind_library://bind/fuchsia.amlogic.platform
 bind_library://bind/fuchsia.amlogic.platform.a311d
 bind_library://bind/fuchsia.amlogic.platform.meson
 bind_library://bind/fuchsia.arm.platform
-bind_library://bind/fuchsia.block
 bind_library://bind/fuchsia.block.gpt
 bind_library://bind/fuchsia.broadcom.platform
 bind_library://bind/fuchsia.broadcom.platform.sdio
@@ -16,7 +15,6 @@ bind_library://bind/fuchsia.ethernet
 bind_library://bind/fuchsia.focaltech.platform
 bind_library://bind/fuchsia.google.platform
 bind_library://bind/fuchsia.gpio
-bind_library://bind/fuchsia.i2c
 bind_library://bind/fuchsia.khadas.platform
 bind_library://bind/fuchsia.nxp.platform
 bind_library://bind/fuchsia.pci
@@ -24,13 +22,10 @@ bind_library://bind/fuchsia.platform
 bind_library://bind/fuchsia.power
 bind_library://bind/fuchsia.pwm
 bind_library://bind/fuchsia.realtek.platform
-bind_library://bind/fuchsia.register
 bind_library://bind/fuchsia.reset
 bind_library://bind/fuchsia.sdio
-bind_library://bind/fuchsia.sdmmc
 bind_library://bind/fuchsia.serial
 bind_library://bind/fuchsia.spmi
-bind_library://bind/fuchsia.sysmem
 bind_library://bind/fuchsia.test
 bind_library://bind/fuchsia.test.platform
 bind_library://bind/fuchsia.ti.platform

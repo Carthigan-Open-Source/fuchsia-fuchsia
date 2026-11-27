@@ -14,10 +14,7 @@ fuchsia_driver_dml("wlanif-dml") {
 driver_bind_rules("wlanif_bind") {
   dml_label = ":wlanif-dml"
   bind_output = "wlanif.bindbc"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.wlan",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("wlanif_driver-driver") {
