@@ -376,6 +376,58 @@ TEST(NetlinkAuditTest, AuditResponseNotifiesEpoll) {
   EXPECT_EQ(nlh.nlmsg_type, AUDIT_GET);
 }
 
+TEST(NetlinkAuditTest, AuditRequestWithoutAckDoesNotNotifyEpoll) {
+  fbl::unique_fd audit_fd = OpenNetlinkAuditSocket();
+  ASSERT_TRUE(audit_fd.is_valid());
+
+  fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+
+  struct epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = audit_fd.get();
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, audit_fd.get(), &ev), SyscallSucceeds());
+
+  // Successful writes without `NLM_F_ACK` must not queue a reply or wake epoll.
+  ASSERT_THAT(SendUserAuditMessage(audit_fd.get(), /*seq=*/1, "no_ack_msg", /*ack=*/false),
+              SyscallResultIsOk());
+  struct epoll_event ready{};
+  ASSERT_THAT(epoll_wait(epfd.get(), &ready, /*maxevents=*/1, /*timeout=*/50),
+              SyscallSucceedsWithValue(0));
+  char buf[NETLINK_BUF_SIZE]{};
+  EXPECT_THAT(ReceiveNetlinkMessage(audit_fd.get(), buf, sizeof(buf), /*wait=*/false),
+              SyscallResultIsErrno(EAGAIN));
+
+  // Errors still queue `NLMSG_ERROR` and wake epoll even when `NLM_F_ACK` is omitted.
+  struct {
+    struct nlmsghdr nlh;
+    audit_utils::audit_status status;
+  } bad_req{};
+  bad_req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(bad_req.status));
+  bad_req.nlh.nlmsg_flags = NLM_F_REQUEST;
+  bad_req.nlh.nlmsg_seq = 2;
+  bad_req.nlh.nlmsg_type = AUDIT_SET;
+  bad_req.status.mask = AUDIT_STATUS_ENABLED;
+  bad_req.status.enabled = 99;
+  ASSERT_THAT(SendNetlinkMessage(audit_fd.get(), &bad_req, bad_req.nlh.nlmsg_len),
+              SyscallResultIsOk());
+
+  constexpr int kEpollTimeoutMs = 1000;
+  ASSERT_THAT(epoll_wait(epfd.get(), &ready, /*maxevents=*/1, /*timeout=*/kEpollTimeoutMs),
+              SyscallSucceedsWithValue(1));
+  EXPECT_NE(ready.events & EPOLLIN, 0u);
+
+  auto recv_res = ReceiveNetlinkMessage(audit_fd.get(), buf, sizeof(buf));
+  ASSERT_THAT(recv_res, SyscallResultIsOk());
+  ASSERT_GE(recv_res.value(), static_cast<ssize_t>(NLMSG_LENGTH(sizeof(struct nlmsgerr))));
+  struct nlmsghdr nlh{};
+  memcpy(&nlh, buf, sizeof(nlh));
+  EXPECT_EQ(nlh.nlmsg_type, NLMSG_ERROR);
+  struct nlmsgerr err{};
+  memcpy(&err, buf + NLMSG_HDRLEN, sizeof(err));
+  EXPECT_EQ(err.error, -EINVAL);
+}
+
 TEST(NetlinkAuditTest, AvcHexEscapesComm) {
   struct EscapeCase {
     const char* comm;

@@ -21,7 +21,7 @@ use netlink::protocol_family::route::NetlinkRouteClient;
 use netlink::protocol_family::sock_diag::NetlinkSockDiagClient;
 use netlink::{NETLINK_LOG_TAG, NewClientError};
 use netlink_packet_core::{
-    ErrorMessage, NETLINK_HEADER_LEN, NLMSG_ERROR, NetlinkBuffer, NetlinkDeserializable,
+    ErrorMessage, NETLINK_HEADER_LEN, NLM_F_ACK, NLMSG_ERROR, NetlinkBuffer, NetlinkDeserializable,
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable,
 };
 use netlink_packet_generic::message::EmptyDeserializeOptions as EmptyDeserializeGenlOptions;
@@ -1612,12 +1612,12 @@ impl AuditNetlinkClient {
         }
     }
 
-    /// Function to process request coming from userspace, it returns the response after processing
+    /// Processes a userspace audit request and returns any response or requested ACK.
     fn process_request(
         self: &Arc<Self>,
         current_task: &CurrentTask,
         nl_message: NetlinkMessage<GenericMessage>,
-    ) -> Result<NetlinkMessage<GenericMessage>, Errno> {
+    ) -> Result<Option<NetlinkMessage<GenericMessage>>, Errno> {
         let (nl_header, nl_payload) = nl_message.into_parts();
         let audit_request_type = AuditRequest::try_from(nl_header.message_type as u32)?;
         self.check_audit_access(current_task, &audit_request_type)?;
@@ -1627,7 +1627,7 @@ impl AuditNetlinkClient {
             return error!(EINVAL);
         };
         match audit_request_type {
-            AuditRequest::AuditGet => self.process_get_status(nl_header.sequence_number),
+            AuditRequest::AuditGet => Ok(Some(self.process_get_status(nl_header.sequence_number))),
             AuditRequest::AuditSet => self.process_set_status(current_task, nl_header, payload),
             AuditRequest::AuditUser => self.process_user_audit(nl_header, payload),
         }
@@ -1661,15 +1661,12 @@ impl AuditNetlinkClient {
         self.get_nl_response(flags).or_else(|| self.read_audit_log()).ok_or_else(|| errno!(EAGAIN))
     }
 
-    fn process_get_status(
-        &self,
-        sequence_number: u32,
-    ) -> Result<NetlinkMessage<GenericMessage>, Errno> {
-        Ok(AuditNetlinkClient::build_audit_nlmsg(
+    fn process_get_status(&self, sequence_number: u32) -> NetlinkMessage<GenericMessage> {
+        AuditNetlinkClient::build_audit_nlmsg(
             sequence_number,
             AUDIT_GET as u16,
             self.audit_logger.get_status().as_bytes().to_vec(),
-        ))
+        )
     }
 
     fn process_set_status(
@@ -1677,22 +1674,24 @@ impl AuditNetlinkClient {
         current_task: &CurrentTask,
         nl_hdr: NetlinkHeader,
         nl_payload: Vec<u8>,
-    ) -> Result<NetlinkMessage<GenericMessage>, Errno> {
+    ) -> Result<Option<NetlinkMessage<GenericMessage>>, Errno> {
         let Some(status) = audit_status::read_from_bytes(nl_payload.as_bytes()).ok() else {
             return error!(EINVAL);
         };
         self.audit_logger.set_status(current_task.get_pid(), status, self)?;
-        Ok(AuditNetlinkClient::build_audit_ack(Ok(()), nl_hdr))
+        Ok((nl_hdr.flags & NLM_F_ACK != 0)
+            .then(|| AuditNetlinkClient::build_audit_ack(Ok(()), nl_hdr)))
     }
 
     fn process_user_audit(
         &self,
         nl_hdr: NetlinkHeader,
         nl_payload: Vec<u8>,
-    ) -> Result<NetlinkMessage<GenericMessage>, Errno> {
+    ) -> Result<Option<NetlinkMessage<GenericMessage>>, Errno> {
         let audit_msg = String::from_utf8_lossy(nl_payload.as_bytes());
         self.audit_logger.audit_log(nl_hdr.message_type, move || audit_msg);
-        Ok(AuditNetlinkClient::build_audit_ack(Ok(()), nl_hdr))
+        Ok((nl_hdr.flags & NLM_F_ACK != 0)
+            .then(|| AuditNetlinkClient::build_audit_ack(Ok(()), nl_hdr)))
     }
 
     fn query_events(self: &Arc<Self>) -> FdEvents {
@@ -1815,14 +1814,15 @@ impl SocketOps for AuditNetlinkSocket {
                 security::check_netlink_send_access(current_task, socket, header.message_type)?;
 
                 // Send request to the `AuditNetlinkClient`.
-                let audit_ack = self
+                let audit_response = self
                     .audit_client
                     .process_request(current_task, nl_message)
-                    .map_err(|e| AuditNetlinkClient::build_audit_ack(Err(e), header))
-                    .unwrap_or_else(|nlerr| nlerr);
-                *self.audit_client.audit_response.lock() = Some(audit_ack);
-                // Wake readers waiting for the queued response or ACK.
-                self.audit_client.notify();
+                    .unwrap_or_else(|e| Some(AuditNetlinkClient::build_audit_ack(Err(e), header)));
+                if let Some(audit_response) = audit_response {
+                    *self.audit_client.audit_response.lock() = Some(audit_response);
+                    // Wake readers waiting for the queued response or ACK.
+                    self.audit_client.notify();
+                }
                 data.drain();
                 Ok(header.length as usize)
             }
