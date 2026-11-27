@@ -66,8 +66,7 @@ class App {
  private:
   zx::result<> UpdateState();
 
-  zx::result<> StartKTrace(uint32_t group_mask, trace_buffering_mode_t buffering_mode,
-                           bool retain_current_data);
+  zx::result<> StartKTrace(uint32_t group_mask, bool retain_current_data);
   zx::result<> StopKTrace();
 
   trace::TraceObserver trace_observer_;

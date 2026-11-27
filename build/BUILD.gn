@@ -634,7 +634,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//zircon/system/ulib/inspect:*",
     "//zircon/system/ulib/inspector:*",
     "//zircon/system/ulib/io-scheduler:*",
-    "//zircon/system/ulib/ktrace:*",
     "//zircon/system/ulib/ldmsg:*",
     "//zircon/system/ulib/mbr:*",
     "//zircon/system/ulib/mini-process:*",

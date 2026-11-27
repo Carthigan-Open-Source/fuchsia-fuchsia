@@ -76,8 +76,7 @@ zx::result<> RequestKtraceRewind(const zx::resource& tracing_resource) {
       zx_ktrace_control(tracing_resource.get(), KTRACE_ACTION_REWIND, 0, nullptr));
 }
 
-zx::result<> RequestKtraceStart(const zx::resource& tracing_resource,
-                                trace_buffering_mode_t buffering_mode, uint32_t group_mask) {
+zx::result<> RequestKtraceStart(const zx::resource& tracing_resource, uint32_t group_mask) {
   return zx::make_result(
       zx_ktrace_control(tracing_resource.get(), KTRACE_ACTION_START, group_mask, nullptr));
 }
@@ -226,14 +225,8 @@ zx::result<> App::UpdateState() {
       return res.take_error();
     }
 
-    trace_context_t* ctx = trace_acquire_context();
-    if (ctx != nullptr) {
-      auto d = fit::defer([ctx]() { trace_release_context(ctx); });
-      if (zx::result res =
-              StartKTrace(group_mask, trace_context_get_buffering_mode(ctx), retain_current_data);
-          res.is_error()) {
-        return res.take_error();
-      }
+    if (zx::result res = StartKTrace(group_mask, retain_current_data); res.is_error()) {
+      return res.take_error();
     }
   }
 
@@ -245,8 +238,7 @@ zx::result<> App::UpdateState() {
   return zx::ok();
 }
 
-zx::result<> App::StartKTrace(uint32_t group_mask, trace_buffering_mode_t buffering_mode,
-                              bool retain_current_data) {
+zx::result<> App::StartKTrace(uint32_t group_mask, bool retain_current_data) {
   if (!group_mask && !retain_current_data) {
     return zx::ok();  // nothing to trace
   }
@@ -262,8 +254,7 @@ zx::result<> App::StartKTrace(uint32_t group_mask, trace_buffering_mode_t buffer
     if (zx::result res = RequestKtraceRewind(tracing_resource_); res.is_error()) {
       return res.take_error();
     }
-    if (zx::result res = RequestKtraceStart(tracing_resource_, buffering_mode, group_mask);
-        res.is_error()) {
+    if (zx::result res = RequestKtraceStart(tracing_resource_, group_mask); res.is_error()) {
       return res.take_error();
     }
   }
