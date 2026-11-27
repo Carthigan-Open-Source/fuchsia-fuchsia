@@ -5,6 +5,7 @@
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("//build/bazel/rules/build_flags/tests:verify_labels.bzl", "verify_build_flags_labels_test")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
@@ -15,7 +16,6 @@ load(
     "build_flags_cc_binary_host_test",
     "build_flags_cc_library",
     "custom_linker_input_cc_lib",
-    "verify_build_flags_labels_test",
     "verify_shlib_extra_link_flags_test",
 )
 
