@@ -1664,19 +1664,19 @@ group("proptest-derive-0.9.0") {
 }
 
 group("prost") {
-  public_deps = [ ":prost-v0_14_5" ]
+  public_deps = [ ":prost-v0_14_6" ]
 }
 
-group("prost-0.14.5") {
-  public_deps = [ ":prost-v0_14_5" ]
+group("prost-0.14.6") {
+  public_deps = [ ":prost-v0_14_6" ]
 }
 
 group("prost-build") {
-  public_deps = [ ":prost-build-v0_14_5" ]
+  public_deps = [ ":prost-build-v0_14_6" ]
 }
 
-group("prost-build-0.14.5") {
-  public_deps = [ ":prost-build-v0_14_5" ]
+group("prost-build-0.14.6") {
+  public_deps = [ ":prost-build-v0_14_6" ]
 }
 
 if (!(current_os == "fuchsia")) {
@@ -17030,15 +17030,15 @@ rustc_macro("proptest-derive-v0_9_0") {
   applicable_licenses = [ ":proptest-derive-v0_9_0.license" ]
 }
 
-license("prost-v0_14_5.license") {
+license("prost-v0_14_6.license") {
   public_package_name = "prost"
-  license_files = [ "//third_party/rust_crates/vendor/prost-0.14.5/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/prost-0.14.6/LICENSE" ]
 }
 
-rustc_library("prost-v0_14_5") {
+rustc_library("prost-v0_14_6") {
   crate_name = "prost"
-  source_root = "//third_party/rust_crates/vendor/prost-0.14.5/src/lib.rs"
-  output_name = "prost-f34aeffb3e7b928"
+  source_root = "//third_party/rust_crates/vendor/prost-0.14.6/src/lib.rs"
+  output_name = "prost-80399b51e4c1b136"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -17046,14 +17046,14 @@ rustc_library("prost-v0_14_5") {
 
   deps = []
   deps += [ ":bytes-v1_12_1" ]
-  deps += [ ":prost-derive-v0_14_5($host_toolchain)" ]
+  deps += [ ":prost-derive-v0_14_6($host_toolchain)" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=f34aeffb3e7b928",
-    "-Cextra-filename=-f34aeffb3e7b928",
+    "-Cmetadata=80399b51e4c1b136",
+    "-Cextra-filename=-80399b51e4c1b136",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"derive\"",
     "--cfg=feature=\"std\"",
@@ -17061,19 +17061,19 @@ rustc_library("prost-v0_14_5") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":prost-v0_14_5.license" ]
+  applicable_licenses = [ ":prost-v0_14_6.license" ]
 }
 
-license("prost-build-v0_14_5.license") {
+license("prost-build-v0_14_6.license") {
   public_package_name = "prost_build"
   license_files =
-      [ "//third_party/rust_crates/vendor/prost-build-0.14.5/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/prost-build-0.14.6/LICENSE" ]
 }
 
-rustc_library("prost-build-v0_14_5") {
+rustc_library("prost-build-v0_14_6") {
   crate_name = "prost_build"
-  source_root = "//third_party/rust_crates/vendor/prost-build-0.14.5/src/lib.rs"
-  output_name = "prost_build-9f9ac4705c0ccfb0"
+  source_root = "//third_party/rust_crates/vendor/prost-build-0.14.6/src/lib.rs"
+  output_name = "prost_build-9795f02eb13c9d0b"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -17086,8 +17086,8 @@ rustc_library("prost-build-v0_14_5") {
   deps += [ ":log-v0_4_35" ]
   deps += [ ":multimap-v0_10_1" ]
   deps += [ ":prettyplease-v0_3_0" ]
-  deps += [ ":prost-types-v0_14_5" ]
-  deps += [ ":prost-v0_14_5" ]
+  deps += [ ":prost-types-v0_14_6" ]
+  deps += [ ":prost-v0_14_6" ]
   deps += [ ":regex-v1_13_1" ]
   deps += [ ":syn-v3_0_10" ]
   deps += [ ":tempfile-v3_27_0" ]
@@ -17096,28 +17096,28 @@ rustc_library("prost-build-v0_14_5") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=9f9ac4705c0ccfb0",
-    "-Cextra-filename=-9f9ac4705c0ccfb0",
+    "-Cmetadata=9795f02eb13c9d0b",
+    "-Cextra-filename=-9795f02eb13c9d0b",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"format\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":prost-build-v0_14_5.license" ]
+  applicable_licenses = [ ":prost-build-v0_14_6.license" ]
 }
 
-license("prost-derive-v0_14_5.license") {
+license("prost-derive-v0_14_6.license") {
   public_package_name = "prost_derive"
   license_files =
-      [ "//third_party/rust_crates/vendor/prost-derive-0.14.5/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/prost-derive-0.14.6/LICENSE" ]
 }
 
-rustc_macro("prost-derive-v0_14_5") {
+rustc_macro("prost-derive-v0_14_6") {
   crate_name = "prost_derive"
   source_root =
-      "//third_party/rust_crates/vendor/prost-derive-0.14.5/src/lib.rs"
-  output_name = "prost_derive-cd9245ab774119cc"
+      "//third_party/rust_crates/vendor/prost-derive-0.14.6/src/lib.rs"
+  output_name = "prost_derive-5bfd7a38a4dfe9d8"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -17134,44 +17134,44 @@ rustc_macro("prost-derive-v0_14_5") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=cd9245ab774119cc",
-    "-Cextra-filename=-cd9245ab774119cc",
+    "-Cmetadata=5bfd7a38a4dfe9d8",
+    "-Cextra-filename=-5bfd7a38a4dfe9d8",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":prost-derive-v0_14_5.license" ]
+  applicable_licenses = [ ":prost-derive-v0_14_6.license" ]
 }
 
-license("prost-types-v0_14_5.license") {
+license("prost-types-v0_14_6.license") {
   public_package_name = "prost_types"
   license_files =
-      [ "//third_party/rust_crates/vendor/prost-types-0.14.5/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/prost-types-0.14.6/LICENSE" ]
 }
 
-rustc_library("prost-types-v0_14_5") {
+rustc_library("prost-types-v0_14_6") {
   crate_name = "prost_types"
-  source_root = "//third_party/rust_crates/vendor/prost-types-0.14.5/src/lib.rs"
-  output_name = "prost_types-f477752723b3990c"
+  source_root = "//third_party/rust_crates/vendor/prost-types-0.14.6/src/lib.rs"
+  output_name = "prost_types-60d38365bf1eaccf"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":prost-v0_14_5" ]
+  deps += [ ":prost-v0_14_6" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=f477752723b3990c",
-    "-Cextra-filename=-f477752723b3990c",
+    "-Cmetadata=60d38365bf1eaccf",
+    "-Cextra-filename=-60d38365bf1eaccf",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":prost-types-v0_14_5.license" ]
+  applicable_licenses = [ ":prost-types-v0_14_6.license" ]
 }
 
 license("psl-v2_1_252.license") {

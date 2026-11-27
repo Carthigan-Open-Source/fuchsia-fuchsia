@@ -2212,26 +2212,26 @@ alias(
 )
 
 alias(
-    name = "prost-0.14.5",
-    actual = "//third_party/rust_crates/vendor/prost-0.14.5:prost",
+    name = "prost-0.14.6",
+    actual = "//third_party/rust_crates/vendor/prost-0.14.6:prost",
     tags = ["manual"],
 )
 
 alias(
     name = "prost",
-    actual = "//third_party/rust_crates/vendor/prost-0.14.5:prost",
+    actual = "//third_party/rust_crates/vendor/prost-0.14.6:prost",
     tags = ["manual"],
 )
 
 alias(
-    name = "prost-build-0.14.5",
-    actual = "//third_party/rust_crates/vendor/prost-build-0.14.5:prost_build",
+    name = "prost-build-0.14.6",
+    actual = "//third_party/rust_crates/vendor/prost-build-0.14.6:prost_build",
     tags = ["manual"],
 )
 
 alias(
     name = "prost-build",
-    actual = "//third_party/rust_crates/vendor/prost-build-0.14.5:prost_build",
+    actual = "//third_party/rust_crates/vendor/prost-build-0.14.6:prost_build",
     tags = ["manual"],
 )
 
