@@ -291,6 +291,11 @@ pub(super) struct Mappings {
 
     /// The cached sum of the lengths of all `MappingFlags::LOCKED` ranges.
     locked_usage: usize,
+
+    /// Whether `MappingMode::Lazy` entries may be stored in `map`, matching the owning
+    /// `MemoryManager::has_lazy_mappings`.
+    #[cfg(debug_assertions)]
+    allow_lazy_mappings: bool,
 }
 
 impl Deref for Mappings {
@@ -302,6 +307,20 @@ impl Deref for Mappings {
 }
 
 impl Mappings {
+    fn new(allow_lazy_mappings: bool) -> Self {
+        let mut mappings = Self::default();
+        mappings.set_allow_lazy_mappings(allow_lazy_mappings);
+        mappings
+    }
+
+    #[inline(always)]
+    fn set_allow_lazy_mappings(&mut self, _allow_lazy_mappings: bool) {
+        #[cfg(debug_assertions)]
+        {
+            self.allow_lazy_mappings = _allow_lazy_mappings;
+        }
+    }
+
     /// Returns the total, `GROWSDOWN` and `LOCKED` lengths of the mappings in `range`.
     fn usage_in_range(&self, range: &std::ops::Range<UserAddress>) -> (usize, usize, usize) {
         self.map.range(range.clone()).fold((0, 0, 0), |(total, stack, locked), (r, m)| {
@@ -314,6 +333,11 @@ impl Mappings {
     }
 
     pub fn insert(&mut self, range: std::ops::Range<UserAddress>, value: Mapping) -> Vec<Mapping> {
+        #[cfg(debug_assertions)]
+        assert!(
+            value.mapping_mode() == MappingMode::Eager || self.allow_lazy_mappings,
+            "cannot insert MappingMode::Lazy when MemoryManager::has_lazy_mappings is false"
+        );
         self.generation = self.generation.wrapping_add(1);
         let range_len = range.end - range.start;
         let is_growsdown = value.flags().contains(MappingFlags::GROWSDOWN);
@@ -345,6 +369,11 @@ impl Mappings {
         range: std::ops::Range<UserAddress>,
         value: Mapping,
     ) -> bool {
+        #[cfg(debug_assertions)]
+        assert!(
+            value.mapping_mode() == MappingMode::Eager || self.allow_lazy_mappings,
+            "cannot append MappingMode::Lazy when MemoryManager::has_lazy_mappings is false"
+        );
         self.generation = self.generation.wrapping_add(1);
         let range_len = range.end - range.start;
         let is_growsdown = value.flags().contains(MappingFlags::GROWSDOWN);
@@ -377,14 +406,21 @@ impl Mappings {
     {
         self.generation = self.generation.wrapping_add(1);
         // In debug builds, check that `f` leaves the flags counted in `stack_usage` and
-        // `locked_usage` alone.
+        // `locked_usage` alone, and does not introduce `MappingMode::Lazy` when disallowed.
         #[cfg(debug_assertions)]
-        let f = |mapping: &mut Mapping| {
-            let counted_flags = MappingFlags::GROWSDOWN | MappingFlags::LOCKED;
-            let counted_flags_before = mapping.flags() & counted_flags;
-            let result = f(mapping);
-            assert_eq!(mapping.flags() & counted_flags, counted_flags_before);
-            result
+        let f = {
+            let allow_lazy_mappings = self.allow_lazy_mappings;
+            move |mapping: &mut Mapping| {
+                let counted_flags = MappingFlags::GROWSDOWN | MappingFlags::LOCKED;
+                let counted_flags_before = mapping.flags() & counted_flags;
+                let result = f(mapping);
+                assert_eq!(mapping.flags() & counted_flags, counted_flags_before);
+                assert!(
+                    mapping.mapping_mode() == MappingMode::Eager || allow_lazy_mappings,
+                    "cannot set MappingMode::Lazy when MemoryManager::has_lazy_mappings is false"
+                );
+                result
+            }
         };
         self.map.update_exact(range, f)
     }
@@ -4149,7 +4185,18 @@ impl MemoryManager {
         I: IntoIterator<Item = (UserAddress, Option<usize>)>,
         I::IntoIter: Clone,
     {
+        // Fast path: for reads, `mapping_needs_vmar_update` is true only for `MappingMode::Lazy`
+        // mappings. Lazy mappings are created in `snapshot_of` before publication or derived from
+        // existing lazy mappings in the same address space (such as via `mremap`), so an address
+        // space that starts with none never gains one.
         let ranges = ranges.into_iter();
+        if access == MappingAccess::ForReading && !self.has_lazy_mappings {
+            debug_assert!(
+                !self.state.read().any_ranges_need_vmar_update(ranges, access),
+                "MemoryManager::has_lazy_mappings is false but a read range needs a VMAR update"
+            );
+            return Ok(false);
+        }
         if !self.state.read().any_ranges_need_vmar_update(ranges.clone(), access) {
             return Ok(false);
         }
@@ -4855,6 +4902,15 @@ pub struct MemoryManager {
     /// to avoid caching stats computed from a snapshot of the mappings taken before an
     /// invalidation.
     cached_stats_invalidations: LockGuarded<AtomicU64, Option<(zx::MonotonicInstant, MemoryStats)>>,
+
+    /// Whether this `MemoryManager` may contain any `MappingMode::Lazy` mappings.
+    ///
+    /// `MappingMode::Lazy` mappings are created in [`Self::snapshot_of`] on a newly created child
+    /// `MemoryManager` before it is published, or derived from an existing `MappingMode::Lazy`
+    /// mapping in the same address space (for example via `mremap`). No operation creates a lazy
+    /// mapping from scratch or demotes an `Eager` mapping to `Lazy` after publication, so an
+    /// address space created without lazy mappings never gains one.
+    has_lazy_mappings: bool,
 }
 
 impl ArchSpecific for MemoryManager {
@@ -4984,6 +5040,15 @@ impl MemoryManager {
         arch_width: ArchWidth,
         executable_node: Option<NamespaceNode>,
     ) -> Result<Arc<Self>, Errno> {
+        Self::new_internal(root_vmar, arch_width, executable_node, false)
+    }
+
+    fn new_internal(
+        root_vmar: zx::Unowned<'_, zx::Vmar>,
+        arch_width: ArchWidth,
+        executable_node: Option<NamespaceNode>,
+        has_lazy_mappings: bool,
+    ) -> Result<Arc<Self>, Errno> {
         let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar, arch_width)?;
 
         // The private anonymous backing memory object extend from the user address 0 up to the
@@ -5013,7 +5078,7 @@ impl MemoryManager {
                 private_anonymous: PrivateAnonymousMemoryManager::new(backing_size),
             },
             state: MemoryManagerState {
-                mappings: Default::default(),
+                mappings: Mappings::new(has_lazy_mappings),
                 userfaultfds: Default::default(),
                 shadow_mappings_for_mlock: Default::default(),
                 forkable_state: MemoryManagerForkableState {
@@ -5035,7 +5100,27 @@ impl MemoryManager {
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
+            has_lazy_mappings,
         }))
+    }
+
+    #[cfg(test)]
+    fn enable_lazy_mappings_for_test(current_task: &mut CurrentTask) -> Arc<Self> {
+        let old_mm = current_task.mm().ok().cloned();
+        let (exe_node, arch_width) = match &old_mm {
+            Some(mm) => (mm.executable_node(), mm.arch_width),
+            None => (None, ArchWidth::Arch64),
+        };
+        let mm = Self::exec_internal(
+            current_task.thread_group().root_vmar.unowned(),
+            old_mm,
+            exe_node,
+            arch_width,
+            true,
+        )
+        .expect("create MemoryManager with lazy mappings enabled");
+        current_task.set_mm_for_test(Arc::clone(&mm));
+        mm
     }
 
     pub fn set_brk(
@@ -5221,11 +5306,11 @@ impl MemoryManager {
 
         // Hold the lock throughout the operation to uphold memory manager's invariants.
         // See mm/README.md.
-        let (private_anonymous, target_state, dumpable) = {
+        let (private_anonymous, target_state, dumpable, has_lazy_mappings) = {
             let state = source_mm.state.write();
             debug_assert_eq!(source_mm.mapping_context.user_vmar_info, user_vmar_info);
 
-            let mut target_mappings = Mappings::default();
+            let mut target_mappings = Mappings::new(true);
             let mut wipe_on_fork = Vec::new();
 
             // The target's memory for the source's private memory, by koid of the source's memory.
@@ -5319,6 +5404,8 @@ impl MemoryManager {
                 private_anonymous.zero(range.start, length).map_err(|_| errno!(ENOMEM))?;
             }
 
+            let has_lazy_mappings = !target_mappings.is_empty();
+            target_mappings.set_allow_lazy_mappings(has_lazy_mappings);
             let target_state = MemoryManagerState {
                 mappings: target_mappings,
                 userfaultfds: Default::default(),
@@ -5326,7 +5413,7 @@ impl MemoryManager {
                 forkable_state: state.forkable_state.clone(),
             };
             let dumpable = source_mm.dumpable.load();
-            (private_anonymous, target_state, dumpable)
+            (private_anonymous, target_state, dumpable, has_lazy_mappings)
         };
 
         let target = Arc::new(MemoryManager {
@@ -5344,6 +5431,7 @@ impl MemoryManager {
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
+            has_lazy_mappings,
         });
         target.membarrier_registrations.inherit_from(&source_mm.membarrier_registrations);
 
@@ -5363,6 +5451,16 @@ impl MemoryManager {
         old_mm: Option<Arc<Self>>,
         exe_node: NamespaceNode,
         arch_width: ArchWidth,
+    ) -> Result<Arc<Self>, Errno> {
+        Self::exec_internal(root_vmar, old_mm, Some(exe_node), arch_width, false)
+    }
+
+    fn exec_internal(
+        root_vmar: zx::Unowned<'_, zx::Vmar>,
+        old_mm: Option<Arc<Self>>,
+        exe_node: Option<NamespaceNode>,
+        arch_width: ArchWidth,
+        has_lazy_mappings: bool,
     ) -> Result<Arc<Self>, Errno> {
         // To safeguard against concurrent accesses by other tasks through this `MemoryManager`, the
         // following steps are performed while holding the write lock on the old MM, if any:
@@ -5389,7 +5487,7 @@ impl MemoryManager {
             };
         }
 
-        Self::new(root_vmar, arch_width, Some(exe_node))
+        Self::new_internal(root_vmar, arch_width, exe_node, has_lazy_mappings)
     }
 
     pub fn initialize_brk_origin(
@@ -6828,7 +6926,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_any_ranges_lazy() {
         spawn_kernel_and_run(async |current_task| {
-            let mm = current_task.mm().unwrap();
+            let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
             let page_size = *PAGE_SIZE as usize;
             let addr = (mm.base_addr + 10 * page_size).unwrap();
             let length = page_size;
@@ -6868,6 +6966,116 @@ mod tests {
                     MappingAccess::ForReading,
                 ));
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_has_lazy_mappings_fast_path() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = Arc::clone(current_task.mm().unwrap());
+            let page_size = *PAGE_SIZE as usize;
+            assert!(!mm.has_lazy_mappings);
+
+            // Normal eager mappings take the fast path for `ForReading`.
+            let anon_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            assert!(!mm.has_lazy_mappings);
+            assert_eq!(
+                mm.ensure_ranges_mapped_in_user_vmar_for_access(
+                    std::iter::once((anon_addr, Some(page_size))),
+                    MappingAccess::ForReading,
+                ),
+                Ok(false)
+            );
+
+            // `ForWriting` must NOT be skipped when `!has_lazy_mappings`, because eager
+            // writable private file mappings still require CoW promotion on first write.
+            let file = new_memfd(
+                &current_task,
+                b"fast_path_priv".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            file.ftruncate(&current_task, *PAGE_SIZE).unwrap();
+            let priv_addr = file
+                .mmap(
+                    &current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::empty(),
+                )
+                .unwrap();
+            assert!(!mm.has_lazy_mappings);
+            assert!(
+                mm.state.read().mappings.get(priv_addr).unwrap().1.is_unmodified_private_file()
+            );
+            assert_eq!(
+                mm.ensure_ranges_mapped_in_user_vmar_for_access(
+                    std::iter::once((priv_addr, Some(page_size))),
+                    MappingAccess::ForWriting,
+                ),
+                Ok(true)
+            );
+            assert!(
+                !mm.state.read().mappings.get(priv_addr).unwrap().1.is_unmodified_private_file()
+            );
+
+            // Forking populates `MappingMode::Lazy` entries and sets `has_lazy_mappings = true`,
+            // so `ForReading` in the child materializes them into the child's user VMAR.
+            let mut child_task = current_task.clone_task_for_test(0, None);
+            let child_mm = Arc::clone(child_task.mm().unwrap());
+            assert!(child_mm.has_lazy_mappings);
+            assert_eq!(
+                child_mm.state.read().mappings.get(anon_addr).unwrap().1.mapping_mode(),
+                MappingMode::Lazy
+            );
+            assert_eq!(
+                child_mm.ensure_ranges_mapped_in_user_vmar_for_access(
+                    std::iter::once((anon_addr, Some(page_size))),
+                    MappingAccess::ForReading,
+                ),
+                Ok(true)
+            );
+            assert_eq!(
+                child_mm.state.read().mappings.get(anon_addr).unwrap().1.mapping_mode(),
+                MappingMode::Eager
+            );
+
+            // Calling `exec` on the forked task replaces its address space with a fresh
+            // `MemoryManager` where `has_lazy_mappings` is reset to `false`.
+            let exe_node = child_task.lookup_path_from_root("/".into()).unwrap();
+            let exec_mm = MemoryManager::exec(
+                child_task.thread_group().root_vmar.unowned(),
+                child_task.running_state().mm.upgrade(),
+                exe_node,
+                ArchWidth::Arch64,
+            )
+            .expect("exec child memory manager");
+            assert!(!exec_mm.has_lazy_mappings);
+            child_task.set_mm_for_test(exec_mm);
+
+            // Forking an unmapped address space produces no lazy mappings and keeps
+            // `has_lazy_mappings == false`.
+            let empty_fork_task = child_task.clone_task_for_test(0, None);
+            let empty_fork_mm = empty_fork_task.mm().unwrap();
+            assert!(empty_fork_mm.state.read().mappings.is_empty());
+            assert!(!empty_fork_mm.has_lazy_mappings);
+
+            // Forking an address space whose only mapping is marked `MADV_DONTFORK` also leaves
+            // the child with no inherited mappings and `has_lazy_mappings == false`.
+            let dontfork_addr = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
+            child_task
+                .mm()
+                .unwrap()
+                .madvise(&child_task, dontfork_addr, page_size, MADV_DONTFORK)
+                .expect("madvise MADV_DONTFORK");
+            let dontfork_child_task = child_task.clone_task_for_test(0, None);
+            let dontfork_child_mm = dontfork_child_task.mm().unwrap();
+            assert!(dontfork_child_mm.state.read().mappings.is_empty());
+            assert!(!dontfork_child_mm.has_lazy_mappings);
         })
         .await;
     }
@@ -9823,7 +10031,7 @@ mod tests {
 
         spawn_kernel_with_features_and_run(
             async |current_task| {
-                let mm = current_task.mm().unwrap();
+                let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
                 let page_size = *PAGE_SIZE as usize;
                 let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
 
@@ -10170,7 +10378,7 @@ mod tests {
 
         spawn_kernel_with_features_and_run(
             async |current_task| {
-                let mm = current_task.mm().unwrap();
+                let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
                 let page_size = *PAGE_SIZE as usize;
                 let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
 
@@ -10223,7 +10431,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_lazy_memory_mapping_coalescing() {
         spawn_kernel_and_run(async |current_task| {
-            let mm = current_task.mm().unwrap();
+            let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
             let page_size = *PAGE_SIZE as usize;
 
             let memory1 = create_anonymous_mapping_memory(4 * *PAGE_SIZE).unwrap();
