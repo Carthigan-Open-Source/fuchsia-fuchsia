@@ -167,7 +167,11 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
         Self { ptr, allocator }
     }
 
-    /// Returns the raw pointer.
+    /// Returns the raw pointer without materializing a reference to the pointee.
+    ///
+    /// Because `kalloc::Box` wraps a plain `NonNull<T>` (not `Unique<T>`), copying this pointer
+    /// preserves the underlying allocation's provenance and is valid for both reads and writes,
+    /// provided callers uphold Rust's aliasing rules for any references derived from it.
     pub fn as_ptr(this: &Self) -> *mut T {
         this.ptr.as_ptr()
     }
