@@ -5,6 +5,7 @@
 #include "src/lib/unwinder/arm_ehabi_module.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 
@@ -16,20 +17,21 @@ namespace {
 #ifdef __Fuchsia__
 constexpr char file_path[] = "/pkg/testdata/libunwind_info_test_data.targetso";
 #else
-constexpr char file_path[] = "test_data/unwinder/libunwind_info_test_data.targetso";
+constexpr char file_path[] = "libunwind_info_test_data.targetso";
 #endif
 
 std::string GetTestFilePath() {
-  std::string ret;
 #ifdef __Fuchsia__
-  ret = file_path;
+  return file_path;
 #else
-  char fullpath[PATH_MAX];
-  realpath("/proc/self/exe", fullpath);
-  std::filesystem::path self_path = fullpath;
-  ret = self_path.parent_path() / file_path;
+  // Bazel runs host_test from runtime_dir ("test_data/unwinder"); GN's host_test
+  // wrapper sets UNWINDER_TEST_DATA_DIR to the toolchain-scoped $root_out_dir path.
+  const char* dir = std::getenv("UNWINDER_TEST_DATA_DIR");
+  if (dir == nullptr) {
+    dir = "test_data/unwinder";
+  }
+  return (std::filesystem::path(dir) / file_path).string();
 #endif
-  return ret;
 }
 
 }  // namespace

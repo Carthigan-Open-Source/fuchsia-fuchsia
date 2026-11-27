@@ -18,6 +18,8 @@ if (is_host) {
 
   host_test("unwinder_tests_host_test") {
     binary_path = "$root_out_dir/unwinder_tests"
+    args = [ "env UNWINDER_TEST_DATA_DIR=" +
+             rebase_path("$root_out_dir/test_data/unwinder", root_build_dir) ]
     target = get_label_info(":unwinder_tests_bin", "label_with_toolchain")
     deps = [ ":unwinder_tests_bin" ]
     data_deps = [ ":test_so" ]

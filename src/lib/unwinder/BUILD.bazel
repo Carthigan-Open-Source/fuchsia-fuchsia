@@ -4,7 +4,10 @@
 
 load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
@@ -14,6 +17,12 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":unwinder_tests_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":unwinder_tests_host_test"],
     visibility = ["//src/lib:__pkg__"],
 )
 
@@ -106,6 +115,14 @@ cc_library(
 # This test binary is always built in the linux_arm-shared toolchain. linux_arm
 # is the only toolchain that will produce 32 bit binaries with the ARM Exception
 # Handling unwinding ABI.
+host_test_data_files(
+    name = "host_test_data",
+    testonly = True,
+    srcs = ["//src/lib/unwinder/test_data:libunwind_info_test_data.targetso"],
+    dest_dir = "test_data/unwinder",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
 resource(
     name = "test_so",
     src = "//src/lib/unwinder/test_data:libunwind_info_test_data.targetso",
@@ -140,6 +157,13 @@ fx_cc_test_binary(
         "//src/lib/unwinder/tests",
         "@com_google_googletest//:gtest",
     ],
+)
+
+host_test(
+    name = "unwinder_tests_host_test",
+    binary = ":unwinder_tests_bin",
+    data = [":host_test_data"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
 fx_unittest_component(
