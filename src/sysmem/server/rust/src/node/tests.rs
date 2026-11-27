@@ -907,74 +907,204 @@ async fn remove_leaf_adjusts_which_child_and_is_visible_does_not_panic() {
     root_tok.release().unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum TestProtocolVersion {
+    V1,
+    V2,
+}
+
+#[derive(Clone, Copy)]
+enum TokenPreFailure {
+    None,
+    Sync,
+    CloseOrRelease,
+}
+
+async fn assert_token_fail_async_epitaph(
+    collection_id: u64,
+    token_version: TestProtocolVersion,
+    collection_version: TestProtocolVersion,
+    pre_failure: TokenPreFailure,
+    expected_epitaph: zx::Status,
+) {
+    enum TestTokenProxy {
+        #[allow(deprecated)]
+        V1(fsysmem::BufferCollectionTokenProxy),
+        V2(fsysmem2::BufferCollectionTokenProxy),
+    }
+
+    impl TestTokenProxy {
+        async fn sync(&self) -> Result<(), fidl::Error> {
+            match self {
+                #[allow(deprecated)]
+                Self::V1(tok) => tok.sync().await,
+                Self::V2(tok) => tok.sync().await,
+            }
+        }
+
+        fn close_or_release(&self) -> Result<(), fidl::Error> {
+            match self {
+                #[allow(deprecated)]
+                Self::V1(tok) => tok.close(),
+                Self::V2(tok) => tok.release(),
+            }
+        }
+    }
+
+    fn make_collection_server_end(
+        version: TestProtocolVersion,
+    ) -> (zx::Channel, CollectionServerEnd) {
+        match version {
+            #[allow(deprecated)]
+            TestProtocolVersion::V1 => {
+                let (client, server) = create_endpoints::<fsysmem::BufferCollectionMarker>();
+                (client.into_channel(), CollectionServerEnd::V1(server))
+            }
+            TestProtocolVersion::V2 => {
+                let (client, server) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
+                (client.into_channel(), CollectionServerEnd::V2(server))
+            }
+        }
+    }
+
+    let owner = MockOwner::new(collection_id);
+    let root_id = owner.borrow_mut().tree_mut().new_root(None);
+    let (tok, expected_seen_version) = match token_version {
+        #[allow(deprecated)]
+        TestProtocolVersion::V1 => {
+            let (proxy, srv) = create_proxy::<fsysmem::BufferCollectionTokenMarker>();
+            token::create_token(&owner, root_id, TokenServerEnd::V1(srv));
+            (TestTokenProxy::V1(proxy), ConnectionVersion::Version1)
+        }
+        TestProtocolVersion::V2 => {
+            let (proxy, srv) = create_proxy::<fsysmem2::BufferCollectionTokenMarker>();
+            token::create_token(&owner, root_id, TokenServerEnd::V2(srv));
+            (TestTokenProxy::V2(proxy), ConnectionVersion::Version2)
+        }
+    };
+
+    match pre_failure {
+        TokenPreFailure::None => {}
+        TokenPreFailure::Sync => {
+            tok.sync().await.unwrap();
+        }
+        TokenPreFailure::CloseOrRelease => {
+            tok.close_or_release().unwrap();
+            while !owner
+                .borrow()
+                .tree()
+                .get(root_id)
+                .unwrap()
+                .node_state()
+                .as_token()
+                .unwrap()
+                .common
+                .is_done
+            {
+                fasync::yield_now().await;
+            }
+        }
+    }
+
+    let (_bc_client1, bc_srv1) = make_collection_server_end(collection_version);
+    let (_bc_client2, bc_srv2) = make_collection_server_end(collection_version);
+    {
+        let mut o = owner.borrow_mut();
+        let token_node =
+            o.tree_mut().get_mut(root_id).unwrap().node_state_mut().as_token_mut().unwrap();
+        match pre_failure {
+            TokenPreFailure::None => {
+                assert_eq!(token_node.connection_version(), ConnectionVersion::NoConnection);
+                assert!(token_node.set_buffer_collection_request(bc_srv1));
+                assert!(!token_node.set_buffer_collection_request(bc_srv2));
+            }
+            TokenPreFailure::Sync => {
+                assert_eq!(token_node.connection_version(), expected_seen_version);
+                assert!(token_node.set_buffer_collection_request(bc_srv1));
+                assert!(!token_node.set_buffer_collection_request(bc_srv2));
+            }
+            TokenPreFailure::CloseOrRelease => {
+                assert_eq!(token_node.connection_version(), expected_seen_version);
+                // Hits the `self.common.is_done` branch on the first call.
+                assert!(!token_node.set_buffer_collection_request(bc_srv1));
+                drop(bc_srv2);
+            }
+        }
+    }
+
+    let err = tok.sync().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(status)),
+                ..
+            } if status == expected_epitaph
+        ),
+        "expected TokenNode::fail_async to send {expected_epitaph:?}, got {err:?}"
+    );
+}
+
 #[fuchsia::test]
 async fn token_fail_async_sends_internal_epitaph_for_v2_and_bad_state_for_v1() {
-    // V2 token: calling `set_buffer_collection_request` twice invokes `fail_async(BAD_STATE)`
-    // and must close the V2 channel with `ZX_ERR_INTERNAL` (V2 epitaph normalization).
-    {
-        let owner = MockOwner::new(910);
-        let root_id = owner.borrow_mut().tree_mut().new_root(None);
-        let (tok, srv) = create_proxy::<fsysmem2::BufferCollectionTokenMarker>();
-        token::create_token(&owner, root_id, TokenServerEnd::V2(srv));
+    // Same-version cases after `Sync`: V2 normalizes to `ZX_ERR_INTERNAL`, V1 preserves
+    // `ZX_ERR_BAD_STATE`.
+    assert_token_fail_async_epitaph(
+        910,
+        TestProtocolVersion::V2,
+        TestProtocolVersion::V2,
+        TokenPreFailure::Sync,
+        zx::Status::INTERNAL,
+    )
+    .await;
+    assert_token_fail_async_epitaph(
+        911,
+        TestProtocolVersion::V1,
+        TestProtocolVersion::V1,
+        TokenPreFailure::Sync,
+        zx::Status::BAD_STATE,
+    )
+    .await;
 
-        // Establish `last_seen_version == Version2`.
-        tok.sync().await.unwrap();
+    // Mixed-version cases via `Close`/`Release` (`is_done` branch): `last_seen_version` takes
+    // precedence over `CollectionServerEnd`.
+    assert_token_fail_async_epitaph(
+        912,
+        TestProtocolVersion::V1,
+        TestProtocolVersion::V2,
+        TokenPreFailure::CloseOrRelease,
+        zx::Status::BAD_STATE,
+    )
+    .await;
+    assert_token_fail_async_epitaph(
+        913,
+        TestProtocolVersion::V2,
+        TestProtocolVersion::V1,
+        TokenPreFailure::CloseOrRelease,
+        zx::Status::INTERNAL,
+    )
+    .await;
+}
 
-        let (_bc_client1, bc_srv1) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
-        let (_bc_client2, bc_srv2) = create_endpoints::<fsysmem2::BufferCollectionMarker>();
-        {
-            let mut o = owner.borrow_mut();
-            let token_node =
-                o.tree_mut().get_mut(root_id).unwrap().node_state_mut().as_token_mut().unwrap();
-            assert!(token_node.set_buffer_collection_request(CollectionServerEnd::V2(bc_srv1)));
-            assert!(!token_node.set_buffer_collection_request(CollectionServerEnd::V2(bc_srv2)));
-        }
-
-        let err = tok.sync().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                fidl::Error::ClientChannelClosed {
-                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
-                    ..
-                }
-            ),
-            "expected V2 TokenNode::fail_async to send ZX_ERR_INTERNAL, got {err:?}"
-        );
-    }
-
-    // V1 token: calling `set_buffer_collection_request` twice invokes `fail_async(BAD_STATE)` and
-    // must preserve `ZX_ERR_BAD_STATE`.
-    #[allow(deprecated)]
-    {
-        let owner = MockOwner::new(911);
-        let root_id = owner.borrow_mut().tree_mut().new_root(None);
-        let (tok, srv) = create_proxy::<fsysmem::BufferCollectionTokenMarker>();
-        token::create_token(&owner, root_id, TokenServerEnd::V1(srv));
-
-        // Establish `last_seen_version == Version1`.
-        tok.sync().await.unwrap();
-
-        let (_bc_client1, bc_srv1) = create_endpoints::<fsysmem::BufferCollectionMarker>();
-        let (_bc_client2, bc_srv2) = create_endpoints::<fsysmem::BufferCollectionMarker>();
-        {
-            let mut o = owner.borrow_mut();
-            let token_node =
-                o.tree_mut().get_mut(root_id).unwrap().node_state_mut().as_token_mut().unwrap();
-            assert!(token_node.set_buffer_collection_request(CollectionServerEnd::V1(bc_srv1)));
-            assert!(!token_node.set_buffer_collection_request(CollectionServerEnd::V1(bc_srv2)));
-        }
-
-        let err = tok.sync().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                fidl::Error::ClientChannelClosed {
-                    epitaph: fidl::Epitaph::Explicit(Err(zx::Status::BAD_STATE)),
-                    ..
-                }
-            ),
-            "expected V1 TokenNode::fail_async to send ZX_ERR_BAD_STATE, got {err:?}"
-        );
-    }
+#[fuchsia::test]
+async fn token_fail_async_uses_collection_version_when_token_saw_no_message() {
+    // A client can call `Allocator.BindSharedCollection` without ever sending a message on the
+    // token channel itself. `fail_async` must then pick the epitaph from the collection server end
+    // (V1 preserves `ZX_ERR_BAD_STATE`, V2 normalizes to `ZX_ERR_INTERNAL`).
+    assert_token_fail_async_epitaph(
+        914,
+        TestProtocolVersion::V1,
+        TestProtocolVersion::V1,
+        TokenPreFailure::None,
+        zx::Status::BAD_STATE,
+    )
+    .await;
+    assert_token_fail_async_epitaph(
+        915,
+        TestProtocolVersion::V2,
+        TestProtocolVersion::V2,
+        TokenPreFailure::None,
+        zx::Status::INTERNAL,
+    )
+    .await;
 }

@@ -108,10 +108,18 @@ impl TokenNode {
         buffer_collection_request: CollectionServerEnd,
     ) -> bool {
         if self.common.is_done || self.buffer_collection_request.is_some() {
+            // `BindSharedCollection` arrives via the `Allocator` channel, so the token channel may
+            // not have seen any message yet; in that case, use the `Allocator` request's version
+            // (implied by the collection server end) to choose the token's epitaph.
+            let version_if_none_seen = match &buffer_collection_request {
+                CollectionServerEnd::V1(_) => ConnectionVersion::Version1,
+                CollectionServerEnd::V2(_) => ConnectionVersion::Version2,
+            };
             self.fail_async(
                 zx::Status::BAD_STATE,
                 "BufferCollectionToken::SetBufferCollectionRequest() attempted \
                  when already is_done_ || buffer_collection_request_",
+                version_if_none_seen,
             );
             return false;
         }
@@ -139,20 +147,37 @@ impl TokenNode {
     /// EOF, drop the stream, and run `handle_token_closed` with `status` (stored in
     /// `async_failure_result`).
     ///
-    /// The epitaph sent to the client follows the same rule as `close_server_binding`: `status` is
-    /// sent if the last seen message was V1, else `ZX_ERR_INTERNAL` for V2 or before any message
-    /// is seen (since V2 reports structured errors via method responses rather than epitaphs).
-    pub fn fail_async(&mut self, status: zx::Status, msg: &str) {
+    /// Like `close_server_binding`, V1 clients receive `status` in the epitaph while V2 clients
+    /// receive `ZX_ERR_INTERNAL` (V2 reports structured errors via method responses rather than
+    /// epitaphs). Unlike `close_server_binding` (which only checks `last_seen_version`), if this
+    /// token channel has not seen any message yet (`ConnectionVersion::NoConnection`), `fail_async`
+    /// falls back to `version_if_none_seen`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `version_if_none_seen` is `ConnectionVersion::NoConnection`.
+    pub fn fail_async(
+        &mut self,
+        status: zx::Status,
+        msg: &str,
+        version_if_none_seen: ConnectionVersion,
+    ) {
+        assert_ne!(
+            version_if_none_seen,
+            ConnectionVersion::NoConnection,
+            "fail_async requires a concrete fallback version (Version1 or Version2)"
+        );
         log::warn!("[BufferCollectionToken] {msg}");
         let Some(ch) = self.control_handle.take() else {
             return;
         };
         self.common.async_failure_result = Some(status);
-        let epitaph = if self.last_seen_version == ConnectionVersion::Version1 {
-            status
-        } else {
-            zx::Status::INTERNAL
+        let version = match self.last_seen_version {
+            ConnectionVersion::NoConnection => version_if_none_seen,
+            seen => seen,
         };
+        let epitaph =
+            if version == ConnectionVersion::Version1 { status } else { zx::Status::INTERNAL };
         ch.shutdown_with_epitaph(epitaph);
     }
 }
