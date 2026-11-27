@@ -21,6 +21,8 @@ cml_shard(
     visibility = [
         "//examples/components/routing/rust/echo_server:__pkg__",
         "//src/lib/fuchsia-component-test/tests:__pkg__",
+        "//src/security/tests/pkg_test/assemblies/hello_world_v0:__pkg__",
+        "//src/security/tests/pkg_test/assemblies/hello_world_v1:__pkg__",
         "//src/sys/component_manager/tests:__subpackages__",
     ],
 )
