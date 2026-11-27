@@ -80,19 +80,52 @@ bool PrematureBlockRecycle(FTLN ftl) {
   return overlap;
 }
 
-// Step through the current map pages and spot a gap in mappings. This isn't necessarily a bad
-// thing, but it means that there are large gaps in the middle of volume, which are unlikely to be
-// normal occurrences in our use case. This should only happen naturally if a region has *never*
-// been written to. Trimming it all will create an empty map page, not unmap the map page.
+// Host-only O(pages) diagnostic: checks whether any unmapped map page (0xFFFFFFFF in mpns) has
+// corresponding volume pages written on flash. An unmapped map page in the middle of the volume
+// can happen naturally when FVM allocates slices for a later partition without writing to all
+// slices of an earlier partition, whereas a lost map block leaves physical volume pages belonging
+// to the unmapped MPN. Orphaned volume pages can also occur after an unclean power cut before
+// cached map pages flush or on unerased pre-format volume blocks.
 bool LostMapBlock(FTLN ftl) {
-  bool found_empty = false;
-  // The map page number is the meta-page marker, we don't care about those.
+  bool has_unmapped_mpn = false;
+  // The last map page number is the meta-page marker, we don't care about that.
   for (uint32_t mpn = 0; mpn < ftl->num_map_pgs - 1; ++mpn) {
-    // Unmapped map pages are marked with all 0xFF.
     if (ftl->mpns[mpn] == UINT32_MAX) {
-      found_empty = true;
-    } else if (found_empty) {
-      return true;
+      has_unmapped_mpn = true;
+      break;
+    }
+  }
+  if (!has_unmapped_mpn) {
+    return false;
+  }
+
+  for (uint32_t b = 0; b < ftl->num_blks; ++b) {
+    if (IS_MAP_BLK(ftl->bdata[b]) || IS_ERASED(ftl->bdata[b])) {
+      continue;
+    }
+    for (uint32_t po = 0; po < ftl->pgs_per_blk; ++po) {
+      uint32_t pn = ftl->start_pn + b * ftl->pgs_per_blk + po;
+      int status = ndmCheckPage(pn, ftl->main_buf, ftl->spare_buf, static_cast<NDM>(ftl->ndm));
+      if (status == NDM_PAGE_ERASED) {
+        break;
+      }
+      if (status != NDM_PAGE_VALID) {
+        continue;
+      }
+      // Only volume pages have bc == UINT32_MAX (map/meta pages carry a block count).
+      if (GET_SA_BC(ftl->spare_buf) != UINT32_MAX) {
+        continue;
+      }
+      uint32_t vpn = GET_SA_VPN(ftl->spare_buf);
+      if (vpn >= ftl->num_vpages) {
+        continue;
+      }
+      // Check mpns[] directly rather than FtlnMapGetPpn(): a trimmed VPN in an intact map page
+      // also resolves to ppn == UINT32_MAX, whereas we only want missing map pages.
+      uint32_t mpn = vpn / ftl->mappings_per_mpg;
+      if (mpn < ftl->num_map_pgs - 1 && ftl->mpns[mpn] == UINT32_MAX) {
+        return true;
+      }
     }
   }
   return false;
@@ -134,7 +167,8 @@ std::string FtlnDiagnoseIssues(FTLN ftl) {
       },
       {
           &LostMapBlock,
-          "Unmapped map pages. An in-use map block may have been deleted. https://fxbug.dev/42169699\n",
+          "Unmapped map pages with orphaned volume pages on flash (a map block may have been "
+          "lost, or writes/format were not fully flushed/erased). https://fxbug.dev/42169699\n",
       },
       {
           &OutOfSpareBlocks,

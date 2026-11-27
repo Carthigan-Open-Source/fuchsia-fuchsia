@@ -17,6 +17,7 @@
 
 #include "src/devices/block/drivers/ftl/tests/ftl-shell.h"
 #include "src/devices/block/drivers/ftl/tests/ndm-ram-driver.h"
+#include "src/storage/lib/ftl/ftln/diagnose.h"
 #include "src/storage/lib/ftl/ftln/ftlnp.h"
 #include "src/storage/lib/ftl/ftln/ndm-driver.h"
 #include "src/storage/lib/ftl/ftln/volume.h"
@@ -342,6 +343,33 @@ TEST(FtlTest, MapPageEccFailure) {
   uint32_t phys_page1_new = kInvalidPage;
   ASSERT_EQ(0, FtlnMapGetPpn(ftl, kMappingsPerMpn, &phys_page1_new));
   ASSERT_EQ(phys_page1_new, kInvalidPage);
+  EXPECT_NE(ftl::FtlnDiagnoseIssues(ftl).find("Unmapped map pages"), std::string::npos);
+}
+
+TEST(FtlTest, UnwrittenMiddleMapPageIsNotLostMapBlock) {
+  FtlShell ftl_shell;
+  auto driver_owned = std::make_unique<NdmRamDriver>(kDefaultOptions, kBoringTestOptions);
+  ASSERT_EQ(nullptr, driver_owned->Init());
+  ASSERT_TRUE(ftl_shell.InitWithDriver(std::move(driver_owned)));
+  ftl::Volume* volume = ftl_shell.volume();
+
+  uint8_t buf[kPageSize] = {};
+  memcpy(buf, "abc123", 6);
+
+  constexpr uint32_t kMappingsPerMpn = kPageSize / 4;
+
+  // Write to MPN 0 and MPN 2, leaving MPN 1 completely unwritten.
+  ASSERT_EQ(ZX_OK, volume->Write(0, 1, buf));
+  ASSERT_EQ(ZX_OK, volume->Write(2 * kMappingsPerMpn, 1, buf));
+  ASSERT_EQ(ZX_OK, volume->Flush());
+
+  ASSERT_EQ(nullptr, volume->ReAttach());
+  FTLN ftl = reinterpret_cast<FTLN>(
+      reinterpret_cast<ftl::VolumeImpl*>(volume)->GetInternalVolumeForTest());
+  ASSERT_NE(ftl->mpns[0], kInvalidPage);
+  ASSERT_EQ(ftl->mpns[1], kInvalidPage);
+  ASSERT_NE(ftl->mpns[2], kInvalidPage);
+  EXPECT_EQ(ftl::FtlnDiagnoseIssues(ftl), "");
 }
 
 // An uncorrectable ECC error on the first page of a volume block must not cause the block to be
