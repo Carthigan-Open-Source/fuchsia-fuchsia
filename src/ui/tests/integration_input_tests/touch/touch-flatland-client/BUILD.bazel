@@ -1,0 +1,77 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "touch-flatland-client-binary",
+    testonly = True,
+    srcs = ["touch-flatland-client.cc"],
+    # Uses angled workspace-root includes (#include <src/...>).
+    # @bazel2gn:skip
+    copts = ["-I."],
+    gn_output_name = "touch-flatland-client",
+    # Uses Fuchsia-only Zircon/FIDL headers and Fuchsia-only scenic/component deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        # TODO(https://fxbug.dev/355738783): Fix after scenic helper support new C++ binding.
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp_hlcpp_conversion",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fidl/cpp:hlcpp_conversion",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/ui/flatland-frame-scheduling:simple_present",
+        "//src/ui/testing/util:fidl_cpp_helpers",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "touch-flatland-client-binary_packaged",
+    testonly = True,
+    binary = ":touch-flatland-client-binary",
+    binary_name = "touch-flatland-client",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "touch-flatland-client",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/touch-flatland-client.cml",
+)
+
+fx_component(
+    name = "component",
+    testonly = True,
+    compiled_manifest = ":component_manifest",
+    visibility = ["//src/ui/tests/integration_input_tests/touch:__pkg__"],
+    deps = [":touch-flatland-client-binary_packaged"],
+)
+
+fx_package(
+    name = "touch-flatland-client",
+    testonly = True,
+    components = [":component"],
+)
