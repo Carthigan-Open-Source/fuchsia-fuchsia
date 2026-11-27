@@ -38,26 +38,19 @@ pub trait MajorCompactable<K: 'static, V: 'static> {
 
 type Layers<K, V> = Vec<LockedLayer<K, V>>;
 
-/// Picks an appropriate set of layers to flush from the tree and writes them to writer.  After
-/// successfully writing a new layer, it returns the layers that should be kept and the old layers
-/// that should be purged.  `yielder` will be used to periodically yield.
-pub async fn flush<'a, K: MergeableKey, V: Value>(
-    tree: &'a LSMTree<K, V>,
-    writer: impl WriteBytes + Send,
-    yielder: Option<impl Yielder>,
+/// Picks which immutable layers to merge in a flush (all of them if `full_compaction`).  The layers
+/// to merge are left in `layers` and the older layers to keep unmodified are returned.  If none are
+/// kept, it's a major compaction.
+pub fn split_layers_for_flush<K, V>(
+    layers: &mut Layers<K, V>,
     full_compaction: bool,
-) -> Result<(Layers<K, V>, Layers<K, V>), Error>
-where
-    LSMTree<K, V>: MajorCompactable<K, V>,
-{
-    let mut layer_set = tree.immutable_layer_set();
+) -> Layers<K, V> {
     let mut total_size = 0;
     let mut layer_count = 0;
     let mut split_index = if full_compaction {
-        layer_set.layers.len()
+        layers.len()
     } else {
-        layer_set
-            .layers
+        layers
             .iter()
             .position(|layer| {
                 match layer.handle() {
@@ -75,7 +68,7 @@ where
                 }
                 false
             })
-            .unwrap_or(layer_set.layers.len())
+            .unwrap_or(layers.len())
     };
 
     // If there's only one immutable layer to merge with and it's big, don't merge with it.
@@ -83,12 +76,28 @@ where
     // with the existing layers.
     if layer_count == 1
         && total_size > MINOR_COMPACTION_MERGE_THRESHOLD
-        && layer_set.layers[split_index - 1].handle().is_some()
+        && layers[split_index - 1].handle().is_some()
     {
         split_index -= 1;
     }
 
-    let layers_to_keep = layer_set.layers.split_off(split_index);
+    layers.split_off(split_index)
+}
+
+/// Picks an appropriate set of layers to flush from the tree and writes them to writer.  After
+/// successfully writing a new layer, it returns the layers that should be kept and the old layers
+/// that should be purged.  `yielder` will be used to periodically yield.
+pub async fn flush<'a, K: MergeableKey, V: Value>(
+    tree: &'a LSMTree<K, V>,
+    writer: impl WriteBytes + Send,
+    yielder: Option<impl Yielder>,
+    full_compaction: bool,
+) -> Result<(Layers<K, V>, Layers<K, V>), Error>
+where
+    LSMTree<K, V>: MajorCompactable<K, V>,
+{
+    let mut layer_set = tree.immutable_layer_set();
+    let layers_to_keep = split_layers_for_flush(&mut layer_set.layers, full_compaction);
 
     {
         let start_time = std::time::Instant::now();

@@ -71,8 +71,8 @@
 //!
 //! We make use of an optimisation in the case where an entire volume is deleted. In such cases,
 //! rather than individually deallocate all disk regions associated with that volume, we make
-//! note of the deletion and perform special merge operation on the next LSMTree compaction that
-//! filters out allocations for the deleted volume.
+//! note of the deletion and perform special merge operation on the next LSMTree compaction (which
+//! is forced to be a major compaction) that filters out allocations for the deleted volume.
 //!
 //! This is designed to make dropping of volumes significantly cheaper, but it does add some
 //! additional complexity if implementing an allocator that implements data structures to track
@@ -91,12 +91,14 @@ pub mod strategy;
 
 use crate::drop_event::DropEvent;
 use crate::errors::FxfsError;
-use crate::filesystem::{ApplyContext, ApplyMode, FxFilesystem, JournalingObject, SyncOptions};
+use crate::filesystem::{
+    ApplyContext, ApplyMode, FlushReason, ForceMajor, FxFilesystem, JournalingObject, SyncOptions,
+};
 use crate::log::*;
 use crate::lsm_tree::skip_list_layer::SkipListLayer;
 use crate::lsm_tree::types::{
-    Coalesce, CoalescingIterator, FuzzyHash, Item, ItemRef, Layer, LayerIterator, LayerKey,
-    MergeType, OrdLowerBound, OrdUpperBound, SortByU64, Value,
+    BoxedLayerIterator, Coalesce, CoalescingIterator, FuzzyHash, Item, ItemRef, Layer,
+    LayerIterator, LayerKey, MergeType, OrdLowerBound, OrdUpperBound, SortByU64, Value,
 };
 use crate::lsm_tree::{LSMTree, Query, compact_with_iterator, layer_from_handle, open_layers};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle};
@@ -106,7 +108,7 @@ use crate::object_store::transaction::{
     WriteGuard, lock_keys,
 };
 use crate::object_store::{
-    DataObjectHandle, DirectWriter, Extent, HandleOptions, ObjectStore, ReservedId,
+    DataObjectHandle, DirectWriter, Extent, HandleOptions, ObjectStore, ReservedId, tree,
 };
 use crate::range::RangeExt;
 use crate::round::round_div;
@@ -431,8 +433,9 @@ pub struct AllocatorInfoV32 {
     pub layers: Vec<u64>,
     /// Maps from owner_object_id to bytes allocated.
     pub allocated_bytes: BTreeMap<u64, u64>,
-    /// Set of owner_object_id that we should ignore if found in layer files.  For now, this should
-    /// always be empty on-disk because we always do full compactions.
+    /// Set of owner_object_id to ignore if found in layer files.  This is always empty on-disk:
+    /// `Flusher::finish` clears it, which is safe because a non-empty set forces a major
+    /// compaction that drops the records.
     pub marked_for_deletion: HashSet<u64>,
     /// The limit for the number of allocates bytes per `owner_object_id` whereas the value. If
     /// there is no limit present here for an `owner_object_id` assume it is max u64.
@@ -1977,8 +1980,8 @@ impl Allocator {
     /// TODO(b/316827348): Consider removing the use of mark_for_deletion in AllocatorInfo and
     /// just compacting?
     ///
-    /// After an allocator.flush() (i.e. a major compaction), we know that there is no data left
-    /// in the layer files for this owner_object_id and we are able to clear `marked_for_deletion`.
+    /// After a major compaction of the allocator, no data remains in the layer files for this
+    /// `owner_object_id`, so `marked_for_deletion` can be cleared.
     pub fn mark_for_deletion(&self, transaction: &mut Transaction<'_>, owner_object_id: u64) {
         // Note that because the actual time of deletion (the next major compaction) is undefined,
         // |owner_object_id| should not be reused after this call.
@@ -2114,18 +2117,42 @@ impl Allocator {
     }
 
     pub async fn flush(&self) -> Result<Version, Error> {
+        self.flush_with_reason(FlushReason::Journal(ForceMajor::False)).await
+    }
+
+    /// Flushes the allocator's mutable layer to disk, performing a minor or major compaction
+    /// depending on `reason`, layer sizes, `marked_for_deletion` and struct versions.
+    pub async fn flush_with_reason(&self, reason: FlushReason) -> Result<Version, Error> {
         let filesystem = self.filesystem.upgrade().unwrap();
+        let mut flusher = Flusher::new(self, &filesystem).await;
         let object_manager = filesystem.object_manager();
         let earliest_version = self.tree.get_earliest_version();
-        if !object_manager.needs_flush(self.object_id()) && earliest_version == LATEST_VERSION {
+        let needs_flush = object_manager.needs_flush(self.object_id());
+
+        let skip_flush = match reason {
+            FlushReason::Journal(ForceMajor::False) => {
+                !needs_flush && earliest_version == LATEST_VERSION
+            }
+            FlushReason::Journal(ForceMajor::True) => {
+                !needs_flush
+                    && self.tree.immutable_layer_count() <= 1
+                    && earliest_version == LATEST_VERSION
+            }
+            FlushReason::UpgradeVersion => earliest_version == LATEST_VERSION,
+            FlushReason::EncryptedMutations => {
+                debug_assert!(false, "Allocator does not have encrypted mutations");
+                true
+            }
+        };
+        if skip_flush {
             // Early exit, but still return the earliest version used by a struct in the tree
             return Ok(earliest_version);
         }
 
-        let fs = self.filesystem.upgrade().unwrap();
-        let mut flusher = Flusher::new(self, &fs).await;
         let (new_layer_file, info) = flusher.start().await?;
-        flusher.finish(new_layer_file, info).await
+        let full_compaction =
+            reason == FlushReason::Journal(ForceMajor::True) || earliest_version != LATEST_VERSION;
+        flusher.finish(new_layer_file, info, full_compaction).await
     }
 }
 
@@ -2291,8 +2318,8 @@ impl JournalingObject for Allocator {
         }
     }
 
-    async fn flush(&self, _reason: crate::filesystem::FlushReason) -> Result<Version, Error> {
-        self.flush().await
+    async fn flush(&self, reason: FlushReason) -> Result<Version, Error> {
+        self.flush_with_reason(reason).await
     }
 }
 
@@ -2372,15 +2399,34 @@ impl<'a> Flusher<'a> {
         self,
         layer_object_handle: DataObjectHandle<ObjectStore>,
         mut info: AllocatorInfo,
+        full_compaction: bool,
     ) -> Result<Version, Error> {
         let txn_options = Self::txn_options();
 
-        let layer_set = self.allocator.tree.immutable_layer_set();
+        // Records for owners marked for deletion are only filtered out by a major compaction, so
+        // force one whenever there are any.
+        let full_compaction = full_compaction || !info.marked_for_deletion.is_empty();
+
+        let mut layer_set = self.allocator.tree.immutable_layer_set();
+        let layers_to_keep = tree::split_layers_for_flush(&mut layer_set.layers, full_compaction);
+        let is_major_compaction = layers_to_keep.is_empty();
         {
             let start_time = std::time::Instant::now();
             let merged_layer_count = layer_set.layers.len();
             let mut merger = layer_set.merger();
-            let iter = self.allocator.filter(merger.query(Query::FullScan).await?, true).await?;
+            let iter = merger.query(Query::FullScan).await?;
+            let iter: BoxedLayerIterator<'_, _, _> = if is_major_compaction {
+                Box::new(
+                    filter_marked_for_deletion(
+                        filter_tombstones(iter).await?,
+                        info.marked_for_deletion.clone(),
+                    )
+                    .await?,
+                )
+            } else {
+                // Tombstones must be kept since they might mask records in the kept layers.
+                Box::new(iter)
+            };
             let iter = CoalescingIterator::new(iter).await?;
             // The allocator never consults bloom filters, so omit them.
             let bytes_written = compact_with_iterator(
@@ -2424,9 +2470,11 @@ impl<'a> Flusher<'a> {
         )
         .await?;
 
-        // Move all the existing layers to the graveyard.
-        for object_id in &info.layers {
-            root_store.add_to_graveyard(&mut transaction, *object_id);
+        // Move the layers being compacted to the graveyard.
+        for layer in &layer_set.layers {
+            if let Some(handle) = layer.handle() {
+                root_store.add_to_graveyard(&mut transaction, handle.object_id());
+            }
         }
 
         // Write out updated info.
@@ -2438,6 +2486,7 @@ impl<'a> Flusher<'a> {
         let marked_for_deletion = std::mem::take(&mut info.marked_for_deletion);
 
         info.layers = vec![layer_object_handle.object_id()];
+        info.layers.extend(layers_to_keep.iter().filter_map(|l| l.handle().map(|h| h.object_id())));
 
         info.serialize_with_version(&mut serialized_info)?;
 
@@ -2445,18 +2494,35 @@ impl<'a> Flusher<'a> {
         buf.copy_from_slice(&serialized_info);
         object_handle.txn_write(&mut transaction, 0u64, buf.as_ref()).await?;
 
-        reservation_update = ReservationUpdate::new(layer_object_handle.get_size());
+        let new_layer_size = layer_object_handle.get_size();
+        let kept_layers_size: u64 =
+            layers_to_keep.iter().map(|l| l.handle().map_or(0, |h| h.get_size())).sum();
+        let total_layer_size = new_layer_size + kept_layers_size;
+        reservation_update = ReservationUpdate::new(total_layer_size);
+        let new_borrowed = if is_major_compaction {
+            0
+        } else {
+            let old_merged_size =
+                layer_set.layers.iter().map(|l| l.handle().map_or(0, |h| h.get_size())).sum();
+            self.fs.object_manager().tree_borrowed_for_flush(
+                self.allocator.object_id(),
+                old_merged_size,
+                new_layer_size,
+                total_layer_size,
+            )
+        };
 
         // It's important that EndFlush is in the same transaction that we write AllocatorInfo,
         // because we use EndFlush to make the required adjustments to allocated_bytes.
         transaction.add_with_object(
             self.allocator.object_id(),
-            Mutation::EndFlush(0),
+            Mutation::EndFlush(new_borrowed),
             AssocObj::Borrowed(&reservation_update),
         );
         root_store.remove_from_graveyard(&mut transaction, layer_object_handle.object_id());
 
-        let layers = vec![layer_from_handle(layer_object_handle, None).await?];
+        let mut layers = vec![layer_from_handle(layer_object_handle, None).await?];
+        layers.extend(layers_to_keep.iter().map(|l| (*l).clone()));
         transaction
             .commit_with_callback(|_| {
                 self.allocator.tree.set_layers(layers);
@@ -2492,11 +2558,13 @@ impl<'a> Flusher<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
+    use crate::filesystem::{
+        FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions,
+    };
     use crate::fsck::fsck;
     use crate::lsm_tree::skip_list_layer::SkipListLayer;
     use crate::lsm_tree::types::{
-        CoalescingIterator, FuzzyHash as _, Item, ItemRef, LayerIterator, LayerKey as _,
+        CoalescingIterator, FuzzyHash as _, Item, ItemRef, Layer, LayerIterator, LayerKey as _,
     };
     use crate::lsm_tree::{
         BloomFilterOptions, LSMTree, Query, compact_with_iterator, layers_from_handles,
@@ -2507,8 +2575,9 @@ mod tests {
     use crate::object_store::extent::MIN_BLOCK_SIZE;
     use crate::object_store::journal::CompactionYielder;
     use crate::object_store::transaction::{
-        Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, lock_keys,
+        Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, Transaction, lock_keys,
     };
+    use crate::object_store::tree::MINOR_COMPACTION_MERGE_THRESHOLD;
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
         Directory, FxfsError, HandleOptions, LockKey, NewChildStoreOptions, ObjectStore,
@@ -2525,6 +2594,7 @@ mod tests {
     use fuchsia_sync::Mutex;
     use futures::poll;
     use std::cmp::{max, min};
+    use std::collections::BTreeSet;
     use std::ops::{Bound, Range};
     use std::pin::pin;
     use std::sync::Arc;
@@ -4255,6 +4325,242 @@ mod tests {
                 .expect("reuse allocate failed");
             assert_eq!(reused, deallocated_range);
         }
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_minor_and_major_compaction() {
+        const STORE_OBJECT_ID: u64 = 99;
+        const DELETED_OWNER_ID: u64 = 100;
+
+        // Checks that, in the persisted layers, `STORE_OBJECT_ID` owns exactly `store_ranges` and
+        // `DELETED_OWNER_ID` owns exactly `deleted_ranges`.  The mutable layer is excluded because
+        // the filesystem may immediately reuse freed ranges for its own metadata (e.g. the new
+        // layer file), which would mask stale allocations resurrected from older layers.
+        async fn check(
+            allocator: &Allocator,
+            store_ranges: &[Range<u64>],
+            deleted_ranges: &[Range<u64>],
+            bs: u64,
+        ) {
+            let expected_bytes = |ranges: &[Range<u64>]| {
+                if ranges.is_empty() { None } else { Some(ranges.len() as u64 * bs) }
+            };
+            let owner_bytes = allocator.get_owner_allocated_bytes();
+            assert_eq!(owner_bytes.get(&STORE_OBJECT_ID).copied(), expected_bytes(store_ranges));
+            assert_eq!(owner_bytes.get(&DELETED_OWNER_ID).copied(), expected_bytes(deleted_ranges));
+
+            let layer_set = allocator.tree().immutable_layer_set();
+            let mut merger = layer_set.merger();
+            let mut iter = allocator
+                .filter(merger.query(Query::FullScan).await.expect("seek failed"), true)
+                .await
+                .expect("filter failed");
+            let mut store_blocks = BTreeSet::new();
+            let mut deleted_blocks = BTreeSet::new();
+            while let Some(ItemRef { key, value, .. }) = iter.get() {
+                let AllocatorValue::Abs { owner_object_id, .. } = value else { unreachable!() };
+                let blocks = key.device_range.0.clone().step_by(bs as usize);
+                match *owner_object_id {
+                    STORE_OBJECT_ID => store_blocks.extend(blocks),
+                    DELETED_OWNER_ID => deleted_blocks.extend(blocks),
+                    _ => {}
+                }
+                iter.advance().await.expect("advance failed");
+            }
+            assert_eq!(store_blocks, store_ranges.iter().map(|r| r.start).collect());
+            assert_eq!(deleted_blocks, deleted_ranges.iter().map(|r| r.start).collect());
+        }
+
+        async fn has_tombstones(layer: &Arc<dyn Layer<AllocatorKey, AllocatorValue>>) -> bool {
+            let mut iter = layer.seek(Bound::Unbounded).await.expect("seek failed");
+            while let Some(item) = iter.get() {
+                if *item.value == AllocatorValue::None {
+                    return true;
+                }
+                iter.advance().await.expect("advance failed");
+            }
+            false
+        }
+
+        async fn remount(fs: OpenFxFilesystem) -> OpenFxFilesystem {
+            fs.close().await.expect("close failed");
+            let device = fs.take_device().await;
+            device.reopen(false);
+            let fs = FxFilesystemBuilder::new().open(device).await.expect("open failed");
+            fs.journal().stop_compactions().await;
+            fs
+        }
+
+        async fn new_txn<'a>(fs: &'a OpenFxFilesystem, options: Options<'a>) -> Transaction<'a> {
+            fs.root_store()
+                .new_transaction(lock_keys![], options)
+                .await
+                .expect("new_transaction failed")
+        }
+
+        // Allocates alternating 1-block ranges for `STORE_OBJECT_ID` and `other_owner_id` (so that
+        // records can't be coalesced) and performs major compactions until the base layer is big
+        // enough that a minor compaction will keep it (see `tree::split_layers_for_flush`).
+        async fn grow_base_layer(
+            fs: &OpenFxFilesystem,
+            other_owner_id: u64,
+            store_ranges: &mut Vec<Range<u64>>,
+            other_ranges: &mut Vec<Range<u64>>,
+        ) {
+            let allocator = fs.allocator();
+            let bs = fs.block_size().get();
+            while allocator
+                .tree()
+                .immutable_layer_set()
+                .layers
+                .last()
+                .map_or(0, |l| l.handle().map_or(0, |h| h.get_size()))
+                <= MINOR_COMPACTION_MERGE_THRESHOLD
+            {
+                let mut transaction =
+                    new_txn(fs, Options { skip_journal_checks: true, ..Default::default() }).await;
+                for _ in 0..500 {
+                    store_ranges.push(
+                        allocator
+                            .allocate(&mut transaction, STORE_OBJECT_ID, bs)
+                            .await
+                            .expect("allocate failed"),
+                    );
+                    other_ranges.push(
+                        allocator
+                            .allocate(&mut transaction, other_owner_id, bs)
+                            .await
+                            .expect("allocate failed"),
+                    );
+                }
+                transaction.commit().await.expect("commit failed");
+                allocator
+                    .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+                    .await
+                    .expect("flush failed");
+                assert_eq!(allocator.tree().immutable_layer_set().layers.len(), 1);
+            }
+        }
+
+        let device = DeviceHolder::new(FakeDevice::new(131072, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        fs.journal().stop_compactions().await;
+        let allocator = fs.allocator();
+        let bs = fs.block_size().get();
+        let txn_options = Options { skip_journal_checks: true, ..Default::default() };
+
+        let mut store_ranges = Vec::new();
+        let mut deleted_ranges = Vec::new();
+        grow_base_layer(&fs, DELETED_OWNER_ID, &mut store_ranges, &mut deleted_ranges).await;
+
+        // Free a `STORE_OBJECT_ID` block and sync so that it can be reused below.
+        let reallocated_range = store_ranges.pop().unwrap();
+        let mut transaction = new_txn(&fs, txn_options).await;
+        allocator
+            .deallocate(&mut transaction, STORE_OBJECT_ID, reallocated_range.clone())
+            .await
+            .expect("deallocate failed");
+        transaction.commit().await.expect("commit failed");
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        // Free another `STORE_OBJECT_ID` block (leaving a tombstone over a base-layer record) and
+        // reallocate the first one to `DELETED_OWNER_ID` (a record over a base-layer record).
+        let mut transaction = new_txn(&fs, txn_options).await;
+        let deallocated_range = store_ranges.pop().unwrap();
+        allocator
+            .deallocate(&mut transaction, STORE_OBJECT_ID, deallocated_range)
+            .await
+            .expect("deallocate failed");
+        allocator
+            .mark_allocated(&mut transaction, DELETED_OWNER_ID, reallocated_range.clone())
+            .expect("mark_allocated failed");
+        deleted_ranges.push(reallocated_range);
+        transaction.commit().await.expect("commit failed");
+
+        // This flush should be a minor compaction which keeps the base layer.
+        allocator.flush().await.expect("minor flush failed");
+        let layer_set = allocator.tree().immutable_layer_set();
+        assert_eq!(layer_set.layers.len(), 2);
+        assert!(has_tombstones(&layer_set.layers[0]).await);
+        assert!(!has_tombstones(&layer_set.layers[1]).await);
+        drop(layer_set);
+        check(&allocator, &store_ranges, &deleted_ranges, bs).await;
+
+        let fs = remount(fs).await;
+        let allocator = fs.allocator();
+        assert_eq!(allocator.tree().immutable_layer_set().layers.len(), 2);
+        check(&allocator, &store_ranges, &deleted_ranges, bs).await;
+
+        // Deleting `DELETED_OWNER_ID` forces a major compaction which drops all of its records.
+        let mut transaction = new_txn(&fs, txn_options).await;
+        allocator.mark_for_deletion(&mut transaction, DELETED_OWNER_ID);
+        transaction.commit().await.expect("commit failed");
+        allocator.flush().await.expect("major flush failed");
+        {
+            let layer_set = allocator.tree().immutable_layer_set();
+            assert_eq!(layer_set.layers.len(), 1);
+            assert!(!has_tombstones(&layer_set.layers[0]).await);
+        }
+        assert!(allocator.info().marked_for_deletion.is_empty());
+        check(&allocator, &store_ranges, &[], bs).await;
+
+        let fs = remount(fs).await;
+        let allocator = fs.allocator();
+        assert_eq!(allocator.tree().immutable_layer_set().layers.len(), 1);
+        check(&allocator, &store_ranges, &[], bs).await;
+
+        // Journal flushes should keep performing minor compactions until borrowed metadata space
+        // exceeds half of the allocator's headroom (see
+        // `ObjectManager::should_force_major_compaction`), at which point a major compaction is
+        // forced.
+        const OTHER_OWNER_ID: u64 = 101;
+        let mut other_ranges = Vec::new();
+        grow_base_layer(&fs, OTHER_OWNER_ID, &mut store_ranges, &mut other_ranges).await;
+        let borrowed_txn_options = Options {
+            skip_journal_checks: true,
+            reservation: ReservationOptions::Borrowed,
+            ..Default::default()
+        };
+        let mut minor_compactions = 0;
+        loop {
+            let mut transaction = new_txn(&fs, borrowed_txn_options).await;
+            for deallocated_range in store_ranges.drain(..100) {
+                allocator
+                    .deallocate(&mut transaction, STORE_OBJECT_ID, deallocated_range)
+                    .await
+                    .expect("deallocate failed");
+            }
+            transaction.commit().await.expect("commit failed");
+
+            let (borrowed, _) = fs.object_manager().tree_borrowed(allocator.object_id()).unwrap();
+            let total_size: u64 = allocator
+                .tree()
+                .immutable_layer_set()
+                .layers
+                .iter()
+                .map(|l| l.handle().map_or(0, |h| h.get_size()))
+                .sum();
+            let store_headroom = total_size * 3 / 8;
+            fs.object_manager()
+                .flush(FlushReason::Journal(ForceMajor::False))
+                .await
+                .expect("flush failed");
+            let layer_set = allocator.tree().immutable_layer_set();
+            if borrowed > store_headroom / 2 {
+                assert_eq!(layer_set.layers.len(), 1);
+                assert!(!has_tombstones(&layer_set.layers[0]).await);
+                break;
+            }
+            minor_compactions += 1;
+            assert!(layer_set.layers.len() > 1);
+            assert!(has_tombstones(&layer_set.layers[0]).await);
+        }
+        assert!(minor_compactions > 1);
+        check(&allocator, &store_ranges, &[], bs).await;
 
         fs.close().await.expect("close failed");
     }

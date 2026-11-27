@@ -460,6 +460,8 @@ impl Inner {
     // can be merged by a major compaction.
     fn can_compact(&self, object_id: u64) -> bool {
         self.journal_checkpoints.contains_key(&object_id)
+            || (object_id == self.allocator_object_id
+                && self.allocator.as_ref().is_some_and(|a| a.tree().immutable_layer_count() > 1))
             || self
                 .stores
                 .get(&object_id)
@@ -1647,7 +1649,7 @@ mod tests {
             }
 
             let reclaim_size = if rng.random_bool(0.5) { 16384 } else { 32768 };
-            let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
+            let device = DeviceHolder::new(FakeDevice::new(65536, 4096));
             let mut fs = FxFilesystemBuilder::new()
                 .journal_options(JournalOptions { reclaim_size, ..Default::default() })
                 .format(device)
@@ -1678,11 +1680,17 @@ mod tests {
                     let store_id = store.store_object_id();
                     let root_dir_id = store.root_directory_object_id();
 
-                    // Pre-populate `vol_0` (encrypted) and `vol_2` (unencrypted) with > 512 KiB
-                    // (`tree::MINOR_COMPACTION_MERGE_THRESHOLD`) of base-layer metadata so minor
-                    // compactions keep their base layer instead of collapsing into full
-                    // compactions.
-                    let base_count = if i == 0 || i == 2 { 1400 } else { 0 };
+                    // Pre-populate `vol_0` (encrypted) with > 512 KiB
+                    // (`tree::MINOR_COMPACTION_MERGE_THRESHOLD`) of base-layer metadata (`vol_2` and
+                    // `vol_3` get > 512 KiB from `filler` below) so minor compactions keep their base
+                    // layer instead of collapsing into full compactions.
+                    let base_count = if i == 0 {
+                        1400
+                    } else if i == 2 {
+                        100
+                    } else {
+                        0
+                    };
                     for batch in 0..(base_count / 50) {
                         let mut txn = store
                             .new_transaction(
@@ -1722,34 +1730,64 @@ mod tests {
                         churn_gen: vec![0; base_count],
                     });
                 }
-                fs.journal().force_compact().await.expect("force_compact failed");
-                fs.journal().force_compact().await.expect("force_compact failed");
 
-                // Write 64 KiB chunks to `filler` in `vol_3` until remaining free space is tight
-                // (<= 1.25 MiB). Any failure to major-compact dead base-layer records or any
-                // reservation leak will exhaust this headroom and cause funded operations below to
-                // panic with `NoSpace`.
-                let store_3 = fs.object_manager().store(vols[3].store_id).unwrap();
-                let root_dir_3 = Directory::open(&store_3, store_3.root_directory_object_id())
-                    .await
-                    .expect("open root_dir_3 failed");
-                let filler = {
-                    let mut txn = store_3
+                // Pre-populate `filler` files in `vol_2` and `vol_3` with alternating 1-block
+                // extents so the allocator's base layer exceeds `MINOR_COMPACTION_MERGE_THRESHOLD`
+                // and minor compactions keep the allocator's base layer, then write 64 KiB chunks
+                // to `vol_3`'s `filler` until remaining free space is tight (<= 1.25 MiB). Any
+                // failure to major-compact dead base-layer records or any reservation leak will
+                // exhaust this headroom and cause funded operations below to panic with `NoSpace`.
+                let mut filler_files = Vec::new();
+                for &vol_idx in &[2usize, 3usize] {
+                    let store = fs.object_manager().store(vols[vol_idx].store_id).unwrap();
+                    let root_dir = Directory::open(&store, store.root_directory_object_id())
+                        .await
+                        .expect("open root_dir failed");
+                    let mut txn = store
                         .new_transaction(
-                            lock_keys![LockKey::object(vols[3].store_id, root_dir_3.object_id())],
+                            lock_keys![LockKey::object(
+                                vols[vol_idx].store_id,
+                                root_dir.object_id()
+                            )],
                             Options::default(),
                         )
                         .await
                         .expect("new_transaction failed");
-                    let file = root_dir_3
+                    let file = root_dir
                         .create_child_file(&mut txn, "filler")
                         .await
                         .expect("create filler failed");
                     txn.commit().await.expect("commit filler failed");
-                    file
-                };
+                    filler_files.push(file);
+                }
+                fs.journal().pause_compactions().await;
+                for batch in 0..300u64 {
+                    let mut txn = fs
+                        .root_store()
+                        .new_transaction(
+                            lock_keys![
+                                LockKey::object(vols[2].store_id, filler_files[0].object_id()),
+                                LockKey::object(vols[3].store_id, filler_files[1].object_id()),
+                            ],
+                            Options { skip_journal_checks: true, ..Default::default() },
+                        )
+                        .await
+                        .expect("new_transaction failed");
+                    for i in 0..100u64 {
+                        let off = (batch * 100 + i) * 4096;
+                        for file in &filler_files {
+                            file.preallocate_range(&mut txn, &mut (off..off + 4096))
+                                .await
+                                .expect("preallocate_range failed");
+                        }
+                    }
+                    txn.commit().await.expect("commit preallocate failed");
+                }
+                fs.journal().force_compact().await.expect("force_compact failed");
+                fs.journal().resume_compactions();
+                let filler = &filler_files[1];
                 let chunk = filler.allocate_buffer(65536).await;
-                let mut offset = 0;
+                let mut offset = 300 * 100 * 4096;
                 while fs
                     .allocator()
                     .get_disk_bytes()
@@ -1763,14 +1801,32 @@ mod tests {
                     offset += 65536;
                 }
                 fs.journal().force_compact().await.expect("force_compact failed");
+                fs.journal().force_compact().await.expect("force_compact failed");
+                fs.object_manager()
+                    .flush(FlushReason::Journal(ForceMajor::True))
+                    .await
+                    .expect("initial full flush failed");
+                assert!(
+                    fs.allocator()
+                        .tree()
+                        .immutable_layer_set()
+                        .layers
+                        .last()
+                        .map_or(0, |l| l.handle().map_or(0, |h| h.get_size()))
+                        > crate::object_store::tree::MINOR_COMPACTION_MERGE_THRESHOLD
+                );
+                assert_eq!(fs.allocator().tree().immutable_layer_count(), 1);
                 fs.sync(SyncOptions { flush_device: true, ..Default::default() })
                     .await
                     .expect("sync failed");
             }
 
+            let mut saw_allocator_minor_compaction = false;
+            let mut truncated = false;
             let mut next_id = 0u64;
             for _step in 0..steps_per_episode {
                 if stress_secs > 0 && start_time.elapsed().as_secs() >= stress_secs {
+                    truncated = true;
                     break;
                 }
                 next_id += 1;
@@ -2182,6 +2238,7 @@ mod tests {
                         }
                     }
                 }
+                saw_allocator_minor_compaction |= fs.allocator().tree().immutable_layer_count() > 1;
             }
 
             // End-of-episode full compaction & invariant verification.
@@ -2195,12 +2252,18 @@ mod tests {
                     }
                 }
             }
+            // A timed run can cut its last episode short before any allocator minor compaction.
+            assert!(
+                truncated || saw_allocator_minor_compaction,
+                "Allocator minor compactions were not exercised"
+            );
+            fs.journal().force_compact().await.expect("force_compact failed");
+            fs.journal().force_compact().await.expect("force_compact failed");
             fs.object_manager()
                 .flush(FlushReason::Journal(ForceMajor::True))
                 .await
                 .expect("full flush failed");
-            fs.journal().force_compact().await.expect("force_compact failed");
-            fs.journal().force_compact().await.expect("force_compact failed");
+            assert_eq!(fs.allocator().tree().immutable_layer_count(), 1);
             let mut layers_before = Vec::with_capacity(vols.len());
             for vol in &vols {
                 let store = fs.object_manager().store(vol.store_id).unwrap();
