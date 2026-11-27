@@ -25,8 +25,6 @@ exports_files(
         "BUILD.bazel",
         "BUILD.gn",
         "README.md",
-        "meta/my_driver_cpp.bind",
-        "meta/my_driver_cpp.cml",
         "meta/my_driver_cpp.dml",
         "meta/my_driver_cpp_info.json",
         "my_driver_cpp.cc",
