@@ -99,6 +99,7 @@ idk_cc_source_library(
         "//src/power/testing/thermal-test-control:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
         "//src/tests/fidl/dynsuite:__subpackages__",
+        "//src/ui/testing/util:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [

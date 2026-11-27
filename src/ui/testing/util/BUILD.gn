@@ -13,99 +13,6 @@ group("util") {
   ]
 }
 
-source_set("test_view") {
-  testonly = true
-  sources = [
-    "test_view.cc",
-    "test_view.h",
-  ]
-  deps = [
-    "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
-    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
-    "//sdk/lib/sys/component/cpp/testing:cpp",
-    "//sdk/lib/syslog/cpp",
-    "//sdk/lib/ui/scenic/cpp",
-    "//src/lib/fsl",
-
-    # TODO(https://fxbug.dev/355738783): remove after all test changed to new c++ bindings
-    "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
-    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
-  ]
-}
-
-source_set("web_view_client") {
-  testonly = true
-  sources = [
-    "web_view_client.cc",
-    "web_view_client.h",
-  ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
-    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
-    "//sdk/fidl/fuchsia.web:fuchsia.web_hlcpp",
-    "//sdk/lib/async",
-    "//sdk/lib/fidl/cpp",
-    "//sdk/lib/fit",
-    "//sdk/lib/sys/component/cpp/testing:cpp",
-    "//zircon/system/ulib/zx",
-  ]
-  deps = [
-    "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_hlcpp",
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
-    "//sdk/fidl/fuchsia.fonts:fuchsia.fonts_hlcpp",
-    "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_hlcpp",
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
-    "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_hlcpp",
-    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
-    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
-    "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_hlcpp",
-    "//sdk/fidl/fuchsia.process:fuchsia.process_hlcpp",
-    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_hlcpp",
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
-    "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_hlcpp",
-    "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_hlcpp",
-    "//sdk/lib/stdcompat",
-    "//sdk/lib/syslog/cpp",
-  ]
-}
-
-source_set("portable_ui_test") {
-  testonly = true
-  sources = [
-    "portable_ui_test.cc",
-    "portable_ui_test.h",
-  ]
-
-  public_deps = [
-    ":fidl_cpp_helpers",
-    ":loop_fixture",
-    ":screenshot_helper",
-    "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
-    "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_cpp",
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
-    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
-    "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_cpp",
-    "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
-    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
-    "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
-    "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
-    "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
-    "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/sys/component/cpp/testing:cpp",
-    "//src/lib/testing/loop_fixture",
-    "//src/ui/a11y/testing/fidl:test.accessibility_cpp",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -204,6 +111,107 @@ if (is_fuchsia) {
     public_deps = [
       "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
       "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("test_view") {
+    testonly = true
+    sources = [ "test_view.cc" ]
+    public = [ "test_view.h" ]
+    deps = [
+      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+    visibility = [
+      ":*",
+      "//src/ui/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+      "//sdk/lib/sys/component/cpp/testing:cpp",
+      "//sdk/lib/syslog/cpp",
+      "//sdk/lib/ui/scenic/cpp",
+      "//src/lib/fsl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("web_view_client") {
+    testonly = true
+    sources = [ "web_view_client.cc" ]
+    public = [ "web_view_client.h" ]
+    deps = [
+      "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_hlcpp",
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
+      "//sdk/fidl/fuchsia.fonts:fuchsia.fonts_hlcpp",
+      "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
+      "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_hlcpp",
+      "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+      "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
+      "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_hlcpp",
+      "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
+      "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
+      "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_hlcpp",
+      "//sdk/fidl/fuchsia.process:fuchsia.process_hlcpp",
+      "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_hlcpp",
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+      "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_hlcpp",
+      "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_hlcpp",
+      "//sdk/lib/stdcompat",
+      "//sdk/lib/syslog/cpp",
+    ]
+    visibility = [
+      ":*",
+      "//src/ui/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+      "//sdk/fidl/fuchsia.web:fuchsia.web_hlcpp",
+      "//sdk/lib/async",
+      "//sdk/lib/fidl/cpp",
+      "//sdk/lib/fit",
+      "//sdk/lib/sys/component/cpp/testing:cpp",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("portable_ui_test") {
+    testonly = true
+    sources = [ "portable_ui_test.cc" ]
+    public = [ "portable_ui_test.h" ]
+    visibility = [
+      ":*",
+      "//src/ui/*",
+    ]
+    public_deps = [
+      ":fidl_cpp_helpers",
+      ":loop_fixture",
+      ":screenshot_helper",
+      "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+      "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_cpp",
+      "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+      "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+      "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_cpp",
+      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+      "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+      "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
+      "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+      "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/lib/sys/component/cpp/testing:cpp",
+      "//src/lib/testing/loop_fixture",
+      "//src/ui/a11y/testing/fidl:test.accessibility_cpp",
       "//zircon/system/ulib/zx",
     ]
   }
