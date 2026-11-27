@@ -510,15 +510,10 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             };
             if let ExtentValue::Some { mode, .. } = value {
                 if let ExtentMode::OverwritePartial(bits) = mode {
-                    let starting_index = (overlap.start - extent_key.start) / self.block_size();
-                    for initialized in bits
-                        .iter()
-                        .skip(starting_index as usize)
-                        .take((overlap.length().unwrap() / self.block_size()) as usize)
-                    {
-                        if initialized {
-                            return Ok(false);
-                        }
+                    let start = ((overlap.start - extent_key.start) / self.block_size()) as usize;
+                    let count = (overlap.length().unwrap() / self.block_size()) as usize;
+                    if bits.any_in_range(start..start + count) {
+                        return Ok(false);
                     }
                 } else {
                     return Ok(false);
@@ -2278,6 +2273,7 @@ impl<'a, S: LocalHandleOwner> WriteBytes for DirectWriter<'a, S> {
 
 #[cfg(test)]
 mod tests {
+    use crate::bitmap::Bitmap;
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
     use crate::fsck::{
@@ -2304,7 +2300,6 @@ mod tests {
     use crate::range::RangeExt;
     use crate::round::{round_down, round_up};
     use assert_matches::assert_matches;
-    use bit_vec::BitVec;
     use fidl_fuchsia_io as fio;
     use fsverity_merkle::{FsVerityDescriptor, FsVerityDescriptorRaw};
     use fuchsia_async as fasync;
@@ -5225,7 +5220,7 @@ mod tests {
         let file_size = block_size * 10;
         object.truncate(file_size).await.unwrap();
 
-        let mut expected_bitmap = BitVec::from_elem(10, false);
+        let mut expected_bitmap = Bitmap::from_elem(10, false);
 
         object.allocate(0..10 * block_size).await.unwrap();
         assert_eq!(
@@ -6912,7 +6907,7 @@ mod tests {
         object.allocate(0..partial_size).await.expect("allocate failed");
         assert_eq!(object.get_size(), partial_size);
         let expected_modes =
-            vec![(0..block_size, ExtentMode::OverwritePartial(BitVec::from_elem(1, false)))];
+            vec![(0..block_size, ExtentMode::OverwritePartial(Bitmap::from_elem(1, false)))];
         assert_eq!(get_modes(&object, 0..block_size).await, expected_modes);
 
         // Pollute the raw on-disk block backing offset 0 to simulate stale freed data.
@@ -6995,7 +6990,7 @@ mod tests {
             .expect("multi_overwrite failed");
         transaction.commit().await.expect("commit failed");
 
-        let mut expected_bitmap = BitVec::from_elem(2, false);
+        let mut expected_bitmap = Bitmap::from_elem(2, false);
         expected_bitmap.set(0, true);
         let expected_modes =
             vec![(0..2 * block_size, ExtentMode::OverwritePartial(expected_bitmap))];
@@ -7087,7 +7082,7 @@ mod tests {
         let grown_size = 3 * block_size;
         object.truncate(shrunk_size).await.expect("truncate shrink failed");
         assert_eq!(object.get_size(), shrunk_size);
-        let mut expected_bitmap = BitVec::from_elem(2, false);
+        let mut expected_bitmap = Bitmap::from_elem(2, false);
         expected_bitmap.set(1, true);
         let expected_modes =
             vec![(0..2 * block_size, ExtentMode::OverwritePartial(expected_bitmap))];

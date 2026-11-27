@@ -9,7 +9,7 @@ use super::{
     AttributeId, AttributeKeyV32, BytesAndNodes, CasefoldString, ChildValue, DirTypeV59,
     EncryptedCasefoldChild, EncryptedChild, EncryptionKeyV59, EncryptionKeysV59,
     ExtendedAttributeValueV32, ExtentValueV38, FsverityMetadataV50, Item, ObjectAttributesV49,
-    ObjectKeyDataV63, ObjectKeyV63, ObjectKindV62, ObjectValueV62, ProjectId, ProjectPropertyV32,
+    ObjectKeyDataV63, ObjectKeyV63, ObjectKindV62, ObjectValueV65, ProjectId, ProjectPropertyV32,
 };
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
 use fprint::TypeFingerprint;
@@ -129,6 +129,31 @@ impl From<EncryptionKeysV56> for EncryptionKeysV59 {
 }
 
 #[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(ObjectValueV65)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum ObjectValueV62 {
+    None,
+    Some,
+    Object { kind: ObjectKindV62, attributes: ObjectAttributesV49 },
+    Keys(EncryptionKeysV59),
+    Attribute { size: u64, has_overwrite_extents: bool },
+    Extent(ExtentValueV38),
+    Child(ChildValue),
+    Trim,
+    BytesAndNodes(BytesAndNodes),
+    ExtendedAttribute(ExtendedAttributeValueV32),
+    VerifiedAttribute { size: u64, fsverity_metadata: FsverityMetadataV50 },
+}
+
+pub type ObjectItemV63 = Item<ObjectKeyV63, ObjectValueV62>;
+
+impl From<ObjectItemV63> for super::ObjectItemV65 {
+    fn from(item: ObjectItemV63) -> Self {
+        Self { key: item.key, value: item.value.into() }
+    }
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[migrate_to_version(ObjectValueV62)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub enum ObjectValueV59 {
@@ -180,7 +205,7 @@ impl From<ObjectItemV56> for ObjectItemV59 {
 
 pub type ObjectItemV62 = Item<ObjectKeyV54, ObjectValueV62>;
 
-impl From<ObjectItemV62> for super::ObjectItemV63 {
+impl From<ObjectItemV62> for ObjectItemV63 {
     fn from(item: ObjectItemV62) -> Self {
         Self { key: item.key.into(), value: item.value }
     }

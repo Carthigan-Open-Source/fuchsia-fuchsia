@@ -12,7 +12,7 @@ use crate::object_store::allocator::{AllocatorItem, Hold, Reservation};
 use crate::object_store::object_manager::{ObjectManager, reserved_space_from_journal_usage};
 use crate::object_store::object_record::{
     BytesAndNodes, FxfsKey, FxfsKeyV49, ObjectItem, ObjectItemV56, ObjectItemV59, ObjectItemV62,
-    ObjectItemV63, ObjectKey, ObjectKeyData, ObjectValue, ProjectProperty,
+    ObjectItemV63, ObjectItemV65, ObjectKey, ObjectKeyData, ObjectValue, ProjectProperty,
 };
 use crate::object_store::{AttributeId, AttributeKey, ProjectId};
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
@@ -237,14 +237,14 @@ pub trait TransactionSink: Send + Sync + 'static {
 /// transaction, these are stored as a set which allows some mutations to be deduplicated and found
 /// (and we require custom comparison functions below).  For example, we need to be able to find
 /// object size changes.
-pub type Mutation = MutationV63;
+pub type Mutation = MutationV65;
 
 #[derive(
     Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, TypeFingerprint, Versioned,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum MutationV63 {
-    ObjectStore(ObjectStoreMutationV63),
+pub enum MutationV65 {
+    ObjectStore(ObjectStoreMutationV65),
     EncryptedObjectStore(#[serde(with = "crate::zerocopy_serialization")] Box<[u8]>),
     Allocator(AllocatorMutationV32),
 
@@ -268,6 +268,21 @@ pub enum MutationV63 {
     /// when it is removed.
     #[serde(skip)]
     #[cfg_attr(fuzz, arbitrary(skip))]
+    UpdateBorrowed(u64),
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(MutationV65)]
+pub enum MutationV63 {
+    ObjectStore(ObjectStoreMutationV63),
+    EncryptedObjectStore(#[serde(with = "crate::zerocopy_serialization")] Box<[u8]>),
+    Allocator(AllocatorMutationV32),
+    BeginFlush,
+    EndFlush(u64),
+    DeleteVolume,
+    UpdateMutationsKey(UpdateMutationsKey),
+    CreateInternalDir(u64),
+    #[serde(skip)]
     UpdateBorrowed(u64),
 }
 
@@ -401,10 +416,18 @@ impl Mutation {
 // We have custom comparison functions for mutations that just use the key, rather than the key and
 // value that would be used by default so that we can deduplicate and find mutations (see
 // get_object_mutation below).
-pub type ObjectStoreMutation = ObjectStoreMutationV63;
+pub type ObjectStoreMutation = ObjectStoreMutationV65;
 
 #[derive(Clone, Debug, Serialize, Deserialize, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct ObjectStoreMutationV65 {
+    pub item: ObjectItemV65,
+    pub op: Operation,
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(ObjectStoreMutationV65)]
+#[migrate_nodefault]
 pub struct ObjectStoreMutationV63 {
     pub item: ObjectItemV63,
     pub op: Operation,
@@ -445,25 +468,25 @@ pub enum OperationV32 {
     Merge,
 }
 
-impl Ord for ObjectStoreMutationV63 {
+impl Ord for ObjectStoreMutationV65 {
     fn cmp(&self, other: &Self) -> Ordering {
         self.item.key.cmp(&other.item.key)
     }
 }
 
-impl PartialOrd for ObjectStoreMutationV63 {
+impl PartialOrd for ObjectStoreMutationV65 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for ObjectStoreMutationV63 {
+impl PartialEq for ObjectStoreMutationV65 {
     fn eq(&self, other: &Self) -> bool {
         self.item.key.eq(&other.item.key)
     }
 }
 
-impl Eq for ObjectStoreMutationV63 {}
+impl Eq for ObjectStoreMutationV65 {}
 
 impl Ord for AllocatorItem {
     fn cmp(&self, other: &Self) -> Ordering {

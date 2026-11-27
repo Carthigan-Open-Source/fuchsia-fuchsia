@@ -43,6 +43,7 @@ rustc_proc_macro(
 rustc_library(
     name = "lib",
     srcs = [
+        "src/bitmap.rs",
         "src/blob_metadata.rs",
         "src/checksum.rs",
         "src/debug_assert_not_too_long.rs",
@@ -184,6 +185,7 @@ rustc_library(
 rustc_library(
     name = "migration",
     srcs = [
+        "src/bitmap.rs",
         "src/blob_metadata.rs",
         "src/checksum.rs",
         "src/debug_assert_not_too_long.rs",

@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 
 mod legacy;
+#[cfg(test)]
+pub use legacy::ObjectKeyDataV54;
 pub use legacy::{
-    EncryptionKeyV56, EncryptionKeysV56, ObjectItemV56, ObjectItemV59, ObjectItemV62, ObjectKeyV54,
-    ObjectKindV59, ObjectValueV56, ObjectValueV59,
+    EncryptionKeyV56, EncryptionKeysV56, ObjectItemV56, ObjectItemV59, ObjectItemV62,
+    ObjectItemV63, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
 };
 
 // TODO(https://fxbug.dev/42178223): need validation after deserialization.
@@ -17,7 +19,7 @@ use crate::lsm_tree::types::{
 };
 use crate::object_store::ProjectId;
 use crate::object_store::extent::{Extent, ExtentPartitionIterator};
-use crate::object_store::extent_record::{ExtentMode, ExtentValue, ExtentValueV38};
+use crate::object_store::extent_record::{ExtentMode, ExtentValue, ExtentValueV38, ExtentValueV65};
 use crate::serialized_types::Versioned;
 use anyhow::{Error, ensure};
 use fprint::TypeFingerprint;
@@ -539,7 +541,7 @@ impl Coalesce<ObjectValue> for ObjectKey {
                 )))
             }
             // Only `Raw` and `Overwrite` extents have fixed-size values; `Cow` and
-            // `OverwritePartial` carry per-block metadata (`Checksums` / `BitVec`) that could
+            // `OverwritePartial` carry per-block metadata (`Checksums` / `Bitmap`) that could
             // exceed the single-block serialized record limit if coalesced.
             (
                 ObjectValue::Extent(ExtentValue::Some {
@@ -1147,14 +1149,14 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV62;
+pub type ObjectValue = ObjectValueV65;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV62 {
+pub enum ObjectValueV65 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1169,7 +1171,7 @@ pub enum ObjectValueV62 {
     /// An attribute associated with a file object. |size| is the size of the attribute in bytes.
     Attribute { size: u64, has_overwrite_extents: bool },
     /// An extent associated with an object.
-    Extent(ExtentValueV38),
+    Extent(ExtentValueV65),
     /// A child of an object.
     Child(ChildValue),
     /// Graveyard entries can contain these entries which will cause a file that has extents beyond
@@ -1327,9 +1329,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV63;
+pub type ObjectItem = ObjectItemV65;
 
-pub type ObjectItemV63 = Item<ObjectKeyV63, ObjectValueV62>;
+pub type ObjectItemV65 = Item<ObjectKeyV63, ObjectValueV65>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {

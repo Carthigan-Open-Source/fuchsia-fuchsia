@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::bitmap::Bitmap;
 use crate::checksum::{Checksum, Checksums};
 use crate::errors::FxfsError;
 use crate::log::*;
@@ -29,7 +30,6 @@ use crate::object_store::{
 use crate::range::RangeExt;
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use assert_matches::assert_matches;
-use bit_vec::BitVec;
 use futures::future::try_join_all;
 use futures::stream::{FuturesOrdered, FuturesUnordered, unfold};
 use futures::{Stream, TryStreamExt, try_join};
@@ -62,18 +62,12 @@ pub const MAX_INLINE_XATTR_SIZE: usize = 256;
 pub const MAX_XATTR_VALUE_SIZE: usize = 64000;
 
 /// Zeroes blocks in 'buffer' based on `bitmap`, one bit per block from start of buffer.
-fn apply_bitmap_zeroing(
-    block_size: BlockSize,
-    bitmap: &bit_vec::BitVec,
-    mut buffer: MutableBufferRef<'_>,
-) {
+fn apply_bitmap_zeroing(block_size: BlockSize, bitmap: &Bitmap, mut buffer: MutableBufferRef<'_>) {
     let mut buf = buffer.as_mut_ptr_slice();
+    let bs = block_size.get() as usize;
     debug_assert_eq!(bitmap.len() as u64 * block_size, buf.len() as u64);
-    for (i, block) in bitmap.iter().enumerate() {
-        if !block {
-            let start = (i as u64 * block_size) as usize;
-            buf.subslice_mut(start..start + block_size.get() as usize).fill(0);
-        }
+    for range in bitmap.unset_ranges() {
+        buf.subslice_mut(range.start * bs..range.end * bs).fill(0);
     }
 }
 
@@ -150,19 +144,19 @@ enum OverwriteBitmaps {
     None,
     Some {
         /// The block bitmap of a partial overwrite extent in the tree.
-        extent_bitmap: BitVec,
+        extent_bitmap: Bitmap,
         /// A bitmap of the blocks written to by the current overwrite.
-        write_bitmap: BitVec,
-        /// BitVec doesn't have a slice equivalent, so for a particular section of the write we
-        /// keep track of an offset in the bitmaps to operate on.
+        write_bitmap: Bitmap,
+        /// For a particular section of the write we keep track of an offset in the bitmaps to
+        /// operate on.
         bitmap_offset: usize,
     },
 }
 
 impl OverwriteBitmaps {
-    fn new(extent_bitmap: BitVec) -> Self {
+    fn new(extent_bitmap: Bitmap) -> Self {
         OverwriteBitmaps::Some {
-            write_bitmap: BitVec::from_elem(extent_bitmap.len(), false),
+            write_bitmap: Bitmap::from_elem(extent_bitmap.len(), false),
             extent_bitmap,
             bitmap_offset: 0,
         }
@@ -197,7 +191,7 @@ impl OverwriteBitmaps {
         }
     }
 
-    fn take_bitmaps(self) -> Option<(BitVec, BitVec)> {
+    fn take_bitmaps(self) -> Option<(Bitmap, Bitmap)> {
         match self {
             OverwriteBitmaps::None => None,
             OverwriteBitmaps::Some { extent_bitmap, write_bitmap, .. } => {
@@ -1341,10 +1335,9 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             buf = remaining;
             let maybe_bitmap = match mode {
                 ExtentMode::OverwritePartial(bitmap) => {
-                    let mut read_bitmap =
-                        bitmap.clone().split_off((bitmap_offset / block_size) as usize);
-                    read_bitmap.truncate(((to_read.len() as u64) / block_size) as usize);
-                    Some(read_bitmap)
+                    let start = (bitmap_offset / block_size) as usize;
+                    let count = ((to_read.len() as u64) / block_size) as usize;
+                    Some(bitmap.slice(start..start + count))
                 }
                 _ => None,
             };
@@ -2458,6 +2451,7 @@ pub struct NeedsTrim(pub bool);
 #[cfg(test)]
 mod tests {
     use super::{ChecksumRangeChunk, OverwriteBitmaps};
+    use crate::bitmap::Bitmap;
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
     use crate::lsm_tree::types::Item;
@@ -2471,7 +2465,6 @@ mod tests {
         HandleOptions, LockKey, ObjectKey, ObjectStore, ObjectValue, SetExtendedAttributeMode,
         StoreObjectHandle,
     };
-    use bit_vec::BitVec;
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
     use futures::{TryStreamExt, join};
@@ -3369,7 +3362,17 @@ mod tests {
             }],
         );
 
-        let mut bitmaps = OverwriteBitmaps::new(BitVec::from_bytes(&[0b11110000]));
+        let bitmap = |bits: &str| -> Bitmap {
+            bits.bytes()
+                .map(|b| match b {
+                    b'1' => true,
+                    b'0' => false,
+                    _ => panic!("invalid bit character"),
+                })
+                .collect()
+        };
+
+        let mut bitmaps = OverwriteBitmaps::new(bitmap("11110000"));
         assert_eq!(
             ChecksumRangeChunk::group_first_write_ranges(
                 &mut bitmaps,
@@ -3382,12 +3385,9 @@ mod tests {
                 is_first_write: false,
             }],
         );
-        assert_eq!(
-            bitmaps.take_bitmaps(),
-            Some((BitVec::from_bytes(&[0b11110000]), BitVec::from_bytes(&[0b11100000])))
-        );
+        assert_eq!(bitmaps.take_bitmaps(), Some((bitmap("11110000"), bitmap("11100000"))));
 
-        let mut bitmaps = OverwriteBitmaps::new(BitVec::from_bytes(&[0b11110000]));
+        let mut bitmaps = OverwriteBitmaps::new(bitmap("11110000"));
         bitmaps.set_offset(2);
         assert_eq!(
             ChecksumRangeChunk::group_first_write_ranges(
@@ -3408,12 +3408,9 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(
-            bitmaps.take_bitmaps(),
-            Some((BitVec::from_bytes(&[0b11110000]), BitVec::from_bytes(&[0b00111000])))
-        );
+        assert_eq!(bitmaps.take_bitmaps(), Some((bitmap("11110000"), bitmap("00111000"))));
 
-        let mut bitmaps = OverwriteBitmaps::new(BitVec::from_bytes(&[0b11110000]));
+        let mut bitmaps = OverwriteBitmaps::new(bitmap("11110000"));
         bitmaps.set_offset(4);
         assert_eq!(
             ChecksumRangeChunk::group_first_write_ranges(
@@ -3427,12 +3424,9 @@ mod tests {
                 is_first_write: true,
             }],
         );
-        assert_eq!(
-            bitmaps.take_bitmaps(),
-            Some((BitVec::from_bytes(&[0b11110000]), BitVec::from_bytes(&[0b00001110])))
-        );
+        assert_eq!(bitmaps.take_bitmaps(), Some((bitmap("11110000"), bitmap("00001110"))));
 
-        let mut bitmaps = OverwriteBitmaps::new(BitVec::from_bytes(&[0b01010101]));
+        let mut bitmaps = OverwriteBitmaps::new(bitmap("01010101"));
         assert_eq!(
             ChecksumRangeChunk::group_first_write_ranges(
                 &mut bitmaps,
@@ -3482,10 +3476,7 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(
-            bitmaps.take_bitmaps(),
-            Some((BitVec::from_bytes(&[0b01010101]), BitVec::from_bytes(&[0b11111111])))
-        );
+        assert_eq!(bitmaps.take_bitmaps(), Some((bitmap("01010101"), bitmap("11111111"))));
     }
 
     #[fuchsia::test]

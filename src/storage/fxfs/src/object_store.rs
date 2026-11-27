@@ -54,8 +54,8 @@ use crate::object_store::journal::{JournalCheckpoint, JournalCheckpointV32, Jour
 use crate::object_store::key_manager::KeyManager;
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, LockKeys, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, ObjectMutationIterator, ObjectStoreMutation, Operation, Options,
-    ReservationOptions, Transaction, WriteGuard, lock_keys,
+    MutationV62, MutationV63, MutationV65, ObjectMutationIterator, ObjectStoreMutation, Operation,
+    Options, ReservationOptions, Transaction, WriteGuard, lock_keys,
 };
 use crate::serialized_types::{
     AES_JOURNAL_ENCRYPTION_VERSION, DEFAULT_MAX_SERIALIZED_RECORD_SIZE, Version, Versioned,
@@ -3736,7 +3736,7 @@ impl JournalingObject for ObjectStore {
 
 /// The plaintext serialization of the mutations for a transaction that are encrypted then wrapped
 /// in `Mutation::EncryptedObjectStore`.
-pub type EncryptedTransaction = EncryptedTransactionV63;
+pub type EncryptedTransaction = EncryptedTransactionV65;
 
 static_assertions::const_assert!(EncryptedTransaction::MAX_CHUNK_SIZE % 16 == 0);
 impl EncryptedTransaction {
@@ -3786,24 +3786,49 @@ impl EncryptedTransaction {
 // wrapped in Mutation and the version associated with it will come from some parent type above
 // Mutation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct EncryptedTransactionV65(pub Vec<MutationV65>);
+
+impl TypeFingerprint for EncryptedTransactionV65 {
+    fn fingerprint() -> String {
+        format!(
+            "struct{{MAX_CHUNK_SIZE: {}, {}}}",
+            // The MAX_CHUNK_SIZE is an important part of the format.
+            Self::MAX_CHUNK_SIZE,
+            Vec::<MutationV65>::fingerprint()
+        )
+    }
+}
+
+impl Versioned for EncryptedTransactionV65 {
+    // This can serialize much larger sizes. They will be broken up before being wrapped in
+    // EncryptedObjectStore.
+    fn max_serialized_size() -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncryptedTransactionV63(pub Vec<MutationV63>);
 
 impl TypeFingerprint for EncryptedTransactionV63 {
     fn fingerprint() -> String {
         format!(
             "struct{{MAX_CHUNK_SIZE: {}, {}}}",
-            // The MAX_CHUNK_SIZE is an important part of the format.
-            Self::MAX_CHUNK_SIZE,
+            EncryptedTransaction::MAX_CHUNK_SIZE,
             Vec::<MutationV63>::fingerprint()
         )
     }
 }
 
 impl Versioned for EncryptedTransactionV63 {
-    // This can serialize much larger sizes. They will be broken up before being wrapped in
-    // EncryptedObjectStore.
     fn max_serialized_size() -> Option<u64> {
         None
+    }
+}
+
+impl From<EncryptedTransactionV63> for EncryptedTransactionV65 {
+    fn from(old: EncryptedTransactionV63) -> Self {
+        Self(old.0.into_iter().map(Into::into).collect())
     }
 }
 

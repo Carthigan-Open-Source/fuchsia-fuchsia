@@ -5178,20 +5178,11 @@ mod tests {
         .unwrap()
         .expect("allocate failed");
 
-        // Each extent tracks which blocks have been written using a bitmap of 14 32-bit words.
-        // A word with its top bit set takes the most space to serialize. Write the last block
-        // covered by each word so every bitmap is as large as possible. Most blocks stay
-        // unwritten, so the extents remain OverwritePartial.
+        // Each extent tracks which blocks have been written using a fixed-size 56-byte bitmap
+        // (448 bits) serialized as raw bytes plus `unused_bits`. Write the first block of each
+        // extent (128 pages, one full flush batch) and sync. Most blocks stay unwritten, so one
+        // transaction rewrites all 128 bitmaps and adds 128 checksum records.
         let stream = file.describe().await.unwrap().stream.unwrap();
-        for w in 0..(max_extent_blocks / 32) {
-            let offsets = (0..pages_per_batch)
-                .map(|i| FULL_WIDTH_VARINT_OFFSET + i * extent_bytes + (w * 32 + 31) * page_size);
-            write_stream_at_offsets(&stream, offsets, &[0xee]).await;
-            file.sync().await.unwrap().expect("sync failed");
-        }
-
-        // Write the first block of each extent (128 pages, one full flush batch) and sync. One
-        // transaction then rewrites all 128 large bitmaps and adds 128 checksum records.
         let first_block_offsets =
             (0..pages_per_batch).map(|i| FULL_WIDTH_VARINT_OFFSET + i * extent_bytes);
         write_stream_at_offsets(&stream, first_block_offsets, &[0xdd]).await;
@@ -5213,8 +5204,8 @@ mod tests {
         // top.
         let device_offset_widening = pages_per_batch * 3 * U64_WIDENING_FROM_U32;
         assert!(
-            txn_journal_usage > 16_000,
-            "Expected the OverwritePartial flush to use over 16 KB of journal, got \
+            txn_journal_usage > 14_000,
+            "Expected the OverwritePartial flush to use over 14 KB of journal, got \
              {txn_journal_usage}",
         );
         assert!(

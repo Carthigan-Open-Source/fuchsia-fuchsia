@@ -10,8 +10,8 @@ use crate::golden_common::{
     BLOB_LIST_PATH, DEFAULT_VOLUME, DELETED_FILE_PATH, EXPECTED_FILE_CONTENT,
     FSCRYPT_NON_INLINE_SYMLINK_PATH, IMAGE_BLOCK_SIZE, LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX,
     MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH, NON_INLINE_SYMLINK_TARGET,
-    REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, UNENCRYPTED_VOLUME, VERITY_FILE_PATH,
-    WRAPPING_KEY_ID, latest_image_filename,
+    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, UNENCRYPTED_VOLUME,
+    VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
 };
 use anyhow::{Context, Error, ensure};
 use blob_pager_and_verifier::BlobPagerAndVerifier;
@@ -55,6 +55,7 @@ const FSCRYPT_VERSION_START: Version = Version { major: 51, minor: 0 };
 const BLOB_IN_GOLDEN_START: Version = Version { major: 52, minor: 0 };
 const SECOND_VOLUME_VERSION: Version = Version { major: 38, minor: 0 };
 const NON_INLINE_SYMLINK_VERSION: Version = Version { major: 62, minor: 0 };
+const OVERWRITE_PARTIAL_RAW_BYTES_VERSION: Version = Version { major: 65, minor: 0 };
 
 /// Decompresses a zstd compressed local image into a RAM backed FakeDevice.
 fn load_device(path: &Path) -> Result<FakeDevice, Error> {
@@ -249,6 +250,23 @@ async fn check_data_volume(
             imm_attrs.content_size == Some(NON_INLINE_SYMLINK_TARGET.len() as u64),
             "Unexpected content_size for non_inline_symlink"
         );
+    }
+
+    if version >= OVERWRITE_PARTIAL_RAW_BYTES_VERSION {
+        let data = read_file(&dir, OVERWRITE_PARTIAL_FILE_PATH).await?;
+        let block_size = 4096usize;
+        let len = data.len();
+        ensure!(len == block_size * 10, "Unexpected length for overwrite_partial file: {len}");
+        ensure!(data[..block_size].iter().all(|&b| b == 0xaa), "Expected 0xaa in block 0");
+        ensure!(
+            data[block_size..block_size * 8].iter().all(|&b| b == 0),
+            "Expected zeroes in blocks 1..8"
+        );
+        ensure!(
+            data[block_size * 8..block_size * 9].iter().all(|&b| b == 0xbb),
+            "Expected 0xbb in block 8"
+        );
+        ensure!(data[block_size * 9..].iter().all(|&b| b == 0), "Expected zeroes in block 9");
     }
 
     if check_fscrypt {

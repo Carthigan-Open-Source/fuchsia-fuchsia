@@ -68,6 +68,7 @@ fxfs_test_deps = [
 ]
 
 fxfs_sources = [
+  "src/bitmap.rs",
   "src/blob_metadata.rs",
   "src/checksum.rs",
   "src/debug_assert_not_too_long.rs",
@@ -417,6 +418,7 @@ rustc_macro("fxfs_macros") {
 
 rustc_library("lib") {
   sources = [
+    "src/bitmap.rs",
     "src/blob_metadata.rs",
     "src/checksum.rs",
     "src/debug_assert_not_too_long.rs",
@@ -552,6 +554,7 @@ rustc_library("lib") {
 
 rustc_library("migration") {
   sources = [
+    "src/bitmap.rs",
     "src/blob_metadata.rs",
     "src/checksum.rs",
     "src/debug_assert_not_too_long.rs",

@@ -6,16 +6,17 @@ use crate::golden_common::{
     BLOB_LIST_PATH, DEFAULT_VOLUME, DELETED_FILE_PATH, EXPECTED_FILE_CONTENT,
     FSCRYPT_NON_INLINE_SYMLINK_PATH, IMAGE_BLOCK_SIZE, LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX,
     MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH, NON_INLINE_SYMLINK_TARGET,
-    REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, UNENCRYPTED_VOLUME, VERITY_FILE_PATH,
-    WRAPPING_KEY_ID, latest_image_filename,
+    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, UNENCRYPTED_VOLUME,
+    VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
 };
 use crate::ops;
 use anyhow::{Context, Error, bail};
 use chrono::Local;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{FxFilesystem, OpenFxFilesystem, SyncOptions};
+use fxfs::object_handle::ObjectHandle as _;
 use fxfs::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
-use fxfs::object_store::{ObjectKey, ObjectStore, ObjectValue, ProjectId};
+use fxfs::object_store::{AttributeId, ObjectKey, ObjectStore, ObjectValue, ProjectId};
 use fxfs_crypto::Crypt;
 use fxfs_insecure_crypto::new_insecure_crypt;
 use fxfs_make_blob_image::{CompressionAlgorithm, FxBlobBuilder};
@@ -83,6 +84,38 @@ async fn activity_in_volume(fs: &OpenFxFilesystem, vol: &Arc<ObjectStore>) -> Re
     ops::put(fs, vol, &Path::new(VERITY_FILE_PATH), EXPECTED_FILE_CONTENT.to_vec()).await?;
     ops::enable_verity(vol, &Path::new(VERITY_FILE_PATH)).await?;
     ops::symlink(fs, vol, &Path::new(NON_INLINE_SYMLINK_PATH), NON_INLINE_SYMLINK_TARGET).await?;
+
+    // Exercise OverwritePartial extents with a non-byte-aligned 10-block bitmap where blocks 0 and
+    // 8 are written and the remaining blocks stay logically zero.
+    {
+        let overwrite_path = Path::new(OVERWRITE_PARTIAL_FILE_PATH);
+        let dir = ops::walk_dir(vol, overwrite_path.parent().unwrap()).await?;
+        let filename = overwrite_path.file_name().unwrap().to_str().unwrap();
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(vol.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await?;
+        let handle = dir.create_child_file(&mut transaction, filename).await?;
+        transaction.commit().await?;
+        let block_size = vol.block_size().get();
+        handle.allocate(0..block_size * 10).await?;
+        let mut buf = handle.allocate_buffer((block_size * 2) as usize).await;
+        buf.subslice_mut(..block_size as usize).fill(0xaa);
+        buf.subslice_mut(block_size as usize..).fill(0xbb);
+        let mut transaction = handle.new_transaction().await?;
+        handle
+            .multi_overwrite(
+                &mut transaction,
+                AttributeId::DATA,
+                &[0..block_size, block_size * 8..block_size * 9],
+                buf.as_mut(),
+            )
+            .await?;
+        transaction.commit().await?;
+    }
 
     fs.journal().force_compact().await?;
 
