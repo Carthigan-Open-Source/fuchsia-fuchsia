@@ -2,83 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
-import("//build/fidl/fidl.gni")
 import("//build/rust/fidl_rust_next.gni")
-import("//build/rust/rustc_library.gni")
-import("//build/rust/rustc_test.gni")
-
-bazel_test_suite("bazel_tests") {
-  target_tests = [ "//src/lib/fidl/rust_next/fidl_next_protocol:fidl_next_protocol_test_package" ]
-  host_tests = [
-    "//src/lib/fidl/rust_next/fidl_next_protocol:fidl_next_protocol_host_test",
-  ]
-}
-
-if (is_host) {
-  # LINT.IfChange
-  rustc_library("fidl_next_protocol_loom") {
-    edition = "2024"
-    name = "fidl_next_protocol"
-    sources = [
-      "src/endpoints/client.rs",
-      "src/endpoints/connection.rs",
-      "src/endpoints/lockers.rs",
-      "src/endpoints/mod.rs",
-      "src/endpoints/server.rs",
-      "src/error.rs",
-      "src/flexibility.rs",
-      "src/flexible.rs",
-      "src/framework_error.rs",
-      "src/lib.rs",
-      "src/message.rs",
-      "src/mpsc.rs",
-      "src/service.rs",
-      "src/strict.rs",
-      "src/testing.rs",
-      "src/transport.rs",
-      "src/wire/empty.rs",
-      "src/wire/epitaph.rs",
-      "src/wire/flexible.rs",
-      "src/wire/message_header.rs",
-      "src/wire/mod.rs",
-      "src/wire/strict.rs",
-    ]
-    deps = [
-      "//src/lib/fidl/rust_constants",
-      "//src/lib/fidl/rust_next/fidl_next_codec",
-      "//third_party/rust_crates:pin-project",
-      "//third_party/rust_crates:thiserror",
-      "//third_party/rust_crates:zerocopy",
-    ]
-    features = []
-
-    configs += [ "//build/config:optimize_moderate" ]
-    deps += [ "//sdk/lib/fuchsia-loom:loom" ]
-
-    testonly = true
-  }
-
-  rustc_test("fidl_next_protocol_loom_tests") {
-    edition = "2024"
-    source_root = "tests/loom.rs"
-    sources = [ "tests/loom.rs" ]
-    deps = [
-      ":fidl_next_protocol_loom",
-      "//sdk/lib/fuchsia-loom:loom",
-      "//src/lib/fidl/rust_next/fidl_next_codec",
-      "//third_party/rust_crates:futures",
-    ]
-  }
-
-  # LINT.ThenChange(BUILD.bazel)
-}
 
 group("tests") {
   testonly = true
   deps = [
-    ":bazel_tests",
     ":fidl_next_protocol_internal_test($host_toolchain)",
     ":fidl_next_protocol_loom_tests($host_toolchain)",
     ":fidl_next_protocol_test_package",
@@ -110,32 +38,38 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+SRCS = [
+  "src/endpoints/client.rs",
+  "src/endpoints/connection.rs",
+  "src/endpoints/lockers.rs",
+  "src/endpoints/mod.rs",
+  "src/endpoints/server.rs",
+  "src/error.rs",
+  "src/flexibility.rs",
+  "src/flexible.rs",
+  "src/framework_error.rs",
+  "src/lib.rs",
+  "src/message.rs",
+  "src/mpsc.rs",
+  "src/service.rs",
+  "src/strict.rs",
+  "src/testing.rs",
+  "src/transport.rs",
+  "src/wire/empty.rs",
+  "src/wire/epitaph.rs",
+  "src/wire/flexible.rs",
+  "src/wire/message_header.rs",
+  "src/wire/mod.rs",
+  "src/wire/strict.rs",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "SRCS" ])
+
 rustc_library("fidl_next_protocol_internal") {
   sources = []
-  sources += [
-    "src/endpoints/client.rs",
-    "src/endpoints/connection.rs",
-    "src/endpoints/lockers.rs",
-    "src/endpoints/mod.rs",
-    "src/endpoints/server.rs",
-    "src/error.rs",
-    "src/flexibility.rs",
-    "src/flexible.rs",
-    "src/framework_error.rs",
-    "src/lib.rs",
-    "src/message.rs",
-    "src/mpsc.rs",
-    "src/service.rs",
-    "src/strict.rs",
-    "src/testing.rs",
-    "src/transport.rs",
-    "src/wire/empty.rs",
-    "src/wire/epitaph.rs",
-    "src/wire/flexible.rs",
-    "src/wire/message_header.rs",
-    "src/wire/mod.rs",
-    "src/wire/strict.rs",
-  ]
+  sources += SRCS
   if (is_fuchsia) {
     sources += [
       "src/fuchsia/channel.rs",
@@ -189,4 +123,34 @@ fuchsia_unittest_package("fidl_next_protocol_test_package") {
   package_name = "fidl_next_protocol_test_package-gn"
   component_name = "fidl_next_protocol_test_package"
   deps = [ ":fidl_next_protocol_internal_test" ]
+}
+if (is_host) {
+  rustc_library("fidl_next_protocol_loom") {
+    testonly = true
+    sources = SRCS
+    configs += [ "//build/config:optimize_moderate" ]
+    crate_name = "fidl_next_protocol"
+    edition = "2024"
+    deps = [
+      "//sdk/lib/fuchsia-loom:loom",
+      "//src/lib/fidl/rust_constants",
+      "//src/lib/fidl/rust_next/fidl_next_codec",
+      "//third_party/rust_crates:pin-project",
+      "//third_party/rust_crates:thiserror",
+      "//third_party/rust_crates:zerocopy",
+    ]
+  }
+}
+if (is_host) {
+  rustc_test("fidl_next_protocol_loom_tests") {
+    sources = [ "tests/loom.rs" ]
+    source_root = "tests/loom.rs"
+    edition = "2024"
+    deps = [
+      ":fidl_next_protocol_loom",
+      "//sdk/lib/fuchsia-loom:loom",
+      "//src/lib/fidl/rust_next/fidl_next_codec",
+      "//third_party/rust_crates:futures",
+    ]
+  }
 }
