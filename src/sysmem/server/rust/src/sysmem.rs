@@ -81,6 +81,10 @@ pub struct CreateArgs {
     /// Whether to use a no-op Inspect VMO and skip loading `/sysmem-config` and emitting init logs
     /// (useful for high-frequency in-process fuzzing).
     pub disable_inspect_and_config: bool,
+    /// Whether to fail `secure_required` allocations immediately instead of waiting indefinitely
+    /// for a `SecureMem` driver to register (useful for in-process fuzzing where no `SecureMem`
+    /// driver will ever connect).
+    pub fail_secure_required_immediately: bool,
 }
 
 /// Thin newtype implementing [`zx::AsHandleRef`] for `Rc<P>` where `P: SynchronousProxy`,
@@ -466,7 +470,7 @@ impl Sysmem {
             metrics,
             protected_ranges_disable_dynamic,
             is_secure_mem_ready: false,
-            was_secure_mem_ready: false,
+            was_secure_mem_ready: create_args.fail_secure_required_immediately,
             usage_pixel_format_cost,
             _log_collections_task: None,
             #[cfg(test)]

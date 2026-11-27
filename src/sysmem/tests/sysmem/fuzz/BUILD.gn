@@ -63,6 +63,11 @@ rustc_fuzzer("sysmem_fuzzer") {
   edition = "2024"
   source_root = "src/sysmem_fuzzer.rs"
   sources = [ "src/sysmem_fuzzer.rs" ]
+
+  # Match //build/config/fuchsia:large_rust_stack (2 MiB): rustc_fuzzer links
+  # via C++ fuchsia_library_fuzzer (256 KiB default stack), which overflows in
+  # unoptimized debug builds when decoding large flat V1 FIDL structs.
+  ldflags = [ "-Wl,-z,stack-size=0x200000" ]
   deps = [
     ":sysmem_fuzz_common",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
@@ -76,6 +81,9 @@ rustc_fuzzer("sysmem_fuzzer_multi") {
   edition = "2024"
   source_root = "src/sysmem_fuzzer_multi.rs"
   sources = [ "src/sysmem_fuzzer_multi.rs" ]
+
+  # Match //build/config/fuchsia:large_rust_stack (2 MiB) for debug builds.
+  ldflags = [ "-Wl,-z,stack-size=0x200000" ]
   deps = [
     ":sysmem_fuzz_common",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",

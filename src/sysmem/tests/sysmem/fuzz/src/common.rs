@@ -684,6 +684,7 @@ pub fn with_inproc_sysmem(f: impl AsyncFnOnce(&SysmemServer)) {
     executor.run_singlethreaded(async move {
         let server = SysmemServer::create(CreateArgs {
             disable_inspect_and_config: true,
+            fail_secure_required_immediately: true,
             ..Default::default()
         })
         .expect("SysmemServer::create");
