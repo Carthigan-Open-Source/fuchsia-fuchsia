@@ -21,7 +21,12 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "test_helper.h"
+
+#ifndef MREMAP_DONTUNMAP
+#define MREMAP_DONTUNMAP 4
+#endif
 
 namespace {
 
@@ -830,6 +835,92 @@ TEST(VmspliceTest, ConcurrentSplitCloneAndOverwritePreservesData) {
   }
   join_worker.cancel();
   worker.join();
+}
+
+TEST(VmspliceTest, RemapMoveInPipe) {
+  test_helper::ScopedPipe pipe;
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+
+  void* src = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(src, MAP_FAILED) << strerror(errno);
+  auto unmap_src = fit::defer([&]() { EXPECT_THAT(munmap(src, page_size), SyscallSucceeds()); });
+
+  void* dst = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(dst, MAP_FAILED) << strerror(errno);
+  auto unmap_dst = fit::defer([&]() { EXPECT_THAT(munmap(dst, page_size), SyscallSucceeds()); });
+
+  // Use a non-page-aligned `iov_base` and consume a prefix before `mremap` to verify snapshotting
+  // handles intra-page VMO offsets cleanly.
+  constexpr size_t kIntraPageOffset = 37;
+  constexpr char kOriginalString[] = "MremapMovePreservesVmsplice";
+  constexpr size_t kBufferSize = sizeof(kOriginalString);
+  constexpr size_t kPrefixLen = 6;
+  char* src_payload = static_cast<char*>(src) + kIntraPageOffset;
+  memcpy(src_payload, kOriginalString, kBufferSize);
+
+  iovec iov = {
+      .iov_base = src_payload,
+      .iov_len = kBufferSize,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(kBufferSize));
+
+  char read_buffer[kBufferSize] = {};
+  ASSERT_THAT(read(pipe.ReadSide().get(), read_buffer, kPrefixLen),
+              SyscallSucceedsWithValue(kPrefixLen));
+
+  void* remapped = mremap(src, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+  ASSERT_EQ(remapped, dst) << strerror(errno);
+  unmap_src.cancel();
+
+  // Read the remainder from the pipe while `dst` remains mapped so `munmap(dst)` cannot mask a
+  // missing snapshot during `mremap`.
+  EXPECT_STREQ(static_cast<const char*>(remapped) + kIntraPageOffset, kOriginalString);
+  ASSERT_THAT(
+      read(pipe.ReadSide().get(), read_buffer + kPrefixLen, sizeof(read_buffer) - kPrefixLen),
+      SyscallSucceedsWithValue(sizeof(read_buffer) - kPrefixLen));
+  EXPECT_STREQ(read_buffer, kOriginalString);
+}
+
+TEST(VmspliceTest, RemapDontUnmapInPipe) {
+  test_helper::ScopedPipe pipe;
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+
+  void* src = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(src, MAP_FAILED) << strerror(errno);
+  auto unmap_src = fit::defer([&]() { EXPECT_THAT(munmap(src, page_size), SyscallSucceeds()); });
+
+  void* dst = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(dst, MAP_FAILED) << strerror(errno);
+  auto unmap_dst = fit::defer([&]() { EXPECT_THAT(munmap(dst, page_size), SyscallSucceeds()); });
+
+  constexpr size_t kIntraPageOffset = 23;
+  constexpr char kOriginalString[] = "MremapDontUnmapPreservesVmsplice";
+  constexpr size_t kBufferSize = sizeof(kOriginalString);
+  char* src_payload = static_cast<char*>(src) + kIntraPageOffset;
+  memcpy(src_payload, kOriginalString, kBufferSize);
+
+  iovec iov = {
+      .iov_base = src_payload,
+      .iov_len = kBufferSize,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(kBufferSize));
+
+  void* remapped =
+      mremap(src, page_size, page_size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP | MREMAP_FIXED, dst);
+  ASSERT_EQ(remapped, dst) << strerror(errno);
+
+  // `MREMAP_DONTUNMAP` zeroes `src` without unmapping it; mutating `src` afterward allocates a
+  // fresh page and must not corrupt either `dst` or the buffered pipe payload.
+  EXPECT_EQ(src_payload[0], '\0');
+  constexpr char kOverwrittenString[] = "OverwrittenSourceAfterDontUnmap!";
+  static_assert(sizeof(kOverwrittenString) == kBufferSize);
+  memcpy(src_payload, kOverwrittenString, sizeof(kOverwrittenString));
+
+  EXPECT_STREQ(static_cast<const char*>(remapped) + kIntraPageOffset, kOriginalString);
+  char read_buffer[kBufferSize] = {};
+  ASSERT_THAT(read(pipe.ReadSide().get(), read_buffer, sizeof(read_buffer)),
+              SyscallSucceedsWithValue(sizeof(read_buffer)));
+  EXPECT_STREQ(read_buffer, kOriginalString);
 }
 
 }  // namespace
