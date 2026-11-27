@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, format_err};
 use display_utils::{Image, ImageId};
 use fuchsia_image_format::{
-    image_format_minimum_row_bytes_2, image_format_stride_bytes_per_width_pixel_2,
+    image_format_minimum_row_bytes_2, image_format_stride_bytes_per_width_pixel_v2,
 };
 
 use mapped_vmo::Mapping;
@@ -486,7 +486,7 @@ impl MappedImage {
         let height = NonZero::new(image.parameters.height)
             .ok_or_else(|| format_err!("image height must be non-zero"))?;
         let constraints = &image.format_constraints;
-        let pixel_width = image_format_stride_bytes_per_width_pixel_2(
+        let pixel_width = image_format_stride_bytes_per_width_pixel_v2(
             *constraints.pixel_format.as_ref().unwrap(),
         )
         .unwrap();

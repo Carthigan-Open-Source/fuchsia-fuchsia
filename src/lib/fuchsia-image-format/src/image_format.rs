@@ -458,7 +458,7 @@ pub fn image_format_minimum_row_bytes_2(
 
     let constraints_min_bytes_per_row = constraints.min_bytes_per_row.unwrap_or(0);
 
-    let maybe_stride_bytes_per_width_pixel = image_format_stride_bytes_per_width_pixel_2(
+    let maybe_stride_bytes_per_width_pixel = image_format_stride_bytes_per_width_pixel_v2(
         *constraints.pixel_format.as_ref().expect("pixel_format"),
     )
     .ok();
@@ -522,7 +522,7 @@ pub fn image_format_minimum_row_bytes(
     .map(|bytes| bytes as u32)
 }
 
-pub fn image_format_stride_bytes_per_width_pixel_2(
+pub fn image_format_stride_bytes_per_width_pixel_v2(
     pixel_format: fimages2::PixelFormat,
 ) -> Result<u32, Error> {
     match pixel_format {
@@ -914,13 +914,13 @@ mod tests {
     }
 
     #[test]
-    fn test_image_format_stride_bytes_per_width_pixel_2() {
+    fn test_image_format_stride_bytes_per_width_pixel_v2() {
         assert_eq!(
             4,
-            image_format_stride_bytes_per_width_pixel_2(fimages2::PixelFormat::R8G8B8A8).unwrap()
+            image_format_stride_bytes_per_width_pixel_v2(fimages2::PixelFormat::R8G8B8A8).unwrap()
         );
         assert!(
-            image_format_stride_bytes_per_width_pixel_2(fimages2::PixelFormat::DoNotCare).is_err()
+            image_format_stride_bytes_per_width_pixel_v2(fimages2::PixelFormat::DoNotCare).is_err()
         );
     }
 
