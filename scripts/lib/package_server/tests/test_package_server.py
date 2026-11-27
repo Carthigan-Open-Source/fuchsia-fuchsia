@@ -9,7 +9,9 @@ import tempfile
 import typing
 import unittest
 import unittest.mock as mock
+from collections.abc import Awaitable
 from pathlib import Path
+from typing import Callable
 
 import build_dir
 import package_server
@@ -392,73 +394,96 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
             async with package_server.run_and_stop_on_exit():
                 pass
 
-    def test_is_fuchsia_repo_registered(self) -> None:
-        data_aliases = json.dumps(
-            {"ok": {"data": [{"name": "devhost", "aliases": ["fuchsia.com"]}]}}
-        )
-        self.assertTrue(package_server.is_fuchsia_repo_registered(data_aliases))
-
-        data_name = json.dumps(
-            {"ok": {"data": [{"name": "fuchsia.com", "aliases": []}]}}
-        )
-        self.assertTrue(package_server.is_fuchsia_repo_registered(data_name))
-
-        data_pkg = json.dumps(
-            {
-                "ok": {
-                    "data": [
-                        {"name": "fuchsia-pkg://fuchsia.com", "aliases": []}
-                    ]
-                }
-            }
-        )
-        self.assertTrue(package_server.is_fuchsia_repo_registered(data_pkg))
-
-        self.assertFalse(
-            package_server.is_fuchsia_repo_registered(
-                json.dumps({"ok": {"data": []}})
-            )
-        )
-
-        with self.assertRaises(json.JSONDecodeError):
-            package_server.is_fuchsia_repo_registered("not json")
-
-        data_multiple = json.dumps(
-            {
-                "ok": {
-                    "data": [
-                        {"name": "stale-repo", "aliases": ["fuchsia.com"]},
-                        {"name": "fxtest-abc123", "aliases": ["fuchsia.com"]},
-                    ]
-                }
-            }
-        )
-        self.assertTrue(
-            package_server.is_fuchsia_repo_registered(
-                data_multiple, repo_name="fxtest-abc123"
-            )
-        )
-        self.assertFalse(
-            package_server.is_fuchsia_repo_registered(
-                data_multiple, repo_name="fxtest-other"
-            )
-        )
-
-        data_pkg_repo = json.dumps(
+    async def test_get_registered_fuchsia_repo_names(self) -> None:
+        payload = json.dumps(
             {
                 "ok": {
                     "data": [
                         {
-                            "name": "fuchsia-pkg://fxtest-abc123",
+                            "name": "fuchsia-pkg://devhost",
+                            "aliases": ["fuchsia.com"],
+                        },
+                        {"name": "fuchsia.com", "aliases": []},
+                        {"name": "", "aliases": ["fuchsia.com"]},
+                        {"name": "fuchsia-pkg://", "aliases": ["fuchsia.com"]},
+                        {"name": "other-repo", "aliases": ["other.com"]},
+                        "unexpected-string-entry",
+                        {"name": None, "aliases": ["fuchsia.com"]},
+                        {"name": 123, "aliases": ["fuchsia.com"]},
+                        {"name": "null-aliases", "aliases": None},
+                        {"name": "str-aliases", "aliases": "fuchsia.com"},
+                    ]
+                }
+            }
+        )
+        runner = mock.AsyncMock(
+            return_value=CommandOutput(payload, "", 0, 0.1, None)
+        )
+        names = await package_server.get_registered_fuchsia_repo_names(
+            timeout=5.0, run_command=runner
+        )
+        self.assertEqual(names, frozenset({"devhost", "fuchsia.com"}))
+        runner.assert_awaited_once_with(
+            "ffx",
+            "--machine",
+            "json",
+            "target",
+            "repository",
+            "list",
+            timeout=5.0,
+            quiet_mode=True,
+        )
+
+        await self._assert_ffx_machine_list_errors(
+            lambda bad_runner: package_server.get_registered_fuchsia_repo_names(
+                run_command=bad_runner
+            ),
+            description="target package repositories",
+            cmd_label="ffx target repository list",
+        )
+
+    async def test_registered_repo_helpers_accept_magic_mock_command_output(
+        self,
+    ) -> None:
+        payload = json.dumps(
+            {
+                "ok": {
+                    "data": [
+                        {
+                            "name": "devhost",
                             "aliases": ["fuchsia.com"],
                         }
                     ]
                 }
             }
         )
+        runner = mock.AsyncMock(
+            return_value=mock.MagicMock(return_code=0, stdout=payload)
+        )
+        self.assertEqual(
+            await package_server.get_registered_fuchsia_repo_names(
+                run_command=runner
+            ),
+            frozenset({"devhost"}),
+        )
         self.assertTrue(
-            package_server.is_fuchsia_repo_registered(
-                data_pkg_repo, repo_name="fxtest-abc123"
+            await package_server.is_fuchsia_repo_registered_on_device(
+                repo_name="devhost",
+                run_command=runner,
+            )
+        )
+
+    async def test_is_fuchsia_repo_registered_on_device_empty_list(
+        self,
+    ) -> None:
+        runner = mock.AsyncMock(
+            return_value=CommandOutput(
+                json.dumps({"ok": {"data": []}}), "", 0, 0.1, None
+            )
+        )
+        self.assertFalse(
+            await package_server.is_fuchsia_repo_registered_on_device(
+                run_command=runner
             )
         )
 
@@ -784,31 +809,40 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
             quiet_mode=True,
         )
 
-    @mock.patch.object(
-        build_dir,
-        "get_build_directory",
-        autospec=True,
-        return_value=Path("/some/out/dir"),
-    )
-    async def test_get_running_server_names_handles_errors(
-        self, _mock_get_build_dir: mock.Mock
+    async def _assert_ffx_machine_list_errors(
+        self,
+        invoke: Callable[[package_server.CommandRunner], Awaitable[object]],
+        *,
+        description: str,
+        cmd_label: str,
     ) -> None:
         cases = (
-            ("none_output", None, "Failed to list running package servers"),
+            ("none_output", None, f"Failed to list {description}"),
             (
                 "timeout",
                 CommandOutput("", "", -1, 15.0, None, was_timeout=True),
-                "Timed out listing running package servers",
+                f"Timed out listing {description}",
             ),
             (
                 "nonzero_exit",
                 CommandOutput("", "err", 1, 0.1, None),
-                r"Failed to list running package servers \(exit code 1\): err",
+                rf"Failed to list {description} \(exit code 1\): err",
+            ),
+            (
+                "nonzero_exit_stdout_fallback",
+                CommandOutput(
+                    json.dumps({"user_error": {"message": "no daemon"}}),
+                    "",
+                    1,
+                    0.1,
+                    None,
+                ),
+                rf"Failed to list {description} \(exit code 1\): .*no daemon",
             ),
             (
                 "bad_json",
                 CommandOutput("{invalid", "", 0, 0.1, None),
-                "Invalid JSON from ffx repository server list",
+                f"Invalid JSON from {cmd_label}",
             ),
             (
                 "error_envelope",
@@ -819,25 +853,40 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
                     0.1,
                     None,
                 ),
-                "Unexpected JSON envelope from ffx repository server list",
+                f"Unexpected JSON envelope from {cmd_label}",
             ),
             (
                 "non_list_data",
                 CommandOutput(
                     json.dumps({"ok": {"data": "oops"}}), "", 0, 0.1, None
                 ),
-                "Unexpected JSON envelope from ffx repository server list",
+                f"Unexpected JSON envelope from {cmd_label}",
             ),
         )
         for case_name, output, expected_msg in cases:
-            with self.subTest(case=case_name):
+            with self.subTest(caller=cmd_label, case=case_name):
                 runner = mock.AsyncMock(return_value=output)
                 with self.assertRaisesRegex(
                     package_server.PackageServingException, expected_msg
                 ):
-                    await package_server.get_running_server_names(
-                        run_command=runner
-                    )
+                    await invoke(runner)
+
+    @mock.patch.object(
+        build_dir,
+        "get_build_directory",
+        autospec=True,
+        return_value=Path("/some/out/dir"),
+    )
+    async def test_get_running_server_names_handles_errors(
+        self, _mock_get_build_dir: mock.Mock
+    ) -> None:
+        await self._assert_ffx_machine_list_errors(
+            lambda runner: package_server.get_running_server_names(
+                run_command=runner
+            ),
+            description="running package servers",
+            cmd_label="ffx repository server list",
+        )
 
     @mock.patch.object(
         package_server.lib,

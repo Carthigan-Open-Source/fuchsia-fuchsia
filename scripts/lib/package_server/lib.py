@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import shlex
-from collections.abc import Sequence, Set
+from collections.abc import Collection, Sequence, Set
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable, Literal, Protocol
 
@@ -124,7 +124,7 @@ def _canonical_amber_files_path(
     return os.path.realpath(os.path.join(out_dir, "amber-files"))
 
 
-def _extract_ffx_machine_list(output: str) -> list[object] | None:
+def _extract_ffx_machine_list(output: str) -> Sequence[object] | None:
     parsed = json.loads(output)
     # Expected format from ffx --machine json: {"ok": {"data": [...]}}
     if isinstance(parsed, dict) and isinstance(
@@ -137,20 +137,53 @@ def _extract_ffx_machine_list(output: str) -> list[object] | None:
     return None
 
 
-def _parse_running_server_names(
-    output: str, expected_repo_path: str
-) -> Set[str]:
+async def _run_ffx_machine_list(
+    runner: CommandRunner,
+    ffx_args: Sequence[str],
+    *,
+    timeout: float,
+    description: str,
+) -> Sequence[object]:
+    output = await runner(
+        "ffx",
+        "--machine",
+        "json",
+        *ffx_args,
+        timeout=timeout,
+        quiet_mode=True,
+    )
+    if output is None:
+        raise PackageServingException(f"Failed to list {description}.")
+    # Use `is True` so bare MagicMock CommandOutput stubs in downstream tests
+    # (such as fxtest's main_test.py) are not treated as timed out.
+    if output.was_timeout is True:
+        raise PackageServingException(
+            f"Timed out listing {description} after {timeout}s."
+        )
+    if output.return_code != 0:
+        err_output = output.stderr.strip() or output.stdout.strip()
+        detail = f": {err_output}" if err_output else ""
+        raise PackageServingException(
+            f"Failed to list {description} "
+            f"(exit code {output.return_code}){detail}."
+        )
+    cmd_label = f"ffx {' '.join(ffx_args)}"
     try:
-        entries = _extract_ffx_machine_list(output)
+        entries = _extract_ffx_machine_list(output.stdout)
     except json.JSONDecodeError as e:
         raise PackageServingException(
-            f"Invalid JSON from ffx repository server list: {e}"
+            f"Invalid JSON from {cmd_label}: {e}"
         ) from e
     if entries is None:
         raise PackageServingException(
-            "Unexpected JSON envelope from ffx repository server list."
+            f"Unexpected JSON envelope from {cmd_label}."
         )
+    return entries
 
+
+def _parse_running_server_names(
+    entries: Collection[object], expected_repo_path: str
+) -> Set[str]:
     matching_names = []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -206,30 +239,13 @@ async def get_running_server_names(
     )
     expected_repo_path = _canonical_amber_files_path(out_dir)
     runner = run_command or _default_command_runner(build_directory=out_dir)
-    list_output = await runner(
-        "ffx",
-        "--machine",
-        "json",
-        "repository",
-        "server",
-        "list",
+    entries = await _run_ffx_machine_list(
+        runner,
+        ("repository", "server", "list"),
         timeout=timeout,
-        quiet_mode=True,
+        description="running package servers",
     )
-    if list_output is None:
-        raise PackageServingException("Failed to list running package servers.")
-    if list_output.was_timeout:
-        raise PackageServingException(
-            f"Timed out listing running package servers after {timeout}s."
-        )
-    if list_output.return_code != 0:
-        stderr = list_output.stderr.strip()
-        detail = f": {stderr}" if stderr else ""
-        raise PackageServingException(
-            "Failed to list running package servers "
-            f"(exit code {list_output.return_code}){detail}."
-        )
-    return _parse_running_server_names(list_output.stdout, expected_repo_path)
+    return _parse_running_server_names(entries, expected_repo_path)
 
 
 async def is_running(
@@ -253,33 +269,56 @@ async def is_running(
     return result is not None and result.return_code == 0
 
 
-def is_fuchsia_repo_registered(
-    output: str, repo_name: str | None = None
-) -> bool:
+def _extract_registered_fuchsia_repo_names(
+    entries: Collection[object],
+) -> Set[str]:
+    names = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = entry.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        name = raw_name.removeprefix("fuchsia-pkg://")
+        if not name:
+            continue
+        aliases = entry.get("aliases")
+        if name == "fuchsia.com" or (
+            isinstance(aliases, list) and "fuchsia.com" in aliases
+        ):
+            names.append(name)
+    return frozenset(names)
+
+
+async def get_registered_fuchsia_repo_names(
+    *,
+    timeout: float = _DEFAULT_PROBE_TIMEOUT,
+    run_command: CommandRunner | None = None,
+) -> Set[str]:
     """
-    Checks whether a `fuchsia.com` repository is present in `ffx` JSON output.
+    Returns names of `fuchsia.com` repositories registered on the target device.
 
     Args:
-        output (str): JSON stdout from `ffx --machine json target repository list`.
-        repo_name (str | None): Optional repository name to require when
-            matching `fuchsia.com` registrations.
+        timeout (float): Subprocess timeout in seconds.
+        run_command (CommandRunner | None): Optional runner for `fx`
+            subcommands.
 
     Returns:
-        bool: True if a matching `fuchsia.com` repository entry is present.
+        Set[str]: Repository names registered on the target device that match
+            `fuchsia.com` by name or alias.
 
     Raises:
-        json.JSONDecodeError: If `output` is not valid JSON.
+        PackageServingException: If listing target repositories fails,
+            times out, or returns malformed JSON.
     """
-    entries = _extract_ffx_machine_list(output) or []
-    for entry in entries:
-        if isinstance(entry, dict):
-            name = entry.get("name", "").removeprefix("fuchsia-pkg://")
-            if repo_name is not None and name != repo_name:
-                continue
-            aliases = entry.get("aliases", [])
-            if name == "fuchsia.com" or "fuchsia.com" in aliases:
-                return True
-    return False
+    runner = run_command or _default_command_runner()
+    entries = await _run_ffx_machine_list(
+        runner,
+        ("target", "repository", "list"),
+        timeout=timeout,
+        description="target package repositories",
+    )
+    return _extract_registered_fuchsia_repo_names(entries)
 
 
 async def is_fuchsia_repo_registered_on_device(
@@ -302,25 +341,18 @@ async def is_fuchsia_repo_registered_on_device(
         bool: True if a matching `fuchsia.com` repository is registered on the
             target device.
     """
-    runner = run_command or _default_command_runner()
-    repo_output = await runner(
-        "ffx",
-        "--machine",
-        "json",
-        "target",
-        "repository",
-        "list",
-        timeout=timeout,
-        quiet_mode=True,
-    )
-    if repo_output is None or repo_output.return_code != 0:
-        return False
     try:
-        return is_fuchsia_repo_registered(
-            repo_output.stdout, repo_name=repo_name
+        registered_names = await get_registered_fuchsia_repo_names(
+            timeout=timeout,
+            run_command=run_command,
         )
-    except json.JSONDecodeError:
+    except PackageServingException:
         return False
+    return (
+        bool(registered_names)
+        if repo_name is None
+        else repo_name in registered_names
+    )
 
 
 async def is_connected_to_device(
