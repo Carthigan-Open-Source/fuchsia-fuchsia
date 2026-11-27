@@ -555,12 +555,12 @@ pub fn set_debug_client_info_internal<O: NodeOwner>(
 }
 
 /// Shared `Node.Sync` handler.
-pub fn handle_sync<O: NodeOwner>(
+pub fn handle_sync<O: NodeOwner, R: fidl::endpoints::Responder>(
     owner: &mut O,
     node_id: NodeId,
     version: ConnectionVersion,
-    control_handle: &impl fidl::endpoints::ControlHandle,
-    reply: impl FnOnce() -> Result<(), fidl::Error>,
+    responder: R,
+    reply: impl FnOnce(R) -> Result<(), fidl::Error>,
 ) -> RequestOutcome {
     fuchsia_trace::duration!(c"gfx", c"Node::SyncImpl");
     if is_node_done(owner, node_id) {
@@ -568,12 +568,12 @@ pub fn handle_sync<O: NodeOwner>(
             owner,
             node_id,
             version,
-            control_handle,
+            responder.control_handle(),
             zx::Status::BAD_STATE,
             "Sync() after Close()/Release()",
         );
     }
-    let _ = reply();
+    let _ = reply(responder);
     RequestOutcome::Continue
 }
 
@@ -815,10 +815,10 @@ pub fn common_get_node_ref<O: NodeOwner>(
     }
     // No process needs to wait on or signal this event; it only carries `ZX_RIGHT_INSPECT` (etc.)
     // so sysmem can verify the koid in `IsAlternateFor()`.
-    let props = owner.tree().get(node_id).expect("node_id must exist");
     // Treat handle duplication failure similarly to a fatal code page-in failure under low memory.
-    let to_vend = props
-        .node_ref()
+    let to_vend = owner
+        .tree_mut()
+        .get_or_create_node_ref(node_id)
         .duplicate_handle(zx::Rights::BASIC - zx::Rights::WAIT)
         .expect("node_ref.duplicate_handle failed - sysmem terminating");
     Ok(to_vend)

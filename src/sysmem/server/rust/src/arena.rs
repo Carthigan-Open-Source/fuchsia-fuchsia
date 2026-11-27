@@ -92,7 +92,6 @@ struct Slot<T> {
 pub struct Arena<T, Tag = T> {
     slots: Vec<Slot<T>>,
     free_list: Vec<u32>,
-    len: usize,
     _tag: PhantomData<fn() -> Tag>,
 }
 
@@ -105,45 +104,23 @@ impl<T, Tag> Default for Arena<T, Tag> {
 impl<T, Tag> Arena<T, Tag> {
     /// Creates an empty arena.
     pub fn new() -> Self {
-        Self { slots: Vec::new(), free_list: Vec::new(), len: 0, _tag: PhantomData }
-    }
-
-    /// Returns the number of live elements currently stored in the arena.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` if the arena contains no live elements.
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+        Self { slots: Vec::new(), free_list: Vec::new(), _tag: PhantomData }
     }
 
     /// Inserts `value` and returns its generational [`ArenaId`].
     pub fn insert(&mut self, value: T) -> ArenaId<Tag> {
-        self.insert_with(|_| value)
-    }
-
-    /// Allocates a slot, invokes `make_value` with the slot's [`ArenaId`], and stores the result.
-    ///
-    /// Useful for self-identifying tree nodes (e.g., `NodeProperties`) that store their own
-    /// `NodeId` upon creation.
-    pub fn insert_with(&mut self, make_value: impl FnOnce(ArenaId<Tag>) -> T) -> ArenaId<Tag> {
         if let Some(index) = self.free_list.pop() {
             let slot = &mut self.slots[index as usize];
             debug_assert!(slot.value.is_none());
             let id = ArenaId { index, generation: slot.generation, _tag: PhantomData };
-            slot.value = Some(make_value(id));
-            self.len += 1;
+            slot.value = Some(value);
             id
         } else {
             let index =
                 u32::try_from(self.slots.len()).expect("Arena exceeded u32::MAX slot capacity");
             let generation = 0;
             let id = ArenaId { index, generation, _tag: PhantomData };
-            self.slots.push(Slot { generation, value: Some(make_value(id)) });
-            self.len += 1;
+            self.slots.push(Slot { generation, value: Some(value) });
             id
         }
     }
@@ -167,34 +144,6 @@ impl<T, Tag> Arena<T, Tag> {
         if slot.generation == id.generation { slot.value.as_mut() } else { None }
     }
 
-    /// Returns simultaneous mutable references to two distinct live elements, or `None` if either ID
-    /// is stale or `a == b`.
-    #[cfg(test)]
-    pub fn get2_mut(&mut self, a: ArenaId<Tag>, b: ArenaId<Tag>) -> Option<(&mut T, &mut T)> {
-        if a.index == b.index {
-            return None;
-        }
-        let a_idx = a.index as usize;
-        let b_idx = b.index as usize;
-        if a_idx >= self.slots.len() || b_idx >= self.slots.len() {
-            return None;
-        }
-        let (slot_a, slot_b) = if a_idx < b_idx {
-            let (left, right) = self.slots.split_at_mut(b_idx);
-            (&mut left[a_idx], &mut right[0])
-        } else {
-            let (left, right) = self.slots.split_at_mut(a_idx);
-            (&mut right[0], &mut left[b_idx])
-        };
-        if slot_a.generation != a.generation || slot_b.generation != b.generation {
-            return None;
-        }
-        match (slot_a.value.as_mut(), slot_b.value.as_mut()) {
-            (Some(val_a), Some(val_b)) => Some((val_a, val_b)),
-            _ => None,
-        }
-    }
-
     /// Removes and returns the element identified by `id`, invalidating `id` for all future lookups.
     pub fn remove(&mut self, id: ArenaId<Tag>) -> Option<T> {
         let slot = self.slots.get_mut(id.index as usize)?;
@@ -202,36 +151,11 @@ impl<T, Tag> Arena<T, Tag> {
             return None;
         }
         let value = slot.value.take()?;
-        self.len -= 1;
         if let Some(next_gen) = slot.generation.checked_add(1) {
             slot.generation = next_gen;
             self.free_list.push(id.index);
         }
         Some(value)
-    }
-
-    /// Iterates over all live `(ArenaId<Tag>, &T)` entries in slot-index order.
-    #[cfg(test)]
-    pub fn iter(&self) -> impl Iterator<Item = (ArenaId<Tag>, &T)> {
-        self.slots.iter().enumerate().filter_map(|(idx, slot)| {
-            let value = slot.value.as_ref()?;
-            // `insert_with` enforces `self.slots.len() <= u32::MAX`, so `idx as u32` never
-            // truncates.
-            let id = ArenaId { index: idx as u32, generation: slot.generation, _tag: PhantomData };
-            Some((id, value))
-        })
-    }
-
-    /// Iterates over all live `(ArenaId<Tag>, &mut T)` entries in slot-index order.
-    #[cfg(test)]
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (ArenaId<Tag>, &mut T)> {
-        self.slots.iter_mut().enumerate().filter_map(|(idx, slot)| {
-            let value = slot.value.as_mut()?;
-            // `insert_with` enforces `self.slots.len() <= u32::MAX`, so `idx as u32` never
-            // truncates.
-            let id = ArenaId { index: idx as u32, generation: slot.generation, _tag: PhantomData };
-            Some((id, value))
-        })
     }
 }
 
@@ -240,23 +164,22 @@ mod tests {
     use super::*;
 
     struct TestTag;
-    type TestId = ArenaId<TestTag>;
 
     #[fuchsia::test]
     fn insert_get_remove_and_generation_reuse() {
         let mut arena: Arena<String, TestTag> = Arena::new();
-        assert!(arena.is_empty());
 
         let id0 = arena.insert("zero".to_string());
-        let id1 = arena.insert_with(|id| format!("one-{:?}", id));
-        assert_eq!(arena.len(), 2);
+        let id1 = arena.insert("one".to_string());
         assert!(arena.contains(id0));
         assert!(arena.contains(id1));
         assert_eq!(arena.get(id0).map(String::as_str), Some("zero"));
-        assert!(arena.get(id1).unwrap().starts_with("one-"));
+        assert_eq!(arena.get(id1).map(String::as_str), Some("one"));
+
+        *arena.get_mut(id1).unwrap() = "one-updated".to_string();
+        assert_eq!(arena.get(id1).map(String::as_str), Some("one-updated"));
 
         assert_eq!(arena.remove(id0), Some("zero".to_string()));
-        assert_eq!(arena.len(), 1);
         assert!(!arena.contains(id0));
         assert_eq!(arena.get(id0), None);
         assert_eq!(arena.remove(id0), None);
@@ -268,49 +191,5 @@ mod tests {
         assert_ne!(id2, id0);
         assert_eq!(arena.get(id0), None);
         assert_eq!(arena.get(id2).map(String::as_str), Some("reused"));
-    }
-
-    #[fuchsia::test]
-    fn get2_mut_handles_both_orders_and_rejects_alias() {
-        let mut arena: Arena<u32, TestTag> = Arena::new();
-        let a: TestId = arena.insert(10);
-        let b: TestId = arena.insert(20);
-
-        assert!(arena.get2_mut(a, a).is_none());
-
-        {
-            let (va, vb) = arena.get2_mut(a, b).unwrap();
-            *va += 1;
-            *vb += 2;
-        }
-        {
-            let (vb, va) = arena.get2_mut(b, a).unwrap();
-            *vb += 3;
-            *va += 4;
-        }
-        assert_eq!(arena.get(a), Some(&15));
-        assert_eq!(arena.get(b), Some(&25));
-
-        arena.remove(a);
-        assert!(arena.get2_mut(a, b).is_none());
-        assert!(arena.get2_mut(b, a).is_none());
-    }
-
-    #[fuchsia::test]
-    fn iter_skips_removed_slots() {
-        let mut arena: Arena<u32, TestTag> = Arena::new();
-        let a = arena.insert(1);
-        let b = arena.insert(2);
-        let c = arena.insert(3);
-        arena.remove(b);
-
-        let items: Vec<(TestId, u32)> = arena.iter().map(|(id, &v)| (id, v)).collect();
-        assert_eq!(items, vec![(a, 1), (c, 3)]);
-
-        for (_, v) in arena.iter_mut() {
-            *v *= 10;
-        }
-        assert_eq!(arena.get(a), Some(&10));
-        assert_eq!(arena.get(c), Some(&30));
     }
 }

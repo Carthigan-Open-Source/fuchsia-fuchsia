@@ -50,7 +50,7 @@ impl SnapshotAnnotationRegister {
     /// May be called repeatedly, regardless of whether a client was already attached. If never
     /// called, or if set to `None`, no crash annotations are reported. Requires an active
     /// `fuchsia_async` executor when `client` is `Some`.
-    pub fn set_client(&mut self, client: Option<ffeedback::ComponentDataRegisterProxy>) {
+    fn set_client(&mut self, client: Option<ffeedback::ComponentDataRegisterProxy>) {
         self.client = client;
         self.flush();
     }

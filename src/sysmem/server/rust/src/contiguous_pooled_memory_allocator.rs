@@ -47,17 +47,16 @@ const NUM_DELETED_REGIONS: usize = 512;
 pub const DEFAULT_UNUSED_PAGE_CHECK_CYCLE_PERIOD: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(600);
 /// Period for re-checking recently freed regions to catch DMA write-after-free quickly.
-pub const UNUSED_RECENTLY_PAGE_CHECK_PERIOD: zx::MonotonicDuration =
+const UNUSED_RECENTLY_PAGE_CHECK_PERIOD: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(2);
 /// Age threshold below which a deleted region is considered "recently unused".
-pub const UNUSED_RECENTLY_AGE_THRESHOLD: zx::MonotonicDuration =
-    zx::MonotonicDuration::from_seconds(5);
+const UNUSED_RECENTLY_AGE_THRESHOLD: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 /// Minimum interval between incremental `ProtectedRanges::step_toward_optimal_ranges` steps.
-pub const STEP_TOWARD_OPTIMAL_PROTECTED_RANGES_PERIOD: zx::MonotonicDuration =
+const STEP_TOWARD_OPTIMAL_PROTECTED_RANGES_PERIOD: zx::MonotonicDuration =
     zx::MonotonicDuration::from_millis(1000);
 /// Default denominator for unused guard pattern spacing: keep < 1% (1/128) of unused pages
 /// patterned while loaning the rest back to Zircon.
-pub const UNUSED_GUARD_PATTERN_PERIOD_PAGES: u64 = 128;
+const UNUSED_GUARD_PATTERN_PERIOD_PAGES: u64 = 128;
 
 static NEXT_COUNTER_ID: AtomicU64 = AtomicU64::new(0);
 

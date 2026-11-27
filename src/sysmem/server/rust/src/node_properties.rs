@@ -9,7 +9,7 @@
 //! in a generational [`Arena`], referenced by copyable [`NodeId`] handles.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use fidl_fuchsia_sysmem2 as fsysmem2;
@@ -168,9 +168,10 @@ pub struct NodeProperties {
     /// the selected child itself is removed.
     which_child: Option<u32>,
 
-    /// Event whose koid proves a client obtained a handle from this specific `Node`.
-    node_ref: zx::Event,
-    node_ref_koid: zx::Koid,
+    /// Event whose koid proves a client obtained a handle from this specific `Node`, initialized
+    /// lazily on first `GetNodeRef` to avoid allocating a kernel event and koid syscall for nodes
+    /// that never vend a reference.
+    node_ref: Option<(zx::Event, zx::Koid)>,
 
     /// INVARIANT: Declared LAST so Rust (which drops struct fields in forward declaration order)
     /// drops `lifetime_server_ends` LAST - after `node_state` and all other fields - signaling
@@ -181,9 +182,6 @@ pub struct NodeProperties {
 
 impl NodeProperties {
     fn new(client_debug_info: ClientDebugInfo) -> Self {
-        let node_ref = zx::Event::create();
-        let koids = get_handle_koids(node_ref.as_handle_ref(), zx::ObjectType::EVENT)
-            .expect("get_handle_koids on freshly created node_ref event must succeed");
         Self {
             parent: None,
             children: Vec::new(),
@@ -201,8 +199,7 @@ impl NodeProperties {
             connected_client_count: 0,
             logical_node_type: LogicalNodeType::Invalid,
             which_child: None,
-            node_ref,
-            node_ref_koid: koids.this_end,
+            node_ref: None,
             lifetime_server_ends: Vec::new(),
         }
     }
@@ -331,10 +328,6 @@ impl NodeProperties {
         self.connected_client_count
     }
 
-    pub fn node_ref(&self) -> &zx::Event {
-        &self.node_ref
-    }
-
     pub fn node_type_name(&self) -> &'static str {
         self.node_state.node_type_string()
     }
@@ -385,16 +378,28 @@ impl NodeTree {
         self.by_node_ref_koid.get(&koid).copied()
     }
 
+    /// Returns (lazily creating and indexing on first call) the `node_ref` event for `id`.
+    pub fn get_or_create_node_ref(&mut self, id: NodeId) -> &zx::Event {
+        let needs_create = self.arena.get(id).expect("node_id must exist").node_ref.is_none();
+        if needs_create {
+            let ev = zx::Event::create();
+            let koids = get_handle_koids(ev.as_handle_ref(), zx::ObjectType::EVENT)
+                .expect("get_handle_koids on freshly created node_ref event must succeed");
+            let koid = koids.this_end;
+            self.by_node_ref_koid.insert(koid, id);
+            self.arena.get_mut(id).expect("node_id must exist").node_ref = Some((ev, koid));
+        }
+        &self.arena.get(id).expect("node_id must exist").node_ref.as_ref().unwrap().0
+    }
+
     /// Creates the root [`NodeProperties`] of the tree. Must only be called when `root()` is
     /// `None`.
     pub fn new_root(&mut self, client_debug_info: Option<&ClientDebugInfo>) -> NodeId {
         debug_assert!(self.root.is_none());
         let debug_info = client_debug_info.cloned().unwrap_or_default();
         let props = NodeProperties::new(debug_info);
-        let koid = props.node_ref_koid;
         let id = self.arena.insert(props);
         self.root = Some(id);
-        self.by_node_ref_koid.insert(koid, id);
         self.strong_node_count += 1;
         id
     }
@@ -436,10 +441,8 @@ impl NodeTree {
             child.is_weak_ok_from_parent = true;
         }
 
-        let koid = child.node_ref_koid;
         let child_id = self.arena.insert(child);
         self.arena.get_mut(parent_id).expect("parent_id must exist").children.push(child_id);
-        self.by_node_ref_koid.insert(koid, child_id);
         child_id
     }
 
@@ -513,7 +516,7 @@ impl NodeTree {
             } else {
                 Some(NodeCountDelta::for_state(&props.node_state))
             };
-            (props.parent, counts, props.is_weak, props.node_ref_koid)
+            (props.parent, counts, props.is_weak, props.node_ref.as_ref().map(|&(_, k)| k))
         };
 
         // Decrement counts along the ancestor chain BEFORE removing `id` from `self.arena`, since
@@ -544,7 +547,9 @@ impl NodeTree {
             self.root = None;
         }
 
-        self.by_node_ref_koid.remove(&koid);
+        if let Some(koid) = koid {
+            self.by_node_ref_koid.remove(&koid);
+        }
 
         let strong_hit_zero = if !is_weak {
             debug_assert!(self.strong_node_count >= 1);
@@ -725,28 +730,45 @@ impl NodeTree {
         }
     }
 
+    fn depth_of(&self, mut id: NodeId) -> usize {
+        let mut depth = 0;
+        while let Some(parent) = self.arena.get(id).expect("node must exist").parent {
+            depth += 1;
+            id = parent;
+        }
+        depth
+    }
+
     /// Computes `Node.IsAlternateFor`: returns `true` iff the lowest common ancestor of `self_id`
     /// and `other_id` has `LogicalNodeType::Group` (including if that group is now `Orphaned`).
     pub fn is_alternate_for(&self, self_id: NodeId, other_id: NodeId) -> bool {
-        let mut ancestors = HashSet::new();
-        let mut cur = Some(self_id);
-        while let Some(nid) = cur {
-            ancestors.insert(nid);
-            cur = self.arena.get(nid).expect("node must exist").parent;
+        let mut a = self_id;
+        let mut b = other_id;
+        let mut da = self.depth_of(a);
+        let mut db = self.depth_of(b);
+        while da > db {
+            a = self.arena.get(a).expect("node must exist").parent.expect("depth > 0 has parent");
+            da -= 1;
         }
-
-        let mut common_parent = None;
-        let mut cur = Some(other_id);
-        while let Some(nid) = cur {
-            if ancestors.contains(&nid) {
-                common_parent = Some(nid);
-                break;
-            }
-            cur = self.arena.get(nid).expect("node must exist").parent;
+        while db > da {
+            b = self.arena.get(b).expect("node must exist").parent.expect("depth > 0 has parent");
+            db -= 1;
         }
-
-        let common_id = common_parent.expect("nodes in same tree must share a common ancestor");
-        self.arena.get(common_id).expect("common ancestor must exist").is_token_group()
+        while a != b {
+            a = self
+                .arena
+                .get(a)
+                .expect("node must exist")
+                .parent
+                .expect("nodes in same tree must share a common ancestor");
+            b = self
+                .arena
+                .get(b)
+                .expect("node must exist")
+                .parent
+                .expect("nodes in same tree must share a common ancestor");
+        }
+        self.arena.get(a).expect("common ancestor must exist").is_token_group()
     }
 
     fn adjust_relevant_node_counts(&mut self, id: NodeId, delta: NodeCountDelta, add: bool) {

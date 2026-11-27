@@ -35,70 +35,33 @@ fn shared_usage_bits_count(a: &fsysmem2::BufferUsage, b: &fsysmem2::BufferUsage)
         + shared_bits_count(a.video.unwrap_or(0), b.video.unwrap_or(0))
 }
 
-/// Returns `true` if entry `a` is a better match than existing entry `b` for the query constraints.
-///
-/// This comparison has nothing to do with the cost of `a` or cost of `b`. This is only about
-/// finding the best-match [`fsysmem2::FormatCostEntry`] for the given query.
-///
-/// Note on tie-breaking: when two matching entries share the same number of usage bits, the later
-/// entry in `entries` wins (`>=`), allowing board-specific cost tables appended after generic cost
-/// tables to override earlier entries.
-fn is_better_match(
-    constraints: &fsysmem2::BufferCollectionConstraints,
-    image_format_constraints_index: usize,
-    a: &fsysmem2::FormatCostEntry,
-    b: Option<&fsysmem2::FormatCostEntry>,
-) -> bool {
-    let image_format_constraints = constraints
-        .image_format_constraints
-        .as_ref()
-        .expect("image_format_constraints must be present");
-    debug_assert!(image_format_constraints_index < image_format_constraints.len());
-
-    if !a.cost.is_some_and(|c| !c.is_nan()) {
-        return false;
-    }
-    let Some(key) = a.key.as_ref() else {
-        return false;
-    };
-    let Some(pixel_format) = key.pixel_format else {
-        return false;
-    };
-    let a_pixel_format_and_modifier = fsysmem2::PixelFormatAndModifier {
+/// Matches `entry` against the pre-extracted `query_pfm` and `usage` for a single
+/// `image_format_constraints` element, returning `Some((shared_bits, cost))` when `entry` is valid
+/// and satisfies all required usage bits.
+fn match_entry(
+    query_pfm: &fsysmem2::PixelFormatAndModifier,
+    usage: &fsysmem2::BufferUsage,
+    entry: &fsysmem2::FormatCostEntry,
+) -> Option<(u32, f64)> {
+    let cost = entry.cost.filter(|c| !c.is_nan())?;
+    let key = entry.key.as_ref()?;
+    let pixel_format = key.pixel_format?;
+    let entry_pfm = fsysmem2::PixelFormatAndModifier {
         pixel_format,
         pixel_format_modifier: key
             .pixel_format_modifier
             .unwrap_or(fimages2::PixelFormatModifier::Linear),
     };
-    let Some(query_pixel_format_and_modifier) =
-        sysmem_version::pixel_format_and_modifier_from_constraints(
-            &image_format_constraints[image_format_constraints_index],
-        )
-    else {
-        return false;
-    };
-    if a_pixel_format_and_modifier != query_pixel_format_and_modifier {
-        return false;
+    if entry_pfm != *query_pfm {
+        return None;
     }
 
     let default_usage = fsysmem2::BufferUsage::default();
-    let usage = constraints.usage.as_ref().unwrap_or(&default_usage);
-    let a_usage = key.buffer_usage_bits.as_ref().unwrap_or(&default_usage);
-
-    if !has_all_required_usage_bits(usage, a_usage) {
-        return false;
+    let entry_usage = key.buffer_usage_bits.as_ref().unwrap_or(&default_usage);
+    if !has_all_required_usage_bits(usage, entry_usage) {
+        return None;
     }
-    let Some(b) = b else {
-        return true;
-    };
-
-    let b_usage =
-        b.key.as_ref().and_then(|k| k.buffer_usage_bits.as_ref()).unwrap_or(&default_usage);
-
-    debug_assert!(has_all_required_usage_bits(usage, b_usage));
-    let a_shared_bits = shared_usage_bits_count(usage, a_usage);
-    let b_shared_bits = shared_usage_bits_count(usage, b_usage);
-    a_shared_bits >= b_shared_bits
+    Some((shared_usage_bits_count(usage, entry_usage), f64::from(cost)))
 }
 
 /// Breaks ties in a platform-specific way among the list of `PixelFormat`s that a set of
@@ -130,7 +93,8 @@ impl UsagePixelFormatCost {
     ///
     /// # Panics
     /// Panics if `constraints.image_format_constraints` is `None` or either index is out of bounds.
-    pub fn compare(
+    #[cfg(test)]
+    fn compare(
         &self,
         constraints: &fsysmem2::BufferCollectionConstraints,
         image_format_constraints_index_a: usize,
@@ -138,7 +102,13 @@ impl UsagePixelFormatCost {
     ) -> Ordering {
         let cost_a = self.get_cost(constraints, image_format_constraints_index_a);
         let cost_b = self.get_cost(constraints, image_format_constraints_index_b);
+        Self::compare_costs(cost_a, cost_b)
+    }
 
+    /// Compares two pre-computed costs returned by [`Self::get_cost`], returning
+    /// [`Ordering::Less`] if `cost_a` is lower cost, [`Ordering::Equal`] if they are equal or
+    /// either is `NaN`, and [`Ordering::Greater`] if `cost_a` is higher cost.
+    pub fn compare_costs(cost_a: f64, cost_b: f64) -> Ordering {
         if cost_a < cost_b {
             Ordering::Less
         } else if cost_a > cost_b {
@@ -148,18 +118,49 @@ impl UsagePixelFormatCost {
         }
     }
 
-    fn get_cost(
+    /// Computes the resolved cost of
+    /// `constraints.image_format_constraints[image_format_constraints_index]` (falling back to
+    /// `f64::MAX`, never `NaN`, if no entry matches).
+    ///
+    /// When two matching entries share the same number of usage bits, the later entry in `entries`
+    /// wins (`>=`), allowing board-specific cost tables appended after generic cost tables to
+    /// override earlier entries.
+    ///
+    /// Callers selecting a minimum across many candidates can call this once per candidate and
+    /// cache the best cost rather than re-scanning the cost table for the incumbent best on every
+    /// comparison.
+    ///
+    /// # Panics
+    /// Panics if `constraints.image_format_constraints` is `None` or
+    /// `image_format_constraints_index` is out of bounds.
+    pub fn get_cost(
         &self,
         constraints: &fsysmem2::BufferCollectionConstraints,
         image_format_constraints_index: usize,
     ) -> f64 {
-        let mut best_match: Option<&fsysmem2::FormatCostEntry> = None;
+        let image_format_constraints = constraints
+            .image_format_constraints
+            .as_ref()
+            .expect("image_format_constraints must be present");
+        debug_assert!(image_format_constraints_index < image_format_constraints.len());
+
+        let Some(query_pfm) = sysmem_version::pixel_format_and_modifier_from_constraints(
+            &image_format_constraints[image_format_constraints_index],
+        ) else {
+            return DEFAULT_COST;
+        };
+        let default_usage = fsysmem2::BufferUsage::default();
+        let usage = constraints.usage.as_ref().unwrap_or(&default_usage);
+
+        let mut best: Option<(u32, f64)> = None;
         for entry in &self.entries {
-            if is_better_match(constraints, image_format_constraints_index, entry, best_match) {
-                best_match = Some(entry);
+            if let Some((shared_bits, cost)) = match_entry(&query_pfm, usage, entry)
+                && best.is_none_or(|(best_bits, _)| shared_bits >= best_bits)
+            {
+                best = Some((shared_bits, cost));
             }
         }
-        best_match.and_then(|e| e.cost).map(f64::from).unwrap_or(DEFAULT_COST)
+        best.map(|(_, cost)| cost).unwrap_or(DEFAULT_COST)
     }
 }
 

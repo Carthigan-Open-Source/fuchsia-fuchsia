@@ -128,7 +128,7 @@ impl TokenNode {
         true
     }
 
-    pub fn take_buffer_collection_request(&mut self) -> Option<CollectionServerEnd> {
+    fn take_buffer_collection_request(&mut self) -> Option<CollectionServerEnd> {
         self.buffer_collection_request.take()
     }
 
@@ -316,8 +316,7 @@ fn handle_token_request<O: NodeOwner>(
         Req::SyncV1 { responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version1);
-            let ch = responder.control_handle().clone();
-            handle_sync(&mut *o, node_id, ConnectionVersion::Version1, &ch, || responder.send())
+            handle_sync(&mut *o, node_id, ConnectionVersion::Version1, responder, |r| r.send())
         }
         Req::CloseV1 { control_handle } => {
             let mut o = owner.borrow_mut();
@@ -352,8 +351,12 @@ fn handle_token_request<O: NodeOwner>(
         Req::GetNodeRefV1 { responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version1);
-            let ch = responder.control_handle().clone();
-            match common_get_node_ref(&mut *o, node_id, ConnectionVersion::Version1, &ch) {
+            match common_get_node_ref(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version1,
+                responder.control_handle(),
+            ) {
                 Ok(ev) => {
                     let _ = responder.send(ev);
                     RequestOutcome::Continue
@@ -364,13 +367,12 @@ fn handle_token_request<O: NodeOwner>(
         Req::IsAlternateForV1 { node_ref, responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version1);
-            let ch = responder.control_handle().clone();
             match common_is_alternate_for(
                 &mut *o,
                 node_id,
                 node_ref,
                 ConnectionVersion::Version1,
-                &ch,
+                responder.control_handle(),
             ) {
                 IsAlternateOutcome::Ok(is_alt) => {
                     let _ = responder.send(Ok(is_alt));
@@ -394,7 +396,6 @@ fn handle_token_request<O: NodeOwner>(
                 c"gfx",
                 c"BufferCollectionToken::CombinedTokenServer::DuplicateSyncV1"
             );
-            let ch = responder.control_handle().clone();
             let children_to_create = {
                 let mut o = owner.borrow_mut();
                 set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version1);
@@ -403,7 +404,7 @@ fn handle_token_request<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version1,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "BufferCollectionToken::DuplicateSync() attempted when is_done_",
                     );
@@ -414,7 +415,7 @@ fn handle_token_request<O: NodeOwner>(
                             &mut *o,
                             node_id,
                             ConnectionVersion::Version1,
-                            &ch,
+                            responder.control_handle(),
                             zx::Status::INVALID_ARGS,
                             "DuplicateSync() rights_attenuation_mask 0 not permitted",
                         );
@@ -492,8 +493,7 @@ fn handle_token_request<O: NodeOwner>(
         Req::SyncV2 { responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
-            let ch = responder.control_handle().clone();
-            handle_sync(&mut *o, node_id, ConnectionVersion::Version2, &ch, || responder.send())
+            handle_sync(&mut *o, node_id, ConnectionVersion::Version2, responder, |r| r.send())
         }
         Req::ReleaseV2 { control_handle } => {
             let mut o = owner.borrow_mut();
@@ -539,8 +539,12 @@ fn handle_token_request<O: NodeOwner>(
         Req::GetNodeRefV2 { responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
-            let ch = responder.control_handle().clone();
-            match common_get_node_ref(&mut *o, node_id, ConnectionVersion::Version2, &ch) {
+            match common_get_node_ref(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version2,
+                responder.control_handle(),
+            ) {
                 Ok(ev) => {
                     let _ = responder.send(
                         fsysmem2_internal::CombinedBufferCollectionTokenGetNodeRefV2Response {
@@ -556,13 +560,12 @@ fn handle_token_request<O: NodeOwner>(
         Req::IsAlternateForV2 { payload, responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
-            let ch = responder.control_handle().clone();
             let Some(node_ref) = payload.node_ref else {
                 return fail_sync(
                     &mut *o,
                     node_id,
                     ConnectionVersion::Version2,
-                    &ch,
+                    responder.control_handle(),
                     zx::Status::BAD_STATE,
                     "IsAlternateFor() requires node_ref set",
                 );
@@ -572,7 +575,7 @@ fn handle_token_request<O: NodeOwner>(
                 node_id,
                 node_ref,
                 ConnectionVersion::Version2,
-                &ch,
+                responder.control_handle(),
             ) {
                 IsAlternateOutcome::Ok(is_alt) => {
                     let resp =
@@ -598,8 +601,7 @@ fn handle_token_request<O: NodeOwner>(
         Req::GetBufferCollectionIdV2 { responder } => {
             let mut o = owner.borrow_mut();
             set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
-            let ch = responder.control_handle().clone();
-            match handle_get_buffer_collection_id_v2(&mut *o, node_id, &ch) {
+            match handle_get_buffer_collection_id_v2(&mut *o, node_id, responder.control_handle()) {
                 Ok(id) => {
                     let resp =
                         fsysmem2_internal::CombinedBufferCollectionTokenGetBufferCollectionIdV2Response {
@@ -640,7 +642,6 @@ fn handle_token_request<O: NodeOwner>(
                 c"gfx",
                 c"BufferCollectionToken::CombinedTokenServer::DuplicateSyncV2"
             );
-            let ch = responder.control_handle().clone();
             let children_to_create = {
                 let mut o = owner.borrow_mut();
                 set_last_seen_version(&mut *o, node_id, ConnectionVersion::Version2);
@@ -649,7 +650,7 @@ fn handle_token_request<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version2,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "DuplicateSync() attempted when is_done_",
                     );
@@ -659,7 +660,7 @@ fn handle_token_request<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version2,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "DuplicateSync() requires rights_attenuation_masks set",
                     );
@@ -670,7 +671,7 @@ fn handle_token_request<O: NodeOwner>(
                             &mut *o,
                             node_id,
                             ConnectionVersion::Version2,
-                            &ch,
+                            responder.control_handle(),
                             zx::Status::INVALID_ARGS,
                             "DuplicateSync() rights_attenuation_mask 0 not permitted",
                         );

@@ -23,6 +23,16 @@ pub fn log_diffs_buffer_collection_info(
 }
 
 trait Diffable {
+    /// Returns `true` if `self` and `other` are known equal and `diff_into` is guaranteed to emit
+    /// nothing. Used to short-circuit identical subtrees before formatting child field names.
+    fn fast_eq(&self, _other: &Self) -> bool {
+        false
+    }
+
+    /// Emits field-level differences between `self` and `other`.
+    ///
+    /// Callers short-circuit equal values via [`Self::fast_eq`] before invoking `diff_into`, so
+    /// implementations for composite types do not need to re-check `self.fast_eq(other)`.
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str));
 }
 
@@ -57,6 +67,9 @@ fn diff_optional<T: Diffable>(
 ) {
     match (old, new) {
         (Some(o), Some(n)) => {
+            if o.fast_eq(n) {
+                return;
+            }
             let full_name = format!("{parent_field_name}.{child_field_name}");
             o.diff_into(&full_name, n, emit);
         }
@@ -81,6 +94,10 @@ macro_rules! diff_table_fields {
 }
 
 impl<T: Diffable + DiffBlank> Diffable for Vec<T> {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a.fast_eq(b))
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         if self.len() != other.len() {
             emit(&format!(
@@ -92,15 +109,22 @@ impl<T: Diffable + DiffBlank> Diffable for Vec<T> {
         let blank = T::blank();
         let count = self.len().max(other.len());
         for i in 0..count {
-            let element_field_name = format!("{field_name}[{i}]");
             let o_elem = self.get(i).unwrap_or(&blank);
             let n_elem = other.get(i).unwrap_or(&blank);
+            if o_elem.fast_eq(n_elem) {
+                continue;
+            }
+            let element_field_name = format!("{field_name}[{i}]");
             o_elem.diff_into(&element_field_name, n_elem, emit);
         }
     }
 }
 
 impl Diffable for bool {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         if self != other {
             emit(&format!("o{field_name}: {self} n{field_name}: {other}"));
@@ -109,6 +133,10 @@ impl Diffable for bool {
 }
 
 impl Diffable for u32 {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         if self != other {
             emit(&format!("o{field_name}: {self} n{field_name}: {other}"));
@@ -117,6 +145,10 @@ impl Diffable for u32 {
 }
 
 impl Diffable for u64 {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         if self != other {
             emit(&format!("o{field_name}: {self} n{field_name}: {other}"));
@@ -125,6 +157,10 @@ impl Diffable for u64 {
 }
 
 impl Diffable for String {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         if self != other {
             emit(&format!("o{field_name}: {self} n{field_name}: {other}"));
@@ -133,6 +169,10 @@ impl Diffable for String {
 }
 
 impl Diffable for fmath::SizeU {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         if self.width != other.width || self.height != other.height {
             emit(&format!(
@@ -144,24 +184,40 @@ impl Diffable for fmath::SizeU {
 }
 
 impl Diffable for fimages2::PixelFormat {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         self.into_primitive().diff_into(field_name, &other.into_primitive(), emit);
     }
 }
 
 impl Diffable for fimages2::PixelFormatModifier {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         self.into_primitive().diff_into(field_name, &other.into_primitive(), emit);
     }
 }
 
 impl Diffable for fimages2::ColorSpace {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         self.into_primitive().diff_into(field_name, &other.into_primitive(), emit);
     }
 }
 
 impl Diffable for fsysmem2::CoherencyDomain {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         self.into_primitive().diff_into(field_name, &other.into_primitive(), emit);
     }
@@ -194,12 +250,20 @@ impl Diffable for zx::EventPair {
 }
 
 impl Diffable for fsysmem2::Heap {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         diff_table_fields!(self, other, field_name, emit, heap_type, id);
     }
 }
 
 impl Diffable for fsysmem2::BufferMemorySettings {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         diff_table_fields!(
             self,
@@ -217,6 +281,10 @@ impl Diffable for fsysmem2::BufferMemorySettings {
 }
 
 impl Diffable for fsysmem2::ImageFormatConstraints {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         diff_table_fields!(
             self,
@@ -247,6 +315,10 @@ impl Diffable for fsysmem2::ImageFormatConstraints {
 }
 
 impl Diffable for fsysmem2::SingleBufferSettings {
+    fn fast_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn diff_into(&self, field_name: &str, other: &Self, emit: &mut dyn FnMut(&str)) {
         diff_table_fields!(
             self,
@@ -369,6 +441,79 @@ mod tests {
                 "o.settings.image_format_constraints.pad_for_block_size: 4 x 8 n.settings.image_format_constraints.pad_for_block_size: 16 x 32",
                 "o.settings.image_format_constraints.pad_beyond_image_size_bytes: 0 n.settings.image_format_constraints.pad_beyond_image_size_bytes: 4096",
             ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn equal_length_vecs_heap_and_vmo_buffer_diffs_are_reported() {
+        let mut a = sample_bci(4096, 64);
+        let mut b = sample_bci(4096, 64);
+
+        // Equal-length `color_spaces`: index 0 matches (skipped), index 1 differs (emitted).
+        let ifc_a = a.settings.as_mut().unwrap().image_format_constraints.as_mut().unwrap();
+        ifc_a.color_spaces = Some(vec![fimages2::ColorSpace::Srgb, fimages2::ColorSpace::Rec709]);
+        ifc_a.required_max_size_list = Some(vec![
+            fmath::SizeU { width: 64, height: 64 },
+            fmath::SizeU { width: 128, height: 128 },
+        ]);
+
+        let ifc_b = b.settings.as_mut().unwrap().image_format_constraints.as_mut().unwrap();
+        ifc_b.color_spaces =
+            Some(vec![fimages2::ColorSpace::Srgb, fimages2::ColorSpace::Rec601Pal]);
+        ifc_b.required_max_size_list = Some(vec![
+            fmath::SizeU { width: 64, height: 64 },
+            fmath::SizeU { width: 256, height: 128 },
+        ]);
+
+        // Differing `heap`.
+        let heap_b =
+            b.settings.as_mut().unwrap().buffer_settings.as_mut().unwrap().heap.as_mut().unwrap();
+        heap_b.id = Some(42);
+
+        // Equal-length `buffers` with differing `vmo_usable_start`, plus a second buffer carrying
+        // a `zx::Vmo` to verify `VmoBuffer` never short-circuits.
+        let vmo_a = zx::Vmo::create(4096).unwrap();
+        let vmo_b = zx::Vmo::create(4096).unwrap();
+        a.buffers = Some(vec![
+            fsysmem2::VmoBuffer { vmo_usable_start: Some(0), ..Default::default() },
+            fsysmem2::VmoBuffer {
+                vmo: Some(vmo_a),
+                vmo_usable_start: Some(0),
+                ..Default::default()
+            },
+        ]);
+        b.buffers = Some(vec![
+            fsysmem2::VmoBuffer { vmo_usable_start: Some(4096), ..Default::default() },
+            fsysmem2::VmoBuffer {
+                vmo: Some(vmo_b),
+                vmo_usable_start: Some(0),
+                ..Default::default()
+            },
+        ]);
+
+        let mut lines = Vec::new();
+        log_diffs_buffer_collection_info(&a, &b, &mut |line| lines.push(line.to_string()));
+
+        // `color_spaces[0]` is identical -> skipped; `[1]` differs -> emitted.
+        assert!(!lines.iter().any(|l| l.contains(".color_spaces[0]")), "got {lines:?}");
+        assert!(lines.iter().any(|l| l.contains(".color_spaces[1]")), "got {lines:?}");
+
+        // `required_max_size_list[0]` is identical -> skipped; `[1]` differs -> emitted.
+        assert!(!lines.iter().any(|l| l.contains(".required_max_size_list[0]")), "got {lines:?}");
+        assert!(lines.iter().any(|l| l.contains(".required_max_size_list[1]")), "got {lines:?}");
+
+        // `heap.id` differs, `heap.heap_type` is identical -> skipped.
+        assert!(lines.iter().any(|l| l.contains(".settings.buffer_settings.heap.id")));
+        assert!(!lines.iter().any(|l| l.contains(".settings.buffer_settings.heap.heap_type")));
+
+        // Equal-length `buffers`: no `.buffers.len()` diff, `[0].vmo_usable_start` emitted,
+        // `[1].vmo` emits the unexpected-Vmo diagnostic (confirming `VmoBuffer` never short-circuits).
+        assert!(!lines.iter().any(|l| l.contains(".buffers.len()")), "got {lines:?}");
+        assert!(lines.iter().any(|l| l.contains(".buffers[0].vmo_usable_start")), "got {lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Why did we call zx::Vmo diff_into?")
+                && l.contains(".buffers[1].vmo")),
+            "got {lines:?}"
         );
     }
 }

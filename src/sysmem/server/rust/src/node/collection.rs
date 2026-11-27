@@ -368,8 +368,7 @@ fn handle_collection_request_v1<O: NodeOwner>(
     match req {
         CollReqV1::Sync { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            handle_sync(&mut *o, node_id, ConnectionVersion::Version1, &ch, || responder.send())
+            handle_sync(&mut *o, node_id, ConnectionVersion::Version1, responder, |r| r.send())
         }
         CollReqV1::Close { control_handle } => handle_release(
             &mut *owner.borrow_mut(),
@@ -379,8 +378,12 @@ fn handle_collection_request_v1<O: NodeOwner>(
         ),
         CollReqV1::GetNodeRef { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match common_get_node_ref(&mut *o, node_id, ConnectionVersion::Version1, &ch) {
+            match common_get_node_ref(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version1,
+                responder.control_handle(),
+            ) {
                 Ok(ev) => {
                     let _ = responder.send(ev);
                     RequestOutcome::Continue
@@ -390,13 +393,12 @@ fn handle_collection_request_v1<O: NodeOwner>(
         }
         CollReqV1::IsAlternateFor { node_ref, responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
             match common_is_alternate_for(
                 &mut *o,
                 node_id,
                 node_ref,
                 ConnectionVersion::Version1,
-                &ch,
+                responder.control_handle(),
             ) {
                 IsAlternateOutcome::Ok(is_alt) => {
                     let _ = responder.send(Ok(is_alt));
@@ -487,13 +489,16 @@ fn handle_collection_request_v1<O: NodeOwner>(
         CollReqV1::WaitForBuffersAllocated { responder } => {
             fuchsia_trace::duration!(c"gfx", c"BufferCollection::V1::WaitForBuffersAllocated");
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            let trace_scope =
-                match common_wait_stage1(&mut *o, node_id, ConnectionVersion::Version1, false, &ch)
-                {
-                    Ok(scope) => scope,
-                    Err(outcome) => return outcome,
-                };
+            let trace_scope = match common_wait_stage1(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version1,
+                false,
+                responder.control_handle(),
+            ) {
+                Ok(scope) => scope,
+                Err(outcome) => return outcome,
+            };
             o.tree_mut()
                 .get_mut(node_id)
                 .expect("node exists")
@@ -509,8 +514,12 @@ fn handle_collection_request_v1<O: NodeOwner>(
         }
         CollReqV1::CheckBuffersAllocated { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match common_check_stage1(&mut *o, node_id, ConnectionVersion::Version1, &ch) {
+            match common_check_stage1(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version1,
+                responder.control_handle(),
+            ) {
                 Ok(None) => {
                     let _ = responder.send(zx::sys::ZX_OK);
                     RequestOutcome::Continue
@@ -561,8 +570,7 @@ fn handle_collection_request_v2<O: NodeOwner>(
     match req {
         CollReqV2::Sync { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            handle_sync(&mut *o, node_id, ConnectionVersion::Version2, &ch, || responder.send())
+            handle_sync(&mut *o, node_id, ConnectionVersion::Version2, responder, |r| r.send())
         }
         CollReqV2::Release { control_handle } => handle_release(
             &mut *owner.borrow_mut(),
@@ -572,8 +580,12 @@ fn handle_collection_request_v2<O: NodeOwner>(
         ),
         CollReqV2::GetNodeRef { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match common_get_node_ref(&mut *o, node_id, ConnectionVersion::Version2, &ch) {
+            match common_get_node_ref(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version2,
+                responder.control_handle(),
+            ) {
                 Ok(ev) => {
                     let _ = responder.send(fsysmem2::NodeGetNodeRefResponse {
                         node_ref: Some(ev),
@@ -586,13 +598,12 @@ fn handle_collection_request_v2<O: NodeOwner>(
         }
         CollReqV2::IsAlternateFor { payload, responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
             let Some(node_ref) = payload.node_ref else {
                 return fail_sync(
                     &mut *o,
                     node_id,
                     ConnectionVersion::Version2,
-                    &ch,
+                    responder.control_handle(),
                     zx::Status::BAD_STATE,
                     "IsAlternateFor() requires node_ref set",
                 );
@@ -602,7 +613,7 @@ fn handle_collection_request_v2<O: NodeOwner>(
                 node_id,
                 node_ref,
                 ConnectionVersion::Version2,
-                &ch,
+                responder.control_handle(),
             ) {
                 IsAlternateOutcome::Ok(is_alt) => {
                     let resp = fsysmem2::NodeIsAlternateForResponse {
@@ -625,8 +636,7 @@ fn handle_collection_request_v2<O: NodeOwner>(
         }
         CollReqV2::GetBufferCollectionId { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match handle_get_buffer_collection_id_v2(&mut *o, node_id, &ch) {
+            match handle_get_buffer_collection_id_v2(&mut *o, node_id, responder.control_handle()) {
                 Ok(id) => {
                     let resp = fsysmem2::NodeGetBufferCollectionIdResponse {
                         buffer_collection_id: Some(id),
@@ -759,13 +769,12 @@ fn handle_collection_request_v2<O: NodeOwner>(
         CollReqV2::WaitForAllBuffersAllocated { responder } => {
             fuchsia_trace::duration!(c"gfx", c"BufferCollection::V2::WaitForAllBuffersAllocated");
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
             let trace_scope = match common_wait_stage1(
                 &mut *o,
                 node_id,
                 ConnectionVersion::Version2,
                 true,
-                &ch,
+                responder.control_handle(),
             ) {
                 Ok(scope) => scope,
                 Err(outcome) => return outcome,
@@ -785,8 +794,12 @@ fn handle_collection_request_v2<O: NodeOwner>(
         }
         CollReqV2::CheckAllBuffersAllocated { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match common_check_stage1(&mut *o, node_id, ConnectionVersion::Version2, &ch) {
+            match common_check_stage1(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version2,
+                responder.control_handle(),
+            ) {
                 Ok(None) => {
                     let _ = responder.send(Ok(()));
                     RequestOutcome::Continue
@@ -1204,7 +1217,7 @@ fn get_usage_based_rights_attenuation(props: &NodeProperties) -> u32 {
 
 /// Computes the effective client VMO rights for `props`:
 /// `MAX_CLIENT_VMO_RIGHTS & usage_rights & rights_attenuation_mask`.
-pub fn get_client_vmo_rights(props: &NodeProperties) -> zx::Rights {
+fn get_client_vmo_rights(props: &NodeProperties) -> zx::Rights {
     let bits = MAX_CLIENT_VMO_RIGHTS.bits()
         & get_usage_based_rights_attenuation(props)
         & props.rights_attenuation_mask;

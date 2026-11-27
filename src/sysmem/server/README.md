@@ -1,54 +1,35 @@
-### Sysmem
+# Sysmem Server
 
-## Sysmem Driver Environment
+Sysmem runs as the `/bootstrap/sysmem` Rust component (`//src/sysmem/server:sysmem_cmp`,
+implemented under `src/sysmem/server/rust/`).
 
-Sysmem initially will run in the platform bus driver's devhost process, because
-driver to driver communication is currently easiest when a driver with incoming
-connections runs there.  Later on, it'll run in its own devhost.
+## Architecture
 
-Sysmem code must not fail the whole process, only failing/closing the specific
-context that failed, because multiple clients in general will be connected to
-the process that sysmem is running in (among other reasons).
+- **Component & Entrypoint** (`rust/src/main.rs`, `meta/sysmem.cml`): Single-threaded
+  `fuchsia_async::LocalExecutor` component serving `fuchsia.sysmem.Allocator` (v1),
+  `fuchsia.sysmem2.Allocator` (v2), and `fuchsia.hardware.sysmem.Sysmem` (heap/secure-memory
+  registration from board drivers).
+- **Fault Isolation**: Sysmem serves multiple independent clients in a single process. Client
+  protocol errors or unsatisfiable buffer constraints must only fail the affected node, subtree,
+  or `LogicalBufferCollection` - never the server process itself.
+- **Core Modules** (`rust/src/`):
+  - `sysmem.rs`: Top-level server state, structured config & format-cost table loading, BTI
+    acquisition, memory allocator registry, `SecureMem` lifecycle, Inspect, and Cobalt metrics.
+  - `logical_buffer_collection.rs`: Multi-participant buffer collection coordination, VMO
+    allocation/zeroing, strong/weak VMO lifetime tracking, and `AttachToken` / `must_match_vmo`
+    handling.
+  - `node/` & `node_properties.rs` & `arena.rs`: Generational-arena node tree and FIDL request
+    handlers for `BufferCollectionToken` (V1/V2 multiplexed via `combined_token.fidl`),
+    `BufferCollection`, `BufferCollectionTokenGroup`, and `OrphanedNode`.
+  - `sanitized_constraints.rs`, `pad_for_block_size.rs`, `usage_pixel_format_cost.rs`: Constraint
+    sanitization, `DO_NOT_CARE` fanout, aggregation, padding, and platform format-cost selection.
+  - `memory_allocator.rs`, `contiguous_pooled_memory_allocator.rs`, `external_memory_allocator.rs`,
+    `protected_ranges.rs`, `region_bookkeeper.rs`: System RAM, contiguous pooled RAM, external
+    driver heaps, hardware-protected memory range management, unused-page guard checking, and
+    page loaning.
+- **C++ Test Harness FFI** (`rust/ffi/`): Exposes an opaque C ABI (`sysmem_rust_server_*`) used
+  by in-process C++ display unit tests (`FakeSysmemDeviceHierarchy`).
 
-## Connecting to sysmem
+## Protocol Documentation
 
-A child driver of the platform bus driver can connect to sysmem by the client
-being instantiated with the TBD_SYSMEM protocol, which loads the sysmem client
-proxy driver into the client driver's devhost process.  Or, the child driver may
-also be loaded directly into the platform bus driver's devhost process.  Either
-way, the client driver requests the TBD_SYSMEM protocol to get a limited C ABI
-protocol that allows sending sysmem the server end of a
-fuchsia.sysmem.Allocator channel.  The client driver can then make FIDL
-requests using the client end of that channel.
-
-A zircon non-driver (aka "user mode") process (such as virtcon) can connect to
-sysmem by requesting fuchsia.sysmem.Allocator service (from among zircon
-services), and make requests using the client end of that channel (like a normal
-service request).  This is achieved via a sysmem zircon service that brokers the
-FIDL protocol request through to the sysmem driver.
-
-A garnet (etc) non-driver program can connect to sysmem by requesting
-fuchsia.sysmem.Allocator service (from among garnet services), and make
-requests using the client end of that channel.  This is achieved by having
-svcmgr garnet code broker the sysmem protocol request through to the zircon
-sysmem service which in turn sends the request to the sysmem zircon driver.
-
-This way, all of the following categories of clients (potential participants)
-can connect to sysmem:
-  * Zircon drivers (must be child of platform bus driver for now)
-  * Garnet+ drivers (must be child of platform bus driver for now)
-  * Zircon processes (non-driver zircon processes)
-  * Garnet processes (non-driver garnet processes)
-
-Regardless of how a client connects, the client ends up with a
-fuchsia.sysmem.Allocator client channel, on which FIDL requests can be made.
-
-## Serving FIDL in sysmem driver
-
-Fidl is served from the sysmem driver, including async request completion, by
-using SimpleBinding<>, which together with FIDL C generated code acts a lot like
-Binding<> does when used with FIDL C++ generated code.
-
-## Sysmem protocol description
-
-See comments in allocator.fidl and related files.
+See the FIDL definitions in `//sdk/fidl/fuchsia.sysmem2/` (and legacy `//sdk/fidl/fuchsia.sysmem/`).

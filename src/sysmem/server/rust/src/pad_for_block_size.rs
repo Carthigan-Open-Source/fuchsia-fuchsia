@@ -951,25 +951,26 @@ mod tests {
         assert_eq!(without_blocks_bytes, with_blocks_bytes);
     }
 
-    #[fuchsia::test]
-    fn mini_stress() {
+    struct MiniStressConfig {
+        inner_tries_per_outer_try: u64,
+        max_block_size_dim_log2: u32,
+        max_dimension: u32,
+        max_size_alignment_dim_log2: u32,
+        max_bytes_per_row_divisor_factor: u32,
+        verify_tightness: bool,
+    }
+
+    fn run_mini_stress(cfg: MiniStressConfig) {
         // Bounded duration so sanitizer / slow-hardware builds finish well within test timeouts
         // while still running at least `MIN_PROBES` probes.
         const MAX_DURATION: Duration = Duration::from_millis(3000);
         const MIN_PROBES: u64 = 100_000;
         const MAX_PROBES: u64 = 10_000_000;
-        const INNER_TRIES_PER_OUTER_TRY: u64 = 80;
 
         const MIN_BLOCK_SIZE_DIM_LOG2: u32 = 1;
-        const MAX_BLOCK_SIZE_DIM_LOG2: u32 = 12;
         const MIN_DIMENSION: u32 = 1;
-        // Keeping dimensions bounded increases the probability of hitting tight boundary cases.
-        const MAX_DIMENSION: u32 = 16384;
         const MIN_SIZE_ALIGNMENT_DIM_LOG2: u32 = 0;
-        const MAX_SIZE_ALIGNMENT_DIM_LOG2: u32 = 12;
         const MIN_BYTES_PER_ROW_DIVISOR: u32 = 1;
-        // Intentionally includes non-power-of-2 factors (1..=23) to stress general divisibility.
-        const MAX_BYTES_PER_ROW_DIVISOR_FACTOR: u32 = 23;
         const MAX_SIZE_NOT_CAPPED: fmath::SizeU =
             fmath::SizeU { width: 0x7FFF_FFFF, height: 0xFFFF_FFFF };
 
@@ -994,9 +995,9 @@ mod tests {
             || (probe_count < MAX_PROBES && begin_time.elapsed() < MAX_DURATION)
         {
             let block_width =
-                1u32 << prng.random_range(MIN_BLOCK_SIZE_DIM_LOG2..=MAX_BLOCK_SIZE_DIM_LOG2);
+                1u32 << prng.random_range(MIN_BLOCK_SIZE_DIM_LOG2..=cfg.max_block_size_dim_log2);
             let block_height =
-                1u32 << prng.random_range(MIN_BLOCK_SIZE_DIM_LOG2..=MAX_BLOCK_SIZE_DIM_LOG2);
+                1u32 << prng.random_range(MIN_BLOCK_SIZE_DIM_LOG2..=cfg.max_block_size_dim_log2);
             let block_size = fmath::SizeU { width: block_width, height: block_height };
             let pixel_format = NON_TILED_SINGLE_PLANE_FORMATS
                 [prng.random_range(0..NON_TILED_SINGLE_PLANE_FORMATS.len())];
@@ -1007,21 +1008,21 @@ mod tests {
                 })
                 .unwrap();
             let bytes_per_row_divisor = checked_lcm_u32(
-                prng.random_range(MIN_BYTES_PER_ROW_DIVISOR..=MAX_BYTES_PER_ROW_DIVISOR_FACTOR),
+                prng.random_range(MIN_BYTES_PER_ROW_DIVISOR..=cfg.max_bytes_per_row_divisor_factor),
                 stride_bytes_per_width_pixel * block_size.width,
             )
             .unwrap();
             let size_alignment_width = 1u32
-                << prng.random_range(MIN_SIZE_ALIGNMENT_DIM_LOG2..=MAX_SIZE_ALIGNMENT_DIM_LOG2);
+                << prng.random_range(MIN_SIZE_ALIGNMENT_DIM_LOG2..=cfg.max_size_alignment_dim_log2);
             let size_alignment_height = 1u32
-                << prng.random_range(MIN_SIZE_ALIGNMENT_DIM_LOG2..=MAX_SIZE_ALIGNMENT_DIM_LOG2);
+                << prng.random_range(MIN_SIZE_ALIGNMENT_DIM_LOG2..=cfg.max_size_alignment_dim_log2);
             let allocate_width = check_round_up_u32(
-                prng.random_range(MIN_DIMENSION..=MAX_DIMENSION),
+                prng.random_range(MIN_DIMENSION..=cfg.max_dimension),
                 size_alignment_width,
             )
             .unwrap();
             let allocate_height = check_round_up_u32(
-                prng.random_range(MIN_DIMENSION..=MAX_DIMENSION),
+                prng.random_range(MIN_DIMENSION..=cfg.max_dimension),
                 size_alignment_height,
             )
             .unwrap();
@@ -1029,12 +1030,12 @@ mod tests {
             let min_size_height = prng.random_range(MIN_DIMENSION..=allocate_height);
             let is_max_size_capped: bool = prng.random();
             let max_size_width = if is_max_size_capped {
-                prng.random_range(allocate_width..=MAX_DIMENSION)
+                prng.random_range(allocate_width..=cfg.max_dimension)
             } else {
                 MAX_SIZE_NOT_CAPPED.width
             };
             let max_size_height = if is_max_size_capped {
-                prng.random_range(allocate_height..=MAX_DIMENSION)
+                prng.random_range(allocate_height..=cfg.max_dimension)
             } else {
                 MAX_SIZE_NOT_CAPPED.height
             };
@@ -1047,7 +1048,7 @@ mod tests {
             let max_bytes_per_row = if is_bytes_per_row_capped {
                 prng.random_range(
                     min_bytes_per_row
-                        ..=(min_bytes_per_row + MAX_DIMENSION * stride_bytes_per_width_pixel),
+                        ..=(min_bytes_per_row + cfg.max_dimension * stride_bytes_per_width_pixel),
                 )
             } else {
                 0xFFFF_FFFF
@@ -1078,16 +1079,15 @@ mod tests {
                 allocate_height,
             )
             .unwrap_or_else(|e| panic!("seed={seed} allocate format failed: {e:?}"));
-            let without_blocks_bytes = image_format::image_size(&image_format).unwrap();
+            let buffer_settings_size_bytes = image_format::image_size(&image_format).unwrap();
             let expected_without_blocks_bytes = check_round_up_u64(
                 u64::from(stride_bytes_per_width_pixel) * u64::from(allocate_width),
                 u64::from(bytes_per_row_divisor),
             )
             .unwrap()
                 * u64::from(allocate_height);
-            assert_eq!(expected_without_blocks_bytes, without_blocks_bytes, "seed={seed}");
+            assert_eq!(expected_without_blocks_bytes, buffer_settings_size_bytes, "seed={seed}");
 
-            let buffer_settings_size_bytes = without_blocks_bytes;
             let with_blocks_bytes = padded_size_from_block_size(
                 &image_constraints,
                 buffer_settings_size_bytes,
@@ -1100,6 +1100,66 @@ mod tests {
             constraints_for_block_aligned.max_bytes_per_row = None;
             constraints_for_block_aligned.max_width_times_height = None;
             constraints_for_block_aligned.size_alignment = None;
+
+            if cfg.verify_tightness {
+                let get_actual_padding = |height: u32| -> u64 {
+                    let max_row_size = check_round_down_u64(
+                        buffer_settings_size_bytes / u64::from(height),
+                        u64::from(bytes_per_row_divisor),
+                    )
+                    .unwrap();
+                    let mut max_width = max_row_size / u64::from(stride_bytes_per_width_pixel);
+                    max_width = max_width.min(u64::from(max_size_width));
+                    max_width = max_width.min(
+                        check_round_down_u64(
+                            u64::from(max_bytes_per_row),
+                            u64::from(bytes_per_row_divisor),
+                        )
+                        .unwrap()
+                            / u64::from(stride_bytes_per_width_pixel),
+                    );
+                    max_width =
+                        check_round_down_u64(max_width, u64::from(size_alignment_width)).unwrap();
+                    if max_width < u64::from(min_size_width) {
+                        return 0;
+                    }
+                    let Ok(non_aligned) = image_format::constraints_to_image_format(
+                        &image_constraints,
+                        max_width as u32,
+                        height,
+                    ) else {
+                        return 0;
+                    };
+                    let non_aligned_size = image_format::image_size(&non_aligned).unwrap();
+                    let aligned_w =
+                        check_round_up_u64(max_width, u64::from(block_width)).unwrap() as u32;
+                    let aligned_h = check_round_up_u64(u64::from(height), u64::from(block_height))
+                        .unwrap() as u32;
+                    let Ok(aligned) = image_format::constraints_to_image_format(
+                        &constraints_for_block_aligned,
+                        aligned_w,
+                        aligned_h,
+                    ) else {
+                        return 0;
+                    };
+                    let aligned_size = image_format::image_size(&aligned).unwrap();
+                    aligned_size - non_aligned_size
+                };
+
+                let h1 = check_round_up_u32(min_size_height, size_alignment_height).unwrap();
+                let padding1 = get_actual_padding(h1);
+                let h2 = check_round_up_u64(
+                    check_round_down_u64(u64::from(h1) - 1, u64::from(block_height)).unwrap()
+                        + u64::from(block_height)
+                        + 1,
+                    u64::from(size_alignment_height),
+                )
+                .unwrap() as u32;
+                let padding2 = if h2 <= max_size_height { get_actual_padding(h2) } else { 0 };
+                let expected_with_blocks_bytes =
+                    buffer_settings_size_bytes + padding1.max(padding2);
+                assert_eq!(expected_with_blocks_bytes, with_blocks_bytes, "seed={seed} not tight");
+            }
 
             let min_probe_width =
                 u64::from(check_round_up_u32(min_size_width, size_alignment_width).unwrap());
@@ -1133,7 +1193,7 @@ mod tests {
             max_probe_height =
                 check_round_down_u64(max_probe_height, u64::from(size_alignment_height)).unwrap();
 
-            for _ in 0..INNER_TRIES_PER_OUTER_TRY {
+            for _ in 0..cfg.inner_tries_per_outer_try {
                 probe_count += 1;
 
                 let probe_width = check_round_up_u32(
@@ -1189,270 +1249,34 @@ mod tests {
         assert!(probe_success_count > 0);
     }
 
+    #[fuchsia::test]
+    fn mini_stress() {
+        run_mini_stress(MiniStressConfig {
+            inner_tries_per_outer_try: 80,
+            max_block_size_dim_log2: 12,
+            // Keeping dimensions bounded increases the probability of hitting tight boundary cases.
+            max_dimension: 16384,
+            max_size_alignment_dim_log2: 12,
+            // Intentionally includes non-power-of-2 factors (1..=23) to stress general divisibility.
+            max_bytes_per_row_divisor_factor: 23,
+            verify_tightness: false,
+        });
+    }
+
     // Denser small-dimension stress test that verifies both upper-bound soundness (via random
     // probes) and exact tightness against the two candidate heights. Because the tightness check
     // mirrors the production candidate-height math, the independent random probes (and keeping
     // `mini_stress` alongside `mini_stress_2`) remain essential to catch shared-math bugs.
     #[fuchsia::test]
     fn mini_stress_2() {
-        const MAX_DURATION: Duration = Duration::from_millis(3000);
-        const MIN_PROBES: u64 = 100_000;
-        const MAX_PROBES: u64 = 10_000_000;
-        const INNER_TRIES_PER_OUTER_TRY: u64 = 40;
-
-        const MIN_BLOCK_SIZE_DIM_LOG2: u32 = 1;
-        const MAX_BLOCK_SIZE_DIM_LOG2: u32 = 6;
-        const MIN_DIMENSION: u32 = 1;
-        const MAX_DIMENSION: u32 = 256;
-        const MIN_SIZE_ALIGNMENT_DIM_LOG2: u32 = 0;
-        const MAX_SIZE_ALIGNMENT_DIM_LOG2: u32 = 6;
-        const MIN_BYTES_PER_ROW_DIVISOR: u32 = 1;
-        const MAX_BYTES_PER_ROW_DIVISOR_FACTOR: u32 = 8;
-        const MAX_SIZE_NOT_CAPPED: fmath::SizeU =
-            fmath::SizeU { width: 0x7FFF_FFFF, height: 0xFFFF_FFFF };
-
-        let seed: u64 = 0x5EED_0001;
-        let mut prng = StdRng::seed_from_u64(seed);
-        let linear = fimages2::PixelFormatModifier::Linear;
-
-        let mut probe_success_count: u64 = 0;
-        let mut probe_count: u64 = 0;
-        let begin_time = Instant::now();
-
-        while probe_success_count == 0
-            || probe_count < MIN_PROBES
-            || (probe_count < MAX_PROBES && begin_time.elapsed() < MAX_DURATION)
-        {
-            let block_width =
-                1u32 << prng.random_range(MIN_BLOCK_SIZE_DIM_LOG2..=MAX_BLOCK_SIZE_DIM_LOG2);
-            let block_height =
-                1u32 << prng.random_range(MIN_BLOCK_SIZE_DIM_LOG2..=MAX_BLOCK_SIZE_DIM_LOG2);
-            let block_size = fmath::SizeU { width: block_width, height: block_height };
-            let pixel_format = NON_TILED_SINGLE_PLANE_FORMATS
-                [prng.random_range(0..NON_TILED_SINGLE_PLANE_FORMATS.len())];
-            let stride_bytes_per_width_pixel =
-                image_format::stride_bytes_per_width_pixel(&fsysmem2::PixelFormatAndModifier {
-                    pixel_format,
-                    pixel_format_modifier: linear,
-                })
-                .unwrap();
-            let bytes_per_row_divisor = checked_lcm_u32(
-                prng.random_range(MIN_BYTES_PER_ROW_DIVISOR..=MAX_BYTES_PER_ROW_DIVISOR_FACTOR),
-                stride_bytes_per_width_pixel * block_size.width,
-            )
-            .unwrap();
-            let size_alignment_width = 1u32
-                << prng.random_range(MIN_SIZE_ALIGNMENT_DIM_LOG2..=MAX_SIZE_ALIGNMENT_DIM_LOG2);
-            let size_alignment_height = 1u32
-                << prng.random_range(MIN_SIZE_ALIGNMENT_DIM_LOG2..=MAX_SIZE_ALIGNMENT_DIM_LOG2);
-            let allocate_width = check_round_up_u32(
-                prng.random_range(MIN_DIMENSION..=MAX_DIMENSION),
-                size_alignment_width,
-            )
-            .unwrap();
-            let allocate_height = check_round_up_u32(
-                prng.random_range(MIN_DIMENSION..=MAX_DIMENSION),
-                size_alignment_height,
-            )
-            .unwrap();
-            let min_size_width = prng.random_range(MIN_DIMENSION..=allocate_width);
-            let min_size_height = prng.random_range(MIN_DIMENSION..=allocate_height);
-            let is_max_size_capped: bool = prng.random();
-            let max_size_width = if is_max_size_capped {
-                prng.random_range(allocate_width..=MAX_DIMENSION)
-            } else {
-                MAX_SIZE_NOT_CAPPED.width
-            };
-            let max_size_height = if is_max_size_capped {
-                prng.random_range(allocate_height..=MAX_DIMENSION)
-            } else {
-                MAX_SIZE_NOT_CAPPED.height
-            };
-            let is_bytes_per_row_capped: bool = prng.random();
-            let min_bytes_per_row = check_round_up_u32(
-                allocate_width * stride_bytes_per_width_pixel,
-                bytes_per_row_divisor,
-            )
-            .unwrap();
-            let max_bytes_per_row = if is_bytes_per_row_capped {
-                prng.random_range(
-                    min_bytes_per_row
-                        ..=(min_bytes_per_row + MAX_DIMENSION * stride_bytes_per_width_pixel),
-                )
-            } else {
-                0xFFFF_FFFF
-            };
-
-            let image_constraints = fsysmem2::ImageFormatConstraints {
-                pixel_format: Some(pixel_format),
-                pixel_format_modifier: Some(linear),
-                min_size: Some(fmath::SizeU { width: min_size_width, height: min_size_height }),
-                required_max_size_list: Some(vec![fmath::SizeU {
-                    width: allocate_width,
-                    height: allocate_height,
-                }]),
-                pad_for_block_size: Some(block_size),
-                max_size: Some(fmath::SizeU { width: max_size_width, height: max_size_height }),
-                bytes_per_row_divisor: Some(bytes_per_row_divisor),
-                size_alignment: Some(fmath::SizeU {
-                    width: size_alignment_width,
-                    height: size_alignment_height,
-                }),
-                max_bytes_per_row: Some(max_bytes_per_row),
-                ..Default::default()
-            };
-
-            let Ok(image_format) = image_format::constraints_to_image_format(
-                &image_constraints,
-                allocate_width,
-                allocate_height,
-            ) else {
-                continue;
-            };
-            let buffer_settings_size_bytes = image_format::image_size(&image_format).unwrap();
-            let with_blocks_bytes = padded_size_from_block_size(
-                &image_constraints,
-                buffer_settings_size_bytes,
-                &mut mute_complain,
-            )
-            .unwrap_or_else(|_| panic!("seed={seed} padded_size_from_block_size failed"));
-
-            let mut constraints_for_block_aligned = image_constraints.clone();
-            constraints_for_block_aligned.max_size = None;
-            constraints_for_block_aligned.max_bytes_per_row = None;
-            constraints_for_block_aligned.max_width_times_height = None;
-            constraints_for_block_aligned.size_alignment = None;
-
-            // Verify tightness against the two candidate heights.
-            let get_actual_padding = |height: u32| -> u64 {
-                let max_row_size = check_round_down_u64(
-                    buffer_settings_size_bytes / u64::from(height),
-                    u64::from(bytes_per_row_divisor),
-                )
-                .unwrap();
-                let mut max_width = max_row_size / u64::from(stride_bytes_per_width_pixel);
-                max_width = max_width.min(u64::from(max_size_width));
-                max_width = max_width.min(
-                    check_round_down_u64(
-                        u64::from(max_bytes_per_row),
-                        u64::from(bytes_per_row_divisor),
-                    )
-                    .unwrap()
-                        / u64::from(stride_bytes_per_width_pixel),
-                );
-                max_width =
-                    check_round_down_u64(max_width, u64::from(size_alignment_width)).unwrap();
-                if max_width < u64::from(min_size_width) {
-                    return 0;
-                }
-                let Ok(non_aligned) = image_format::constraints_to_image_format(
-                    &image_constraints,
-                    max_width as u32,
-                    height,
-                ) else {
-                    return 0;
-                };
-                let non_aligned_size = image_format::image_size(&non_aligned).unwrap();
-                let aligned_w =
-                    check_round_up_u64(max_width, u64::from(block_width)).unwrap() as u32;
-                let aligned_h =
-                    check_round_up_u64(u64::from(height), u64::from(block_height)).unwrap() as u32;
-                let Ok(aligned) = image_format::constraints_to_image_format(
-                    &constraints_for_block_aligned,
-                    aligned_w,
-                    aligned_h,
-                ) else {
-                    return 0;
-                };
-                let aligned_size = image_format::image_size(&aligned).unwrap();
-                aligned_size - non_aligned_size
-            };
-
-            let h1 = check_round_up_u32(min_size_height, size_alignment_height).unwrap();
-            let padding1 = get_actual_padding(h1);
-            let h2 = check_round_up_u64(
-                check_round_down_u64(u64::from(h1) - 1, u64::from(block_height)).unwrap()
-                    + u64::from(block_height)
-                    + 1,
-                u64::from(size_alignment_height),
-            )
-            .unwrap() as u32;
-            let padding2 = if h2 <= max_size_height { get_actual_padding(h2) } else { 0 };
-            let expected_with_blocks_bytes = buffer_settings_size_bytes + padding1.max(padding2);
-            assert_eq!(expected_with_blocks_bytes, with_blocks_bytes, "seed={seed} not tight");
-
-            let min_probe_width =
-                u64::from(check_round_up_u32(min_size_width, size_alignment_width).unwrap());
-            let mut max_probe_width = (buffer_settings_size_bytes
-                / u64::from(stride_bytes_per_width_pixel))
-                + 2 * u64::from(block_width);
-            max_probe_width = max_probe_width.min(u64::from(max_size_width));
-            max_probe_width = max_probe_width.min(
-                check_round_down_u64(
-                    u64::from(max_bytes_per_row),
-                    u64::from(bytes_per_row_divisor),
-                )
-                .unwrap()
-                    / u64::from(stride_bytes_per_width_pixel),
-            );
-            let safety_limit = (0xFFFF_FFFFu64 - u64::from(bytes_per_row_divisor))
-                / u64::from(stride_bytes_per_width_pixel);
-            max_probe_width = max_probe_width.min(safety_limit);
-            max_probe_width =
-                check_round_down_u64(max_probe_width, u64::from(size_alignment_width)).unwrap();
-
-            let min_probe_height =
-                u64::from(check_round_up_u32(min_size_height, size_alignment_height).unwrap());
-            let mut max_probe_height = (buffer_settings_size_bytes
-                / u64::from(bytes_per_row_divisor))
-                + 2 * u64::from(block_height);
-            max_probe_height = max_probe_height.min(u64::from(max_size_height));
-            max_probe_height =
-                check_round_down_u64(max_probe_height, u64::from(size_alignment_height)).unwrap();
-
-            for _ in 0..INNER_TRIES_PER_OUTER_TRY {
-                probe_count += 1;
-                let probe_width = check_round_up_u32(
-                    prng.random_range((min_probe_width as u32)..=(max_probe_width as u32)),
-                    size_alignment_width,
-                )
-                .unwrap();
-                let probe_height = check_round_up_u32(
-                    prng.random_range((min_probe_height as u32)..=(max_probe_height as u32)),
-                    size_alignment_height,
-                )
-                .unwrap();
-
-                let non_aligned_format = image_format::constraints_to_image_format(
-                    &image_constraints,
-                    probe_width,
-                    probe_height,
-                )
-                .unwrap_or_else(|e| panic!("seed={seed} non-aligned probe failed: {e:?}"));
-                let non_aligned_size_bytes = image_format::image_size(&non_aligned_format).unwrap();
-                if non_aligned_size_bytes > buffer_settings_size_bytes {
-                    continue;
-                }
-
-                let block_aligned_probe_width =
-                    check_round_up_u32(probe_width, block_width).unwrap();
-                let block_aligned_probe_height =
-                    check_round_up_u32(probe_height, block_height).unwrap();
-                let aligned_format = image_format::constraints_to_image_format(
-                    &constraints_for_block_aligned,
-                    block_aligned_probe_width,
-                    block_aligned_probe_height,
-                )
-                .unwrap_or_else(|e| panic!("seed={seed} aligned probe failed: {e:?}"));
-                let aligned_size_bytes = image_format::image_size(&aligned_format).unwrap();
-                assert!(
-                    aligned_size_bytes <= with_blocks_bytes,
-                    "seed={seed}: aligned_size_bytes ({aligned_size_bytes:#x}) > with_blocks_bytes ({with_blocks_bytes:#x})"
-                );
-                probe_success_count += 1;
-            }
-        }
-        assert!(probe_success_count > 0);
+        run_mini_stress(MiniStressConfig {
+            inner_tries_per_outer_try: 40,
+            max_block_size_dim_log2: 6,
+            max_dimension: 256,
+            max_size_alignment_dim_log2: 6,
+            max_bytes_per_row_divisor_factor: 8,
+            verify_tightness: true,
+        });
     }
 
     #[fuchsia::test]

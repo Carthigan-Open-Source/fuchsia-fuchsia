@@ -150,7 +150,7 @@ impl HeapKey {
     }
 
     /// Zero-allocation lookup in a `HashMap<HeapKey, V>` by `(heap_type, id)`.
-    pub fn get_from_hash<'a, V>(
+    fn get_from_hash<'a, V>(
         map: &'a HashMap<HeapKey, V>,
         heap_type: &str,
         id: u64,
@@ -159,7 +159,7 @@ impl HeapKey {
     }
 
     /// Zero-allocation mutable lookup in a `HashMap<HeapKey, V>` by `(heap_type, id)`.
-    pub fn get_mut_from_hash<'a, V>(
+    fn get_mut_from_hash<'a, V>(
         map: &'a mut HashMap<HeapKey, V>,
         heap_type: &str,
         id: u64,
@@ -181,59 +181,6 @@ impl HeapKey {
         heap: &fsysmem2::Heap,
     ) -> Option<&'a mut V> {
         Self::get_mut_from_hash(map, heap.heap_type.as_deref()?, heap.id?)
-    }
-
-    /// Zero-allocation membership check in a `HashMap<HeapKey, V>` by `(heap_type, id)`.
-    #[cfg(test)]
-    pub fn contains_in_hash<V>(map: &HashMap<HeapKey, V>, heap_type: &str, id: u64) -> bool {
-        map.contains_key(&(heap_type, id) as &dyn HeapKeyLookup)
-    }
-
-    /// Zero-allocation removal from a `HashMap<HeapKey, V>` by `(heap_type, id)`.
-    #[cfg(test)]
-    pub fn remove_from_hash<V>(
-        map: &mut HashMap<HeapKey, V>,
-        heap_type: &str,
-        id: u64,
-    ) -> Option<V> {
-        map.remove(&(heap_type, id) as &dyn HeapKeyLookup)
-    }
-
-    /// Zero-allocation membership check in a `HashMap<HeapKey, V>` from a [`fsysmem2::Heap`].
-    #[cfg(test)]
-    pub fn contains_heap_in_hash<V>(map: &HashMap<HeapKey, V>, heap: &fsysmem2::Heap) -> bool {
-        let (Some(heap_type), Some(id)) = (heap.heap_type.as_deref(), heap.id) else {
-            return false;
-        };
-        Self::contains_in_hash(map, heap_type, id)
-    }
-
-    /// Zero-allocation removal from a `HashMap<HeapKey, V>` by [`fsysmem2::Heap`].
-    #[cfg(test)]
-    pub fn remove_heap_from_hash<V>(
-        map: &mut HashMap<HeapKey, V>,
-        heap: &fsysmem2::Heap,
-    ) -> Option<V> {
-        Self::remove_from_hash(map, heap.heap_type.as_deref()?, heap.id?)
-    }
-
-    /// Zero-allocation lookup in a `BTreeMap<HeapKey, V>` by `(heap_type, id)`.
-    #[cfg(test)]
-    pub fn get_from_btree<'a, V>(
-        map: &'a BTreeMap<HeapKey, V>,
-        heap_type: &str,
-        id: u64,
-    ) -> Option<&'a V> {
-        map.get(&(heap_type, id) as &dyn HeapKeyLookup)
-    }
-
-    /// Zero-allocation lookup in a `BTreeMap<HeapKey, V>` from a [`fsysmem2::Heap`].
-    #[cfg(test)]
-    pub fn get_heap_from_btree<'a, V>(
-        map: &'a BTreeMap<HeapKey, V>,
-        heap: &fsysmem2::Heap,
-    ) -> Option<&'a V> {
-        Self::get_from_btree(map, heap.heap_type.as_deref()?, heap.id?)
     }
 }
 
@@ -710,22 +657,15 @@ mod tests {
     #[fuchsia::test]
     fn heap_key_borrowed_lookup_matches_owned_key() {
         let mut hash = HashMap::new();
-        let mut btree = BTreeMap::new();
         hash.insert(HeapKey::new("HEAP_A", 7), 100u32);
         hash.insert(HeapKey::new("HEAP_B", 9), 200u32);
-        btree.insert(HeapKey::new("HEAP_A", 7), 100u32);
-        btree.insert(HeapKey::new("HEAP_B", 9), 200u32);
 
         assert_eq!(HeapKey::get_from_hash(&hash, "HEAP_A", 7), Some(&100));
         assert_eq!(HeapKey::get_from_hash(&hash, "HEAP_A", 8), None);
-        assert!(HeapKey::contains_in_hash(&hash, "HEAP_B", 9));
-        assert_eq!(HeapKey::get_from_btree(&btree, "HEAP_B", 9), Some(&200));
 
         let heap = sysmem_version::make_heap("HEAP_A", 7);
         assert_eq!(HeapKey::get_heap_from_hash(&hash, &heap), Some(&100));
-        assert!(HeapKey::contains_heap_in_hash(&hash, &heap));
-        assert_eq!(HeapKey::get_heap_from_btree(&btree, &heap), Some(&100));
-        assert_eq!(HeapKey::remove_heap_from_hash(&mut hash, &heap), Some(100));
-        assert!(!HeapKey::contains_heap_in_hash(&hash, &heap));
+        *HeapKey::get_heap_mut_from_hash(&mut hash, &heap).unwrap() = 150;
+        assert_eq!(HeapKey::get_heap_from_hash(&hash, &heap), Some(&150));
     }
 }

@@ -420,6 +420,8 @@ async fn group_is_alternate_for_persists_when_orphaned() {
 
     // `child_a` vs `child_b`: lowest common ancestor is the orphaned group -> is_alternate == true.
     let ref_b = child_b.get_node_ref().await.unwrap().node_ref.unwrap();
+    let ref_b_again = child_b.get_node_ref().await.unwrap().node_ref.unwrap();
+    assert_eq!(ref_b.koid().unwrap(), ref_b_again.koid().unwrap());
     let alt_ab = child_a
         .is_alternate_for(fsysmem2::NodeIsAlternateForRequest {
             node_ref: Some(ref_b),
@@ -430,17 +432,73 @@ async fn group_is_alternate_for_persists_when_orphaned() {
         .unwrap();
     assert_eq!(alt_ab.is_alternate, Some(true));
 
-    // `child_a` vs `sib_tok`: lowest common ancestor is root token -> is_alternate == false.
+    // `child_a` vs `sib_tok` (`da > db`): lowest common ancestor is root token -> false.
     let ref_sib = sib_tok.get_node_ref().await.unwrap().node_ref.unwrap();
+    let sib_koid = ref_sib.koid().unwrap();
     let alt_as = child_a
         .is_alternate_for(fsysmem2::NodeIsAlternateForRequest {
-            node_ref: Some(ref_sib),
+            node_ref: Some(ref_sib.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
             ..Default::default()
         })
         .await
         .unwrap()
         .unwrap();
     assert_eq!(alt_as.is_alternate, Some(false));
+
+    // `sib_tok` vs `child_a` (`db > da`): lowest common ancestor is root token -> false.
+    let ref_a = child_a.get_node_ref().await.unwrap().node_ref.unwrap();
+    let alt_sa = sib_tok
+        .is_alternate_for(fsysmem2::NodeIsAlternateForRequest {
+            node_ref: Some(ref_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alt_sa.is_alternate, Some(false));
+
+    // Self-comparison (`self_id == other_id`) on a token -> false.
+    let alt_aa = child_a
+        .is_alternate_for(fsysmem2::NodeIsAlternateForRequest {
+            node_ref: Some(ref_a),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alt_aa.is_alternate, Some(false));
+
+    // Direct `NodeTree::is_alternate_for` checks for self-comparison on a `TokenGroup` (`true`),
+    // and direct parent/child pairs for a `TokenGroup` with its child (`true`) and a root token
+    // with its child (`false`).
+    let sib_id = {
+        let o = owner.borrow();
+        let tree = o.tree();
+        let sib_id = tree.get(root_id).unwrap().child(0);
+        let child_a_id = tree.get(group_id).unwrap().child(0);
+        assert!(tree.is_alternate_for(group_id, group_id));
+        assert!(!tree.is_alternate_for(root_id, root_id));
+        assert!(tree.is_alternate_for(group_id, child_a_id));
+        assert!(tree.is_alternate_for(child_a_id, group_id));
+        assert!(!tree.is_alternate_for(root_id, sib_id));
+        assert!(!tree.is_alternate_for(sib_id, root_id));
+        assert_eq!(tree.find_by_node_ref_koid(sib_koid), Some(sib_id));
+        sib_id
+    };
+
+    // Removing a leaf node whose `node_ref` was fetched cleans up `by_node_ref_koid` so
+    // `find_by_node_ref_koid()` returns `None` and `is_alternate_for()` returns `NotFound`.
+    super::fail_down_from(&owner, sib_id, fsysmem2::Error::Unspecified);
+    assert_eq!(owner.borrow().tree().find_by_node_ref_koid(sib_koid), None);
+    let err_removed = child_a
+        .is_alternate_for(fsysmem2::NodeIsAlternateForRequest {
+            node_ref: Some(ref_sib),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_removed, fsysmem2::Error::NotFound);
 
     // Foreign event -> `fsysmem2::Error::NotFound`.
     let foreign = zx::Event::create();
@@ -456,7 +514,6 @@ async fn group_is_alternate_for_persists_when_orphaned() {
 
     child_a.release().unwrap();
     child_b.release().unwrap();
-    sib_tok.release().unwrap();
     root_tok.release().unwrap();
 }
 

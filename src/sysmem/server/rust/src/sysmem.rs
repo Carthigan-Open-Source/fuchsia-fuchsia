@@ -71,10 +71,10 @@ pub struct CreateArgs {
     /// Whether to require component structured configuration (`sysmem_config::Config`) from the
     /// process startup handles rather than using default settings.
     pub expect_structured_config: bool,
-    /// Whether to publish Inspect to the component's outgoing directory and connect ambient
-    /// telemetry services (Cobalt metrics and snapshot annotations). Note: FIDL protocol serving
-    /// via `ServiceFs` is controlled separately by [`crate::SysmemServer::serve_outgoing`].
-    pub serve_outgoing: bool,
+    /// Whether to publish Inspect via `fuchsia.inspect.InspectSink` and connect ambient telemetry
+    /// services (Cobalt metrics and snapshot annotations). Note: FIDL protocol serving via
+    /// `ServiceFs` is controlled separately by [`crate::SysmemServer::serve_outgoing`].
+    pub connect_ambient_services: bool,
     /// Whether to apply the production scheduler role profile to the sysmem server thread.
     pub set_scheduler_profile: bool,
 }
@@ -310,7 +310,7 @@ impl Sysmem {
         }
 
         let inspector = inspect::Inspector::default();
-        let inspect_controller = if create_args.serve_outgoing {
+        let inspect_controller = if create_args.connect_ambient_services {
             inspect_runtime::publish(&inspector, inspect_runtime::PublishOptions::default())
         } else {
             None
@@ -419,7 +419,7 @@ impl Sysmem {
 
         let mut snapshot_annotation_register = SnapshotAnnotationRegister::new();
         let mut metrics = SysmemMetrics::new();
-        if create_args.serve_outgoing {
+        if create_args.connect_ambient_services {
             snapshot_annotation_register.connect_from_incoming();
             metrics.connect_from_incoming();
             metrics.log_unused_page_check(UnusedPageCheckMetricDimensionEvent::Connectivity);
@@ -622,7 +622,7 @@ impl Sysmem {
     /// control is enforced via Component Framework capability routing (only drivers that
     /// specifically and legitimately need to register a heap or securemem may declare `use` of
     /// `fuchsia.hardware.sysmem.Sysmem` in their component manifest).
-    pub fn spawn_hardware_sysmem_server(
+    fn spawn_hardware_sysmem_server(
         sysmem: Rc<RefCell<Self>>,
         stream: fhw_sysmem::SysmemRequestStream,
     ) {
@@ -688,7 +688,7 @@ impl Sysmem {
     ///
     /// Denies attempts to replace `SYSTEM_RAM` immediately (`ZX_ERR_ACCESS_DENIED`), and denies
     /// attempts to replace a secure heap once `OnRegister` arrives by tearing down the channel.
-    pub fn register_heap_internal(
+    fn register_heap_internal(
         sysmem: &Rc<RefCell<Self>>,
         heap: fsysmem2::Heap,
         heap_connection: ClientEnd<fhw_sysmem::HeapMarker>,
@@ -809,7 +809,7 @@ impl Sysmem {
     /// Returns immediately while running the `GetDynamicSecureHeaps` /
     /// `GetPhysicalSecureHeapProperties` / `GetPhysicalSecureHeaps` handshake asynchronously on the
     /// executor so `UnregisterSecureMem` never deadlocks on a silent peer.
-    pub fn register_secure_mem_internal(
+    fn register_secure_mem_internal(
         sysmem: &Rc<RefCell<Self>>,
         secure_mem_connection: ClientEnd<fsysmem2::SecureMemMarker>,
     ) -> Result<(), zx::Status> {
@@ -1219,7 +1219,7 @@ impl Sysmem {
     /// By the time this is called, the securemem driver's suspend has already prepared for
     /// shutdown; the server end of the channel hasn't closed yet, but will close shortly after
     /// `UnregisterSecureMem()` returns.
-    pub fn unregister_secure_mem_internal(sysmem: &Rc<RefCell<Self>>) -> Result<(), zx::Status> {
+    fn unregister_secure_mem_internal(sysmem: &Rc<RefCell<Self>>) -> Result<(), zx::Status> {
         log::debug!("begin UnregisterSecureMem()");
         let (old_state, old_controls, secure_allocs) = {
             let mut s = sysmem.borrow_mut();
@@ -1475,12 +1475,12 @@ impl Sysmem {
 
     #[cfg(test)]
     pub fn is_allocator_present_for_testing(&self, heap: &fsysmem2::Heap) -> bool {
-        HeapKey::contains_heap_in_hash(&self.allocators, heap)
+        HeapKey::get_heap_from_hash(&self.allocators, heap).is_some()
     }
 
     #[cfg(test)]
     pub fn is_secure_allocator_present_for_testing(&self, heap: &fsysmem2::Heap) -> bool {
-        HeapKey::contains_heap_in_hash(&self.secure_allocators, heap)
+        HeapKey::get_heap_from_hash(&self.secure_allocators, heap).is_some()
     }
 }
 
@@ -1620,9 +1620,12 @@ impl SysmemHost for Sysmem {
         HeapKey::get_heap_from_hash(&self.allocators, heap).cloned()
     }
 
-    fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
+    fn get_heap_coherency_domain_support(
+        &self,
+        heap: &fsysmem2::Heap,
+    ) -> Option<fhw_sysmem::CoherencyDomainSupport> {
         HeapKey::get_heap_from_hash(&self.allocators, heap)
-            .map(|a| a.borrow().heap_properties().clone())
+            .and_then(|a| a.borrow().heap_properties().coherency_domain_support.clone())
     }
 
     fn add_logical_buffer_collection(
@@ -3499,7 +3502,7 @@ mod tests {
         hw_proxy.register_heap(heap_v1.into_primitive(), heap1_client).unwrap();
 
         // Wait until heap1 is registered.
-        while env.sysmem.borrow().get_heap_properties(&heap_v2).is_none() {
+        while !env.sysmem.borrow().allocators.contains_key(&heap_key) {
             fasync::Timer::new(fasync::MonotonicInstant::after(
                 zx::MonotonicDuration::from_millis(1),
             ))

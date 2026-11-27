@@ -5,6 +5,8 @@
 //! Constraint sanitization, flattening, `DO_NOT_CARE` fanout, multi-participant accumulation,
 //! heap/coherency-domain selection, pixel-format tie-breaking, and verbose constraint logging.
 
+use std::collections::HashSet;
+
 use bind_fuchsia_sysmem_heap as sysmem_heap;
 use fidl_fuchsia_hardware_sysmem as fhw_sysmem;
 use fidl_fuchsia_images2 as fimages2;
@@ -14,7 +16,6 @@ use fidl_fuchsia_sysmem2 as fsysmem2;
 use crate::logging::IndentTracker;
 use crate::memory_allocator::MemoryAllocator;
 use crate::node_properties::NodeId;
-use crate::usage_pixel_format_cost::UsagePixelFormatCost;
 use crate::utils::{
     check_round_down_u32, check_round_up_u32, checked_lcm_u32, is_any_usage, is_cpu_usage,
     is_none_usage_permit_allocation,
@@ -22,7 +23,7 @@ use crate::utils::{
 
 /// Sanitization stage controlling which default-filling and cross-participant checks apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckSanitizeStage {
+enum CheckSanitizeStage {
     /// Initial empty accumulation target before any participant is accumulated.
     Initial,
     /// Single participant's constraints prior to accumulation into the aggregate.
@@ -42,7 +43,10 @@ pub struct ConstraintsEntry {
 pub trait ConstraintsContext {
     fn is_secure_mem_ready(&self) -> bool;
     fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool);
-    fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties>;
+    fn get_heap_coherency_domain_support(
+        &self,
+        heap: &fsysmem2::Heap,
+    ) -> Option<fhw_sysmem::CoherencyDomainSupport>;
     fn is_verbose_logging(&self) -> bool;
     fn should_log_info(&self) -> bool;
     fn set_current_node(&mut self, node_id: Option<NodeId>);
@@ -83,7 +87,7 @@ pub(crate) fn sanitized_pixel_format_and_modifier(
 /// Validates a color space array and returns `Ok(true)` iff it consists solely of
 /// `[ColorSpace::DoNotCare]`, `Ok(false)` iff it contains non-empty specific color spaces, or
 /// `Err(zx::Status::INVALID_ARGS)` if empty or mixes `DoNotCare` with other color spaces.
-pub fn is_color_space_array_do_not_care(
+fn is_color_space_array_do_not_care(
     color_spaces: &[fimages2::ColorSpace],
 ) -> Result<bool, zx::Status> {
     if color_spaces.is_empty() {
@@ -99,7 +103,7 @@ pub fn is_color_space_array_do_not_care(
 }
 
 /// Returns `true` iff either `pixel_format` or `pixel_format_modifier` is `DoNotCare`.
-pub fn is_pixel_format_and_modifier_at_least_partly_do_not_care(
+fn is_pixel_format_and_modifier_at_least_partly_do_not_care(
     a: &fsysmem2::PixelFormatAndModifier,
 ) -> bool {
     a.pixel_format == fimages2::PixelFormat::DoNotCare
@@ -108,7 +112,7 @@ pub fn is_pixel_format_and_modifier_at_least_partly_do_not_care(
 
 /// Combines two compatible `PixelFormatAndModifier`s, replacing `DoNotCare` fields from `a` with
 /// the corresponding fields from `b`.
-pub fn combine_pixel_format_and_modifier(
+fn combine_pixel_format_and_modifier(
     a: &fsysmem2::PixelFormatAndModifier,
     b: &fsysmem2::PixelFormatAndModifier,
 ) -> fsysmem2::PixelFormatAndModifier {
@@ -125,7 +129,7 @@ pub fn combine_pixel_format_and_modifier(
 /// Returns `true` iff `a` and `b` are combineable (equal or `DoNotCare` in each component) and,
 /// if combining resolves both fields to specific values, the resulting format is supported by
 /// `image_format`.
-pub fn is_pixel_format_and_modifier_combineable(
+fn is_pixel_format_and_modifier_combineable(
     a: &fsysmem2::PixelFormatAndModifier,
     b: &fsysmem2::PixelFormatAndModifier,
 ) -> bool {
@@ -294,7 +298,7 @@ pub fn has_alpha_or_x(pixel_format: fimages2::PixelFormat) -> bool {
 // vs. which heaps are supported.
 /// Returns `true` iff `heap` is permitted by `constraints.permitted_heaps` (empty list means any
 /// heap is permitted).
-pub fn is_permitted_heap(
+fn is_permitted_heap(
     constraints: &fsysmem2::BufferMemoryConstraints,
     heap: &fsysmem2::Heap,
 ) -> bool {
@@ -305,13 +309,13 @@ pub fn is_permitted_heap(
 }
 
 /// Returns `true` iff either `cpu_domain_supported` or `ram_domain_supported` is true.
-pub fn is_cpu_access_supported(constraints: &fsysmem2::BufferMemoryConstraints) -> bool {
+fn is_cpu_access_supported(constraints: &fsysmem2::BufferMemoryConstraints) -> bool {
     constraints.cpu_domain_supported.unwrap_or(false)
         || constraints.ram_domain_supported.unwrap_or(false)
 }
 
 /// Returns `true` iff `heap` is one of the registered secure heaps.
-pub fn is_secure_heap(ctx: &dyn ConstraintsContext, heap: &fsysmem2::Heap) -> bool {
+fn is_secure_heap(ctx: &dyn ConstraintsContext, heap: &fsysmem2::Heap) -> bool {
     let mut found = false;
     ctx.foreach_secure_heap(&mut |secure_heap| {
         if heap == secure_heap {
@@ -351,7 +355,7 @@ pub fn is_secure_permitted(
 }
 
 /// Returns `true` iff at least one participant specifies a non-zero buffer or image size bound.
-pub fn is_min_buffer_size_specified_by_any_participant(entries: &[ConstraintsEntry]) -> bool {
+fn is_min_buffer_size_specified_by_any_participant(entries: &[ConstraintsEntry]) -> bool {
     debug_assert!(!entries.is_empty());
     for entry in entries {
         let c = &entry.constraints;
@@ -688,7 +692,15 @@ fn flatten_pixel_format_and_modifiers(
     }
 
     let src = std::mem::take(ifcs);
+    let expanded_capacity: usize = src
+        .iter()
+        .map(|ifc| {
+            ifc.pixel_format_and_modifiers.as_ref().map_or(0, Vec::len)
+                + usize::from(ifc.pixel_format.is_some())
+        })
+        .sum();
     let dst = ifcs;
+    dst.reserve(expanded_capacity);
 
     for (i, mut ifc) in src.into_iter().enumerate() {
         if ifc.pixel_format.is_none() {
@@ -755,7 +767,7 @@ fn flatten_pixel_format_and_modifiers(
 /// (NOT in the `accumulate_*` helpers), otherwise we could fail to notice a single participant
 /// providing unsatisfiable constraints where no `accumulate_*` runs. Any check present in
 /// `accumulate_*` is explicitly commented explaining why it is safe there.
-pub fn check_sanitize_buffer_collection_constraints(
+fn check_sanitize_buffer_collection_constraints(
     ctx: &dyn ConstraintsContext,
     stage: CheckSanitizeStage,
     constraints: &mut fsysmem2::BufferCollectionConstraints,
@@ -945,48 +957,178 @@ pub fn check_sanitize_buffer_collection_constraints(
                         best = cs;
                     }
                 }
-                *color_spaces = vec![best];
+                if color_spaces.is_empty() {
+                    color_spaces.push(best);
+                } else {
+                    color_spaces[0] = best;
+                    color_spaces.truncate(1);
+                }
             }
         }
     }
 
-    if stage == CheckSanitizeStage::NotAggregated {
-        // Reject identical or mutually combineable formats from a single participant.
+    if stage == CheckSanitizeStage::NotAggregated
+        && !check_no_duplicate_or_combineable_formats(ctx, ifcs)
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Validates that a single participant's flattened `image_format_constraints` contains neither
+/// identical `(pixel_format, pixel_format_modifier)` entries nor distinct entries that are
+/// mutually combineable.
+///
+/// Uses `HashSet` indexing for O(F) checking over concrete formats instead of O(F^2) pairwise
+/// scans, while preserving exact pairwise `is_pixel_format_and_modifier_combineable` semantics.
+fn check_no_duplicate_or_combineable_formats(
+    ctx: &dyn ConstraintsContext,
+    ifcs: &[fsysmem2::ImageFormatConstraints],
+) -> bool {
+    if ifcs.len() <= 1 {
+        return true;
+    }
+
+    // For small format lists (the common case for single- and few-format participants), a
+    // zero-allocation pairwise scan avoids `HashSet` heap allocation and `SipHasher13` overhead.
+    const SMALL_FORMAT_LIST_THRESHOLD: usize = 8;
+
+    let log_identical = |pfm: &fsysmem2::PixelFormatAndModifier| {
+        // Can happen if a client explicitly sends duplicates, or implicitly after
+        // default-modifier expansion (e.g., `NONE_USAGE` + unset modifier expanding to
+        // `DoNotCare` alongside another entry with explicit `DoNotCare`).
+        ctx.log_error(&format!(
+            "image formats are identical: {} {:#x} and {} {:#x}",
+            pfm.pixel_format.into_primitive(),
+            pfm.pixel_format_modifier.into_primitive(),
+            pfm.pixel_format.into_primitive(),
+            pfm.pixel_format_modifier.into_primitive()
+        ));
+    };
+
+    let log_combineable = |a: &fsysmem2::PixelFormatAndModifier,
+                           b: &fsysmem2::PixelFormatAndModifier| {
+        // Reject two entries from a single participant that can combine-e.g., one strictly less
+        // picky entry covering another, `(DoNotCare, DoNotCare)` paired with anything else, or
+        // `(foo, DoNotCare)` paired with `(DoNotCare, bar)`. Allowing these within one participant
+        // breaks "pick-one" semantics (sysmem has no fallback priority among entries of one
+        // participant). Clients needing prioritized fallback should use
+        // `BufferCollectionTokenGroup`, or duplicate a token to send independent sets as separate
+        // participants.
+        ctx.log_error(&format!(
+            "not permitted for two formats from the same participant to be combine-able: \
+             {} {:#x} and {} {:#x}",
+            a.pixel_format.into_primitive(),
+            a.pixel_format_modifier.into_primitive(),
+            b.pixel_format.into_primitive(),
+            b.pixel_format_modifier.into_primitive()
+        ));
+    };
+
+    if ifcs.len() <= SMALL_FORMAT_LIST_THRESHOLD {
         for i in 0..ifcs.len() {
-            let i_pfm = sanitized_pixel_format_and_modifier(&ifcs[i]);
+            let a = sanitized_pixel_format_and_modifier(&ifcs[i]);
             for j in (i + 1)..ifcs.len() {
-                let j_pfm = sanitized_pixel_format_and_modifier(&ifcs[j]);
-                if i_pfm == j_pfm {
-                    // Can happen if a client explicitly sends duplicates, or implicitly after
-                    // default-modifier expansion (e.g., `NONE_USAGE` + unset modifier expanding to
-                    // `DoNotCare` alongside another entry with explicit `DoNotCare`).
-                    ctx.log_error(&format!(
-                        "image formats are identical: {} {:#x} and {} {:#x}",
-                        i_pfm.pixel_format.into_primitive(),
-                        i_pfm.pixel_format_modifier.into_primitive(),
-                        j_pfm.pixel_format.into_primitive(),
-                        j_pfm.pixel_format_modifier.into_primitive()
-                    ));
+                let b = sanitized_pixel_format_and_modifier(&ifcs[j]);
+                if a == b {
+                    log_identical(&a);
                     return false;
                 }
-                if is_pixel_format_and_modifier_combineable(&i_pfm, &j_pfm) {
-                    // Reject two entries from a single participant that can combine-e.g., one
-                    // strictly less picky entry covering another, `(DoNotCare, DoNotCare)` paired
-                    // with anything else, or `(foo, DoNotCare)` paired with `(DoNotCare, bar)`.
-                    // Allowing these within one participant breaks "pick-one" semantics (sysmem
-                    // has no fallback priority among entries of one participant). Clients needing
-                    // prioritized fallback should use `BufferCollectionTokenGroup`, or duplicate a
-                    // token to send independent sets as separate participants.
-                    ctx.log_error(&format!(
-                        "not permitted for two formats from the same participant to be \
-                         combine-able: {} {:#x} and {} {:#x}",
-                        i_pfm.pixel_format.into_primitive(),
-                        i_pfm.pixel_format_modifier.into_primitive(),
-                        j_pfm.pixel_format.into_primitive(),
-                        j_pfm.pixel_format_modifier.into_primitive()
-                    ));
+                if is_pixel_format_and_modifier_combineable(&a, &b) {
+                    log_combineable(&a, &b);
                     return false;
                 }
+            }
+        }
+        return true;
+    }
+
+    let mut has_both_dnc = false;
+    let mut pf_wildcards: HashSet<fimages2::PixelFormat> = HashSet::new();
+    let mut mod_wildcards: HashSet<fimages2::PixelFormatModifier> = HashSet::new();
+    let mut concrete: HashSet<(fimages2::PixelFormat, fimages2::PixelFormatModifier)> =
+        HashSet::with_capacity(ifcs.len());
+
+    for ifc in ifcs {
+        let pfm = sanitized_pixel_format_and_modifier(ifc);
+        let pf_dnc = pfm.pixel_format == fimages2::PixelFormat::DoNotCare;
+        let mod_dnc = pfm.pixel_format_modifier == fimages2::PixelFormatModifier::DoNotCare;
+
+        let is_duplicate = match (pf_dnc, mod_dnc) {
+            (true, true) => {
+                let dup = has_both_dnc;
+                has_both_dnc = true;
+                dup
+            }
+            (false, true) => !pf_wildcards.insert(pfm.pixel_format),
+            (true, false) => !mod_wildcards.insert(pfm.pixel_format_modifier),
+            (false, false) => !concrete.insert((pfm.pixel_format, pfm.pixel_format_modifier)),
+        };
+
+        if is_duplicate {
+            log_identical(&pfm);
+            return false;
+        }
+    }
+
+    // Fast path: when no wildcards are present, distinct concrete formats are never combineable.
+    if !has_both_dnc && pf_wildcards.is_empty() && mod_wildcards.is_empty() {
+        return true;
+    }
+
+    if has_both_dnc && ifcs.len() > 1 {
+        let both_dnc = fsysmem2::PixelFormatAndModifier {
+            pixel_format: fimages2::PixelFormat::DoNotCare,
+            pixel_format_modifier: fimages2::PixelFormatModifier::DoNotCare,
+        };
+        for ifc in ifcs {
+            let other = sanitized_pixel_format_and_modifier(ifc);
+            if other != both_dnc && is_pixel_format_and_modifier_combineable(&both_dnc, &other) {
+                log_combineable(&both_dnc, &other);
+                return false;
+            }
+        }
+    }
+
+    for &(pf, pm) in &concrete {
+        let c_pfm =
+            fsysmem2::PixelFormatAndModifier { pixel_format: pf, pixel_format_modifier: pm };
+        if pf_wildcards.contains(&pf) {
+            let w = fsysmem2::PixelFormatAndModifier {
+                pixel_format: pf,
+                pixel_format_modifier: fimages2::PixelFormatModifier::DoNotCare,
+            };
+            if is_pixel_format_and_modifier_combineable(&c_pfm, &w) {
+                log_combineable(&c_pfm, &w);
+                return false;
+            }
+        }
+        if mod_wildcards.contains(&pm) {
+            let w = fsysmem2::PixelFormatAndModifier {
+                pixel_format: fimages2::PixelFormat::DoNotCare,
+                pixel_format_modifier: pm,
+            };
+            if is_pixel_format_and_modifier_combineable(&c_pfm, &w) {
+                log_combineable(&c_pfm, &w);
+                return false;
+            }
+        }
+    }
+
+    for &pf in &pf_wildcards {
+        let a = fsysmem2::PixelFormatAndModifier {
+            pixel_format: pf,
+            pixel_format_modifier: fimages2::PixelFormatModifier::DoNotCare,
+        };
+        for &pm in &mod_wildcards {
+            let b = fsysmem2::PixelFormatAndModifier {
+                pixel_format: fimages2::PixelFormat::DoNotCare,
+                pixel_format_modifier: pm,
+            };
+            if is_pixel_format_and_modifier_combineable(&a, &b) {
+                log_combineable(&a, &b);
+                return false;
             }
         }
     }
@@ -1910,19 +2052,17 @@ pub fn get_heap(
         if is_secure_heap(ctx, heap) {
             continue;
         }
-        let Some(heap_props) = ctx.get_heap_properties(heap) else {
+        let Some(cds) = ctx.get_heap_coherency_domain_support(heap) else {
             continue;
         };
-        if let Some(cds) = &heap_props.coherency_domain_support {
-            let cpu_match =
-                cds.cpu_supported.unwrap_or(false) && constraints.cpu_domain_supported.unwrap();
-            let ram_match =
-                cds.ram_supported.unwrap_or(false) && constraints.ram_domain_supported.unwrap();
-            let inacc_match = cds.inaccessible_supported.unwrap_or(false)
-                && constraints.inaccessible_domain_supported.unwrap();
-            if cpu_match || ram_match || inacc_match {
-                return Ok(heap.clone());
-            }
+        let cpu_match =
+            cds.cpu_supported.unwrap_or(false) && constraints.cpu_domain_supported.unwrap();
+        let ram_match =
+            cds.ram_supported.unwrap_or(false) && constraints.ram_domain_supported.unwrap();
+        let inacc_match = cds.inaccessible_supported.unwrap_or(false)
+            && constraints.inaccessible_domain_supported.unwrap();
+        if cpu_match || ram_match || inacc_match {
+            return Ok(heap.clone());
         }
     }
     Err(zx::Status::NOT_FOUND)
@@ -1963,7 +2103,7 @@ pub fn get_coherency_domain(
     None
 }
 
-/// Deterministic tie-breaker when `UsagePixelFormatCost::compare` returns `Ordering::Equal`.
+/// Deterministic tie-breaker when `UsagePixelFormatCost` costs compare equal.
 //
 // TODO(https://fxbug.dev/587282662): Pay attention to `constraints.usage`, by checking any
 // overrides that prefer particular `PixelFormat` based on a usage / usage combination.
@@ -1980,20 +2120,6 @@ pub fn compare_image_format_constraints_tie_breaker(
             (Some(am), Some(bm)) => am.into_primitive().cmp(&bm.into_primitive()),
             _ => std::cmp::Ordering::Equal,
         })
-}
-
-/// Compares two `image_format_constraints` entries by cost (via `UsagePixelFormatCost`) and
-/// deterministic tie-breaker. Returns `Ordering::Less` if `index_a` is preferred over `index_b`.
-pub fn compare_image_format_constraints_by_index(
-    cost_table: &UsagePixelFormatCost,
-    constraints: &fsysmem2::BufferCollectionConstraints,
-    index_a: usize,
-    index_b: usize,
-) -> std::cmp::Ordering {
-    cost_table.compare(constraints, index_a, index_b).then_with(|| {
-        let ifcs = constraints.image_format_constraints.as_deref().unwrap();
-        compare_image_format_constraints_tie_breaker(&ifcs[index_a], &ifcs[index_b])
-    })
 }
 
 /// Logs `ImageFormatConstraints` at the current indent depth (used under verbose logging and on
@@ -2287,6 +2413,8 @@ mod tests {
 
     struct TestConstraintsCtx {
         ram_props: fhw_sysmem::HeapProperties,
+        secure_heaps: Vec<fsysmem2::Heap>,
+        errors: std::cell::RefCell<Vec<String>>,
     }
 
     impl TestConstraintsCtx {
@@ -2297,7 +2425,13 @@ mod tests {
                     /*inaccessible_supported=*/ true, /*need_clear=*/ false,
                     /*need_flush=*/ false,
                 ),
+                secure_heaps: Vec::new(),
+                errors: std::cell::RefCell::new(Vec::new()),
             }
+        }
+
+        fn take_errors(&self) -> Vec<String> {
+            std::mem::take(&mut *self.errors.borrow_mut())
         }
     }
 
@@ -2308,10 +2442,19 @@ mod tests {
         fn should_log_info(&self) -> bool {
             false
         }
-        fn foreach_secure_heap(&self, _f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {}
-        fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
+        fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {
+            for heap in &self.secure_heaps {
+                if !f(heap) {
+                    break;
+                }
+            }
+        }
+        fn get_heap_coherency_domain_support(
+            &self,
+            heap: &fsysmem2::Heap,
+        ) -> Option<fhw_sysmem::CoherencyDomainSupport> {
             if heap.heap_type.as_deref() == Some(sysmem_heap::HEAP_TYPE_SYSTEM_RAM) {
-                Some(self.ram_props.clone())
+                self.ram_props.coherency_domain_support.clone()
             } else {
                 None
             }
@@ -2322,7 +2465,9 @@ mod tests {
         fn set_current_node(&mut self, _node_id: Option<NodeId>) {}
         fn log_info(&self, _msg: &str) {}
         fn log_warn(&self, _msg: &str) {}
-        fn log_error(&self, _msg: &str) {}
+        fn log_error(&self, msg: &str) {
+            self.errors.borrow_mut().push(msg.to_string());
+        }
         fn log_client_info(&self, _node_id: Option<NodeId>, _msg: &str) {}
     }
 
@@ -2408,12 +2553,12 @@ mod tests {
             fn foreach_secure_heap(&self, f: &mut dyn FnMut(&fsysmem2::Heap) -> bool) {
                 let _ = f(&self.secure_heap);
             }
-            fn get_heap_properties(
+            fn get_heap_coherency_domain_support(
                 &self,
                 heap: &fsysmem2::Heap,
-            ) -> Option<fhw_sysmem::HeapProperties> {
+            ) -> Option<fhw_sysmem::CoherencyDomainSupport> {
                 if heap == &self.secure_heap || heap == &self.non_secure_heap {
-                    Some(self.inacc_props.clone())
+                    self.inacc_props.coherency_domain_support.clone()
                 } else {
                     None
                 }
@@ -2547,5 +2692,272 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(fourth_list, &first_list);
+    }
+
+    #[fuchsia::test]
+    fn duplicate_and_combineable_format_check_matches_pairwise_oracle() {
+        let ctx = TestConstraintsCtx::new();
+        let make_ifc = |pf: fimages2::PixelFormat, pm: fimages2::PixelFormatModifier| {
+            fsysmem2::ImageFormatConstraints {
+                pixel_format: Some(pf),
+                pixel_format_modifier: Some(pm),
+                ..Default::default()
+            }
+        };
+
+        // Direct cases verifying exact duplicate and wildcard-combineable rejection (never
+        // silently deduplicating).
+        let rgba = fimages2::PixelFormat::R8G8B8A8;
+        let nv12 = fimages2::PixelFormat::Nv12;
+        let pf_dnc = fimages2::PixelFormat::DoNotCare;
+        let lin = fimages2::PixelFormatModifier::Linear;
+        let afbc = fimages2::PixelFormatModifier::ArmAfbc16X16;
+        let mod_dnc = fimages2::PixelFormatModifier::DoNotCare;
+
+        // Exact duplicates -> rejected (including single-axis wildcards), both on the small-slice
+        // fast path and above the `HashSet` threshold.
+        let pad_mod = fimages2::PixelFormatModifier::IntelI915XTiled;
+        let pad_concrete: Vec<_> = [
+            fimages2::PixelFormat::R8G8B8X8,
+            fimages2::PixelFormat::B8G8R8A8,
+            fimages2::PixelFormat::B8G8R8X8,
+            fimages2::PixelFormat::R5G6B5,
+            fimages2::PixelFormat::R8,
+            fimages2::PixelFormat::R8G8,
+            fimages2::PixelFormat::L8,
+            fimages2::PixelFormat::I420,
+        ]
+        .into_iter()
+        .map(|pf| make_ifc(pf, pad_mod))
+        .collect();
+
+        for (pf, pm) in [(rgba, lin), (pf_dnc, mod_dnc), (rgba, mod_dnc), (pf_dnc, lin)] {
+            ctx.take_errors();
+            assert!(!check_no_duplicate_or_combineable_formats(
+                &ctx,
+                &[make_ifc(pf, pm), make_ifc(pf, pm)]
+            ));
+            let errors = ctx.take_errors();
+            assert!(
+                errors.iter().any(|e| e.contains("image formats are identical")),
+                "expected identical-format error for ({pf:?}, {pm:?}), got {errors:?}"
+            );
+
+            let mut large = pad_concrete.clone();
+            large.push(make_ifc(pf, pm));
+            large.push(make_ifc(pf, pm));
+            assert!(!check_no_duplicate_or_combineable_formats(&ctx, &large));
+            let errors = ctx.take_errors();
+            assert!(
+                errors.iter().any(|e| e.contains("image formats are identical")),
+                "expected identical-format error on HashSet path for ({pf:?}, {pm:?}), got {errors:?}"
+            );
+        }
+
+        // `(DoNotCare, DoNotCare)` paired with concrete or partial wildcard -> rejected in both
+        // orders.
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(pf_dnc, mod_dnc), make_ifc(rgba, lin)]
+        ));
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, lin), make_ifc(pf_dnc, mod_dnc)]
+        ));
+
+        // Single-axis wildcard overlapping concrete -> rejected in both orders.
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, mod_dnc), make_ifc(rgba, lin)]
+        ));
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, lin), make_ifc(rgba, mod_dnc)]
+        ));
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(pf_dnc, lin), make_ifc(rgba, lin)]
+        ));
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, lin), make_ifc(pf_dnc, lin)]
+        ));
+
+        // Cross-axis wildcards `(rgba, DoNotCare)` + `(DoNotCare, Linear)` -> rejected because
+        // `(rgba, Linear)` is supported.
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, mod_dnc), make_ifc(pf_dnc, lin)]
+        ));
+        assert!(!check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(pf_dnc, lin), make_ifc(rgba, mod_dnc)]
+        ));
+
+        // Disjoint concrete and disjoint same-axis wildcards -> accepted.
+        assert!(check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, lin), make_ifc(nv12, lin), make_ifc(rgba, afbc)]
+        ));
+        assert!(check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(rgba, mod_dnc), make_ifc(nv12, mod_dnc)]
+        ));
+        assert!(check_no_duplicate_or_combineable_formats(
+            &ctx,
+            &[make_ifc(pf_dnc, lin), make_ifc(pf_dnc, afbc)]
+        ));
+
+        // Exhaustive subset oracle over a representative alphabet including concrete formats,
+        // single-axis wildcards, `(DoNotCare, DoNotCare)`, and a format/modifier pair whose
+        // cross-product `(Nv12, ArmAfbc16X16)` is unsupported by `image_format`.
+        let alphabet = [
+            (pf_dnc, mod_dnc),
+            (rgba, mod_dnc),
+            (nv12, mod_dnc),
+            (pf_dnc, lin),
+            (pf_dnc, afbc),
+            (rgba, lin),
+            (nv12, lin),
+            (rgba, afbc),
+        ];
+        assert!(
+            !image_format::is_supported(&fsysmem2::PixelFormatAndModifier {
+                pixel_format: nv12,
+                pixel_format_modifier: afbc,
+            }),
+            "test relies on (Nv12, ArmAfbc16X16) being unsupported to exercise cross-wildcard filtering"
+        );
+        let pairwise_oracle = |ifcs: &[fsysmem2::ImageFormatConstraints]| -> bool {
+            for i in 0..ifcs.len() {
+                let a = sanitized_pixel_format_and_modifier(&ifcs[i]);
+                for j in (i + 1)..ifcs.len() {
+                    let b = sanitized_pixel_format_and_modifier(&ifcs[j]);
+                    if a == b || is_pixel_format_and_modifier_combineable(&a, &b) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        for mask in 0u32..(1u32 << alphabet.len()) {
+            let subset: Vec<_> = alphabet
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| (mask & (1 << bit)) != 0)
+                .map(|(_, &(pf, pm))| make_ifc(pf, pm))
+                .collect();
+            assert_eq!(
+                check_no_duplicate_or_combineable_formats(&ctx, &subset),
+                pairwise_oracle(&subset),
+                "mismatch for subset mask {mask:#x}"
+            );
+
+            // Also pad with 8 disjoint concrete formats (`len > 8`) so the `HashSet` path is
+            // exhaustively verified against the pairwise oracle.
+            let mut padded = pad_concrete.clone();
+            padded.extend(subset);
+            assert_eq!(
+                check_no_duplicate_or_combineable_formats(&ctx, &padded),
+                pairwise_oracle(&padded),
+                "mismatch on HashSet path for subset mask {mask:#x}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn flatten_and_select_best_color_space() {
+        let mut ctx = TestConstraintsCtx::new();
+        let entry = ConstraintsEntry {
+            constraints: fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_SAMPLED),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                image_format_constraints: Some(vec![fsysmem2::ImageFormatConstraints {
+                    pixel_format: Some(fimages2::PixelFormat::R8G8B8A8),
+                    pixel_format_and_modifiers: Some(vec![fsysmem2::PixelFormatAndModifier {
+                        pixel_format: fimages2::PixelFormat::B8G8R8A8,
+                        pixel_format_modifier: fimages2::PixelFormatModifier::Linear,
+                    }]),
+                    min_size: Some(fmath::SizeU { width: 64, height: 64 }),
+                    color_spaces: Some(vec![
+                        fimages2::ColorSpace::Passthrough,
+                        fimages2::ColorSpace::Srgb,
+                    ]),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            must_match_settings: None,
+            node_id: None,
+        };
+        let combined = combine_constraints(&mut ctx, vec![entry]).expect("combine ok");
+        let ifcs = combined.image_format_constraints.as_ref().unwrap();
+        assert_eq!(ifcs.len(), 2);
+        for ifc in ifcs {
+            // `Srgb` ranks higher than `Passthrough`.
+            assert_eq!(ifc.color_spaces.as_deref(), Some(&[fimages2::ColorSpace::Srgb][..]));
+        }
+    }
+
+    #[fuchsia::test]
+    fn rejects_invalid_buffer_count_and_secure_cpu_usage() {
+        let mut ctx = TestConstraintsCtx::new();
+
+        // `min_buffer_count > max_buffer_count` rejected.
+        let bad_counts = ConstraintsEntry {
+            constraints: fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(3),
+                max_buffer_count: Some(2),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(4096),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            must_match_settings: None,
+            node_id: None,
+        };
+        assert!(combine_constraints(&mut ctx, vec![bad_counts]).is_none());
+        let count_errors = ctx.take_errors();
+        assert!(
+            count_errors.iter().any(|e| e.contains("min_buffer_count > max_buffer_count")),
+            "expected min_buffer_count > max_buffer_count error, got {count_errors:?}"
+        );
+
+        // `secure_required && cpu_usage` rejected for single participant (even when a secure heap
+        // is registered and `inaccessible_domain_supported` is enabled).
+        ctx.secure_heaps.push(sysmem_version::make_heap("TEST_SECURE_HEAP", 0));
+        let bad_secure_cpu = ConstraintsEntry {
+            constraints: fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(4096),
+                    secure_required: Some(true),
+                    cpu_domain_supported: Some(true),
+                    inaccessible_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            must_match_settings: None,
+            node_id: None,
+        };
+        assert!(combine_constraints(&mut ctx, vec![bad_secure_cpu]).is_none());
+        let secure_errors = ctx.take_errors();
+        assert!(
+            secure_errors.iter().any(|e| e.contains("IsCpuUsage() && secure_required")),
+            "expected IsCpuUsage() && secure_required error, got {secure_errors:?}"
+        );
     }
 }

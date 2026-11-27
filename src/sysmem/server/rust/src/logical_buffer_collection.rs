@@ -132,8 +132,13 @@ pub trait SysmemHost: 'static {
         settings: &fsysmem2::BufferMemorySettings,
     ) -> Option<Rc<RefCell<dyn MemoryAllocator>>>;
 
-    /// Looks up advertised [`fhw_sysmem::HeapProperties`] for `heap`, if registered.
-    fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties>;
+    /// Looks up advertised [`fhw_sysmem::CoherencyDomainSupport`] for `heap`.
+    ///
+    /// Returns `None` if `heap` is unregistered or does not advertise `coherency_domain_support`.
+    fn get_heap_coherency_domain_support(
+        &self,
+        heap: &fsysmem2::Heap,
+    ) -> Option<fhw_sysmem::CoherencyDomainSupport>;
 
     /// Registers a newly created `LogicalBufferCollection` (non-owning).
     fn add_logical_buffer_collection(
@@ -369,6 +374,9 @@ struct LogicalBuffer {
     /// 5-second timer complaining if any weak VMO handles remain open after `close_weak_asap`.
     /// Dropped automatically when `parent_vmo` hits `ZX_VMO_ZERO_CHILDREN` or during sync cleanup.
     complain_about_leaked_weak_timer: Option<fasync::Task<()>>,
+    /// Per-buffer `parent_vmo-<koid>` Inspect node, automatically removed when this buffer is
+    /// reclaimed or synchronously cleaned up.
+    _parent_vmo_inspect_node: inspect::Node,
 }
 
 impl LogicalBuffer {
@@ -489,10 +497,9 @@ pub struct LogicalBufferCollection {
     inspect_node: inspect::Node,
     name_property: Option<inspect::StringProperty>,
     vmo_count_property: Option<inspect::UintProperty>,
-    /// Inspect properties & child nodes kept alive for the lifetime of the collection.
+    /// Inspect properties kept alive for the lifetime of the collection.
     vmo_properties_uint: Vec<inspect::UintProperty>,
     vmo_properties_string: Vec<inspect::StringProperty>,
-    parent_vmo_inspect_nodes: Vec<inspect::Node>,
     constraints_at_allocation: Vec<ConstraintInfoSnapshot>,
 
     /// Slow-allocation diagnostic timer (default 5s, then +30s). Holds only a `Weak` self-ref so
@@ -622,7 +629,6 @@ impl LogicalBufferCollection {
             vmo_count_property: None,
             vmo_properties_uint: Vec::new(),
             vmo_properties_string: Vec::new(),
-            parent_vmo_inspect_nodes: Vec::new(),
             constraints_at_allocation: Vec::new(),
             creation_timer: None,
             creation_timer_run_count: 0,
@@ -759,14 +765,12 @@ impl LogicalBufferCollection {
 
     /// Force-fails this collection from the root down.
     pub fn fail(owner: &Rc<RefCell<Self>>) {
-        let root = owner.borrow().tree.root();
-        if let Some(root_id) = root {
+        if owner.borrow().tree.root().is_some() {
             Self::log_and_fail_root_node(
                 owner,
                 fsysmem2::Error::Unspecified,
                 "force-failing LogicalBufferCollection",
             );
-            let _ = root_id;
         }
     }
 
@@ -1240,11 +1244,11 @@ impl LogicalBufferCollection {
         }
     }
 
-    fn create_parent_vmo_inspect(&mut self, parent_vmo_koid: zx::Koid) {
+    fn create_parent_vmo_inspect(&self, parent_vmo_koid: zx::Koid) -> inspect::Node {
         let koid_raw = parent_vmo_koid.raw_koid();
         let node = self.inspect_node.create_child(format!("parent_vmo-{koid_raw}"));
         node.record_uint("koid", koid_raw);
-        self.parent_vmo_inspect_nodes.push(node);
+        node
     }
 
     fn initialize_constraint_snapshots(&mut self, constraints_list: &[ConstraintsEntry]) {
@@ -1792,7 +1796,7 @@ impl LogicalBufferCollection {
 
         // Clone constraints so the originals remain available for future `AttachToken()` late
         // logical allocations.
-        let mut constraints_list = Vec::new();
+        let mut constraints_list = Vec::with_capacity(nodes.len());
         for &nid in nodes {
             let props = lbc.tree.get(nid).expect("node exists");
             debug_assert!(props.node_state().ready_for_allocation(props.has_constraints()));
@@ -1928,13 +1932,13 @@ impl LogicalBufferCollection {
         let root_id = self.tree.root().expect("root exists");
         debug_assert_ne!(self.tree.get(root_id).unwrap().connected_client_count(), 0);
 
-        let mut constraints_list = Vec::new();
-
         // 1. Constraints of all already-logically-allocated nodes (including OrphanedNodes).
         let logically_allocated_nodes = self.tree.breadth_first_order(root_id, |_nid, props| {
             let keep = props.buffers_logically_allocated();
             NodeFilterResult { keep_node: keep, iterate_children: keep }
         });
+        let mut constraints_list =
+            Vec::with_capacity(logically_allocated_nodes.len() + nodes.len() + 1);
         for nid in logically_allocated_nodes {
             let props = self.tree.get(nid).expect("node exists");
             if let Some(constraints) = props.buffer_collection_constraints() {
@@ -2332,8 +2336,8 @@ impl LogicalBufferCollection {
             }
         };
 
-        let mut min_size_bytes = u64::from(bmc.min_size_bytes.expect("min_size_bytes"));
-        let max_size_bytes = u64::from(bmc.max_size_bytes.expect("max_size_bytes"));
+        let mut min_size_bytes = bmc.min_size_bytes.expect("min_size_bytes");
+        let max_size_bytes = bmc.max_size_bytes.expect("max_size_bytes");
 
         let mut buffer_settings = fsysmem2::BufferMemorySettings {
             is_physically_contiguous: Some(is_phys_contig),
@@ -2367,7 +2371,7 @@ impl LogicalBufferCollection {
         if !ifcs.is_empty() {
             let host_borrow = self.host.borrow();
             let cost_table = host_borrow.usage_pixel_format_cost();
-            let mut best_index: Option<usize> = None;
+            let mut best: Option<(usize, Option<f64>)> = None;
             let mut found_unsupported_when_protected = false;
             for (i, ifc) in ifcs.iter().enumerate() {
                 let pfm = sanitized_constraints::sanitized_pixel_format_and_modifier(ifc);
@@ -2375,25 +2379,31 @@ impl LogicalBufferCollection {
                     found_unsupported_when_protected = true;
                     continue;
                 }
-                match best_index {
-                    None => best_index = Some(i),
-                    Some(best) => {
-                        if sanitized_constraints::compare_image_format_constraints_by_index(
-                            cost_table,
-                            constraints,
-                            i,
-                            best,
-                        )
-                        .is_lt()
-                        {
-                            best_index = Some(i);
+                // Defer `get_cost()` until a second surviving candidate arrives so single-format
+                // allocations skip the linear cost-table scan entirely.
+                match &mut best {
+                    None => best = Some((i, None)),
+                    Some((best_i, best_cost_opt)) => {
+                        let best_cost = *best_cost_opt
+                            .get_or_insert_with(|| cost_table.get_cost(constraints, *best_i));
+                        let cost = cost_table.get_cost(constraints, i);
+                        let ord =
+                            UsagePixelFormatCost::compare_costs(cost, best_cost).then_with(|| {
+                                sanitized_constraints::compare_image_format_constraints_tie_breaker(
+                                    ifc,
+                                    &ifcs[*best_i],
+                                )
+                            });
+                        if ord.is_lt() {
+                            *best_i = i;
+                            *best_cost_opt = Some(cost);
                         }
                     }
                 }
             }
             drop(host_borrow);
 
-            let Some(best) = best_index else {
+            let Some((best, _)) = best else {
                 debug_assert!(found_unsupported_when_protected);
                 self.log_error("No formats were compatible with protected memory.");
                 return Err(zx::Status::NOT_SUPPORTED);
@@ -2571,8 +2581,7 @@ impl LogicalBufferCollection {
             // The worst case for `pad_beyond_image_size_bytes` is simply adding those bytes to
             // `buffer_settings.size_bytes` (`logical_size_bytes`), because by definition no
             // `image_format::image_size` may exceed `buffer_settings.size_bytes`.
-            let pad_beyond =
-                u64::from(ifc.pad_beyond_image_size_bytes.expect("pad_beyond_image_size_bytes"));
+            let pad_beyond = ifc.pad_beyond_image_size_bytes.expect("pad_beyond_image_size_bytes");
             let Some(size_plus_pad_beyond) = logical_size_bytes.checked_add(pad_beyond) else {
                 self.log_error(
                     "BufferMemorySettings.size_bytes + pad_beyond_image_size_bytes overflowed u64",
@@ -2903,7 +2912,7 @@ impl LogicalBufferCollection {
                 return Err(status);
             }
         };
-        self.create_parent_vmo_inspect(info.koid);
+        let parent_vmo_inspect_node = self.create_parent_vmo_inspect(info.koid);
 
         // Write zeroes to the VMO so the allocator doesn't need to, and flush those zeroes to RAM
         // so the newly allocated VMO is fully zeroed in both RAM and CPU coherency domains.
@@ -3068,6 +3077,7 @@ impl LogicalBufferCollection {
             close_weak_asap: None,
             close_weak_asap_time: None,
             complain_about_leaked_weak_timer: None,
+            _parent_vmo_inspect_node: parent_vmo_inspect_node,
         };
 
         Ok((logical_buffer, strong_child_vmo))
@@ -3384,8 +3394,11 @@ impl ConstraintsContext for LogicalBufferCollection {
         self.host.borrow().foreach_secure_heap(f);
     }
 
-    fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
-        self.host.borrow().get_heap_properties(heap)
+    fn get_heap_coherency_domain_support(
+        &self,
+        heap: &fsysmem2::Heap,
+    ) -> Option<fhw_sysmem::CoherencyDomainSupport> {
+        self.host.borrow().get_heap_coherency_domain_support(heap)
     }
 
     fn is_verbose_logging(&self) -> bool {
@@ -3687,7 +3700,7 @@ mod tests {
 
     struct FakeSysmemHost {
         scope: fasync::Scope,
-        _inspector: inspect::Inspector,
+        inspector: inspect::Inspector,
         collections_node: inspect::Node,
         cost_table: UsagePixelFormatCost,
         settings: SysmemSettings,
@@ -3716,7 +3729,7 @@ mod tests {
 
             Rc::new(RefCell::new(Self {
                 scope: fasync::Scope::new_with_name("test-sysmem"),
-                _inspector: inspector,
+                inspector,
                 collections_node,
                 cost_table: UsagePixelFormatCost::default(),
                 settings: SysmemSettings::default(),
@@ -3773,9 +3786,14 @@ mod tests {
             let key = HeapKey::try_from_heap(settings.heap.as_ref()?)?;
             self.allocators.get(&key).cloned()
         }
-        fn get_heap_properties(&self, heap: &fsysmem2::Heap) -> Option<fhw_sysmem::HeapProperties> {
+        fn get_heap_coherency_domain_support(
+            &self,
+            heap: &fsysmem2::Heap,
+        ) -> Option<fhw_sysmem::CoherencyDomainSupport> {
             let key = HeapKey::try_from_heap(heap)?;
-            self.allocators.get(&key).map(|a| a.borrow().heap_properties().clone())
+            self.allocators
+                .get(&key)
+                .and_then(|a| a.borrow().heap_properties().coherency_domain_support.clone())
         }
         fn add_logical_buffer_collection(
             &mut self,
@@ -5519,5 +5537,185 @@ mod tests {
                 )
                 .unwrap()
         );
+    }
+
+    #[fuchsia::test]
+    async fn parent_vmo_inspect_nodes_track_buffer_reclamation() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c = bind_v2_token(&host_dyn, tok_client);
+
+        let (lt_server, lt_client) = zx::EventPair::create();
+        c.attach_lifetime_tracking(fsysmem2::BufferCollectionAttachLifetimeTrackingRequest {
+            server_end: Some(lt_server),
+            buffers_remaining: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+        c.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(basic_image_constraints(2, fimages2::PixelFormat::B8G8R8A8, 64, 64)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let resp = c.wait_for_all_buffers_allocated().await.unwrap().expect("alloc succeeded");
+        let mut buffers = resp.buffer_collection_info.unwrap().buffers.unwrap();
+        assert_eq!(buffers.len(), 2);
+
+        let inspector = fake_host.borrow().inspector.clone();
+        let parent_vmo_children = || async {
+            let hierarchy = fuchsia_inspect::reader::read(&inspector).await.unwrap();
+            let collections = hierarchy.get_child("collections").expect("collections child");
+            assert_eq!(collections.children.len(), 1);
+            let mut names: Vec<String> = collections.children[0]
+                .children
+                .iter()
+                .map(|child| child.name.clone())
+                .filter(|name| name.starts_with("parent_vmo-"))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let initial_nodes = parent_vmo_children().await;
+        assert_eq!(initial_nodes.len(), 2, "expected 2 parent_vmo nodes, got {initial_nodes:?}");
+
+        // Release and drop the strong collection proxy so `on_strong_node_count_zero()` clears
+        // sysmem's cached strong VMO handles, then drop buffer 0's VMO handle while keeping
+        // buffer 1 alive.
+        c.release().unwrap();
+        drop(c);
+        let buf1 = buffers.pop().unwrap();
+        let buf0 = buffers.pop().unwrap();
+        drop(buf0);
+
+        // `attach_lifetime_tracking(buffers_remaining = 1)` closes `lt_server` right inside
+        // `on_parent_vmo_zero_children()` once buffer 0 is reclaimed.
+        fasync::OnSignals::new(&lt_client, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+
+        let remaining_nodes = parent_vmo_children().await;
+        assert_eq!(
+            remaining_nodes.len(),
+            1,
+            "expected only buffer 1's parent_vmo node to remain, got {remaining_nodes:?}"
+        );
+        assert!(initial_nodes.contains(&remaining_nodes[0]));
+        drop(buf1);
+    }
+
+    #[fuchsia::test]
+    async fn multi_format_selection_uses_cost_table_and_tie_breaker() {
+        let make_ifc = |pf: fimages2::PixelFormat| fsysmem2::ImageFormatConstraints {
+            pixel_format: Some(pf),
+            pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+            color_spaces: Some(vec![fimages2::ColorSpace::Srgb]),
+            min_size: Some(fmath::SizeU { width: 64, height: 64 }),
+            max_size: Some(fmath::SizeU { width: 4096, height: 4096 }),
+            ..Default::default()
+        };
+
+        let make_cost_entry = |pf: fimages2::PixelFormat, cost: f32| fsysmem2::FormatCostEntry {
+            key: Some(fsysmem2::FormatCostKey {
+                pixel_format: Some(pf),
+                pixel_format_modifier: Some(fimages2::PixelFormatModifier::Linear),
+                buffer_usage_bits: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            cost: Some(cost),
+            ..Default::default()
+        };
+
+        let allocate_with =
+            |entries: Vec<fsysmem2::FormatCostEntry>,
+             ifcs: Vec<fsysmem2::ImageFormatConstraints>| async move {
+                let fake_host = FakeSysmemHost::new();
+                fake_host.borrow_mut().cost_table = UsagePixelFormatCost::new(entries);
+                let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+                let (tok_client, tok_server) =
+                    create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+                let _lbc =
+                    LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+                let c = bind_v2_token(&host_dyn, tok_client);
+
+                let mut constraints =
+                    basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+                constraints.image_format_constraints = Some(ifcs);
+                c.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(constraints),
+                    ..Default::default()
+                })
+                .unwrap();
+
+                let resp =
+                    c.wait_for_all_buffers_allocated().await.unwrap().expect("alloc succeeded");
+                resp.buffer_collection_info
+                    .unwrap()
+                    .settings
+                    .unwrap()
+                    .image_format_constraints
+                    .unwrap()
+                    .pixel_format
+                    .unwrap()
+            };
+
+        // 1. Cheaper candidate at index 1 beats index 0.
+        let chosen = allocate_with(
+            vec![
+                make_cost_entry(fimages2::PixelFormat::R8G8B8A8, 100.0),
+                make_cost_entry(fimages2::PixelFormat::B8G8R8A8, 10.0),
+            ],
+            vec![
+                make_ifc(fimages2::PixelFormat::R8G8B8A8),
+                make_ifc(fimages2::PixelFormat::B8G8R8A8),
+            ],
+        )
+        .await;
+        assert_eq!(chosen, fimages2::PixelFormat::B8G8R8A8);
+
+        // 2. Cheaper candidate at index 0 stays selected over index 1.
+        let chosen = allocate_with(
+            vec![
+                make_cost_entry(fimages2::PixelFormat::R8G8B8A8, 10.0),
+                make_cost_entry(fimages2::PixelFormat::B8G8R8A8, 100.0),
+            ],
+            vec![
+                make_ifc(fimages2::PixelFormat::R8G8B8A8),
+                make_ifc(fimages2::PixelFormat::B8G8R8A8),
+            ],
+        )
+        .await;
+        assert_eq!(chosen, fimages2::PixelFormat::R8G8B8A8);
+
+        // 3. Equal-cost candidates select according to `compare_image_format_constraints_tie_breaker()`.
+        let ifc_rgba = make_ifc(fimages2::PixelFormat::R8G8B8A8);
+        let ifc_bgra = make_ifc(fimages2::PixelFormat::B8G8R8A8);
+        let expected_winner =
+            if sanitized_constraints::compare_image_format_constraints_tie_breaker(
+                &ifc_rgba, &ifc_bgra,
+            )
+            .is_lt()
+            {
+                fimages2::PixelFormat::R8G8B8A8
+            } else {
+                fimages2::PixelFormat::B8G8R8A8
+            };
+        let equal_costs = vec![
+            make_cost_entry(fimages2::PixelFormat::R8G8B8A8, 50.0),
+            make_cost_entry(fimages2::PixelFormat::B8G8R8A8, 50.0),
+        ];
+        // Test both input orders to ensure the tie-breaker (not index order) decides.
+        assert_eq!(
+            allocate_with(equal_costs.clone(), vec![ifc_rgba.clone(), ifc_bgra.clone()]).await,
+            expected_winner
+        );
+        assert_eq!(allocate_with(equal_costs, vec![ifc_bgra, ifc_rgba]).await, expected_winner);
     }
 }

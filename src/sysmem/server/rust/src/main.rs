@@ -13,7 +13,7 @@ async fn main() {
     let create_args = CreateArgs {
         create_bti: true,
         expect_structured_config: true,
-        serve_outgoing: true,
+        connect_ambient_services: true,
         set_scheduler_profile: true,
     };
 

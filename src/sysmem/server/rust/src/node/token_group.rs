@@ -258,8 +258,7 @@ fn handle_group_request_v1<O: NodeOwner>(
     match req {
         GroupReqV1::Sync { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            handle_sync(&mut *o, node_id, ConnectionVersion::Version1, &ch, || responder.send())
+            handle_sync(&mut *o, node_id, ConnectionVersion::Version1, responder, |r| r.send())
         }
         GroupReqV1::Close { control_handle } => {
             let mut o = owner.borrow_mut();
@@ -277,8 +276,12 @@ fn handle_group_request_v1<O: NodeOwner>(
         }
         GroupReqV1::GetNodeRef { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match common_get_node_ref(&mut *o, node_id, ConnectionVersion::Version1, &ch) {
+            match common_get_node_ref(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version1,
+                responder.control_handle(),
+            ) {
                 Ok(ev) => {
                     let _ = responder.send(ev);
                     RequestOutcome::Continue
@@ -288,13 +291,12 @@ fn handle_group_request_v1<O: NodeOwner>(
         }
         GroupReqV1::IsAlternateFor { node_ref, responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
             match common_is_alternate_for(
                 &mut *o,
                 node_id,
                 node_ref,
                 ConnectionVersion::Version1,
-                &ch,
+                responder.control_handle(),
             ) {
                 IsAlternateOutcome::Ok(is_alt) => {
                     let _ = responder.send(Ok(is_alt));
@@ -366,7 +368,6 @@ fn handle_group_request_v1<O: NodeOwner>(
             RequestOutcome::Continue
         }
         GroupReqV1::CreateChildrenSync { rights_attenuation_masks, responder } => {
-            let ch = responder.control_handle().clone();
             let children_to_create = {
                 let mut o = owner.borrow_mut();
                 if is_node_done(&*o, node_id) {
@@ -374,7 +375,7 @@ fn handle_group_request_v1<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version1,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "CreateChildrenSync() after Close()",
                     );
@@ -384,7 +385,7 @@ fn handle_group_request_v1<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version1,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "CreateChildrenSync() after AllChildrenPresent()",
                     );
@@ -395,7 +396,7 @@ fn handle_group_request_v1<O: NodeOwner>(
                             &mut *o,
                             node_id,
                             ConnectionVersion::Version1,
-                            &ch,
+                            responder.control_handle(),
                             zx::Status::INVALID_ARGS,
                             "CreateChildrenSync() rights_attenuation_mask 0 not permitted",
                         );
@@ -434,8 +435,7 @@ fn handle_group_request_v2<O: NodeOwner>(
     match req {
         GroupReqV2::Sync { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            handle_sync(&mut *o, node_id, ConnectionVersion::Version2, &ch, || responder.send())
+            handle_sync(&mut *o, node_id, ConnectionVersion::Version2, responder, |r| r.send())
         }
         GroupReqV2::Release { control_handle } => {
             let mut o = owner.borrow_mut();
@@ -453,8 +453,12 @@ fn handle_group_request_v2<O: NodeOwner>(
         }
         GroupReqV2::GetNodeRef { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match common_get_node_ref(&mut *o, node_id, ConnectionVersion::Version2, &ch) {
+            match common_get_node_ref(
+                &mut *o,
+                node_id,
+                ConnectionVersion::Version2,
+                responder.control_handle(),
+            ) {
                 Ok(ev) => {
                     let _ = responder.send(fsysmem2::NodeGetNodeRefResponse {
                         node_ref: Some(ev),
@@ -467,13 +471,12 @@ fn handle_group_request_v2<O: NodeOwner>(
         }
         GroupReqV2::IsAlternateFor { payload, responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
             let Some(node_ref) = payload.node_ref else {
                 return fail_sync(
                     &mut *o,
                     node_id,
                     ConnectionVersion::Version2,
-                    &ch,
+                    responder.control_handle(),
                     zx::Status::BAD_STATE,
                     "IsAlternateFor() requires node_ref set",
                 );
@@ -483,7 +486,7 @@ fn handle_group_request_v2<O: NodeOwner>(
                 node_id,
                 node_ref,
                 ConnectionVersion::Version2,
-                &ch,
+                responder.control_handle(),
             ) {
                 IsAlternateOutcome::Ok(is_alt) => {
                     let resp = fsysmem2::NodeIsAlternateForResponse {
@@ -506,8 +509,7 @@ fn handle_group_request_v2<O: NodeOwner>(
         }
         GroupReqV2::GetBufferCollectionId { responder } => {
             let mut o = owner.borrow_mut();
-            let ch = responder.control_handle().clone();
-            match handle_get_buffer_collection_id_v2(&mut *o, node_id, &ch) {
+            match handle_get_buffer_collection_id_v2(&mut *o, node_id, responder.control_handle()) {
                 Ok(id) => {
                     let resp = fsysmem2::NodeGetBufferCollectionIdResponse {
                         buffer_collection_id: Some(id),
@@ -604,7 +606,6 @@ fn handle_group_request_v2<O: NodeOwner>(
             RequestOutcome::Continue
         }
         GroupReqV2::CreateChildrenSync { payload, responder } => {
-            let ch = responder.control_handle().clone();
             let children_to_create = {
                 let mut o = owner.borrow_mut();
                 if is_node_done(&*o, node_id) {
@@ -612,7 +613,7 @@ fn handle_group_request_v2<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version2,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "CreateChildrenSync() after Close()",
                     );
@@ -622,7 +623,7 @@ fn handle_group_request_v2<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version2,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "CreateChildrenSync() after AllChildrenPresent()",
                     );
@@ -636,7 +637,7 @@ fn handle_group_request_v2<O: NodeOwner>(
                         &mut *o,
                         node_id,
                         ConnectionVersion::Version2,
-                        &ch,
+                        responder.control_handle(),
                         zx::Status::BAD_STATE,
                         "CreateChildrenSync() requires rights_attenuation_masks set",
                     );
@@ -647,7 +648,7 @@ fn handle_group_request_v2<O: NodeOwner>(
                             &mut *o,
                             node_id,
                             ConnectionVersion::Version2,
-                            &ch,
+                            responder.control_handle(),
                             zx::Status::INVALID_ARGS,
                             "CreateChildrenSync() rights_attenuation_mask 0 not permitted",
                         );
