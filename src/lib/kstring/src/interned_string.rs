@@ -31,13 +31,14 @@ static EMPTY_SECTION_ANCHOR: [InternedString; 0] = [];
 fn section_bounds() -> (usize, usize) {
     core::cfg_select! {
         any(target_os = "fuchsia", target_os = "linux", target_os = "none") => {
-            // SAFETY: On ELF targets (`fuchsia`, `linux`, `none`), LLD synthesizes
-            // `__start___fxt_interned_string_table` and `__stop___fxt_interned_string_table` for
-            // the orphan `__fxt_interned_string_table` output section (including in the kernel per
-            // `zircon/kernel/kernel.ld`), whose presence is anchored by `EMPTY_SECTION_ANCHOR`.
-            // Declaring both markers as `[u8; 0]` (size 0, alignment 1) imposes no
-            // dereferenceability or alignment assumptions at `__stop_` (one-past-the-end) or when
-            // the section is empty, and only their runtime addresses are read via `&raw const`.
+            // SAFETY: On ELF targets (`fuchsia`, `linux`, `none`),
+            // `__start___fxt_interned_string_table` and `__stop___fxt_interned_string_table` are
+            // defined either by `zircon/kernel/kernel.ld` (in `.data.rel.ro`) or synthesized by
+            // LLD for the orphan `__fxt_interned_string_table` section anchored by
+            // `EMPTY_SECTION_ANCHOR`. Declaring both markers as `[u8; 0]` (size 0, alignment 1)
+            // imposes no dereferenceability or alignment assumptions at `__stop_`
+            // (one-past-the-end) or when the section is empty, and only their runtime addresses
+            // are read via `&raw const`.
             unsafe extern "C" {
                 #[link_name = "__start___fxt_interned_string_table"]
                 static SECTION_START: [u8; 0];
@@ -138,8 +139,7 @@ impl InternedString {
     // LINT.IfChange(max_string_length)
     pub const MAX_STRING_LENGTH: usize = 32000;
     // LINT.ThenChange(
-    //   //src/performance/lib/fxt/include/lib/fxt/interned_string.h:max_string_length,
-    //   //src/lib/kstring/macro/src/lib.rs:max_string_length
+    //   //src/performance/lib/fxt/include/lib/fxt/interned_string.h:max_string_length
     // )
 }
 
@@ -170,22 +170,6 @@ impl InternedString {
             "interned string literal exceeds InternedString::MAX_STRING_LENGTH",
         );
         cstr
-    }
-
-    /// Creates a new `InternedString` from a raw pointer.
-    ///
-    /// Constructing an `InternedString` directly does not register it in
-    /// `__fxt_interned_string_table`; see [`Self::id`].
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that for the entire `'static` lifetime, `ptr` is non-null and valid
-    /// for reads of an immutable, NUL-terminated byte sequence up through and including the first
-    /// NUL byte within a single `'static` allocation, and that the total byte length (including
-    /// the NUL terminator) is `<= isize::MAX as usize`.
-    #[inline]
-    pub const unsafe fn new_raw(ptr: *const u8) -> Self {
-        Self { ptr }
     }
 
     /// Creates a new `InternedString` from a static C string reference.
@@ -274,11 +258,10 @@ impl InternedString {
     ///
     /// - The linked binary resolves `__start___fxt_interned_string_table` and
     ///   `__stop___fxt_interned_string_table` to the half-open `[start, stop)` bounds of
-    ///   `__fxt_interned_string_table` via LLD orphan-section synthesis anchored by
-    ///   `EMPTY_SECTION_ANCHOR` (including in the kernel per `zircon/kernel/kernel.ld`, or via an
-    ///   explicit linker script if one defines those symbols), and all relocations for those
-    ///   bounds and the `InternedString` pointers within the section have completed before this
-    ///   call.
+    ///   `__fxt_interned_string_table` (via `zircon/kernel/kernel.ld` in `.data.rel.ro` or LLD
+    ///   orphan-section synthesis anchored by `EMPTY_SECTION_ANCHOR`), and all relocations for
+    ///   those bounds and the `InternedString` pointers within the section have completed before
+    ///   this call.
     /// - Every non-zero-sized object placed in `__fxt_interned_string_table` was emitted as a
     ///   contiguous, initialized, immutable `'static` [`InternedString`] satisfying its field
     ///   invariant under the ELF/LLVM `#[used]` (`SHF_GNU_RETAIN`) linker-section TCB premise, and
@@ -322,33 +305,15 @@ impl InternedString {
     }
 }
 
-/// Internal sealing trait ensuring `define_interned_string!` and `import_string!` can only
-/// reference a genuine [`InternedString`] even when `$crate` is passed across `macro_rules!`
-/// hygiene boundaries.
-///
-/// # Safety
-///
-/// Implementors must ensure this trait is only implemented for [`InternedString`] (and uninhabited
-/// local compile-time check types emitted by `define_interned_string!` and `import_string!`).
-#[doc(hidden)]
-pub unsafe trait __SealedInternedString: Sized {
-    /// Crate-unique associated item preventing auto-traits (e.g., `Send`/`Sync`) from spoofing
-    /// this sealing trait.
-    const __KSTRING_INTERNED_STRING_SEAL: () = ();
-}
-
-// SAFETY: `InternedString` is the canonical `#[repr(transparent)]` FXT string entry type.
-unsafe impl __SealedInternedString for InternedString {}
-
 /// Allocates a static [`InternedString`] in `__fxt_interned_string_table` and evaluates to
 /// `&'static InternedString`, validating at compile time that `$str_lit` is a `&str` literal with
 /// no interior NUL bytes and length `<=` [`InternedString::MAX_STRING_LENGTH`].
 ///
-/// Unlike C++ `operator""_intern` (weak COMDAT), each `intern_string!` invocation emits a distinct
-/// `static` entry in `__fxt_interned_string_table` and consumes its own FXT string ID
-/// (`1..=`[`InternedString::MAX_ID`]). Callers that need to share a single entry across Rust call
-/// sites or merge with a weak C++ COMDAT definition should bind a shared `static` or use
-/// [`crate::declare_interned_string!`].
+/// Unlike C++ `operator""_intern` (which deduplicates identical literals via Itanium-mangled symbol
+/// names), each `intern_string!` invocation emits a distinct `static` entry in
+/// `__fxt_interned_string_table` and consumes its own FXT string ID
+/// (`1..=`[`InternedString::MAX_ID`]). Callers that share a literal across multiple sites should
+/// bind a shared `static` (for example via [`crate::declare_interned_string!`]).
 #[macro_export]
 macro_rules! intern_string {
     ($str_lit:literal) => {{
@@ -371,69 +336,17 @@ macro_rules! intern_string {
     }};
 }
 
-/// Statically declares a `pub static` [`InternedString`] reference in
-/// `__fxt_interned_string_table` (or imports an external C++-mangled symbol when `, extern` is
-/// specified).
+/// Statically declares a `pub static` [`InternedString`] reference backed by its own entry in the
+/// `__fxt_interned_string_table` linker section.
 ///
-/// The defining form emits a **strong** `#[unsafe(export_name = ...)]` symbol under the Itanium
-/// C++ ABI name for `fxt::internal::InternedStringStorage<chars...>::interned_string`. It merges
-/// cleanly with weak C++ COMDAT `operator""_intern` definitions, whereas defining the same literal
-/// twice in Rust (or combining `declare_interned_string!` and `declare_interned_category!` on the
-/// same literal) fails at link time with a duplicate symbol error; share a definition across Rust
-/// modules via `use` or the `, extern` form.
-///
-/// `$str_lit` must be a plain double-quoted string literal containing only unescaped printable
-/// ASCII characters (`0x20..=0x7e`, excluding `\` and `"`) of length `<=`
-/// [`InternedString::MAX_STRING_LENGTH`].
-///
-/// # Examples
-///
-/// Local definition:
-/// ```rust,ignore
-/// declare_interned_string!(MY_STRING, "hello");
-/// ```
-///
-/// External reference (imports a C++ or Rust symbol without emitting a duplicate definition):
-/// ```rust,ignore
-/// declare_interned_string!(MY_STRING, "hello", extern);
-/// ```
+/// Each invocation delegates directly to [`crate::intern_string!`] and allocates a distinct
+/// `__fxt_interned_string_table` slot and FXT string ID rather than exporting a deduplicated
+/// Itanium-mangled symbol across C++ or duplicate Rust declarations.
 #[macro_export]
 macro_rules! declare_interned_string {
     ($var_name:ident, $str_lit:literal) => {
-        #[allow(non_snake_case)]
-        mod $var_name {
-            $crate::define_interned_string!($crate, $str_lit);
-        }
-
-        pub static $var_name: &$crate::interned_string::InternedString = &$var_name::STRING;
-    };
-
-    ($var_name:ident, $str_lit:literal, extern) => {
-        #[allow(non_snake_case)]
-        mod $var_name {
-            const _: &::core::ffi::CStr =
-                $crate::interned_string::InternedString::validate_literal_c_str(
-                    $str_lit,
-                    ::core::concat!($str_lit, "\0").as_bytes(),
-                );
-
-            $crate::import_string!($crate, STRING, $str_lit);
-        }
-
-        pub static $var_name: &$crate::interned_string::InternedString = {
-            // SAFETY: `import_string!` validates that `$str_lit` is an unescaped printable ASCII
-            // literal (`0x20..=0x7e`, excluding `\` and `"`, `<= MAX_STRING_LENGTH`), seals
-            // `$crate` via `__SealedInternedString`, and imports the Itanium-mangled symbol
-            // `_ZN3fxt8internal21InternedStringStorage...`. Safe Rust cannot forge an arbitrary
-            // item under this symbol (`export_name` and `no_mangle` are `unsafe` attributes, and
-            // `define_interned_string!` is sealed via `__SealedInternedString` so it only exports
-            // valid `'static` `InternedString` statics). Provided no `unsafe` Rust, assembly, or
-            // non-`fxt` foreign object defines a conflicting symbol of this mangled name, link
-            // resolution binds `$var_name::STRING` to either `define_interned_string!` or C++
-            // `operator""_intern`, both of which statically constant-initialize an aligned,
-            // immutable `'static` `InternedString` satisfying its field invariant.
-            unsafe { &$var_name::STRING }
-        };
+        pub static $var_name: &$crate::interned_string::InternedString =
+            $crate::intern_string!($str_lit);
     };
 }
 
@@ -446,13 +359,11 @@ mod tests {
     declare_interned_string!(TEST_STR_2, "world");
 
     mod sibling_a {
-        pub static SHARED_STR: &crate::interned_string::InternedString =
-            crate::intern_string!("duplicate.literal");
+        crate::declare_interned_string!(SHARED_STR, "duplicate.literal");
     }
 
     mod sibling_b {
-        pub static SHARED_STR: &crate::interned_string::InternedString =
-            crate::intern_string!("duplicate.literal");
+        crate::declare_interned_string!(SHARED_STR, "duplicate.literal");
     }
 
     #[test]
@@ -465,12 +376,6 @@ mod tests {
         assert_eq!(CONST_STR.as_c_str(), c"const.cstr");
         assert_eq!(CONST_STR.as_ptr(), c"const.cstr".as_ptr().cast::<u8>());
         assert_eq!(InternedString::from_c_str(c"").as_c_str(), c"");
-
-        // SAFETY: `c"raw.cstr"` is a `'static` NUL-terminated byte array of length `9 <=
-        // isize::MAX as usize`, valid for immutable reads for `'static`.
-        const RAW_STR: InternedString =
-            unsafe { InternedString::new_raw(c"raw.cstr".as_ptr().cast::<u8>()) };
-        assert_eq!(RAW_STR.as_c_str(), c"raw.cstr");
 
         assert!(!TEST_STR_1.as_ptr().is_null());
         assert_eq!(TEST_STR_1.as_c_str(), c"hello");
@@ -692,20 +597,5 @@ mod tests {
         // falsifying `iter_raw_section`'s stride guard so its `# Safety` implication holds
         // vacuously.
         let _ = unsafe { iter_raw_section(start, start + 1) };
-    }
-
-    #[test]
-    fn test_symbol_name_matching() {
-        // SAFETY: `TEST_STR_1` exports this exact Itanium C++ ABI symbol with type
-        // `InternedString` (`#[repr(transparent)]` over `*const u8`) and `'static` storage.
-        unsafe extern "C" {
-            #[link_name = concat!(
-                "_ZN3fxt8internal21InternedStringStorageIJ",
-                "Lc104ELc101ELc108ELc108ELc111EEE15interned_stringE"
-            )]
-            static EXPECTED_SYMBOL: InternedString;
-        }
-
-        assert_eq!(ptr::from_ref(TEST_STR_1).addr(), (&raw const EXPECTED_SYMBOL).addr());
     }
 }

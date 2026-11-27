@@ -2,19 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! Zero-overhead compile-time FXT string interning via linker sections.
+
 #![no_std]
-// TODO(https://fxbug.dev/581987928): Remove `#![cfg_attr(feature = "kernel", ...)]` once compiler
-// options can control atomic coverage counter updates.
-#![cfg_attr(feature = "kernel", feature(coverage_attribute))]
 
-pub mod interned_category;
 pub mod interned_string;
-
-#[doc(hidden)]
-pub use kstring_macro::define_interned_category;
-#[doc(hidden)]
-pub use kstring_macro::define_interned_string;
-#[doc(hidden)]
-pub use kstring_macro::import_category;
-#[doc(hidden)]
-pub use kstring_macro::import_string;
