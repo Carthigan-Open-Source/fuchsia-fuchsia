@@ -8784,18 +8784,18 @@ rustc_library("erased-serde-v0_3_31") {
   applicable_licenses = [ ":erased-serde-v0_3_31.license" ]
 }
 
-license("errno-v0_3_14.license") {
+license("errno-v0_3_15.license") {
   public_package_name = "errno"
   license_files = [
-    "//third_party/rust_crates/forks/errno-0.3.14/LICENSE-APACHE",
-    "//third_party/rust_crates/forks/errno-0.3.14/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/errno-0.3.15/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/errno-0.3.15/LICENSE-MIT",
   ]
 }
 
-rustc_library("errno-v0_3_14") {
+rustc_library("errno-v0_3_15") {
   crate_name = "errno"
-  source_root = "//third_party/rust_crates/forks/errno-0.3.14/src/lib.rs"
-  output_name = "errno-cbf9273b968ba4e"
+  source_root = "//third_party/rust_crates/vendor/errno-0.3.15/src/lib.rs"
+  output_name = "errno-bee0db81bc62ea76"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -8819,15 +8819,15 @@ rustc_library("errno-v0_3_14") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=cbf9273b968ba4e",
-    "-Cextra-filename=-cbf9273b968ba4e",
+    "-Cmetadata=bee0db81bc62ea76",
+    "-Cextra-filename=-bee0db81bc62ea76",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":errno-v0_3_14.license" ]
+  applicable_licenses = [ ":errno-v0_3_15.license" ]
 }
 
 license("euclid-v0_22_14.license") {
@@ -19170,8 +19170,8 @@ rustc_library("rustix-v1_1_6") {
        (false && false) || false ||
        (current_cpu == "x64" &&
         (current_cpu == "x64" || current_cpu == "arm64")))) {
-    deps += [ ":errno-v0_3_14" ]
     deps += [ ":libc-v0_2_191" ]
+    deps += [ ":errno-v0_3_15" ]
     deps += [ ":linux-raw-sys-v0_12_1" ]
   }
   if (!false &&
@@ -19184,12 +19184,12 @@ rustc_library("rustix-v1_1_6") {
           (false && false) || false ||
           (current_cpu == "x64" &&
            (current_cpu == "x64" || current_cpu == "arm64")))))) {
-    deps += [ ":errno-v0_3_14" ]
     deps += [ ":libc-v0_2_191" ]
+    deps += [ ":errno-v0_3_15" ]
   }
   if (false) {
     deps += [ ":windows-sys-v0_61_2" ]
-    deps += [ ":errno-v0_3_14" ]
+    deps += [ ":errno-v0_3_15" ]
   }
 
   rustenv = []
@@ -19231,9 +19231,9 @@ rustc_library("rustix-v1_1_6") {
   }
 
   aliased_deps = {
-    libc_errno = ":errno-v0_3_14.actual"
-    libc_errno = ":errno-v0_3_14.actual"
-    libc_errno = ":errno-v0_3_14.actual"
+    libc_errno = ":errno-v0_3_15.actual"
+    libc_errno = ":errno-v0_3_15.actual"
+    libc_errno = ":errno-v0_3_15.actual"
   }
   visibility = [ ":*" ]
 
@@ -21392,8 +21392,8 @@ rustc_library("signal-hook-registry-v1_4_8") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":errno-v0_3_14" ]
   deps += [ ":libc-v0_2_191" ]
+  deps += [ ":errno-v0_3_15" ]
 
   rustenv = []
 

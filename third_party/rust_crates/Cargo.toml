@@ -476,7 +476,6 @@ bt-gatt = { path = "forks/bluetooth/bt-gatt" }
 bt-pacs = { path = "forks/bluetooth/bt-pacs" }
 bt-vcs = { path = "forks/bluetooth/bt-vcs" }
 constant_time_eq = { path = "forks/constant_time_eq" }
-errno = { path = "forks/errno-0.3.14" }
 fatfs = { path = "forks/fatfs" }
 fuse3 = { path = "forks/fuse3" }
 libc = { path = "forks/libc-0.2.191" }
