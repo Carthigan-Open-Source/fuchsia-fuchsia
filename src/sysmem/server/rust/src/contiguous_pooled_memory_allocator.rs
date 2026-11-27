@@ -2876,16 +2876,35 @@ mod tests {
         }
     }
 
+    /// Creates a `ContiguousPooledMemoryAllocator` owned by `owner` with `config`.
+    fn new_test_allocator<O: MemoryAllocatorOwner + 'static>(
+        owner: &Rc<RefCell<O>>,
+        config: ContiguousPooledConfig,
+    ) -> Rc<RefCell<ContiguousPooledMemoryAllocator>> {
+        let root = owner.borrow().heap_node().clone_weak();
+        let owner_weak =
+            Rc::downgrade(&(Rc::clone(owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
+        ContiguousPooledMemoryAllocator::new(owner_weak, &root, config)
+    }
+
+    /// Guard config used by protected-pool tests: no guard regions, unused pages guarded with
+    /// default pattern spacing, the default check cycle, and no timers.
+    const PROTECTED_TEST_GUARD_CONFIG: GuardRegionConfig = GuardRegionConfig {
+        guard_region_size: 0,
+        unused_pages_guarded: true,
+        unused_guard_pattern_period_bytes: None,
+        unused_page_check_cycle_period: DEFAULT_UNUSED_PAGE_CHECK_CYCLE_PERIOD,
+        internal_guard_regions: false,
+        crash_on_guard_failure: true,
+        enable_timers: false,
+    };
+
     fn make_allocator(
         owner: &Rc<RefCell<FakeOwner>>,
         enable_async_tasks: bool,
     ) -> Rc<RefCell<ContiguousPooledMemoryAllocator>> {
-        let root = owner.borrow().inspector.root().clone_weak();
-        let owner_weak =
-            Rc::downgrade(&(Rc::clone(owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
-        ContiguousPooledMemoryAllocator::new(
-            owner_weak,
-            &root,
+        new_test_allocator(
+            owner,
             ContiguousPooledConfig {
                 heap_name: VMO_NAME,
                 heap: Some(sysmem_version::make_heap("HEAP_TYPE.TEST_HEAP", 0)),
@@ -3402,12 +3421,8 @@ mod tests {
         let granularity = 64 * 1024u64;
         // `max_range_count = 3` (`max_logical_range_count = 2` with `has_mod_protected_range`).
         let owner = Rc::new(RefCell::new(FakeOwner::with_protected_config(granularity, 3)));
-        let root = owner.borrow().inspector.root().clone_weak();
-        let owner_weak =
-            Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
-        let alloc = ContiguousPooledMemoryAllocator::new(
-            owner_weak,
-            &root,
+        let alloc = new_test_allocator(
+            &owner,
             ContiguousPooledConfig {
                 heap_name: c"protected-step-test",
                 heap: Some(sysmem_version::make_heap("HEAP_TYPE.PROTECTED_TEST", 0)),
@@ -3502,12 +3517,8 @@ mod tests {
 
         let granularity = 64 * 1024u64;
         let owner = Rc::new(RefCell::new(FakeOwner::with_protected_config(granularity, 3)));
-        let root = owner.borrow().inspector.root().clone_weak();
-        let owner_weak =
-            Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
-        let alloc = ContiguousPooledMemoryAllocator::new(
-            owner_weak,
-            &root,
+        let alloc = new_test_allocator(
+            &owner,
             ContiguousPooledConfig {
                 heap_name: c"protected-shutdown-test",
                 heap: Some(sysmem_version::make_heap("HEAP_TYPE.PROTECTED_TEST", 1)),
@@ -3553,12 +3564,8 @@ mod tests {
 
         let granularity = 64 * 1024u64;
         let owner = Rc::new(RefCell::new(FakeOwner::with_protected_config(granularity, 3)));
-        let root = owner.borrow().inspector.root().clone_weak();
-        let owner_weak =
-            Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
-        let alloc = ContiguousPooledMemoryAllocator::new(
-            owner_weak,
-            &root,
+        let alloc = new_test_allocator(
+            &owner,
             ContiguousPooledConfig {
                 heap_name: c"protected-clear-ready-test",
                 heap: Some(sysmem_version::make_heap("HEAP_TYPE.PROTECTED_TEST", 2)),
@@ -3630,12 +3637,8 @@ mod tests {
         owner: &Rc<RefCell<FakeOwner>>,
         can_be_torn_down: bool,
     ) -> Rc<RefCell<ContiguousPooledMemoryAllocator>> {
-        let root = owner.borrow().inspector.root().clone_weak();
-        let owner_weak =
-            Rc::downgrade(&(Rc::clone(owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
-        let alloc = ContiguousPooledMemoryAllocator::new(
-            owner_weak,
-            &root,
+        let alloc = new_test_allocator(
+            owner,
             ContiguousPooledConfig {
                 heap_name: VMO_NAME,
                 heap: Some(sysmem_version::make_heap("HEAP_TYPE.PROTECTED_TEST", 0)),
@@ -3651,15 +3654,7 @@ mod tests {
         {
             let mut a = alloc.borrow_mut();
             a.init(0).unwrap();
-            a.init_guard_region(GuardRegionConfig {
-                guard_region_size: 0,
-                unused_pages_guarded: true,
-                unused_guard_pattern_period_bytes: None,
-                unused_page_check_cycle_period: zx::MonotonicDuration::from_seconds(600),
-                internal_guard_regions: false,
-                crash_on_guard_failure: true,
-                enable_timers: false,
-            });
+            a.init_guard_region(PROTECTED_TEST_GUARD_CONFIG);
             a.set_ready();
         }
         alloc
@@ -4020,12 +4015,8 @@ mod tests {
     #[fuchsia::test]
     fn non_cpu_accessible_physical_pool_skips_mapping_and_decommit() {
         let owner = Rc::new(RefCell::new(FakeOwner::new()));
-        let root = owner.borrow().inspector.root().clone_weak();
-        let owner_weak =
-            Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
-        let alloc = ContiguousPooledMemoryAllocator::new(
-            owner_weak,
-            &root,
+        let alloc = new_test_allocator(
+            &owner,
             ContiguousPooledConfig {
                 heap_name: c"tee-vdec-test",
                 heap: Some(sysmem_version::make_heap("HEAP_TYPE.VDEC_TEST", 0)),

@@ -2293,7 +2293,9 @@ mod tests {
         fn new() -> Self {
             Self {
                 ram_props: build_heap_properties_with_coherency_domain_support(
-                    true, true, true, false, false,
+                    /*cpu_supported=*/ true, /*ram_supported=*/ true,
+                    /*inaccessible_supported=*/ true, /*need_clear=*/ false,
+                    /*need_flush=*/ false,
                 ),
             }
         }

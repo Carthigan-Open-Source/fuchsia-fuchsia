@@ -299,8 +299,11 @@ mod tests {
         let owner_weak =
             Rc::downgrade(&(Rc::clone(&owner) as Rc<RefCell<dyn MemoryAllocatorOwner>>));
         let sync_proxy = Rc::new(fhw_sysmem::HeapSynchronousProxy::new(client_end.into_channel()));
-        let props =
-            build_heap_properties_with_coherency_domain_support(true, true, true, false, false);
+        let props = build_heap_properties_with_coherency_domain_support(
+            /*cpu_supported=*/ true, /*ram_supported=*/ true,
+            /*inaccessible_supported=*/ true, /*need_clear=*/ false,
+            /*need_flush=*/ false,
+        );
         let mut allocator = ExternalMemoryAllocator::new(owner_weak, sync_proxy, props);
         assert!(allocator.is_empty());
 
@@ -380,8 +383,11 @@ mod tests {
             let sync_proxy =
                 Rc::new(fhw_sysmem::HeapSynchronousProxy::new(client_end.into_channel()));
             let proxy_weak = Rc::downgrade(&sync_proxy);
-            let props =
-                build_heap_properties_with_coherency_domain_support(true, true, true, false, false);
+            let props = build_heap_properties_with_coherency_domain_support(
+                /*cpu_supported=*/ true, /*ram_supported=*/ true,
+                /*inaccessible_supported=*/ true, /*need_clear=*/ false,
+                /*need_flush=*/ false,
+            );
             let mut allocator = ExternalMemoryAllocator::new(
                 Weak::clone(&owner_weak),
                 Rc::clone(&sync_proxy),

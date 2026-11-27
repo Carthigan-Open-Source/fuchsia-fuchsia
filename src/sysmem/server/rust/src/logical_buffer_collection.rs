@@ -4197,29 +4197,7 @@ mod tests {
         //    queue `WaitForAllBuffersAllocated` after its `SetConstraints`, then participant B
         //    triggers late logical allocation failure) fails with `ConstraintsIntersectionEmpty`
         //    without failing c1.
-        let (att_fail_client, att_fail_server) =
-            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
-        c1.attach_token(fsysmem2::BufferCollectionAttachTokenRequest {
-            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
-            token_request: Some(att_fail_server),
-            ..Default::default()
-        })
-        .unwrap();
-        c1.sync().await.unwrap();
-        let att_fail_tok = att_fail_client.into_proxy();
-        let (att_fail2_client, att_fail2_server) =
-            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
-        att_fail_tok
-            .duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
-                rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
-                token_request: Some(att_fail2_server),
-                ..Default::default()
-            })
-            .unwrap();
-        att_fail_tok.sync().await.unwrap();
-
-        let c_att_fail1 = bind_v2_token(&host_dyn, att_fail_tok.into_client_end().unwrap());
-        let c_att_fail2 = bind_v2_token(&host_dyn, att_fail2_client);
+        let (c_att_fail1, c_att_fail2) = attach_v2_pair(&host_dyn, &c1).await;
         c_att_fail1
             .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
                 constraints: Some(basic_image_constraints(
