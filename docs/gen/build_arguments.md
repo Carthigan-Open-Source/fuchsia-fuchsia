@@ -8798,7 +8798,7 @@ prevent automated use.
 
 **Current value (from the default):** `false`
 
-From //src/developer/ffx/tools/starnix/BUILD.gn:13
+From //src/developer/ffx/tools/starnix/args.gni:10
 
 ### starnix_enable_rust_backtrace
 
