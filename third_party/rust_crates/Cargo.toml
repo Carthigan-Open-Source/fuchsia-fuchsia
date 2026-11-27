@@ -212,7 +212,7 @@ rsa = { version = "0.9.10", default-features = false }
 rustc-hash = "2.1.3"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rustls-pemfile = "2"
-rustls-webpki = { version = "0.103.16", features = ["ring", "std"] }
+rustls-webpki = { version = "0.103.17", features = ["ring", "std"] }
 rustyline = "19.0.0"
 rutabaga_gfx = { version = "0.1.85", features = ["gfxstream"] }
 sapphire-async = { version = "0.1.0", features = ["std", "testing"] }
@@ -1044,11 +1044,11 @@ visibility = [
   ":rustls-v0_23_46.aux.deps.deps",
   ":rustls-v0_23_46.aux.deps.transdeps",
   ":rustls-v0_23_46.actual.rust_compilation_deps",
-  ":rustls-webpki-v0_103_16.actual",
-  ":rustls-webpki-v0_103_16.rustdoc",
-  ":rustls-webpki-v0_103_16.aux.deps.deps",
-  ":rustls-webpki-v0_103_16.aux.deps.transdeps",
-  ":rustls-webpki-v0_103_16.actual.rust_compilation_deps",
+  ":rustls-webpki-v0_103_17.actual",
+  ":rustls-webpki-v0_103_17.rustdoc",
+  ":rustls-webpki-v0_103_17.aux.deps.deps",
+  ":rustls-webpki-v0_103_17.aux.deps.transdeps",
+  ":rustls-webpki-v0_103_17.actual.rust_compilation_deps",
   ":tuf-v0_3_0-beta14.actual",
   ":tuf-v0_3_0-beta14.rustdoc",
   ":tuf-v0_3_0-beta14.aux.deps.deps",

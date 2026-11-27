@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "rustls-webpki",
     package_url = "https://github.com/rustls/webpki",
-    package_version = "0.103.16",
+    package_version = "0.103.17",
 )
 
 license(
@@ -78,7 +78,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.103.16",
+    version = "0.103.17",
     deps = [
         "//third_party/rust_crates/vendor/ring-0.17.14:ring",
         "//third_party/rust_crates/vendor/rustls-pki-types-1.16.0:rustls_pki_types",

@@ -2550,14 +2550,14 @@ alias(
 )
 
 alias(
-    name = "rustls-webpki-0.103.16",
-    actual = "//third_party/rust_crates/vendor/rustls-webpki-0.103.16:webpki",
+    name = "rustls-webpki-0.103.17",
+    actual = "//third_party/rust_crates/vendor/rustls-webpki-0.103.17:webpki",
     tags = ["manual"],
 )
 
 alias(
     name = "rustls-webpki",
-    actual = "//third_party/rust_crates/vendor/rustls-webpki-0.103.16:webpki",
+    actual = "//third_party/rust_crates/vendor/rustls-webpki-0.103.17:webpki",
     tags = ["manual"],
 )
 
