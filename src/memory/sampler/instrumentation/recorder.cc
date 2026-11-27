@@ -39,7 +39,9 @@ namespace {
 std::atomic<memory_sampler::Recorder*> singleton;
 
 // Threshold for truncating overly long stack frames.
+// LINT.IfChange(max_datagram_size)
 constexpr size_t kMaxStackFramesLength = 512;
+// LINT.ThenChange(//src/memory/sampler/src/sampler_service.rs:max_datagram_size)
 
 constexpr uint64_t kMinSamplingIntervalBytes =
     memory_sampler::Recorder::kDefaultSamplingIntervalBytes;

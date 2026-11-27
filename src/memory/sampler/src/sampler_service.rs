@@ -38,9 +38,11 @@ const TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET: usize =
 /// profiles.
 const MAX_DURATION_BETWEEN_PARTIAL_PROFILES: Duration = Duration::from_secs(12 * 60 * 60);
 
+// LINT.IfChange(max_datagram_size)
 /// Reusable read buffer size per client socket. Sized to hold a maximum-depth
 /// 512-frame datagram (~4.2 KiB) with comfortable headroom.
 const DATAGRAM_BUFFER_SIZE: usize = 8 * 1024;
+// LINT.ThenChange(//src/memory/sampler/instrumentation/recorder.cc:max_datagram_size)
 
 /// Aggregates buffered reclaimable stack-trace counts across all open sessions.
 #[derive(Clone, Copy, Debug, Default)]
