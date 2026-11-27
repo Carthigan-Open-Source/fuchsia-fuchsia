@@ -9,6 +9,8 @@
 #include <sys/signalfd.h>
 #include <sys/wait.h>
 
+#include <optional>
+
 #include "src/lib/files/eintr_wrapper.h"
 
 namespace debug {
@@ -53,15 +55,36 @@ bool MessageLoopLinux::Init(std::string* error_message) {
         auto nread = HANDLE_EINTR(read(signal_fd_.get(), &fdsi, sizeof(struct signalfd_siginfo)));
         FX_DCHECK(nread == sizeof(signalfd_siginfo));
 
-        for (const auto& [index, info] : signal_watches_) {
-          if (info.pid == static_cast<int>(fdsi.ssi_pid)) {
-            // The full status is available only from waitpid, the fdsi.status only contains the
-            // child signal number.
-            int status = 0;
-            if (waitpid(info.pid, &status, __WALL | WUNTRACED | WNOHANG) >= 0)
-              info.watcher(fdsi.ssi_pid, status);
-            return;
+        // Poll each watched child at most once per SIGCHLD wakeup, including watches added inside
+        // callbacks, without holding map iterators across callbacks or dropping coalesced events if
+        // an earlier callback requested loop exit.
+        std::optional<int> last_watch_id;
+        while (true) {
+          auto next_it =
+              last_watch_id ? signal_watches_.upper_bound(*last_watch_id) : signal_watches_.begin();
+          if (next_it == signal_watches_.end()) {
+            break;
           }
+          int watch_id = next_it->first;
+          pid_t target_pid = next_it->second.pid;
+          last_watch_id = watch_id;
+          if (target_pid <= 0) {
+            continue;
+          }
+
+          int status = 0;
+          pid_t res = HANDLE_EINTR(waitpid(target_pid, &status, __WALL | WUNTRACED | WNOHANG));
+          if (res <= 0) {
+            continue;
+          }
+
+          auto it = signal_watches_.find(watch_id);
+          if (it == signal_watches_.end()) {
+            continue;
+          }
+          // Keep the watcher callable alive on the stack in case the callback removes the watch.
+          auto watcher = it->second.watcher.share();
+          watcher(res, status);
         }
       });
   return true;
@@ -78,6 +101,7 @@ MessageLoop::WatchHandle MessageLoopLinux::WatchChildSignals(pid_t pid, SignalWa
   // The dispatch code for watch callbacks requires this be called on the same thread as the message
   // loop is.
   FX_DCHECK(Current() == static_cast<MessageLoop*>(this));
+  FX_DCHECK(pid > 0);
 
   SignalWatchInfo info;
   info.pid = pid;
