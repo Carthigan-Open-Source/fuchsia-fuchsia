@@ -90,7 +90,7 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
   // Set CERR to 3, TR dequeue pointer, max packet size, EP type = control, DCS = 1
   auto endpoint_context = reinterpret_cast<EndpointContext*>(
       reinterpret_cast<unsigned char*>(control) + (slot_size * 2));
-  uint16_t mps = 8;
+  uint16_t mps;
   usb_speed_t speed;
   if (hub_info) {
     speed = static_cast<uint8_t>(hub_info->speed);
@@ -122,15 +122,22 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
     speed = hci.GetPortSpeed(port_id);
   }
   switch (static_cast<fuchsia_hardware_usb_descriptor::UsbSpeed>(speed)) {
-    case fuchsia_hardware_usb_descriptor::UsbSpeed::kSuper:
-      mps = 512;
-      break;
+    // USB 2.0 §5.5.3 / Table 9-8: FS bMaxPacketSize0 may be 8, 16, 32, or 64.
+    // Start at 8 (<= any FS bMaxPacketSize0; xHCI 1.2 §4.3.3);
+    // SetMaxPacketSizeCommand (Evaluate Context, §4.6.7) updates FS
+    // to bMaxPacketSize0. LS also starts at 8.
     case fuchsia_hardware_usb_descriptor::UsbSpeed::kFull:
+    case fuchsia_hardware_usb_descriptor::UsbSpeed::kLow:
+      mps = 8;
+      break;
     case fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh:
       mps = 64;
       break;
-    case fuchsia_hardware_usb_descriptor::UsbSpeed::kLow:
+    case fuchsia_hardware_usb_descriptor::UsbSpeed::kSuper:
+      mps = 512;
+      break;
     default:
+      // TODO(https://fxbug.dev/42109653): UsbSpeed::kEnhancedSuper (512).
       mps = 8;
       break;
   }

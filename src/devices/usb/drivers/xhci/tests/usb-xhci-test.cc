@@ -5453,6 +5453,113 @@ TEST_F(XhciMmioHarness, Writes64BitDmaPointersHiBeforeLoOnNonCoherentPlatform) {
     EXPECT_EQ(env.fake_device().dcbaa_phys(), kLowCoherentDcbaa);
   });
 }
+
+// Verify initial EP0 MAX_PACKET_SIZE matches port and hub-child speed prior to
+// GetMaxPacketSize() (USB 2.0 §5.5.3; xHCI 1.2 §4.3.3).
+TEST_F(XhciMmioHarness, InitialEp0MaxPacketSizeMatchesPortSpeed) {
+  auto cleanup = InstallCommandDoorbellListener();
+  UsbXhci* xhci = driver_test().driver();
+
+  struct Case {
+    uint8_t port;
+    usb_speed_t port_speed;
+    std::optional<HubInfo> hub_info;
+    uint32_t expected_mps;
+  };
+  auto run_case = [&](const Case& c) {
+    const usb_speed_t effective_speed = c.hub_info ? c.hub_info->speed : c.port_speed;
+    SCOPED_TRACE(::testing::Message()
+                 << "port=" << static_cast<int>(c.port) << " port_speed=" << c.port_speed
+                 << " effective_speed=" << effective_speed << " hub=" << c.hub_info.has_value());
+    driver_test().RunInEnvironmentTypeContext(
+        [&](XhciTestEnvironment& env) { env.fake_device().set_port_speed(c.port, c.port_speed); });
+    const uint8_t slot = AllocateSlot();
+    xhci->SetDeviceInformation(slot, c.port, c.hub_info);
+    ASSERT_OK(
+        xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, c.port, c.hub_info, false)));
+
+    auto state = xhci->GetDeviceState(slot - 1);
+    ASSERT_TRUE(state);
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_NE(state->GetInputContext(), nullptr);
+    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(
+        static_cast<unsigned char*>(state->GetInputContext()->virt()) +
+        (xhci->slot_size_bytes() * 2));
+    EXPECT_EQ(ep0_ctx->MAX_PACKET_SIZE(), c.expected_mps);
+  };
+
+  for (const Case& c : {
+           Case{
+               .port = 1,
+               .port_speed = USB_SPEED_LOW,
+               .hub_info = std::nullopt,
+               .expected_mps = 8,
+           },
+           Case{
+               .port = 2,
+               .port_speed = USB_SPEED_FULL,
+               .hub_info = std::nullopt,
+               .expected_mps = 8,
+           },
+           Case{
+               .port = 3,
+               .port_speed = USB_SPEED_HIGH,
+               .hub_info = std::nullopt,
+               .expected_mps = 64,
+           },
+           Case{
+               .port = 4,
+               .port_speed = USB_SPEED_SUPER,
+               .hub_info = std::nullopt,
+               .expected_mps = 512,
+           },
+           // TODO(https://fxbug.dev/42109653): Expect 512 once SSP is handled.
+           Case{
+               .port = 2,
+               .port_speed = USB_SPEED_ENHANCED_SUPER,
+               .hub_info = std::nullopt,
+               .expected_mps = 8,
+           },
+       }) {
+    ASSERT_NO_FATAL_FAILURE(run_case(c));
+  }
+
+  // Exercise FS/LS/HS children behind an HS hub on ports whose underlying
+  // root-port speeds differ so hub_info->speed overrides GetPortSpeed(port).
+  TestHub hs_hub = ConnectConfiguredHub(/*root_port=*/3);
+  ASSERT_TRUE(hs_hub.state);
+  auto hub_child = [&](uint8_t parent_port, usb_speed_t speed) {
+    HubInfo info = {};
+    info.hub_state = hs_hub.state;
+    info.speed = speed;
+    info.hub_speed = USB_SPEED_HIGH;
+    info.rh_port = 3;
+    info.parent_port_number = parent_port;
+    return info;
+  };
+  for (const Case& c : {
+           Case{
+               .port = 1,
+               .port_speed = USB_SPEED_HIGH,
+               .hub_info = hub_child(1, USB_SPEED_FULL),
+               .expected_mps = 8,
+           },
+           Case{
+               .port = 2,
+               .port_speed = USB_SPEED_SUPER,
+               .hub_info = hub_child(2, USB_SPEED_LOW),
+               .expected_mps = 8,
+           },
+           Case{
+               .port = 4,
+               .port_speed = USB_SPEED_LOW,
+               .hub_info = hub_child(4, USB_SPEED_HIGH),
+               .expected_mps = 64,
+           },
+       }) {
+    ASSERT_NO_FATAL_FAILURE(run_case(c));
+  }
+}
 }  // namespace
 
 }  // namespace usb_xhci
