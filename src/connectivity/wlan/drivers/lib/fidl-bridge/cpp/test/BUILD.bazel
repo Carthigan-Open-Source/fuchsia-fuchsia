@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fidl_bridge_test"],
+    visibility = ["//src/connectivity/wlan:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "fidl_bridge_test_bin",
+    srcs = ["fidl_bridge_test.cc"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp:dfv2",
+        "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp/test/fidl:test.wlan.fidlbridge_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "fidl_bridge_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":fidl_bridge_test_bin"],
+)
