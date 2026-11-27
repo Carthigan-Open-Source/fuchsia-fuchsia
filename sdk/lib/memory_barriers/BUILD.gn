@@ -53,7 +53,6 @@ sdk_source_set("memory_barriers") {
     "//src/devices/*",
     "//src/graphics/*",
     "//src/media/*",
-    "//src/sysmem/*",
     "//vendor/*",
     "//zircon/third_party/dev/*",
   ]

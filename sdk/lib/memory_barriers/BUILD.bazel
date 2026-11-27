@@ -22,7 +22,6 @@ idk_cc_source_library(
         "//src/devices:__subpackages__",
         "//src/graphics:__subpackages__",
         "//src/media:__subpackages__",
-        "//src/sysmem:__subpackages__",
         "//vendor:__subpackages__",
         "//zircon/third_party/dev:__subpackages__",
 
