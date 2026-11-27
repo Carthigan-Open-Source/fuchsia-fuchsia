@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -35,6 +37,7 @@ test_suite(
     name = "host_tests",
     testonly = True,
     tests = [
+        ":build_id_conv_test",
         "//scripts/clang/tests/stack_size_estimator:host_tests",
         "//scripts/debug/zxdb_cli/cli:host_tests",
         "//scripts/debug/zxdb_cli/daemon_manager:host_tests",
@@ -48,4 +51,16 @@ test_suite(
         "//scripts/skill_linter:host_tests",
         "//scripts/versioning:host_tests",
     ],
+)
+
+# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+# build_id_conv.py and remove no-pyrefly.
+host_py_test(
+    name = "build_id_conv_test",
+    srcs = [
+        "build_id_conv.py",
+        "build_id_conv_test.py",
+    ],
+    imports = ["."],
+    tags = ["no-pyrefly"],
 )
