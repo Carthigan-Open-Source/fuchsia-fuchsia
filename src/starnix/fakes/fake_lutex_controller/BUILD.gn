@@ -58,6 +58,7 @@ fuchsia_component("fake_lutex_controller") {
   cm_label = ":fake_lutex_controller_manifest"
   visibility = [
     ":*",
+    "//src/starnix:*",
     "//src/starnix/fakes:*",
     "//vendor/google/*",
   ]

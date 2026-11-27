@@ -21,7 +21,7 @@ group("tests") {
     ":bazel_tests",
     "containers:tests",
     "examples:tests",
-    "fakes",
+    "fakes/fake_lutex_controller",
     "kernel:tests",
     "lib:tests",
     "modules:tests",

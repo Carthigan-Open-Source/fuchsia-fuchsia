@@ -72,5 +72,8 @@ test_suite(
         ":gen_eager_package_config_test",
         ":lib_test",
     ],
-    visibility = ["//src/sys/pkg/scripts:__pkg__"],
+    visibility = [
+        "//src/sys/pkg:__pkg__",
+        "//src/sys/pkg/scripts:__pkg__",
+    ],
 )

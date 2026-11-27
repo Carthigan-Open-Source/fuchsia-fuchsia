@@ -26,6 +26,7 @@ test_suite(
         "//src/storage/fxfs/remote_volume:fxfs-remote-volume-tests",
         "//src/storage/fxfs/test:tests",
         "//src/storage/fxfs/trace:fxfs-trace-tests-package",
+        "//src/storage/fxfs/transaction_fifo:tests",
         "//src/storage/lib/background_loop:tests",
         "//src/storage/lib/blob_metadata:tests",
         "//src/storage/lib/blob_writer:tests",

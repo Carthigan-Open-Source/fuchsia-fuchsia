@@ -60,4 +60,5 @@ fx_unittest_package(
 test_suite(
     name = "tests",
     tests = [":transaction-fifo-tests"],
+    visibility = ["//src/storage:__pkg__"],
 )

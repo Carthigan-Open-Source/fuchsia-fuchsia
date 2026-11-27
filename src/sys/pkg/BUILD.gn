@@ -60,7 +60,6 @@ if (is_host) {
       ":bazel_host_tests",
       "bin:host_tests",
       "lib:host_tests",
-      "scripts:host_tests",
       "testing:host_tests",
     ]
   }
