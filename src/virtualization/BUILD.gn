@@ -36,6 +36,7 @@ group("tests") {
     "tests",
     "//src/virtualization/packages/debian_guest",
     "//src/virtualization/packages/termina_guest",
+    "//src/virtualization/packages/zircon_guest",
   ]
 
   deps = [

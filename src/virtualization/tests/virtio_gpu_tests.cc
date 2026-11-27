@@ -17,7 +17,7 @@
 #include "lib/zx/clock.h"
 #include "lib/zx/time.h"
 #include "src/lib/fxl/strings/string_printf.h"
-#include "src/virtualization/tests/lib/enclosed_guest.h"
+#include "src/virtualization/tests/lib/gpu_enclosed_guest.h"
 #include "src/virtualization/tests/lib/guest_test.h"
 #include "src/virtualization/tests/lib/periodic_logger.h"
 
@@ -80,7 +80,7 @@ class VirtioGpuTest : public GuestTest<T> {
     return *screenshot_result;
   }
 
-  EnclosedGuest::DisplayInfo display_info_;
+  DisplayInfo display_info_;
   fuchsia::ui::composition::ScreenshotPtr screenshot_;
 };
 

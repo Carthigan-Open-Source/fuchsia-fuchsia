@@ -44,3 +44,29 @@ guest_package("zircon_guest") {
     config_package_barrier = []
   }
 }
+
+guest_package("zircon_smoke_guest") {
+  default_net = false
+  virtio_balloon = false
+  virtio_console = true
+  virtio_gpu = false
+  virtio_mem = false
+  virtio_rng = false
+  virtio_sound = false
+  virtio_sound_input = false
+  virtio_vsock = false
+
+  testonly = true
+  deps = [ "//build/images/guest:smoke_guest" ]
+  zircon = guest_image_dir + "/smoke_guest/product_image/fuchsia.zbi"
+
+  cmdline = "console.use_virtio_console=true"
+  cmdline += " console.shell=true"
+
+  # We insert a config package barrier because the _dependencies of_ this
+  # target shouldn't leak to targets that _depend on_ this target.
+  metadata = {
+    package_barrier = []
+    config_package_barrier = []
+  }
+}

@@ -34,6 +34,10 @@ group("components") {
   ]
 }
 
+group("console_component") {
+  deps = [ "virtio_console:virtio_console_component" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

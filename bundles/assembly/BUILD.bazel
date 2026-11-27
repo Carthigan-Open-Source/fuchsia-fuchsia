@@ -140,6 +140,27 @@ assembly_input_bundle(
     ],
 )
 
+# Forwards selected kernel boot arguments to userspace components as structured
+# config capabilities. Included in all bootstrap, utility, and standard
+# products, and opt-in on embeddable products via
+# `platform.kernel.include_args_forwarder`.
+#
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "kernel_args_forwarder",
+    scrutiny_required = [
+        "bootstrap",
+        "utility",
+        "standard",
+    ],
+    bootfs_packages = [
+        "//bundles/assembly/bazel_inputs/src/bringup/bin/kernel-args-forwarder:package",
+    ],
+    bootstrap_shards = [
+        "//src/bringup/bin/kernel-args-forwarder:meta/kernel_args_forwarder.bootstrap_shard.cml",
+    ],
+)
+
 # This AIB contains Component Manager without tracing enabled.
 # buildifier: leave-alone
 assembly_input_bundle(
@@ -182,14 +203,12 @@ assembly_input_bundle(
 
 _BOOTSTRAP_AIB_BOOTSTRAP_PKGS = [
     "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/kernel-args-forwarder:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
     "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
 ]
 
 _BOOTSTRAP_AIB_BOOTSTRAP_SHARDS = [
-    "//src/bringup/bin/kernel-args-forwarder:meta/kernel_args_forwarder.bootstrap_shard.cml",
     "//src/bringup/bin/sysinfo:meta/sysinfo.shard.cml",
     "//src/sysmem/server:meta/sysmem.bootstrap_shard.cml",
     "//src/bringup/bin/device-name-provider:meta/device-name-provider.bootstrap_shard.cml",

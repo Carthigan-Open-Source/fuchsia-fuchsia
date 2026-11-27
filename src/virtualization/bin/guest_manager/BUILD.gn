@@ -79,6 +79,24 @@ fuchsia_component("zircon_guest_manager_cmp") {
   component_name = "zircon_guest_manager"
 }
 
+fuchsia_package("zircon_smoke_guest_manager") {
+  testonly = true
+  deps = [ ":zircon_smoke_guest_manager_cmp" ]
+  subpackages =
+      [ "//src/virtualization/packages/zircon_guest:zircon_smoke_guest" ]
+}
+
+fuchsia_component("zircon_smoke_guest_manager_cmp") {
+  testonly = true
+  visibility = [ ":*" ]
+  manifest = "meta/zircon_smoke_guest_manager.cml"
+  deps = [
+    ":bin",
+    "//src/virtualization/bin/vmm:vmm_console_only_component",
+  ]
+  component_name = "zircon_smoke_guest_manager"
+}
+
 fuchsia_package("debian_guest_manager") {
   testonly = true
   deps = [ ":debian_guest_manager_cmp" ]

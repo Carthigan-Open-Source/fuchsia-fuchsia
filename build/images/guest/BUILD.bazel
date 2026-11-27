@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "build_info_version")
+load("@fuchsia_build_info//:args.bzl", "build_info_version", "compilation_mode")
 load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
@@ -34,7 +34,6 @@ load(
 
 package(
     default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
 )
 
 fuchsia_board_input_bundle(
@@ -103,4 +102,73 @@ fuchsia_product(
     board_config = ":board",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_eng",
     product_config = ":product_assembly_config",
+)
+
+# Lean bootfs-only Zircon guest board and product for smoke boot testing
+# (board/PCI + virtio-console drivers only, embeddable feature set, no fxfs
+# image, console shell enabled).
+fuchsia_board_input_bundle(
+    name = "smoke_virtio_drivers",
+    bootfs_driver_packages = [
+        "//src/devices/serial/drivers/virtio-console:package",
+    ],
+    version = build_info_version,
+)
+
+fuchsia_board_input_bundle(
+    name = "smoke_x64_drivers",
+    bootfs_driver_packages = [
+        "//src/devices/board/drivers/x86:package",
+    ],
+    version = build_info_version,
+)
+
+fuchsia_board_configuration(
+    name = "smoke_board",
+    board_input_bundles = [
+        ":smoke_virtio_drivers",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_x64": [":smoke_x64_drivers"],
+        "//conditions:default": [":virt_drivers"],
+    }),
+    board_name = "guest-smoke-board",
+    filesystems = {
+        "zbi": {
+            "compression": "zstd.18" if compilation_mode == "debug" else "zstd",
+        },
+    },
+    partitions_configuration = "//build/bazel/assembly/partitions_configurations:default",
+    provided_features = [
+        "fuchsia::bus_pci",
+    ],
+    version = build_info_version,
+)
+
+fuchsia_product_configuration(
+    name = "smoke_product_assembly_config",
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+            "feature_set_level": "embeddable",
+            "diagnostics": {
+                "archivist": "low-mem",
+            },
+            "kernel": {
+                "include_args_forwarder": True,
+            },
+            "storage": {
+                "filesystems": {
+                    "image_mode": "no_image",
+                },
+            },
+        },
+    },
+    version = build_info_version,
+)
+
+fuchsia_product(
+    name = "smoke_product",
+    board_config = ":smoke_board",
+    platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
+    product_config = ":smoke_product_assembly_config",
 )

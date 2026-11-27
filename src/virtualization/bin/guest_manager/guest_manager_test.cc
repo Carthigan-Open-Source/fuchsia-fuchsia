@@ -4,6 +4,7 @@
 
 #include "src/virtualization/bin/guest_manager/guest_manager.h"
 
+#include <fuchsia/memorypressure/cpp/fidl.h>
 #include <fuchsia/net/interfaces/cpp/fidl.h>
 #include <fuchsia/virtualization/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
@@ -771,6 +772,66 @@ TEST_F(GuestManagerTest, NoHostNetworking) {
   RunLoopUntil([&result]() { return result.has_value(); });
 
   ASSERT_EQ(result.value(), GuestNetworkState::NO_HOST_NETWORKING);
+}
+
+class FakeMemoryPressureProvider : public fuchsia::memorypressure::Provider {
+ public:
+  explicit FakeMemoryPressureProvider(sys::testing::ComponentContextProvider* provider) {
+    FX_CHECK(ZX_OK ==
+             provider->service_directory_provider()->AddService(bindings_.GetHandler(this)));
+  }
+
+  void RegisterWatcher(
+      ::fidl::InterfaceHandle<::fuchsia::memorypressure::Watcher> watcher) override {
+    ++register_watcher_calls_;
+    watcher_ = watcher.Bind();
+  }
+
+  uint32_t register_watcher_calls() const { return register_watcher_calls_; }
+
+ private:
+  uint32_t register_watcher_calls_ = 0;
+  fuchsia::memorypressure::WatcherPtr watcher_;
+  fidl::BindingSet<fuchsia::memorypressure::Provider> bindings_;
+};
+
+TEST_F(GuestManagerTest, MemoryPressureWatcherNotRegisteredWhenBalloonDisabled) {
+  FakeMemoryPressureProvider fake_memory_pressure_provider(&provider_);
+  GuestManager manager(dispatcher(), provider_.context(), "/pkg/", "data/configs/valid_guest.cfg");
+
+  fuchsia::virtualization::GuestConfig user_guest_config;
+  user_guest_config.set_virtio_balloon(false);
+  fuchsia::virtualization::GuestPtr guest;
+  bool launch_callback_called = false;
+  manager.Launch(std::move(user_guest_config), guest.NewRequest(),
+                 [&launch_callback_called](auto res) {
+                   ASSERT_FALSE(res.is_err());
+                   launch_callback_called = true;
+                 });
+  RunLoopUntil([&launch_callback_called] { return launch_callback_called; });
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(fake_memory_pressure_provider.register_watcher_calls(), 0u);
+}
+
+TEST_F(GuestManagerTest, MemoryPressureWatcherRegisteredWhenBalloonEnabled) {
+  FakeMemoryPressureProvider fake_memory_pressure_provider(&provider_);
+  GuestManager manager(dispatcher(), provider_.context(), "/pkg/", "data/configs/valid_guest.cfg");
+
+  fuchsia::virtualization::GuestConfig user_guest_config;
+  user_guest_config.set_virtio_balloon(true);
+  fuchsia::virtualization::GuestPtr guest;
+  bool launch_callback_called = false;
+  manager.Launch(std::move(user_guest_config), guest.NewRequest(),
+                 [&launch_callback_called](auto res) {
+                   ASSERT_FALSE(res.is_err());
+                   launch_callback_called = true;
+                 });
+  RunLoopUntil([&] {
+    return launch_callback_called && fake_memory_pressure_provider.register_watcher_calls() > 0;
+  });
+
+  EXPECT_EQ(fake_memory_pressure_provider.register_watcher_calls(), 1u);
 }
 
 }  // namespace

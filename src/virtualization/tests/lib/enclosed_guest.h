@@ -12,11 +12,12 @@
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 
 #include <memory>
+#include <span>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
 #include "lib/async/dispatcher.h"
-#include "src/ui/testing/ui_test_manager/ui_test_manager.h"
 #include "src/virtualization/tests/lib/fake_memory_pressure_provider.h"
 #include "src/virtualization/tests/lib/fake_netstack.h"
 #include "src/virtualization/tests/lib/guest_console.h"
@@ -44,6 +45,8 @@ class EnclosedGuest {
   using RunLoopUntilFunc = fit::function<bool(fit::function<bool()>, zx::duration)>;
 
  public:
+  static constexpr char kGuestManagerName[] = "guest_manager";
+
   EnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until)
       : dispatcher_(dispatcher),
         run_loop_until_(std::move(run_loop_until)),
@@ -130,17 +133,12 @@ class EnclosedGuest {
 
   std::optional<GuestConsole>& GetConsole() { return console_; }
 
-  // Waits for a view to be created and presented using the GraphicalPresenter protocol.
-  //
-  // This is appropriate for tests that interact with UI stack in some way and need to interact with
-  // the test UI stack.
-  struct DisplayInfo {
-    uint32_t width;
-    uint32_t height;
-  };
-  DisplayInfo WaitForDisplay();
-
  protected:
+  // Creates and starts the test realm containing the guest manager.
+  // Subclasses requiring a hermetic UI stack (e.g. GpuEnclosedGuest) override this.
+  virtual std::unique_ptr<sys::ServiceDirectory> StartGuestRealm(
+      GuestLaunchInfo& guest_launch_info);
+
   // Waits until the guest is ready to run test utilities, called by Start.
   virtual zx_status_t WaitForSystemReady(zx::time deadline) = 0;
 
@@ -165,11 +163,6 @@ class EnclosedGuest {
   // Launch the guest into an already prepared realm.
   zx_status_t LaunchInternal(GuestLaunchInfo& guest_launch_info, zx::time deadline);
 
-  std::unique_ptr<sys::ServiceDirectory> StartWithRealmBuilder(zx::time deadline,
-                                                               GuestLaunchInfo& guest_launch_info);
-  std::unique_ptr<sys::ServiceDirectory> StartWithUITestManager(zx::time deadline,
-                                                                GuestLaunchInfo& guest_launch_info);
-
   async_dispatcher_t* const dispatcher_;
   RunLoopUntilFunc run_loop_until_;
   FakeNetstack fake_netstack_;
@@ -178,9 +171,6 @@ class EnclosedGuest {
   std::optional<SocketLogger> serial_logger_;
   std::optional<GuestConsole> console_;
   uint32_t guest_cid_;
-  // Only one of |ui_test_manager_| and |realm_root_| will be non-null, depending on if graphics
-  // APIs are used.
-  std::optional<ui_testing::UITestManager> ui_test_manager_;
   std::optional<component_testing::RealmRoot> realm_root_;
   // The exposed services directory for the test realm.
   std::unique_ptr<sys::ServiceDirectory> realm_services_;
@@ -190,7 +180,7 @@ class EnclosedGuest {
 class ZirconEnclosedGuest : public EnclosedGuest {
  public:
   ZirconEnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until)
-      : ZirconEnclosedGuest(dispatcher, std::move(run_loop_until), /* enable_gpu */ false) {}
+      : EnclosedGuest(dispatcher, std::move(run_loop_until)) {}
 
   std::vector<std::string> GetTestUtilCommand(const std::string& util,
                                               const std::vector<std::string>& argv) override;
@@ -200,28 +190,16 @@ class ZirconEnclosedGuest : public EnclosedGuest {
   zx_status_t BuildLaunchInfo(GuestLaunchInfo* launch_info) override;
 
  protected:
-  ZirconEnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until,
-                      bool enable_gpu)
-      : EnclosedGuest(dispatcher, std::move(run_loop_until)), enable_gpu_(enable_gpu) {}
-
   zx_status_t WaitForSystemReady(zx::time deadline) override;
+  virtual std::span<const std::string_view> ExpectedReadyProcesses() const;
   zx_status_t ShutdownAndWait(zx::time deadline) override;
   std::string ShellPrompt() override { return "$ "; }
-
- private:
-  const bool enable_gpu_;
-};
-
-class ZirconGpuEnclosedGuest : public ZirconEnclosedGuest {
- public:
-  ZirconGpuEnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until)
-      : ZirconEnclosedGuest(dispatcher, std::move(run_loop_until), /* enable_gpu */ true) {}
 };
 
 class DebianEnclosedGuest : public EnclosedGuest {
  public:
   DebianEnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until)
-      : DebianEnclosedGuest(dispatcher, std::move(run_loop_until), /* enable_gpu */ false) {}
+      : EnclosedGuest(dispatcher, std::move(run_loop_until)) {}
 
   std::vector<std::string> GetTestUtilCommand(const std::string& util,
                                               const std::vector<std::string>& argv) override;
@@ -231,22 +209,9 @@ class DebianEnclosedGuest : public EnclosedGuest {
   zx_status_t BuildLaunchInfo(GuestLaunchInfo* launch_info) override;
 
  protected:
-  DebianEnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until,
-                      bool enable_gpu)
-      : EnclosedGuest(dispatcher, std::move(run_loop_until)), enable_gpu_(enable_gpu) {}
-
   zx_status_t WaitForSystemReady(zx::time deadline) override;
   zx_status_t ShutdownAndWait(zx::time deadline) override;
   std::string ShellPrompt() override { return "$ "; }
-
- private:
-  const bool enable_gpu_;
-};
-
-class DebianGpuEnclosedGuest : public DebianEnclosedGuest {
- public:
-  DebianGpuEnclosedGuest(async_dispatcher_t* dispatcher, RunLoopUntilFunc run_loop_until)
-      : DebianEnclosedGuest(dispatcher, std::move(run_loop_until), /* enable_gpu */ true) {}
 };
 
 using AllGuestTypes = ::testing::Types<ZirconEnclosedGuest, DebianEnclosedGuest>;

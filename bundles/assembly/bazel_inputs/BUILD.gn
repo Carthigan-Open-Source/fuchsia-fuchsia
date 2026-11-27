@@ -145,10 +145,13 @@ export_fuchsia_package_to_bazel(
   package = ":component_manager_with_tracing_and_heapdump.bootfs_files_package"
 }
 
+group("kernel_args_forwarder") {
+  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/kernel-args-forwarder:package" ]
+}
+
 group("bootstrap") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/kernel-args-forwarder:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
     "//bundles/assembly/bazel_inputs/src/devices/clock/drivers/clock:package",
     "//bundles/assembly/bazel_inputs/src/devices/gpio/drivers/gpio:package",

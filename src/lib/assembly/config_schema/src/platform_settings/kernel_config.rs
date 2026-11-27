@@ -170,6 +170,13 @@ pub struct PlatformKernelConfig {
     /// configuration when set to `disabled`.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub serial: KernelSerialConfig,
+
+    /// Whether to include the `kernel-args-forwarder` component on `embeddable`
+    /// products so userspace components (such as `console-launcher`) receive
+    /// boot arguments as structured config capabilities. Always included on
+    /// `bootstrap`, `utility`, and `standard` feature set levels.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub include_args_forwarder: bool,
 }
 
 /// Options for ktrace behaviors.

@@ -89,6 +89,11 @@
                 "guest_product",
                 "main_bundle",
                 "product_assembly_config",
+                "smoke_board",
+                "smoke_product",
+                "smoke_product_assembly_config",
+                "smoke_virtio_drivers",
+                "smoke_x64_drivers",
                 "virt_drivers",
                 "x64_drivers"
             ]

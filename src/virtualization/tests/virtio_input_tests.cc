@@ -9,7 +9,7 @@
 
 #include <gtest/gtest.h>
 
-#include "src/virtualization/tests/lib/enclosed_guest.h"
+#include "src/virtualization/tests/lib/gpu_enclosed_guest.h"
 #include "src/virtualization/tests/lib/guest_test.h"
 
 namespace {

@@ -17,13 +17,8 @@ cc_test_executable("zircon_guest_smoke_tests") {
   sources = [ "zircon_guest_tests.cc" ]
 
   deps = [
-    "//sdk/lib/sys/component/cpp/testing:cpp",
-    "//src/lib/json_parser",
     "//src/virtualization/tests/lib",
-    "//src/virtualization/tests/lib:guest_console",
     "//src/virtualization/tests/lib:test_main",
-    "//third_party/googletest:gmock",
-    "//third_party/re2",
   ]
 }
 
@@ -38,7 +33,7 @@ fuchsia_test_package("zircon_guest_smoke_tests_pkg") {
   package_name = "zircon-guest-smoke-tests"
   test_components = [ ":zircon_guest_smoke_tests_cmp" ]
   subpackages =
-      [ "//src/virtualization/bin/guest_manager:zircon_guest_manager" ]
+      [ "//src/virtualization/bin/guest_manager:zircon_smoke_guest_manager" ]
   test_specs = {
     environments = guest_envs
     log_settings = {

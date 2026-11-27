@@ -45,7 +45,6 @@ source_set("guest_config") {
     ":*",
     "//src/virtualization/bin/guest_manager:*",
     "//src/virtualization/bin/vmm:*",
-    "//src/virtualization/tests/lib:*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",

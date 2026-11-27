@@ -22,6 +22,20 @@ impl DefineSubsystemConfiguration<PlatformKernelConfig> for KernelSubsystem {
         kernel_config: &PlatformKernelConfig,
         builder: &mut dyn ConfigurationBuilder,
     ) -> anyhow::Result<()> {
+        // Include `kernel-args-forwarder` on all standalone feature set levels,
+        // and on `embeddable` only when explicitly enabled so minimal
+        // embeddable products (like microfuchsia) do not incur its footprint or
+        // forwarded boot args unless requested.
+        if kernel_config.include_args_forwarder {
+            context.ensure_feature_set_level(
+                &[FeatureSetLevel::Embeddable],
+                "kernel.include_args_forwarder",
+            )?;
+            builder.platform_bundle("kernel_args_forwarder")?;
+        } else if !matches!(context.feature_set_level, FeatureSetLevel::Embeddable) {
+            builder.platform_bundle("kernel_args_forwarder")?;
+        }
+
         match (&context.build_type, &kernel_config.oom.behavior) {
             (_, OOMBehavior::Reboot { timeout: OOMRebootTimeout::Normal }) => {}
             (&BuildType::Eng, OOMBehavior::Reboot { timeout: OOMRebootTimeout::Low }) => {
@@ -614,5 +628,56 @@ mod test {
             completed_config.configuration_capabilities["fuchsia.kernel.oom.WarningMb"],
             Config::new(ConfigValueType::Uint32, 360.into())
         );
+    }
+
+    #[test]
+    fn test_kernel_args_forwarder() {
+        for (feature_set_level, include_args_forwarder, expected) in [
+            (FeatureSetLevel::Embeddable, false, Some(false)),
+            (FeatureSetLevel::Embeddable, true, Some(true)),
+            (FeatureSetLevel::Bootstrap, false, Some(true)),
+            (FeatureSetLevel::Bootstrap, true, None),
+            (FeatureSetLevel::Utility, false, Some(true)),
+            (FeatureSetLevel::Utility, true, None),
+            (FeatureSetLevel::Standard, false, Some(true)),
+            (FeatureSetLevel::Standard, true, None),
+        ] {
+            for build_type in [BuildType::User, BuildType::UserDebug, BuildType::Eng] {
+                let board_config = BoardConfig::default();
+                let context = ConfigurationContext {
+                    feature_set_level: &feature_set_level,
+                    build_type: &build_type,
+                    board_config: &board_config,
+                    gendir: Default::default(),
+                    resource_dir: Default::default(),
+                    developer_only_options: Default::default(),
+                };
+                let mut builder: ConfigurationBuilderImpl = Default::default();
+                let result = KernelSubsystem::define_configuration(
+                    &context,
+                    &PlatformKernelConfig { include_args_forwarder, ..Default::default() },
+                    &mut builder,
+                );
+                match expected {
+                    Some(has_bundle) => {
+                        result.unwrap();
+                        let config = builder.build();
+                        assert_eq!(
+                            config.bundles.contains("kernel_args_forwarder"),
+                            has_bundle,
+                            "{feature_set_level:?}, {build_type:?}, \
+                             include_args_forwarder={include_args_forwarder}"
+                        );
+                    }
+                    None => {
+                        assert!(
+                            result.is_err(),
+                            "expected error for {feature_set_level:?}, {build_type:?}, \
+                             include_args_forwarder={include_args_forwarder}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

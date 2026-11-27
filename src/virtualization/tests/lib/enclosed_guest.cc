@@ -6,7 +6,6 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <fuchsia/element/cpp/fidl.h>
 #include <fuchsia/kernel/cpp/fidl.h>
 #include <fuchsia/logger/cpp/fidl.h>
 #include <fuchsia/net/virtualization/cpp/fidl.h>
@@ -15,10 +14,6 @@
 #include <fuchsia/sysmem/cpp/fidl.h>
 #include <fuchsia/sysmem2/cpp/fidl.h>
 #include <fuchsia/tracing/provider/cpp/fidl.h>
-#include <fuchsia/ui/app/cpp/fidl.h>
-#include <fuchsia/ui/composition/cpp/fidl.h>
-#include <fuchsia/ui/input3/cpp/fidl.h>
-#include <fuchsia/ui/observation/geometry/cpp/fidl.h>
 #include <fuchsia/virtualization/cpp/fidl.h>
 #include <fuchsia/vulkan/loader/cpp/fidl.h>
 #include <lib/fdio/directory.h>
@@ -31,27 +26,24 @@
 #include <zircon/status.h>
 
 #include <algorithm>
-#include <cmath>
+#include <array>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 
 #include <fbl/unique_fd.h>
 
 #include "src/lib/fxl/strings/string_printf.h"
-#include "src/ui/testing/ui_test_realm/ui_test_realm.h"
 #include "src/virtualization/tests/lib/guest_constants.h"
 #include "src/virtualization/tests/lib/logger.h"
 #include "src/virtualization/tests/lib/periodic_logger.h"
 
 namespace {
 
-using fuchsia::ui::observation::geometry::ViewDescriptor;
-
 constexpr char kZirconGuestUrl[] = "zircon_guest_manager#meta/zircon_guest_manager.cm";
 constexpr char kDebianGuestUrl[] = "debian_guest_manager#meta/debian_guest_manager.cm";
-
-constexpr auto kGuestManagerName = "guest_manager";
 
 // TODO(https://fxbug.dev/42076670): Use consistent naming for the test utils here.
 constexpr char kDebianTestUtilDir[] = "/test_utils";
@@ -64,60 +56,6 @@ std::string JoinArgVector(const std::vector<std::string>& argv) {
     result += " ";
   }
   return result;
-}
-
-void InstallTestGraphicalPresenter(component_testing::Realm& realm) {
-  using component_testing::ChildRef;
-  using component_testing::ParentRef;
-  using component_testing::Protocol;
-  using component_testing::Route;
-
-  // UITestRealm does not currently provide a fuchsia.element.GraphicalPresenter, but the
-  // test_graphical_presenter exposes a ViewProvider and a GraphicalPresenter. We will connect this
-  // to the UITestRealm such that our view under test will become a child of the
-  // test_graphical_presetner.
-  constexpr auto kGraphicalPresenterName = "test_graphical_presenter";
-  constexpr auto kGraphicalPresenterUrl = "#meta/test_graphical_presenter.cm";
-  realm.AddChild(kGraphicalPresenterName, kGraphicalPresenterUrl);
-  realm
-      .AddRoute(Route{.capabilities =
-                          {
-                              Protocol{fuchsia::logger::LogSink::Name_},
-                              Protocol{fuchsia::scheduler::RoleManager::Name_},
-                              Protocol{fuchsia::sysmem::Allocator::Name_},
-                              Protocol{fuchsia::sysmem2::Allocator::Name_},
-                              Protocol{fuchsia::tracing::provider::Registry::Name_},
-                              Protocol{fuchsia::vulkan::loader::Loader::Name_},
-                              Protocol{fuchsia::ui::composition::Flatland::Name_},
-                              Protocol{fuchsia::ui::composition::Allocator::Name_},
-                              Protocol{fuchsia::ui::input3::Keyboard::Name_},
-                          },
-                      .source = {ParentRef()},
-                      .targets = {ChildRef{kGraphicalPresenterName}}})
-      .AddRoute(Route{.capabilities =
-                          {
-                              Protocol{fuchsia::element::GraphicalPresenter::Name_},
-                          },
-                      .source = {ChildRef{kGraphicalPresenterName}},
-                      .targets = {ChildRef{kGuestManagerName}}})
-      .AddRoute(Route{.capabilities =
-                          {
-                              Protocol{fuchsia::ui::app::ViewProvider::Name_},
-                          },
-                      .source = {ChildRef{kGraphicalPresenterName}},
-                      .targets = {ParentRef()}});
-}
-
-std::optional<ViewDescriptor> FindDisplayView(ui_testing::UITestManager& ui_test_manager) {
-  auto presenter_koid = ui_test_manager.ClientViewRefKoid();
-  if (!presenter_koid) {
-    return {};
-  }
-  auto presenter = ui_test_manager.FindViewFromSnapshotByKoid(*presenter_koid);
-  if (!presenter || !presenter->has_children() || presenter->children().empty()) {
-    return {};
-  }
-  return ui_test_manager.FindViewFromSnapshotByKoid(presenter->children()[0]);
 }
 
 }  // namespace
@@ -134,84 +72,27 @@ zx_status_t EnclosedGuest::Execute(const std::vector<std::string>& argv,
   return console_->ExecuteBlocking(command, ShellPrompt(), deadline, result);
 }
 
-std::unique_ptr<sys::ServiceDirectory> EnclosedGuest::StartWithRealmBuilder(
-    zx::time deadline, GuestLaunchInfo& guest_launch_info) {
+std::unique_ptr<sys::ServiceDirectory> EnclosedGuest::StartGuestRealm(
+    GuestLaunchInfo& guest_launch_info) {
+  FX_CHECK(!guest_launch_info.config.virtio_gpu())
+      << "Guests with virtio-gpu enabled must derive from GpuEnclosedGuest.";
   auto realm_builder = component_testing::RealmBuilder::Create();
   InstallInRealm(realm_builder.root(), guest_launch_info);
   realm_root_ = realm_builder.Build(dispatcher_);
   return std::make_unique<sys::ServiceDirectory>(realm_root_->component().CloneExposedDir());
 }
 
-std::unique_ptr<sys::ServiceDirectory> EnclosedGuest::StartWithUITestManager(
-    zx::time deadline, GuestLaunchInfo& guest_launch_info) {
-  using component_testing::Directory;
-  using component_testing::Protocol;
-  using component_testing::Storage;
-
-  // UITestManager allows us to run these tests against a hermetic UI stack (ex: to test
-  // interactions with Flatland, GraphicalPresenter, and Input).
-  //
-  // As structured, the virtualization components will be run in a sub-realm created by the
-  // UITestRealm. Some of the below config fields will allow us to route capabilities through that
-  // realm.
-  ui_testing::UITestRealm::Config ui_config;
-  ui_config.use_scene_owner = true;
-  ui_config.accessibility_owner = ui_testing::UITestRealm::AccessibilityOwnerType::FAKE;
-
-  // These are services that we need to expose from the UITestRealm.
-  ui_config.exposed_client_services = {guest_launch_info.interface_name,
-                                       fuchsia::virtualization::LinuxManager::Name_,
-                                       fuchsia::ui::app::ViewProvider::Name_};
-
-  // These are the services we need to consume from the UITestRealm.
-  ui_config.ui_to_client_services = {
-      fuchsia::ui::composition::Flatland::Name_,
-      fuchsia::ui::composition::Allocator::Name_,
-      fuchsia::ui::input3::Keyboard::Name_,
-  };
-
-  // These are the parent services (from our cml) that we need the UITestRealm to forward to use so
-  // that they can be routed to the guest manager.
-  ui_config.passthrough_capabilities = {
-      Protocol{fuchsia::kernel::HypervisorResource::Name_},
-      Protocol{fuchsia::kernel::VmexResource::Name_},
-      Protocol{fuchsia::sysinfo::SysInfo::Name_},
-      Storage{.name = "data", .path = "/data"},
-  };
-
-  // Now create and install the virtualization components into a new sub-realm.
-  ui_test_manager_.emplace(std::move(ui_config));
-  auto guest_realm = ui_test_manager_->AddSubrealm();
-  InstallInRealm(guest_realm, guest_launch_info);
-  InstallTestGraphicalPresenter(guest_realm);
-  ui_test_manager_->BuildRealm();
-  ui_test_manager_->InitializeScene();
-  return ui_test_manager_->CloneExposedServicesDirectory();
-}
-
 EnclosedGuest::~EnclosedGuest() {
-  bool ui_test_manager_teardown_complete = false;
-  if (ui_test_manager_.has_value()) {
-    ui_test_manager_->TeardownRealm(
-        [&](fit::result<fuchsia::component::Error>) { ui_test_manager_teardown_complete = true; });
-  } else {
-    ui_test_manager_teardown_complete = true;
+  if (!realm_root_.has_value()) {
+    return;
   }
   bool realm_root_teardown_complete = false;
-  if (realm_root_.has_value()) {
-    realm_root_->Teardown(
-        [&](fit::result<fuchsia::component::Error>) { realm_root_teardown_complete = true; });
-  } else {
-    realm_root_teardown_complete = true;
-  }
-  RunLoopUntil([&]() { return ui_test_manager_teardown_complete && realm_root_teardown_complete; },
-               zx::time::infinite());
+  realm_root_->Teardown(
+      [&](fit::result<fuchsia::component::Error>) { realm_root_teardown_complete = true; });
+  RunLoopUntil([&] { return realm_root_teardown_complete; }, zx::time::infinite());
 }
 
 zx_status_t EnclosedGuest::Start(zx::time deadline) {
-  using component_testing::RealmBuilder;
-  using component_testing::RealmRoot;
-
   GuestLaunchInfo guest_launch_info;
   if (auto status = BuildLaunchInfo(&guest_launch_info); status != ZX_OK) {
     FX_PLOGS(ERROR, status) << "Failure building GuestLaunchInfo";
@@ -219,19 +100,9 @@ zx_status_t EnclosedGuest::Start(zx::time deadline) {
   }
 
   // Tests must be explicit about GPU support in the tests.
-  //
-  // If we need GPU support we will launch with UITestManager to provide a hermetic instance of UI
-  // and input services. Otherwise we will launch directly using RealmBuilder. We make this
-  // distinction because UITestManager depends on the availability of vulkan and we can avoid that
-  // dependency for tests that don't need to test any interactions with the UI stack.
   FX_CHECK(guest_launch_info.config.has_virtio_gpu())
       << "virtio-gpu support must be explicitly declared.";
-  std::unique_ptr<sys::ServiceDirectory> realm_services;
-  if (guest_launch_info.config.virtio_gpu()) {
-    realm_services = StartWithUITestManager(deadline, guest_launch_info);
-  } else {
-    realm_services = StartWithRealmBuilder(deadline, guest_launch_info);
-  }
+  std::unique_ptr<sys::ServiceDirectory> realm_services = StartGuestRealm(guest_launch_info);
 
   return LaunchInRealm(std::move(realm_services), guest_launch_info, deadline);
 }
@@ -262,9 +133,6 @@ void EnclosedGuest::InstallInRealm(component_testing::Realm& realm,
                               Protocol{fuchsia::sysmem2::Allocator::Name_},
                               Protocol{fuchsia::tracing::provider::Registry::Name_},
                               Protocol{fuchsia::vulkan::loader::Loader::Name_},
-                              Protocol{fuchsia::ui::composition::Flatland::Name_},
-                              Protocol{fuchsia::ui::composition::Allocator::Name_},
-                              Protocol{fuchsia::ui::input3::Keyboard::Name_},
                           },
                       .source = {ParentRef()},
                       .targets = {ChildRef{kGuestManagerName}}})
@@ -544,43 +412,17 @@ zx_status_t ZirconEnclosedGuest::BuildLaunchInfo(GuestLaunchInfo* launch_info) {
   launch_info->interface_name = fuchsia::virtualization::ZirconGuestManager::Name_;
   // Disable netsvc to avoid spamming the net device with logs.
   launch_info->config.mutable_cmdline_add()->emplace_back("netsvc.disable=true");
-  launch_info->config.set_virtio_gpu(enable_gpu_);
+  launch_info->config.set_virtio_gpu(false);
   return ZX_OK;
 }
 
-EnclosedGuest::DisplayInfo EnclosedGuest::WaitForDisplay() {
-  // Wait for the display view to render.
-  std::optional<ViewDescriptor> view_descriptor;
-  RunLoopUntil(
-      [this, &view_descriptor] {
-        view_descriptor = FindDisplayView(*ui_test_manager_);
-        return view_descriptor.has_value();
-      },
-      zx::deadline_after(zx::sec(20)));
-
-  // Now wait for the view to get focus.
-  auto koid = view_descriptor->view_ref_koid();
-  RunLoopUntil([this, koid] { return ui_test_manager_->ViewIsFocused(koid); },
-               zx::time::infinite());
-
-  const auto& extent = view_descriptor->layout().extent;
-  return DisplayInfo{
-      .width = static_cast<uint32_t>(std::round(extent.max.x - extent.min.x)),
-      .height = static_cast<uint32_t>(std::round(extent.max.y - extent.min.y)),
+std::span<const std::string_view> ZirconEnclosedGuest::ExpectedReadyProcesses() const {
+  static constexpr std::array<std::string_view, 2> kExpectedProcesses = {
+      "virtual-console",
+      "pkg-cache",
   };
+  return kExpectedProcesses;
 }
-
-namespace {
-fit::result<std::string> EnsureValidZirconPsOutput(std::string_view ps_output) {
-  if (ps_output.find("virtual-console") == std::string::npos) {
-    return fit::error("'virtual-console' cannot be found in 'ps' output");
-  }
-  if (ps_output.find("pkg-cache") == std::string::npos) {
-    return fit::error("'pkg-cache' cannot be found in 'ps' output");
-  }
-  return fit::ok();
-}
-}  // namespace
 
 zx_status_t ZirconEnclosedGuest::WaitForSystemReady(zx::time deadline) {
   std::string output;
@@ -612,21 +454,29 @@ zx_status_t ZirconEnclosedGuest::WaitForSystemReady(zx::time deadline) {
     return status;
   }
 #endif
+  const std::span<const std::string_view> expected_processes = ExpectedReadyProcesses();
+  std::string_view missing_process;
   do {
     // Execute `ps`.
     zx_status_t status = Execute({"ps"}, {}, deadline, &output);
     if (status != ZX_OK) {
       return status;
     }
-    if (EnsureValidZirconPsOutput(output).is_ok()) {
+    missing_process = {};
+    for (std::string_view process : expected_processes) {
+      if (!output.contains(process)) {
+        missing_process = process;
+        break;
+      }
+    }
+    if (missing_process.empty()) {
       return ZX_OK;
     }
     // Keep trying until we run out of time.
     zx::nanosleep(std::min(zx::deadline_after(kRetryStep), deadline));
   } while (zx::clock::get_monotonic() < deadline);
 
-  FX_LOGS(ERROR) << "Failed to wait for processes: "
-                 << EnsureValidZirconPsOutput(output).error_value();
+  FX_LOGS(ERROR) << "Failed to wait for '" << missing_process << "' in 'ps' output";
   return ZX_ERR_TIMED_OUT;
 }
 
@@ -657,7 +507,7 @@ zx_status_t DebianEnclosedGuest::BuildLaunchInfo(GuestLaunchInfo* launch_info) {
   for (std::string_view cmd : kLinuxKernelSerialDebugCmdline) {
     launch_info->config.mutable_cmdline_add()->emplace_back(cmd);
   }
-  launch_info->config.set_virtio_gpu(enable_gpu_);
+  launch_info->config.set_virtio_gpu(false);
   return ZX_OK;
 }
 

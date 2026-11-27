@@ -65,10 +65,6 @@
             "path_prefix": "build/bazel_sdk/tests/"
         },
         {
-            "path": "build/images/guest/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/python/modules/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },

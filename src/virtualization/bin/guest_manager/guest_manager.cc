@@ -143,7 +143,7 @@ void GuestManager::Launch(GuestConfig user_config,
   state_ = GuestStatus::STARTING;
   last_error_ = std::nullopt;
   SnapshotConfig(merged_cfg);
-  bool balloon_enabled = merged_cfg.has_virtio_balloon();
+  bool balloon_enabled = merged_cfg.has_virtio_balloon() && merged_cfg.virtio_balloon();
   lifecycle_->Create(std::move(merged_cfg), [this, callback = std::move(callback), balloon_enabled](
                                                 GuestLifecycle_Create_Result result) mutable {
     this->HandleCreateResult(std::move(result), balloon_enabled, std::move(callback));

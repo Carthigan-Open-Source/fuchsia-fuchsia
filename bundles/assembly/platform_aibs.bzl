@@ -18,6 +18,7 @@ bringup_platform_aib_names = [
 
     # The bootstrap feature-set-level
     "bootstrap",
+    "kernel_args_forwarder",
 
     # Developer
     "kernel_debug_broker_user",

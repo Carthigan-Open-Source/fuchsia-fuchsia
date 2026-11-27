@@ -21,3 +21,18 @@ bazel_product_image("guest") {
   image_use_vbmeta = false
   image_has_fxfs_blob = true
 }
+
+# Lean bootfs-only guest product image for smoke boot tests.
+bazel_product_image("smoke_guest") {
+  testonly = true
+  bazel_product_image_target = "//build/images/guest:smoke_product"
+  bazel_inputs_from_gn = [
+    "//src/devices/board/drivers/virt:package.bazel_input",
+    "//src/devices/board/drivers/x86:package.bazel_input",
+    "//src/devices/serial/drivers/virtio-console:package.bazel_input",
+  ]
+  image_use_vbmeta = false
+  image_has_fxfs_blob = false
+  image_has_fvm = false
+  use_bringup_platform_bundles = true
+}

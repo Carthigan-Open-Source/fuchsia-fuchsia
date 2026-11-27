@@ -42,7 +42,7 @@ template("guest_package") {
   assert(defined(invoker.zircon) || defined(invoker.linux), "")
 
   guest_config_target_name = "${target_name}_guest_config"
-  guest_config_file = "${target_out_dir}/guest.cfg"
+  guest_config_file = "${target_out_dir}/${target_name}_guest.cfg"
 
   action(guest_config_target_name) {
     script = "//src/virtualization/packages/generate_guest_config.py"
