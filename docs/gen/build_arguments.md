@@ -63,7 +63,7 @@ for all supported CPUs, not just $target_cpu.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/phys/BUILD.gn:21
+From //zircon/kernel/phys/BUILD.gn:22
 
 ### all_font_file_paths
 
