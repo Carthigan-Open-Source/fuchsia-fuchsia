@@ -29,9 +29,7 @@ cml_shard(
     shard = "offer.shard.cml",
     visibility = [
         "//examples:__subpackages__",
-        "//sdk/ctf/tests/examples/fidl/fuchsia.examples/cc:__pkg__",
-        "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
-        "//sdk/ctf/tests/pkg/svc:__pkg__",
+        "//sdk/ctf/tests:__subpackages__",
         "//sdk/lib/fdio/tests/getaddrinfo:__pkg__",
         "//src:__subpackages__",
     ],
