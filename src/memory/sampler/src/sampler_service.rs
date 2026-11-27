@@ -38,6 +38,10 @@ const TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET: usize =
 /// profiles.
 const MAX_DURATION_BETWEEN_PARTIAL_PROFILES: Duration = Duration::from_secs(12 * 60 * 60);
 
+/// Reusable read buffer size per client socket. Sized to hold a maximum-depth
+/// 512-frame datagram (~4.2 KiB) with comfortable headroom.
+const DATAGRAM_BUFFER_SIZE: usize = 8 * 1024;
+
 /// Aggregates buffered reclaimable stack-trace counts across all open sessions.
 #[derive(Clone, Copy, Debug, Default)]
 struct TotalBudget {
@@ -161,21 +165,14 @@ enum ClientEvent {
     RecordDeallocation(RecordDeallocationEvent),
     SetProcessInfo(SamplerSetProcessInfoRequest),
     SetSharedSocket(zx::Socket),
+    TruncatedDatagram,
     Ignored,
     PeerClosed,
 }
 
 impl From<&[u8]> for ClientEvent {
     fn from(datagram: &[u8]) -> ClientEvent {
-        if datagram.is_empty() {
-            // `fuchsia_async::Socket::poll_datagram` can yield a 0-byte read on
-            // an open socket if `outstanding_read_bytes()` observes 0 bytes
-            // immediately before a datagram arrives and `zx_socket_read` is
-            // called with a 0-length buffer. The datagram remains in the kernel
-            // socket buffer and will be read on the next poll.
-            return ClientEvent::Ignored;
-        }
-        match fidl::unpersist::<fidl_fuchsia_memory_sampler::SamplerDatagram>(&datagram) {
+        match fidl::unpersist::<fidl_fuchsia_memory_sampler::SamplerDatagram>(datagram) {
             Ok(fidl_fuchsia_memory_sampler::SamplerDatagram::RecordAllocation(alloc)) => {
                 ClientEvent::RecordAllocation(alloc)
             }
@@ -185,6 +182,14 @@ impl From<&[u8]> for ClientEvent {
             Ok(fidl_fuchsia_memory_sampler::SamplerDatagramUnknown!()) => {
                 log::warn!("Received unknown SamplerDatagram variant");
                 ClientEvent::Ignored
+            }
+            Err(e) if datagram.len() == DATAGRAM_BUFFER_SIZE => {
+                log::warn!(
+                    "Failed to decode {}-byte datagram (likely truncated by read buffer): {:#}",
+                    datagram.len(),
+                    e
+                );
+                ClientEvent::TruncatedDatagram
             }
             Err(e) => {
                 log::warn!("Failed to handle datagram: {:#}", e);
@@ -261,14 +266,21 @@ async fn process_sampler_requests(
                         None
                     }
                 };
-                let socket_stream = fuchsia_async::Socket::from_socket(socket)
-                    .into_datagram_stream()
-                    .map(|res| match res {
-                        Ok(datagram) => Ok(ClientEvent::from(&datagram[..])),
-                        Err(e) => Err(anyhow::Error::from(e).context("failed socket read")),
-                    })
-                    .chain(futures::stream::once(async { Ok(ClientEvent::PeerClosed) }))
-                    .boxed();
+                let socket_stream = futures::stream::unfold(
+                    (fuchsia_async::Socket::from_socket(socket), vec![0u8; DATAGRAM_BUFFER_SIZE]),
+                    |(mut socket, mut buf)| async move {
+                        match socket.read(&mut buf).await {
+                            Ok(0) => None,
+                            Ok(len) => Some((Ok(ClientEvent::from(&buf[..len])), (socket, buf))),
+                            Err(e) => Some((
+                                Err(anyhow::Error::from(e).context("failed socket read")),
+                                (socket, buf),
+                            )),
+                        }
+                    },
+                )
+                .chain(futures::stream::once(async { Ok(ClientEvent::PeerClosed) }))
+                .boxed();
                 event_streams.push(socket_stream);
             }
             ClientEvent::RecordAllocation(RecordAllocationEvent {
@@ -320,6 +332,10 @@ async fn process_sampler_requests(
                 ..
             }) => {
                 profile_builder.set_process_info(process_name, module_map.into_iter().flatten());
+            }
+            ClientEvent::TruncatedDatagram => {
+                profile_builder.set_lossy(true);
+                continue;
             }
             ClientEvent::PeerClosed => unreachable!(),
             ClientEvent::Ignored => continue,
@@ -1217,6 +1233,130 @@ mod test {
         drop(idle_sessions);
         assert_eq!(0, shared_budget.total.get().contributing_sessions);
         assert_eq!(0, shared_budget.total.get().reclaimable_stack_traces);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_process_sampler_requests_queued_socket_burst() -> Result<(), Error> {
+        let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
+
+        let (client_sock, server_sock) = zx::Socket::create_datagram();
+        client.set_shared_socket(server_sock)?;
+        client.set_process_info(&SamplerSetProcessInfoRequest {
+            process_name: Some("socket burst process".to_string()),
+            module_map: Some(vec![]),
+            ..Default::default()
+        })?;
+
+        // Queue a burst of variable-sized datagrams (including a max-depth
+        // 512-frame stack trace) before the server polls to verify the reusable
+        // buffer slices each read to its actual byte length.
+        let total_allocations = 128u64;
+        let max_depth_frames = 512usize;
+        for i in 0..total_allocations {
+            let frame_count = if i == 0 { max_depth_frames } else { ((i % 8) + 1) as usize };
+            let frames: Vec<u64> = (0..frame_count).map(|f| 5000 + i * 1024 + f as u64).collect();
+            let alloc = fidl_fuchsia_memory_sampler::SamplerDatagram::RecordAllocation(
+                RecordAllocationEvent {
+                    address: Some(0x1000 + i * 16),
+                    size: Some(64),
+                    stack_trace: Some(StackTrace {
+                        stack_frames: Some(frames),
+                        ..Default::default()
+                    }),
+                    sampling_interval_bytes: Some(0),
+                    ..Default::default()
+                },
+            );
+            client_sock.write(&fidl::persist(&alloc)?)?;
+        }
+
+        drop(client_sock);
+
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
+            assert_eq!("socket burst process", process_name);
+            let profile = deserialize_profile(profile, size);
+            assert_eq!(profile.sample.len(), total_allocations as usize);
+            assert!(profile.sample.iter().any(|s| s.location_id.len() == max_depth_frames));
+        } else {
+            panic!("Expected complete report, got partial report instead.");
+        }
+        drop(client);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_process_sampler_requests_oversized_datagram_marks_lossy() -> Result<(), Error> {
+        let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
+
+        let (client_sock, server_sock) = zx::Socket::create_datagram();
+        client.set_shared_socket(server_sock)?;
+        client.set_process_info(&SamplerSetProcessInfoRequest {
+            process_name: Some("oversized datagram process".to_string()),
+            module_map: Some(vec![]),
+            ..Default::default()
+        })?;
+
+        // Write a datagram larger than `DATAGRAM_BUFFER_SIZE`, which Zircon
+        // truncates on read, followed by a normal valid datagram.
+        let oversized_frame_count = (DATAGRAM_BUFFER_SIZE / std::mem::size_of::<u64>()) + 1;
+        let oversized =
+            fidl_fuchsia_memory_sampler::SamplerDatagram::RecordAllocation(RecordAllocationEvent {
+                address: Some(0x1000),
+                size: Some(64),
+                stack_trace: Some(StackTrace {
+                    stack_frames: Some(
+                        (0..oversized_frame_count as u64).map(|f| 100 + f).collect(),
+                    ),
+                    ..Default::default()
+                }),
+                sampling_interval_bytes: Some(0),
+                ..Default::default()
+            });
+        let oversized_bytes = fidl::persist(&oversized)?;
+        assert!(oversized_bytes.len() > DATAGRAM_BUFFER_SIZE);
+        client_sock.write(&oversized_bytes)?;
+
+        let valid =
+            fidl_fuchsia_memory_sampler::SamplerDatagram::RecordAllocation(RecordAllocationEvent {
+                address: Some(0x2000),
+                size: Some(128),
+                stack_trace: Some(StackTrace {
+                    stack_frames: Some(vec![9000, 9001]),
+                    ..Default::default()
+                }),
+                sampling_interval_bytes: Some(0),
+                ..Default::default()
+            });
+        client_sock.write(&fidl::persist(&valid)?)?;
+
+        drop(client_sock);
+
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
+            assert_eq!("oversized datagram process [TAINTED: BUFFER OVERFLOW]", process_name);
+            let profile = deserialize_profile(profile, size);
+            assert_eq!(1, profile.comment.len());
+            let comment = &profile.string_table[profile.comment[0] as usize];
+            assert!(comment.contains("WARNING: Socket buffer saturated"));
+            assert_eq!(profile.sample.len(), 1);
+            let locations = profile.location.into_iter().map(|Location { address, .. }| address);
+            assert_equal(vec![9000, 9001].into_iter(), sorted(locations));
+        } else {
+            panic!("Expected complete report, got partial report instead.");
+        }
+        drop(client);
 
         Ok(())
     }
