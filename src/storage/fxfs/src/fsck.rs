@@ -19,6 +19,7 @@ use crate::object_store::{ObjectStore, load_store_info};
 use anyhow::{Context, Error, anyhow};
 use futures::try_join;
 use fxfs_crypto::Crypt;
+use fxfs_trace::{TraceFutureExt, trace_future_args};
 use rustc_hash::FxHashSet as HashSet;
 use std::collections::BTreeMap;
 use std::iter::zip;
@@ -139,6 +140,7 @@ pub async fn fsck_with_options(
         &root_objects,
         &mut result,
     )
+    .trace(trace_future_args!("fsck::scan_root_parent_store"))
     .await?;
     fsck.verbose("Scanning root parent store done");
 
@@ -189,6 +191,7 @@ pub async fn fsck_with_options(
                 layer.handle().map(|h| h.object_id()).unwrap_or(INVALID_OBJECT_ID),
                 layer.clone(),
             )
+            .trace(trace_future_args!("fsck::check_layer_file_contents"))
             .await?;
         }
 
@@ -208,6 +211,7 @@ pub async fn fsck_with_options(
                 layer.handle().map(|h| h.object_id()).unwrap_or(INVALID_OBJECT_ID),
                 layer.clone(),
             )
+            .trace(trace_future_args!("fsck::check_layer_file_contents"))
             .await?;
         }
         fsck.verbose("Checking layers done");
@@ -216,6 +220,7 @@ pub async fn fsck_with_options(
     // Finally scan the root object store.
     fsck.verbose("Scanning root object store...");
     store_scanner::scan_store(&fsck, root_store.as_ref(), &root_store_root_objects, &mut result)
+        .trace(trace_future_args!("fsck::scan_root_store"))
         .await?;
     fsck.verbose("Scanning root object store done");
 
@@ -224,7 +229,9 @@ pub async fn fsck_with_options(
     let mut store_ids = HashSet::default();
     store_ids.insert(root_store.store_object_id());
     store_ids.insert(object_manager.root_parent_store().store_object_id());
-    fsck.verify_allocations(filesystem.as_ref(), &store_ids, &mut result).await?;
+    fsck.verify_allocations(filesystem.as_ref(), &store_ids, &mut result)
+        .trace(trace_future_args!("fsck::verify_allocations"))
+        .await?;
     fsck.verbose("Verifying allocations done");
 
     // Every key in journal_file_offsets should map to an lsm tree (ObjectStore or Allocator).
@@ -289,10 +296,14 @@ pub async fn fsck_volume_with_options(
     let _guard = if options.no_lock { None } else { Some(filesystem.lock_commits().await) };
 
     let mut fsck = Fsck::new(options);
-    fsck.check_child_store(store.as_ref(), &mut result).await?;
+    fsck.check_child_store(store.as_ref(), &mut result)
+        .trace(trace_future_args!("fsck::check_child_store", "store_id" => store_id))
+        .await?;
     let mut store_ids = HashSet::default();
     store_ids.insert(store_id);
-    fsck.verify_allocations(filesystem, &store_ids, &mut result).await?;
+    fsck.verify_allocations(filesystem, &store_ids, &mut result)
+        .trace(trace_future_args!("fsck::verify_allocations", "store_id" => store_id))
+        .await?;
 
     let errors = fsck.errors();
     let warnings = fsck.warnings();

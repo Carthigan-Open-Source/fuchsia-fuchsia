@@ -19,13 +19,14 @@ use crate::object_store::{
 };
 use crate::range::RangeExt;
 use anyhow::{Error, bail};
-use fxfs_crypto::{Crypt, KeyType, WrappedKey, WrappingKeyId, key_to_cipher};
+use fxfs_crypto::{Cipher, Crypt, KeyType, WrappedKey, WrappingKeyId, key_to_cipher};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use storage_units::BlockSize;
+use zx_status as zx;
 
 // Information about a specific attribute.
 #[derive(Debug)]
@@ -268,6 +269,19 @@ impl<K: Copy + Ord> UsageTracker<K> {
     }
 }
 
+/// Returns the wrapping key ID for key variants where `UNAVAILABLE` indicates the wrapping key
+/// itself is absent or locked. Excludes file key variants, which can return `UNAVAILABLE` when
+/// a hardware key token is absent even if the wrapping key is loaded for directories.
+fn dir_wrapping_key_id(key: &WrappedKey) -> Option<WrappingKeyId> {
+    match key {
+        WrappedKey::Fxfs(key) => Some(key.wrapping_key_id),
+        WrappedKey::FscryptInoLblk32Dir(key) | WrappedKey::FscryptInoLblk64Dir(key) => {
+            Some(key.key_identifier)
+        }
+        _ => None,
+    }
+}
+
 struct ScannedStore<'a> {
     fsck: &'a Fsck<'a>,
     crypt: Option<Arc<dyn Crypt>>,
@@ -279,6 +293,14 @@ struct ScannedStore<'a> {
     current_object: Option<CurrentObject>,
     root_dir_id: u64,
     project_usages: UsageTracker<ProjectId>,
+    /// The most recently unwrapped fscrypt directory cipher, keyed by directory object ID, used to
+    /// verify casefold hashes of encrypted children.  Child records for a directory are contiguous
+    /// in a full scan, so caching a single directory avoids unwrapping the same key once per
+    /// child.  `None` in the inner option records that unwrapping failed.
+    casefold_dir_cipher: Option<(u64, Option<Arc<dyn Cipher>>)>,
+    /// Wrapping key IDs whose `Crypt::unwrap_key` returned `UNAVAILABLE` during this scan,
+    /// avoiding redundant unwrap attempts across directories sharing an unloaded key.
+    unavailable_wrapping_keys: HashSet<WrappingKeyId>,
 }
 
 struct CurrentObject {
@@ -308,6 +330,8 @@ impl<'a> ScannedStore<'a> {
             current_object: None,
             root_dir_id,
             project_usages: UsageTracker::new(),
+            casefold_dir_cipher: None,
+            unavailable_wrapping_keys: HashSet::default(),
         }
     }
 
@@ -974,9 +998,35 @@ impl<'a> ScannedStore<'a> {
                     if let Some(crypt) = &self.crypt
                         && let Some(key) = &dir.fscrypt_key
                     {
-                        // Ignore unwrap errors.
-                        if let Ok(unwrapped_key) = crypt.unwrap_key(key, parent_id).await {
-                            let cipher = key_to_cipher(key, &unwrapped_key)?;
+                        let cipher = match &self.casefold_dir_cipher {
+                            Some((dir_id, cipher)) if *dir_id == parent_id => cipher.clone(),
+                            _ => {
+                                let wrapping_key_id = dir_wrapping_key_id(key);
+                                let cipher = if wrapping_key_id
+                                    .is_some_and(|id| self.unavailable_wrapping_keys.contains(&id))
+                                {
+                                    None
+                                } else {
+                                    // Ignore unwrap errors; negative-cache unavailable wrapping
+                                    // keys so sibling directories skip redundant unwrap calls.
+                                    match crypt.unwrap_key(key, parent_id).await {
+                                        Ok(unwrapped_key) => {
+                                            Some(key_to_cipher(key, &unwrapped_key)?)
+                                        }
+                                        Err(zx::Status::UNAVAILABLE) => {
+                                            if let Some(id) = wrapping_key_id {
+                                                self.unavailable_wrapping_keys.insert(id);
+                                            }
+                                            None
+                                        }
+                                        Err(_) => None,
+                                    }
+                                };
+                                self.casefold_dir_cipher = Some((parent_id, cipher.clone()));
+                                cipher
+                            }
+                        };
+                        if let Some(cipher) = cipher {
                             match decrypt_filename(cipher.as_ref(), parent_id, &name) {
                                 Ok(name) => {
                                     let expected_hash = cipher.hash_code_casefold(&name);
@@ -1894,12 +1944,54 @@ pub(super) async fn scan_store(
 
 #[cfg(test)]
 mod tests {
-    use super::UsageTracker;
+    use super::{UsageTracker, dir_wrapping_key_id};
     use crate::fsck::errors::{FsckError, FsckIssue, FsckWarning};
     use crate::fsck::{Fsck, FsckOptions};
     use crate::object_store::object_record::BytesAndNodes;
     use crate::object_store::{ObjectValue, ProjectId};
     use fuchsia_sync::Mutex;
+    use fxfs_crypto::{EncryptionKey, FxfsKey, WrappedKey};
+
+    #[fuchsia::test]
+    fn test_dir_wrapping_key_id() {
+        let id = [0xab; 16];
+        let nonce = [0xcd; 16];
+
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::Fxfs(FxfsKey {
+                wrapping_key_id: id,
+                ..Default::default()
+            }))),
+            Some(id),
+        );
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk32Dir {
+                key_identifier: id,
+                nonce,
+            })),
+            Some(id),
+        );
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk64Dir {
+                key_identifier: id,
+                nonce,
+            })),
+            Some(id),
+        );
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk32File {
+                key_identifier: id,
+            })),
+            None,
+        );
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk64File {
+                key_identifier: id,
+            })),
+            None,
+        );
+        assert_eq!(dir_wrapping_key_id(&WrappedKey::Zxcrypt(vec![])), None);
+    }
 
     #[fuchsia::test]
     fn test_usage_tracker_overflow_and_largest_object() {

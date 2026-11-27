@@ -4,7 +4,7 @@
 
 use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
 use crate::fsck::errors::{FsckError, FsckFatal, FsckIssue, FsckWarning};
-use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
+use crate::fsck::{FsckOptions, FsckResult, fsck_volume_with_options, fsck_with_options};
 use crate::lsm_tree::Query;
 use crate::lsm_tree::persistent_layer::{BloomFilterOptions, PersistentLayerWriter};
 use crate::lsm_tree::types::{
@@ -32,15 +32,19 @@ use crate::serialized_types::{OLD_KEY_SERIALIZATION_VERSION, VersionedLatest};
 use crate::testing::writer::Writer;
 use anyhow::{Context, Error};
 use assert_matches::assert_matches;
+use async_trait::async_trait;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::join;
 use fxfs_crypt_common::CryptBase;
-use fxfs_crypto::{Crypt, EncryptionKey, KeyPurpose, WrappingKeyId};
+use fxfs_crypto::{
+    Crypt, EncryptionKey, FxfsKey, KeyPurpose, ObjectType, UnwrappedKey, WrappedKey, WrappingKeyId,
+};
 use fxfs_insecure_crypto::new_insecure_crypt;
 use mundane::hash::{Digest, Hasher, Sha256};
+use rustc_hash::FxHashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,6 +52,7 @@ use storage_device::DeviceHolder;
 use storage_device::fake_device::{FakeDevice, Op};
 use storage_units::BlockSize;
 use test_case::test_case;
+use zx_status as zx;
 
 const TEST_DEVICE_BLOCK_SIZE: BlockSize = BlockSize::SIZE_512B;
 const TEST_DEVICE_BLOCK_COUNT: u64 = 8192;
@@ -5037,6 +5042,466 @@ async fn test_bad_casefold_hash() {
         .await
         .expect_err("Fsck should fail");
     assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::BadCasefoldHash(..)), ..]);
+}
+
+/// A `Crypt` wrapper which counts `unwrap_key` calls made per owner object ID, and can optionally
+/// return a fixed error status for one owner object ID.
+struct UnwrapCountingCrypt {
+    inner: Arc<CryptBase>,
+    counts: Mutex<FxHashMap<u64, usize>>,
+    error: Option<(u64, zx::Status)>,
+}
+
+impl UnwrapCountingCrypt {
+    fn new(inner: Arc<CryptBase>) -> Arc<Self> {
+        Arc::new(Self { inner, counts: Mutex::new(FxHashMap::default()), error: None })
+    }
+
+    fn with_error(inner: Arc<CryptBase>, owner: u64, status: zx::Status) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            counts: Mutex::new(FxHashMap::default()),
+            error: Some((owner, status)),
+        })
+    }
+
+    fn count(&self, owner: u64) -> usize {
+        self.counts.lock().get(&owner).copied().unwrap_or(0)
+    }
+
+    fn reset_counts(&self) {
+        self.counts.lock().clear();
+    }
+}
+
+#[async_trait]
+impl Crypt for UnwrapCountingCrypt {
+    async fn create_key(
+        &self,
+        owner: u64,
+        purpose: KeyPurpose,
+    ) -> Result<(FxfsKey, UnwrappedKey), zx::Status> {
+        Crypt::create_key(self.inner.as_ref(), owner, purpose).await
+    }
+
+    async fn create_key_with_id(
+        &self,
+        owner: u64,
+        wrapping_key_id: WrappingKeyId,
+        object_type: ObjectType,
+        flags: fio::FscryptPolicyFlags,
+    ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
+        Crypt::create_key_with_id(self.inner.as_ref(), owner, wrapping_key_id, object_type, flags)
+            .await
+    }
+
+    async fn unwrap_key(
+        &self,
+        wrapped_key: &WrappedKey,
+        owner: u64,
+    ) -> Result<UnwrappedKey, zx::Status> {
+        *self.counts.lock().entry(owner).or_insert(0) += 1;
+        if let Some((err_owner, status)) = self.error
+            && err_owner == owner
+        {
+            return Err(status);
+        }
+        Crypt::unwrap_key(self.inner.as_ref(), wrapped_key, owner).await
+    }
+}
+
+async fn create_encrypted_volume(
+    test: &mut FsckTest,
+) -> (Arc<ObjectStore>, Directory<ObjectStore>) {
+    let fs = test.filesystem();
+    let root_volume = root_volume(fs).await.unwrap();
+    let store = root_volume
+        .new_volume(
+            "vol",
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(test.get_crypt()), ..StoreOptions::default() },
+                ..NewChildStoreOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let root_dir =
+        Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+    (store, root_dir)
+}
+
+/// Creates encrypted casefold directories sorted by ascending `object_id` (matching full-scan
+/// visit order), configured with `wrapping_key_ids` and populated with `num_children` files each.
+async fn create_sorted_encrypted_casefold_dirs(
+    fs: &FxFilesystem,
+    store: &Arc<ObjectStore>,
+    root_dir: &Directory<ObjectStore>,
+    wrapping_key_ids: &[WrappingKeyId],
+    num_children: usize,
+) -> Vec<Directory<ObjectStore>> {
+    let mut dir_ids = Vec::with_capacity(wrapping_key_ids.len());
+    for i in 0..wrapping_key_ids.len() {
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let dir = root_dir
+            .create_child_dir(&mut transaction, &format!("casefold_dir{i}"))
+            .await
+            .expect("create_child_dir failed");
+        transaction.commit().await.expect("commit failed");
+        dir_ids.push(dir.object_id());
+    }
+    dir_ids.sort_unstable();
+
+    let mut dirs = Vec::with_capacity(wrapping_key_ids.len());
+    for (dir_id, &wrapping_key_id) in dir_ids.into_iter().zip(wrapping_key_ids) {
+        let dir = Directory::open(store, dir_id).await.expect("open dir failed");
+        dir.set_casefold(true).await.expect("set_casefold failed");
+
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        dir.set_wrapping_key(&mut transaction, wrapping_key_id)
+            .await
+            .expect("set_wrapping_key failed");
+        transaction.commit().await.expect("commit failed");
+        // Reopen the directory so that it picks up the encrypted casefold type.
+        let dir = Directory::open(store, dir.object_id()).await.expect("open dir failed");
+
+        for i in 0..num_children {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut transaction, &format!("file{i}"))
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+        }
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Inserts a child with a corrupted casefold hash (`>= u32::MAX - 1` and `!= correct_hash`) and
+/// returns `(bad_file_id, correct_hash, bad_hash)`.
+async fn insert_bad_casefold_child(
+    fs: &FxFilesystem,
+    store: &Arc<ObjectStore>,
+    dir: &Directory<ObjectStore>,
+    wrapping_key_id: WrappingKeyId,
+    bad_name: &str,
+) -> (u64, u32, u32) {
+    let cipher = dir.get_fscrypt_key().await.expect("get_key").into_cipher().expect("cipher");
+    let mut transaction = fs
+        .root_store()
+        .new_transaction(
+            lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction failed");
+    let bad_file = ObjectStore::create_object(
+        store,
+        &mut transaction,
+        HandleOptions::default(),
+        Some(wrapping_key_id.into()),
+    )
+    .await
+    .expect("create_object failed");
+    let encrypted_name = encrypt_filename(cipher.as_ref(), dir.object_id(), bad_name).unwrap();
+    let correct_hash = cipher.hash_code_casefold(bad_name);
+    let bad_hash = if correct_hash == u32::MAX { u32::MAX - 1 } else { u32::MAX };
+
+    transaction.add(
+        store.store_object_id(),
+        Mutation::replace_or_insert_object(
+            ObjectKey::encrypted_child(dir.object_id(), encrypted_name, Some(bad_hash)),
+            ObjectValue::child(bad_file.object_id(), ObjectDescriptor::File),
+        ),
+    );
+    dir.update_dir_attributes_internal(
+        &mut transaction,
+        dir.object_id(),
+        MutableAttributesInternal::new(
+            0,
+            Some(Timestamp::now()),
+            Some(Timestamp::now().as_nanos()),
+            None,
+        ),
+    )
+    .await
+    .expect("update attr failed");
+    transaction.commit().await.expect("commit failed");
+    (bad_file.object_id(), correct_hash, bad_hash)
+}
+
+async fn run_volume_fsck(
+    fs: &FxFilesystem,
+    store_id: u64,
+    crypt: Arc<dyn Crypt>,
+) -> (Result<FsckResult, Error>, Vec<FsckIssue>) {
+    let issues = Mutex::new(Vec::new());
+    let res = fsck_volume_with_options(
+        fs,
+        &FsckOptions {
+            fail_on_warning: true,
+            on_error: Box::new(|err| issues.lock().push(err.clone())),
+            ..Default::default()
+        },
+        store_id,
+        Some(crypt),
+    )
+    .await;
+    (res, issues.into_inner())
+}
+
+#[fuchsia::test]
+async fn test_casefold_dir_key_unwrapped_once() {
+    const NUM_CHILDREN: usize = 10;
+    const WRAPPING_KEY_ID_2: WrappingKeyId = u128::to_le_bytes(3);
+    let mut test = FsckTest::new().await;
+    let (store_id, dir1_id, dir2_id) = {
+        let (store, root_dir) = create_encrypted_volume(&mut test).await;
+        test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+        test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID_2, [1; 32]).unwrap();
+        let dirs = create_sorted_encrypted_casefold_dirs(
+            test.filesystem().as_ref(),
+            &store,
+            &root_dir,
+            &[WRAPPING_KEY_ID, WRAPPING_KEY_ID_2],
+            NUM_CHILDREN,
+        )
+        .await;
+        (store.store_object_id(), dirs[0].object_id(), dirs[1].object_id())
+    };
+
+    test.remount().await.expect("Remount failed");
+    let crypt = UnwrapCountingCrypt::new(test.get_crypt());
+
+    // 1. Both directories unlocked: each directory's fscrypt key is unwrapped once across
+    // `NUM_CHILDREN` children, and the cache switches cleanly across distinct `parent_id`s.
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect("fsck_volume failed");
+    assert_eq!(issues, vec![]);
+    assert_eq!(crypt.count(dir1_id), 1);
+    assert_eq!(crypt.count(dir2_id), 1);
+
+    // 2. Both fscrypt wrapping keys unloaded (simulating boot-time volume fsck before user keys
+    // are added): `unwrap_key` failure (`None`) is cached per directory, avoiding `NUM_CHILDREN`
+    // failed unwrap calls while volume fsck still succeeds.
+    test.get_crypt().forget_wrapping_key(&WRAPPING_KEY_ID).expect("forget_wrapping_key failed");
+    test.get_crypt().forget_wrapping_key(&WRAPPING_KEY_ID_2).expect("forget_wrapping_key failed");
+    crypt.reset_counts();
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect("fsck_volume with locked fscrypt keys failed");
+    assert_eq!(issues, vec![]);
+    assert_eq!(crypt.count(dir1_id), 1);
+    assert_eq!(crypt.count(dir2_id), 1);
+
+    // 3. First-scanned directory locked (`Some((dir1_id, None))`) transitioning to second-scanned
+    // directory unlocked (`Some((dir2_id, Some(cipher)))`): cached `None` does not suppress
+    // unwrapping or validation of subsequent directories.
+    test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID_2, [1; 32]).expect("add_wrapping_key failed");
+    crypt.reset_counts();
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect("fsck_volume with mixed locked and unlocked directories failed");
+    assert_eq!(issues, vec![]);
+    assert_eq!(crypt.count(dir1_id), 1);
+    assert_eq!(crypt.count(dir2_id), 1);
+}
+
+#[fuchsia::test]
+async fn test_casefold_cached_cipher_detects_bad_hash() {
+    let mut test = FsckTest::new().await;
+    let (store_id, dir_id, bad_file_id, correct_hash, bad_hash) = {
+        let (store, root_dir) = create_encrypted_volume(&mut test).await;
+        let fs = test.filesystem();
+        test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+        let dir = create_sorted_encrypted_casefold_dirs(
+            fs.as_ref(),
+            &store,
+            &root_dir,
+            &[WRAPPING_KEY_ID],
+            0,
+        )
+        .await
+        .pop()
+        .unwrap();
+        let cipher = dir.get_fscrypt_key().await.expect("get_key").into_cipher().expect("cipher");
+
+        // Pick a valid child whose `hash_code < u32::MAX - 1` so it is guaranteed to sort first in
+        // `(hash_code, name)` `ObjectKey` order and populate `Some((dir_id, Some(cipher)))`.
+        let valid_name = (0..)
+            .map(|i| format!("valid_file_{i}"))
+            .find(|name| cipher.hash_code_casefold(name) < u32::MAX - 1)
+            .unwrap();
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        dir.create_child_file(&mut transaction, &valid_name)
+            .await
+            .expect("create_child_file failed");
+        transaction.commit().await.expect("commit failed");
+
+        // Insert a second child with `bad_hash >= u32::MAX - 1` (`!= correct_hash`), guaranteeing
+        // it sorts strictly after `valid_name` and hits the cached `Some(cipher)`.
+        let (bad_file_id, correct_hash, bad_hash) =
+            insert_bad_casefold_child(fs.as_ref(), &store, &dir, WRAPPING_KEY_ID, "bad_file").await;
+        (store.store_object_id(), dir.object_id(), bad_file_id, correct_hash, bad_hash)
+    };
+
+    test.remount().await.expect("Remount failed");
+    let crypt = UnwrapCountingCrypt::new(test.get_crypt());
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect_err("fsck_volume should fail on bad casefold hash");
+
+    assert_eq!(crypt.count(dir_id), 1);
+    assert_eq!(
+        issues,
+        vec![FsckIssue::Error(FsckError::BadCasefoldHash(
+            store_id,
+            dir_id,
+            bad_file_id,
+            correct_hash,
+            bad_hash,
+        ))]
+    );
+}
+
+#[fuchsia::test]
+async fn test_casefold_unavailable_wrapping_key_cached_across_dirs() {
+    const WRAPPING_KEY_ID_2: WrappingKeyId = u128::to_le_bytes(3);
+    let mut test = FsckTest::new().await;
+    let (store_id, dir_a_id, dir_b_id, dir_c_id, bad_file_id, correct_hash, bad_hash) = {
+        let (store, root_dir) = create_encrypted_volume(&mut test).await;
+        let fs = test.filesystem();
+        test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+        test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID_2, [1; 32]).unwrap();
+
+        // Visit order is deterministically `[dir_a (K1), dir_b (K2), dir_c (K1)]`.
+        let dirs = create_sorted_encrypted_casefold_dirs(
+            fs.as_ref(),
+            &store,
+            &root_dir,
+            &[WRAPPING_KEY_ID, WRAPPING_KEY_ID_2, WRAPPING_KEY_ID],
+            3,
+        )
+        .await;
+        let (bad_file_id, correct_hash, bad_hash) =
+            insert_bad_casefold_child(fs.as_ref(), &store, &dirs[1], WRAPPING_KEY_ID_2, "bad_file")
+                .await;
+        (
+            store.store_object_id(),
+            dirs[0].object_id(),
+            dirs[1].object_id(),
+            dirs[2].object_id(),
+            bad_file_id,
+            correct_hash,
+            bad_hash,
+        )
+    };
+
+    test.remount().await.expect("Remount failed");
+    let expected_issues = vec![FsckIssue::Error(FsckError::BadCasefoldHash(
+        store_id,
+        dir_b_id,
+        bad_file_id,
+        correct_hash,
+        bad_hash,
+    ))];
+
+    // Unload `WRAPPING_KEY_ID` while keeping `WRAPPING_KEY_ID_2` available: `dir_a` unwraps once
+    // and records `WRAPPING_KEY_ID` as unavailable, `dir_b` still unwraps and detects its bad
+    // hash, and `dir_c` skips `unwrap_key` completely despite `dir_b` replacing
+    // `casefold_dir_cipher`.
+    test.get_crypt().forget_wrapping_key(&WRAPPING_KEY_ID).expect("forget_wrapping_key failed");
+    let crypt = UnwrapCountingCrypt::new(test.get_crypt());
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect_err("fsck_volume should fail on bad casefold hash in unlocked dir");
+    assert_eq!(crypt.count(dir_a_id), 1);
+    assert_eq!(crypt.count(dir_b_id), 1);
+    assert_eq!(crypt.count(dir_c_id), 0);
+    assert_eq!(issues, expected_issues);
+
+    // Reloading `WRAPPING_KEY_ID` for a fresh scan unwraps all three directories once each.
+    test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).expect("add_wrapping_key failed");
+    crypt.reset_counts();
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect_err("fsck_volume should fail on bad casefold hash");
+    assert_eq!(crypt.count(dir_a_id), 1);
+    assert_eq!(crypt.count(dir_b_id), 1);
+    assert_eq!(crypt.count(dir_c_id), 1);
+    assert_eq!(issues, expected_issues);
+}
+
+#[fuchsia::test]
+async fn test_casefold_non_unavailable_error_not_negative_cached() {
+    let mut test = FsckTest::new().await;
+    let (store_id, first_dir_id, second_dir_id, bad_file_id, correct_hash, bad_hash) = {
+        let (store, root_dir) = create_encrypted_volume(&mut test).await;
+        let fs = test.filesystem();
+        test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+        let dirs = create_sorted_encrypted_casefold_dirs(
+            fs.as_ref(),
+            &store,
+            &root_dir,
+            &[WRAPPING_KEY_ID, WRAPPING_KEY_ID],
+            3,
+        )
+        .await;
+        let (bad_file_id, correct_hash, bad_hash) =
+            insert_bad_casefold_child(fs.as_ref(), &store, &dirs[1], WRAPPING_KEY_ID, "bad_file")
+                .await;
+        (
+            store.store_object_id(),
+            dirs[0].object_id(),
+            dirs[1].object_id(),
+            bad_file_id,
+            correct_hash,
+            bad_hash,
+        )
+    };
+
+    test.remount().await.expect("Remount failed");
+
+    // Inject a non-`UNAVAILABLE` error on the first directory: it caches failure for that
+    // directory's remaining children, but does not poison `WRAPPING_KEY_ID` for `second_dir`.
+    let crypt =
+        UnwrapCountingCrypt::with_error(test.get_crypt(), first_dir_id, zx::Status::INTERNAL);
+    let (res, issues) = run_volume_fsck(test.filesystem().as_ref(), store_id, crypt.clone()).await;
+    res.expect_err("fsck_volume should still detect bad hash in second directory");
+
+    assert_eq!(crypt.count(first_dir_id), 1);
+    assert_eq!(crypt.count(second_dir_id), 1);
+    assert_eq!(
+        issues,
+        vec![FsckIssue::Error(FsckError::BadCasefoldHash(
+            store_id,
+            second_dir_id,
+            bad_file_id,
+            correct_hash,
+            bad_hash,
+        ))]
+    );
 }
 
 #[fuchsia::test]
