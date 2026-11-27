@@ -105,14 +105,6 @@ config("fidl-wire-deprecated-mutable-tables") {
 
     #------------------
     #------------------
-    "//src/sysmem/drivers/sysmem:sysmem-unittest-bin",
-
-    #------------------
-    #------------------
-    "//src/sysmem/server:sysmem_common_srcs",
-
-    #------------------
-    #------------------
     "//src/devices/tee/drivers/optee:optee-message-test-bin",
 
     #------------------
@@ -346,14 +338,6 @@ config("fidl-wire-deprecated-mutable-tables") {
     #------------------
     #------------------
     "//src/virtualization/bin/vmm/device/virtio_magma:magma_image",
-
-    #------------------
-    #------------------
-    "//zircon/system/ulib/image-format",
-
-    #------------------
-    #------------------
-    "//zircon/system/ulib/image-format/test:image-format-test",
 
     #------------------
     #------------------
