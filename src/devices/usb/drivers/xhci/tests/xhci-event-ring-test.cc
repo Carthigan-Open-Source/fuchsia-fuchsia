@@ -14,6 +14,7 @@
 #include <lib/inspect/cpp/inspector.h>
 #include <lib/inspect/cpp/reader.h>
 
+#include <array>
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -35,6 +36,8 @@ constexpr size_t kFinalTransferLength = 87;
 constexpr size_t kShortTransferLength = 800;
 constexpr size_t kFakeTrb = 0x3924ff0913;
 constexpr size_t kFakeTrbVirt = 0x8411487132;
+constexpr zx_paddr_t kFirstFakeCmdTrb = 0x3924ff0930;
+constexpr zx_paddr_t kSecondFakeCmdTrb = 0x3924ff0950;
 constexpr auto kPortNo = 5;
 constexpr auto kSecondPortNo = 6;
 
@@ -492,11 +495,97 @@ class EventRingHarness : public ::testing::Test {
     return ZX_OK;
   }
 
+  // Mirrors the TransferRing::CompleteCommandTRB() contract in
+  // xhci-transfer-ring.h: pops |pending_contexts_.front()| only on exact head
+  // match, returning ZX_ERR_BAD_STATE on non-head match, ZX_ERR_CANCELED when
+  // empty, and ZX_ERR_IO otherwise.
+  zx_status_t CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
+    if (context == nullptr) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    if (pending_contexts_.is_empty()) {
+      return ZX_ERR_CANCELED;
+    }
+    if (trb != nullptr && trb == pending_contexts_.front().trb) {
+      *context = pending_contexts_.pop_front();
+      return ZX_OK;
+    }
+    if (trb != nullptr) {
+      for (const auto& pending : pending_contexts_) {
+        if (pending.trb == trb) {
+          return ZX_ERR_BAD_STATE;
+        }
+      }
+    }
+    return ZX_ERR_IO;
+  }
+
+  TRB* first_fake_cmd_trb() { return fake_cmd_trbs_.data(); }
+  TRB* second_fake_cmd_trb() { return &fake_cmd_trbs_[1]; }
+
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs() {
     return std::move(pending_contexts_);
   }
 
   void SetCompletion(TRB* expected) { expected_completion_ = expected; }
+
+  void AddCommandEvent(uint32_t code, zx_paddr_t ptr) {
+    CommandCompletionEvent trb{};
+    trb.ptr = ptr;
+    Control::FromTRB(&trb).set_Type(Control::CommandCompletionEvent).ToTrb(&trb);
+    trb.set_CompletionCode(code);
+    AddTRB(trb);
+  }
+
+  void QueueCommandForTest(TRB* trb, uint32_t* out_code) {
+    ZX_ASSERT(out_code != nullptr);
+    fpromise::bridge<TRB*, zx_status_t> bridge;
+    event_ring()->ScheduleTask(bridge.consumer.promise().then(
+        [out_code](
+            fpromise::result<TRB*, zx_status_t>& result) -> fpromise::result<void, zx_status_t> {
+          if (result.is_ok()) {
+            CommandCompletionEvent evt{};
+            static_cast<TRB&>(evt) = *result.value();
+            *out_code = evt.CompletionCode();
+          }
+          return fpromise::ok();
+        }));
+    auto ctx = AllocateContext();
+    ctx->trb = trb;
+    ctx->completer = std::move(bridge.completer);
+    AddContext(std::move(ctx));
+  }
+
+  void ExpectSinglePendingCommandShutdown(zx_paddr_t completion_ptr) {
+    uint32_t out_code = 0;
+    QueueCommandForTest(first_fake_cmd_trb(), &out_code);
+    AddCommandEvent(CommandCompletionEvent::Success, completion_ptr);
+    EXPECT_EQ(event_ring()->HandleIRQ(), ZX_ERR_BAD_STATE);
+    EXPECT_TRUE(shutdown_called());
+    EXPECT_FALSE(driver_test().driver()->Running());
+    EXPECT_EQ(out_code, 0u);
+    auto pending = TakePendingTRBs();
+    ASSERT_EQ(pending.size_slow(), 1u);
+    EXPECT_EQ(pending.front().trb, first_fake_cmd_trb());
+  }
+
+  void ExpectOutOfOrderPendingCommandShutdown(bool halted) {
+    uint32_t first_code = 0;
+    uint32_t second_code = 0;
+    QueueCommandForTest(first_fake_cmd_trb(), &first_code);
+    QueueCommandForTest(second_fake_cmd_trb(), &second_code);
+    SetControllerHalted(halted);
+    ASSERT_EQ(driver_test().driver()->IsHaltedOrStopping(), halted);
+
+    AddCommandEvent(CommandCompletionEvent::Success, kSecondFakeCmdTrb);
+    EXPECT_EQ(event_ring()->HandleIRQ(), ZX_ERR_BAD_STATE);
+    EXPECT_TRUE(shutdown_called());
+    EXPECT_FALSE(driver_test().driver()->Running());
+    EXPECT_EQ(first_code, 0u);
+    EXPECT_EQ(second_code, 0u);
+    auto pending = TakePendingTRBs();
+    ASSERT_EQ(pending.size_slow(), 2u);
+  }
 
   void AddContext(std::unique_ptr<TRBContext> context) {
     pending_contexts_.push_back(std::move(context));
@@ -683,6 +772,7 @@ class EventRingHarness : public ::testing::Test {
   using AllocatorType = fbl::SlabAllocator<AllocatorTraits>;
   AllocatorType trb_context_allocator_;
   TRB* expected_completion_ = nullptr;
+  std::array<TRB, 2> fake_cmd_trbs_{};
   fbl::DoublyLinkedList<std::unique_ptr<Command>> commands_;
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> pending_contexts_;
   std::optional<fdf::MmioBuffer> buffer_;
@@ -798,11 +888,23 @@ fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs
 }
 
 TRB* TransferRing::PhysToVirt(zx_paddr_t paddr) {
+  if (paddr >= kFirstFakeCmdTrb && paddr < kFirstFakeCmdTrb + sizeof(TRB)) {
+    auto* base =
+        reinterpret_cast<uint8_t*>(hci_->GetTestHarness<EventRingHarness>()->first_fake_cmd_trb());
+    return reinterpret_cast<TRB*>(base + (paddr - kFirstFakeCmdTrb));
+  }
+  if (paddr == kSecondFakeCmdTrb) {
+    return hci_->GetTestHarness<EventRingHarness>()->second_fake_cmd_trb();
+  }
   return (paddr == kFakeTrb) ? reinterpret_cast<TRB*>(kFakeTrbVirt) : nullptr;
 }
 
 zx_status_t TransferRing::CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
   return hci_->GetTestHarness<EventRingHarness>()->CompleteTRB(trb, context);
+}
+
+zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
+  return hci_->GetTestHarness<EventRingHarness>()->CompleteCommandTRB(trb, context);
 }
 
 zx_status_t TransferRing::DeinitIfActive() { return ZX_OK; }
@@ -2608,6 +2710,183 @@ TEST_F(EventRingHarness, HandleIrqCapsAvoidYieldPassesAtMaxAndYieldsWithImanIp) 
     EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IP(), 0u);
     EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val).IE(), 1u);
   }
+}
+
+TEST_F(EventRingHarness, IgnoresMappedStaleAndNullCommandEventsWhenRunningAndEmpty) {
+  // On an empty running command ring, a late completion for a mapped command
+  // TRB, a zero ptr, or CommandRingStopped (xHCI 1.2 §4.6.1.1 / §6.4.2.2) is
+  // ignored without shutting down the controller.
+  AddCommandEvent(CommandCompletionEvent::Success, kFirstFakeCmdTrb);
+  AddCommandEvent(CommandCompletionEvent::Success, 0);
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, 0);
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, kFirstFakeCmdTrb);
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, 0xdeadbeef00);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+}
+
+TEST_F(EventRingHarness, ShutsDownOnUnmappedCommandPointerWhenRunningAndEmpty) {
+  AddCommandEvent(CommandCompletionEvent::Success, 0xdeadbeef00);
+  EXPECT_EQ(event_ring()->HandleIRQ(), ZX_ERR_BAD_STATE);
+  EXPECT_TRUE(shutdown_called());
+  EXPECT_FALSE(driver_test().driver()->Running());
+}
+
+TEST_F(EventRingHarness, ShutsDownOnMisalignedCommandPointerWhenRunningAndEmpty) {
+  // Bits [3:0] of Command TRB Pointer are RsvdZ (xHCI 1.2 §6.4.2.2 Table 6-38);
+  // treat an unaligned in-page offset as invalid and shut down.
+  AddCommandEvent(CommandCompletionEvent::Success, kFirstFakeCmdTrb + 4);
+  EXPECT_EQ(event_ring()->HandleIRQ(), ZX_ERR_BAD_STATE);
+  EXPECT_TRUE(shutdown_called());
+  EXPECT_FALSE(driver_test().driver()->Running());
+}
+
+TEST_F(EventRingHarness, CommandRingStoppedLeavesPendingCommandIntact) {
+  uint32_t first_completion_code = 0;
+  QueueCommandForTest(first_fake_cmd_trb(), &first_completion_code);
+
+  // CommandRingStopped carries CRDP rather than a completed TRB (xHCI 1.2
+  // §4.6.1.1) and must leave |first_fake_cmd_trb()| pending regardless of ptr.
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, 0);
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, kFirstFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(first_completion_code, 0u);
+
+  AddCommandEvent(CommandCompletionEvent::Success, kFirstFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(first_completion_code, CommandCompletionEvent::Success);
+  EXPECT_TRUE(TakePendingTRBs().is_empty());
+}
+
+TEST_F(EventRingHarness, CommandAbortedRetiresAbortedCommandAndPreservesNextCommand) {
+  // Abort of cmd1 followed by CommandRingStopped pointing to cmd2's CRDP
+  // (xHCI 1.2 §4.6.1.2) retires cmd1 while leaving cmd2 intact.
+  uint32_t aborted_completion_code = 0;
+  uint32_t second_completion_code = 0;
+  QueueCommandForTest(first_fake_cmd_trb(), &aborted_completion_code);
+  QueueCommandForTest(second_fake_cmd_trb(), &second_completion_code);
+
+  AddCommandEvent(CommandCompletionEvent::CommandAborted, kFirstFakeCmdTrb);
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, kSecondFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(aborted_completion_code, CommandCompletionEvent::CommandAborted);
+  EXPECT_EQ(second_completion_code, 0u);
+
+  AddCommandEvent(CommandCompletionEvent::Success, kSecondFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(second_completion_code, CommandCompletionEvent::Success);
+  EXPECT_TRUE(TakePendingTRBs().is_empty());
+}
+
+TEST_F(EventRingHarness, ShutsDownOnMismatchedMappedCommandPointerWhilePendingAndRunning) {
+  // While running (!IsHaltedOrStopping()), ignoring a mapped non-pending TRB
+  // would leave the active command wedged in RunSynchronously().
+  ExpectSinglePendingCommandShutdown(kSecondFakeCmdTrb);
+}
+
+TEST_F(EventRingHarness, ShutsDownOnOutOfOrderPendingCommandCompletion) {
+  // Completion referencing a later queued command while head is pending
+  // indicates command ring desynchronization and must shut down.
+  ExpectOutOfOrderPendingCommandShutdown(/*halted=*/false);
+}
+
+TEST_F(EventRingHarness, ShutsDownOnOutOfOrderPendingCommandCompletionWhenHalted) {
+  ExpectOutOfOrderPendingCommandShutdown(/*halted=*/true);
+}
+
+TEST_F(EventRingHarness, ShutsDownOnNullCommandPointerWhilePending) {
+  // Null TRB pointer on a non-stopped event while running cannot identify the
+  // pending command and must shut down rather than wedging callers.
+  ExpectSinglePendingCommandShutdown(0);
+}
+
+TEST_F(EventRingHarness, ShutsDownOnUnmappedCommandPointerWhilePending) {
+  // Unmapped non-zero TRB pointer while running indicates DMA/event corruption
+  // and must shut down rather than leaving the head wedged.
+  ExpectSinglePendingCommandShutdown(0xdeadbeef00);
+}
+
+TEST_F(EventRingHarness, IgnoresDrainedCommandCompletionsWhenControllerHalted) {
+  uint32_t out_code = 0;
+  QueueCommandForTest(first_fake_cmd_trb(), &out_code);
+  SetControllerHalted(true);
+  ASSERT_TRUE(driver_test().driver()->IsHaltedOrStopping());
+
+  // Mirror AbortPendingCommands() / DrainPendingOnce() draining command_ring_
+  // concurrently with HandleIRQ().
+  auto drained = TakePendingTRBs();
+  ASSERT_EQ(drained.size_slow(), 1u);
+  for (auto& ctx : drained) {
+    ASSERT_TRUE(ctx.completer.has_value());
+    if (ctx.completer.has_value()) {
+      ctx.completer.value().complete_error(ZX_ERR_IO_NOT_PRESENT);
+    }
+  }
+
+  AddCommandEvent(CommandCompletionEvent::CommandAborted, kFirstFakeCmdTrb);
+  AddCommandEvent(CommandCompletionEvent::Success, 0xdeadbeef00);
+  AddCommandEvent(CommandCompletionEvent::Success, 0);
+  AddCommandEvent(CommandCompletionEvent::CommandRingStopped, kFirstFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(out_code, 0u);
+}
+
+TEST_F(EventRingHarness, IgnoresMismatchedCommandPointersWhenControllerHalted) {
+  uint32_t out_code = 0;
+  QueueCommandForTest(first_fake_cmd_trb(), &out_code);
+  SetControllerHalted(true);
+  ASSERT_TRUE(driver_test().driver()->IsHaltedOrStopping());
+
+  AddCommandEvent(CommandCompletionEvent::Success, 0);
+  AddCommandEvent(CommandCompletionEvent::Success, 0xdeadbeef00);
+  AddCommandEvent(CommandCompletionEvent::Success, kSecondFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_TRUE(driver_test().driver()->Running());
+  EXPECT_EQ(out_code, 0u);
+  auto pending = TakePendingTRBs();
+  ASSERT_EQ(pending.size_slow(), 1u);
+  EXPECT_EQ(pending.front().trb, first_fake_cmd_trb());
+}
+
+TEST_F(EventRingHarness, IgnoresDrainedAndMismatchedCommandEventsWhenStopping) {
+  uint32_t out_code = 0;
+  QueueCommandForTest(first_fake_cmd_trb(), &out_code);
+  driver_test().driver()->SetRunningForTesting(false);
+  ASSERT_FALSE(driver_test().driver()->Running());
+  ASSERT_TRUE(driver_test().driver()->IsHaltedOrStopping());
+
+  AddCommandEvent(CommandCompletionEvent::Success, 0);
+  AddCommandEvent(CommandCompletionEvent::Success, 0xdeadbeef00);
+  AddCommandEvent(CommandCompletionEvent::Success, kSecondFakeCmdTrb);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_EQ(out_code, 0u);
+
+  auto drained = TakePendingTRBs();
+  ASSERT_EQ(drained.size_slow(), 1u);
+  for (auto& ctx : drained) {
+    ASSERT_TRUE(ctx.completer.has_value());
+    if (ctx.completer.has_value()) {
+      ctx.completer.value().complete_error(ZX_ERR_IO_NOT_PRESENT);
+    }
+  }
+  AddCommandEvent(CommandCompletionEvent::CommandAborted, kFirstFakeCmdTrb);
+  AddCommandEvent(CommandCompletionEvent::Success, 0xdeadbeef00);
+  EXPECT_OK(event_ring()->HandleIRQ());
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_EQ(out_code, 0u);
 }
 
 }  // namespace

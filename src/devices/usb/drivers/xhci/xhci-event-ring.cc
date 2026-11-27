@@ -863,22 +863,48 @@ zx_status_t EventRing::HandleCommandCompletionInterrupt() {
         events_.CreateLinearUintHistogram("CommandCompletionEvent", 1, 1, 40);
   }
   command_completion_event_->Insert(completion_event->CompletionCode());
-  // We do not expect to receive command completion events with invalid TRB pointers, so we always
-  // check the pointer against the command ring pending TRB queue. Section 6.4.2.2 states that not
-  // all command completion events have valid TRB pointers, but it's not clear in what case that
-  // would actually occur.
-  TRB* trb = command_ring_->PhysToVirt(erdp_virt_->ptr);
+  // Per xHCI 1.2 §4.6.1.1, §6.4.2.2, and §6.4.5 Table 6-90, a
+  // CommandRingStopped (24) event sets Command TRB Pointer to the current
+  // Command Ring Dequeue Pointer (the next TRB to execute, not a completed
+  // command), so it must not retire a pending TRBContext. usb-xhci never sets
+  // CRCR.CS or CRCR.CA, so ringing DB0 to restart the command ring (§4.6.1.1)
+  // is left to any future stop/abort caller rather than auto-restarting here.
+  // By contrast, per §4.6.1.2, CommandAborted (25) references the aborted
+  // Command TRB and retires it if still pending on command_ring_.
+  if (completion_event->CompletionCode() == CommandCompletionEvent::CommandRingStopped) {
+    fdf::warn("Ignoring CommandRingStopped event (ptr={:#x}); command ring stopped",
+              erdp_virt_->ptr);
+    return ZX_OK;
+  }
+  const zx_paddr_t trb_paddr = erdp_virt_->ptr;
+  // xHCI 1.2 §6.4.2.2 Table 6-38 marks bits [3:0] of Command TRB Pointer
+  // RsvdZ; treat non-16-byte-aligned or zero pointers as unmapped so in-page
+  // offsets cannot alias or bypass |trb == nullptr|.
+  TRB* trb = (trb_paddr != 0 && (trb_paddr & (sizeof(TRB) - 1)) == 0)
+                 ? command_ring_->PhysToVirt(trb_paddr)
+                 : nullptr;
   std::unique_ptr<TRBContext> context;
-  zx_status_t status = command_ring_->CompleteTRB(trb, &context);
+  zx_status_t status = command_ring_->CompleteCommandTRB(trb, &context);
+  // While halted/stopping (or on an empty running ring with a mapped/zero ptr),
+  // stale/drained events are expected or benign; while running with a pending
+  // command (ZX_ERR_IO) or an unmapped/misaligned non-zero ptr, shut down so
+  // callers in RunSynchronously() do not wedge.
   if (status != ZX_OK) {
-    if (status == ZX_ERR_CANCELED && hci_->IsHaltedOrStopping()) {
-      fdf::warn(
-          "Ignoring command completion on already-drained command ring while halted/stopping");
-      return ZX_OK;
+    const bool fatal_while_running =
+        status == ZX_ERR_IO || (status == ZX_ERR_CANCELED && trb == nullptr && trb_paddr != 0);
+    if (status == ZX_ERR_BAD_STATE || (fatal_while_running && !hci_->IsHaltedOrStopping())) {
+      fdf::error(
+          "command_ring_->CompleteCommandTRB(): {} (completion_code={}, ptr={:#x}); "
+          "shutting down controller",
+          zx_status_get_string(status), completion_event->CompletionCode(), trb_paddr);
+      hci_->Shutdown(ZX_ERR_BAD_STATE);
+      return ZX_ERR_BAD_STATE;
     }
-    fdf::error("command_ring_->CompleteTRB(): {}", zx_status_get_string(status));
-    hci_->Shutdown(ZX_ERR_BAD_STATE);
-    return ZX_ERR_BAD_STATE;
+    fdf::warn(
+        "command_ring_->CompleteCommandTRB(): {} (completion_code={}, ptr={:#x}); "
+        "ignoring stale command",
+        zx_status_get_string(status), completion_event->CompletionCode(), trb_paddr);
+    return ZX_OK;
   }
 
   if (completion_event->CompletionCode() != CommandCompletionEvent::Success) {

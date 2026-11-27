@@ -284,6 +284,105 @@ TEST_F(TransferRingHarness, CompleteTRBWithUnmappedPhysAddressFails) {
   EXPECT_NE(completed_context, nullptr);
 }
 
+namespace {
+
+TEST_F(TransferRingHarness, CompleteCommandTRBDoesNotPopPendingContextOnMismatch) {
+  auto ring = this->ring();
+  std::unique_ptr<TRBContext> completed_context;
+  EXPECT_EQ(ring->CompleteCommandTRB(nullptr, nullptr), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(ring->CompleteCommandTRB(nullptr, &completed_context), ZX_ERR_CANCELED);
+
+  TRB* cmd1_trb = nullptr;
+  ASSERT_OK(ring->AllocateTRB(&cmd1_trb, nullptr));
+  auto context1 = ring->AllocateContext();
+  const TRBContext* expected_ctx1 = context1.get();
+  ASSERT_OK(ring->AssignContext(cmd1_trb, std::move(context1), cmd1_trb));
+
+  TRB* cmd2_trb = nullptr;
+  ASSERT_OK(ring->AllocateTRB(&cmd2_trb, nullptr));
+  auto context2 = ring->AllocateContext();
+  const TRBContext* expected_ctx2 = context2.get();
+  ASSERT_OK(ring->AssignContext(cmd2_trb, std::move(context2), cmd2_trb));
+
+  TRB bogus_trb{};
+  EXPECT_EQ(ring->CompleteCommandTRB(nullptr, &completed_context), ZX_ERR_IO);
+  EXPECT_EQ(completed_context, nullptr);
+  EXPECT_EQ(ring->CompleteCommandTRB(&bogus_trb, &completed_context), ZX_ERR_IO);
+  EXPECT_EQ(completed_context, nullptr);
+  EXPECT_EQ(ring->CompleteCommandTRB(cmd2_trb, &completed_context), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(completed_context, nullptr);
+
+  EXPECT_OK(ring->CompleteCommandTRB(cmd1_trb, &completed_context));
+  ASSERT_NE(completed_context, nullptr);
+  EXPECT_EQ(completed_context.get(), expected_ctx1);
+  EXPECT_EQ(completed_context->trb, cmd1_trb);
+  completed_context.reset();
+
+  EXPECT_OK(ring->CompleteCommandTRB(cmd2_trb, &completed_context));
+  ASSERT_NE(completed_context, nullptr);
+  EXPECT_EQ(completed_context.get(), expected_ctx2);
+  EXPECT_EQ(completed_context->trb, cmd2_trb);
+  completed_context.reset();
+
+  // Verify `CompleteCommandTRB()` advances `dequeue_trb_` so cycling past a
+  // segment boundary wraps back to `cmd1_trb` without allocating a segment.
+  bool saw_wrap = false;
+  const size_t trbs_per_page = zx_system_get_page_size() / sizeof(TRB);
+  for (size_t i = 0; i < trbs_per_page; ++i) {
+    TRB* trb = nullptr;
+    ASSERT_OK(ring->AllocateTRB(&trb, nullptr));
+    if (trb == cmd1_trb) {
+      saw_wrap = true;
+    }
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AssignContext(trb, std::move(ctx), trb));
+    ASSERT_OK(ring->CompleteCommandTRB(trb, &completed_context));
+    completed_context.reset();
+  }
+  EXPECT_TRUE(saw_wrap);
+}
+
+TEST_F(TransferRingHarness, CompleteCommandTRBHandlesAddTRBPathWithNullFirstTrb) {
+  auto ring = this->ring();
+  auto context1 = ring->AllocateContext();
+  ASSERT_NE(context1, nullptr);
+  const TRBContext* expected_ctx1 = context1.get();
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(context1)));
+  TRB* cmd1_trb = expected_ctx1->trb;
+  ASSERT_NE(cmd1_trb, nullptr);
+  EXPECT_EQ(expected_ctx1->first_trb, nullptr);
+  EXPECT_EQ(expected_ctx1->setup_trb, nullptr);
+
+  auto context2 = ring->AllocateContext();
+  ASSERT_NE(context2, nullptr);
+  const TRBContext* expected_ctx2 = context2.get();
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(context2)));
+  TRB* cmd2_trb = expected_ctx2->trb;
+  ASSERT_NE(cmd2_trb, nullptr);
+  EXPECT_EQ(expected_ctx2->first_trb, nullptr);
+  EXPECT_EQ(expected_ctx2->setup_trb, nullptr);
+
+  std::unique_ptr<TRBContext> completed_context;
+  TRB bogus_trb{};
+  EXPECT_EQ(ring->CompleteCommandTRB(&bogus_trb, &completed_context), ZX_ERR_IO);
+  EXPECT_EQ(completed_context, nullptr);
+  EXPECT_EQ(ring->CompleteCommandTRB(cmd2_trb, &completed_context), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(completed_context, nullptr);
+
+  ASSERT_OK(ring->CompleteCommandTRB(cmd1_trb, &completed_context));
+  EXPECT_EQ(completed_context.get(), expected_ctx1);
+  completed_context.reset();
+
+  ASSERT_OK(ring->CompleteCommandTRB(cmd2_trb, &completed_context));
+  EXPECT_EQ(completed_context.get(), expected_ctx2);
+  completed_context.reset();
+
+  EXPECT_EQ(ring->CompleteCommandTRB(cmd1_trb, &completed_context), ZX_ERR_CANCELED);
+}
+
+}  // namespace
+
 TEST_F(TransferRingHarness, First) {
   ContiguousTRBInfo info;
   TRB a;

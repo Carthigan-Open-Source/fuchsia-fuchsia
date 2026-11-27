@@ -108,6 +108,18 @@ class TransferRing {
   TRB* PhysToVirt(zx_paddr_t paddr);
   TRB* PhysToVirtLocked(zx_paddr_t paddr) __TA_REQUIRES(mutex_);
   zx_status_t CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* context);
+  // Pops only when |trb| is non-null and matches |pending_trbs_.front().trb|;
+  // leaves the ring unchanged (including |dequeue_trb_|) on mismatch, error,
+  // or a drained ring.
+  // Precondition: caller enqueues single-TRB commands via AddTRB() (no
+  // |setup_trb| or multi-TRB |first_trb| range checks are performed):
+  // - ZX_ERR_INVALID_ARGS if |context| is null.
+  // - ZX_ERR_CANCELED if |pending_trbs_| is empty.
+  // - ZX_OK if |trb| is non-null and matches |pending_trbs_.front().trb|.
+  // - ZX_ERR_BAD_STATE if |trb| matches a non-head entry in |pending_trbs_|
+  //   (out-of-order completion).
+  // - ZX_ERR_IO otherwise (null, unmapped, or stale/not-pending |trb|).
+  [[nodiscard]] zx_status_t CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContext>* context);
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs();
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBsUntil(TRB* end);
 

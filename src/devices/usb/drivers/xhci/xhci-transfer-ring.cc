@@ -441,6 +441,29 @@ zx_status_t TransferRing::CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* con
   return ZX_OK;
 }
 
+zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
+  if (context == nullptr) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  fbl::AutoLock l(&mutex_);
+  if (pending_trbs_.is_empty()) {
+    return ZX_ERR_CANCELED;
+  }
+  if (trb != nullptr && trb == pending_trbs_.front().trb) {
+    *context = pending_trbs_.pop_front();
+    dequeue_trb_ = trb;
+    return ZX_OK;
+  }
+  if (trb != nullptr) {
+    for (const auto& pending : pending_trbs_) {
+      if (pending.trb == trb) {
+        return ZX_ERR_BAD_STATE;
+      }
+    }
+  }
+  return ZX_ERR_IO;
+}
+
 fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
   fbl::AutoLock l(&mutex_);
   return std::move(pending_trbs_);
