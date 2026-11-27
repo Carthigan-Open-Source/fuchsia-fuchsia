@@ -60,8 +60,6 @@ library_headers("headers") {
   visibility = [
     ":*",
     "//src/lib/lockdep:*",
-    "//zircon/kernel/lib/ktrace:*",
-    "//zircon/kernel/lib/percpu_writer:*",
   ]
   public_deps = [
     "//sdk/lib/fit",

@@ -34,8 +34,6 @@ fx_cc_library_headers(
     ],
     visibility = [
         "//src/lib/lockdep:__pkg__",
-        "//zircon/kernel/lib/ktrace:__pkg__",
-        "//zircon/kernel/lib/percpu_writer:__pkg__",
     ],
     deps = [
         "//sdk/lib/fit",
