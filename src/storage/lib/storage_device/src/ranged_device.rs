@@ -5,9 +5,10 @@
 use crate::buffer::{BufferRef, MutableBufferRef};
 use crate::buffer_allocator::BufferFuture;
 use crate::{Device, ReadOptions, WriteOptions};
-use anyhow::{Error, anyhow, bail, ensure};
-use async_trait::async_trait;
+use anyhow::{Error, ensure};
+use std::future::{Future, ready};
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// Wrapper around a Device where we can only access a region within it.
@@ -36,9 +37,25 @@ impl RangedDevice {
     fn num_blocks(&self) -> u64 {
         (self.range.end - self.range.start) / self.block_size() as u64
     }
+
+    fn adjust_offset(&self, offset: u64, len: usize) -> Result<u64, Error> {
+        let adjusted_offset = self
+            .range
+            .start
+            .checked_add(offset)
+            .ok_or_else(|| Error::msg("arithmetic overflow calculating offset"))?;
+        let end = adjusted_offset
+            .checked_add(len as u64)
+            .ok_or_else(|| Error::msg("arithmetic overflow calculating offset"))?;
+        if end > self.range.end {
+            return Err(Error::msg("range end past end of device"));
+        }
+        Ok(adjusted_offset)
+    }
 }
 
-#[async_trait]
+// `#[async_trait]` is intentionally omitted so that forwarding methods return `self.source`'s
+// boxed future directly without an extra heap allocation and dynamic poll indirection.
 impl Device for RangedDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.source.allocate_buffer(size)
@@ -52,52 +69,71 @@ impl Device for RangedDevice {
         self.num_blocks()
     }
 
-    async fn read_with_opts(
-        &self,
+    fn read_with_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         offset: u64,
-        buffer: MutableBufferRef<'_>,
+        buffer: MutableBufferRef<'life1>,
         _read_opts: ReadOptions,
-    ) -> Result<(), Error> {
-        let adjusted_offset = self
-            .range
-            .start
-            .checked_add(offset)
-            .ok_or_else(|| anyhow!("arithmetic overflow calculating offset"))?;
-        ensure!(
-            adjusted_offset + buffer.len() as u64 <= self.range.end,
-            "reading past end of device"
-        );
-        self.source.read(adjusted_offset, buffer).await
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        match self.adjust_offset(offset, buffer.len()) {
+            Ok(adjusted_offset) => {
+                self.source.read_with_opts(adjusted_offset, buffer, ReadOptions::default())
+            }
+            Err(error) => Box::pin(ready(Err(error))),
+        }
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         offset: u64,
-        buffer: BufferRef<'_>,
+        buffer: BufferRef<'life1>,
         opts: WriteOptions,
-    ) -> Result<(), Error> {
-        let adjusted_offset = self
-            .range
-            .start
-            .checked_add(offset)
-            .ok_or_else(|| anyhow!("arithmetic overflow calculating offset"))?;
-        ensure!(
-            adjusted_offset + buffer.len() as u64 <= self.range.end,
-            "writing past end of device"
-        );
-        self.source.write_with_opts(adjusted_offset, buffer, opts).await
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        match self.adjust_offset(offset, buffer.len()) {
+            Ok(adjusted_offset) => self.source.write_with_opts(adjusted_offset, buffer, opts),
+            Err(error) => Box::pin(ready(Err(error))),
+        }
     }
 
-    async fn trim(&self, _range: Range<u64>) -> Result<(), Error> {
-        bail!("RangedDevice does not support trim");
+    fn trim<'life0, 'async_trait>(
+        &'life0 self,
+        _range: Range<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(ready(Err(Error::msg("RangedDevice does not support trim"))))
     }
 
-    async fn close(&self) -> Result<(), Error> {
-        self.source.close().await
+    fn close<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.source.close()
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        self.source.flush().await
+    fn flush<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.source.flush()
     }
 
     fn is_read_only(&self) -> bool {
