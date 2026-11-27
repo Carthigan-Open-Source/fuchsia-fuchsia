@@ -190,7 +190,8 @@ enum LogSeverity {
     Error,
 }
 
-/// One log entry buffered during speculative group child selection attempts.
+/// One log entry buffered during speculative group child selection attempts or `GetVmoInfo`
+/// `constraints_to_check` probes.
 struct BufferedLogEntry {
     severity: log::Level,
     message: String,
@@ -519,7 +520,8 @@ pub struct LogicalBufferCollection {
     /// Currently-attributed participant node during constraint combination logging.
     current_node_id: Option<NodeId>,
 
-    /// Interior-mutable log buffer active during speculative group child combination attempts.
+    /// Interior-mutable log buffer active during speculative group child combination attempts and
+    /// `GetVmoInfo` `constraints_to_check` probes.
     log_buffer: RefCell<Option<Vec<BufferedLogEntry>>>,
 }
 
@@ -583,6 +585,8 @@ fn should_cache_clean_parent_vmo(
 #[cfg(test)]
 thread_local! {
     static TEST_CREATE_LOGICAL_BUFFER_CACHE_CLEAN_COUNT: Cell<usize> = const { Cell::new(0) };
+    static TEST_EMITTED_LOGS: RefCell<Option<Vec<(log::Level, String)>>> =
+        const { RefCell::new(None) };
 }
 
 impl LogicalBufferCollection {
@@ -844,6 +848,10 @@ impl LogicalBufferCollection {
         let existing_is_secure = settings_is_secure(settings);
         let secure_required = sanitized_constraints::is_secure_required(&user_constraints);
         if secure_required && !existing_is_secure {
+            self.log_info(
+                "GetVmoInfo constraints_to_check requires secure memory but existing collection \
+                 is not secure",
+            );
             return Ok(false);
         }
         // Past this point, `secure_required` implies `existing_is_secure`.
@@ -864,6 +872,9 @@ impl LogicalBufferCollection {
         user_constraints.min_buffer_count_for_shared_slack = None;
         user_constraints.max_buffer_count = None;
         if !was_empty && user_constraints == fsysmem2::BufferCollectionConstraints::default() {
+            self.log_info(
+                "GetVmoInfo constraints_to_check specified only buffer counts without usage",
+            );
             return Ok(false);
         }
 
@@ -889,14 +900,30 @@ impl LogicalBufferCollection {
                 node_id: None,
             },
         ];
-        let Some(combined) = sanitized_constraints::combine_constraints(self, constraints_list)
-        else {
-            return Ok(false);
-        };
-        let Ok(unpopulated) = self.generate_unpopulated_buffer_collection_info(&combined) else {
-            return Ok(false);
-        };
-        Ok(unpopulated.settings.as_ref() == self.single_buffer_settings())
+        // `GetVmoInfo` is a probe: an incompatible `constraints_to_check` is an expected outcome,
+        // not an error. Buffer the ERROR/WARN logs that `combine_constraints` and
+        // `generate_unpopulated_buffer_collection_info` emit when constraints don't fit, then
+        // discard them (attenuated to INFO under verbose logging).
+        self.log_buffer_enable();
+        let generated = self.generate_settings_for_constraints_check(constraints_list);
+        self.log_buffer_discard_and_disable();
+        let is_compatible = generated.as_ref() == self.single_buffer_settings();
+        if !is_compatible {
+            self.log_info(
+                "GetVmoInfo constraints_to_check not compatible with existing collection settings",
+            );
+        }
+        Ok(is_compatible)
+    }
+
+    /// Combines `constraints_list` and returns the resulting unpopulated `SingleBufferSettings`,
+    /// or `None` if the constraints can't be combined or settings can't be generated.
+    fn generate_settings_for_constraints_check(
+        &mut self,
+        constraints_list: Vec<ConstraintsEntry>,
+    ) -> Option<fsysmem2::SingleBufferSettings> {
+        let combined = sanitized_constraints::combine_constraints(self, constraints_list)?;
+        self.generate_unpopulated_buffer_collection_info(&combined).ok()?.settings
     }
 
     /// Logs a multi-line diagnostic summary of this collection and its remaining buffers (used on
@@ -1020,6 +1047,12 @@ impl LogicalBufferCollection {
     }
 
     fn emit_log(level: log::Level, msg: &str) {
+        #[cfg(test)]
+        TEST_EMITTED_LOGS.with(|logs| {
+            if let Some(logs) = logs.borrow_mut().as_mut() {
+                logs.push((level, msg.to_string()));
+            }
+        });
         match level {
             log::Level::Error => log::error!("{msg}"),
             log::Level::Warn => log::warn!("{msg}"),
@@ -1095,10 +1128,10 @@ impl LogicalBufferCollection {
             .take()
             .expect("log_buffer_discard_and_disable called without log_buffer_enable");
         if self.is_verbose_logging {
-            // Under verbose logging, attenuate speculative attempt logs to INFO on overall
-            // success rather than discarding them completely.
+            // Under verbose logging, attenuate buffered speculative-attempt and `GetVmoInfo`
+            // `constraints_to_check` probe logs to INFO rather than discarding them completely.
             for entry in entries {
-                log::info!("{}", entry.message);
+                Self::emit_log(log::Level::Info, &entry.message);
             }
         }
     }
@@ -5536,6 +5569,242 @@ mod tests {
                     }
                 )
                 .unwrap()
+        );
+    }
+
+    struct TestLogCapture;
+
+    impl TestLogCapture {
+        fn start() -> Self {
+            TEST_EMITTED_LOGS.with(|logs| {
+                let mut slot = logs.borrow_mut();
+                assert!(slot.is_none(), "nested TestLogCapture not supported");
+                *slot = Some(Vec::new());
+            });
+            Self
+        }
+
+        fn take(&self) -> Vec<(log::Level, String)> {
+            TEST_EMITTED_LOGS.with(|logs| {
+                std::mem::take(logs.borrow_mut().as_mut().expect("TestLogCapture active"))
+            })
+        }
+    }
+
+    impl Drop for TestLogCapture {
+        fn drop(&mut self) {
+            TEST_EMITTED_LOGS.with(|logs| {
+                *logs.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[fuchsia::test]
+    async fn check_constraints_against_existing_settings_probe_logging() {
+        assert!(log::log_enabled!(log::Level::Error));
+        assert!(log::log_enabled!(log::Level::Warn));
+
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let c1 = bind_v2_token(&host_dyn, tok_client);
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                min_buffer_count: Some(1),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(4096),
+                    cpu_domain_supported: Some(true),
+                    ram_domain_supported: Some(false),
+                    inaccessible_domain_supported: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = c1.wait_for_all_buffers_allocated().await.unwrap().expect("raw alloc");
+
+        // Fails inside `combine_constraints()` (`min_size_bytes > max_size_bytes`).
+        let combine_fail_constraints = fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                cpu: Some(fsysmem2::CPU_USAGE_READ),
+                ..Default::default()
+            }),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                min_size_bytes: Some(8192),
+                cpu_domain_supported: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Passes `combine_constraints()` (all coherency domains AND to false) and fails inside
+        // `generate_unpopulated_buffer_collection_info()` (`No coherency domain found`).
+        let generate_fail_constraints = fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                vulkan: Some(fsysmem2::VULKAN_BUFFER_USAGE_TRANSFER_SRC),
+                ..Default::default()
+            }),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                cpu_domain_supported: Some(false),
+                ram_domain_supported: Some(true),
+                inaccessible_domain_supported: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let compatible_constraints = fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                cpu: Some(fsysmem2::CPU_USAGE_READ),
+                ..Default::default()
+            }),
+            buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                min_size_bytes: Some(1024),
+                cpu_domain_supported: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        const INCOMPATIBLE_MSG: &str =
+            "GetVmoInfo constraints_to_check not compatible with existing collection settings";
+        let has_error_or_warn = |logs: &[(log::Level, String)]| {
+            logs.iter().any(|(lvl, _)| matches!(lvl, log::Level::Error | log::Level::Warn))
+        };
+
+        let capture = TestLogCapture::start();
+
+        // 1. Default logging: incompatible probe failing in `combine_constraints()` emits 0
+        //    Error/Warn logs and leaves `log_buffer` as `None`.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(combine_fail_constraints.clone())
+                .unwrap()
+        );
+        assert!(lbc.borrow().log_buffer.borrow().is_none());
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+
+        // 2. Default logging: incompatible probe failing in
+        //    `generate_unpopulated_buffer_collection_info()` emits 0 Error/Warn logs and leaves
+        //    `log_buffer` as `None`.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(generate_fail_constraints.clone())
+                .unwrap()
+        );
+        assert!(lbc.borrow().log_buffer.borrow().is_none());
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+
+        // Enable verbose logging and discard the `SetVerboseLogging()` entry.
+        lbc.borrow_mut().set_verbose_logging();
+        let _ = capture.take();
+
+        // 3. Verbose logging: `combine_constraints()` failure emits 0 Error/Warn, attenuates
+        //    buffered entries to Info, emits the incompatibility Info line, and resets
+        //    `log_buffer`.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(combine_fail_constraints)
+                .unwrap()
+        );
+        assert!(lbc.borrow().log_buffer.borrow().is_none());
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+        assert!(
+            logs.iter().any(|(lvl, msg)| *lvl == log::Level::Info
+                && msg.contains("min_size_bytes > max_size_bytes")),
+            "expected attenuated combine_constraints Info log, got: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|(lvl, msg)| *lvl == log::Level::Info && msg == INCOMPATIBLE_MSG),
+            "expected incompatibility Info log, got: {logs:?}"
+        );
+
+        // 4. Verbose logging: `generate_unpopulated_buffer_collection_info()` failure emits 0
+        //    Error/Warn, attenuates buffered entries to Info, emits the incompatibility Info line,
+        //    and resets `log_buffer`.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(generate_fail_constraints)
+                .unwrap()
+        );
+        assert!(lbc.borrow().log_buffer.borrow().is_none());
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+        assert!(
+            logs.iter().any(|(lvl, msg)| *lvl == log::Level::Info
+                && msg.contains("No coherency domain found for buffer constraints")),
+            "expected attenuated generate_unpopulated_buffer_collection_info Info log, got: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|(lvl, msg)| *lvl == log::Level::Info && msg == INCOMPATIBLE_MSG),
+            "expected incompatibility Info log, got: {logs:?}"
+        );
+
+        // 5. Verbose logging: compatible probe emits 0 Error/Warn, does not emit the
+        //    incompatibility Info line, and resets `log_buffer`.
+        assert!(
+            lbc.borrow_mut()
+                .check_constraints_against_existing_settings(compatible_constraints)
+                .unwrap()
+        );
+        assert!(lbc.borrow().log_buffer.borrow().is_none());
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+        assert!(
+            !logs.iter().any(|(_, msg)| msg == INCOMPATIBLE_MSG),
+            "compatible probe must not emit incompatibility Info log, got: {logs:?}"
+        );
+
+        // 6. Verbose logging: early `Ok(false)` paths emit informative Info logs and 0 Error/Warn.
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                            secure_required: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+        assert!(
+            logs.iter().any(
+                |(lvl, msg)| *lvl == log::Level::Info && msg.contains("requires secure memory")
+            ),
+            "expected secure_required early-return Info log, got: {logs:?}"
+        );
+
+        assert!(
+            !lbc.borrow_mut()
+                .check_constraints_against_existing_settings(
+                    fsysmem2::BufferCollectionConstraints {
+                        min_buffer_count: Some(1),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+        let logs = capture.take();
+        assert!(!has_error_or_warn(&logs), "unexpected Error/Warn logs: {logs:?}");
+        assert!(
+            logs.iter().any(|(lvl, msg)| *lvl == log::Level::Info
+                && msg.contains("only buffer counts without usage")),
+            "expected buffer-count-only early-return Info log, got: {logs:?}"
         );
     }
 
