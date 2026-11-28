@@ -44,12 +44,14 @@ type ReceivedFrame = struct {
 };
 
 /// The medium that nodes are attached to. Each node is identified by a `node_id`
-/// that is unique on the medium. Attached nodes transmit and receive through
-/// their own `Radio` connection.
+/// that is unique on the medium. Attached nodes transmit through their own
+/// `MediumTransmitter` connection, and the medium delivers what they hear to
+/// their own `NodeReceiver`.
 @discoverable
 closed protocol Medium {
-    /// Attaches the node `node_id` to the medium. The medium serves `radio`
-    /// for the lifetime of the attachment; closing it detaches the node.
+    /// Attaches the node `node_id` to the medium. The medium serves
+    /// `transmitter` and the node serves `receiver` for the lifetime of the
+    /// attachment; the node detaches by closing `transmitter`.
     ///
     /// Errors:
     ///  * `ZX_ERR_ALREADY_EXISTS`: `node_id` is already attached.
@@ -59,28 +61,39 @@ closed protocol Medium {
     strict Attach(resource struct {
         /// Identifies the node on the medium and in `Monitor` records.
         node_id NodeId;
-        /// The node's radio, served until the node detaches.
-        radio server_end:Radio;
+        /// Where the node transmits, served until the node detaches.
+        transmitter server_end:MediumTransmitter;
+        /// Where the medium delivers the frames the node hears.
+        receiver client_end:NodeReceiver;
     }) -> () error zx.Status;
 };
 
-/// One attached node's view of the medium.
-closed protocol Radio {
-    /// Transmits `frame`. Replies once the medium has taken it. A radio
-    /// transmits one frame at a time, so a node waits for the reply before
-    /// transmitting again; closes the connection with `ZX_ERR_BAD_STATE` if
-    /// called while a previous call is still outstanding.
-    strict Transmit(Frame) -> ();
+/// Served by the medium to an attached node: where the node transmits.
+closed protocol MediumTransmitter {
+    /// Transmits `frame`: delivers it to every node that hears it, through
+    /// their `NodeReceiver.Deliver`. Replies once each of them has answered,
+    /// with how many acknowledged the frame; a delivery that fails, e.g.
+    /// because the node closed its `NodeReceiver`, is not acknowledged. A node
+    /// transmits one frame at a time: it waits for the reply before
+    /// transmitting again.
+    strict Transmit(Frame) -> (struct {
+        /// How many nodes acknowledged the frame. 0 when nobody did, e.g. when
+        /// the frame does not ask for an acknowledgment, or its destination
+        /// does not hear it.
+        acks uint32;
+    });
+};
 
-    /// Hanging get for the next frame the medium decided this node hears,
-    /// oldest first. Blocks until a frame is available.
+/// Served by an attached node: the frames the medium decided it hears.
+closed protocol NodeReceiver {
+    /// Delivers `frame` to the node. The node replies once it has handed the
+    /// frame to its radio stack, with whether it acknowledges the frame: it is
+    /// addressed to the node and asks for an acknowledgment.
     ///
-    /// While no call is pending the medium queues a bounded number of frames
-    /// for the node and drops the oldest beyond that, like a radio whose
-    /// receive FIFO overflows. A node that is not receiving (radio disabled
-    /// or asleep) does not call this.
-    ///
-    /// Closes the connection with `ZX_ERR_BAD_STATE` if called while a
-    /// previous call is still outstanding.
-    strict Receive() -> (ReceivedFrame);
+    /// Frames from different transmitters may be delivered concurrently, so
+    /// calls may overlap. The sender's `MediumTransmitter.Transmit` waits for
+    /// the reply, so the node should reply without waiting on anything else.
+    strict Deliver(ReceivedFrame) -> (struct {
+        acked bool;
+    });
 };

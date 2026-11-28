@@ -11,17 +11,20 @@
 //! Every connection is served by its own task on the medium's scope.
 //!
 //! Every transmitted frame is delivered at once to every other attached node, whatever its channel,
-//! with `IDEAL_RSSI_DBM` and `IDEAL_LQI`, into a per-node receive queue of `MAX_RECEIVE_QUEUE`
-//! frames; there is no airtime, collision or channel-energy model yet.
+//! with `IDEAL_RSSI_DBM` and `IDEAL_LQI`, through the node's `NodeReceiver`. The transmitter's
+//! `MediumTransmitter.Transmit` is answered once every node has replied, with how many
+//! acknowledged the frame; the transmission is recorded then. There is no airtime, collision or
+//! channel-energy model yet.
+//!
+//! A node detaches when it closes its `MediumTransmitter`.
 
-use fidl::endpoints::{RequestStream as _, Responder as _, ServerEnd};
+use fidl::endpoints::{ClientEnd, RequestStream as _, Responder as _, ServerEnd};
 use fidl_test_lowpan_rfsim as rfsim;
 use fuchsia_async as fasync;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, future};
 use log::{error, info, warn};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque, btree_map};
-use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 // The FIDL limits as `usize`. They are `uint32`, which always fits in `usize` on Fuchsia, and `as`
@@ -37,12 +40,6 @@ const MAX_NODE_EVENT_QUEUE: usize = 4 * MAX_NODE_EVENTS_PER_BATCH;
 /// Transmissions queued per `TransmissionWatcher` between its `Watch` calls. Beyond this the
 /// oldest are dropped and counted in the next reply.
 const MAX_TRANSMISSION_QUEUE: usize = 16 * MAX_TRANSMISSIONS_PER_BATCH;
-
-/// Frames queued per node between its `Radio.Receive` calls. Beyond this the oldest are dropped,
-/// like a radio whose receive FIFO overflows. Nodes are expected to keep a `Receive` pending at all
-/// times, so the queue only absorbs bursts while a node handles the previous frame. The value is
-/// not tuned: it is ample for the bursts today's tests produce.
-const MAX_RECEIVE_QUEUE: usize = 32;
 
 /// Received signal strength every node observes of every frame delivered to it, in dBm: the
 /// constant RSSI of the `Ideal` model in OTNS's `radiomodel` package, which every node in range
@@ -109,22 +106,14 @@ struct State {
 }
 
 impl State {
-    /// The nodes that hear `node_id`.
-    fn neighbors(&self, node_id: rfsim::NodeId) -> impl Iterator<Item = rfsim::NodeId> + '_ {
-        let Self { nodes, topology, .. } = self;
-        nodes.keys().copied().filter(move |&id| topology.hears(id, node_id))
-    }
-
     /// The nodes that hear `node_id`, with their state.
-    fn neighbors_mut(
-        &mut self,
+    fn neighbors(
+        &self,
         node_id: rfsim::NodeId,
-    ) -> impl Iterator<Item = (rfsim::NodeId, &mut Node)> + '_ {
-        // Borrowed apart from `nodes`, so that they can be iterated mutably.
-        let Self { nodes, topology, .. } = self;
-        nodes
-            .iter_mut()
-            .filter(move |(id, _)| topology.hears(**id, node_id))
+    ) -> impl Iterator<Item = (rfsim::NodeId, &Node)> + '_ {
+        self.nodes
+            .iter()
+            .filter(move |(id, _)| self.topology.hears(**id, node_id))
             .map(|(&id, node)| (id, node))
     }
 }
@@ -144,79 +133,8 @@ impl Topology {
 
 struct Node {
     attached_at: zx::MonotonicInstant,
-    /// Frames delivered while no `Radio.Receive` was pending, oldest first.
-    receive_queue: VecDeque<rfsim::ReceivedFrame>,
-    /// Frames dropped from `receive_queue` since the last reply to `Radio.Receive`, or `None` if
-    /// none were.
-    dropped: Option<NonZeroUsize>,
-    /// The outstanding `Radio.Receive`, if any.
-    pending_receive: Option<rfsim::RadioReceiveResponder>,
-}
-
-impl Node {
-    fn new(attached_at: zx::MonotonicInstant) -> Self {
-        Self { attached_at, receive_queue: VecDeque::new(), dropped: None, pending_receive: None }
-    }
-
-    /// Queues `frame`, and hands it to the pending `Receive` if any. `node_id` is this node's id.
-    fn deliver(&mut self, node_id: rfsim::NodeId, frame: rfsim::ReceivedFrame) {
-        if self.receive_queue.len() >= MAX_RECEIVE_QUEUE {
-            self.dropped = Some(match self.dropped {
-                None => {
-                    warn!(
-                        "Node {node_id} fell {MAX_RECEIVE_QUEUE} frames behind; dropping its \
-                         oldest frames"
-                    );
-                    NonZeroUsize::MIN
-                }
-                Some(dropped) => dropped.saturating_add(1),
-            });
-            let _: Option<rfsim::ReceivedFrame> = self.receive_queue.pop_front();
-        }
-        self.receive_queue.push_back(frame);
-        self.maybe_reply(node_id);
-    }
-
-    /// Replies with the oldest queued frame, or keeps `responder` until a frame is delivered.
-    /// `node_id` is this node's id.
-    ///
-    /// Fails with `ZX_ERR_BAD_STATE` if a `Receive` is already pending, leaving the radio open for
-    /// the caller to close.
-    fn receive(
-        &mut self,
-        node_id: rfsim::NodeId,
-        responder: rfsim::RadioReceiveResponder,
-    ) -> Result<(), zx::Status> {
-        if self.pending_receive.is_some() {
-            // Dropping the responder normally closes the channel, which would beat the caller's
-            // epitaph.
-            responder.drop_without_shutdown();
-            return Err(zx::Status::BAD_STATE);
-        }
-        self.pending_receive = Some(responder);
-        self.maybe_reply(node_id);
-        Ok(())
-    }
-
-    /// Replies to the pending `Receive` with the oldest queued frame, if both exist. The only place
-    /// that replies, so a `Receive` is never left pending while a frame is queued.
-    fn maybe_reply(&mut self, node_id: rfsim::NodeId) {
-        if self.receive_queue.is_empty() {
-            return;
-        }
-        let Some(responder) = self.pending_receive.take() else {
-            return;
-        };
-        let frame = self.receive_queue.pop_front().expect("queue is not empty");
-        if let Some(dropped) = self.dropped.take() {
-            warn!(
-                "Dropped {dropped} frame(s) queued for node {node_id} since its last Radio.Receive"
-            );
-        }
-        if let Err(e) = responder.send(&frame.frame, frame.rssi_dbm, frame.lqi) {
-            log_fidl_error(&format!("Failed to reply to Radio.Receive for node {node_id}"), e);
-        }
-    }
+    /// Where the medium delivers the frames the node hears.
+    receiver: rfsim::NodeReceiverProxy,
 }
 
 fn now() -> zx::MonotonicInstant {
@@ -246,8 +164,10 @@ impl Shared {
     fn attach(
         self: &Rc<Self>,
         node_id: rfsim::NodeId,
-        radio: ServerEnd<rfsim::RadioMarker>,
+        transmitter: ServerEnd<rfsim::MediumTransmitterMarker>,
+        receiver: ClientEnd<rfsim::NodeReceiverMarker>,
     ) -> Result<(), zx::Status> {
+        let receiver = receiver.into_proxy();
         let attached_at = {
             let mut state = self.state.borrow_mut();
             let attached = state.nodes.len();
@@ -260,12 +180,15 @@ impl Shared {
                 return Err(zx::Status::NO_RESOURCES);
             }
             let attached_at = now();
-            let _: &mut Node = entry.insert(Node::new(attached_at));
+            let _: &mut Node = entry.insert(Node { attached_at, receiver });
             attached_at
         };
         info!("Node {node_id} attached");
-        let _: fasync::JoinHandle<()> =
-            self.scope.spawn_local(serve_radio(self.clone(), node_id, radio.into_stream()));
+        let _: fasync::JoinHandle<()> = self.scope.spawn_local(serve_transmitter(
+            self.clone(),
+            node_id,
+            transmitter.into_stream(),
+        ));
         self.publish_node_event(rfsim::NodeEvent::Added(rfsim::Node {
             node_id,
             timestamp: attached_at,
@@ -274,8 +197,7 @@ impl Shared {
     }
 
     fn detach(&self, node_id: rfsim::NodeId) {
-        // Drops the node's receive queue and pending `Receive`. Only the node's own radio task
-        // detaches it, and only once.
+        // Only the node's own transmitter task detaches it, and only once.
         let _: Node = self
             .state
             .borrow_mut()
@@ -296,46 +218,44 @@ impl Shared {
         }
     }
 
-    /// Delivers `frame` to every other attached node, and records it.
-    fn transmit(&self, node_id: rfsim::NodeId, frame: rfsim::Frame) -> Result<(), zx::Status> {
-        check_channel(node_id, frame.channel)?;
-        let mut state = self.state.borrow_mut();
-        // Note that for now we deliver to all nodes regardless of what channel they listen on.
-        let mut destinations = Vec::new();
-        for (id, node) in state.neighbors_mut(node_id) {
-            destinations.push(rfsim::Destination {
-                node_id: id,
-                rssi_dbm: IDEAL_RSSI_DBM,
-                lqi: IDEAL_LQI,
-            });
-            node.deliver(
-                id,
-                rfsim::ReceivedFrame {
-                    frame: frame.clone(),
-                    rssi_dbm: IDEAL_RSSI_DBM,
-                    lqi: IDEAL_LQI,
-                },
-            );
-        }
-        let transmission = rfsim::Transmission { node_id, frame, timestamp: now(), destinations };
-        for watcher in &state.transmission_watchers {
-            watcher.borrow_mut().push(transmission.clone());
-        }
-        Ok(())
-    }
-
-    fn receive(
+    /// Delivers `frame` to every node that hears `node_id`, records it once every one of them has
+    /// answered, and returns how many of them acknowledged it.
+    async fn transmit(
         &self,
         node_id: rfsim::NodeId,
-        responder: rfsim::RadioReceiveResponder,
-    ) -> Result<(), zx::Status> {
-        // Only `serve_radio` detaches the node, once it stops serving its radio.
-        let mut state = self.state.borrow_mut();
-        let node = state
-            .nodes
-            .get_mut(&node_id)
-            .unwrap_or_else(|| panic!("Radio.Receive from node {node_id}, which is not attached"));
-        node.receive(node_id, responder)
+        frame: rfsim::Frame,
+    ) -> Result<u32, zx::Status> {
+        check_channel(node_id, frame.channel)?;
+        // Note that for now we deliver to all nodes regardless of what channel they listen on.
+        // The calls are made while `state` is borrowed, and awaited once it no longer is: other
+        // tasks (attach, detach, watchers) borrow it mutably in the meantime.
+        let deliveries: Vec<_> = {
+            let state = self.state.borrow();
+            state
+                .neighbors(node_id)
+                .map(|(id, node)| (id, node.receiver.deliver(&frame, IDEAL_RSSI_DBM, IDEAL_LQI)))
+                .collect()
+        };
+        // Concurrently, so that a slow node delays the reply only by its own delay.
+        let destinations =
+            future::join_all(deliveries.into_iter().map(|(id, delivery)| async move {
+                let acked = delivery.await.unwrap_or_else(|e| {
+                    // E.g. the node closed its `NodeReceiver`: it did not acknowledge the frame.
+                    log_fidl_error(&format!("Failed to deliver a frame to node {id}"), e);
+                    false
+                });
+                rfsim::Destination { node_id: id, rssi_dbm: IDEAL_RSSI_DBM, lqi: IDEAL_LQI, acked }
+            }))
+            .await;
+        let acks = destinations.iter().filter(|destination| destination.acked).count();
+        // Stamped and recorded at the same time, so that watchers see transmissions in timestamp
+        // order even when they overlap.
+        let transmission = rfsim::Transmission { node_id, frame, timestamp: now(), destinations };
+        for watcher in &self.state.borrow().transmission_watchers {
+            watcher.borrow_mut().push(transmission.clone());
+        }
+        // At most `MAX_NODES` nodes, so the count fits.
+        Ok(u32::try_from(acks).expect("acknowledgments fit in u32"))
     }
 
     fn add_node_event_watcher(
@@ -373,15 +293,16 @@ impl Shared {
         if !state.nodes.contains_key(&node_id) {
             return Err(zx::Status::NOT_FOUND);
         }
-        Ok(state.neighbors(node_id).collect())
+        Ok(state.neighbors(node_id).map(|(id, _)| id).collect())
     }
 }
 
 async fn serve_medium(shared: Rc<Shared>, mut stream: rfsim::MediumRequestStream) {
     while let Some(request) = stream.next().await {
         match request {
-            Ok(rfsim::MediumRequest::Attach { node_id, radio, responder }) => {
-                let result = shared.attach(node_id, radio).map_err(zx::Status::into_raw);
+            Ok(rfsim::MediumRequest::Attach { node_id, transmitter, receiver, responder }) => {
+                let result =
+                    shared.attach(node_id, transmitter, receiver).map_err(zx::Status::into_raw);
                 if let Err(e) = responder.send(result) {
                     log_fidl_error("Failed to reply to Medium.Attach", e);
                 }
@@ -394,40 +315,38 @@ async fn serve_medium(shared: Rc<Shared>, mut stream: rfsim::MediumRequestStream
     }
 }
 
-async fn serve_radio(
+/// Serves `node_id`'s transmitter until the node closes it, or the medium does, which detaches
+/// the node.
+async fn serve_transmitter(
     shared: Rc<Shared>,
     node_id: rfsim::NodeId,
-    mut stream: rfsim::RadioRequestStream,
+    mut stream: rfsim::MediumTransmitterRequestStream,
 ) {
     while let Some(request) = stream.next().await {
         match request {
-            Ok(rfsim::RadioRequest::Transmit { channel, psdu, tx_power_dbm, responder }) => {
-                match shared.transmit(node_id, rfsim::Frame { channel, psdu, tx_power_dbm }) {
-                    Ok(()) => {
-                        // Replied as soon as the frame is taken.
-                        if let Err(e) = responder.send() {
-                            log_fidl_error("Failed to reply to Radio.Transmit", e);
+            Ok(rfsim::MediumTransmitterRequest::Transmit {
+                channel,
+                psdu,
+                tx_power_dbm,
+                responder,
+            }) => {
+                match shared.transmit(node_id, rfsim::Frame { channel, psdu, tx_power_dbm }).await {
+                    Ok(acks) => {
+                        if let Err(e) = responder.send(acks) {
+                            log_fidl_error("Failed to reply to MediumTransmitter.Transmit", e);
                         }
                     }
                     Err(status) => {
                         warn!(
-                            "Radio.Transmit from node {node_id} failed: {status}; closing its radio"
+                            "Transmit from node {node_id} failed: {status}; closing its transmitter"
                         );
                         responder.control_handle().shutdown_with_epitaph(status);
                         break;
                     }
                 }
             }
-            Ok(rfsim::RadioRequest::Receive { responder }) => {
-                let control_handle = responder.control_handle().clone();
-                if let Err(status) = shared.receive(node_id, responder) {
-                    warn!("Radio.Receive from node {node_id} failed: {status}; closing its radio");
-                    control_handle.shutdown_with_epitaph(status);
-                    break;
-                }
-            }
             Err(e) => {
-                log_fidl_error(&format!("Radio request error for node {node_id}"), e);
+                log_fidl_error(&format!("Transmitter request error for node {node_id}"), e);
                 break;
             }
         }

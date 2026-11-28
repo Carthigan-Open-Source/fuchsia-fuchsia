@@ -37,7 +37,9 @@ class RadioReceiver {
  public:
   virtual ~RadioReceiver() = default;
 
-  virtual void HandleReceivedFrame(const ReceivedFrame& received) = 0;
+  // Returns whether this node acknowledges the frame: it is addressed to the node and asks for an
+  // acknowledgment. The medium tells the transmitter how many nodes did.
+  virtual bool HandleReceivedFrame(const ReceivedFrame& received) = 0;
 };
 
 // The simulated medium as the radio sees it: where its frames go and where received frames come
@@ -48,9 +50,9 @@ class RadioReceiver {
 // not hear.
 class RadioMedium {
  public:
-  // Invoked exactly once, when the medium has taken the frame. Never runs before `Transmit`
-  // returns.
-  using DoneFn = fit::callback<void()>;
+  // Invoked exactly once, when every node that hears the frame has received it, with how many of
+  // them acknowledged it. Never runs before `Transmit` returns.
+  using DoneFn = fit::callback<void(uint32_t acks)>;
 
   virtual ~RadioMedium() = default;
 
@@ -58,9 +60,9 @@ class RadioMedium {
   // time: it does not call this again before `done` has run.
   virtual void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) = 0;
 
-  // Sets who gets the frames delivered to this node from now on. Frames are delivered only while
-  // a receiver is set; it may be null only while the radio is being replaced, which must happen
-  // without returning to the loop in between.
+  // Sets who gets the frames delivered to this node from now on. Frames delivered while it is null
+  // are dropped, unacknowledged, as by a radio that is off: before the first radio is created, and
+  // while the radio is being replaced.
   virtual void SetReceiver(RadioReceiver* receiver) = 0;
 };
 
@@ -127,7 +129,8 @@ class Radio : public RadioReceiver {
 
   // RadioReceiver. Reports the frame with otPlatRadioReceiveDone() if the radio is in Receive on
   // the frame's channel and the frame is not an acknowledgment; drops it otherwise.
-  void HandleReceivedFrame(const ReceivedFrame& received) override;
+  // TODO(https://fxbug.dev/569784945): Acknowledge frames; never does for now.
+  bool HandleReceivedFrame(const ReceivedFrame& received) override;
 
   // Environment.
   int8_t GetRssi() const { return environment_.rssi; }

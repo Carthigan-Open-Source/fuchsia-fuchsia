@@ -134,7 +134,7 @@ class AutoReplyMedium : public RadioMedium {
   explicit AutoReplyMedium(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
 
   void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) override {
-    ASSERT_EQ(async::PostTask(dispatcher_, [done = std::move(done)]() mutable { done(); }), ZX_OK);
+    ASSERT_EQ(async::PostTask(dispatcher_, [done = std::move(done)]() mutable { done(0); }), ZX_OK);
   }
   void SetReceiver(RadioReceiver* receiver) override {}
 
@@ -347,11 +347,11 @@ class HoldingMedium : public RadioMedium {
   // The radio currently registered for received frames, or null.
   RadioReceiver* receiver() const { return receiver_; }
 
-  // Runs the held `done`, as the medium's reply would.
+  // Runs the held `done`, as the medium's reply would: nobody acknowledged the frame.
   void Release() {
     ASSERT_TRUE(pending_done_) << "nothing to release";
     DoneFn done = std::move(pending_done_);
-    done();
+    done(0);
   }
 
  private:
@@ -367,11 +367,12 @@ class RadioMediumTest : public RadioTest {
     platform_.emplace(loop_.dispatcher(), kNodeId, medium_);
   }
 
-  // Delivers `psdu` to the radio as the medium would.
-  void Deliver(uint8_t channel, const std::vector<uint8_t>& psdu, int8_t rssi_dbm = -60,
+  // Delivers `psdu` to the radio as the medium would, and returns whether the radio acknowledged
+  // it.
+  bool Deliver(uint8_t channel, const std::vector<uint8_t>& psdu, int8_t rssi_dbm = -60,
                uint8_t lqi = 255) {
     ZX_ASSERT(medium_.receiver() != nullptr);
-    medium_.receiver()->HandleReceivedFrame({
+    return medium_.receiver()->HandleReceivedFrame({
         .frame = {.channel = channel, .psdu = psdu},
         .rssi_dbm = rssi_dbm,
         .lqi = lqi,
@@ -521,7 +522,8 @@ TEST_F(RadioMediumTest, ReceivedFrameIsReportedWhileReceivingOnItsChannel) {
   loop_.AdvanceTimeByEpsilon();
   const uint64_t now = Platform::Get().NowMicros();
   const std::vector<uint8_t> psdu = DataFrame(/*seq=*/7);
-  Deliver(kChannel, psdu, /*rssi_dbm=*/-42, /*lqi=*/200);
+  // Not acknowledged: the frame does not ask for an acknowledgment.
+  EXPECT_FALSE(Deliver(kChannel, psdu, /*rssi_dbm=*/-42, /*lqi=*/200));
 
   EXPECT_EQ(SubMac().received, (std::vector<ReportedFrame>{{
                                    .psdu = psdu,

@@ -15,17 +15,20 @@ type Destination = struct {
     rssi_dbm int8;
     /// Link quality indicator the medium decided this node observes, 0 to 255.
     lqi uint8;
+    /// Whether the node acknowledged the frame (`NodeReceiver.Deliver`).
+    acked bool;
 };
 
-/// One `Radio.Transmit` call the medium received from an attached node, and
-/// the nodes it delivered the frame to.
+/// One `MediumTransmitter.Transmit` call the medium received from an attached
+/// node, and the nodes it delivered the frame to. Recorded once the medium has
+/// finished delivering the frame: when every node that hears it has answered.
 type Transmission = struct {
     /// The transmitting node.
     node_id NodeId;
-    /// Exactly what the node passed to `Radio.Transmit`.
+    /// Exactly what the node passed to `MediumTransmitter.Transmit`.
     frame Frame;
-    /// When the medium received the `Radio.Transmit` call, on the monotonic
-    /// clock.
+    /// When the medium recorded the transmission, which is when it replied to
+    /// `MediumTransmitter.Transmit`, on the monotonic clock.
     timestamp zx.InstantMono;
     /// The nodes the medium delivered the frame to. Empty when it reached
     /// nobody.

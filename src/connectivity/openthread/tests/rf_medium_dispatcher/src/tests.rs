@@ -6,7 +6,7 @@
 
 use super::*;
 use assert_matches::assert_matches;
-use fidl::endpoints::{Proxy as _, create_proxy, create_proxy_and_stream};
+use fidl::endpoints::{Proxy as _, create_proxy, create_proxy_and_stream, create_request_stream};
 use futures::future;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -23,10 +23,49 @@ const CHANNEL: rfsim::Channel = 11;
 /// What one `TransmissionWatcher.Watch` returns.
 type TransmissionBatch = (Vec<rfsim::Transmission>, u32);
 
+/// A node's `NodeReceiver`, served by the harness: records what is delivered to the node, and answers
+/// whether the node acknowledges it.
+#[derive(Default)]
+struct FakeReceiver {
+    /// Frames delivered to the node, oldest first.
+    frames: VecDeque<rfsim::ReceivedFrame>,
+    /// Whether the node acknowledges every frame delivered to it.
+    acknowledges: bool,
+    /// While set, deliveries are kept unanswered here instead.
+    held: Option<Vec<rfsim::NodeReceiverDeliverResponder>>,
+}
+
+/// A node attached through the harness.
+struct AttachedNode {
+    transmitter: rfsim::MediumTransmitterProxy,
+    receiver: Rc<RefCell<FakeReceiver>>,
+    /// Serves the node's `NodeReceiver`; dropping it, and the held deliveries, closes the
+    /// `NodeReceiver`. `None` once the test closed it (`Harness::close_receiver`).
+    receiver_task: Option<fasync::Task<()>>,
+}
+
+/// Serves `stream` for `receiver` until the medium closes it.
+async fn serve_receiver(
+    mut stream: rfsim::NodeReceiverRequestStream,
+    receiver: Rc<RefCell<FakeReceiver>>,
+) {
+    while let Some(request) = stream.next().await {
+        let rfsim::NodeReceiverRequest::Deliver { frame, rssi_dbm, lqi, responder } =
+            request.expect("NodeReceiver request");
+        let mut receiver = receiver.borrow_mut();
+        receiver.frames.push_back(rfsim::ReceivedFrame { frame, rssi_dbm, lqi });
+        let acknowledges = receiver.acknowledges;
+        match &mut receiver.held {
+            Some(held) => held.push(responder),
+            None => responder.send(acknowledges).expect("NodeReceiver.Deliver reply"),
+        }
+    }
+}
+
 /// The medium, its clients and the executor they all run on.
 struct Harness {
-    /// Radios of the nodes attached through the harness, by node id.
-    radios: HashMap<rfsim::NodeId, rfsim::RadioProxy>,
+    /// The nodes attached through the harness, by node id.
+    nodes: HashMap<rfsim::NodeId, AttachedNode>,
     monitor: rfsim::MonitorProxy,
     medium_client: rfsim::MediumProxy,
     medium: MediumDispatcher,
@@ -42,7 +81,7 @@ impl Harness {
         medium.serve_medium(stream);
         let (monitor, stream) = create_proxy_and_stream::<rfsim::MonitorMarker>();
         medium.serve_monitor(stream);
-        Self { radios: HashMap::new(), monitor, medium_client, medium, exec }
+        Self { nodes: HashMap::new(), monitor, medium_client, medium, exec }
     }
 
     /// Runs every task until none can make progress.
@@ -67,63 +106,116 @@ impl Harness {
         self.exec.set_fake_time(fasync::MonotonicInstant::now() + duration);
     }
 
-    /// Attaches `node_id`; on success keeps its radio in `radios`.
+    /// Attaches `node_id`, with a `NodeReceiver` that does not acknowledge frames; on success keeps
+    /// the node in `nodes`.
     #[track_caller]
     fn attach(&mut self, node_id: rfsim::NodeId) -> Result<(), zx::Status> {
-        let (radio, server_end) = create_proxy::<rfsim::RadioMarker>();
-        let attach = self.medium_client.attach(node_id, server_end);
+        let (transmitter, server_end) = create_proxy::<rfsim::MediumTransmitterMarker>();
+        let (receiver_client, receiver_stream) =
+            create_request_stream::<rfsim::NodeReceiverMarker>();
+        let receiver = Rc::new(RefCell::new(FakeReceiver::default()));
+        let receiver_task =
+            fasync::Task::local(serve_receiver(receiver_stream, Rc::clone(&receiver)));
+        let attach = self.medium_client.attach(node_id, server_end, receiver_client);
         let result = self.ready(attach).expect("Medium.Attach").map_err(zx::Status::err_from_raw);
         self.run_until_stalled();
         if result.is_ok() {
-            assert_matches!(
-                self.radios.insert(node_id, radio),
-                None,
-                "node {node_id} already has a radio"
-            );
+            let node = AttachedNode { transmitter, receiver, receiver_task: Some(receiver_task) };
+            let previous = self.nodes.insert(node_id, node);
+            assert!(previous.is_none(), "node {node_id} already attached");
         }
         result
     }
 
     #[track_caller]
-    fn radio(&self, node_id: rfsim::NodeId) -> rfsim::RadioProxy {
-        self.radios.get(&node_id).expect("node not attached").clone()
+    fn node(&self, node_id: rfsim::NodeId) -> &AttachedNode {
+        self.nodes.get(&node_id).expect("node not attached")
     }
 
-    /// Detaches `node_id` by closing its radio.
+    #[track_caller]
+    fn transmitter(&self, node_id: rfsim::NodeId) -> rfsim::MediumTransmitterProxy {
+        self.node(node_id).transmitter.clone()
+    }
+
+    /// Detaches `node_id` by closing its transmitter and its `NodeReceiver`.
     #[track_caller]
     fn detach(&mut self, node_id: rfsim::NodeId) {
-        let _: rfsim::RadioProxy = self.radios.remove(&node_id).expect("node not attached");
+        let _: AttachedNode = self.nodes.remove(&node_id).expect("node not attached");
         self.run_until_stalled();
     }
 
-    /// Transmits `frame` from `node_id`'s radio and waits for the medium's reply.
+    /// Closes the `NodeReceiver` of `node_id`, and leaves its transmitter open: the node stays
+    /// attached, but deliveries to it fail.
+    #[track_caller]
+    fn close_receiver(&mut self, node_id: rfsim::NodeId) {
+        let node = self.nodes.get_mut(&node_id).expect("node not attached");
+        let _: fasync::Task<()> = node.receiver_task.take().expect("NodeReceiver already closed");
+        let _: Option<Vec<rfsim::NodeReceiverDeliverResponder>> =
+            node.receiver.borrow_mut().held.take();
+        self.run_until_stalled();
+    }
+
+    /// Sets whether `node_id` acknowledges the frames delivered to it.
+    #[track_caller]
+    fn set_acknowledges(&self, node_id: rfsim::NodeId, acknowledges: bool) {
+        self.node(node_id).receiver.borrow_mut().acknowledges = acknowledges;
+    }
+
+    /// Makes `node_id` keep the deliveries to it unanswered, until `release`.
+    #[track_caller]
+    fn hold(&self, node_id: rfsim::NodeId) {
+        self.node(node_id).receiver.borrow_mut().held = Some(Vec::new());
+    }
+
+    /// Stops holding the deliveries to `node_id`, and returns those held so far, unanswered.
+    #[track_caller]
+    fn take_held(&self, node_id: rfsim::NodeId) -> Vec<rfsim::NodeReceiverDeliverResponder> {
+        self.node(node_id).receiver.borrow_mut().held.take().expect("not holding")
+    }
+
+    /// Answers the deliveries `node_id` held, with `acked`, and stops holding.
+    #[track_caller]
+    fn release(&mut self, node_id: rfsim::NodeId, acked: bool) {
+        for responder in self.take_held(node_id) {
+            responder.send(acked).expect("NodeReceiver.Deliver reply");
+        }
+        self.run_until_stalled();
+    }
+
+    /// Transmits `frame` from `node_id`'s transmitter and waits for the medium's reply.
     #[track_caller]
     fn transmit(&mut self, node_id: rfsim::NodeId, frame: &rfsim::Frame) {
-        let radio = self.radio(node_id);
-        let rfsim::Frame { channel, psdu, tx_power_dbm } = frame;
-        self.ready(radio.transmit(*channel, psdu, *tx_power_dbm)).expect("Radio.Transmit");
-        self.run_until_stalled();
+        let _: u32 = self.transmit_acks(node_id, frame);
     }
 
-    /// A `Receive` that must complete now.
+    /// Like `transmit`, and returns how many nodes acknowledged the frame.
+    #[track_caller]
+    fn transmit_acks(&mut self, node_id: rfsim::NodeId, frame: &rfsim::Frame) -> u32 {
+        let transmitter = self.transmitter(node_id);
+        let rfsim::Frame { channel, psdu, tx_power_dbm } = frame;
+        let acks = self
+            .ready(transmitter.transmit(*channel, psdu, *tx_power_dbm))
+            .expect("MediumTransmitter.Transmit");
+        self.run_until_stalled();
+        acks
+    }
+
+    /// The oldest frame delivered to `node_id` and not taken yet.
     #[track_caller]
     fn receive(&mut self, node_id: rfsim::NodeId) -> rfsim::ReceivedFrame {
-        let radio = self.radio(node_id);
-        let (frame, rssi_dbm, lqi) = self.ready(radio.receive()).expect("Radio.Receive");
-        rfsim::ReceivedFrame { frame, rssi_dbm, lqi }
+        self.node(node_id)
+            .receiver
+            .borrow_mut()
+            .frames
+            .pop_front()
+            .unwrap_or_else(|| panic!("nothing delivered to node {node_id}"))
     }
 
-    /// Asserts that `Radio.Receive` on `node_id` hangs (queue is empty). Leaves that `Receive`
-    /// parked on the server, so only call once no further `Receive` is issued on `node_id`.
+    /// Asserts that every frame delivered to `node_id` was taken.
     #[track_caller]
-    fn assert_receive_pending(&mut self, node_id: rfsim::NodeId) {
-        let radio = self.radio(node_id);
-        let mut receive = pin!(radio.receive());
-        assert_matches!(
-            self.poll(&mut receive),
-            Poll::Pending,
-            "node {node_id} had an unexpected queued frame"
-        );
+    fn assert_nothing_delivered(&self, node_id: rfsim::NodeId) {
+        let frames = &self.node(node_id).receiver.borrow().frames;
+        assert!(frames.is_empty(), "unexpected frames delivered to node {node_id}: {frames:?}");
     }
 
     /// The destination node ids of each transmission `watcher` captured since its last reply,
@@ -250,9 +342,17 @@ fn captured(
     rfsim::Transmission { node_id, frame: frame.clone(), timestamp, destinations: vec![] }
 }
 
-/// What the medium records of a delivery to `node_id`.
+/// `batch` with each transmission's destinations sorted by node id (the API promises no order).
+fn by_node_id((mut transmissions, dropped): TransmissionBatch) -> TransmissionBatch {
+    for transmission in &mut transmissions {
+        transmission.destinations.sort_by_key(|destination| destination.node_id);
+    }
+    (transmissions, dropped)
+}
+
+/// What the medium records of a delivery to `node_id`, which did not acknowledge it.
 fn destination(node_id: rfsim::NodeId) -> rfsim::Destination {
-    rfsim::Destination { node_id, rssi_dbm: IDEAL_RSSI_DBM, lqi: IDEAL_LQI }
+    rfsim::Destination { node_id, rssi_dbm: IDEAL_RSSI_DBM, lqi: IDEAL_LQI, acked: false }
 }
 
 /// What a node receives of `frame`.
@@ -319,7 +419,7 @@ fn duplicate_is_reported_before_full() {
 }
 
 #[test]
-fn closing_radio_detaches_node() {
+fn closing_transmitter_detaches_node() {
     let mut h = Harness::new();
     assert_eq!(h.attach(NODE_A), Ok(()));
     assert_eq!(h.attach(NODE_B), Ok(()));
@@ -343,12 +443,12 @@ fn transmit_is_captured_by_watcher() {
     let frame = rfsim::Frame { channel: 15, psdu: vec![0x41, 0x88, 0x01], tx_power_dbm: -7 };
     h.transmit(NODE_A, &frame);
 
-    // Stamped with the executor's clock at the time of the Transmit.
+    // Stamped with the executor's clock when the medium answered the Transmit.
     let batch = assert_matches!(h.poll(&mut watch), Poll::Ready(Ok(batch)) => batch);
     assert_eq!(batch, (vec![captured(NODE_A, &frame, now())], 0));
 }
 
-// Watchers see transmissions in the order the medium received them, across nodes, starting from
+// Watchers see transmissions in the order the medium recorded them, across nodes, starting from
 // their registration.
 #[test]
 fn transmissions_follow_medium_order() {
@@ -383,25 +483,6 @@ fn transmissions_follow_medium_order() {
 
     // The second watcher only sees what came after its registration.
     assert_eq!(h.watch_transmissions(&second), (vec![from_a(&frames[4])], 0));
-}
-
-#[test]
-fn second_outstanding_receive_closes_radio() {
-    let mut h = Harness::new();
-    assert_eq!(h.attach(NODE_A), Ok(()));
-    let radio = h.radio(NODE_A);
-    let mut first = pin!(radio.receive());
-    assert_matches!(h.poll(&mut first), Poll::Pending);
-    assert_eq!(h.attached_ids(), BTreeSet::from([NODE_A]));
-
-    let mut second = pin!(radio.receive());
-    let second = assert_matches!(h.poll(&mut second), Poll::Ready(result) => result);
-    assert_eq!(closed_with(second), zx::Status::BAD_STATE);
-    let first = assert_matches!(h.poll(&mut first), Poll::Ready(result) => result);
-    assert_eq!(closed_with(first), zx::Status::BAD_STATE);
-    // A closed radio is a detached node.
-    h.run_until_stalled();
-    assert_eq!(h.attached_ids(), BTreeSet::new());
 }
 
 #[test]
@@ -797,18 +878,20 @@ fn closed_watchers_are_unregistered() {
     assert_eq!(h.watcher_counts(), (0, 0));
 }
 
-// Destroying the medium while hanging gets are outstanding fails the calls and closes every
-// connection, rather than leaving the clients waiting.
+// Destroying the medium while calls are outstanding fails them and closes every connection,
+// rather than leaving the clients waiting.
 #[test]
 fn destroying_medium_with_pending_calls_closes_everything() {
     let mut h = Harness::new();
     assert_eq!(h.attach(NODE_A), Ok(()));
-    let radio = h.radio(NODE_A);
-    let mut receive = pin!(radio.receive());
-    assert_matches!(h.poll(&mut receive), Poll::Pending, "no frames, must hang");
+    assert_eq!(h.attach(NODE_B), Ok(()));
+    let transmitter = h.transmitter(NODE_A);
+    h.hold(NODE_B);
+    let mut transmit = pin!(transmitter.transmit(CHANNEL, &[0x01], 0));
+    assert_matches!(h.poll(&mut transmit), Poll::Pending, "delivery held, must hang");
 
     let node_events = h.node_event_watcher();
-    assert_eq!(h.existing_ids(&node_events), BTreeSet::from([NODE_A]));
+    assert_eq!(h.existing_ids(&node_events), BTreeSet::from([NODE_A, NODE_B]));
     let mut node_watch = pin!(node_events.watch());
     assert_matches!(h.poll(&mut node_watch), Poll::Pending);
 
@@ -822,33 +905,28 @@ fn destroying_medium_with_pending_calls_closes_everything() {
     let exec = &mut h.exec;
     let _: Poll<()> = exec.run_until_stalled(&mut future::pending::<()>());
 
-    let result = assert_matches!(exec.run_until_stalled(&mut receive), Poll::Ready(r) => r);
+    let result = assert_matches!(exec.run_until_stalled(&mut transmit), Poll::Ready(r) => r);
     assert_eq!(closed_with(result), zx::Status::PEER_CLOSED);
     let result = assert_matches!(exec.run_until_stalled(&mut node_watch), Poll::Ready(r) => r);
     assert_eq!(closed_with(result), zx::Status::PEER_CLOSED);
     let result =
         assert_matches!(exec.run_until_stalled(&mut transmission_watch), Poll::Ready(r) => r);
     assert_eq!(closed_with(result), zx::Status::PEER_CLOSED);
-    assert!(radio.is_closed());
+    assert!(transmitter.is_closed());
     assert!(h.monitor.is_closed());
     assert!(h.medium_client.is_closed());
 }
 
 #[test]
-fn pending_receive_completes_on_delivery() {
+fn frame_is_delivered_unchanged() {
     let mut h = Harness::new();
     assert_eq!(h.attach(NODE_A), Ok(()));
     assert_eq!(h.attach(NODE_B), Ok(()));
-
-    let radio = h.radio(NODE_B);
-    let mut receive = pin!(radio.receive());
-    assert_matches!(h.poll(&mut receive), Poll::Pending, "nothing transmitted yet, must hang");
     // The frame reaches the node unchanged, `tx_power_dbm` included.
     let sent = rfsim::Frame { channel: CHANNEL, psdu: vec![0x41, 0x88, 0x01], tx_power_dbm: -7 };
-    h.transmit(NODE_A, &sent);
-    let (frame, rssi_dbm, lqi) =
-        assert_matches!(h.poll(&mut receive), Poll::Ready(Ok(received)) => received);
-    assert_eq!(rfsim::ReceivedFrame { frame, rssi_dbm, lqi }, received(&sent));
+    assert_eq!(h.transmit_acks(NODE_A, &sent), 0);
+    assert_eq!(h.receive(NODE_B), received(&sent));
+    h.assert_nothing_delivered(NODE_B);
 }
 
 // The medium delivers to every other attached node, whatever the frame's channel, and only those
@@ -873,7 +951,7 @@ fn frame_reaches_every_other_node() {
     assert_eq!(h.receive(NODE_C), received(&frame(&[0x01])));
     assert_eq!(h.receive(NODE_C), received(&other_channel));
     for node_id in [NODE_A, NODE_B, NODE_C] {
-        h.assert_receive_pending(node_id);
+        h.assert_nothing_delivered(node_id);
     }
 }
 
@@ -904,41 +982,145 @@ fn destinations_carry_what_each_node_observes() {
     );
     // `NODE_B` observes only what was transmitted after it attached, with matching RSSI and LQI.
     assert_eq!(h.receive(NODE_B), received(&frame(&[0x02])));
-    h.assert_receive_pending(NODE_B);
+    h.assert_nothing_delivered(NODE_B);
 }
 
+// The medium answers `MediumTransmitter.Transmit` with how many nodes acknowledged the frame, and records who
+// did.
 #[test]
-fn frames_are_queued_while_no_receive_is_pending() {
+fn transmit_reports_acknowledgments() {
+    let mut h = Harness::new();
+    for node_id in [NODE_A, NODE_B, NODE_C, NODE_D] {
+        assert_eq!(h.attach(node_id), Ok(()));
+    }
+    let watcher = h.transmission_watcher();
+
+    assert_eq!(h.transmit_acks(NODE_A, &frame(&[0x01])), 0, "nobody acknowledges yet");
+    h.set_acknowledges(NODE_B, true);
+    assert_eq!(h.transmit_acks(NODE_A, &frame(&[0x02])), 1);
+    h.set_acknowledges(NODE_C, true);
+    assert_eq!(h.transmit_acks(NODE_A, &frame(&[0x03])), 2);
+
+    // Destinations sorted by node id.
+    let now = now();
+    let acked = |node_id| rfsim::Destination { acked: true, ..destination(node_id) };
+    let from_a = |psdu, destinations| rfsim::Transmission {
+        destinations,
+        ..captured(NODE_A, &frame(psdu), now)
+    };
+    assert_eq!(
+        by_node_id(h.watch_transmissions(&watcher)),
+        (
+            vec![
+                from_a(
+                    &[0x01],
+                    vec![destination(NODE_B), destination(NODE_D), destination(NODE_C)]
+                ),
+                from_a(&[0x02], vec![acked(NODE_B), destination(NODE_D), destination(NODE_C)]),
+                from_a(&[0x03], vec![acked(NODE_B), destination(NODE_D), acked(NODE_C)]),
+            ],
+            0
+        )
+    );
+}
+
+// `MediumTransmitter.Transmit` is answered only once every node has answered its delivery.
+#[test]
+fn transmit_waits_for_every_delivery() {
+    let mut h = Harness::new();
+    for node_id in [NODE_A, NODE_B, NODE_C] {
+        assert_eq!(h.attach(node_id), Ok(()));
+    }
+    h.hold(NODE_B);
+    h.hold(NODE_C);
+    let transmitter = h.transmitter(NODE_A);
+    let mut transmit = pin!(transmitter.transmit(CHANNEL, &[0x01], 0));
+    assert_matches!(h.poll(&mut transmit), Poll::Pending);
+    h.release(NODE_C, true);
+    assert_matches!(h.poll(&mut transmit), Poll::Pending, "still waiting for NODE_B");
+    h.release(NODE_B, false);
+    assert_matches!(h.poll(&mut transmit), Poll::Ready(Ok(1)));
+}
+
+// A delivery that fails, because the node closed its `NodeReceiver` alone or detached, is not
+// acknowledged and does not keep the transmitter waiting.
+#[test_case(false; "receiver_closed")]
+#[test_case(true; "detached")]
+fn failed_delivery_is_not_acknowledged(detach: bool) {
     let mut h = Harness::new();
     assert_eq!(h.attach(NODE_A), Ok(()));
     assert_eq!(h.attach(NODE_B), Ok(()));
-    for seq in 0..3 {
-        h.transmit(NODE_A, &frame(&seq_psdu(seq)));
+    let watcher = h.transmission_watcher();
+    h.set_acknowledges(NODE_B, true);
+    h.hold(NODE_B);
+    let transmitter = h.transmitter(NODE_A);
+    let mut transmit = pin!(transmitter.transmit(CHANNEL, &[0x01], 0));
+    assert_matches!(h.poll(&mut transmit), Poll::Pending);
+    if detach {
+        h.detach(NODE_B);
+    } else {
+        h.close_receiver(NODE_B);
     }
-    for seq in 0..3 {
-        assert_eq!(h.receive(NODE_B), received(&frame(&seq_psdu(seq))));
-    }
-    h.assert_receive_pending(NODE_B);
+    assert_matches!(h.poll(&mut transmit), Poll::Ready(Ok(0)));
+    assert_eq!(
+        h.watch_transmissions(&watcher),
+        (
+            vec![rfsim::Transmission {
+                destinations: vec![destination(NODE_B)],
+                ..captured(NODE_A, &frame(&[0x01]), now())
+            }],
+            0
+        )
+    );
 }
 
+// Overlapping transmissions are recorded, and stamped, when the medium answers them: a
+// transmission that waits on a slow node comes after a later one that does not.
 #[test]
-fn full_receive_queue_drops_oldest() {
+fn overlapping_transmissions_are_recorded_as_answered() {
     let mut h = Harness::new();
-    assert_eq!(h.attach(NODE_A), Ok(()));
-    assert_eq!(h.attach(NODE_B), Ok(()));
-    let queue = u16::try_from(MAX_RECEIVE_QUEUE).expect("MAX_RECEIVE_QUEUE fits in u16");
-    for seq in 0..queue + 1 {
-        h.transmit(NODE_A, &frame(&seq_psdu(seq)));
+    for node_id in [NODE_A, NODE_B, NODE_C] {
+        assert_eq!(h.attach(node_id), Ok(()));
     }
-    // The oldest frame is gone; the next MAX_RECEIVE_QUEUE come back in order.
-    for seq in 1..queue + 1 {
-        assert_eq!(h.receive(NODE_B), received(&frame(&seq_psdu(seq))));
+    let watcher = h.transmission_watcher();
+    h.hold(NODE_C);
+    let transmitter = h.transmitter(NODE_A);
+    let mut first = pin!(transmitter.transmit(CHANNEL, &[0x01], 0));
+    assert_matches!(h.poll(&mut first), Poll::Pending);
+    // `NODE_C` keeps the delivery of the first frame unanswered, and answers the next ones.
+    let held = h.take_held(NODE_C);
+
+    h.advance(zx::MonotonicDuration::from_millis(5));
+    h.transmit(NODE_B, &frame(&[0x02]));
+    let second_at = now();
+    h.advance(zx::MonotonicDuration::from_millis(5));
+    for responder in held {
+        responder.send(false).expect("NodeReceiver.Deliver reply");
     }
-    h.assert_receive_pending(NODE_B);
+    assert_matches!(h.poll(&mut first), Poll::Ready(Ok(0)));
+
+    // Destinations sorted by node id.
+    assert_eq!(
+        by_node_id(h.watch_transmissions(&watcher)),
+        (
+            vec![
+                rfsim::Transmission {
+                    destinations: vec![destination(NODE_A), destination(NODE_C)],
+                    ..captured(NODE_B, &frame(&[0x02]), second_at)
+                },
+                rfsim::Transmission {
+                    destinations: vec![destination(NODE_B), destination(NODE_C)],
+                    ..captured(NODE_A, &frame(&[0x01]), now())
+                },
+            ],
+            0
+        )
+    );
 }
 
+// A node gets only what is transmitted while it is attached.
 #[test]
-fn detaching_discards_receive_queue() {
+fn reattached_node_gets_only_new_frames() {
     let mut h = Harness::new();
     assert_eq!(h.attach(NODE_A), Ok(()));
     assert_eq!(h.attach(NODE_B), Ok(()));
@@ -949,12 +1131,12 @@ fn detaching_discards_receive_queue() {
     h.transmit(NODE_A, &frame(&[0x02]));
     assert_eq!(h.destination_ids(&watcher), vec![vec![]]);
 
-    // Attached again, the node starts with an empty queue.
+    // Attached again, the node gets only the frames transmitted since.
     assert_eq!(h.attach(NODE_B), Ok(()));
     h.transmit(NODE_A, &frame(&[0x03]));
     assert_eq!(h.destination_ids(&watcher), vec![vec![NODE_B]]);
     assert_eq!(h.receive(NODE_B), received(&frame(&[0x03])));
-    h.assert_receive_pending(NODE_B);
+    h.assert_nothing_delivered(NODE_B);
 }
 
 #[test]
@@ -976,25 +1158,19 @@ fn get_neighbors_returns_every_other_node() {
 #[test_case(MIN_CHANNEL - 1; "below_min")]
 #[test_case(MAX_CHANNEL + 1; "above_max")]
 #[test_case(u8::MAX; "max_u8")]
-fn transmit_on_invalid_channel_closes_radio(channel: rfsim::Channel) {
+fn transmit_on_invalid_channel_closes_transmitter(channel: rfsim::Channel) {
     let mut h = Harness::new();
     assert_eq!(h.attach(NODE_A), Ok(()));
     assert_eq!(h.attach(NODE_B), Ok(()));
     let watcher = h.transmission_watcher();
-    // A node keeps a `Receive` pending while it transmits; the close fails it too.
-    let radio = h.radio(NODE_A);
-    let mut receive = pin!(radio.receive());
-    assert_matches!(h.poll(&mut receive), Poll::Pending, "nothing transmitted yet, must hang");
-
-    let result = h.ready(radio.transmit(channel, &[0x01], 0));
-    assert_eq!(closed_with(result), zx::Status::INVALID_ARGS);
-    let result = assert_matches!(h.poll(&mut receive), Poll::Ready(r) => r);
+    let transmitter = h.transmitter(NODE_A);
+    let result = h.ready(transmitter.transmit(channel, &[0x01], 0));
     assert_eq!(closed_with(result), zx::Status::INVALID_ARGS);
     h.run_until_stalled();
     assert_eq!(h.attached_ids(), BTreeSet::from([NODE_B]));
 
     // The frame was neither delivered nor recorded.
-    h.assert_receive_pending(NODE_B);
+    h.assert_nothing_delivered(NODE_B);
     let mut watch = pin!(watcher.watch());
     assert_matches!(h.poll(&mut watch), Poll::Pending, "nothing recorded, must hang");
 }

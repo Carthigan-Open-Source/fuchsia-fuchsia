@@ -19,13 +19,18 @@ namespace ot_rcp {
 
 // The node's connection to the simulated rf medium (test.lowpan.rfsim.Medium).
 //
-// `Attach()` attaches a node to the Medium with a new Radio channel and hands over the client
-// once Attach succeeds, so an RfsimClient is always attached. From then on:
-//  * the radio's transmissions are forwarded over `Radio.Transmit`, one at a time: `done` runs when
-//    the medium replies, which is what lets the radio report TxDone and transmit the next frame;
-//  * once a receiver is first set, exactly one `Radio.Receive` is outstanding, and every frame it
-//    returns goes to the current receiver. Until then, the medium queues the node's frames.
-class RfsimClient : public RadioMedium, public fidl::AsyncEventHandler<test_lowpan_rfsim::Radio> {
+// `Attach()` attaches a node to the Medium with a new MediumTransmitter channel and a NodeReceiver
+// it serves, and hands over the client once Attach succeeds, so an RfsimClient is always attached.
+// From then on:
+//  * the radio's transmissions are forwarded over `MediumTransmitter.Transmit`, one at a time:
+//    `done` runs when the medium replies, once every node that hears the frame received it, which
+//    is what lets the radio report TxDone and transmit the next frame;
+//  * every frame the medium delivers over `NodeReceiver.Deliver` goes to the current receiver, and
+//    the reply says whether it acknowledged the frame. The NodeReceiver is served from the first
+//    `SetReceiver()` on: until then the medium's deliveries wait in the channel.
+class RfsimClient : public RadioMedium,
+                    public fidl::AsyncEventHandler<test_lowpan_rfsim::MediumTransmitter>,
+                    public fidl::Server<test_lowpan_rfsim::NodeReceiver> {
  public:
   using AttachedFn = fit::callback<void(std::unique_ptr<RfsimClient>)>;
 
@@ -42,25 +47,28 @@ class RfsimClient : public RadioMedium, public fidl::AsyncEventHandler<test_lowp
 
   // RadioMedium. Calling again before `done` has run is a programming error.
   void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) override;
-  // RadioMedium. The first non-null receiver starts receiving.
+  // RadioMedium.
   void SetReceiver(RadioReceiver* receiver) override;
 
-  // fidl::AsyncEventHandler<Radio>
+  // fidl::AsyncEventHandler<MediumTransmitter>
   void on_fidl_error(fidl::UnbindInfo error) override;
 
+  // test.lowpan.rfsim/NodeReceiver
+  void Deliver(DeliverRequest& request, DeliverCompleter::Sync& completer) override;
+
  private:
-  explicit RfsimClient(uint32_t node_id);
+  RfsimClient(async_dispatcher_t* dispatcher, uint32_t node_id);
 
-  // Calls `Radio.Receive`; its reply goes to the receiver and calls this again.
-  void Receive();
-
+  async_dispatcher_t* const dispatcher_;
   const uint32_t node_id_;
   bool transmit_pending_ = false;
-  bool receiving_ = false;
   RadioReceiver* receiver_ = nullptr;
-  // The Medium the node attached to. Closing `radio_` detaches the node.
+  // The Medium the node attached to. Closing `transmitter_` detaches the node.
   std::optional<fidl::Client<test_lowpan_rfsim::Medium>> medium_;
-  std::optional<fidl::Client<test_lowpan_rfsim::Radio>> radio_;
+  std::optional<fidl::Client<test_lowpan_rfsim::MediumTransmitter>> transmitter_;
+  // Served by `receiver_binding_` from the first `SetReceiver()` on.
+  fidl::ServerEnd<test_lowpan_rfsim::NodeReceiver> receiver_server_end_;
+  std::optional<fidl::ServerBinding<test_lowpan_rfsim::NodeReceiver>> receiver_binding_;
 };
 
 }  // namespace ot_rcp

@@ -101,22 +101,23 @@ otError Radio::Transmit(otInstance* instance, otRadioFrame* frame) {
   return OT_ERROR_NONE;
 }
 
-void Radio::HandleReceivedFrame(const ReceivedFrame& received) {
+bool Radio::HandleReceivedFrame(const ReceivedFrame& received) {
   const uint8_t channel = received.frame.channel;
   const std::span<const uint8_t> psdu = received.frame.psdu;
   if (config_.state != OT_RADIO_STATE_RECEIVE || channel != receive_channel_) {
     FX_LOGS(DEBUG) << "Not receiving on channel " << static_cast<int>(channel) << ": dropping a "
                    << psdu.size() << " byte frame";
-    return;
+    return false;
   }
   if (psdu.size() < kMinFrameLength || psdu.size() > OT_RADIO_FRAME_MAX_SIZE) {
     FX_LOGS(WARNING) << "Dropping a received frame of invalid length " << psdu.size();
-    return;
+    return false;
   }
   if ((psdu[0] & kFcfFrameTypeMask) == kFcfFrameTypeAck) {
-    // Nothing waits for acknowledgments yet.
+    // Acknowledgments do not cross the medium: transmitters learn them from
+    // `MediumTransmitter.Transmit`.
     FX_LOGS(DEBUG) << "Dropping a received acknowledgment";
-    return;
+    return false;
   }
 
   ZX_ASSERT(instance_ != nullptr);
@@ -137,6 +138,9 @@ void Radio::HandleReceivedFrame(const ReceivedFrame& received) {
           },
   };
   otPlatRadioReceiveDone(instance_, &rx_frame_, OT_ERROR_NONE);
+  // TODO(https://fxbug.dev/569784945): Acknowledge frames addressed to this radio that ask for an
+  // acknowledgment.
+  return false;
 }
 
 otError Radio::GetCoexMetrics(otRadioCoexMetrics* metrics) const {
@@ -200,8 +204,11 @@ void Radio::CompleteTransmit() {
                 frame->mLength, OT_RADIO_FRAME_MAX_SIZE);
   // The medium calls `done` on a later loop iteration, and the completion is reported from
   // OnMediumDone.
+  // TODO(https://fxbug.dev/569784945): Report an acknowledgment instead of NO_ACK when `done`'s
+  // acknowledgment count is not 0.
   medium_.Transmit({.channel = frame->mChannel, .psdu = {frame->mPsdu, frame->mLength}},
-                   config_.tx_power, [this, token = std::weak_ptr<TxToken>(tx_token_)] {
+                   config_.tx_power,
+                   [this, token = std::weak_ptr<TxToken>(tx_token_)](uint32_t /*acks*/) {
                      // `tx_token_` holds the only strong reference to the token, and everything
                      // runs on one dispatcher. An expired token means the transmission was
                      // aborted or the radio destroyed, so `this` must not be touched.

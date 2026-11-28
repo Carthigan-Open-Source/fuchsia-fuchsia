@@ -182,6 +182,7 @@ if (is_fuchsia) {
       ":rcp-lib",
       "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
       "//sdk/lib/fidl/cpp",
+      "//sdk/lib/fit",
       "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host",
       "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host:mac-frame",
       "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host:mock-spinel-host-fixture",

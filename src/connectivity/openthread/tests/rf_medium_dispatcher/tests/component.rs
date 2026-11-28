@@ -6,7 +6,7 @@
 //! `test.lowpan.rfsim.Monitor` from one shared medium, as routed by its manifest.
 
 use assert_matches::assert_matches;
-use fidl::endpoints::create_proxy;
+use fidl::endpoints::{create_proxy, create_request_stream};
 use fidl_test_lowpan_rfsim as rfsim;
 use fuchsia_component::client::connect_to_protocol;
 
@@ -26,9 +26,11 @@ async fn monitor_observes_node_attached_through_medium() {
         [rfsim::NodeEvent::Idle(rfsim::Idle)]
     );
 
-    let (radio, server_end) = create_proxy::<rfsim::RadioMarker>();
+    let (transmitter, server_end) = create_proxy::<rfsim::MediumTransmitterMarker>();
+    // Nothing is delivered to the node: no other node transmits.
+    let (receiver, _receiver_stream) = create_request_stream::<rfsim::NodeReceiverMarker>();
     medium
-        .attach(NODE_ID, server_end)
+        .attach(NODE_ID, server_end, receiver)
         .await
         .expect("Medium.Attach")
         .map_err(zx::Status::err_from_raw)
@@ -38,8 +40,8 @@ async fn monitor_observes_node_attached_through_medium() {
         [rfsim::NodeEvent::Added(rfsim::Node { node_id: NODE_ID, timestamp: _ })]
     );
 
-    // Closing the radio detaches the node.
-    drop(radio);
+    // Closing the transmitter detaches the node.
+    drop(transmitter);
     assert_matches!(
         watcher.watch().await.expect("NodeEventWatcher.Watch").as_slice(),
         [rfsim::NodeEvent::Removed(rfsim::Node { node_id: NODE_ID, timestamp: _ })]
