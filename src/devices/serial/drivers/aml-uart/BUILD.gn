@@ -56,7 +56,6 @@ source_set("aml-uart-source") {
     "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/driver/power/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.serial:fuchsia.serial_cpp",
     "//src/lib/ddk",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",

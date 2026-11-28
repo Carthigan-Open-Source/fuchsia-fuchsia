@@ -16,7 +16,7 @@
     {
         "device": {
             "fuchsia.Service": "\"fuchsia.hardware.serialimpl.Service\"",
-            "fuchsia.BIND_PROTOCOL": "fuchsia.serial.BIND_PROTOCOL.DEVICE"
+            "fuchsia.NAME": "\"serial-impl\""
         },
         "expected": "abort",
         "name": "own node"

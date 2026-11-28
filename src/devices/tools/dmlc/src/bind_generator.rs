@@ -1446,19 +1446,19 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         assert!(num_content.ends_with("fuchsia.BIND_PROTOCOL == 1;\n"), "{num_content}");
 
         let arr_bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "protocol": [1, "fuchsia.serial.BIND_PROTOCOL.DEVICE"],
+            "protocol": [1, "fuchsia.usb.BIND_PROTOCOL.INTERFACE"],
         }))
         .unwrap();
         let arr_content = generate_bind_file("arr_proto", &arr_bind, &[], "2026").unwrap();
         let expected =
-            "accept fuchsia.BIND_PROTOCOL {\n  1,\n  fuchsia.serial.BIND_PROTOCOL.DEVICE,\n}\n";
+            "accept fuchsia.BIND_PROTOCOL {\n  1,\n  fuchsia.usb.BIND_PROTOCOL.INTERFACE,\n}\n";
         assert!(arr_content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{arr_content}");
     }
 
     #[test]
     fn test_generate_bind_file_neq_on_first_class_fields() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "protocol": { "neq": "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+            "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
             "instance_id": { "neq": [0, 1] },
             "compat": { "neq": ["vendor.a,dev", "vendor.b,dev"] },
             "pci": {
@@ -1470,7 +1470,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
         let content = generate_bind_file("neq_fields", &bind, &[], "2026").unwrap();
         let expected = concat!(
-            "fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;\n",
+            "fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID != 0;\n",
             "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID != 1;\n",
             "fuchsia.COMPATIBLE != \"vendor.a,dev\";\n",
@@ -1502,7 +1502,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
             "one_of": [
                 {
                     "node_name": { "neq": "skip" },
-                    "protocol": { "neq": "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+                    "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
                     "compat": { "neq": "vendor.skip,dev" },
                     "pci": { "vid": { "neq": "0x1234" } },
                     "vid": 42,
@@ -1516,7 +1516,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         let content = generate_bind_file("neq_one_of", &bind, &[], "2026").unwrap();
         let expected = concat!(
             "if fuchsia.BIND_PLATFORM_DEV_VID == 42 {\n",
-            "    fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;\n",
+            "    fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "    fuchsia.COMPATIBLE != \"vendor.skip,dev\";\n",
             "    fuchsia.BIND_PCI_VID != 0x1234;\n",
             "    fuchsia.NAME != \"skip\";\n",

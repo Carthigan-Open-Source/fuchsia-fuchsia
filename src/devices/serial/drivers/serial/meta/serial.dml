@@ -9,10 +9,9 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             service: "fuchsia.hardware.serialimpl.Service",
-            rules: {
-                // Don't bind to our own node.
-                "fuchsia.BIND_PROTOCOL": { neq: "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
-            },
+
+            // Don't bind to our own node.
+            node_name: { neq: "serial-impl" },
         },
     },
     capabilities: [

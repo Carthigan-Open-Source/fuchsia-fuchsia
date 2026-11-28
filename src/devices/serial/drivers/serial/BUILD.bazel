@@ -36,7 +36,6 @@ driver_bind_bytecode(
     dml = ":serial-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.serial",
     ],
 )
 
@@ -85,7 +84,6 @@ fx_cc_library(
         "//sdk/lib/driver/node/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
-        "//src/devices/bind/fuchsia.serial:fuchsia.serial_cpp",
         "//src/devices/lib/driver:driver_runtime",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zircon-internal",

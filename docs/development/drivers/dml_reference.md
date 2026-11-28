@@ -706,7 +706,7 @@ To require that a property does *not* equal one or more values, specify `{ neq: 
 
 ```json5
 bind: {
-  protocol: { neq: "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+  protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
   pid: { neq: [ 1, 2 ] },
   rules: {
     "fuchsia.BIND_COMPOSITE": { neq: 1 }
@@ -717,7 +717,7 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;
+fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;
 fuchsia.BIND_PLATFORM_DEV_PID != 1;
 fuchsia.BIND_PLATFORM_DEV_PID != 2;
 fuchsia.BIND_COMPOSITE != 1;

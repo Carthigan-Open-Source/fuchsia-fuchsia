@@ -13,7 +13,6 @@
 #include <lib/driver/platform-device/cpp/pdev.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/serial/cpp/bind.h>
 
 namespace serial {
 

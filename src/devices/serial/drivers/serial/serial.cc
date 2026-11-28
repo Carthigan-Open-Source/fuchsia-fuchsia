@@ -15,7 +15,6 @@
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/serial/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 
 #include "src/devices/serial/drivers/serial/serial_config.h"
@@ -333,7 +332,6 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
   }
 
   std::vector<fuchsia_driver_framework::NodeProperty2> legacy_props{
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_serial::BIND_PROTOCOL_DEVICE),
       fdf::MakeProperty2(bind_fuchsia::SERIAL_CLASS, serial_class_),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.serial.Service"),
   };
@@ -370,7 +368,7 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
   };
 
   std::vector<fuchsia_driver_framework::NodeProperty2> impl_props{
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_serial::BIND_PROTOCOL_DEVICE),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "serial-impl"),
       fdf::MakeProperty2(bind_fuchsia::SERIAL_CLASS, serial_class_),
   };
 

@@ -1607,7 +1607,7 @@ mod tests {
                     name: "sdio-function-1",
                     primary: true,
                     bind: {
-                        protocol: { neq: "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+                        protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
                         instance_id: 0,
                         sdio: {
                             vid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
@@ -1639,7 +1639,7 @@ mod tests {
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
         let expected = concat!(
             "primary parent \"sdio-function-1\" {\n",
-            "  fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;\n",
+            "  fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
             "  fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\n",
             "  fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\n",
