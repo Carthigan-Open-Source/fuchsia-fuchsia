@@ -5,7 +5,6 @@
 library fuchsia.ethernet;
 
 extend uint fuchsia.BIND_PROTOCOL {
-  INTERFACE = 0x0E,
   IMPL = 0x0F,
   MAC = 0x67,
 };
