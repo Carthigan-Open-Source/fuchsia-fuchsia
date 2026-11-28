@@ -1190,7 +1190,6 @@ config("Wno-conversion") {
     "//src/connectivity/bluetooth/hci/vendor/intel:*",
     "//src/connectivity/openthread/drivers/ot-radio:*",
     "//src/connectivity/openthread/tests/fake-drivers/fake-ot-radio:*",
-    "//src/connectivity/telephony/drivers/qmi-fake-transport:*",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env:*",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env/test:*",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap:*",

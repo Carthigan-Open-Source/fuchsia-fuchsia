@@ -40,7 +40,6 @@ group("tests_no_e2e") {
     "openthread:tests",
     "overnet:tests_no_e2e",
     "policy:tests",
-    "telephony:tests",
     "weave:tests",
     "wlan:tests",
   ]
