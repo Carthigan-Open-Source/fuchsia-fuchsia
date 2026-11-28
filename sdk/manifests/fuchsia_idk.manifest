@@ -1,7 +1,6 @@
 #include "//sdk/manifests/pdk.manifest"
 bind_library://bind/fuchsia
 bind_library://bind/fuchsia.acpi
-bind_library://bind/fuchsia.adc
 bind_library://bind/fuchsia.amlogic.platform
 bind_library://bind/fuchsia.amlogic.platform.a311d
 bind_library://bind/fuchsia.amlogic.platform.meson

@@ -18,7 +18,6 @@
 #include <optional>
 #include <string_view>
 
-#include <bind/fuchsia/adc/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 
 namespace adc_dt {
@@ -74,12 +73,12 @@ zx::result<> AdcVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, uint32_t 
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, chan_id),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, chan_id),
           },
       .properties =
           {
               fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-              fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, chan_id),
+              fdf::MakeProperty2(bind_fuchsia::ID, chan_id),
               fdf::MakeProperty2(bind_fuchsia::NAME, chan_name),
           },
   }};

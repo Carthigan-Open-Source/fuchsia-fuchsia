@@ -27,7 +27,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.adc.Service\"",
-                    "fuchsia.adc.CHANNEL": "0"
+                    "fuchsia.ID": "0"
                 }
             }
         ]

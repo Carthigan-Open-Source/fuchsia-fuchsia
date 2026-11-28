@@ -74,9 +74,7 @@
             bind: {
                 one_of: [
                     { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 0 },
-                    },
+                    { id: 0 },
                 ],
             },
         },
@@ -87,9 +85,7 @@
             bind: {
                 one_of: [
                     { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 1 },
-                    },
+                    { id: 1 },
                 ],
             },
         },
@@ -100,9 +96,7 @@
             bind: {
                 one_of: [
                     { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 2 },
-                    },
+                    { id: 2 },
                 ],
             },
         },
@@ -113,9 +107,7 @@
             bind: {
                 one_of: [
                     { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 3 },
-                    },
+                    { id: 3 },
                 ],
             },
         },

@@ -875,7 +875,7 @@ mod tests {
         rules_adc0.insert("fuchsia.NAME".to_string(), Value::String("adc-0".to_string()));
 
         let mut rules_chan = std::collections::HashMap::new();
-        rules_chan.insert("fuchsia.adc.CHANNEL".to_string(), Value::Number(0.into()));
+        rules_chan.insert("fuchsia.ID".to_string(), Value::Number(0.into()));
 
         let bind = DmlBind {
             one_of: Some(vec![
@@ -887,7 +887,7 @@ mod tests {
 
         let content = generate_bind_file("aml_thermistor", &bind, &[], "2026").unwrap();
         assert!(content.contains(
-            "if fuchsia.NAME == \"adc-0\" {\n    true;\n} else {\n    fuchsia.adc.CHANNEL == 0;\n}"
+            "if fuchsia.NAME == \"adc-0\" {\n    true;\n} else {\n    fuchsia.ID == 0;\n}"
         ));
     }
 

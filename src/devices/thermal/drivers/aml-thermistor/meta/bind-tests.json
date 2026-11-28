@@ -42,14 +42,6 @@
                     "fuchsia.Service": "\"fuchsia.hardware.adc.Service\"",
                     "fuchsia.NAME": "\"adc-0\""
                 }
-            },
-            {
-                "name": "MatchChannel",
-                "expected": "match",
-                "device": {
-                    "fuchsia.Service": "\"fuchsia.hardware.adc.Service\"",
-                    "fuchsia.adc.CHANNEL": "0"
-                }
             }
         ]
     }

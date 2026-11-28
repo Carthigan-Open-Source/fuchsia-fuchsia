@@ -19,7 +19,6 @@ driver_bind_rules("aml-thermistor-bind") {
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.adc",
     "//src/devices/bind/fuchsia.amlogic.platform",
     "//src/devices/bind/fuchsia.google.platform",
     "//src/devices/bind/fuchsia.platform",

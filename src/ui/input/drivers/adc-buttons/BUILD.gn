@@ -30,7 +30,6 @@ driver_bind_rules("adc-buttons-bind") {
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.adc",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

@@ -30,53 +30,25 @@
             name: "adc-0",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 0 },
-                    },
-                ],
-            },
+            bind: { match_name: true },
         },
         {
             name: "adc-1",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 1 },
-                    },
-                ],
-            },
+            bind: { match_name: true },
         },
         {
             name: "adc-2",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 2 },
-                    },
-                ],
-            },
+            bind: { match_name: true },
         },
         {
             name: "adc-3",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        rules: { "fuchsia.adc.CHANNEL": 3 },
-                    },
-                ],
-            },
+            bind: { match_name: true },
         },
     ],
 }

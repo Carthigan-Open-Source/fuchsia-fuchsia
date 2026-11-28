@@ -19,6 +19,7 @@ devicetree_visitor("adc-visitor") {
   ]
   enable_sdk_source_set = true
   category = "internal"
+  deps = [ "//src/devices/bind/fuchsia" ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_cpp",
     "//sdk/lib/driver/devicetree/visitors:driver-visitor",
@@ -26,7 +27,6 @@ devicetree_visitor("adc-visitor") {
   non_sdk_deps = [
     "//sdk/lib/driver/devicetree/visitors/drivers/iio/lib:iio",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.adc:fuchsia.adc_cpp",
   ]
 }
 
@@ -39,7 +39,6 @@ test("adc-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//sdk/lib/driver/devicetree/visitors/default/mmio",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.adc:fuchsia.adc_cpp",
     "//src/lib/ddk:ddk-metadata-headers",
     "//src/lib/fxl/test:gtest_main",
   ]

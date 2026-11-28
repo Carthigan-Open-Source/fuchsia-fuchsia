@@ -13,7 +13,6 @@
 #include <lib/thermal/ntc.h>
 #include <limits.h>
 
-#include <bind/fuchsia/adc/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
@@ -115,40 +114,36 @@ zx_status_t Astro::ThermistorInit() {
 
   const std::vector<fuchsia_driver_framework::BindRule2> kSocThermistorCompositeRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_SOC),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, ASTRO_THERMISTOR_SOC),
   };
   const std::vector<fuchsia_driver_framework::NodeProperty2> kSocThermistorCompositeProperties = {
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeProperty2(bind_fuchsia_adc::FUNCTION, bind_fuchsia_adc::FUNCTION_THERMISTOR),
-      fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_SOC),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "adc-0"),
   };
   const std::vector<fuchsia_driver_framework::BindRule2> kWifiThermistorCompositeRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_WIFI),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, ASTRO_THERMISTOR_WIFI),
   };
   const std::vector<fuchsia_driver_framework::NodeProperty2> kWifiThermistorCompositeProperties = {
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeProperty2(bind_fuchsia_adc::FUNCTION, bind_fuchsia_adc::FUNCTION_THERMISTOR),
-      fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_WIFI),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "adc-1"),
   };
   const std::vector<fuchsia_driver_framework::BindRule2> kDspThermistorCompositeRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_DSP),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, ASTRO_THERMISTOR_DSP),
   };
   const std::vector<fuchsia_driver_framework::NodeProperty2> kDspThermistorCompositeProperties = {
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeProperty2(bind_fuchsia_adc::FUNCTION, bind_fuchsia_adc::FUNCTION_THERMISTOR),
-      fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_DSP),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "adc-2"),
   };
   const std::vector<fuchsia_driver_framework::BindRule2> kAmbientThermistorCompositeRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_AMBIENT),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, ASTRO_THERMISTOR_AMBIENT),
   };
   const std::vector<fuchsia_driver_framework::NodeProperty2> kAmbientThermistorCompositeProperties =
       {
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-          fdf::MakeProperty2(bind_fuchsia_adc::FUNCTION, bind_fuchsia_adc::FUNCTION_THERMISTOR),
-          fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, ASTRO_THERMISTOR_AMBIENT),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "adc-3"),
   };
 
   const std::vector<fuchsia_driver_framework::ParentSpec2> kThermistorParents = {

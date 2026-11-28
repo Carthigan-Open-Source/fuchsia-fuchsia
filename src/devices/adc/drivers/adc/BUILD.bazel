@@ -65,7 +65,6 @@ fx_cc_library(
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/mmio/cpp",
-        "//src/devices/bind/fuchsia.adc:fuchsia.adc_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",

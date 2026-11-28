@@ -13,7 +13,6 @@
 
 #include <cstdint>
 
-#include <bind/fuchsia/adc/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <gtest/gtest.h>
 
@@ -99,23 +98,23 @@ TEST(AdcVisitorTester, TestAdcsProperty) {
   // 2nd parent is ADC CHAN1.
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-        fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, static_cast<uint32_t>(ADC_CHAN1)),
+        fdf::MakeProperty2(bind_fuchsia::ID, static_cast<uint32_t>(ADC_CHAN1)),
         fdf::MakeProperty2(bind_fuchsia::NAME, ADC_CHAN1_NAME)}},
       (*mgr_request_audio.parents2())[1].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, static_cast<uint32_t>(ADC_CHAN1))}},
+        fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(ADC_CHAN1))}},
       (*mgr_request_audio.parents2())[1].bind_rules(), false));
 
   // 3rd parent is ADC CHAN2.
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-        fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, static_cast<uint32_t>(ADC_CHAN2)),
+        fdf::MakeProperty2(bind_fuchsia::ID, static_cast<uint32_t>(ADC_CHAN2)),
         fdf::MakeProperty2(bind_fuchsia::NAME, ADC_CHAN2_NAME)}},
       (*mgr_request_audio.parents2())[2].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, static_cast<uint32_t>(ADC_CHAN2))}},
+        fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(ADC_CHAN2))}},
       (*mgr_request_audio.parents2())[2].bind_rules(), false));
 
   ASSERT_EQ(1lu, adc_tester->GetCompositeNodeSpecs("video").size());
@@ -128,12 +127,12 @@ TEST(AdcVisitorTester, TestAdcsProperty) {
   // 2nd parent is ADC CHAN3.
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-        fdf::MakeProperty2(bind_fuchsia_adc::CHANNEL, static_cast<uint32_t>(ADC_CHAN3)),
+        fdf::MakeProperty2(bind_fuchsia::ID, static_cast<uint32_t>(ADC_CHAN3)),
         fdf::MakeProperty2(bind_fuchsia::NAME, ADC_CHAN3_NAME)}},
       (*mgr_request_video.parents2())[1].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.adc.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia_adc::CHANNEL, static_cast<uint32_t>(ADC_CHAN3))}},
+        fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(ADC_CHAN3))}},
       (*mgr_request_video.parents2())[1].bind_rules(), false));
 }
 

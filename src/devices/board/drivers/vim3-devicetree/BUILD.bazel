@@ -82,7 +82,6 @@ fuchsia_cc_driver(
         "//src/devices/lib/broadcom",
         "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_cpp",
         "//src/lib/ddk:ddk_metadata",
-        "@fuchsia_sdk//bind/fuchsia.adc:fuchsia.adc_cc",
         "@fuchsia_sdk//bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_cc",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
         "@fuchsia_sdk//bind/fuchsia.sdio:fuchsia.sdio_cc",

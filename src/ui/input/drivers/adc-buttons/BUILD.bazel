@@ -60,7 +60,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":adc-buttons-metadata_bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.adc",
         "@fuchsia_sdk//bind/fuchsia.platform",
     ],
 )
