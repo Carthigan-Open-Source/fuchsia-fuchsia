@@ -97,6 +97,7 @@ if (is_host) {
     "synthetic/simple_with_properties.dts",
     "synthetic/simple_with_status.dts",
     "synthetic/smmu_bad_irq.dts",
+    "synthetic/smmu_bad_reg.dts",
     "synthetic/smmu_defaults.dts",
     "synthetic/smmu_multi.dts",
     "synthetic/smmu_overflow.dts",
@@ -371,6 +372,11 @@ dtb("smmu_bad_irq") {
   sources = [ "synthetic/smmu_bad_irq.dts" ]
 }
 
+dtb("smmu_bad_reg") {
+  sources = [ "synthetic/smmu_bad_reg.dts" ]
+  dtcflags = [ "-Wno-reg_format" ]
+}
+
 dtb("smmu_defaults") {
   sources = [ "synthetic/smmu_defaults.dts" ]
 }
@@ -456,6 +462,7 @@ if (is_fuchsia) {
       "$target_out_dir/simple_with_properties.dtb",
       "$target_out_dir/simple_with_status.dtb",
       "$target_out_dir/smmu_bad_irq.dtb",
+      "$target_out_dir/smmu_bad_reg.dtb",
       "$target_out_dir/smmu_defaults.dtb",
       "$target_out_dir/smmu_multi.dtb",
       "$target_out_dir/smmu_overflow.dtb",
@@ -532,6 +539,7 @@ if (is_fuchsia) {
       ":simple_with_properties",
       ":simple_with_status",
       ":smmu_bad_irq",
+      ":smmu_bad_reg",
       ":smmu_defaults",
       ":smmu_multi",
       ":smmu_overflow",

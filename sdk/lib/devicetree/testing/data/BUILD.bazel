@@ -289,6 +289,13 @@ dtb(
     srcs = ["synthetic/smmu_bad_irq.dts"],
 )
 
+# This test tree intentionally carries a malformed `reg` property.
+dtb(
+    name = "smmu_bad_reg",
+    srcs = ["synthetic/smmu_bad_reg.dts"],
+    dtcflags = ["-Wno-reg_format"],
+)
+
 dtb(
     name = "smmu_defaults",
     srcs = ["synthetic/smmu_defaults.dts"],
@@ -392,6 +399,7 @@ host_test_data_files(
         ":simple_with_properties",
         ":simple_with_status",
         ":smmu_bad_irq",
+        ":smmu_bad_reg",
         ":smmu_defaults",
         ":smmu_multi",
         ":smmu_overflow",
@@ -470,6 +478,7 @@ resource(
         ":simple_with_properties",
         ":simple_with_status",
         ":smmu_bad_irq",
+        ":smmu_bad_reg",
         ":smmu_defaults",
         ":smmu_multi",
         ":smmu_overflow",
