@@ -3392,6 +3392,13 @@ pub struct zx_iommu_desc_stub_t {
     padding1: PadByte,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "zerocopy", derive(FromBytes, IntoBytes, Immutable, KnownLayout))]
+pub struct zx_iommu_desc_arm_smmu_t {
+    pub register_base: u64,
+}
+
 pub const ZX_IOMMU_MAX_DESC_LEN: usize = 4096;
 
 multiconst!(u32, [
