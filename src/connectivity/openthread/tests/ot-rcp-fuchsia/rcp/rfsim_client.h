@@ -10,6 +10,7 @@
 #include <lib/fit/function.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 
@@ -23,8 +24,9 @@ namespace ot_rcp {
 // it serves, and hands over the client once Attach succeeds, so an RfsimClient is always attached.
 // From then on:
 //  * the radio's transmissions are forwarded over `MediumTransmitter.Transmit`, one at a time:
-//    `done` runs when the medium replies, once every node that hears the frame received it, which
-//    is what lets the radio report TxDone and transmit the next frame;
+//    frames handed over while one is outstanding (see `RadioMedium::Transmit`) wait in order, and
+//    each `done` runs when the medium replies for its frame, once every node that hears it has
+//    answered;
 //  * every frame the medium delivers over `NodeReceiver.Deliver` goes to the current receiver, and
 //    the reply says whether it acknowledged the frame. The NodeReceiver is served from the first
 //    `SetReceiver()` on: until then the medium's deliveries wait in the channel.
@@ -45,7 +47,7 @@ class RfsimClient : public RadioMedium,
   RfsimClient(const RfsimClient&) = delete;
   RfsimClient& operator=(const RfsimClient&) = delete;
 
-  // RadioMedium. Calling again before `done` has run is a programming error.
+  // RadioMedium.
   void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) override;
   // RadioMedium.
   void SetReceiver(RadioReceiver* receiver) override;
@@ -57,11 +59,22 @@ class RfsimClient : public RadioMedium,
   void Deliver(DeliverRequest& request, DeliverCompleter::Sync& completer) override;
 
  private:
+  // A frame handed over by `Transmit`.
+  struct PendingTransmit {
+    test_lowpan_rfsim::Frame frame;
+    DoneFn done;
+  };
+
   RfsimClient(async_dispatcher_t* dispatcher, uint32_t node_id);
+
+  // Calls `MediumTransmitter.Transmit` for the oldest pending frame. Only while no other frame is
+  // with the medium.
+  void TransmitFront();
 
   async_dispatcher_t* const dispatcher_;
   const uint32_t node_id_;
-  bool transmit_pending_ = false;
+  // Frames handed over and not replied to yet, oldest first; the front one is with the medium.
+  std::deque<PendingTransmit> pending_transmits_;
   RadioReceiver* receiver_ = nullptr;
   // The Medium the node attached to. Closing `transmitter_` detaches the node.
   std::optional<fidl::Client<test_lowpan_rfsim::Medium>> medium_;

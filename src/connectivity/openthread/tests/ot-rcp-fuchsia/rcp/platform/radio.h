@@ -56,8 +56,11 @@ class RadioMedium {
 
   virtual ~RadioMedium() = default;
 
-  // `tx_power_dbm` is the radio's configured transmit power. The radio transmits one frame at a
-  // time: it does not call this again before `done` has run.
+  // `tx_power_dbm` is the radio's configured transmit power.
+  //
+  // Frames go out one at a time, in the order they were handed over. A radio waits for `done`
+  // before handing over its next frame, except after abandoning a transmission (on Disable(), or
+  // when a reset replaces the radio): then its next frame waits for the abandoned one.
   virtual void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) = 0;
 
   // Sets who gets the frames delivered to this node from now on. Frames delivered while it is null

@@ -74,19 +74,32 @@ void RfsimClient::Deliver(DeliverRequest& request, DeliverCompleter::Sync& compl
 }
 
 void RfsimClient::Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) {
-  FX_CHECK(!transmit_pending_) << "MediumTransmitter.Transmit called while one is outstanding";
-  transmit_pending_ = true;
-  (*transmitter_)
-      ->Transmit({{
+  pending_transmits_.push_back({
+      .frame = rfsim::Frame{{
           .channel = frame.channel,
           .psdu = std::vector<uint8_t>(frame.psdu.begin(), frame.psdu.end()),
           .tx_power_dbm = tx_power_dbm,
-      }})
-      .Then([this, done = std::move(done)](
-                fidl::Result<rfsim::MediumTransmitter::Transmit>& result) mutable {
-        transmit_pending_ = false;
+      }},
+      .done = std::move(done),
+  });
+  if (pending_transmits_.size() == 1) {
+    // No other frame is with the medium: send this one now.
+    TransmitFront();
+  }
+}
+
+void RfsimClient::TransmitFront() {
+  (*transmitter_)
+      ->Transmit(pending_transmits_.front().frame)
+      .Then([this](fidl::Result<rfsim::MediumTransmitter::Transmit>& result) {
         FX_CHECK(result.is_ok()) << "MediumTransmitter.Transmit failed: "
                                  << result.error_value().FormatDescription();
+        DoneFn done = std::move(pending_transmits_.front().done);
+        pending_transmits_.pop_front();
+        if (!pending_transmits_.empty()) {
+          TransmitFront();
+        }
+        // Last: `done` may call Transmit() again, which must find the queue up to date.
         done(result->acks());
       });
 }

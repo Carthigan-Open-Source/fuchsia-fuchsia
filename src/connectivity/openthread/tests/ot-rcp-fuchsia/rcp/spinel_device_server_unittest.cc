@@ -80,8 +80,9 @@ constexpr uint8_t kTransmitCount = 2;
 
 uint64_t ExpectedEui64(uint32_t node_id) { return Platform::kEui64Base | node_id; }
 
-// The far end of the RCP's Radio channel: accepts Attach, records every Transmit (replying at once
-// as the real medium does), and delivers the frames the test injects over `NodeReceiver.Deliver`.
+// The far end of the RCP's Radio channel: accepts Attach, records every Transmit and replies to it
+// at once, as the real medium does when no other node hears the frame, unless told to hold the
+// replies, and delivers the frames the test injects over `NodeReceiver.Deliver`.
 class FakeMedium : public fidl::Server<rfsim::Medium> {
  public:
   // A frame some node passed to `MediumTransmitter.Transmit`.
@@ -120,6 +121,11 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
     return true;
   }
 
+  // From now on, Transmit is recorded but not replied to until ReleaseTransmit().
+  void HoldTransmits() { hold_transmits_ = true; }
+  // Replies to the first attached node's held Transmit. Returns false if none is held.
+  bool ReleaseTransmit() { return !radios_.empty() && radios_.front()->ReleaseTransmit(); }
+
  private:
   // An attached node's connection: the transmitter the medium serves, and the node's receiver.
   class Radio : public fidl::Server<rfsim::MediumTransmitter> {
@@ -142,8 +148,20 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
               .tx_power_dbm = request.tx_power_dbm(),
           }},
       });
+      if (medium_.hold_transmits_) {
+        held_transmit_ = completer.ToAsync();
+        return;
+      }
       // No other node hears the frame.
       completer.Reply({{.acks = 0}});
+    }
+
+    bool ReleaseTransmit() {
+      if (!held_transmit_.has_value()) {
+        return false;
+      }
+      std::exchange(held_transmit_, std::nullopt)->Reply({{.acks = 0}});
+      return true;
     }
 
     void Deliver(rfsim::Frame frame, int8_t rssi_dbm, uint8_t lqi,
@@ -160,12 +178,15 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
     FakeMedium& medium_;
     const uint32_t node_id_;
     fidl::Client<rfsim::NodeReceiver> receiver_;
+    std::optional<TransmitCompleter::Async> held_transmit_;
+    // Last, so it is torn down before the held completer.
     fidl::ServerBinding<rfsim::MediumTransmitter> binding_;
   };
 
   async_dispatcher_t* const dispatcher_;
   std::vector<uint32_t> attached_node_ids_;
   std::vector<Transmission> transmissions_;
+  bool hold_transmits_ = false;
   std::vector<std::unique_ptr<Radio>> radios_;
   fidl::ServerBindingGroup<rfsim::Medium> bindings_;
 };
@@ -189,6 +210,16 @@ class SpinelDeviceServerTest : public MockSpinelHostFixture {
   void StartRcp(uint32_t node_id = kNodeId,
                 SpinelDeviceServer::FlowControl flow_control = kFlowControl) {
     node_id_ = node_id;
+    SpinelDeviceServer& server =
+        server_.emplace(dispatcher(), node_id, flow_control, StartMediumAndAttach(node_id));
+    auto [client_end, server_end] = fidl::Endpoints<fspinel::DeviceSetup>::Create();
+    setup_binding_.emplace(dispatcher(), std::move(server_end), &server,
+                           fidl::kIgnoreBindingClosure);
+    setup_.Bind(std::move(client_end), dispatcher());
+  }
+
+  // Creates the medium on the test loop and attaches an RfsimClient for `node_id` to it.
+  std::unique_ptr<RfsimClient> StartMediumAndAttach(uint32_t node_id) {
     medium_.emplace(dispatcher());
     auto [medium_client, medium_server] = fidl::Endpoints<rfsim::Medium>::Create();
     medium_->Bind(std::move(medium_server));
@@ -197,12 +228,7 @@ class SpinelDeviceServerTest : public MockSpinelHostFixture {
         dispatcher(), node_id, std::move(medium_client),
         [&rfsim](std::unique_ptr<RfsimClient> attached) { rfsim = std::move(attached); });
     RunLoopUntil([&rfsim] { return rfsim != nullptr; });
-
-    server_.emplace(dispatcher(), node_id, flow_control, std::move(rfsim));
-    auto [client_end, server_end] = fidl::Endpoints<fspinel::DeviceSetup>::Create();
-    setup_binding_.emplace(dispatcher(), std::move(server_end), &*server_,
-                           fidl::kIgnoreBindingClosure);
-    setup_.Bind(std::move(client_end), dispatcher());
+    return rfsim;
   }
 
   // The base fixture's SetChannel/OpenDevice/CloseDevice/GetMaxFrameSize use synchronous calls,
@@ -933,6 +959,36 @@ TEST_F(SpinelDeviceServerTest, ReceivedFrameReachesHost) {
       << "only the frame on the receive channel may reach the host";
   ASSERT_NO_FATAL_FAILURE(ExpectResponsive(host));
   ExpectHealthy(host);
+}
+
+// The medium takes one Transmit at a time, but the radio may hand over a frame while another is
+// still with the medium (see `RadioMedium::Transmit`): RfsimClient sends them one at a time, in
+// order, and runs each `done` once the medium replies for its frame.
+TEST_F(SpinelDeviceServerTest, RfsimClientSendsFramesOneAtATimeInOrder) {
+  std::unique_ptr<RfsimClient> rfsim = StartMediumAndAttach(kNodeId);
+  medium().HoldTransmits();
+  static constexpr uint8_t kFirstChannel = OT_RADIO_2P4GHZ_OQPSK_CHANNEL_MIN;
+  static constexpr uint8_t kSecondChannel = OT_RADIO_2P4GHZ_OQPSK_CHANNEL_MIN + 1;
+  const std::vector<uint8_t> psdu = {0x01, 0x00, 0x42, 0x00, 0x00};
+  std::vector<uint8_t> done;
+  rfsim->Transmit({.channel = kFirstChannel, .psdu = psdu}, 0,
+                  [&done](uint32_t /*acks*/) { done.push_back(kFirstChannel); });
+  rfsim->Transmit({.channel = kSecondChannel, .psdu = psdu}, 0,
+                  [&done](uint32_t /*acks*/) { done.push_back(kSecondChannel); });
+  RunLoopUntilIdle();
+  ASSERT_EQ(transmissions().size(), 1u) << "the second frame must wait for the first";
+  EXPECT_EQ(transmissions()[0].frame.channel(), kFirstChannel);
+  EXPECT_TRUE(done.empty()) << "`done` must wait for the medium's reply";
+
+  ASSERT_TRUE(medium().ReleaseTransmit());
+  RunLoopUntilIdle();
+  ASSERT_EQ(transmissions().size(), 2u);
+  EXPECT_EQ(done, std::vector<uint8_t>{kFirstChannel});
+  EXPECT_EQ(transmissions()[1].frame.channel(), kSecondChannel);
+
+  ASSERT_TRUE(medium().ReleaseTransmit());
+  RunLoopUntilIdle();
+  EXPECT_EQ(done, (std::vector<uint8_t>{kFirstChannel, kSecondChannel}));
 }
 
 }  // namespace
