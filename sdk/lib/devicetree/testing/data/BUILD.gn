@@ -96,6 +96,7 @@ if (is_host) {
     "synthetic/reserved_memory.dts",
     "synthetic/simple_with_properties.dts",
     "synthetic/simple_with_status.dts",
+    "synthetic/smmu_bad_handoff.dts",
     "synthetic/smmu_bad_irq.dts",
     "synthetic/smmu_bad_reg.dts",
     "synthetic/smmu_defaults.dts",
@@ -368,6 +369,10 @@ dtb("simple_with_status") {
   sources = [ "synthetic/simple_with_status.dts" ]
 }
 
+dtb("smmu_bad_handoff") {
+  sources = [ "synthetic/smmu_bad_handoff.dts" ]
+}
+
 dtb("smmu_bad_irq") {
   sources = [ "synthetic/smmu_bad_irq.dts" ]
 }
@@ -461,6 +466,7 @@ if (is_fuchsia) {
       "$target_out_dir/serial_number_bootargs.dtb",
       "$target_out_dir/simple_with_properties.dtb",
       "$target_out_dir/simple_with_status.dtb",
+      "$target_out_dir/smmu_bad_handoff.dtb",
       "$target_out_dir/smmu_bad_irq.dtb",
       "$target_out_dir/smmu_bad_reg.dtb",
       "$target_out_dir/smmu_defaults.dtb",
@@ -538,6 +544,7 @@ if (is_fuchsia) {
       ":serial_number_bootargs",
       ":simple_with_properties",
       ":simple_with_status",
+      ":smmu_bad_handoff",
       ":smmu_bad_irq",
       ":smmu_bad_reg",
       ":smmu_defaults",

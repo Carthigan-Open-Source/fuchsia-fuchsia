@@ -285,6 +285,11 @@ dtb(
 )
 
 dtb(
+    name = "smmu_bad_handoff",
+    srcs = ["synthetic/smmu_bad_handoff.dts"],
+)
+
+dtb(
     name = "smmu_bad_irq",
     srcs = ["synthetic/smmu_bad_irq.dts"],
 )
@@ -398,6 +403,7 @@ host_test_data_files(
         ":serial_number_bootargs",
         ":simple_with_properties",
         ":simple_with_status",
+        ":smmu_bad_handoff",
         ":smmu_bad_irq",
         ":smmu_bad_reg",
         ":smmu_defaults",
@@ -477,6 +483,7 @@ resource(
         ":serial_number_bootargs",
         ":simple_with_properties",
         ":simple_with_status",
+        ":smmu_bad_handoff",
         ":smmu_bad_irq",
         ":smmu_bad_reg",
         ":smmu_defaults",
