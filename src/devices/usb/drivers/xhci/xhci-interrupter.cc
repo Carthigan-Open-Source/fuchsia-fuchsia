@@ -143,27 +143,32 @@ zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset, fdf::MmioVie
   return ZX_OK;
 }
 
+zx_status_t Interrupter::PostDelayedTask(zx::time deadline, fit::closure task) {
+  fbl::AutoLock _(&dispatcher_lock_);
+  if (auto* running = std::get_if<RunningState>(&dispatcher_state_); active_ && running) {
+    const zx_status_t status = async::PostTaskForTime(
+        running->dispatcher.async_dispatcher(),
+        [this, task = std::move(task)] mutable {
+          if (!active_) {
+            return;
+          }
+          task();
+        },
+        deadline);
+    return status == ZX_ERR_BAD_STATE ? ZX_ERR_IO_NOT_PRESENT : status;
+  }
+  return ZX_ERR_IO_NOT_PRESENT;
+}
+
 fpromise::promise<void, zx_status_t> Interrupter::Timeout(zx::time deadline) {
   fpromise::bridge<void, zx_status_t> bridge;
-  zx_status_t status = ZX_ERR_IO_NOT_PRESENT;
-  {
-    fbl::AutoLock _(&dispatcher_lock_);
-    if (auto* running = std::get_if<RunningState>(&dispatcher_state_); active_ && running) {
-      status = async::PostTaskForTime(
-          running->dispatcher.async_dispatcher(),
-          [completer = std::move(bridge.completer), this] mutable {
-            if (!active_) {
-              return;
-            }
-            completer.complete_ok();
-            hci_->RunUntilIdle(interrupter_);
-          },
-          deadline);
-    }
-  }
+  const zx_status_t status =
+      PostDelayedTask(deadline, [completer = std::move(bridge.completer), this] mutable {
+        completer.complete_ok();
+        hci_->RunUntilIdle(interrupter_);
+      });
   if (status != ZX_OK) {
-    return fpromise::make_error_promise<zx_status_t>(
-        status == ZX_ERR_BAD_STATE ? ZX_ERR_IO_NOT_PRESENT : status);
+    return fpromise::make_error_promise<zx_status_t>(status);
   }
   // Resolve with ZX_ERR_IO_NOT_PRESENT if Stop() cancels the pending task and abandons
   // bridge.completer (otherwise .promise() would abandon downstream continuations without

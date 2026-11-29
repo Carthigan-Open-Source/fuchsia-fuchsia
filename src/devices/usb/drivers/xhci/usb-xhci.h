@@ -332,12 +332,16 @@ class UsbXhci : public fdf::DriverBase2,
     return std::move(device_state_);
   }
 
+  fbl::Mutex& port_state_mutex() const __TA_RETURN_CAPABILITY(port_state_mutex_) {
+    return port_state_mutex_;
+  }
+
   // Returns the state of a 1-based port index.
-  PortState& GetPortState(size_t port_id) {
+  PortState& GetPortState(size_t port_id) __TA_REQUIRES(port_state_mutex_) {
     ZX_ASSERT(port_id >= 1 && port_id <= port_state_.size());
     return port_state_[port_id - 1];
   }
-  const PortState& GetPortState(size_t port_id) const {
+  const PortState& GetPortState(size_t port_id) const __TA_REQUIRES(port_state_mutex_) {
     ZX_ASSERT(port_id >= 1 && port_id <= port_state_.size());
     return port_state_[port_id - 1];
   }
@@ -436,6 +440,11 @@ class UsbXhci : public fdf::DriverBase2,
 
   // Creates a promise that resolves after a timeout
   fpromise::promise<void, zx_status_t> Timeout(uint16_t target_interrupter, zx::time deadline);
+
+  // Posts a delayed callback directly onto |target_interrupter|'s dispatcher so it executes
+  // serialized with IRQ and ring-0 bringup work rather than via executor_.run_until_idle().
+  [[nodiscard]] zx_status_t PostDelayedTask(uint16_t target_interrupter, zx::time deadline,
+                                            fit::closure task);
 
   // Provides a barrier for promises.
   // After this method is invoked, all pending promises on all interrupters will be flushed.
@@ -657,8 +666,12 @@ class UsbXhci : public fdf::DriverBase2,
   // Status information on connected devices
   fbl::Array<fbl::RefPtr<DeviceState>> device_state_ __TA_GUARDED(device_state_lock_);
 
+  // Leaf lock guarding port_state_. Never hold across transaction_lock_, callbacks, completer
+  // invocations, MMIO writes, or executor_/dispatcher waits.
+  mutable fbl::Mutex port_state_mutex_;
+
   // Status information for each port in the system
-  fbl::Array<PortState> port_state_;
+  fbl::Array<PortState> port_state_ __TA_GUARDED(port_state_mutex_);
 
   // HCSPARAMS1 register (see xHCI section 5.3.3)
   HCSPARAMS1 params_;

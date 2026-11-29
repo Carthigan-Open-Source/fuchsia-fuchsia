@@ -126,6 +126,7 @@ class EventRing {
   fpromise::promise<void, zx_status_t> HandlePortStatusChangeEvent(uint8_t port_id);
   fpromise::promise<void, zx_status_t> WaitForPortStatusChange(uint8_t port_id);
   void SchedulePortStatusChangePoll(uint8_t port_id, uint64_t wait_generation, uint32_t attempt);
+  void ScheduleInitialConnectPoll(uint32_t attempt);
 
   fpromise::promise<void, zx_status_t> LinkUp(uint8_t port_id);
   void CallPortStatusChanged(fbl::RefPtr<PortStatusChangeState> state);
@@ -159,9 +160,8 @@ class EventRing {
   zx_status_t HandleCommandCompletionInterrupt();
   void HandleTransferInterrupt();
 
-  // USB 3.0 device attach
-  void Usb3DeviceAttach(uint16_t port_id);
-  // USB 2.0 device attach
+  // Initiates a USB 2.0 port reset on |port_id|. Caller must mark port state connected/USB 2.0
+  // first.
   void Usb2DeviceAttach(uint16_t port_id);
   zx_status_t AddSegmentIfNone() __TA_REQUIRES(segment_mutex_);
   zx_status_t AddSegment(bool initialization = false) __TA_REQUIRES(segment_mutex_);
@@ -179,10 +179,14 @@ class EventRing {
   fbl::DoublyLinkedList<std::unique_ptr<SegmentBuf>>::iterator buffers_it_
       __TA_GUARDED(segment_mutex_);
 
+  // Leaf lock: never acquire other locks (including port_state_mutex_), invoke completers, or
+  // call ScheduleTask() / CallPortStatusChanged() while held.
+  fbl::Mutex enumeration_mutex_;
   // List of pending enumeration tasks
-  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> enumeration_queue_;
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> enumeration_queue_
+      __TA_GUARDED(enumeration_mutex_);
   // Whether or not we're currently enumerating a device
-  bool enumerating_ = false;
+  bool enumerating_ __TA_GUARDED(enumeration_mutex_) = false;
 
   // Virtual address of the event ring dequeue pointer
   TRB* erdp_virt_ = nullptr;

@@ -126,6 +126,14 @@ fpromise::promise<void, zx_status_t> UsbXhci::Timeout(uint16_t target_interrupte
   return interrupter(target_interrupter).Timeout(deadline);
 }
 
+zx_status_t UsbXhci::PostDelayedTask(uint16_t target_interrupter, zx::time deadline,
+                                     fit::closure task) {
+  if (target_interrupter >= interrupters_.size()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  return interrupter(target_interrupter).PostDelayedTask(deadline, std::move(task));
+}
+
 fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(uint32_t slot_id) {
   auto state = slot_id > 0 ? GetDeviceState(slot_id - 1) : nullptr;
   if (!state) {
@@ -345,9 +353,12 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     }
   });
 
-  if (!connected_to_hub && port > 0 && port <= port_state_.size() &&
-      GetPortState(port).slot_id == slot) {
-    GetPortState(port).slot_id = 0;
+  {
+    fbl::AutoLock l(&port_state_mutex_);
+    if (!connected_to_hub && port > 0 && port <= port_state_.size() &&
+        GetPortState(port).slot_id == slot) {
+      GetPortState(port).slot_id = 0;
+    }
   }
   if (!running_) {
     if (dcbaa_) {
@@ -581,7 +592,10 @@ zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t spee
     const std::optional<HubInfo>& hub = state->GetHubLocked();
     if (!hub.has_value() || !hub->hub_state) {
       is_root_hub = true;
-      is_usb_3 = GetPortState(port).is_USB3;
+      {
+        fbl::AutoLock l(&port_state_mutex_);
+        is_usb_3 = GetPortState(port).is_USB3;
+      }
       hub_id = static_cast<uint32_t>(is_usb_3 ? UsbHciGetMaxDeviceCount() - 1
                                               : UsbHciGetMaxDeviceCount() - 2);
     } else {
@@ -947,14 +961,14 @@ void UsbXhci::HaltController(std::string_view phase) {
   if (!mmio_.has_value()) {
     return;
   }
+  auto usbcmd = USBCMD::Get(cap_length_).ReadFrom(&mmio_.value());
+  if (usbcmd.reg_value() == UINT32_MAX) {
+    fdf::warn("USBCMD read 0xFFFFFFFF during {}; skipping controller halt", phase);
+    return;
+  }
   // Clear USBCMD.ENABLE (RS), USBCMD.INTE, and USBCMD.HSEE and mask IMAN(i).IE across all
   // interrupters before tearing down interrupters so no further hardware interrupts fire.
-  USBCMD::Get(cap_length_)
-      .ReadFrom(&mmio_.value())
-      .set_ENABLE(0)
-      .set_INTE(0)
-      .set_HSEE(0)
-      .WriteTo(&mmio_.value());
+  usbcmd.set_ENABLE(0).set_INTE(0).set_HSEE(0).WriteTo(&mmio_.value());
   for (size_t i = 0; i < interrupters_.size(); i++) {
     IMAN::Get(runtime_offset_, static_cast<uint16_t>(i))
         .ReadFrom(&mmio_.value())
@@ -1941,7 +1955,12 @@ void UsbXhci::Shutdown(zx_status_t status) {
   if (status != ZX_OK) {
     // If we're shutting down due to an error (not just regular unbind)
     // ensure that we remove the device.
-    fdf::error("Internal xhci error, shutting down with error: {}", zx_status_get_string(status));
+    if (status == ZX_ERR_IO_NOT_PRESENT) {
+      fdf::warn("xHCI surprise-removed or unplugged, shutting down: {}",
+                zx_status_get_string(status));
+    } else {
+      fdf::error("Internal xhci error, shutting down with error: {}", zx_status_get_string(status));
+    }
     if (controller_.is_valid()) {
       auto result = controller_->Remove();
       if (!result.ok()) {
@@ -2315,10 +2334,13 @@ zx_status_t UsbXhci::HciFinalize() {
     return ZX_ERR_NO_MEMORY;
   }
   InitDeviceState(std::move(device_states));
-  port_state_ = fbl::MakeArray<PortState>(&ac, hcsparams1.MaxPorts());
-  if (!ac.check()) {
-    fdf::error("fbl::MakeArray<PortState> allocation fails");
-    return ZX_ERR_NO_MEMORY;
+  {
+    fbl::AutoLock l(&port_state_mutex_);
+    port_state_ = fbl::MakeArray<PortState>(&ac, hcsparams1.MaxPorts());
+    if (!ac.check()) {
+      fdf::error("fbl::MakeArray<PortState> allocation fails");
+      return ZX_ERR_NO_MEMORY;
+    }
   }
   DataMemoryBarrier();
   ZX_ASSERT(mmio_.has_value());

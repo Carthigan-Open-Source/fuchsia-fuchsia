@@ -16,6 +16,7 @@
 
 #include <array>
 #include <atomic>
+#include <queue>
 #include <thread>
 #include <vector>
 
@@ -295,6 +296,12 @@ class EventRingHarness : public ::testing::Test {
       if (sc.CEC()) {
         port_sc_.set_CEC(false);
       }
+      if (sc.WRC()) {
+        port_sc_.set_WRC(false);
+      }
+      if (sc.OCC()) {
+        port_sc_.set_OCC(false);
+      }
       if (port_sc_write_hook_) {
         (*port_sc_write_hook_)(sc);
       }
@@ -331,7 +338,88 @@ class EventRingHarness : public ::testing::Test {
 
   void Interrupt() { ring_->HandleIRQ(); }
 
-  zx_status_t Ring0Bringup() { return ring_->Ring0Bringup(); }
+  zx_status_t Ring0Bringup() {
+    zx_status_t status = ring_->Ring0Bringup();
+    if (!defer_delayed_tasks_) {
+      FlushDelayedTasks();
+    }
+    return status;
+  }
+
+  void set_defer_delayed_tasks(bool defer) { defer_delayed_tasks_ = defer; }
+
+  zx_status_t EnqueueDelayedTask(uint16_t target_interrupter, zx::time deadline,
+                                 fit::closure task) {
+    last_delayed_task_interrupter_ = target_interrupter;
+    last_delayed_task_deadline_ = deadline;
+    delayed_task_count_++;
+    delayed_tasks_.push(std::move(task));
+    return ZX_OK;
+  }
+
+  bool RunNextDelayedTask() {
+    if (delayed_tasks_.empty()) {
+      return false;
+    }
+    fit::closure task = std::move(delayed_tasks_.front());
+    delayed_tasks_.pop();
+    task();
+    return true;
+  }
+
+  void FlushDelayedTasks() {
+    while (RunNextDelayedTask()) {
+    }
+  }
+
+  size_t delayed_task_count() const { return delayed_task_count_; }
+  size_t pending_delayed_task_count() const { return delayed_tasks_.size(); }
+  uint16_t last_delayed_task_interrupter() const { return last_delayed_task_interrupter_; }
+  zx::time last_delayed_task_deadline() const { return last_delayed_task_deadline_; }
+
+  void BindPortScReg(uint16_t port_id, PORTSC* state, size_t* reads, size_t* writes,
+                     fit::closure on_read = nullptr) {
+    ZX_ASSERT(region_.has_value());
+    fake_mmio::FakeMmioRegRegion& region = *region_;
+    region[PORTSC::Get(0, port_id).addr()].SetReadCallback(
+        [state, reads, on_read = std::move(on_read)] mutable {
+          if (reads) {
+            (*reads)++;
+          }
+          if (on_read) {
+            on_read();
+          }
+          return state->reg_value();
+        });
+    region[PORTSC::Get(0, port_id).addr()].SetWriteCallback([state, writes](uint64_t value) {
+      if (writes) {
+        (*writes)++;
+      }
+      PORTSC sc;
+      sc.set_reg_value(static_cast<uint32_t>(value));
+      if (sc.PR()) {
+        state->set_PR(true);
+      }
+      if (sc.CSC()) {
+        state->set_CSC(false);
+      }
+      if (sc.PRC()) {
+        state->set_PRC(false);
+      }
+      if (sc.PLC()) {
+        state->set_PLC(false);
+      }
+      if (sc.CEC()) {
+        state->set_CEC(false);
+      }
+      if (sc.WRC()) {
+        state->set_WRC(false);
+      }
+      if (sc.OCC()) {
+        state->set_OCC(false);
+      }
+    });
+  }
 
   void AddTRB(const TRB& trb) {
     auto ptr = ddk_fake::PhysToVirt<TRB*>(erdp_reg_state_.value);
@@ -754,6 +842,8 @@ class EventRingHarness : public ::testing::Test {
             });
   }
 
+  virtual uint8_t MaxPorts() const { return 32; }
+
  protected:
   virtual bool enable_suspend() const { return false; }
 
@@ -791,6 +881,11 @@ class EventRingHarness : public ::testing::Test {
   bool controller_enabled_ = true;
   bool controller_halted_ = false;
   bool shutdown_called_ = false;
+  bool defer_delayed_tasks_ = false;
+  size_t delayed_task_count_ = 0;
+  uint16_t last_delayed_task_interrupter_ = UINT16_MAX;
+  zx::time last_delayed_task_deadline_ = zx::time::infinite_past();
+  std::queue<fit::closure> delayed_tasks_;
 };
 
 // UsbXhci Methods
@@ -817,11 +912,15 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
     }
   }
   InitDeviceState(std::move(device_states));
-  port_state_ = fbl::MakeArray<PortState>(&ac, 32);
-  if (!ac.check()) {
-    return zx::error(ZX_ERR_NO_MEMORY);
+  const uint8_t max_ports = GetTestHarness<EventRingHarness>()->MaxPorts();
+  {
+    fbl::AutoLock l(&port_state_mutex_);
+    port_state_ = fbl::MakeArray<PortState>(&ac, max_ports);
+    if (!ac.check()) {
+      return zx::error(ZX_ERR_NO_MEMORY);
+    }
   }
-  params_.set_MaxPorts(32);
+  params_.set_MaxPorts(max_ports);
   cap_length_ = 0;
   mmio_.emplace(GetTestHarness<EventRingHarness>()->CreateControllerMmio());
   zx_status_t status = GetTestHarness<EventRingHarness>()->InitRing(&interrupters_[0].ring());
@@ -854,6 +953,15 @@ zx_status_t UsbXhci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
 fpromise::promise<void, zx_status_t> UsbXhci::Timeout(uint16_t target_interrupter,
                                                       zx::time deadline) {
   return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+}
+
+zx_status_t UsbXhci::PostDelayedTask(uint16_t target_interrupter, zx::time deadline,
+                                     fit::closure task) {
+  if (target_interrupter >= interrupters_.size()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  return GetTestHarness<EventRingHarness>()->EnqueueDelayedTask(target_interrupter, deadline,
+                                                                std::move(task));
 }
 
 fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
@@ -1263,6 +1371,7 @@ TEST_F(EventRingHarness, ClearPendingPortStatusChangesAbortsWait) {
   ASSERT_TRUE(PortResetPending());
   ASSERT_FALSE(HasCommand());
   event_ring()->ClearPendingPortStatusChanges();
+  fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
   EXPECT_FALSE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
 }
 
@@ -1312,7 +1421,10 @@ TEST_F(EventRingHarness, Ring0BringupUsb2PortResetWithEarlyCscEvent) {
   EXPECT_FALSE(port_sc().CSC());
   EXPECT_EQ(port_sc_write_count(), 1UL);
   ASSERT_FALSE(HasCommand());
-  EXPECT_TRUE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    EXPECT_TRUE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  }
 
   // An already-queued CSC=1 PortStatusChangeEvent TRB arrives while the USB 2.0 port reset is
   // still in progress (PED=0, PR=1). Even if the controller transiently reports PLS=U0 while
@@ -1321,7 +1433,10 @@ TEST_F(EventRingHarness, Ring0BringupUsb2PortResetWithEarlyCscEvent) {
   InsertPortStatusChangeEvent();
   Interrupt();
   ASSERT_FALSE(HasCommand());
-  EXPECT_TRUE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    EXPECT_TRUE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  }
 
   // Complete the USB 2.0 port reset (PR=0, PED=1, PLS=U0, PRC=1).
   port_sc().set_PR(false).set_PED(true).set_PLS(PORTSC::U0).set_PRC(true);
@@ -1400,7 +1515,10 @@ TEST_F(EventRingHarness, Ring0BringupUsb2PortStatusChangePollIsBounded) {
   // Timeout() resolves immediately) while the wait stays armed for a Port Status Change Event TRB.
   ASSERT_TRUE(PortResetPending());
   ASSERT_FALSE(HasCommand());
-  EXPECT_TRUE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    EXPECT_TRUE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  }
   EXPECT_LT(port_sc_read_count(), 200UL);
 
   port_sc().set_PR(false).set_PED(true).set_PLS(PORTSC::U0).set_PRC(true);
@@ -1432,7 +1550,10 @@ TEST_F(EventRingHarness, Ring0BringupUsb2FailedPortResetDoesNotKeepWaiting) {
   EXPECT_FALSE(HasCommand());
   // No wait may stay armed for a reset that is no longer in progress, otherwise the enumeration
   // queue would be blocked for every port.
-  EXPECT_FALSE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    EXPECT_FALSE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  }
 
   // A later port status change on another port is still processed.
   second_port_sc().set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
@@ -2887,6 +3008,477 @@ TEST_F(EventRingHarness, IgnoresDrainedAndMismatchedCommandEventsWhenStopping) {
   EXPECT_OK(event_ring()->HandleIRQ());
   EXPECT_FALSE(shutdown_called());
   EXPECT_EQ(out_code, 0u);
+}
+
+TEST_F(EventRingHarness, Ring0BringupPollsUnconnectedPortForLateAttachWithoutEventTrb) {
+  const zx::time before = zx::clock::get_monotonic();
+  SetPortScReadHook([this] {
+    if (port_sc_read_count() == 5) {
+      port_sc().set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+    }
+  });
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  EXPECT_EQ(last_delayed_task_interrupter(), 0u);
+  EXPECT_GE(last_delayed_task_deadline(), before + zx::msec(100));
+  EXPECT_GE(port_sc_read_count(), 5UL);
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  EXPECT_EQ(cmd->port, kPortNo);
+  EXPECT_EQ(cmd->type, CommandType::EnumerateDevice);
+  EXPECT_FALSE(cmd->hub);
+}
+
+TEST_F(EventRingHarness, Ring0BringupPollsMultiPortUsb2AndUsb3LateAttachWithoutEventTrb) {
+  bool observed_usb2_reset_write = false;
+  SetPortScWriteHook([&](const PORTSC& sc) {
+    if (sc.PR()) {
+      observed_usb2_reset_write = true;
+    }
+  });
+  bool transition_reset_complete = false;
+  SetPortScReadHook([this, &transition_reset_complete] {
+    // Wait until SchedulePortStatusChangePoll executes at least one poll while PR=1 (read 5)
+    // before transitioning the USB 2.0 reset to completion (read 6).
+    if (!transition_reset_complete && port_sc_read_count() == 6) {
+      transition_reset_complete = true;
+      port_sc().set_PR(false).set_PRC(true).set_PED(true).set_PLS(PORTSC::U0).set_PortSpeed(3);
+    }
+  });
+
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // Attach both a USB 2.0 port (Polling/High-Speed, PED=false) and a USB 3.0 port (U0, PED=true)
+  // before the initial-connect poll fires, without inserting any Port Status Change Event TRBs.
+  port_sc().set_CCS(true).set_PED(false).set_PR(false).set_PLS(PORTSC::Polling).set_PortSpeed(3);
+  second_port_sc().set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+
+  // Poll 0 batches both ports (num_ports_to_schedule == 2): kPortNo starts Usb2DeviceAttach ->
+  // WaitForPortStatusChange -> SchedulePortStatusChangePoll -> 10ms Timeout -> LinkUp while
+  // kSecondPortNo remains queued in enumeration_queue_ until kPortNo completes.
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_TRUE(observed_usb2_reset_write);
+  EXPECT_TRUE(transition_reset_complete);
+  EXPECT_GE(port_sc_read_count(), 7u);
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    const PortState& usb2_state = driver_test().driver()->GetPortState(kPortNo);
+    EXPECT_TRUE(usb2_state.is_connected);
+    EXPECT_FALSE(usb2_state.is_USB3);
+    EXPECT_TRUE(usb2_state.link_active);
+  }
+  ASSERT_TRUE(HasCommand());
+  auto usb2_cmd = GetCommand();
+  EXPECT_EQ(usb2_cmd->port, kPortNo);
+  EXPECT_EQ(usb2_cmd->type, CommandType::EnumerateDevice);
+  EXPECT_FALSE(usb2_cmd->hub);
+  EXPECT_FALSE(HasCommand());
+
+  // Completing kPortNo enumeration drains kSecondPortNo from enumeration_queue_ and enumerates it.
+  usb2_cmd->completer.complete_ok(nullptr);
+  event_ring()->RunUntilIdle();
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    const PortState& usb3_state = driver_test().driver()->GetPortState(kSecondPortNo);
+    EXPECT_TRUE(usb3_state.is_connected);
+    EXPECT_TRUE(usb3_state.is_USB3);
+    EXPECT_TRUE(usb3_state.link_active);
+  }
+  ASSERT_TRUE(HasCommand());
+  auto usb3_cmd = GetCommand();
+  EXPECT_EQ(usb3_cmd->port, kSecondPortNo);
+  EXPECT_EQ(usb3_cmd->type, CommandType::EnumerateDevice);
+  EXPECT_FALSE(usb3_cmd->hub);
+  usb3_cmd->completer.complete_ok(nullptr);
+  event_ring()->RunUntilIdle();
+}
+
+TEST_F(EventRingHarness, Ring0BringupContinuesPollingAfterUnconnectedChangeBitGlitch) {
+  bool observed_csc_cleared = false;
+  bool observed_plc_cleared = false;
+  bool observed_cec_cleared = false;
+  bool observed_prc_cleared = false;
+  bool observed_wrc_cleared = false;
+  bool observed_occ_cleared = false;
+  SetPortScReadHook([&] {
+    if (port_sc_read_count() == 2) {
+      port_sc().set_CSC(true).set_CCS(false);
+    } else if (port_sc_read_count() == 4) {
+      observed_csc_cleared = !port_sc().CSC() && port_sc_write_count() == 1u;
+      port_sc().set_PLC(true).set_CCS(false);
+    } else if (port_sc_read_count() == 6) {
+      observed_plc_cleared = !port_sc().PLC() && port_sc_write_count() == 2u;
+      port_sc().set_CEC(true).set_CCS(false);
+    } else if (port_sc_read_count() == 8) {
+      observed_cec_cleared = !port_sc().CEC() && port_sc_write_count() == 3u;
+      port_sc().set_PRC(true).set_CCS(false);
+    } else if (port_sc_read_count() == 10) {
+      observed_prc_cleared = !port_sc().PRC() && port_sc_write_count() == 4u;
+      port_sc().set_WRC(true).set_CCS(false);
+    } else if (port_sc_read_count() == 12) {
+      observed_wrc_cleared = !port_sc().WRC() && port_sc_write_count() == 5u;
+      port_sc().set_OCC(true).set_CCS(false);
+    } else if (port_sc_read_count() == 14) {
+      observed_occ_cleared = !port_sc().OCC() && port_sc_write_count() == 6u;
+      port_sc().set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+    }
+  });
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  EXPECT_TRUE(observed_csc_cleared);
+  EXPECT_TRUE(observed_plc_cleared);
+  EXPECT_TRUE(observed_cec_cleared);
+  EXPECT_TRUE(observed_prc_cleared);
+  EXPECT_TRUE(observed_wrc_cleared);
+  EXPECT_TRUE(observed_occ_cleared);
+  EXPECT_GE(port_sc_read_count(), 14UL);
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  EXPECT_EQ(cmd->port, kPortNo);
+  EXPECT_EQ(cmd->type, CommandType::EnumerateDevice);
+  EXPECT_FALSE(cmd->hub);
+}
+
+TEST_F(EventRingHarness, Ring0BringupInitialConnectPollIsBoundedWhenEmpty) {
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  EXPECT_EQ(port_sc_read_count(), 51UL);
+  EXPECT_EQ(delayed_task_count(), 50u);
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, Ring0BringupInitialConnectPollDefersDuringEnumerationAndStopsWhenHalted) {
+  constexpr uint16_t kThirdPortNo = 7;
+  PORTSC port7_sc;
+  size_t port7_reads = 0;
+  BindPortScReg(kThirdPortNo, &port7_sc, &port7_reads, nullptr);
+
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // Trigger an active kPortNo enumeration paused in WaitForPortStatusChange().
+  ConnectDevice();
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  ASSERT_FALSE(HasCommand());
+
+  // kSecondPortNo attaches without an event TRB while kPortNo enumeration is active.
+  second_port_sc().set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+  const size_t reads_before_deferred_poll = port_sc_read_count();
+  const size_t port7_reads_before_deferred_poll = port7_reads;
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port_sc_read_count(), reads_before_deferred_poll);
+  EXPECT_EQ(port7_reads, port7_reads_before_deferred_poll);
+  EXPECT_FALSE(HasCommand());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // Complete kPortNo's reset and enumeration so enumerating_ returns to false.
+  port_sc().set_PR(false).set_PRC(true).set_PED(true).set_PLS(PORTSC::U0).set_PortSpeed(4);
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  ASSERT_TRUE(HasCommand());
+  auto first_cmd = GetCommand();
+  EXPECT_EQ(first_cmd->port, kPortNo);
+  first_cmd->completer.complete_ok(nullptr);
+  event_ring()->RunUntilIdle();
+
+  // Now the next deferred poll scans kSecondPortNo and enumerates it.
+  ASSERT_TRUE(RunNextDelayedTask());
+  ASSERT_TRUE(HasCommand());
+  auto second_cmd = GetCommand();
+  EXPECT_EQ(second_cmd->port, kSecondPortNo);
+  second_cmd->completer.complete_ok(nullptr);
+  event_ring()->RunUntilIdle();
+
+  // Connected ports (kPortNo) are skipped on subsequent polls while unconnected kThirdPortNo polls.
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+  const size_t connected_port_reads_before = port_sc_read_count();
+  const size_t port7_reads_before = port7_reads;
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port_sc_read_count(), connected_port_reads_before);
+  EXPECT_EQ(port7_reads, port7_reads_before + 1u);
+  EXPECT_FALSE(HasCommand());
+
+  // Once the controller stops running, a queued poll callback neither reads PORTSC nor reschedules.
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+  port7_sc.set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+  const size_t port7_reads_before_stop = port7_reads;
+  driver_test().driver()->Shutdown(ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port7_reads, port7_reads_before_stop);
+  EXPECT_FALSE(HasCommand());
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
+}
+
+TEST_F(EventRingHarness, HandlesSurpriseRemovalInInitialConnectPoll) {
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // kPortNo looks ready while later kSecondPortNo reads 0xFFFFFFFF:
+  // ScheduleInitialConnectPoll must abort before scheduling kPortNo onto executor_, so even
+  // ClearPendingPortStatusChanges() during teardown executes zero PORTSC writes or commands.
+  port_sc().set_CCS(true).set_CSC(true);
+  second_port_sc().set_reg_value(UINT32_MAX);
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_TRUE(shutdown_called());
+  EXPECT_FALSE(driver_test().driver()->Running());
+  EXPECT_EQ(port_sc_write_count(), 0u);
+  EXPECT_FALSE(HasCommand());
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
+  event_ring()->ClearPendingPortStatusChanges();
+  EXPECT_EQ(port_sc_write_count(), 0u);
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, StopsPollWithoutReschedulingWhenPortErrorShutsDownController) {
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // kPortNo reports CCS=0 and PEC=1 -> ScheduleInitialConnectPoll must still dispatch PEC, and
+  // HandlePortStatusChangeEvent returns ZX_ERR_BAD_STATE, shutting down the controller while other
+  // ports remain CCS=0; the trailing ScheduleInitialConnectPoll(attempt + 1) must observe
+  // !Running() and not enqueue a task.
+  port_sc().set_PEC(true);
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_TRUE(shutdown_called());
+  EXPECT_FALSE(driver_test().driver()->Running());
+  EXPECT_TRUE(port_sc().PEC());
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
+}
+
+TEST_F(EventRingHarness, Ring0BringupInitialConnectPollBusyRescheduleIsBounded) {
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // Hold enumerating_ == true via an in-progress port reset wait and pump all 50 delayed tasks.
+  ConnectDevice();
+  InsertPortStatusChangeEvent();
+  Interrupt();
+
+  for (size_t i = 0; i < 50; i++) {
+    ASSERT_TRUE(RunNextDelayedTask());
+  }
+  EXPECT_EQ(delayed_task_count(), 50u);
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
+}
+
+TEST_F(EventRingHarness, InitialConnectPollSkipsConnectedPortEvenWhenLinkInactive) {
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // USB 2.0 connect followed by a failed reset (PR=0, PED=0, CCS=1) leaves is_connected == true,
+  // link_active == false, and wait_for_port_status_change_ == nullptr.
+  port_sc().set_CCS(true).set_CSC(true).set_PortSpeed(3);
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  port_sc().set_PR(false).set_PED(false).set_CCS(true).set_PLS(PORTSC::Disabled);
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    ASSERT_TRUE(driver_test().driver()->GetPortState(kPortNo).is_connected);
+    ASSERT_FALSE(driver_test().driver()->GetPortState(kPortNo).link_active);
+    ASSERT_FALSE(driver_test().driver()->GetPortState(kPortNo).wait_for_port_status_change_);
+  }
+
+  const size_t reads_before = port_sc_read_count();
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port_sc_read_count(), reads_before);
+}
+
+TEST_F(EventRingHarness, InterrupterStopCancelsPendingPostDelayedTask) {
+  Interrupter& interrupter = driver_test().driver()->interrupter(1);
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                             DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
+  libsync::Completion fired_done;
+  libsync::Completion restarted_done;
+  std::atomic<bool> invoked = false;
+  auto stop_interrupter = fit::defer([&interrupter] { interrupter.Stop(); });
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+
+  EXPECT_OK(interrupter.PostDelayedTask(zx::time::infinite_past(),
+                                        [&fired_done] { fired_done.Signal(); }));
+  ASSERT_OK(fired_done.Wait(zx::sec(10)));
+
+  auto sentinel = std::make_shared<int>(0);
+  std::weak_ptr<void> weak_sentinel = sentinel;
+  EXPECT_OK(interrupter.PostDelayedTask(
+      zx::time::infinite(), [&invoked, sentinel = std::move(sentinel)] { invoked.store(true); }));
+  EXPECT_FALSE(weak_sentinel.expired());
+  interrupter.Stop();
+  EXPECT_TRUE(weak_sentinel.expired());
+  EXPECT_FALSE(invoked.load());
+  EXPECT_EQ(interrupter.PostDelayedTask(zx::time::infinite(), [&invoked] { invoked.store(true); }),
+            ZX_ERR_IO_NOT_PRESENT);
+
+  // Stopping cancels queued tasks cleanly without preventing a subsequent
+  // Start()/PostDelayedTask().
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+  ASSERT_OK(interrupter.PostDelayedTask(zx::time::infinite_past(),
+                                        [&restarted_done] { restarted_done.Signal(); }));
+  ASSERT_OK(restarted_done.Wait(zx::sec(10)));
+}
+
+class SinglePortEventRingHarness : public EventRingHarness {
+ public:
+  uint8_t MaxPorts() const override { return 1; }
+};
+
+TEST_F(SinglePortEventRingHarness, InitialConnectPollNotScheduledWhenAllPortsConnectedAtBringup) {
+  PORTSC port1_sc;
+  port1_sc.set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+  size_t port1_reads = 0;
+  BindPortScReg(1, &port1_sc, &port1_reads, nullptr);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  EXPECT_EQ(delayed_task_count(), 0u);
+  EXPECT_EQ(port1_reads, 1u);
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  EXPECT_EQ(cmd->port, 1u);
+}
+
+TEST_F(SinglePortEventRingHarness, InitialConnectPollStopsEarlyWhenAllPortsConnect) {
+  PORTSC port1_sc;
+  size_t port1_reads = 0;
+  BindPortScReg(1, &port1_sc, &port1_reads, nullptr, [&] {
+    if (port1_reads == 2) {
+      port1_sc.set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+    }
+  });
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  // Read 1: Ring0Bringup initial scan; Read 2: Poll 0 detects CCS=1; Read 3:
+  // HandlePortStatusChangeEvent.
+  EXPECT_EQ(port1_reads, 3u);
+  EXPECT_EQ(delayed_task_count(), 1u);
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  EXPECT_EQ(cmd->port, 1u);
+}
+
+TEST_F(SinglePortEventRingHarness, InitialConnectPollContinuesIfPortBouncesUnconnected) {
+  PORTSC port1_sc;
+  size_t port1_reads = 0;
+  BindPortScReg(1, &port1_sc, &port1_reads, nullptr, [&] {
+    if (port1_reads == 2 || port1_reads == 5) {
+      // Read 2: transient CCS=1 seen by ScheduleInitialConnectPoll(); read 5: stable attach.
+      port1_sc.set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+    } else if (port1_reads == 3 || port1_reads == 4) {
+      // Read 3 (HandlePortStatusChangeEvent) sees bounce back to disconnected; read 4 (next poll)
+      // still disconnected.
+      port1_sc.set_CCS(false).set_PED(false);
+    }
+  });
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  EXPECT_EQ(port1_reads, 1u);
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port1_reads, 3u);
+  EXPECT_FALSE(HasCommand());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port1_reads, 4u);
+  EXPECT_FALSE(HasCommand());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port1_reads, 6u);
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  EXPECT_EQ(cmd->port, 1u);
+}
+
+class MaxPortsEventRingHarness : public EventRingHarness {
+ public:
+  uint8_t MaxPorts() const override { return 255; }
+};
+
+TEST_F(MaxPortsEventRingHarness, HandlesMaxPorts255BringupPollAndClearPendingChanges) {
+  PORTSC port255_sc;
+  size_t port255_reads = 0;
+  BindPortScReg(255, &port255_sc, &port255_reads, nullptr, [&] {
+    if (port255_reads == 3) {
+      port255_sc.set_CCS(true).set_PED(true).set_PR(false).set_PLS(PORTSC::U0).set_PortSpeed(4);
+    }
+  });
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  // Read 1 verifies Ring0Bringup's 1..MaxPorts initial scan visits port 255 without wrapping
+  // uint8_t.
+  EXPECT_EQ(port255_reads, 1u);
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port255_reads, 2u);
+  ASSERT_FALSE(HasCommand());
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port255_reads, 4u);
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  EXPECT_EQ(cmd->port, 255u);
+  EXPECT_EQ(cmd->type, CommandType::EnumerateDevice);
+
+  // Also verify ClearPendingPortStatusChanges() iterates 1..255 cleanly without uint8_t wraparound.
+  bool aborted_port255 = false;
+  fpromise::bridge<TRB*, zx_status_t> wait_bridge;
+  event_ring()->ScheduleTask(wait_bridge.consumer.promise().discard_value().or_else(
+      [&aborted_port255](const zx_status_t& status) -> fpromise::result<void, zx_status_t> {
+        aborted_port255 = (status == ZX_ERR_IO_NOT_PRESENT);
+        return fpromise::ok();
+      }));
+  auto wait_ctx = driver_test().driver()->GetCommandRing()->AllocateContext();
+  ASSERT_NE(wait_ctx, nullptr);
+  wait_ctx->completer = std::move(wait_bridge.completer);
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    driver_test().driver()->GetPortState(255).wait_for_port_status_change_ = std::move(wait_ctx);
+  }
+  event_ring()->ClearPendingPortStatusChanges();
+  EXPECT_TRUE(aborted_port255);
+}
+
+TEST_F(SinglePortEventRingHarness, InitialConnectPollReturnsEarlyWhenNoPollablePortsRemain) {
+  PORTSC port1_sc;
+  size_t port1_reads = 0;
+  BindPortScReg(1, &port1_sc, &port1_reads, nullptr);
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  EXPECT_EQ(port1_reads, 1u);
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  // Port 1 connects via interrupt before the queued poll callback executes, leaving zero
+  // pollable ports when the callback wakes.
+  port1_sc.set_CCS(true).set_CSC(true).set_PED(true).set_PLS(PORTSC::U0).set_PortSpeed(4);
+  InsertPortStatusChangeEvent(1);
+  Interrupt();
+  const size_t reads_before_poll = port1_reads;
+
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(port1_reads, reads_before_poll);
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
 }
 
 }  // namespace

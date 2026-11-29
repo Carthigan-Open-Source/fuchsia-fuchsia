@@ -175,6 +175,7 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
                                              uint16_t interrupter_target, CommandRing* command_ring,
                                              fdf::MmioBuffer* mmio, bool bsr) {
   if (!hub_info.has_value()) {
+    fbl::AutoLock l(&hci->port_state_mutex());
     hci->GetPortState(port).slot_id = slot;
   }
   interrupter_target_ = interrupter_target;

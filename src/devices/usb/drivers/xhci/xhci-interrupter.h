@@ -9,6 +9,7 @@
 #include <lib/async/cpp/task.h>
 #include <lib/driver/power/cpp/wake-lease.h>
 #include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/interrupt.h>
 
@@ -115,6 +116,11 @@ class Interrupter {
   zx::interrupt& GetIrq() { return irq_; }
 
   fpromise::promise<void, zx_status_t> Timeout(zx::time deadline);
+  // Posts |task| to run on this interrupter's dispatcher at monotonic |deadline| unless Stop()
+  // runs before execution, returning ZX_ERR_IO_NOT_PRESENT if stopped or shutting down. |task| and
+  // its destructor must not re-enter this Interrupter, as failed posts destroy |task| under
+  // |dispatcher_lock_|.
+  [[nodiscard]] zx_status_t PostDelayedTask(zx::time deadline, fit::closure task);
 
  private:
   friend class InterrupterTestPeer;

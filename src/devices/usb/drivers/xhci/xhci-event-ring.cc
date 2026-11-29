@@ -12,6 +12,8 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <array>
+#include <limits>
 #include <optional>
 
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
@@ -34,6 +36,15 @@ static constexpr size_t kTargetEventRingTRBs = 2048;
 // software should process as many Event TRBs as practical before writing ERDP to amortize MMIO
 // overhead, while bounding un-relinquished entries so the Event Ring does not fill up.
 static constexpr size_t kUpdateERDPAfterTRBs = 128;
+
+namespace {
+
+bool IsPortPollable(const PortState& port_state) {
+  return !port_state.is_connected && !port_state.link_active &&
+         !port_state.wait_for_port_status_change_;
+}
+
+}  // namespace
 
 zx_status_t EventRingSegmentTable::Init(size_t page_size, const zx::bti& bti, bool is_32bit,
                                         uint32_t erst_max, ERSTSZ erst_size,
@@ -213,74 +224,95 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
     // Only 2.0 ports should go into a polling state, so if we get here,
     // we can be sure that it's a 2.0 port. Some controllers may skip this step though....
     const bool is_usb2_speed = (sc.PortSpeed() >= 1 && sc.PortSpeed() <= 3);
-    if ((sc.PLS() == PORTSC::Polling) || is_usb2_speed ||
-        (hci_->GetPortState(port_id).is_connected && !hci_->GetPortState(port_id).is_USB3)) {
-      // USB 2.0 port connect
-      if (!hci_->GetPortState(port_id).is_connected) {
-        // USB 2.0 requires a port reset to advance to U0
-        Usb2DeviceAttach(port_id);
-        sc.set_CSC(false).set_PLC(false).set_CEC(false);
-        needs_enum = true;
-        fdf::debug("Port {} is a USB 2 device and will be enumerated.", port_id);
-      } else if (!hci_->GetPortState(port_id).link_active && sc.PR()) {
-        // Port reset is still in progress (for example, an initial CSC=1 event TRB arrived
-        // before PR transitioned to 0). Keep waiting for reset completion. Once PR=0, fall
-        // through so that a failed reset (PED=0) does not keep the enumeration queue waiting.
-        needs_enum = true;
+    enum class LinkUpAction : uint8_t { kNone, kImmediate, kUsb2Delayed };
+    bool issue_usb2_reset = false;
+    LinkUpAction link_up_action = LinkUpAction::kNone;
+    {
+      fbl::AutoLock l(&hci_->port_state_mutex());
+      PortState& port_state = hci_->GetPortState(port_id);
+      if ((sc.PLS() == PORTSC::Polling) || is_usb2_speed ||
+          (port_state.is_connected && !port_state.is_USB3)) {
+        // USB 2.0 port connect
+        if (!port_state.is_connected) {
+          // USB 2.0 requires a port reset to advance to U0
+          port_state.is_connected = true;
+          port_state.is_USB3 = false;
+          issue_usb2_reset = true;
+          needs_enum = true;
+          fdf::debug("Port {} is a USB 2 device and will be enumerated.", port_id);
+        } else if (!port_state.link_active && sc.PR()) {
+          // Port reset is still in progress (for example, an initial CSC=1 event TRB arrived
+          // before PR transitioned to 0). Keep waiting for reset completion. Once PR=0, fall
+          // through so that a failed reset (PED=0) does not keep the enumeration queue waiting.
+          needs_enum = true;
+        }
+      } else {
+        // USB 3.0 port connect, since we got a connect status bit set,
+        // and were not polling.
+        if (!port_state.is_connected) {
+          port_state.is_connected = true;
+          port_state.is_USB3 = true;
+          fdf::debug("Port {} is a USB 3 device and will be enumerated.", port_id);
+          needs_enum = true;
+        }
+        if ((sc.PLS() == PORTSC::U0) && sc.PED() && !sc.PR() && !port_state.link_active) {
+          // Set the link active bit here to prevent us from onlining the same device twice.
+          port_state.link_active = true;
+          needs_enum = false;
+          link_up_action = LinkUpAction::kImmediate;
+        }
       }
-    } else {
-      // USB 3.0 port connect, since we got a connect status bit set,
-      // and were not polling.
-      if (!hci_->GetPortState(port_id).is_connected) {
-        Usb3DeviceAttach(port_id);
-        needs_enum = true;
-        fdf::debug("Port {} is a USB 3 device and will be enumerated.", port_id);
-      }
-      if ((sc.PLS() == PORTSC::U0) && (sc.PED()) && (!sc.PR()) &&
-          !hci_->GetPortState(port_id).link_active) {
-        // Set the link active bit here to prevent us from onlining the same device twice.
-        hci_->GetPortState(port_id).link_active = true;
+
+      // Link could be active from connect status change above.
+      // To prevent enumerating a device twice, we ensure that the link wasn't previously active
+      // before enumerating.
+      if (link_up_action == LinkUpAction::kNone && (sc.PLS() == PORTSC::U0) && sc.CCS() &&
+          sc.PED() && !sc.PR() && !port_state.link_active) {
+        if (!port_state.is_connected) {
+          // Spontaneous initialization of USB 3.0 port without going through
+          // CSC event. We know this is USB 3.0 since this cannot possibly happen
+          // with a 2.0 port.
+          port_state.is_USB3 = !is_usb2_speed;
+          port_state.is_connected = true;
+        }
+        port_state.link_active = true;
         needs_enum = false;
-        pending_enumeration = LinkUp(port_id);
+        if (!port_state.is_USB3) {
+          // USB 2.0 specification section 9.2.6.3
+          // states that we must wait 10 milliseconds.
+          link_up_action = LinkUpAction::kUsb2Delayed;
+        } else {
+          link_up_action = LinkUpAction::kImmediate;
+        }
       }
     }
-
-    // Link could be active from connect status change above.
-    // To prevent enumerating a device twice, we ensure that the link wasn't previously active
-    // before enumerating.
-    if ((sc.PLS() == PORTSC::U0) && sc.CCS() && sc.PED() && !sc.PR() &&
-        !hci_->GetPortState(port_id).link_active) {
-      if (!hci_->GetPortState(port_id).is_connected) {
-        // Spontaneous initialization of USB 3.0 port without going through
-        // CSC event. We know this is USB 3.0 since this cannot possibly happen
-        // with a 2.0 port.
-        hci_->GetPortState(port_id).is_USB3 = !is_usb2_speed;
-        hci_->GetPortState(port_id).is_connected = true;
-      }
-      hci_->GetPortState(port_id).link_active = true;
-      if (!hci_->GetPortState(port_id).is_USB3) {
-        // USB 2.0 specification section 9.2.6.3
-        // states that we must wait 10 milliseconds.
-        needs_enum = false;
-        pending_enumeration =
-            hci_->Timeout(interrupter_, zx::deadline_after(zx::msec(10)))
-                .and_then([port_id, this]() { return LinkUp(static_cast<uint8_t>(port_id)); })
-                .box();
-      } else {
-        needs_enum = false;
-        pending_enumeration = LinkUp(static_cast<uint8_t>(port_id));
-      }
+    if (issue_usb2_reset) {
+      Usb2DeviceAttach(port_id);
+      sc.set_CSC(false).set_PLC(false).set_CEC(false);
+    }
+    if (link_up_action == LinkUpAction::kUsb2Delayed) {
+      pending_enumeration = hci_->Timeout(interrupter_, zx::deadline_after(zx::msec(10)))
+                                .and_then([port_id, this] { return LinkUp(port_id); })
+                                .box();
+    } else if (link_up_action == LinkUpAction::kImmediate) {
+      pending_enumeration = LinkUp(port_id);
     }
 
   } else {
     // For hubs, we need to take the device offline from the bus's standpoint before tearing down
     // the hub. This means that the slot has to be kept alive until the hub driver is removed.
-    hci_->GetPortState(port_id).retry = false;
-    hci_->GetPortState(port_id).link_active = false;
-    hci_->GetPortState(port_id).is_connected = false;
-    hci_->GetPortState(port_id).is_USB3 = false;
-    if (hci_->GetPortState(port_id).slot_id) {
-      ScheduleTask(hci_->DeviceOffline(hci_->GetPortState(port_id).slot_id));
+    uint8_t slot_id = 0;
+    {
+      fbl::AutoLock l(&hci_->port_state_mutex());
+      PortState& port_state = hci_->GetPortState(port_id);
+      port_state.retry = false;
+      port_state.link_active = false;
+      port_state.is_connected = false;
+      port_state.is_USB3 = false;
+      slot_id = port_state.slot_id;
+    }
+    if (slot_id) {
+      ScheduleTask(hci_->DeviceOffline(slot_id));
     }
   }
 
@@ -304,6 +336,7 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
   }
   if (sc.CSC()) {
     // Connect status change
+    fbl::AutoLock l(&hci_->port_state_mutex());
     hci_->GetPortState(port_id).retry = false;
   }
   // Per Intel xHCI 1.2 Specification Section 4.19.2 and Section 5.4.8 (Table 5-27,
@@ -363,9 +396,17 @@ fpromise::promise<void, zx_status_t> EventRing::WaitForPortStatusChange(uint8_t 
   fpromise::bridge<TRB*, zx_status_t> bridge;
   auto context = hci_->GetCommandRing()->AllocateContext();
   context->completer = std::move(bridge.completer);
-  PortState& port_state = hci_->GetPortState(port_id);
-  port_state.wait_for_port_status_change_ = std::move(context);
-  SchedulePortStatusChangePoll(port_id, ++port_state.port_status_change_wait_generation, 0);
+  uint64_t generation = 0;
+  // Destroyed after releasing port_state_mutex_ so abandoning its completer cannot re-enter.
+  std::unique_ptr<TRBContext> stale_wait;
+  {
+    fbl::AutoLock l(&hci_->port_state_mutex());
+    PortState& port_state = hci_->GetPortState(port_id);
+    stale_wait = std::move(port_state.wait_for_port_status_change_);
+    port_state.wait_for_port_status_change_ = std::move(context);
+    generation = ++port_state.port_status_change_wait_generation;
+  }
+  SchedulePortStatusChangePoll(port_id, generation, 0);
   return bridge.consumer.promise().discard_value();
 }
 
@@ -383,18 +424,30 @@ void EventRing::SchedulePortStatusChangePoll(uint8_t port_id, uint64_t wait_gene
   ScheduleTask(hci_->Timeout(interrupter_, zx::deadline_after(kPortStatusChangePollInterval))
                    .and_then([this, port_id, wait_generation,
                               attempt]() -> fpromise::result<void, zx_status_t> {
-                     PortState& port_state = hci_->GetPortState(port_id);
-                     if (!hci_->Running() || !port_state.wait_for_port_status_change_ ||
-                         port_state.port_status_change_wait_generation != wait_generation) {
-                       // The wait was completed, replaced or aborted.
-                       return fpromise::ok();
+                     {
+                       fbl::AutoLock l(&hci_->port_state_mutex());
+                       PortState& port_state = hci_->GetPortState(port_id);
+                       if (!hci_->Running() || !port_state.wait_for_port_status_change_ ||
+                           port_state.port_status_change_wait_generation != wait_generation) {
+                         // The wait was completed, replaced or aborted.
+                         return fpromise::ok();
+                       }
                      }
 
                      auto sc = PORTSC::Get(cap_length_, port_id).ReadFrom(mmio_);
                      if (!sc.CCS() || sc.PRC() || sc.WRC() || sc.PEC() || sc.OCC() ||
                          (!sc.PR() && sc.PED() && (sc.PLS() == PORTSC::U0))) {
-                       auto wait = std::move(port_state.wait_for_port_status_change_);
-                       if (wait->completer.has_value()) {
+                       std::unique_ptr<TRBContext> wait;
+                       {
+                         fbl::AutoLock l(&hci_->port_state_mutex());
+                         PortState& port_state = hci_->GetPortState(port_id);
+                         if (!port_state.wait_for_port_status_change_ ||
+                             port_state.port_status_change_wait_generation != wait_generation) {
+                           return fpromise::ok();
+                         }
+                         wait = std::move(port_state.wait_for_port_status_change_);
+                       }
+                       if (wait && wait->completer.has_value()) {
                          wait->completer->complete_ok(nullptr);
                        }
                        return fpromise::ok();
@@ -408,6 +461,7 @@ void EventRing::SchedulePortStatusChangePoll(uint8_t port_id, uint64_t wait_gene
 
 void EventRing::CallPortStatusChanged(fbl::RefPtr<PortStatusChangeState> state) {
   if (!hci_->Running()) {
+    fbl::AutoLock l(&enumeration_mutex_);
     enumerating_ = false;
     return;
   }
@@ -426,28 +480,32 @@ void EventRing::CallPortStatusChanged(fbl::RefPtr<PortStatusChangeState> state) 
                      })
                      .box());
   } else {
-    if (enumeration_queue_.is_empty()) {
-      enumerating_ = false;
-    } else {
+    std::unique_ptr<TRBContext> enum_task;
+    {
+      fbl::AutoLock l(&enumeration_mutex_);
+      if (enumeration_queue_.is_empty()) {
+        enumerating_ = false;
+        return;
+      }
       enumerating_ = true;
-      auto enum_task = enumeration_queue_.pop_front();
-      ScheduleTask(HandlePortStatusChangeEvent(enum_task->port_number)
-                       .then([this, state, task = std::move(enum_task)](
-                                 fpromise::result<void, zx_status_t>& result) mutable
-                                 -> fpromise::result<void, zx_status_t> {
-                         if (result.is_error()) {
-                           if (result.error() == ZX_ERR_BAD_STATE) {
-                             return fpromise::error(ZX_ERR_BAD_STATE);
-                           }
-                           task->completer->complete_error(result.error());
-                         } else {
-                           task->completer->complete_ok(nullptr);
-                         }
-                         state->port_index = state->port_count;
-                         CallPortStatusChanged(state);
-                         return result;
-                       }));
+      enum_task = enumeration_queue_.pop_front();
     }
+    ScheduleTask(HandlePortStatusChangeEvent(enum_task->port_number)
+                     .then([this, state, task = std::move(enum_task)](
+                               fpromise::result<void, zx_status_t>& result) mutable
+                               -> fpromise::result<void, zx_status_t> {
+                       if (result.is_error()) {
+                         if (result.error() == ZX_ERR_BAD_STATE) {
+                           return fpromise::error(ZX_ERR_BAD_STATE);
+                         }
+                         task->completer->complete_error(result.error());
+                       } else {
+                         task->completer->complete_ok(nullptr);
+                       }
+                       state->port_index = state->port_count;
+                       CallPortStatusChanged(state);
+                       return result;
+                     }));
   }
 }
 
@@ -458,12 +516,20 @@ void EventRing::SchedulePortStatusChange(uint8_t port_id, bool preempt) {
   ctx->completer = std::move(bridge.completer);
   ScheduleTask(bridge.consumer.promise().then(
       [=](fpromise::result<TRB*, zx_status_t>& result) { return result; }));
-  if (preempt) {
-    enumeration_queue_.push_front(std::move(ctx));
-  } else {
-    enumeration_queue_.push_back(std::move(ctx));
+  bool should_start = false;
+  {
+    fbl::AutoLock l(&enumeration_mutex_);
+    if (preempt) {
+      enumeration_queue_.push_front(std::move(ctx));
+    } else {
+      enumeration_queue_.push_back(std::move(ctx));
+    }
+    if (!enumerating_) {
+      enumerating_ = true;
+      should_start = true;
+    }
   }
-  if (!enumerating_) {
+  if (should_start) {
     auto state = fbl::MakeRefCounted<PortStatusChangeState>(0, 0);
     CallPortStatusChanged(std::move(state));
   }
@@ -475,18 +541,115 @@ zx_status_t EventRing::Ring0Bringup() {
     fdf::error("Cannot bring up ring 0: xHCI controller is not running");
     return ZX_ERR_BAD_STATE;
   }
-  // Queue may be asynchronously pushed to, so use an empty check instead of ranged iteration.
-  while (!enumeration_queue_.is_empty()) {
-    auto task = enumeration_queue_.pop_front();
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> stale_tasks;
+  {
+    fbl::AutoLock l(&enumeration_mutex_);
+    // Queue may be asynchronously pushed to, so use an empty check instead of ranged iteration.
+    while (!enumeration_queue_.is_empty()) {
+      stale_tasks.push_back(enumeration_queue_.pop_front());
+    }
+    enumerating_ = true;
+  }
+  while (!stale_tasks.is_empty()) {
+    auto task = stale_tasks.pop_front();
     if (task->completer.has_value()) {
       task->completer->complete_ok(nullptr);
     }
   }
-  enumerating_ = true;
-  CallPortStatusChanged(fbl::MakeRefCounted<PortStatusChangeState>(
-      1, static_cast<uint8_t>(hci_->GetPortCount() + 1)));
+  CallPortStatusChanged(
+      fbl::MakeRefCounted<PortStatusChangeState>(1, static_cast<size_t>(hci_->GetPortCount()) + 1));
   executor_.run_until_idle();
+  ScheduleInitialConnectPoll(0);
   return ZX_OK;
+}
+
+// Poll unconnected root-hub ports in a bounded startup window (50 x 100 ms)
+// after Ring0Bringup() (Intel xHCI 1.2 §§4.2, 4.3, 4.19.2, 5.4.8 Table 5-27,
+// 6.4.2.3). Because the controller only emits a Port Status Change Event TRB
+// on a 0-to-1 PSCEG transition, polling catches ports whose CCS/change bits
+// latch after the initial scan without a PSCEG edge: clears/handles CSC, PLC,
+// CEC, PRC, WRC, and OCC, and dispatches PEC (treated as ZX_ERR_BAD_STATE
+// shutdown without W1C-clearing PEC). Does not acquire wake_lease_ on
+// suspend-capable hosts; monotonic poll timers advance only while awake.
+void EventRing::ScheduleInitialConnectPoll(uint32_t attempt) {
+  constexpr uint32_t kMaxInitialConnectPolls = 50;
+  constexpr zx::duration kInitialConnectPollInterval = zx::msec(100);
+  if (attempt >= kMaxInitialConnectPolls || !hci_->Running()) {
+    return;
+  }
+  const uint16_t port_count = hci_->GetPortCount();
+  bool has_unconnected_port = false;
+  {
+    fbl::AutoLock l(&hci_->port_state_mutex());
+    for (uint16_t port_id = 1; port_id <= port_count; port_id++) {
+      if (IsPortPollable(hci_->GetPortState(port_id))) {
+        has_unconnected_port = true;
+        break;
+      }
+    }
+  }
+  if (!has_unconnected_port) {
+    return;
+  }
+  const zx_status_t status = hci_->PostDelayedTask(
+      interrupter_, zx::deadline_after(kInitialConnectPollInterval), [this, attempt] {
+        if (!hci_->Running()) {
+          return;
+        }
+        bool busy = false;
+        {
+          fbl::AutoLock l(&enumeration_mutex_);
+          busy = enumerating_ || !enumeration_queue_.is_empty();
+        }
+        if (busy) {
+          // Intentional: consume the 5 s startup poll budget during stalled enumeration to bound
+          // timer lifetime.
+          ScheduleInitialConnectPoll(attempt + 1);
+          return;
+        }
+        std::array<uint8_t, std::numeric_limits<uint8_t>::max()> pollable_ports{};
+        size_t num_pollable = 0;
+        {
+          fbl::AutoLock l(&hci_->port_state_mutex());
+          const uint16_t count = hci_->GetPortCount();
+          for (uint16_t port_id = 1; port_id <= count; port_id++) {
+            if (IsPortPollable(hci_->GetPortState(port_id))) {
+              ZX_ASSERT(num_pollable < pollable_ports.size());
+              pollable_ports[num_pollable++] = static_cast<uint8_t>(port_id);
+            }
+          }
+        }
+        if (num_pollable == 0) {
+          return;
+        }
+        std::array<uint8_t, std::numeric_limits<uint8_t>::max()> ports_to_schedule{};
+        size_t num_ports_to_schedule = 0;
+        for (size_t i = 0; i < num_pollable; i++) {
+          const uint8_t port_id = pollable_ports[i];
+          auto sc = PORTSC::Get(cap_length_, port_id).ReadFrom(mmio_);
+          if (sc.reg_value() == UINT32_MAX) {
+            fdf::warn("PORTSC read 0xFFFFFFFF during initial connect poll (port {}); stopping poll",
+                      port_id);
+            hci_->Shutdown(ZX_ERR_IO_NOT_PRESENT);
+            return;
+          }
+          if (sc.CCS() || sc.CSC() || sc.PEC() || sc.PLC() || sc.CEC() || sc.PRC() || sc.WRC() ||
+              sc.OCC()) {
+            ZX_ASSERT(num_ports_to_schedule < ports_to_schedule.size());
+            ports_to_schedule[num_ports_to_schedule++] = port_id;
+          }
+        }
+        for (size_t i = 0; i < num_ports_to_schedule; i++) {
+          SchedulePortStatusChange(ports_to_schedule[i]);
+        }
+        if (num_ports_to_schedule > 0) {
+          executor_.run_until_idle();
+        }
+        ScheduleInitialConnectPoll(attempt + 1);
+      });
+  if (status != ZX_OK && status != ZX_ERR_IO_NOT_PRESENT) {
+    fdf::warn("Failed to schedule initial connect poll: {}", zx_status_get_string(status));
+  }
 }
 
 void EventRing::ScheduleTask(fpromise::promise<void, zx_status_t> promise) {
@@ -511,18 +674,35 @@ void EventRing::ScheduleTask(fpromise::promise<void, zx_status_t> promise) {
 void EventRing::RunUntilIdle() { executor_.run_until_idle(); }
 
 void EventRing::ClearPendingPortStatusChanges() {
-  while (!enumeration_queue_.is_empty()) {
-    auto task = enumeration_queue_.pop_front();
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> pending_tasks;
+  {
+    fbl::AutoLock l(&enumeration_mutex_);
+    while (!enumeration_queue_.is_empty()) {
+      pending_tasks.push_back(enumeration_queue_.pop_front());
+    }
+    enumerating_ = false;
+  }
+  while (!pending_tasks.is_empty()) {
+    auto task = pending_tasks.pop_front();
     if (task->completer.has_value()) {
       task->completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
     }
   }
-  enumerating_ = false;
   if (hci_) {
-    const uint8_t port_count = hci_->GetPortCount();
-    for (uint8_t port_id = 1; port_id <= port_count; port_id++) {
-      auto wait = std::move(hci_->GetPortState(port_id).wait_for_port_status_change_);
-      if (wait && wait->completer.has_value()) {
+    fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> pending_waits;
+    {
+      fbl::AutoLock l(&hci_->port_state_mutex());
+      const uint16_t port_count = hci_->GetPortCount();
+      for (uint16_t port_id = 1; port_id <= port_count; port_id++) {
+        auto wait = std::move(hci_->GetPortState(port_id).wait_for_port_status_change_);
+        if (wait) {
+          pending_waits.push_back(std::move(wait));
+        }
+      }
+    }
+    while (!pending_waits.is_empty()) {
+      auto wait = pending_waits.pop_front();
+      if (wait->completer.has_value()) {
         wait->completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
       }
     }
@@ -847,7 +1027,11 @@ void EventRing::HandlePortStatusChangeInterrupt() {
     return;
   }
   fdf::info("xhci: HandlePortStatusChangeInterrupt port={}", port_id);
-  auto event = std::move(hci_->GetPortState(port_id).wait_for_port_status_change_);
+  std::unique_ptr<TRBContext> event;
+  {
+    fbl::AutoLock l(&hci_->port_state_mutex());
+    event = std::move(hci_->GetPortState(port_id).wait_for_port_status_change_);
+  }
   // Resume interrupted wait
   if (event) {
     event->completer->complete_ok(nullptr);
@@ -1219,8 +1403,6 @@ fpromise::promise<void, zx_status_t> EventRing::LinkUp(uint8_t port_id) {
 }
 
 void EventRing::Usb2DeviceAttach(uint16_t port_id) {
-  hci_->GetPortState(port_id).is_connected = true;
-  hci_->GetPortState(port_id).is_USB3 = false;
   auto sc = PORTSC::Get(cap_length_, port_id).ReadFrom(mmio_);
   PORTSC::Get(cap_length_, port_id)
       .FromValue(0)
@@ -1234,11 +1416,6 @@ void EventRing::Usb2DeviceAttach(uint16_t port_id) {
       .set_CSC(sc.CSC())
       .set_PR(1)
       .WriteTo(mmio_);
-}
-
-void EventRing::Usb3DeviceAttach(uint16_t port_id) {
-  hci_->GetPortState(port_id).is_connected = true;
-  hci_->GetPortState(port_id).is_USB3 = true;
 }
 
 }  // namespace usb_xhci

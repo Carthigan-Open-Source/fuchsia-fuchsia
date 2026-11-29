@@ -549,9 +549,12 @@ class XhciHarness : public ::testing::Test {
     uint8_t slot = AllocateSlot();
     driver_test().RunInEnvironmentTypeContext(
         [port, speed](XhciTestEnvironment& env) { env.fake_device().set_port_speed(port, speed); });
-    driver_test().driver()->GetPortState(port).is_connected = true;
-    driver_test().driver()->GetPortState(port).link_active = true;
-    driver_test().driver()->GetPortState(port).slot_id = slot;
+    {
+      fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+      driver_test().driver()->GetPortState(port).is_connected = true;
+      driver_test().driver()->GetPortState(port).link_active = true;
+      driver_test().driver()->GetPortState(port).slot_id = slot;
+    }
     driver_test().driver()->SetDeviceInformation(slot, port, hub);
     driver_test().driver()->AddressDeviceCommand(slot, port, hub, true);
     bus_.reset();
@@ -1118,6 +1121,10 @@ fpromise::promise<void, zx_status_t> Interrupter::Timeout(zx::time deadline) {
   return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
 }
 
+zx_status_t Interrupter::PostDelayedTask(zx::time deadline, fit::closure task) {
+  return active_ ? ZX_OK : ZX_ERR_IO_NOT_PRESENT;
+}
+
 // Enumerates a device as specified in xHCI section 4.3 starting from step 4
 // This method should be called once the physical port of a device has been
 // initialized.
@@ -1549,8 +1556,11 @@ TEST_F(XhciMmioHarness, DeviceOnlineUsesOneBasedPortIndex) {
   // GetPortState() uses 1-based port indexing matching the xHCI specification.
   std::optional<HubInfo> hub;
   driver_test().driver()->SetDeviceInformation(1, 1, hub);
-  driver_test().driver()->GetPortState(1).is_USB3 = true;
-  driver_test().driver()->GetPortState(2).is_USB3 = false;
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    driver_test().driver()->GetPortState(1).is_USB3 = true;
+    driver_test().driver()->GetPortState(2).is_USB3 = false;
+  }
 
   bus_.reset();
   EXPECT_OK(driver_test().driver()->DeviceOnline(1, 1, USB_SPEED_SUPER));
@@ -1568,6 +1578,7 @@ TEST_F(XhciMmioHarness, DeviceOnlineUsesOneBasedPortIndex) {
 }
 
 TEST_F(XhciMmioHarness, GetPortStateUsesOneBasedPortIndex) {
+  fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
   driver_test().driver()->GetPortState(1).slot_id = 42;
   driver_test().driver()->GetPortState(2).slot_id = 84;
 
@@ -2381,6 +2392,7 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDisablesSlotBefor
     expect_inflight_dma.store(true, std::memory_order_release);
     if (!via_hub) {
       RunDeviceOffline(slot);
+      fbl::AutoLock l(&xhci->port_state_mutex());
       EXPECT_EQ(xhci->GetPortState(1).slot_id, 0u);
     } else {
       EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
@@ -2410,7 +2422,10 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDisablesSlotBefor
     fbl::AutoLock _(&hub_state->transaction_lock());
     EXPECT_FALSE(hub_state->GetHubLocked().has_value());
   }
-  EXPECT_EQ(xhci->GetPortState(2).slot_id, 0u);
+  {
+    fbl::AutoLock l(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(2).slot_id, 0u);
+  }
   EXPECT_EQ(dcbaa[hub_slot], 0u);
   EXPECT_EQ(hw_enabled_slots, 0u);
   EXPECT_EQ(disable_slot_count, kHotplugCycles + 1);
@@ -2540,7 +2555,10 @@ TEST_F(Xhci64SlotMmioHarness, UnpluggingExternalHubDisablesDownstreamChildSlotsB
   EXPECT_OK(inflight_req_completed.Wait(zx::sec(5)));
   EXPECT_EQ(completion_status, ZX_ERR_IO_NOT_PRESENT);
 
-  EXPECT_EQ(xhci->GetPortState(2).slot_id, 0u);
+  {
+    fbl::AutoLock l(&xhci->port_state_mutex());
+    EXPECT_EQ(xhci->GetPortState(2).slot_id, 0u);
+  }
   EXPECT_EQ(dcbaa[hub_slot], 0u);
   EXPECT_EQ(dcbaa[child_slot], 0u);
   EXPECT_FALSE(xhci->GetDeviceState(hub_id));
@@ -5559,6 +5577,33 @@ TEST_F(XhciMmioHarness, InitialEp0MaxPacketSizeMatchesPortSpeed) {
        }) {
     ASSERT_NO_FATAL_FAILURE(run_case(c));
   }
+}
+
+TEST_F(XhciMmioHarness, PostDelayedTaskChecksBoundsAndForwardsToInterrupter) {
+  UsbXhci* xhci = driver_test().driver();
+  ASSERT_GE(xhci->irq_count(), 1u);
+  EXPECT_EQ(xhci->PostDelayedTask(xhci->irq_count(), zx::time::infinite(), [] {}),
+            ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(xhci->PostDelayedTask(999, zx::time::infinite(), [] {}), ZX_ERR_INVALID_ARGS);
+  EXPECT_OK(xhci->PostDelayedTask(0, zx::time::infinite(), [] {}));
+  xhci->interrupter(0).Stop();
+  EXPECT_EQ(xhci->PostDelayedTask(0, zx::time::infinite(), [] {}), ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(XhciMmioHarness, HaltControllerSkipsRmwOnSurpriseRemovalAllOnesRead) {
+  constexpr auto kUsbCmd = 7 * sizeof(uint32_t);
+  constexpr auto kUsbSts = 8 * sizeof(uint32_t);
+  auto wrote_usbcmd = std::make_shared<std::atomic<bool>>(false);
+  driver_test().RunInEnvironmentTypeContext([wrote_usbcmd](XhciTestEnvironment& env) {
+    env.fake_device().region()[kUsbCmd].SetReadCallback([] { return UINT32_MAX; });
+    env.fake_device().region()[kUsbCmd].SetWriteCallback(
+        [wrote_usbcmd](uint64_t) { wrote_usbcmd->store(true, std::memory_order_release); });
+    env.fake_device().region()[kUsbSts].SetReadCallback([] { return UINT32_MAX; });
+  });
+
+  driver_test().driver()->Shutdown(ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_FALSE(driver_test().driver()->Running());
+  EXPECT_FALSE(wrote_usbcmd->load(std::memory_order_acquire));
 }
 }  // namespace
 
