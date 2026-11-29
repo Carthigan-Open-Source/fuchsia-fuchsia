@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/rust/rustc_test.gni")
+import("//build/test.gni")
+
+# Manual tests of the kernel lockup detector's fair starvation check. They need
+# the kernel to be booted with
+#   kernel.lockup-detector.fair-starvation-threshold-ms=<nonzero>
+# and at least one of
+#   kernel.lockup-detector.fair-starvation-exception=true
+#   kernel.lockup-detector.fair-starvation-relief-ms=<nonzero>
+# so they are deliberately not part of any default test group. To run them:
+#   fx add-test //src/zircon/tests/fair-starvation:manual_tests
+#   fx test kernel_fair_starvation_tests --output
+#
+# kernel_fair_starvation_test: FairThreadRuns passes with either option;
+# ExceptionIsRaisedAndResumed needs the exception and fails with relief alone.
+# It tells a new report from relief left by an earlier one by how soon the fair
+# thread runs (kTooSoon in the test, 100 ms), so use a threshold well above
+# that, such as 1000, and relief of no more than a few seconds.
+#
+# With the exception enabled, `fx test` also prints "fatal exception, thread N"
+# and a backtrace of the reported thread for each report. That comes from the
+# test framework, which watches the test's exceptions; the thread is resumed
+# and the tests carry on.
+test("kernel_fair_starvation_test") {
+  sources = [ "kernel_fair_starvation_test.cc" ]
+  deps = [
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fit",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_test_component("kernel_fair_starvation_test_component") {
+  component_name = "kernel_fair_starvation_test"
+  manifest = "meta/kernel_fair_starvation_test.cml"
+  deps = [ ":kernel_fair_starvation_test" ]
+  test_type = "system"
+}
+
+# A manual reproduction of a deadline executor thread spinning on the
+# fuchsia-async run queue. See src/executor_run_queue_spin.rs.
+rustc_test("executor_run_queue_spin_test") {
+  edition = "2024"
+  source_root = "src/executor_run_queue_spin.rs"
+  sources = [ "src/executor_run_queue_spin.rs" ]
+  deps = [
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
+    "//src/storage/lib/vfs/rust:vfs",
+  ]
+}
+
+fuchsia_test_component("executor_run_queue_spin_test_component") {
+  component_name = "executor_run_queue_spin_test"
+  manifest = "meta/executor_run_queue_spin_test.cml"
+  deps = [ ":executor_run_queue_spin_test" ]
+  test_type = "system"
+}
+
+fuchsia_test_package("kernel_fair_starvation_tests") {
+  test_components = [
+    ":executor_run_queue_spin_test_component",
+    ":kernel_fair_starvation_test_component",
+  ]
+}
+
+group("manual_tests") {
+  testonly = true
+  deps = [ ":kernel_fair_starvation_tests" ]
+}
+
+# Builds the test binaries without making the tests runnable, so that they keep
+# compiling. Referenced from //src/zircon/tests:tests.
+group("build_only") {
+  testonly = true
+  deps = [
+    ":executor_run_queue_spin_test",
+    ":kernel_fair_starvation_test",
+  ]
+}
