@@ -482,20 +482,34 @@ TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id) {
 std::optional<usb_speed_t> UsbXhci::GetDeviceSpeed(uint8_t slot) {
   auto state = slot > 0 ? GetDeviceState(slot - 1) : nullptr;
   if (!state) {
-    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return std::nullopt;
   }
+  uint8_t port = 0;
   {
     fbl::AutoLock _(&state->transaction_lock());
     if (state->IsDisconnecting()) {
       return std::nullopt;
     }
-    if (state->GetHubLocked()) {
-      return state->GetHubLocked()->speed;
+    if (const auto& hub = state->GetHubLocked(); hub.has_value()) {
+      return hub->speed == fdescriptor::UsbSpeed::kUndefined ? std::nullopt
+                                                             : std::optional(hub->speed);
     }
+    port = state->GetPort();
   }
-  return static_cast<usb_speed_t>(
-      PORTSC::Get(cap_length_, state->GetPort()).ReadFrom(&mmio_.value()).PortSpeed());
+  size_t port_count = 0;
+  {
+    fbl::AutoLock _(&port_state_mutex_);
+    port_count = port_state_.size();
+  }
+  if (!mmio_.has_value() || port == 0 || port > port_count) {
+    return std::nullopt;
+  }
+  const PORTSC sc = PORTSC::Get(cap_length_, port).ReadFrom(&mmio_.value());
+  // PCIe surprise removal returns all-ones (invalid PortSpeed nibble 15).
+  if (sc.reg_value() == UINT32_MAX || sc.PortSpeed() == fdescriptor::UsbSpeed::kUndefined) {
+    return std::nullopt;
+  }
+  return static_cast<usb_speed_t>(sc.PortSpeed());
 }
 
 usb_speed_t UsbXhci::GetPortSpeed(uint8_t port_id) const {
@@ -540,7 +554,7 @@ void UsbXhci::SetDeviceInformation(uint8_t slot, uint8_t port, const std::option
 }
 
 TRBPromise UsbXhci::SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketSize0) {
-  if (!IsValidSlotId(slot_id)) {
+  if (!IsValidSlotId(slot_id) || !IsValidFullSpeedEndpoint0MaxPacketSize(bMaxPacketSize0)) {
     return fpromise::make_error_promise(ZX_ERR_INVALID_ARGS);
   }
   fbl::RefPtr<DeviceState> state = GetDeviceState(SlotIdToDeviceId(slot_id));

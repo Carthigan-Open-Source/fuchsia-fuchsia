@@ -43,7 +43,11 @@ fpromise::promise<usb_device_descriptor_t, zx_status_t> GetDeviceDescriptor(UsbX
         auto& request = result.value();
         zx_status_t status = request.request()->response.status;
         if (status != ZX_OK) {
-          fdf::error("GetDeviceDescriptor request failed {}", zx_status_get_string(status));
+          if (status == ZX_ERR_IO_NOT_PRESENT) {
+            fdf::warn("GetDeviceDescriptor request failed {}", zx_status_get_string(status));
+          } else {
+            fdf::error("GetDeviceDescriptor request failed {}", zx_status_get_string(status));
+          }
           return fpromise::error(status);
         }
         usb_device_descriptor_t descriptor;
@@ -72,13 +76,41 @@ fpromise::promise<uint8_t, zx_status_t> GetMaxPacketSize(UsbXhci* hci, uint8_t s
       .box();
 }
 
-TRBPromise UpdateMaxPacketSize(UsbXhci* hci, uint8_t slot_id) {
+namespace {
+
+fpromise::promise<void, zx_status_t> UpdateMaxPacketSize(UsbXhci* hci, uint8_t slot_id) {
+  // Read the first 8 bytes of the device descriptor to obtain bMaxPacketSize0
+  // (certain non-Full-Speed devices also require this read before the full
+  // descriptor read) and, for Full-Speed devices, update EP0 MAX_PACKET_SIZE.
   return GetMaxPacketSize(hci, slot_id)
-      .and_then([=](const uint8_t& packet_size) {
-        return hci->SetMaxPacketSizeCommand(slot_id, packet_size);
+      .and_then([=](const uint8_t& packet_size) -> fpromise::promise<void, zx_status_t> {
+        std::optional<usb_speed_t> speed = hci->GetDeviceSpeed(slot_id);
+        if (!speed.has_value()) {
+          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+        }
+        if (speed.value() != fdescriptor::UsbSpeed::kFull) {
+          return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+        }
+        if (!UsbXhci::IsValidFullSpeedEndpoint0MaxPacketSize(packet_size)) {
+          fdf::error("Slot {} reported invalid Full-Speed bMaxPacketSize0: {}", slot_id,
+                     packet_size);
+          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
+        }
+        return hci->SetMaxPacketSizeCommand(slot_id, packet_size)
+            .and_then([slot_id](TRB*& result) -> fpromise::result<void, zx_status_t> {
+              auto completion_event = static_cast<CommandCompletionEvent*>(result);
+              if (completion_event->CompletionCode() != CommandCompletionEvent::Success) {
+                fdf::error("Slot {} SetMaxPacketSize failed: {}", slot_id,
+                           completion_event->CompletionCode());
+                return fpromise::error(ZX_ERR_IO);
+              }
+              return fpromise::ok();
+            });
       })
       .box();
 }
+
+}  // namespace
 
 struct AsyncState : public fbl::RefCounted<AsyncState> {
   // The current slot that is being enumerated
@@ -117,21 +149,16 @@ fpromise::promise<void, zx_status_t> RetryEnumeration(UsbXhci* hci, uint8_t port
         // For the second attempt, BSR should be set to true. Section 4.3.4.
         return hci->AddressDeviceCommand(*state->slot, port, hub_info, /*bsr=*/true);
       })
-      .and_then([=](TRB*& result) -> TRBPromise {
+      .and_then([=](TRB*& result) -> fpromise::promise<void, zx_status_t> {
         // If we fail during the retry, give up.
         auto completion_event = static_cast<CommandCompletionEvent*>(result);
         if (completion_event->CompletionCode() != CommandCompletionEvent::Success) {
           fdf::error("Address device command failed: {}", completion_event->CompletionCode());
-          return fpromise::make_error_promise(ZX_ERR_IO);
+          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
         }
         return UpdateMaxPacketSize(hci, *state->slot);
       })
-      .and_then([=](TRB*& result) -> TRBPromise {
-        auto completion_event = static_cast<CommandCompletionEvent*>(result);
-        if (completion_event->CompletionCode() != CommandCompletionEvent::Success) {
-          fdf::error("Update max packat size failed: {}", completion_event->CompletionCode());
-          return fpromise::make_ok_promise(result);
-        }
+      .and_then([=] {
         // Issue a SET_ADDRESS request to the device
         return hci->AddressDeviceCommand(*state->slot, port);
       })
@@ -170,10 +197,11 @@ fpromise::promise<void, zx_status_t> EnumerateDevice(UsbXhci* hci, uint8_t port,
         // Check for errors and retry if the device refuses the SET_ADDRESS command
         auto completion_event = static_cast<CommandCompletionEvent*>(result);
         if (completion_event->CompletionCode() == CommandCompletionEvent::UsbTransactionError) {
-          fdf::error("Address device command failed with transaction error.");
-          if (!hci->IsDeviceConnected(*state->slot)) {
-            return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
+          if (!hci->GetDeviceSpeed(*state->slot).has_value()) {
+            fdf::warn("Slot {} disconnected after AddressDevice transaction error.", *state->slot);
+            return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
           }
+          fdf::error("Address device command failed with transaction error.");
           fdf::info("Retrying enumeration.");
           return RetryEnumeration(hci, port, hub_info, state);
         }
@@ -184,10 +212,9 @@ fpromise::promise<void, zx_status_t> EnumerateDevice(UsbXhci* hci, uint8_t port,
         return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
       })
       .and_then([=]() -> fpromise::promise<void, zx_status_t> {
-        auto speed = hci->GetDeviceSpeed(*state->slot);
+        std::optional<usb_speed_t> speed = hci->GetDeviceSpeed(*state->slot);
         if (!speed.has_value()) {
-          fdf::error("Device speed is invalid.");
-          return fpromise::make_error_promise<>(ZX_ERR_BAD_STATE);
+          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
         }
         if (speed.value() != fdescriptor::UsbSpeed::kSuper) {
           // See USB 2.0 specification (revision 2.0) section 9.2.6
@@ -196,47 +223,30 @@ fpromise::promise<void, zx_status_t> EnumerateDevice(UsbXhci* hci, uint8_t port,
         }
         return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
       })
-      .and_then([=]() -> fpromise::promise<uint8_t, zx_status_t> {
-        // For full-speed devices, system software should read the first 8 bytes
-        // of the device descriptor to determine the max packet size of the default control
-        // endpoint. Additionally, certain devices may require the controller to read this value
-        // before fetching the full descriptor; so we always read the max packet size in order to
-        // prevent later enumeration failures.
-        return GetMaxPacketSize(hci, *state->slot);
-      })
-      .and_then([=](uint8_t& max_packet_size) -> fpromise::promise<void, zx_status_t> {
-        // Set the max packet size if the device is a full speed device.
-        auto speed = hci->GetDeviceSpeed(*state->slot);
-        if (!speed.has_value()) {
-          fdf::error("Device speed is invalid.");
-          return fpromise::make_error_promise<zx_status_t>(ZX_ERR_BAD_STATE);
-        }
-        if (speed.value() != fdescriptor::UsbSpeed::kFull) {
-          return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
-        }
-        return hci->SetMaxPacketSizeCommand(*state->slot, max_packet_size)
-            .and_then([](TRB*& result) -> fpromise::promise<void, zx_status_t> {
-              // Discard TRB result.
-              return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
-            });
+      .and_then([=] {
+        // Re-runs on retries (Evaluate Context is FS-only) to avoid extra state.
+        return UpdateMaxPacketSize(hci, *state->slot);
       })
       .and_then([=]() -> fpromise::promise<usb_device_descriptor_t, zx_status_t> {
         // Now read the whole descriptor.
         return GetDeviceDescriptor(hci, *state->slot, sizeof(usb_device_descriptor_t));
       })
       .and_then([=](usb_device_descriptor_t& descriptor) -> fpromise::result<void, zx_status_t> {
+        std::optional<usb_speed_t> speed = hci->GetDeviceSpeed(*state->slot);
+        if (!speed.has_value()) {
+          return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+        }
         hci->CreateDeviceInspectNode(*state->slot, le16toh(descriptor.id_vendor),
                                      le16toh(descriptor.id_product));
 
         // Online the device, making it visible to the DDK (enumeration has completed)
-        auto speed = hci->GetDeviceSpeed(*state->slot);
-        if (!speed.has_value()) {
-          fdf::error("Device speed is invalid.");
-          return fpromise::error(ZX_ERR_BAD_STATE);
-        }
         zx_status_t status = hci->DeviceOnline(*state->slot, port, speed.value());
         if (status != ZX_OK) {
-          fdf::error("DeviceOnline failed: {}", zx_status_get_string(status));
+          if (status == ZX_ERR_IO_NOT_PRESENT) {
+            fdf::warn("DeviceOnline aborted: {}", zx_status_get_string(status));
+          } else {
+            fdf::error("DeviceOnline failed: {}", zx_status_get_string(status));
+          }
           return fpromise::error(status);
         }
         fdf::debug("Enumeration successful");
@@ -244,7 +254,11 @@ fpromise::promise<void, zx_status_t> EnumerateDevice(UsbXhci* hci, uint8_t port,
       })
       .or_else([=](const zx_status_t& status) -> fpromise::result<void, zx_status_t> {
         // Clean up the slot if we didn't successfully enumerate.
-        fdf::error("Enumeration failed: {}", zx_status_get_string(status));
+        if (status == ZX_ERR_IO_NOT_PRESENT) {
+          fdf::warn("Enumeration aborted: {}", zx_status_get_string(status));
+        } else {
+          fdf::error("Enumeration failed: {}", zx_status_get_string(status));
+        }
         if (state->slot.has_value()) {
           hci->ScheduleTask(kPrimaryInterrupter, hci->DisableSlotCommand(*state->slot));
         }

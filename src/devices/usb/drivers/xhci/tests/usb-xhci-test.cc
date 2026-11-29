@@ -21,6 +21,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <thread>
 
 #include <fake-dma-buffer/fake-dma-buffer.h>
@@ -219,6 +220,9 @@ class FakeDevice {
     });
     for (uint8_t port = 1; port <= kMaxPorts; port++) {
       region()[PORTSC::Get(kCapLength, port).addr()].SetReadCallback([this, port]() {
+        if (port_surprise_removed_[port - 1]) {
+          return UINT32_MAX;
+        }
         return PORTSC::Get(kCapLength, port)
             .FromValue(0)
             .set_PortSpeed(port_speeds_[port - 1])
@@ -267,6 +271,12 @@ class FakeDevice {
     }
   }
 
+  void set_port_surprise_removed(uint8_t port, bool removed) {
+    if (port >= 1 && port <= kMaxPorts) {
+      port_surprise_removed_[port - 1] = removed;
+    }
+  }
+
  private:
   static constexpr uint8_t kMaxPorts = 4;
   std::optional<fake_mmio::FakeMmioRegRegion> region_;
@@ -281,6 +291,7 @@ class FakeDevice {
   uint8_t max_scratchpad_buffers_low_ = 1;
   uint8_t max_scratchpad_buffers_high_ = 0;
   usb_speed_t port_speeds_[kMaxPorts] = {};
+  bool port_surprise_removed_[kMaxPorts] = {};
   uint32_t slots_enabled_ = 0;
   Split64Reg crcr_reg_;
   Split64Reg dcbaa_reg_;
@@ -3451,6 +3462,153 @@ TEST_F(XhciMmioHarness, InitializesInputControlContextForAddressDeviceAndSetMaxP
   EXPECT_EQ(cmd_count, 0u);
 }
 
+TEST_F(XhciMmioHarness, SetMaxPacketSizeCommandValidatesFullSpeedMps) {
+  UsbXhci* xhci = driver_test().driver();
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  uint32_t cmd_count = 0;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+      for (auto& cmd : pending) {
+        ++cmd_count;
+        if (cmd.completer.has_value()) {
+          cmd.completer->complete_ok(&success_event);
+        }
+      }
+    }
+  });
+
+  auto clear_listener = fit::defer([this] { SetDoorbellListener([](uint8_t, uint8_t) {}); });
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_FULL);
+  const uint8_t slot = UsbXhci::DeviceIdToSlotId(static_cast<uint8_t>(dev.device_id));
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1)));
+  auto ep0_context = [slot_size_bytes = xhci->slot_size_bytes()](uint32_t* control) {
+    return reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
+                                              (slot_size_bytes * 2));
+  };
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    ep0_context(control)->set_MAX_PACKET_SIZE(16);
+    control[0] = 0xfeedfaceu;
+    control[1] = 0xffffffffu;
+  }
+
+  cmd_count = 0;
+  for (uint16_t mps = 0; mps <= 255; ++mps) {
+    const uint8_t bad_mps = static_cast<uint8_t>(mps);
+    if (bad_mps == 8 || bad_mps == 16 || bad_mps == 32 || bad_mps == 64) {
+      continue;
+    }
+    SCOPED_TRACE(static_cast<int>(bad_mps));
+    EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, bad_mps)),
+                  ZX_ERR_INVALID_ARGS);
+  }
+  EXPECT_EQ(cmd_count, 0u);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 0xfeedfaceu);
+    EXPECT_EQ(control[1], 0xffffffffu);
+    EXPECT_EQ(ep0_context(control)->MAX_PACKET_SIZE(), 16u);
+  }
+
+  constexpr uint8_t kValidMps[] = {8, 16, 32, 64};
+  for (uint8_t valid_mps : kValidMps) {
+    SCOPED_TRACE(static_cast<int>(valid_mps));
+    cmd_count = 0;
+    ASSERT_OK(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, valid_mps)));
+    EXPECT_EQ(cmd_count, 1u);
+    fbl::AutoLock _(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(ep0_context(control)->MAX_PACKET_SIZE(), valid_mps);
+  }
+}
+
+TEST_F(XhciMmioHarness, GetDeviceSpeedReturnsNulloptWhenPortSpeedUndefinedOrDisconnecting) {
+  UsbXhci* xhci = driver_test().driver();
+  EXPECT_FALSE(xhci->GetDeviceSpeed(0).has_value());
+  EXPECT_FALSE(xhci->GetDeviceSpeed(1).has_value());
+
+  constexpr uint8_t kRootPort = 1;
+  constexpr uint8_t kSlot = 1;
+  xhci->SetDeviceInformation(kSlot, kRootPort, std::nullopt);
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kSlot).has_value());
+
+  driver_test().RunInEnvironmentTypeContext([](XhciTestEnvironment& env) {
+    env.fake_device().set_port_speed(kRootPort, USB_SPEED_FULL);
+  });
+  EXPECT_EQ(xhci->GetDeviceSpeed(kSlot), std::optional<usb_speed_t>(USB_SPEED_FULL));
+
+  driver_test().RunInEnvironmentTypeContext([](XhciTestEnvironment& env) {
+    env.fake_device().set_port_surprise_removed(kRootPort, true);
+  });
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kSlot).has_value());
+  driver_test().RunInEnvironmentTypeContext([](XhciTestEnvironment& env) {
+    env.fake_device().set_port_surprise_removed(kRootPort, false);
+  });
+  EXPECT_EQ(xhci->GetDeviceSpeed(kSlot), std::optional<usb_speed_t>(USB_SPEED_FULL));
+
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(kSlot));
+  ASSERT_TRUE(state);
+  constexpr uint8_t kHubChildSlot = 2;
+  HubInfo hub_info(state, /*hub_depth=*/1, USB_SPEED_HIGH, false);
+  hub_info.speed = USB_SPEED_LOW;
+  xhci->SetDeviceInformation(kHubChildSlot, kRootPort, hub_info);
+  EXPECT_EQ(xhci->GetDeviceSpeed(kHubChildSlot), std::optional<usb_speed_t>(USB_SPEED_LOW));
+
+  // Avoid overwriting earlier slots, whose ~DeviceState() schedules DisableSlot.
+  constexpr uint8_t kUndefinedHubChildSlot = 3;
+  hub_info.speed = USB_SPEED_UNDEFINED;
+  xhci->SetDeviceInformation(kUndefinedHubChildSlot, kRootPort, hub_info);
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kUndefinedHubChildSlot).has_value());
+
+  constexpr uint8_t kMaxRootPort = 4;
+  constexpr uint8_t kMaxRootPortSlot = 4;
+  driver_test().RunInEnvironmentTypeContext([](XhciTestEnvironment& env) {
+    env.fake_device().set_port_speed(kMaxRootPort, USB_SPEED_HIGH);
+  });
+  xhci->SetDeviceInformation(kMaxRootPortSlot, kMaxRootPort, std::nullopt);
+  EXPECT_EQ(xhci->GetDeviceSpeed(kMaxRootPortSlot), std::optional<usb_speed_t>(USB_SPEED_HIGH));
+
+  const uint8_t cap = xhci->CapLength();
+  auto oob_mmio_reads = std::make_shared<std::atomic<uint32_t>>(0);
+  driver_test().RunInEnvironmentTypeContext([cap, oob_mmio_reads](XhciTestEnvironment& env) {
+    for (uint8_t oob_port : {uint8_t{0}, uint8_t{kMaxRootPort + 1}, uint8_t{255}}) {
+      env.fake_device().region()[PORTSC::Get(cap, oob_port).addr()].SetReadCallback(
+          [cap, oob_port, oob_mmio_reads] {
+            ++(*oob_mmio_reads);
+            return PORTSC::Get(cap, oob_port)
+                .FromValue(0)
+                .set_PortSpeed(USB_SPEED_FULL)
+                .reg_value();
+          });
+    }
+  });
+
+  constexpr uint8_t kZeroPortSlot = 5;
+  xhci->SetDeviceInformation(kZeroPortSlot, /*port=*/0, std::nullopt);
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kZeroPortSlot).has_value());
+
+  constexpr uint8_t kPastMaxPortSlot = 6;
+  xhci->SetDeviceInformation(kPastMaxPortSlot, kMaxRootPort + 1, std::nullopt);
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kPastMaxPortSlot).has_value());
+
+  constexpr uint8_t kMaxBytePortSlot = 7;
+  xhci->SetDeviceInformation(kMaxBytePortSlot, /*port=*/255, std::nullopt);
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kMaxBytePortSlot).has_value());
+  EXPECT_EQ(oob_mmio_reads->load(), 0u);
+
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->Disconnect();
+  }
+  EXPECT_FALSE(xhci->GetDeviceSpeed(kSlot).has_value());
+}
+
 TEST_F(XhciMmioHarness, StopDrainsPendingControlAndTransferRequestsWithIoNotPresent) {
   UsbXhci* xhci = driver_test().driver();
   CommandCompletionEvent success_event;
@@ -3682,8 +3840,8 @@ TEST_F(XhciMmioHarness, StopHaltTimeoutLeavesPendingTransfersAndRingsPinned) {
   cmd_ctx->completer = std::move(cmd_bridge.completer);
   auto cmd_done = std::make_shared<bool>(false);
   auto cmd_status = std::make_shared<zx_status_t>(ZX_OK);
-  // Returning ZX_ERR_BAD_STATE from a continuation resumed during DrainUntilQuiescent() (mirroring
-  // EnumerateDevice() seeing a disconnected slot) must not invoke Shutdown() and deadlock while
+  // Returning ZX_ERR_BAD_STATE from a continuation resumed during DrainUntilQuiescent() (e.g., a
+  // fatal continuation error during shutdown) must not invoke Shutdown() and deadlock while
   // HCHalted == 0.
   xhci->ScheduleTask(0, cmd_bridge.consumer.promise()
                             .then([cmd_done, cmd_status](fpromise::result<TRB*, zx_status_t>& res)

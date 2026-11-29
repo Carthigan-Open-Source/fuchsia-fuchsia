@@ -28,6 +28,11 @@
 #include <lib/mmio-ptr/fake.h>
 #include <zircon/syscalls.h>
 
+#include <iterator>
+#include <optional>
+#include <utility>
+#include <variant>
+
 #include <fake-dma-buffer/fake-dma-buffer.h>
 #include <usb/descriptors.h>
 
@@ -72,6 +77,7 @@ struct TestState {
   uint64_t token = 0;
   uint8_t slot = 1;
   usb_speed_t speeds[32] = {};
+  bool inspect_nodes_created[32] = {};
 
   ~TestState() {
     while (!pending_operations.is_empty()) {
@@ -85,6 +91,13 @@ struct TestState {
 
 class EnumerationTests : public ::testing::Test {
  public:
+  struct CommandExpectations {
+    std::optional<uint8_t> completion_slot_id;
+    std::optional<uint8_t> expected_max_packet_size;
+    std::optional<uint8_t> expected_slot;
+    std::optional<bool> expected_bsr;
+  };
+
   void SetUp() override {
     ASSERT_TRUE(driver_test()
                     .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
@@ -118,6 +131,241 @@ class EnumerationTests : public ::testing::Test {
     ASSERT_EQ(hub_info->hub_state->GetPort(), hub_port);
     ASSERT_EQ(hub_info->hub_speed, speed);
     ASSERT_EQ(hub_info->multi_tt, multi_tt);
+  }
+
+  ::testing::AssertionResult DisconnectSlot(uint8_t slot_id) {
+    auto dev_state = driver_test_.driver()->GetDeviceState(slot_id - 1);
+    if (!dev_state) {
+      return ::testing::AssertionFailure()
+             << "Expected DeviceState for slot " << static_cast<int>(slot_id);
+    }
+    fbl::AutoLock _(&dev_state->transaction_lock());
+    dev_state->Disconnect();
+    return ::testing::AssertionSuccess();
+  }
+
+  static void DisposeUnexpectedOp(TRBContext& op) {
+    if (op.request.has_value() && std::holds_alternative<Request>(*op.request)) {
+      std::get<Request>(*op.request).Complete(ZX_ERR_CANCELED, 0);
+    }
+    if (op.trb != nullptr) {
+      FakeTRB::FromTRB(op.trb);
+      op.trb = nullptr;
+    }
+  }
+
+  ::testing::AssertionResult CompletePendingCommand(decltype(FakeTRB::Op) expected_op,
+                                                    uint32_t completion_code,
+                                                    CommandExpectations expected = {}) {
+    if (state_.pending_operations.is_empty()) {
+      return ::testing::AssertionFailure() << "Expected pending operation";
+    }
+    auto op = state_.pending_operations.pop_front();
+    if (op->trb == nullptr) {
+      DisposeUnexpectedOp(*op);
+      return ::testing::AssertionFailure() << "Expected non-null TRB on pending command";
+    }
+    auto trb = FakeTRB::FromTRB(op->trb);
+    if (trb->Op != expected_op) {
+      return ::testing::AssertionFailure() << "Expected Op " << std::to_underlying(expected_op)
+                                           << ", got " << std::to_underlying(trb->Op);
+    }
+    if (expected.expected_slot.has_value() && trb->slot != *expected.expected_slot) {
+      return ::testing::AssertionFailure()
+             << "Expected slot " << static_cast<int>(*expected.expected_slot) << ", got "
+             << trb->slot;
+    }
+    if (expected.expected_max_packet_size.has_value() &&
+        trb->max_packet_size != *expected.expected_max_packet_size) {
+      return ::testing::AssertionFailure()
+             << "Expected max_packet_size " << static_cast<int>(*expected.expected_max_packet_size)
+             << ", got " << static_cast<int>(trb->max_packet_size);
+    }
+    if (expected.expected_bsr.has_value() && trb->bsr != *expected.expected_bsr) {
+      return ::testing::AssertionFailure()
+             << "Expected bsr=" << *expected.expected_bsr << ", got " << trb->bsr;
+    }
+    auto* event = reinterpret_cast<CommandCompletionEvent*>(trb.get());
+    event->set_CompletionCode(completion_code);
+    if (expected.completion_slot_id.has_value()) {
+      event->set_SlotID(*expected.completion_slot_id);
+    }
+    if (!op->completer.has_value()) {
+      return ::testing::AssertionFailure() << "Expected completer on pending command";
+    }
+    op->completer->complete_ok(trb.get());
+    driver_test_.driver()->RunUntilIdle(0);
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult PopDeviceInformation(uint8_t expected_slot) {
+    if (state_.pending_operations.is_empty()) {
+      return ::testing::AssertionFailure() << "Expected SetDeviceInformation operation";
+    }
+    auto op = state_.pending_operations.pop_front();
+    if (op->trb == nullptr) {
+      DisposeUnexpectedOp(*op);
+      return ::testing::AssertionFailure() << "Expected non-null TRB on SetDeviceInformation";
+    }
+    auto trb = FakeTRB::FromTRB(op->trb);
+    if (trb->Op != FakeTRB::Op::SetDeviceInformation || trb->slot != expected_slot) {
+      return ::testing::AssertionFailure()
+             << "Expected SetDeviceInformation for slot " << static_cast<int>(expected_slot);
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult CompleteTimeout() {
+    if (state_.pending_operations.is_empty()) {
+      return ::testing::AssertionFailure() << "Expected Timeout operation";
+    }
+    auto op = state_.pending_operations.pop_front();
+    if (op->trb == nullptr) {
+      DisposeUnexpectedOp(*op);
+      return ::testing::AssertionFailure() << "Expected non-null TRB on Timeout";
+    }
+    auto trb = FakeTRB::FromTRB(op->trb);
+    if (trb->Op != FakeTRB::Op::Timeout || !trb->deadline.get()) {
+      return ::testing::AssertionFailure() << "Expected Timeout TRB with non-zero deadline";
+    }
+    if (!op->completer.has_value()) {
+      return ::testing::AssertionFailure() << "Expected completer on Timeout";
+    }
+    op->completer->complete_ok(nullptr);
+    driver_test_.driver()->RunUntilIdle(0);
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult CompleteDescriptorRead(uint16_t expected_length,
+                                                    uint8_t b_max_packet_size0,
+                                                    zx_status_t completion_status = ZX_OK) {
+    if (state_.pending_operations.is_empty()) {
+      return ::testing::AssertionFailure() << "Expected descriptor read operation";
+    }
+    auto op = state_.pending_operations.pop_front();
+    if (!op->request.has_value() || !std::holds_alternative<Request>(*op->request)) {
+      DisposeUnexpectedOp(*op);
+      return ::testing::AssertionFailure() << "Expected USB Request in pending operation";
+    }
+    auto req = std::move(std::get<Request>(*op->request));
+    if (req.request()->setup.w_length != expected_length) {
+      const uint16_t actual_length = req.request()->setup.w_length;
+      req.Complete(ZX_ERR_INVALID_ARGS, 0);
+      return ::testing::AssertionFailure()
+             << "Expected descriptor w_length=" << expected_length << ", got " << actual_length;
+    }
+    if (completion_status != ZX_OK) {
+      req.Complete(completion_status, 0);
+      driver_test_.driver()->RunUntilIdle(0);
+      return ::testing::AssertionSuccess();
+    }
+    usb_device_descriptor_t* descriptor;
+    zx_status_t status = req.Mmap(reinterpret_cast<void**>(&descriptor));
+    if (status != ZX_OK) {
+      req.Complete(status, 0);
+      return ::testing::AssertionFailure() << "Request Mmap failed: " << status;
+    }
+    descriptor->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
+    descriptor->b_max_packet_size0 = b_max_packet_size0;
+    req.Complete(ZX_OK, expected_length);
+    driver_test_.driver()->RunUntilIdle(0);
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult StartEnumeration(uint8_t port, uint8_t slot_id,
+                                              zx_status_t* completion_code) {
+    auto task = EnumerateDevice(driver_test_.driver(), port, std::nullopt)
+                    .then([completion_code](fpromise::result<void, zx_status_t>& result) {
+                      *completion_code = result.is_ok() ? ZX_OK : result.error();
+                      return result;
+                    });
+    driver_test_.driver()->ScheduleTask(0, std::move(task));
+    if (::testing::AssertionResult res =
+            CompletePendingCommand(FakeTRB::Op::EnableSlot, CommandCompletionEvent::Success,
+                                   {.completion_slot_id = slot_id});
+        !res) {
+      return res;
+    }
+    return PopDeviceInformation(slot_id);
+  }
+
+  ::testing::AssertionResult StartRetryEnumeration(uint8_t port, uint8_t initial_slot,
+                                                   uint8_t retry_slot,
+                                                   zx_status_t* completion_code) {
+    if (::testing::AssertionResult res = StartEnumeration(port, initial_slot, completion_code);
+        !res) {
+      return res;
+    }
+    if (::testing::AssertionResult res = CompletePendingCommand(
+            FakeTRB::Op::AddressDevice, CommandCompletionEvent::UsbTransactionError,
+            {.expected_slot = initial_slot});
+        !res) {
+      return res;
+    }
+    if (::testing::AssertionResult res =
+            CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                   {.expected_slot = initial_slot});
+        !res) {
+      return res;
+    }
+    if (::testing::AssertionResult res =
+            CompletePendingCommand(FakeTRB::Op::EnableSlot, CommandCompletionEvent::Success,
+                                   {.completion_slot_id = retry_slot});
+        !res) {
+      return res;
+    }
+    if (::testing::AssertionResult res = PopDeviceInformation(retry_slot); !res) {
+      return res;
+    }
+    return CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                  {.expected_slot = retry_slot, .expected_bsr = true});
+  }
+
+  struct SpeedMpsCase {
+    usb_speed_t speed;
+    uint8_t mps0;
+  };
+
+  static constexpr SpeedMpsCase kNonFullSpeedCases[] = {
+      {.speed = USB_SPEED_LOW, .mps0 = 8},
+      {.speed = USB_SPEED_HIGH, .mps0 = 64},
+      {.speed = USB_SPEED_SUPER, .mps0 = 9},
+  };
+
+  ::testing::AssertionResult VerifyDeviceOnline(uint8_t slot_id, uint8_t port, usb_speed_t speed,
+                                                const zx_status_t& completion_code) {
+    if (slot_id == 0 || slot_id > std::size(state_.inspect_nodes_created)) {
+      return ::testing::AssertionFailure() << "slot_id out of range: " << static_cast<int>(slot_id);
+    }
+    if (state_.pending_operations.is_empty()) {
+      return ::testing::AssertionFailure() << "Expected OnlineDevice operation";
+    }
+    auto op = state_.pending_operations.pop_front();
+    if (op->trb == nullptr) {
+      DisposeUnexpectedOp(*op);
+      return ::testing::AssertionFailure() << "Expected non-null TRB on OnlineDevice";
+    }
+    auto online_trb = FakeTRB::FromTRB(op->trb);
+    if (online_trb->Op != FakeTRB::Op::OnlineDevice) {
+      return ::testing::AssertionFailure() << "Expected Op::OnlineDevice";
+    }
+    if (online_trb->slot != slot_id || online_trb->port != port || online_trb->speed != speed) {
+      return ::testing::AssertionFailure()
+             << "OnlineDevice mismatch: slot=" << online_trb->slot << " port=" << online_trb->port
+             << " speed=" << online_trb->speed;
+    }
+    driver_test_.driver()->RunUntilIdle(0);
+    if (completion_code != ZX_OK) {
+      return ::testing::AssertionFailure() << "Expected ZX_OK, got " << completion_code;
+    }
+    if (!state_.inspect_nodes_created[slot_id - 1]) {
+      return ::testing::AssertionFailure()
+             << "Expected inspect node for slot " << static_cast<int>(slot_id);
+    }
+    if (!state_.pending_operations.is_empty()) {
+      return ::testing::AssertionFailure() << "Expected empty pending_operations";
+    }
+    return ::testing::AssertionSuccess();
   }
 
  private:
@@ -181,6 +429,20 @@ void UsbXhci::SetDeviceInformation(uint8_t slot, uint8_t port, const std::option
 
 std::optional<usb_speed_t> UsbXhci::GetDeviceSpeed(uint8_t slot) {
   auto& state = GetTestHarness<EnumerationTests>()->state();
+  if (slot == 0 || slot > std::size(state.speeds) ||
+      state.speeds[slot - 1] == fdescriptor::UsbSpeed::kUndefined) {
+    return std::nullopt;
+  }
+  auto dev_state = GetDeviceState(slot - 1);
+  if (!dev_state) {
+    return std::nullopt;
+  }
+  {
+    fbl::AutoLock _(&dev_state->transaction_lock());
+    if (dev_state->IsDisconnecting()) {
+      return std::nullopt;
+    }
+  }
   return state.speeds[slot - 1];
 }
 
@@ -246,6 +508,7 @@ TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id) {
   trb->Op = FakeTRB::Op::AddressDevice;
   trb->slot = slot_id;
   trb->port = port_id;
+  trb->bsr = false;
   // NOTE: The TRB for the purposes of the test is owned by our test harness.
   // In a real environment, this would be owned by the transfer ring (it would be
   // a TRB that would be inside of a DMA buffer, since it is shared between the
@@ -356,7 +619,13 @@ fpromise::promise<void, zx_status_t> UsbXhci::Timeout(uint16_t target_interrupte
   return interrupter(target_interrupter).Timeout(deadline);
 }
 
-void UsbXhci::CreateDeviceInspectNode(uint32_t slot, uint16_t vendor_id, uint16_t product_id) {}
+// NOLINTNEXTLINE(readability-make-member-function-const)
+void UsbXhci::CreateDeviceInspectNode(uint32_t slot, uint16_t vendor_id, uint16_t product_id) {
+  auto& state = GetTestHarness<EnumerationTests>()->state();
+  if (slot > 0 && slot <= std::size(state.inspect_nodes_created)) {
+    state.inspect_nodes_created[slot - 1] = true;
+  }
+}
 
 // TransferRing Methods
 zx_status_t TransferRing::DeinitIfActive() { return ZX_OK; }
@@ -729,7 +998,7 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   usb_device_descriptor_t* descriptor;
   ASSERT_OK(get_max_packet_size_request.Mmap(reinterpret_cast<void**>(&descriptor)));
   descriptor->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
-  descriptor->b_max_packet_size0 = 42;
+  descriptor->b_max_packet_size0 = 16;
   get_max_packet_size_request.Complete(ZX_OK, 8);
   driver_test().driver()->RunUntilIdle(0);
 
@@ -738,7 +1007,7 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   auto set_max_packet_size_trb = FakeTRB::FromTRB(set_max_packet_size->trb);
   ASSERT_EQ(set_max_packet_size_trb->Op, FakeTRB::Op::SetMaxPacketSize);
   ASSERT_EQ(set_max_packet_size_trb->slot, 2UL);
-  ASSERT_EQ(set_max_packet_size_trb->max_packet_size, 42UL);
+  ASSERT_EQ(set_max_packet_size_trb->max_packet_size, 16UL);
   reinterpret_cast<CommandCompletionEvent*>(set_max_packet_size_trb.get())
       ->set_CompletionCode(CommandCompletionEvent::Success);
   set_max_packet_size->completer->complete_ok(set_max_packet_size_trb.get());
@@ -907,5 +1176,286 @@ TEST_F(EnumerationTests, DisableSlotAfterFailedRetry) {
   ASSERT_EQ(disable_trb->slot, 2UL);
   EXPECT_NE(completion_code, ZX_OK);
 }
+
+namespace {
+
+TEST_F(EnumerationTests, EnumerateFullSpeedFailsAndDisablesSlotWhenSetMaxPacketSizeFails) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  ASSERT_TRUE(CompleteTimeout());
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
+
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::SetMaxPacketSize,
+                                     CommandCompletionEvent::ParameterError,
+                                     {.expected_max_packet_size = 32, .expected_slot = 1}));
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, EnumerateFullSpeedRejectsInvalidMaxPacketSize0) {
+  uint8_t next_slot = 1;
+  constexpr uint8_t kBadMps[] = {0, 9, 42};
+  for (uint8_t bad_mps : kBadMps) {
+    SCOPED_TRACE(static_cast<int>(bad_mps));
+    const uint8_t slot_id = next_slot++;
+    state().speeds[slot_id - 1] = USB_SPEED_FULL;
+    zx_status_t completion_code = ZX_ERR_INTERNAL;
+    ASSERT_TRUE(StartEnumeration(/*port=*/5, slot_id, &completion_code));
+
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                       {.expected_slot = slot_id}));
+    ASSERT_TRUE(CompleteTimeout());
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, bad_mps));
+
+    EXPECT_EQ(completion_code, ZX_ERR_IO);
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                       {.expected_slot = slot_id}));
+    ASSERT_TRUE(state().pending_operations.is_empty());
+  }
+}
+
+TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeTimeout) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+  ASSERT_TRUE(DisconnectSlot(/*slot_id=*/1));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeDeviceOnline) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  ASSERT_TRUE(CompleteTimeout());
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::SetMaxPacketSize, CommandCompletionEvent::Success,
+                                     {.expected_max_packet_size = 64, .expected_slot = 1}));
+  ASSERT_TRUE(DisconnectSlot(/*slot_id=*/1));
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/sizeof(usb_device_descriptor_t),
+                                     /*b_max_packet_size0=*/64));
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_FALSE(state().inspect_nodes_created[0]);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, RetryReturnsIoNotPresentWhenDisconnectedBeforeSpeedCheck) {
+  state().speeds[0] = USB_SPEED_FULL;
+  state().speeds[1] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(
+      StartRetryEnumeration(/*port=*/5, /*initial_slot=*/1, /*retry_slot=*/2, &completion_code));
+
+  // Simulate disconnect before UpdateMaxPacketSize() checks GetDeviceSpeed().
+  ASSERT_TRUE(DisconnectSlot(/*slot_id=*/2));
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 2}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, RetryFullSpeedFailsAndDisablesSlotWhenSetMaxPacketSizeFails) {
+  state().speeds[0] = USB_SPEED_FULL;
+  state().speeds[1] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(
+      StartRetryEnumeration(/*port=*/5, /*initial_slot=*/1, /*retry_slot=*/2, &completion_code));
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
+
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::SetMaxPacketSize,
+                                     CommandCompletionEvent::ParameterError,
+                                     {.expected_max_packet_size = 64, .expected_slot = 2}));
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 2}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, RetryNonFullSpeedSkipsSetMaxPacketSizeCommand) {
+  uint8_t next_slot = 1;
+  for (const auto& [speed, mps0] : kNonFullSpeedCases) {
+    SCOPED_TRACE(speed);
+    const uint8_t initial_slot = next_slot++;
+    const uint8_t retry_slot = next_slot++;
+    state().speeds[initial_slot - 1] = speed;
+    state().speeds[retry_slot - 1] = speed;
+
+    zx_status_t completion_code = ZX_ERR_INTERNAL;
+    ASSERT_TRUE(StartRetryEnumeration(/*port=*/5, initial_slot, retry_slot, &completion_code));
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, mps0));
+
+    // Low-Speed (fixed 8 bytes), High-Speed (fixed 64 bytes), and SuperSpeed
+    // (exponent bMaxPacketSize0=9 for 512 bytes) skip SetMaxPacketSizeCommand
+    // and proceed straight to BSR=0.
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                       {.expected_slot = retry_slot, .expected_bsr = false}));
+    if (speed != USB_SPEED_SUPER) {
+      ASSERT_TRUE(CompleteTimeout());
+    }
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, mps0));
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/sizeof(usb_device_descriptor_t), mps0));
+    ASSERT_TRUE(VerifyDeviceOnline(retry_slot, /*port=*/5, speed, completion_code));
+  }
+}
+
+TEST_F(EnumerationTests, EnumerateNonFullSpeedSkipsSetMaxPacketSizeCommand) {
+  uint8_t slot = 1;
+  for (const auto& [speed, mps0] : kNonFullSpeedCases) {
+    SCOPED_TRACE(speed);
+    const uint8_t slot_id = slot++;
+    state().speeds[slot_id - 1] = speed;
+
+    zx_status_t completion_code = ZX_ERR_INTERNAL;
+    ASSERT_TRUE(StartEnumeration(/*port=*/5, slot_id, &completion_code));
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                       {.expected_slot = slot_id}));
+    if (speed != USB_SPEED_SUPER) {
+      ASSERT_TRUE(CompleteTimeout());
+    }
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, mps0));
+
+    // Non-Full-Speed slots skip Evaluate Context and read the full descriptor.
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/sizeof(usb_device_descriptor_t), mps0));
+    ASSERT_TRUE(VerifyDeviceOnline(slot_id, /*port=*/5, speed, completion_code));
+  }
+}
+
+TEST_F(EnumerationTests, EnumerateFullSpeedPropagatesRejectedSetMaxPacketSizePromise) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  ASSERT_TRUE(CompleteTimeout());
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
+
+  ASSERT_FALSE(state().pending_operations.is_empty());
+  auto set_mps_op = state().pending_operations.pop_front();
+  if (set_mps_op->trb == nullptr) {
+    DisposeUnexpectedOp(*set_mps_op);
+    FAIL() << "Expected non-null TRB on SetMaxPacketSize";
+  }
+  auto set_mps_trb = FakeTRB::FromTRB(set_mps_op->trb);
+  ASSERT_EQ(set_mps_trb->Op, FakeTRB::Op::SetMaxPacketSize);
+  EXPECT_EQ(set_mps_trb->slot, 1u);
+  EXPECT_EQ(set_mps_trb->max_packet_size, 32);
+  ASSERT_TRUE(set_mps_op->completer.has_value());
+  set_mps_op->completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  driver_test().driver()->RunUntilIdle(0);
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests,
+       EnumerateReturnsIoNotPresentWhenDisconnectedBeforeUpdateMaxPacketSizeCheck) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  ASSERT_TRUE(CompleteTimeout());
+
+  ASSERT_TRUE(DisconnectSlot(/*slot_id=*/1));
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, RetryFullSpeedRejectsInvalidMaxPacketSize0) {
+  uint8_t next_slot = 1;
+  constexpr uint8_t kBadMps[] = {0, 9, 42};
+  for (uint8_t bad_mps : kBadMps) {
+    SCOPED_TRACE(static_cast<int>(bad_mps));
+    const uint8_t initial_slot = next_slot++;
+    const uint8_t retry_slot = next_slot++;
+    state().speeds[initial_slot - 1] = USB_SPEED_FULL;
+    state().speeds[retry_slot - 1] = USB_SPEED_FULL;
+
+    zx_status_t completion_code = ZX_ERR_INTERNAL;
+    ASSERT_TRUE(StartRetryEnumeration(/*port=*/5, initial_slot, retry_slot, &completion_code));
+    ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, bad_mps));
+
+    EXPECT_EQ(completion_code, ZX_ERR_IO);
+    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                       {.expected_slot = retry_slot}));
+    ASSERT_TRUE(state().pending_operations.is_empty());
+  }
+}
+
+TEST_F(EnumerationTests, EnumerateFullSpeedUpdatesMaxPacketSizeAndOnlinesDevice) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  ASSERT_TRUE(CompleteTimeout());
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::SetMaxPacketSize, CommandCompletionEvent::Success,
+                                     {.expected_max_packet_size = 32, .expected_slot = 1}));
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/sizeof(usb_device_descriptor_t),
+                                     /*b_max_packet_size0=*/32));
+  ASSERT_TRUE(VerifyDeviceOnline(/*slot_id=*/1, /*port=*/5, USB_SPEED_FULL, completion_code));
+}
+
+TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDescriptorReadFailsWithIoNotPresent) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  ASSERT_TRUE(CompleteTimeout());
+  ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/0,
+                                     ZX_ERR_IO_NOT_PRESENT));
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests,
+       EnumerateReturnsIoNotPresentWhenDisconnectedOnAddressDeviceTransactionError) {
+  state().speeds[0] = USB_SPEED_FULL;
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
+
+  // Simulate a mid-enumeration root-port unplug where PORTSC.PortSpeed clears
+  // before the queued PortStatusChangeEvent can call DeviceOffline()/Disconnect().
+  state().speeds[0] = USB_SPEED_UNDEFINED;
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice,
+                                     CommandCompletionEvent::UsbTransactionError,
+                                     {.expected_slot = 1}));
+
+  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
+                                     {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+}  // namespace
 
 }  // namespace usb_xhci

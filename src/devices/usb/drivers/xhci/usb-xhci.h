@@ -191,20 +191,6 @@ class UsbXhci : public fdf::DriverBase2,
 
   void CreateDeviceInspectNode(uint32_t slot, uint16_t vendor_id, uint16_t product_id);
 
-  // Returns whether or not a device is connected to the root hub.
-  // Always returns true for devices attached via a hub.
-  bool IsDeviceConnected(uint8_t slot) {
-    if (slot == 0) {
-      return false;
-    }
-    auto state = GetDeviceState(slot - 1);
-    if (!state) {
-      return false;
-    }
-    fbl::AutoLock _(&state->transaction_lock());
-    return !state->IsDisconnecting();
-  }
-
   // Disables a slot
   fpromise::promise<void, zx_status_t> DisableSlotCommand(uint32_t slot_id);
   fpromise::promise<void, zx_status_t> DisableSlotCommand(
@@ -217,9 +203,18 @@ class UsbXhci : public fdf::DriverBase2,
 
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id);
 
+  // Issues Evaluate Context to update Endpoint 0 MAX_PACKET_SIZE (Full-Speed
+  // sizes {8, 16, 32, 64} per USB 2.0 §9.6.1 Table 9-8). Returns
+  // ZX_ERR_INVALID_ARGS on invalid slot_id/bMaxPacketSize0, or
+  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting.
   TRBPromise SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketSize0);
 
-  std::optional<usb_speed_t> GetDeviceSpeed(uint8_t slot_id);
+  // Returns the speed for slot, or std::nullopt if the slot is invalid,
+  // absent, or disconnecting, its speed is undefined
+  // (fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined), or (for root-port
+  // devices) MMIO is unmapped, the port is out of range, or PORTSC reads
+  // all-ones.
+  std::optional<usb_speed_t> GetDeviceSpeed(uint8_t slot);
 
   usb_speed_t GetPortSpeed(uint8_t port_id) const;
 
@@ -238,6 +233,20 @@ class UsbXhci : public fdf::DriverBase2,
   // Returns true if the 1-based slot_id is within valid bounds for device_state_.
   bool IsValidSlotId(uint32_t slot_id) const {
     return slot_id != 0 && IsValidDeviceId(slot_id - 1);
+  }
+
+  // Returns true if b_max_packet_size0 is a valid Full-Speed Control Endpoint 0
+  // maximum packet size (8, 16, 32, or 64 bytes per USB 2.0 §9.6.1 Table 9-8).
+  static constexpr bool IsValidFullSpeedEndpoint0MaxPacketSize(uint8_t b_max_packet_size0) {
+    switch (b_max_packet_size0) {
+      case 8:
+      case 16:
+      case 32:
+      case 64:
+        return true;
+      default:
+        return false;
+    }
   }
 
   // Returns true if ep_address maps to a valid endpoint index.
