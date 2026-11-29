@@ -571,13 +571,13 @@
     },
     {
         "package": "fuchsia/third_party/rust-analyzer/linux-amd64",
-        "version": "git_revision:00825977ae82b9bcb984faede1367eff30ad0314",
-        "instance_id": "mF-MCO3xVH5TWbtu01xgEcs9T5vXVdXR85K8CieqYJkC"
+        "version": "git_revision:efc6ca74690b36e0b13961537ce043db912363f9",
+        "instance_id": "qUjX0gukjEMKsbQzaRrTakosCpulahBiy2bHPgIszFIC"
     },
     {
         "package": "fuchsia/third_party/rust-analyzer/mac-amd64",
-        "version": "git_revision:00825977ae82b9bcb984faede1367eff30ad0314",
-        "instance_id": "oLi1TrZNbExIknRMnYzzJI_m4lh1weHeZdxyTNk1ZhwC"
+        "version": "git_revision:efc6ca74690b36e0b13961537ce043db912363f9",
+        "instance_id": "qRsv07PO_MPvgU6DWaRVGgdbKk2roTzCC7KWN2hlYSYC"
     },
     {
         "package": "fuchsia/third_party/rust/host/linux-amd64",
