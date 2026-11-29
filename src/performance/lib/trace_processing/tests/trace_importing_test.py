@@ -43,7 +43,6 @@ class TraceImportingTest(unittest.TestCase):
         model_from_fxt: trace_model.Model = (
             trace_importing.create_model_from_trace_file_path(
                 os.path.join(self._runtime_deps_path, "model.fxt"),
-                without_json_conversion=True,
             )
         )
         test_utils.assertModelsEqual(self, model, model_from_fxt)

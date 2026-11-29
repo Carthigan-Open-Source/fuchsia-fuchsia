@@ -368,26 +368,29 @@ def create_model_from_trace_file_path(
     trace2json_path: str | os.PathLike[Any] | None = None,
     patterns: Set[str] | None = None,
     categories: Set[str] | None = None,
-    without_json_conversion: bool = False,
+    without_json_conversion: bool = True,
 ) -> trace_model.Model:
-    """Converts the specified trace file to JSON.
+    """Creates a trace Model from the specified trace file.
 
     Args:
-      trace_path: The path to the trace file to convert.
-      trace2json_path: The path to the trace2json executable. When unset, find
-          at a runtime_deps/trace2json location in a parent directory.
+      trace_path: The path to the trace file to import.
+      trace2json_path: The path to the trace2json executable (only used when
+          `without_json_conversion=False`). When unset, find at a
+          runtime_deps/trace2json location in a parent directory.
       patterns: Regexps to match against event names. Only events that match one or more of these
-                patterns will be included in the converted trace file.
+                patterns will be included in the imported model.
                 Pass None to include all events.
                 Pass the empty set to discard all events.
       categories: The names of categories to include. An event will be included if it either
                   matches one of the elements of `patterns`, OR it is in one of the categories
                   listed here.
                   Pass None or the empty set to defer entirely to `patterns`.
-      without_json_conversion: Whether to skip the json conversion and use the trace processor shell to query the trace file for events instead.
+      without_json_conversion: Whether to skip JSON conversion and query the trace file directly
+          via Perfetto Trace Processor. Defaults to True.
 
     Raises:
-      subprocess.CalledProcessError: The trace2json process returned an error.
+      subprocess.CalledProcessError: The trace2json process returned an error
+          (when `without_json_conversion=False`).
 
     Returns:
         A Model object.
