@@ -13,7 +13,7 @@ fuchsia_driver_dml("realtek-8211f-dml") {
 driver_bind_rules("rtl8211f_bind") {
   dml_label = ":realtek-8211f-dml"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.ethernet" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("realtek-8211f-driver") {

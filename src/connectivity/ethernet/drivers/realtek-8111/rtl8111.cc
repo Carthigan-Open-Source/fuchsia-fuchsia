@@ -18,6 +18,7 @@
 #include <threads.h>
 #include <zircon/types.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/device.h>
 #include <fbl/auto_lock.h>
 
@@ -104,7 +105,11 @@ class EthernetDevice : public DeviceType,
     edev->InitBuffers();
     edev->InitRegs();
 
-    status = edev->DdkAdd(ddk::DeviceAddArgs("rtl8111").set_proto_id(ZX_PROTOCOL_ETHERNET_IMPL));
+    const zx_device_str_prop_t props[] = {
+        ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,ethernet-impl"),
+    };
+    status = edev->DdkAdd(
+        ddk::DeviceAddArgs("rtl8111").set_proto_id(ZX_PROTOCOL_ETHERNET_IMPL).set_str_props(props));
     if (status != ZX_OK) {
       zxlogf(ERROR, "rtl8111: failed to add device: %s", zx_status_get_string(status));
       return status;

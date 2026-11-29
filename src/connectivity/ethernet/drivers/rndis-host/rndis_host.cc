@@ -17,6 +17,7 @@
 #include <threads.h>
 #include <zircon/listnode.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
 #include <usb/cdc.h>
@@ -601,7 +602,11 @@ zx_status_t RndisHost::AddDevice() {
     ZX_DEBUG_ASSERT(status == ZX_OK);
   }
 
-  status = DdkAdd(ddk::DeviceAddArgs("rndishost").set_proto_id(ZX_PROTOCOL_ETHERNET_IMPL));
+  const zx_device_str_prop_t props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,ethernet-impl"),
+  };
+  status = DdkAdd(
+      ddk::DeviceAddArgs("rndishost").set_proto_id(ZX_PROTOCOL_ETHERNET_IMPL).set_str_props(props));
   if (status != ZX_OK) {
     zxlogf(ERROR, "rndishost: failed to create device: %d", status);
     return status;

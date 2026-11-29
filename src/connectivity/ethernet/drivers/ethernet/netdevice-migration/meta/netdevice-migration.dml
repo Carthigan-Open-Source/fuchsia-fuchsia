@@ -7,7 +7,7 @@
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.ethernet.BIND_PROTOCOL.IMPL" },
+        bind: { compat: "fuchsia,ethernet-impl" },
     },
     capabilities: [
         { service: "fuchsia.hardware.network.driver.Service" },

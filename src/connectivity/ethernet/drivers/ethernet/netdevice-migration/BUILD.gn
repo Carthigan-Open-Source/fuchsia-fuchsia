@@ -9,7 +9,10 @@ import("//build/test.gni")
 
 group("tests") {
   testonly = true
-  deps = [ ":netdevice-migration-tests" ]
+  deps = [
+    ":netdevice-migration-bind_test",
+    ":netdevice-migration-tests",
+  ]
 }
 
 fuchsia_driver_dml("netdevice-migration-dml") {
@@ -21,7 +24,7 @@ driver_bind_rules("netdevice-migration-bind") {
   dml_label = ":netdevice-migration-dml"
   bind_output = "netdevice-migration.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.ethernet" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("src") {

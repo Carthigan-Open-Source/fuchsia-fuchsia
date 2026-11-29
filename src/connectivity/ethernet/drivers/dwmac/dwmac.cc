@@ -21,6 +21,7 @@
 #include <sys/types.h>
 #include <zircon/compiler.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/metadata_server.h>
 #include <fbl/algorithm.h>
 #include <fbl/auto_lock.h>
@@ -340,7 +341,10 @@ zx_status_t DWMacDevice::Create(void* ctx, zx_device_t* device) {
   }
   // TODO(braval): use proper device pointer, depending on how
   //               many PHY devices we have to load, from the metadata.
-  status = mac_function->DdkAdd(ddk::DeviceAddArgs("eth_phy"));
+  const zx_device_str_prop_t props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,eth-mac"),
+  };
+  status = mac_function->DdkAdd(ddk::DeviceAddArgs("eth_phy").set_str_props(props));
   if (status != ZX_OK) {
     zxlogf(ERROR, "DdkAdd for Eth Mac Function failed %d", status);
     return status;

@@ -3,14 +3,14 @@
         "name": "All Match",
         "expected": "match",
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.ethernet.BIND_PROTOCOL.MAC"
+            "fuchsia.COMPATIBLE": "\"fuchsia,eth-mac\""
         }
     },
     {
-        "name": "Incorrect protocol",
+        "name": "Incorrect compatible",
         "expected": "abort",
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.ethernet.BIND_PROTOCOL.IMPL"
+            "fuchsia.COMPATIBLE": "\"fuchsia,ethernet-impl\""
         }
     }
 ]

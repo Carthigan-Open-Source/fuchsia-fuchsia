@@ -22,6 +22,7 @@
 
 #include <optional>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb.h>
@@ -1002,7 +1003,10 @@ zx_status_t Asix88179Ethernet::Initialize() {
   }
   */
 
-  status = DdkAdd("ax88179");
+  const zx_device_str_prop_t props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,ethernet-impl"),
+  };
+  status = DdkAdd(ddk::DeviceAddArgs("ax88179").set_str_props(props));
   if (status != ZX_OK) {
     zxlogf(ERROR, "ax88179: failed to create device: %d", status);
     Shutdown();

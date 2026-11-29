@@ -8,6 +8,6 @@
         colocate: "true",
         compat: "driver/realtek-8211f.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.ethernet.BIND_PROTOCOL.MAC" },
+        bind: { compat: "fuchsia,eth-mac" },
     },
 }

@@ -20,6 +20,9 @@
 #include <zircon/assert.h>
 #include <zircon/listnode.h>
 
+#include <iterator>
+
+#include <bind/fuchsia/cpp/bind.h>
 #include <usb/usb-request.h>
 #include <usb/usb.h>
 
@@ -521,6 +524,12 @@ static int ax88772b_start_thread(void* arg) {
   uint16_t embed_phy = 0;
   uint16_t medium = 0;
   device_add_args_t args = {};
+  const zx_device_str_prop_t str_props[] = {
+      {
+          .key = bind_fuchsia::COMPATIBLE,
+          .property_value = str_prop_str_val("fuchsia,ethernet-impl"),
+      },
+  };
 
   // set some GPIOs
   zx_status_t status =
@@ -622,6 +631,8 @@ static int ax88772b_start_thread(void* arg) {
       .name = "ax88772b",
       .ctx = eth,
       .ops = &ax88772b_device_proto,
+      .str_props = str_props,
+      .str_prop_count = static_cast<uint32_t>(std::size(str_props)),
       .proto_id = ZX_PROTOCOL_ETHERNET_IMPL,
       .proto_ops = &ethernet_impl_ops,
   };

@@ -10,6 +10,7 @@
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_client.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/operation/ethernet.h>
@@ -22,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
@@ -569,7 +571,8 @@ zx::result<> UsbCdcEcm::Start(fdf::DriverContext context) {
   }
 
   const std::array<fuchsia_driver_framework::NodeProperty2, 1> properties = {
-      banjo_server_.property()};
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,ethernet-impl"),
+  };
   std::vector<fuchsia_driver_framework::Offer> offers = device_server_.CreateOffers2();
 
   zx::result child = AddChild(kChildNodeName, properties, offers);

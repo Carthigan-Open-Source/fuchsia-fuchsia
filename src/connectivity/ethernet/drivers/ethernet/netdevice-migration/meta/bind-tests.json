@@ -1,16 +1,16 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.ethernet.BIND_PROTOCOL.IMPL"
+            "fuchsia.COMPATIBLE": "\"fuchsia,ethernet-impl\""
         },
         "expected": "match",
-        "name": "Protocol Match"
+        "name": "Compatible Match"
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.ethernet.BIND_PROTOCOL.DEVICE"
+            "fuchsia.COMPATIBLE": "\"fuchsia,eth-mac\""
         },
         "expected": "abort",
-        "name": "Protocol Mismatch"
+        "name": "Compatible Mismatch"
     }
 ]

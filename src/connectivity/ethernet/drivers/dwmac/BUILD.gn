@@ -16,7 +16,6 @@ driver_bind_rules("dwmac_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.designware.platform",
-    "//src/devices/bind/fuchsia.ethernet",
     "//src/devices/bind/fuchsia.platform",
   ]
 }
@@ -44,6 +43,7 @@ fuchsia_cc_driver("dwmac-driver") {
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/memory_barriers",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",

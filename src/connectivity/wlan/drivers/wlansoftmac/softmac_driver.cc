@@ -12,6 +12,7 @@
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fdf/dispatcher.h>
@@ -38,6 +39,7 @@
 #include <optional>
 #include <utility>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/ref_ptr.h>
 #include <wlan/common/channel.h>
 #include <wlan/drivers/fidl_bridge.h>
@@ -134,7 +136,7 @@ void SoftmacDriver::Start(fdf::DriverContext context, fdf::StartCompleter comple
             .name = std::string("wlansoftmac-ethernet"),
             .offers2 = compat_server_.CreateOffers2(),
             .properties2 = {{
-                banjo_server_.property(),
+                fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,ethernet-impl"),
             }},
         }});
 

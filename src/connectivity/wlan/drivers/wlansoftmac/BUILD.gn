@@ -50,6 +50,7 @@ source_set("source_set") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/wlansoftmac/rust_driver/c-binding:wlansoftmac-c_headers",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/dev-operation",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
@@ -90,7 +91,6 @@ test("good-driver-tests") {
     "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.ethernet:fuchsia.ethernet_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
 }
