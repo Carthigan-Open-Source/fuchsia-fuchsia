@@ -41,6 +41,7 @@
 #include "src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host/mac_frame.h"
 #include "src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host/mock_spinel_host.h"
 #include "src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host/mock_spinel_host_fixture.h"
+#include "src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host/spinel_frame.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace ot_rcp::testing {
@@ -81,8 +82,8 @@ constexpr uint8_t kTransmitCount = 2;
 uint64_t ExpectedEui64(uint32_t node_id) { return Platform::kEui64Base | node_id; }
 
 // The far end of the RCP's Radio channel: accepts Attach, records every Transmit and replies to it
-// at once, as the real medium does when no other node hears the frame, unless told to hold the
-// replies, and delivers the frames the test injects over `NodeReceiver.Deliver`.
+// at once with the configured acknowledgment count, unless told to hold the replies, and delivers
+// the frames the test injects over `NodeReceiver.Deliver`.
 class FakeMedium : public fidl::Server<rfsim::Medium> {
  public:
   // A frame some node passed to `MediumTransmitter.Transmit`.
@@ -121,6 +122,8 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
     return true;
   }
 
+  // How many nodes the Transmit replies report as having acknowledged the frame.
+  void set_acks(uint32_t acks) { acks_ = acks; }
   // From now on, Transmit is recorded but not replied to until ReleaseTransmit().
   void HoldTransmits() { hold_transmits_ = true; }
   // Replies to the first attached node's held Transmit. Returns false if none is held.
@@ -152,15 +155,14 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
         held_transmit_ = completer.ToAsync();
         return;
       }
-      // No other node hears the frame.
-      completer.Reply({{.acks = 0}});
+      completer.Reply({{.acks = medium_.acks_}});
     }
 
     bool ReleaseTransmit() {
       if (!held_transmit_.has_value()) {
         return false;
       }
-      std::exchange(held_transmit_, std::nullopt)->Reply({{.acks = 0}});
+      std::exchange(held_transmit_, std::nullopt)->Reply({{.acks = medium_.acks_}});
       return true;
     }
 
@@ -186,6 +188,7 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
   async_dispatcher_t* const dispatcher_;
   std::vector<uint32_t> attached_node_ids_;
   std::vector<Transmission> transmissions_;
+  uint32_t acks_ = 0;
   bool hold_transmits_ = false;
   std::vector<std::unique_ptr<Radio>> radios_;
   fidl::ServerBindingGroup<rfsim::Medium> bindings_;
@@ -957,6 +960,56 @@ TEST_F(SpinelDeviceServerTest, ReceivedFrameReachesHost) {
   RunLoopUntilIdle();
   EXPECT_FALSE(host.TakeFrame(is_received_frame).has_value())
       << "only the frame on the receive channel may reach the host";
+  ASSERT_NO_FATAL_FAILURE(ExpectResponsive(host));
+  ExpectHealthy(host);
+}
+
+// A unicast frame that requests an acknowledgment completes with OK when the medium reports that a
+// node acknowledged it.
+TEST_F(SpinelDeviceServerTest, UnicastAckRequestedTransmitIsAcked) {
+  constexpr uint16_t kPanId = 0xface;
+  constexpr uint16_t kSrcShort = 0x0002;
+  constexpr uint16_t kDstShort = 0x0003;
+  constexpr uint8_t kChannel = OT_RADIO_2P4GHZ_OQPSK_CHANNEL_MIN + 2;
+
+  MockSpinelHost host;
+  ASSERT_NO_FATAL_FAILURE(StartBindAndOpen(host));
+  ASSERT_NO_FATAL_FAILURE(WaitForAttach());
+  ASSERT_NO_FATAL_FAILURE(EnableRawLink(host, kPanId, kSrcShort, kChannel));
+  medium().set_acks(1);
+
+  const std::vector<uint8_t> psdu =
+      UnicastAckRequestedDataFrame(kPanId, kDstShort, kSrcShort, /*seq=*/0x42);
+  std::optional<SpinelFrame> response = Transact(
+      host, SPINEL_CMD_PROP_VALUE_SET, SPINEL_PROP_STREAM_RAW, StreamRawValue(psdu, kChannel));
+  ASSERT_TRUE(response.has_value());
+  std::optional<StreamRawTxDone> done = ParseStreamRawTxDone(*response);
+  ASSERT_TRUE(done.has_value()) << response->Describe();
+  EXPECT_EQ(done->status, unsigned{SPINEL_STATUS_OK});
+  // The synthesized acknowledgment always sets Frame Pending.
+  EXPECT_TRUE(done->frame_pending);
+  ASSERT_NO_FATAL_FAILURE(ExpectResponsive(host));
+  ExpectHealthy(host);
+}
+
+// The RCP acknowledges a frame sent to the short address the host set over Spinel, in its reply to
+// the medium and without transmitting anything. Which frames get acknowledged is covered by
+// radio_unittest.cc.
+TEST_F(SpinelDeviceServerTest, AckRequestedFrameForTheRcpIsAcked) {
+  constexpr uint16_t kPanId = 0xface;
+  constexpr uint16_t kShortAddress = 0x0002;
+  constexpr uint16_t kPeerShortAddress = 0x0005;
+  constexpr uint8_t kChannel = OT_RADIO_2P4GHZ_OQPSK_CHANNEL_MIN + 4;
+
+  MockSpinelHost host;
+  ASSERT_NO_FATAL_FAILURE(StartBindAndOpen(host));
+  ASSERT_NO_FATAL_FAILURE(WaitForAttach());
+  ASSERT_NO_FATAL_FAILURE(EnableRawLink(host, kPanId, kShortAddress, kChannel));
+
+  EXPECT_TRUE(DeliverAndWaitForReply(
+      kChannel, UnicastAckRequestedDataFrame(kPanId, kShortAddress, kPeerShortAddress, 0x55),
+      /*rssi_dbm=*/-60, /*lqi=*/255));
+  EXPECT_TRUE(transmissions().empty());
   ASSERT_NO_FATAL_FAILURE(ExpectResponsive(host));
   ExpectHealthy(host);
 }

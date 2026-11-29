@@ -9,6 +9,7 @@
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -72,9 +73,14 @@ class RadioMedium {
 // Stub IEEE 802.15.4 radio for ot-rcp-fuchsia.
 //
 // The radio keeps a Disabled/Sleep/Receive/Transmit state machine. Transmitted frames are handed to
-// the RadioMedium, and TxDone is reported once the medium says the frame is out. Frames the medium
-// delivers reach OpenThread only while the radio is in Receive on their channel; acknowledgments
-// are dropped, since nothing waits for them yet. No hardware capabilities are reported.
+// the RadioMedium, and TxDone is reported once every node that hears the frame has answered. A
+// 2003/2006 frame that asks for an acknowledgment then completes with an Imm-Ack if some node
+// acknowledged it, and with NO_ACK otherwise. Frames the medium delivers, except acknowledgments,
+// reach OpenThread while the radio is in Receive on their channel, or transmits on it. The radio
+// acknowledges 2003/2006 data and MAC command frames addressed to it that ask for an
+// acknowledgment, always with Frame Pending set; no acknowledgment frames cross the medium. The
+// only capability reported is the acknowledgment timeout, since the radio reports the
+// acknowledgment itself.
 //
 // One instance is owned by the Platform (see platform.h) and is reached through
 // `Platform::Get().radio()`; the otPlatRadio* entry points in ot_radio_platform.cc forward to it.
@@ -83,9 +89,13 @@ class RadioMedium {
 class Radio : public RadioReceiver {
  public:
   // Settings the host changes over Spinel (PROP_PHY_TX_POWER, PROP_PHY_CCA_THRESHOLD, ...), with
-  // their power-on defaults. The defaults match OpenThread's simulation platform.
+  // their power-on defaults. The defaults match OpenThread's simulation platform, except the
+  // addresses, which start unset, as in OpenThread's MAC.
   struct Config {
     otRadioState state = OT_RADIO_STATE_DISABLED;
+    otPanId pan_id = OT_PANID_BROADCAST;
+    otShortAddress short_address = OT_RADIO_INVALID_SHORT_ADDR;
+    otExtAddress extended_address = {};  // Little-endian, as OpenThread passes it.
     bool promiscuous = false;
     bool coex_enabled = false;
     int8_t tx_power = 0;         // dBm
@@ -127,13 +137,19 @@ class Radio : public RadioReceiver {
   otError Receive(otInstance* instance, uint8_t channel);
 
   // Transmission.
+  // Length of the Imm-Ack reported with TxDone: frame control (2), sequence number (1), FCS (2).
+  static constexpr size_t kImmAckLength = 5;
   otRadioFrame* GetTransmitBuffer() { return &tx_frame_; }
   otError Transmit(otInstance* instance, otRadioFrame* frame);
 
-  // RadioReceiver. Reports the frame with otPlatRadioReceiveDone() if the radio is in Receive on
-  // the frame's channel and the frame is not an acknowledgment; drops it otherwise.
-  // TODO(https://fxbug.dev/569784945): Acknowledge frames; never does for now.
+  // RadioReceiver. See the class comment for what is reported to OpenThread and acknowledged.
   bool HandleReceivedFrame(const ReceivedFrame& received) override;
+
+  void SetPanId(otPanId pan_id) { config_.pan_id = pan_id; }
+  void SetShortAddress(otShortAddress short_address) { config_.short_address = short_address; }
+  void SetExtendedAddress(const otExtAddress& extended_address) {
+    config_.extended_address = extended_address;
+  }
 
   // Environment.
   int8_t GetRssi() const { return environment_.rssi; }
@@ -161,9 +177,10 @@ class Radio : public RadioReceiver {
 
   void AbortTransmit();
   void CompleteTransmit();
-  // Reports TxDone for the in-flight transmission. `token` must be the live `tx_token_`; callers
-  // holding only a weak reference lock it first, and skip the call if it expired.
-  void OnMediumDone(const std::shared_ptr<TxToken>& token);
+  // Reports TxDone for the in-flight transmission, which `acks` nodes acknowledged. `token` must be
+  // the live `tx_token_`; callers holding only a weak reference lock it first, and skip the call if
+  // it expired.
+  void OnMediumDone(const std::shared_ptr<TxToken>& token, uint32_t acks);
 
   async_dispatcher_t* const dispatcher_;
   RadioMedium& medium_;
@@ -176,6 +193,9 @@ class Radio : public RadioReceiver {
   uint8_t rx_psdu_[OT_RADIO_FRAME_MAX_SIZE] = {};
   otRadioFrame tx_frame_ = {};
   uint8_t tx_psdu_[OT_RADIO_FRAME_MAX_SIZE] = {};
+  // The Imm-Ack reported with TxDone when a node acknowledged the transmitted frame.
+  otRadioFrame ack_frame_ = {};
+  uint8_t ack_psdu_[kImmAckLength] = {};
   // Instance to report completion to; non-null only while a transmission is in flight.
   otInstance* tx_instance_ = nullptr;
   std::shared_ptr<TxToken> tx_token_;

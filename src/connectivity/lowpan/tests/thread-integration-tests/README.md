@@ -21,8 +21,8 @@ manifest automatically). See `formation/BUILD.gn`. List it in `BUILD.gn`.
 
 ## Limitations
 
-* `ot-rcp-fuchsia` does not generate or process IEEE 802.15.4 acknowledgments yet
-  ([fxbug.dev/569784945](https://fxbug.dev/569784945)), so unicast transmissions fail with `NO_ACK`:
-  only single-node scenarios work.
+* `ot-rcp-fuchsia` acknowledges only IEEE 802.15.4-2003/2006 frames: IEEE 802.15.4-2015 frames
+  (CSL, Enh-Ack probing) are not acknowledged ([fxbug.dev/569784945](https://fxbug.dev/569784945)).
+  Sleepy end devices are untested.
 * Some capabilities lowpan-ot-driver uses are left unrouted; see `DRIVER_PROTOCOLS_FROM_NETSTACK`
   in `common/src/node.rs`.

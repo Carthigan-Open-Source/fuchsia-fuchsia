@@ -16,11 +16,13 @@
 #include <cstring>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <openthread/platform/radio.h>
 
+#include "src/connectivity/openthread/tests/ot-rcp-fuchsia/rcp/platform/ieee802154.h"
 #include "src/connectivity/openthread/tests/ot-rcp-fuchsia/rcp/platform/platform.h"
 
 namespace {
@@ -34,6 +36,7 @@ struct ReportedFrame {
   int8_t rssi;
   uint8_t lqi;
   uint64_t timestamp;
+  bool acked_with_frame_pending = false;
 
   bool operator==(const ReportedFrame&) const = default;
 };
@@ -93,6 +96,7 @@ void otPlatRadioReceiveDone(otInstance* aInstance, otRadioFrame* aFrame, otError
       .rssi = aFrame->mInfo.mRxInfo.mRssi,
       .lqi = aFrame->mInfo.mRxInfo.mLqi,
       .timestamp = aFrame->mInfo.mRxInfo.mTimestamp,
+      .acked_with_frame_pending = aFrame->mInfo.mRxInfo.mAckedWithFramePending,
   });
 }
 
@@ -104,13 +108,8 @@ namespace {
 constexpr uint32_t kNodeId = 7;
 constexpr uint8_t kChannel = 15;
 
-// Referencing IEEE 802.15.4-2015 §7.2.1 Frame Control Field.
-constexpr uint8_t kFcfTypeData = 0x1;
-constexpr uint8_t kFcfAckRequest = 1 << 5;
-constexpr uint8_t kFcfPanIdCompression = 1 << 6;
-constexpr uint8_t kFcfDstAddrShort = 0b10 << 2;
-constexpr uint8_t kFcfVersion2003 = 0b00 << 4;
-constexpr uint8_t kFcfSrcAddrShort = 0b10 << 6;
+// Sequence number of the frames PrepareFrame() builds.
+constexpr uint8_t kTxSeq = 0x37;
 
 // Length of a minimal data frame: 9-byte MHR (FCF 2, sequence 1, destination PAN ID 2,
 // short destination 2, short source 2) + 5-byte payload + 2-byte FCS.
@@ -166,6 +165,7 @@ class RadioTest : public ::testing::Test {
     frame->mLength = kFrameLength;
     frame->mPsdu[0] = kFcfTypeData | kFcfPanIdCompression | (ack_request ? kFcfAckRequest : 0);
     frame->mPsdu[1] = kFcfDstAddrShort | kFcfVersion2003 | kFcfSrcAddrShort;
+    frame->mPsdu[2] = kTxSeq;
     return frame;
   }
 
@@ -347,11 +347,12 @@ class HoldingMedium : public RadioMedium {
   // The radio currently registered for received frames, or null.
   RadioReceiver* receiver() const { return receiver_; }
 
-  // Runs the held `done`, as the medium's reply would: nobody acknowledged the frame.
-  void Release() {
+  // Runs the held `done`, as the medium's reply would, with `acks` nodes having acknowledged the
+  // frame.
+  void Release(uint32_t acks = 0) {
     ASSERT_TRUE(pending_done_) << "nothing to release";
     DoneFn done = std::move(pending_done_);
-    done(0);
+    done(acks);
   }
 
  private:
@@ -359,6 +360,56 @@ class HoldingMedium : public RadioMedium {
   DoneFn pending_done_;
   RadioReceiver* receiver_ = nullptr;
 };
+
+// Addresses the host gives the radio in the acknowledgment tests.
+constexpr otPanId kPanId = 0xface;
+constexpr otShortAddress kShortAddress = 0x0001;
+constexpr otExtAddress kExtAddress = {{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}};
+
+// Short address of another node.
+constexpr otShortAddress kOtherShortAddress = 0x0002;
+
+// A frame for the acknowledgment tests. By default it is addressed to the radio and asks for an
+// acknowledgment.
+struct FrameSpec {
+  uint8_t seq = 0;
+  std::variant<otShortAddress, otExtAddress> dst = kShortAddress;
+  bool ack_request = true;
+  // The destination PAN ID.
+  otPanId pan_id = kPanId;
+  uint8_t type = kFcfTypeData;
+  uint8_t version = kFcfVersion2003;
+};
+
+// The frame `spec` describes, from short address 0x0009, with no payload and a zero FCS.
+std::vector<uint8_t> FrameTo(const FrameSpec& spec) {
+  const uint8_t dst_mode =
+      std::holds_alternative<otShortAddress>(spec.dst) ? kFcfDstAddrShort : kFcfDstAddrExtended;
+  std::vector<uint8_t> psdu = {
+      static_cast<uint8_t>(unsigned{spec.type} | kFcfPanIdCompression |
+                           (spec.ack_request ? kFcfAckRequest : 0u)),
+      static_cast<uint8_t>(unsigned{dst_mode} | spec.version | kFcfSrcAddrShort),
+      spec.seq,
+      static_cast<uint8_t>(spec.pan_id & 0xffu),
+      static_cast<uint8_t>(unsigned{spec.pan_id} >> 8u),
+  };
+  if (const otShortAddress* dst = std::get_if<otShortAddress>(&spec.dst)) {
+    psdu.insert(psdu.end(), {static_cast<uint8_t>(*dst & 0xffu), static_cast<uint8_t>(*dst >> 8u)});
+  } else {
+    const otExtAddress& ext = std::get<otExtAddress>(spec.dst);
+    psdu.insert(psdu.end(), std::begin(ext.m8), std::end(ext.m8));
+  }
+  // Source address, then FCS.
+  psdu.insert(psdu.end(), {0x09, 0x00, 0x00, 0x00});
+  return psdu;
+}
+
+// `psdu` cut to `size` bytes.
+std::vector<uint8_t> Truncated(std::vector<uint8_t> psdu, size_t size) {
+  ZX_ASSERT(size < psdu.size());
+  psdu.resize(size);
+  return psdu;
+}
 
 class RadioMediumTest : public RadioTest {
  protected:
@@ -386,6 +437,20 @@ class RadioMediumTest : public RadioTest {
     psdu[1] = kFcfDstAddrShort | kFcfVersion2003 | kFcfSrcAddrShort;
     psdu[2] = seq;
     return psdu;
+  }
+
+  // Gives the radio the addresses the host would, and starts a frame of `kTxSeq` and `version`
+  // that asks for an acknowledgment, which the medium then holds.
+  void StartTransmitWithAckRequest(uint8_t version = kFcfVersion2003) {
+    otPlatRadioSetPanId(FakeInstance(), kPanId);
+    otPlatRadioSetShortAddress(FakeInstance(), kShortAddress);
+    otPlatRadioSetExtendedAddress(FakeInstance(), &kExtAddress);
+    ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+    otRadioFrame* frame = PrepareFrame(/*ack_request=*/true);
+    frame->mPsdu[1] = static_cast<uint8_t>(unsigned{kFcfDstAddrShort} | version | kFcfSrcAddrShort);
+    ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+    loop_.RunUntilIdle();
+    ASSERT_TRUE(medium_.holding());
   }
 
   // Outlives `platform_`, which TearDown() resets.
@@ -540,12 +605,6 @@ TEST_F(RadioMediumTest, ReceivedFrameIsDroppedUnlessReceivingOnItsChannel) {
 
   Deliver(kChannel + 1, psdu);  // Another channel.
 
-  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), PrepareFrame(/*ack_request=*/false)),
-            OT_ERROR_NONE);
-  Deliver(kChannel, psdu);  // Transmitting on kChannel.
-  loop_.RunUntilIdle();
-  ASSERT_NO_FATAL_FAILURE(medium_.Release());
-
   ASSERT_EQ(otPlatRadioSleep(FakeInstance()), OT_ERROR_NONE);
   Deliver(kChannel, psdu);  // Asleep with receive_channel_ == kChannel.
 
@@ -573,6 +632,117 @@ TEST_F(RadioMediumTest, ReceivedFrameIsFilteredByTypeAndLength) {
   ASSERT_EQ(SubMac().received.size(), 2u);
   EXPECT_EQ(SubMac().received[0].psdu, min_psdu);
   EXPECT_EQ(SubMac().received[1].psdu, max_psdu);
+}
+
+// Every received frame is passed up, but only a 2003/2006 data or MAC command frame that asks for
+// an acknowledgment and is addressed to this radio alone is acknowledged, always with Frame
+// Pending set: the radio has no source match table.
+TEST_F(RadioMediumTest, AcknowledgesFramesAddressedToIt) {
+  otPlatRadioSetPanId(FakeInstance(), kPanId);
+  otPlatRadioSetShortAddress(FakeInstance(), kShortAddress);
+  otPlatRadioSetExtendedAddress(FakeInstance(), &kExtAddress);
+  ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+
+  const struct {
+    const char* name;
+    std::vector<uint8_t> frame;
+    bool acked;
+  } cases[] = {
+      {.name = "short address", .frame = FrameTo({.seq = 0x01}), .acked = true},
+      {
+          .name = "extended address",
+          .frame = FrameTo({.seq = 0x05, .dst = kExtAddress}),
+          .acked = true,
+      },
+      {
+          .name = "broadcast PAN ID",
+          .frame = FrameTo({.seq = 0x02, .pan_id = OT_PANID_BROADCAST}),
+          .acked = true,
+      },
+      {
+          .name = "2006 frame",
+          .frame = FrameTo({.seq = 0x03, .version = kFcfVersion2006}),
+          .acked = true,
+      },
+      {
+          .name = "MAC command",
+          .frame = FrameTo({.seq = 0x04, .type = kFcfTypeCommand}),
+          .acked = true,
+      },
+      {
+          .name = "no acknowledgment requested",
+          .frame = FrameTo({.seq = 0x06, .ack_request = false}),
+      },
+      {.name = "another node", .frame = FrameTo({.seq = 0x07, .dst = kOtherShortAddress})},
+      {.name = "another PAN", .frame = FrameTo({.seq = 0x08, .pan_id = 0x1234})},
+      {
+          .name = "broadcast",
+          .frame = FrameTo({.seq = 0x09, .dst = otShortAddress{OT_RADIO_BROADCAST_SHORT_ADDR}}),
+      },
+      {.name = "2015 frame", .frame = FrameTo({.seq = 0x0a, .version = kFcfVersion2015})},
+      // Too short for the destination address and an FCS.
+      {.name = "truncated short address", .frame = Truncated(FrameTo({.seq = 0x0e}), 8)},
+      {
+          .name = "truncated extended address",
+          .frame = Truncated(FrameTo({.seq = 0x0f, .dst = kExtAddress}), 14),
+      },
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_EQ(Deliver(kChannel, c.frame), c.acked);
+    ASSERT_FALSE(SubMac().received.empty());
+    EXPECT_EQ(SubMac().received.back().psdu, c.frame);
+    EXPECT_EQ(SubMac().received.back().acked_with_frame_pending, c.acked);
+  }
+  // Acknowledgments go back in the replies to the medium, not over the air.
+  EXPECT_EQ(medium_.transmissions(), 0);
+}
+
+// See otPlatRadioEnableSrcMatch().
+TEST_F(RadioTest, HasNoSourceMatchTable) {
+  EXPECT_EQ(otPlatRadioAddSrcMatchShortEntry(FakeInstance(), kShortAddress), OT_ERROR_NO_BUFS);
+  EXPECT_EQ(otPlatRadioAddSrcMatchExtEntry(FakeInstance(), &kExtAddress), OT_ERROR_NO_BUFS);
+}
+
+// A frame that asks for an acknowledgment succeeds when the medium reports that a node
+// acknowledged it, with the Imm-Ack that node would have sent.
+TEST_F(RadioMediumTest, AcknowledgedTransmitSucceedsWithImmAck) {
+  ASSERT_NO_FATAL_FAILURE(StartTransmitWithAckRequest());
+  ASSERT_NO_FATAL_FAILURE(medium_.Release(/*acks=*/1));
+  EXPECT_EQ(SubMac().tx_done_calls, 1);
+  EXPECT_EQ(SubMac().last_done_error, OT_ERROR_NONE);
+  ASSERT_NE(SubMac().last_done_ack, nullptr);
+  const otRadioFrame& ack = *SubMac().last_done_ack;
+  EXPECT_EQ(
+      std::vector<uint8_t>(ack.mPsdu, ack.mPsdu + ack.mLength),
+      (std::vector<uint8_t>{kFcfTypeAck | kFcfFramePending, kFcfVersion2003, kTxSeq, 0x00, 0x00}));
+  EXPECT_EQ(ack.mChannel, kChannel);
+  // The radio cannot measure the acknowledging node's signal.
+  EXPECT_EQ(ack.mInfo.mRxInfo.mRssi, OT_RADIO_RSSI_INVALID);
+  EXPECT_EQ(ack.mInfo.mRxInfo.mLqi, OT_RADIO_LQI_NONE);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_RECEIVE);
+}
+
+TEST_F(RadioMediumTest, UnacknowledgedTransmitFailsWithNoAck) {
+  ASSERT_NO_FATAL_FAILURE(StartTransmitWithAckRequest());
+  ASSERT_NO_FATAL_FAILURE(medium_.Release(/*acks=*/0));
+  EXPECT_EQ(SubMac().tx_done_calls, 1);
+  EXPECT_EQ(SubMac().last_done_error, OT_ERROR_NO_ACK);
+  EXPECT_EQ(SubMac().last_done_ack, nullptr);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_RECEIVE);
+}
+
+// While transmitting, the radio receives, and acknowledges, frames on the transmit channel, so that
+// two nodes transmitting to each other at once acknowledge each other.
+TEST_F(RadioMediumTest, AcknowledgesOnTransmitChannelWhileTransmitting) {
+  ASSERT_NO_FATAL_FAILURE(StartTransmitWithAckRequest());
+  EXPECT_FALSE(Deliver(kChannel + 1, FrameTo({.seq = 0x51})));
+  EXPECT_TRUE(Deliver(kChannel, FrameTo({.seq = 0x52})));
+  ASSERT_EQ(SubMac().received.size(), 1u);
+  EXPECT_EQ(SubMac().received[0].psdu, FrameTo({.seq = 0x52}));
+  EXPECT_EQ(SubMac().tx_done_calls, 0);
+  ASSERT_NO_FATAL_FAILURE(medium_.Release(/*acks=*/1));
+  EXPECT_EQ(SubMac().last_done_error, OT_ERROR_NONE);
 }
 
 }  // namespace

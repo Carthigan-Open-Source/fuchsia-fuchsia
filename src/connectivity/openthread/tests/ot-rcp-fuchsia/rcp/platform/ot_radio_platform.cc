@@ -81,17 +81,17 @@ otError otPlatRadioEnergyScan(otInstance* aInstance, uint8_t aScanChannel, uint1
 
 void otPlatRadioSetPanId(otInstance* aInstance, otPanId aPanId) {
   OT_UNUSED_VARIABLE(aInstance);
-  OT_UNUSED_VARIABLE(aPanId);
+  Platform::Get().radio().SetPanId(aPanId);
 }
 
 void otPlatRadioSetExtendedAddress(otInstance* aInstance, const otExtAddress* aExtAddress) {
   OT_UNUSED_VARIABLE(aInstance);
-  OT_UNUSED_VARIABLE(aExtAddress);
+  Platform::Get().radio().SetExtendedAddress(*aExtAddress);
 }
 
 void otPlatRadioSetShortAddress(otInstance* aInstance, otShortAddress aShortAddress) {
   OT_UNUSED_VARIABLE(aInstance);
-  OT_UNUSED_VARIABLE(aShortAddress);
+  Platform::Get().radio().SetShortAddress(aShortAddress);
 }
 
 bool otPlatRadioGetPromiscuous(otInstance* aInstance) {
@@ -124,6 +124,11 @@ otError otPlatRadioSetCcaEnergyDetectThreshold(otInstance* aInstance, int8_t aTh
   return Platform::Get().radio().SetCcaEnergyDetectThreshold(aThreshold);
 }
 
+// The radio has no source match table: adding an entry fails with OT_ERROR_NO_BUFS, which keeps
+// OpenThread's source match disabled (it enables it only once all pending entries are added), so
+// every Imm-Ack sets Frame Pending, as OpenThread's nexus simulation radio does with source match
+// disabled (see its `Radio::HasFramePendingFor()`): a parent thus answers the data polls of its
+// sleepy children. Clearing entries is then a no-op.
 void otPlatRadioEnableSrcMatch(otInstance* aInstance, bool aEnable) {
   OT_UNUSED_VARIABLE(aInstance);
   OT_UNUSED_VARIABLE(aEnable);
@@ -132,13 +137,13 @@ void otPlatRadioEnableSrcMatch(otInstance* aInstance, bool aEnable) {
 otError otPlatRadioAddSrcMatchShortEntry(otInstance* aInstance, otShortAddress aShortAddress) {
   OT_UNUSED_VARIABLE(aInstance);
   OT_UNUSED_VARIABLE(aShortAddress);
-  return OT_ERROR_NONE;
+  return OT_ERROR_NO_BUFS;
 }
 
 otError otPlatRadioAddSrcMatchExtEntry(otInstance* aInstance, const otExtAddress* aExtAddress) {
   OT_UNUSED_VARIABLE(aInstance);
   OT_UNUSED_VARIABLE(aExtAddress);
-  return OT_ERROR_NONE;
+  return OT_ERROR_NO_BUFS;
 }
 
 otError otPlatRadioClearSrcMatchShortEntry(otInstance* aInstance, otShortAddress aShortAddress) {

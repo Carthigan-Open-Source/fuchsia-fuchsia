@@ -51,6 +51,7 @@ if (is_fuchsia) {
   source_set("rcp-test-headers") {
     testonly = true
     public = [
+      "rcp/platform/ieee802154.h",
       "rcp/platform/platform.h",
       "rcp/platform/radio.h",
       "rcp/rcp_instance.h",

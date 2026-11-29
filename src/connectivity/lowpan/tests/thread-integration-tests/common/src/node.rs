@@ -383,6 +383,11 @@ impl<'a> Node<'a> {
             .context("stopping lowpan-ot-driver")
     }
 
+    /// Stops the node's `mdns`.
+    pub(crate) async fn stop_mdns(&self) -> Result<(), anyhow::Error> {
+        self.realm.stop_child_component(child::MDNS).await.context("stopping mdns")
+    }
+
     /// Connects to `fuchsia.lowpan.device.Device` on the node's LoWPAN interface.
     #[track_caller]
     pub fn connect_lowpan_device(&self) -> flowpan_device::DeviceProxy {

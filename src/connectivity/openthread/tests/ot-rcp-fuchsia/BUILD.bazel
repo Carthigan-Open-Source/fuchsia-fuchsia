@@ -37,6 +37,7 @@ fx_cc_library(
     name = "rcp-test-headers",
     testonly = True,
     hdrs = [
+        "rcp/platform/ieee802154.h",
         "rcp/platform/platform.h",
         "rcp/platform/radio.h",
         "rcp/rcp_instance.h",

@@ -130,16 +130,20 @@ impl<'a> ThreadTestNetwork<'a> {
         &self.wlan
     }
 
-    /// Stops every node's `lowpan-ot-driver`, then tears the network down.
+    /// Stops every node's `lowpan-ot-driver` and `mdns`, then tears the network down.
     ///
     /// Tests call this at the end; dropping the network without it panics. A plain drop would drop
     /// the Thread Border Routers' `netemul::TestInterface`s before their realms shut down (each
     /// `TestInterface` holds a clone of its `TestRealm`), removing the backbone interface while
-    /// `lowpan-ot-driver` is still running. `lowpan-ot-driver` treats backbone interface removal as
-    /// an unexpected shutdown and logs at `ERROR`, which fails the test.
+    /// `lowpan-ot-driver` and `mdns` are still running. Both log at `ERROR` if the interface
+    /// disappears underneath them (`lowpan-ot-driver` treats backbone interface removal as an
+    /// unexpected shutdown, and `mdns` fails `sendto` with `EADDRNOTAVAIL`), which fails the test.
     pub async fn shutdown(mut self) {
         for node in &self.nodes {
             node.stop_driver()
+                .await
+                .unwrap_or_else(|e| panic!("stopping node {:?}: {e:?}", node.name()));
+            node.stop_mdns()
                 .await
                 .unwrap_or_else(|e| panic!("stopping node {:?}: {e:?}", node.name()));
         }
