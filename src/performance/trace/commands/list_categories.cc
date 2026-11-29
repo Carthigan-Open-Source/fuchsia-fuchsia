@@ -28,6 +28,8 @@ void ListCategoriesCommand::Start(const fxl::CommandLine& command_line) {
       [this](fidl::Result<controller::Provisioner::GetKnownCategories> result) {
         if (result.is_error()) {
           FX_LOGS(ERROR) << "Failed to get known categories: " << result.error_value() << "\n";
+          Done(EXIT_FAILURE);
+          return;
         }
         out() << "Known categories\n";
         for (const auto& it : result->categories()) {
