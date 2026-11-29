@@ -77,9 +77,12 @@ If `define_subagent` and `invoke_subagent` are available:
     candidates (`challenger_total`) and accepted findings (`challenger_kept`)
     for Step 5, and return to Step 5 of [review](../../SKILL.md).
 
-Otherwise, follow [reviewer instructions](../../references/reviewer.md) yourself
-for each repository's `code-simplification` task in sequence and deduplicate
-candidate findings. When candidate findings remain, follow [challenger
+Otherwise (**only** when `define_subagent` and `invoke_subagent` are absent from
+your toolset; never skip spawning subagents to save latency, reduce turns, or
+because a diff looks small when those tools are available), follow [reviewer
+instructions](../../references/reviewer.md) yourself for each repository's
+`code-simplification` task in sequence and deduplicate candidate findings. When
+candidate findings remain, follow [challenger
 instructions](../../references/challenger.md) to challenge and score each
 candidate finding (`0-100`), keep only findings where `verdict == "accept"` and
 `confidence >= 80` with `severity: "suggestion"`, and record `challenger_total`

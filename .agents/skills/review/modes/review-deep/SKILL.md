@@ -90,14 +90,16 @@ If `define_subagent` and `invoke_subagent` are available:
     (`challenger_total`) and accepted findings (`challenger_kept`) for Step 5,
     and return to Step 5 of [review](../../SKILL.md).
 
-Otherwise, follow [reviewer instructions](../../references/reviewer.md) yourself
-once per task in sequence and deduplicate candidate findings. When candidate
-findings remain, follow [challenger
-instructions](../../references/challenger.md) to challenge and score each
-candidate finding (`0-100`), apply the same join rules (`verdict == "accept"`
-and `confidence >= 80`, setting `confidence` and `pre_existing`, applying
-`adjusted_severity`, and downgrading `pre_existing: true` to `suggestion`), and
-record `challenger_total` and `challenger_kept` for Step 5 (otherwise skip Round
-2 and omit both counts). Note in the Step 5 report summary when reviewing your
-own change in the same session, and return to Step 5 of
+Otherwise (**only** when `define_subagent` and `invoke_subagent` are absent from
+your toolset; never skip spawning subagents to save latency, reduce turns, or
+because a diff looks small when those tools are available), follow [reviewer
+instructions](../../references/reviewer.md) yourself once per task in sequence
+and deduplicate candidate findings. When candidate findings remain, follow
+[challenger instructions](../../references/challenger.md) to challenge and score
+each candidate finding (`0-100`), apply the same join rules (`verdict ==
+"accept"` and `confidence >= 80`, setting `confidence` and `pre_existing`,
+applying `adjusted_severity`, and downgrading `pre_existing: true` to
+`suggestion`), and record `challenger_total` and `challenger_kept` for Step 5
+(otherwise skip Round 2 and omit both counts). Note in the Step 5 report summary
+when reviewing your own change in the same session, and return to Step 5 of
 [review](../../SKILL.md).

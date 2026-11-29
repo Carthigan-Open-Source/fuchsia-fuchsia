@@ -199,6 +199,13 @@ Once the selected mode profile finishes, proceed to Step 5.
 
 1.  Present the rendered Markdown to the user unchanged. Findings are numbered
     in the report (`1.`, `2.`, ...); use those numbers when discussing fixes.
+    - When invoked by a parent skill or orchestrator rather than directly by a
+      human user, still write `<out_dir>/review.json` and run
+      `render_report.py`, then write the rendered Markdown to the
+      caller-requested artifact path and return `<out_dir>/review.json` (or copy
+      it to the caller's requested scratch path) along with the decision,
+      finding counts, and evaluated `agent_skills` instead of only printing the
+      report and ending.
 1.  All modes (including `simplify`) are read-only by default: never edit files
     unless the user explicitly asked to apply/fix findings. If the user asked to
     fix the findings, apply the fixes in each repository with its VCS after
