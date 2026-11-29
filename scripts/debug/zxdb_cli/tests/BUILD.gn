@@ -14,8 +14,8 @@ group("tests") {
 if (is_host) {
   host_test_data("daemon_test_data") {
     _daemon_target = "//scripts/debug/zxdb_cli/daemon:daemon_bin"
-    sources = [ get_label_info(_daemon_target, "target_out_dir") +
-                "/zxdb-daemon.pyz" ]
+    sources =
+        [ get_label_info(_daemon_target, "target_out_dir") + "/daemon_bin.pyz" ]
     outputs = [ "${target_out_dir}/cli_integration_test/zxdb-daemon" ]
     deps = [ _daemon_target ]
   }
