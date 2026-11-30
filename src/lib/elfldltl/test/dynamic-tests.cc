@@ -498,7 +498,7 @@ TYPED_TEST(ElfldltlDynamicTests, RelocationInfoObserverMissingPltrel) {
   using size_type = typename Elf::size_type;
   using Dyn = typename Elf::Dyn;
 
-  ExpectedSingleError diag{"invalid DT_PLTREL entry"};
+  ExpectedSingleError diag{"missing DT_PLTREL entry"};
   RelocInfoTestImage<Elf> test_image;
 
   const Dyn dyn_missing_pltrel[] = {
@@ -570,7 +570,7 @@ TYPED_TEST(ElfldltlDynamicTests, RelocationInfoObserverBadPltrel) {
   using size_type = typename Elf::size_type;
   using Dyn = typename Elf::Dyn;
 
-  ExpectedSingleError diag{"missing DT_PLTREL entry"};
+  ExpectedSingleError diag{"invalid DT_PLTREL entry"};
   RelocInfoTestImage<Elf> test_image;
 
   const Dyn dyn_bad_pltrel[] = {

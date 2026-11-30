@@ -347,8 +347,8 @@ class DynamicRelocationInfoObserver : public DynamicRelocationInfoObserverBase<E
                                    ElfDynTag::kPltRelSz>(diagnostics, memory, this->info())) {
         return false;
       }
-    } else if (jmprel_ && !diagnostics.FormatError(pltrel_ ? "missing DT_PLTREL entry"sv
-                                                           : "invalid DT_PLTREL entry"sv)) {
+    } else if (jmprel_ && !diagnostics.FormatError(pltrel_ ? "invalid DT_PLTREL entry"sv
+                                                           : "missing DT_PLTREL entry"sv)) {
       return false;
     }
     return relr_.template Finish<typename Elf::Addr, &Info::set_relr, ElfDynTag::kRelr,
