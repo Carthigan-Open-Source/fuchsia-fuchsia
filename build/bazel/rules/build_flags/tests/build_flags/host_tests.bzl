@@ -4,6 +4,7 @@
 
 """Helper rules for verifying `BuildFlagsInfo` providers in host tests."""
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@fuchsia_rules_common//build_flags:providers.bzl", "BuildFlagsInfo", "DefaultBuildFlagsSetInfo")
 load(
     "@fuchsia_rules_common//build_flags:toolchain.bzl",
@@ -712,4 +713,132 @@ rust_toolchain_with_build_flags_test = macro(
     doc = "Define a host test verifying rust_toolchain_with_build_flags().",
     implementation = _rust_toolchain_with_build_flags_test_impl,
     inherit_attrs = _verify_rust_toolchain_with_build_flags_bin,
+)
+
+def _feature_flag_transition_impl(_settings, attr):
+    return {
+        "//command_line_option:features": list(attr.cli_features),
+        "//command_line_option:platforms": str(attr._test_platform),
+        "@fuchsia_rules_common//build_flags:enabled_features": list(attr.enabled_features),
+    }
+
+_feature_flag_transition = transition(
+    implementation = _feature_flag_transition_impl,
+    inputs = [],
+    outputs = [
+        "//command_line_option:features",
+        "//command_line_option:platforms",
+        "@fuchsia_rules_common//build_flags:enabled_features",
+    ],
+)
+
+def _verify_feature_flag_derivation_bin_impl(ctx):
+    failures = []
+    for flag_target, expected_bool in [
+        (ctx.attr.asan_flag[0], ctx.attr.expect_asan),
+        (ctx.attr.hwasan_flag[0], ctx.attr.expect_hwasan),
+        (ctx.attr.lsan_flag[0], ctx.attr.expect_lsan),
+        (ctx.attr.instrumented_flag[0], ctx.attr.expect_instrumented),
+        (ctx.attr.lto_flag[0], ctx.attr.expect_lto),
+        (ctx.attr.thinlto_flag[0], ctx.attr.expect_thinlto),
+        (ctx.attr.cfi_flag[0], ctx.attr.expect_cfi),
+    ]:
+        actual = flag_target[BuildSettingInfo].value
+        if actual != expected_bool:
+            failures.append(
+                "{}: expected {}, got {}".format(flag_target.label, expected_bool, actual),
+            )
+    if failures:
+        fail("feature_flag() derivation mismatch:\n  " + "\n  ".join(failures))
+    return _write_passing_test_script(ctx)
+
+_verify_feature_flag_derivation_bin = rule(
+    doc = "Verifies composite feature_flag() derivation under transitioned feature sets.",
+    implementation = _verify_feature_flag_derivation_bin_impl,
+    executable = True,
+    attrs = {
+        "asan_flag": attr.label(
+            default = "//build/bazel/config/variant_features:asan",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "cfi_flag": attr.label(
+            default = "//build/bazel/config/variant_features:cfi",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "cli_features": attr.string_list(default = []),
+        "enabled_features": attr.string_list(default = []),
+        "expect_asan": attr.bool(default = False),
+        "expect_cfi": attr.bool(default = False),
+        "expect_hwasan": attr.bool(default = False),
+        "expect_instrumented": attr.bool(default = False),
+        "expect_lsan": attr.bool(default = False),
+        "expect_lto": attr.bool(default = False),
+        "expect_thinlto": attr.bool(default = False),
+        "hwasan_flag": attr.label(
+            default = "//build/bazel/config/variant_features:hwasan",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "instrumented_flag": attr.label(
+            default = "//build/bazel/config/variant_features:instrumented",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "lsan_flag": attr.label(
+            default = "//build/bazel/config/variant_features:lsan",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "lto_flag": attr.label(
+            default = "//build/bazel/config/variant_features:lto",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "thinlto_flag": attr.label(
+            default = "//build/bazel/config/variant_features:thinlto",
+            cfg = _feature_flag_transition,
+            providers = [BuildSettingInfo],
+        ),
+        "_test_platform": attr.label(
+            default = "//build/bazel/rules/build_flags/tests/build_flags:host_clean_platform",
+        ),
+    },
+)
+
+def _feature_flag_derivation_test_impl(
+        name,
+        visibility,
+        target_compatible_with,
+        tags,
+        testonly,
+        **kwargs):
+    bin_name = name + "_bin"
+    if target_compatible_with == None:
+        target_compatible_with = HOST_OS_CONSTRAINTS
+    bin_tags = list(tags or [])
+    if "manual" not in bin_tags:
+        bin_tags.append("manual")
+    _verify_feature_flag_derivation_bin(
+        name = bin_name,
+        tags = bin_tags,
+        target_compatible_with = target_compatible_with,
+        testonly = True,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    host_test(
+        name = name,
+        binary = ":" + bin_name,
+        tags = tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
+    )
+
+feature_flag_derivation_test = macro(
+    doc = "Define a host test verifying composite feature_flag() derivation.",
+    implementation = _feature_flag_derivation_test_impl,
+    inherit_attrs = _verify_feature_flag_derivation_bin,
 )

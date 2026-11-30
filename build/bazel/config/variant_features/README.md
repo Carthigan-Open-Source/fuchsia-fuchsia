@@ -116,8 +116,9 @@ In GN, some variants are only distinguishable via `toolchain_variant.configs`
 or tag combinations rather than a unique tag name (for instance, `lto` and
 `thinlto` share `"lto"`, `profile` and `profile-rust` share `"profile"`, and
 `profile-use` / `profile-use-rust` carry only `"instrumented"`), while some GN
-variant tags apply conflicting semantics in Clang (for example, GN's `hwasan`
-variant sets `"asan"` and `"lsan"` alongside `"hwasan"`).
+variant tags bundle aggregate/implied features (for example, GN's `asan` and
+`hwasan` variants also set `"lsan"` and `"instrumented"`, and `thinlto` also
+sets `"lto"`).
 
 ### Supported Features (`_SUPPORTED_FEATURES`)
 
@@ -130,10 +131,10 @@ variant sets `"asan"` and `"lsan"` alongside `"hwasan"`).
 | `coverage-rust` | `"coverage_rust"` in `tags` and `"coverage_clang"` not in `tags` | `coverage-rust` (unified `coverage` uses `"coverage"` + `--config`) | `toolchain_utils.bzl` |
 | `fuzzer` | `"fuzzer"` in `tags` | `asan-fuzzer`, `ubsan-fuzzer` | `toolchain_utils.bzl` (marker) |
 | `heapdump` | `"heapdump"` in `tags` | `heapdump` | `toolchain_utils.bzl` (marker) |
-| `hwasan` | `"hwasan"` in `tags` (suppresses `asan`) | `hwasan`, `hwasan-ubsan` (have `"asan"` + `"lsan"` tags in GN) | `sanitizer.bzl` |
-| `instrumented` | `"instrumented"` in `tags` | All sanitizer, coverage, profile, profile-use, and heapdump variants | `toolchain_utils.bzl` (marker) |
-| `lsan` | `"lsan"` in `tags` | `asan*`, `hwasan*` (or standalone `"lsan"`) | `sanitizer.bzl` |
-| `lto` | `"lto"` in `tags` | `lto`, `thinlto`, `lto-cfi`, `thinlto-cfi` | `toolchain_utils.bzl` (marker) |
+| `hwasan` | `"hwasan"` in `tags` (suppresses `asan` and `lsan`) | `hwasan`, `hwasan-ubsan` (have `"lsan"` tag in GN) | `sanitizer.bzl` |
+| `instrumented` | Derived by `feature_flag()` from active leaf features | All sanitizer, coverage, profile, profile-use, and heapdump variants | `toolchain_utils.bzl` (marker) |
+| `lsan` | `"lsan"` in `tags` when neither `"asan"` nor `"hwasan"` is set (derived otherwise) | Standalone `"lsan"` (or implied by `asan*`, `hwasan*`) | `sanitizer.bzl` |
+| `lto` | `"lto"` in `tags` when `thinlto` is not set (derived otherwise) | `lto`, `lto-cfi` (and implied by `thinlto`, `thinlto-cfi`) | `toolchain_utils.bzl` (marker) |
 | `msan` | `"msan"` in `tags` | Reserved in Bazel; not currently in `variant_tags.gni` | `sanitizer.bzl` |
 | `profile` | `//build/config/profile` in `configs` | `profile` (disambiguated from `profile-rust`, which shares `"profile"` tag) | `toolchain_utils.bzl` |
 | `profile-rust` | `//build/config/profile:profile-rust` in `configs` and `//build/config/profile` not in `configs` | `profile-rust` (also emits `--config={fuchsia,host}_rust_profile`) | `toolchain_utils.bzl` |
@@ -147,8 +148,28 @@ variant sets `"asan"` and `"lsan"` alongside `"hwasan"`).
 Note on composite GN variants: Variants such as `asan-ubsan`, `asan-sancov`,
 `asan-fuzzer`, `ubsan-sancov`, `ubsan-fuzzer`, `hwasan-ubsan`, `lto-cfi`, and
 `thinlto-cfi` are automatically represented by enabling the union of their
-component Bazel features (e.g. `asan-ubsan` enables `asan`, `lsan`, `ubsan`, and
-`instrumented`; `thinlto-cfi` enables `lto`, `thinlto`, and `cfi`).
+leaf Bazel features (e.g. `asan-ubsan` enables `asan` and `ubsan`, from which
+`feature_flag()` derives `lsan` and `instrumented`; `thinlto-cfi` enables
+`thinlto` and `cfi`, from which `feature_flag()` derives `lto`).
+
+### Composite Feature Evaluation
+
+`bazel_args.gni` emits only leaf features so single-leaf disable transitions
+(`["-thinlto"]`, `["-asan"]`) cannot leave stale aggregate features active.
+`feature_flag()` derives composite features dynamically:
+
+- **`instrumented`**: Evaluates to `True` when `instrumented` is enabled
+  directly or when any instrumented leaf feature (`asan`, `coverage`,
+  `coverage-cts`, `coverage-rust`, `fuzzer`, `heapdump`, `hwasan`, `lsan`,
+  `msan`, `profile`, `profile-rust`, `profile-use`, `profile-use-rust`,
+  `sancov`, `tsan`, `ubsan`) is active, unless `instrumented` itself is in
+  `ctx.disabled_features`.
+- **`lto`**: Evaluates to `True` when `lto` is enabled directly or when
+  `thinlto` or `cfi` is active, unless `lto` itself is in
+  `ctx.disabled_features`.
+- **`lsan`**: Evaluates to `True` when `lsan` is enabled directly or when
+  `asan` or `hwasan` is active, unless `lsan` itself is in
+  `ctx.disabled_features`.
 
 ### GN Tags Not Forwarded as Separate Bazel Features
 

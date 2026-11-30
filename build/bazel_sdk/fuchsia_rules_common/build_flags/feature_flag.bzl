@@ -11,8 +11,8 @@ visibility("public")
 # Supported toolchain features that can be queried via feature_flag().
 # Because feature_flag() does not depend on cc_toolchain (to avoid dependency
 # cycles when used in default_build_flags), it does not evaluate C++ toolchain
-# `feature(implies = ...)` relationships and only supports explicitly
-# toggleable variant/instrumentation features.
+# `feature(implies = ...)` relationships and instead derives composite variant
+# features (`instrumented`, `lto`, `lsan`) directly from active leaf features.
 #
 # NOTE: "thinlto" is intentionally spelled without an underscore to avoid
 # colliding with upstream Bazel / @rules_cc / @rules_rust / @rules_go's
@@ -44,6 +44,31 @@ _SUPPORTED_FEATURES = [
 ]
 # LINT.ThenChange(//build/bazel/config/variant_features/BUILD.bazel:supported_variant_features)
 
+# Leaf variant features that imply the composite `instrumented` feature.
+_INSTRUMENTED_LEAF_FEATURES = (
+    "asan",
+    "coverage",
+    "coverage-cts",
+    "coverage-rust",
+    "fuzzer",
+    "heapdump",
+    "hwasan",
+    "lsan",
+    "msan",
+    "profile",
+    "profile-rust",
+    "profile-use",
+    "profile-use-rust",
+    "sancov",
+    "tsan",
+    "ubsan",
+)
+
+def _is_leaf_enabled(name, enabled_features, features, disabled_features):
+    return (name not in disabled_features) and (
+        name in enabled_features or name in features
+    )
+
 def _feature_flag_impl(ctx):
     """Evaluate whether a toolchain feature is enabled in the current configuration.
 
@@ -58,9 +83,27 @@ def _feature_flag_impl(ctx):
     disabled_features = ctx.disabled_features
     features = ctx.features
 
-    is_enabled = (feature_name not in disabled_features) and (
-        feature_name in enabled_features or feature_name in features
-    )
+    if feature_name in disabled_features:
+        is_enabled = False
+    elif _is_leaf_enabled(feature_name, enabled_features, features, disabled_features):
+        is_enabled = True
+    elif feature_name == "instrumented":
+        is_enabled = any([
+            _is_leaf_enabled(f, enabled_features, features, disabled_features)
+            for f in _INSTRUMENTED_LEAF_FEATURES
+        ])
+    elif feature_name == "lto":
+        is_enabled = any([
+            _is_leaf_enabled(f, enabled_features, features, disabled_features)
+            for f in ("thinlto", "cfi")
+        ])
+    elif feature_name == "lsan":
+        is_enabled = any([
+            _is_leaf_enabled(f, enabled_features, features, disabled_features)
+            for f in ("asan", "hwasan")
+        ])
+    else:
+        is_enabled = False
 
     return [
         config_common.FeatureFlagInfo(value = str(is_enabled)),

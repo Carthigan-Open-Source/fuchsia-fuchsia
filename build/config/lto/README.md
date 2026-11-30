@@ -31,11 +31,12 @@ In Fuchsia, LTO/ThinLTO can be enabled in two ways:
      (or targeting specific components with variant selectors) adds `"lto"` to
      `toolchain_variant.tags` (and `//build/config/lto:thinlto` to
      `toolchain_variant.configs` for ThinLTO).
-   - In Bazel, `//build/bazel/config/bazel_args.gni` forwards these in
-     `--@fuchsia_rules_common//build_flags:enabled_features` (`"lto"`, and
-     additionally `"thinlto"`, spelled without an underscore so it does not
-     trigger upstream Bazel's `"thin_lto"` distributed LTO indexing paths),
-     matched via `//build/bazel/config/variant_features/lto:true` and
+   - In Bazel, `//build/bazel/config/bazel_args.gni` forwards the leaf feature
+     in `--@fuchsia_rules_common//build_flags:enabled_features` (`"lto"` for
+     full LTO, or `"thinlto"` for ThinLTO, spelled without an underscore so it
+     does not trigger upstream Bazel's `"thin_lto"` distributed LTO indexing
+     paths). `feature_flag()` derives `//build/bazel/config/variant_features/lto:true`
+     when `"thinlto"` or `"cfi"` is active, alongside
      `//build/bazel/config/variant_features/thinlto:true`.
 
 2. **Compilation Optimization Modes (`optimize`)**:

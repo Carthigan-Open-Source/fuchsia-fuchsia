@@ -14,6 +14,7 @@ load(
     "apply_rust_non_lto_optimize_swap_test",
     "build_flags_info_test",
     "default_optimize_without_lto_test",
+    "feature_flag_derivation_test",
     "mock_rust_toolchain_provider",
     "resolve_default_rust_build_flags_test",
     "rust_toolchain_with_build_flags_test",
@@ -511,4 +512,66 @@ rust_toolchain_with_build_flags_test(
         "--base-extra",
     ],
     toolchain_under_test = ":test_wrapped_rust_toolchain",
+)
+
+platform(
+    name = "host_clean_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+    ],
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_asan_derives_lsan_and_instrumented_test",
+    enabled_features = ["asan"],
+    expect_asan = True,
+    expect_instrumented = True,
+    expect_lsan = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_disable_asan_clears_derived_lsan_and_instrumented_test",
+    cli_features = ["-asan"],
+    enabled_features = ["asan"],
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_asan_explicit_disable_lsan_test",
+    cli_features = ["-lsan"],
+    enabled_features = ["asan"],
+    expect_asan = True,
+    expect_instrumented = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_hwasan_derives_lsan_and_instrumented_not_asan_test",
+    enabled_features = ["hwasan"],
+    expect_hwasan = True,
+    expect_instrumented = True,
+    expect_lsan = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_thinlto_derives_lto_test",
+    enabled_features = ["thinlto"],
+    expect_lto = True,
+    expect_thinlto = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_disable_thinlto_clears_derived_lto_test",
+    cli_features = ["-thinlto"],
+    enabled_features = ["thinlto"],
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_cfi_derives_lto_test",
+    enabled_features = ["cfi"],
+    expect_cfi = True,
+    expect_lto = True,
 )

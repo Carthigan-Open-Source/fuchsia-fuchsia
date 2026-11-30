@@ -114,13 +114,16 @@ _has_profile = _configs + [ "//build/config/profile" ] -
 _has_profile_rust = _configs + [ "//build/config/profile:profile-rust" ] -
                     [ "//build/config/profile:profile-rust" ] != _configs
 
-# The hwasan variants also set the 'asan' and 'lsan' tags, but using
-# both features result in Clang errors, which doesn't support both
-# -fsanitize=address and -fsanitize=hwaddress on the same command line.
+# Emit only leaf variant features into `enabled_features`. Composite features
+# (`instrumented`, `lto` implied by `thinlto`/`cfi`, and `lsan` implied by
+# `asan`/`hwasan`) are derived dynamically by `feature_flag()` so single-leaf
+# disable transitions (`["-thinlto"]`, `["-asan"]`) cannot leave stale
+# aggregate features active.
 #
-# Also `lsan` is implemented by using `--features=leak` at compile time
-# but `--features=address` at link time because the asan runtime provides
-# the leak checking runtime support.
+# In GN, `_hwasan_variant.tags` sets `"lsan"` (not `"asan"`), and
+# `_asan_variant.tags` also sets `"lsan"`; omit `"lsan"` when either `"asan"`
+# or `"hwasan"` is active so disabling ASan/HWASan cannot activate standalone
+# `-fsanitize=leak`.
 #
 # See //build/bazel/config/variant_features/README.md for how these Bazel
 # feature names map to combinations of GN toolchain_variant.tags and
@@ -139,7 +142,7 @@ if (_has_hwasan) {
 } else if (_has_asan) {
   _enabled_features += [ "asan" ]
 }
-if (_has_lsan) {
+if (_has_lsan && !_has_asan && !_has_hwasan) {
   _enabled_features += [ "lsan" ]
 }
 if (_has_msan) {
@@ -213,19 +216,12 @@ if (_has_cfi) {
   _enabled_features += [ "cfi" ]
 }
 
-_has_instrumented = _tags + [ "instrumented" ] - [ "instrumented" ] != _tags
-if (_has_instrumented) {
-  _enabled_features += [ "instrumented" ]
-}
-
-if (_has_lto_tag) {
-  _enabled_features += [ "lto" ]
-}
-
 _has_thinlto = _configs + [ "//build/config/lto:thinlto" ] -
                [ "//build/config/lto:thinlto" ] != _configs
 if (_has_thinlto) {
   _enabled_features += [ "thinlto" ]
+} else if (_has_lto_tag) {
+  _enabled_features += [ "lto" ]
 }
 
 # LINT.IfChange(dwarf_version)
