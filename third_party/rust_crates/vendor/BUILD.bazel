@@ -1668,14 +1668,14 @@ alias(
 )
 
 alias(
-    name = "mio-1.2.4",
-    actual = "//third_party/rust_crates/vendor/mio-1.2.4:mio",
+    name = "mio-1.2.5",
+    actual = "//third_party/rust_crates/vendor/mio-1.2.5:mio",
     tags = ["manual"],
 )
 
 alias(
     name = "mio",
-    actual = "//third_party/rust_crates/vendor/mio-1.2.4:mio",
+    actual = "//third_party/rust_crates/vendor/mio-1.2.5:mio",
     tags = ["manual"],
 )
 

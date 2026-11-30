@@ -360,7 +360,7 @@ indoc = "2.0.8"
 loom = { version = "0.7.3", features = ["checkpoint", "futures"] }
 # TODO(https://fxbug.dev/106164) Remove this explicit mio dependency when it can be
 # pulled in automatically by tokio
-mio = { version = "=1.2.4", features = ["net", "os-ext", "os-poll"] }
+mio = { version = "=1.2.5", features = ["net", "os-ext", "os-poll"] }
 mock-omaha-server = { version = "0.5.0", features = ["tokio"] }
 notify = { version = "8.2.2", default-features = false }
 # TODO(https://fxbug.dev/106164) Remove this explicit num_cpus dependency when it can be
@@ -1324,7 +1324,7 @@ deps = [
   ":bytes-v1_12_1",
   ":libc-v0_2_191",
   ":memchr-v2_8_3",
-  ":mio-v1_2_4",
+  ":mio-v1_2_5",
   ":num_cpus-v1_17_0",
   ":signal-hook-registry-v1_4_8",
   ":socket2-v0_6_5",
