@@ -67,7 +67,7 @@ impl Drop for DictInner {
 /// Represents a change to a dictionary, where an entry is either added or removed.
 #[derive(Debug, Copy, Clone)]
 pub enum EntryUpdate<'a> {
-    Add(&'a BorrowedKey, &'a Capability),
+    Add(&'a Key, &'a Capability),
     Remove(&'a BorrowedKey),
     Idle,
 }

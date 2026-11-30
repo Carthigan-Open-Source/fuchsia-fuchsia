@@ -46,6 +46,7 @@ rustc_library("name") {
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
     "//sdk/rust/zx-status",
+    "//third_party/rust_crates:flyweights",
     "//third_party/rust_crates:memchr",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
@@ -61,6 +62,7 @@ rustc_test("name_test") {
   deps = [
            "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
            "//sdk/rust/zx-status",
+           "//third_party/rust_crates:flyweights",
            "//third_party/rust_crates:memchr",
            "//third_party/rust_crates:static_assertions",
            "//third_party/rust_crates:thiserror",

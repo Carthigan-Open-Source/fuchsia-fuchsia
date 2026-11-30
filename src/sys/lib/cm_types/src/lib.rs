@@ -242,6 +242,20 @@ impl<'a, const N: usize> From<&'a BoundedName<N>> for &'a FlyStr {
     }
 }
 
+impl From<Name> for name::Name {
+    #[inline]
+    fn from(name: Name) -> Self {
+        name::Name::try_from(name.0).expect("cm_types::Name is always a valid vfs Name")
+    }
+}
+
+impl From<&Name> for name::Name {
+    #[inline]
+    fn from(name: &Name) -> Self {
+        Self::from(name.clone())
+    }
+}
+
 impl<const N: usize> PartialEq<&str> for BoundedName<N> {
     #[inline]
     fn eq(&self, o: &&str) -> bool {

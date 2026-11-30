@@ -42,10 +42,8 @@ impl Dictionary {
                 }
                 value => value.try_into_directory_entry(scope.clone(), token.clone())?,
             };
-            let key =
-                Name::try_from(key.to_string()).expect("cm_types::Name is always a valid vfs Name");
             directory
-                .add_entry_impl(key, dir_entry, false)
+                .add_entry_impl(Name::from(key), dir_entry, false)
                 .expect("dictionary values must be unique")
         }
 
@@ -104,14 +102,12 @@ impl Dictionary {
                             return UpdateNotifierRetention::Retain;
                         }
                     };
-                    let name = Name::try_from(key.to_string())
-                        .expect("cm_types::Name is always a valid vfs Name");
                     directory
-                        .add_entry_impl(name, dir_entry, false)
+                        .add_entry_impl(Name::from(key), dir_entry, false)
                         .expect("dictionary values must be unique")
                 }
                 EntryUpdate::Remove(key) => {
-                    let name = Name::try_from(key.to_string())
+                    let name = Name::try_from(key.as_str())
                         .expect("cm_types::Name is always a valid vfs Name");
                     let _ = directory.remove_entry_impl(name, false);
                 }
@@ -368,7 +364,7 @@ mod tests {
             let u = match update {
                 EntryUpdate::Add(k, v) => {
                     assert_matches!(v, Capability::Data(_));
-                    Update::Add(k.into())
+                    Update::Add(k.clone())
                 }
                 EntryUpdate::Remove(k) => Update::Remove(k.into()),
                 EntryUpdate::Idle => Update::Idle,

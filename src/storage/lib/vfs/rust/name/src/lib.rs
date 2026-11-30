@@ -125,6 +125,15 @@ impl<'a> TryFrom<&'a str> for Name {
     }
 }
 
+impl TryFrom<flyweights::FlyStr> for Name {
+    type Error = ParseNameError;
+
+    fn try_from(value: flyweights::FlyStr) -> Result<Name, ParseNameError> {
+        validate_name(&value)?;
+        Ok(Self(Repr::from_fly_str(value)))
+    }
+}
+
 impl Deref for Name {
     type Target = str;
 

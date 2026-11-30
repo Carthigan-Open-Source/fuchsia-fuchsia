@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use flyweights::FlyStr;
 use static_assertions::const_assert;
 use std::num::NonZeroU8;
 use std::ptr::NonNull;
@@ -50,6 +51,7 @@ pub enum Repr {
     Inlined15([u8; 15]),
     StaticBorrowed { ptr: NonNull<u8>, len: NonZeroU8 },
     HeapAllocated { ptr: NonNull<u8>, len: NonZeroU8 },
+    FlyStr(FlyStr),
 }
 
 // Safety: Repr has value semantics and no shared mutability.
@@ -105,6 +107,16 @@ impl Repr {
             Self::new_inlined(&*name)
         } else {
             Self::new_heap_allocated(name.into_bytes().into_boxed_slice())
+        }
+    }
+
+    /// Constructs a `Repr` from a [`FlyStr`], reusing its reference-counted allocation for names
+    /// longer than 15 bytes.
+    pub fn from_fly_str(name: FlyStr) -> Self {
+        if name.len() <= MAX_INLINE_LEN {
+            Self::new_inlined(name.as_str())
+        } else {
+            Self::FlyStr(name)
         }
     }
 
@@ -188,6 +200,7 @@ impl Repr {
                     std::str::from_utf8_unchecked(slice)
                 }
             }
+            Self::FlyStr(fly_str) => fly_str.as_str(),
             _ => {
                 let bytes = self.inline_bytes();
                 // SAFETY: Inline variants are only constructed from valid Rust `str`s, which are
@@ -251,6 +264,7 @@ impl Clone for Repr {
                 Self::new_heap_allocated(boxed)
             }
             Self::StaticBorrowed { ptr, len } => Self::StaticBorrowed { ptr: *ptr, len: *len },
+            Self::FlyStr(fly_str) => Self::FlyStr(fly_str.clone()),
             Self::Inlined1(x) => Self::Inlined1(*x),
             Self::Inlined2(x) => Self::Inlined2(*x),
             Self::Inlined3(x) => Self::Inlined3(*x),
@@ -326,6 +340,19 @@ mod tests {
         let repr_max = Repr::from_string(max_str.clone());
         assert!(matches!(repr_max, Repr::HeapAllocated { .. }));
         assert_eq!(repr_max.as_str(), max_str);
+    }
+
+    #[test]
+    fn test_from_fly_str() {
+        assert!(matches!(Repr::from_fly_str(FlyStr::new("1")), Repr::Inlined1(_)));
+        assert!(matches!(Repr::from_fly_str(FlyStr::new("123456789012345")), Repr::Inlined15(_)));
+
+        let fly = FlyStr::new("fuchsia.logger.LogSink");
+        let fly_ptr = fly.as_str().as_ptr();
+        let repr = Repr::from_fly_str(fly.clone());
+        assert!(matches!(repr, Repr::FlyStr(_)));
+        assert_eq!(repr.as_str(), "fuchsia.logger.LogSink");
+        assert_eq!(repr.as_str().as_ptr(), fly_ptr);
     }
 
     #[test]
