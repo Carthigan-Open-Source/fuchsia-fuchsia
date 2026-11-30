@@ -609,12 +609,40 @@ class Dwc3 : public fdf::DriverBase2,
   // If true, `StartController()` has been called by the client. If false, it has not been called or
   // `StopController()` was called most recently.
   bool controller_started_{false};
+  // True once `StartPeripheralMode()` has started the controller (written `DCTL.RUN_STOP = 1`);
+  // cleared when `ResetHw()` or `PowerDownCore()` stops the core. Prevents re-entering
+  // `StartPeripheralMode()` while `DCTL.RUN_STOP == 1` (e.g. when `StartController()` races with
+  // the initial `WatchConnectStatusChanged(true)` reply or on redundant calls).
+  bool peripheral_started_{false};
   bool power_on_{true};
   bool link_connected_{false};
+
+  enum class ConnectionWatcherState : uint8_t {
+    // No ConnectionWatcher is served (or Connect() failed / initial probe hit peer-closed before
+    // any reply), so peripheral startup is not gated on PHY link notifications.
+    kAbsent,
+    // ConnectionWatcher is connected and the initial WatchConnectStatusChanged() reply is still
+    // pending.
+    kProbing,
+    // ConnectionWatcher has delivered at least one server reply (status update or non-canceled
+    // domain error) and is actively tracking link state.
+    kActive,
+    // ConnectionWatcher was lost mid-session (framework error after kActive, or domain error
+    // ZX_ERR_CANCELED); do not fall back to unwatched StartPeripheralMode().
+    kLost,
+  };
 
   // Returns true if PHY power is on, the controller has been started by the client, and no
   // disconnect drain is in flight.
   bool is_active() const { return power_on_ && controller_started_ && !disconnect_in_flight_; }
+  // Returns true when peripheral mode can be started: the core is active, not already running, and
+  // either no PHY ConnectionWatcher is present (`kAbsent`) or an active watcher has reported link
+  // connected (`kActive && link_connected_`).
+  bool CanStartPeripheralMode() const {
+    return is_active() && !peripheral_started_ &&
+           (connection_watcher_state_ == ConnectionWatcherState::kAbsent ||
+            (connection_watcher_state_ == ConnectionWatcherState::kActive && link_connected_));
+  }
   fuchsia_hardware_usb_descriptor::UsbSpeed connection_speed() const { return connection_speed_; }
 
   fuchsia_hardware_usb_descriptor::UsbSpeed connection_speed_{
@@ -628,6 +656,7 @@ class Dwc3 : public fdf::DriverBase2,
 
   fidl::Client<fuchsia_hardware_usb_phy::UsbPhy> phy_;
   fidl::Client<fuchsia_hardware_usb_phy::ConnectionWatcher> connection_watcher_;
+  ConnectionWatcherState connection_watcher_state_{ConnectionWatcherState::kAbsent};
   zx::eventpair connection_lease_;
   // True while UsbDciInterface.SetConnected(false) is being drained by usb-peripheral: the core is
   // kept powered only so function drivers can disable their endpoints.

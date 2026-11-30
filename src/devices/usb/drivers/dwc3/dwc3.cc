@@ -523,6 +523,7 @@ zx::result<> Dwc3::Start(fdf::DriverContext context) {
   if (watcher_result.is_ok()) {
     connection_watcher_ = fidl::Client<fuchsia_hardware_usb_phy::ConnectionWatcher>(
         std::move(watcher_result.value()), dispatcher());
+    connection_watcher_state_ = ConnectionWatcherState::kProbing;
   }
 
   // Start the hanging-get call loop. Every later call is issued by RearmConnectionWatcher() once
@@ -899,8 +900,16 @@ zx_status_t Dwc3::ResetHw() {
     GUCTL1::Get().ReadFrom(mmio).set_DEV_FORCE_20_CLK_FOR_30_CLK(1).WriteTo(mmio);
   }
 
-  // Clear the run/stop bit and request a software reset.
-  DCTL::Get().ReadFrom(mmio).set_RUN_STOP(0).set_CSFTRST(1).WriteTo(mmio);
+  // Clear the run/stop bit and request a software reset. Mask write-trigger ULSTCHNGREQ and
+  // KeepConnect bits to 0 so RMW does not trigger unintended link-state transitions.
+  peripheral_started_ = false;
+  DCTL::Get()
+      .ReadFrom(mmio)
+      .set_ULSTCHNGREQ(0)
+      .set_KeepConnect(0)
+      .set_RUN_STOP(0)
+      .set_CSFTRST(1)
+      .WriteTo(mmio);
 
   // HW will clear the software reset bit when it is finished with the reset
   // process.
@@ -989,6 +998,7 @@ void Dwc3::SetDeviceAddress(uint32_t address) {
 
 void Dwc3::StartPeripheralMode() {
   TRACE_DURATION("dwc3", "Dwc3::StartPeripheralMode");
+  ZX_DEBUG_ASSERT(!peripheral_started_);
   auto* mmio = get_mmio();
 
   ConfigureCoreRegisters();
@@ -1038,8 +1048,10 @@ void Dwc3::StartPeripheralMode() {
 
   Ep0Start();
 
-  // Set the run/stop bit to start the controller
-  DCTL::Get().ReadFrom(mmio).set_RUN_STOP(1).WriteTo(mmio);
+  // Set the run/stop bit to start the controller, masking write-trigger ULSTCHNGREQ and KeepConnect
+  // bits to 0 so RMW does not trigger unintended link-state transitions.
+  peripheral_started_ = true;
+  DCTL::Get().ReadFrom(mmio).set_ULSTCHNGREQ(0).set_KeepConnect(0).set_RUN_STOP(1).WriteTo(mmio);
 }
 
 void Dwc3::ResetConfiguration() {
@@ -1263,6 +1275,7 @@ void Dwc3::Stop(fdf::StopCompleter completer) {
   dwc3_root_ = {};
   phy_ = {};
   connection_watcher_ = {};
+  connection_watcher_state_ = ConnectionWatcherState::kLost;
   dci_intf_ = {};
   dci_bindings_.RemoveAll();
   policy_bindings_.RemoveAll();
@@ -1315,6 +1328,7 @@ void Dwc3::PowerDownCore() {
     }
   }
   power_on_ = false;
+  peripheral_started_ = false;
   metrics_.RecordEvent("Power Off / Suspend (PHY Suspended)");
   metrics_.RecordCorePowerDown();
   connection_lease_.reset();
@@ -1425,11 +1439,11 @@ void Dwc3::StartController(StartControllerCompleter::Sync& completer) {
   TRACE_DURATION("dwc3", "Dwc3::StartController");
   controller_started_ = true;
 
-  // While a disconnect drain is in flight (`is_active() == false`) the core is still powered only
-  // so function drivers can disable their endpoints; it is about to be powered down and must not be
-  // restarted here. A connect that arrives later restarts it through
-  // ApplyConnectStatusChanged(true).
-  if (is_active()) {
+  // Defer peripheral start while awaiting the initial ConnectionWatcher status (link_connected_ is
+  // false) or while a disconnect drain is in flight (`is_active() == false`), and never re-enter
+  // `StartPeripheralMode()` if already started. A connect that arrives later starts it through
+  // `ApplyConnectStatusChanged(true)`.
+  if (CanStartPeripheralMode()) {
     StartPeripheralMode();
   }
 
@@ -1912,7 +1926,8 @@ void Dwc3::ResetEndpoints() {
 
 void Dwc3::RearmConnectionWatcher(zx::eventpair setup_wake_lease) {
   TRACE_DURATION("dwc3", "WatchConnectStatusChanged");
-  if (!connection_watcher_.is_valid()) {
+  if (!connection_watcher_.is_valid() ||
+      connection_watcher_state_ == ConnectionWatcherState::kLost) {
     return;
   }
   connection_watcher_->WatchConnectStatusChanged({std::move(setup_wake_lease)})
@@ -1925,14 +1940,45 @@ void Dwc3::OnConnectStatusChanged(
 
   if (result.is_error()) {
     if (result.error_value().is_framework_error()) {
-      // Something happened to the FIDL connection, so don't make repeated calls.
+      const auto& err = result.error_value().framework_error();
+      const bool shutting_down = stopping_ || err.is_dispatcher_shutdown() || err.is_canceled();
+      if (!shutting_down) {
+        fdf::warn("WatchConnectStatusChanged failed: {}", err.FormatDescription());
+      }
+      const bool was_probing = connection_watcher_state_ == ConnectionWatcherState::kProbing;
+      connection_watcher_ = {};
+      if (!shutting_down && was_probing) {
+        // Initial probe failed before any reply (for example, ConnectionWatcherService is not
+        // implemented); fall back to unwatched peripheral startup.
+        connection_watcher_state_ = ConnectionWatcherState::kAbsent;
+        if (CanStartPeripheralMode()) {
+          StartPeripheralMode();
+        }
+      } else {
+        // Once a PHY watcher has replied (or during shutdown), losing the channel must not fall
+        // back to unwatched StartPeripheralMode() against a potentially unpowered core.
+        connection_watcher_state_ = ConnectionWatcherState::kLost;
+      }
       return;
     }
-    fdf::error("WatchConnectStatusChanged returned {}",
-               zx_status_get_string(result.error_value().domain_error()));
-    // Best-effort error recovery for domain errors.
+    const zx_status_t status = result.error_value().domain_error();
+    if (status == ZX_ERR_CANCELED) {
+      fdf::info("WatchConnectStatusChanged canceled by PHY; stopping watcher");
+      connection_watcher_state_ = ConnectionWatcherState::kLost;
+      connection_watcher_ = {};
+      return;
+    }
+    fdf::error("WatchConnectStatusChanged returned {}", zx_status_get_string(status));
+    if (connection_watcher_state_ == ConnectionWatcherState::kProbing) {
+      connection_watcher_state_ = ConnectionWatcherState::kActive;
+    }
+    // Best-effort error recovery for transient domain errors.
     RearmConnectionWatcher(AcquireWakeLease());
     return;
+  }
+
+  if (connection_watcher_state_ == ConnectionWatcherState::kProbing) {
+    connection_watcher_state_ = ConnectionWatcherState::kActive;
   }
 
   // TODO: b/550476536 to revert this workaround
@@ -2018,7 +2064,7 @@ void Dwc3::ApplyConnectStatusChanged(bool connected, fit::callback<void()> on_do
 
     SetDeviceState(fpolicy::DeviceState::kPowered);
 
-    if (is_active()) {
+    if (CanStartPeripheralMode()) {
       StartPeripheralMode();
     }
 
@@ -2042,9 +2088,18 @@ void Dwc3::ApplyConnectStatusChanged(bool connected, fit::callback<void()> on_do
   }
 
   fdf::debug("ApplyConnectStatusChanged: now disconnected");
+  if (!power_on_) {
+    connection_speed_ = fdescriptor::UsbSpeed::kUndefined;
+    SetDeviceState(fpolicy::DeviceState::kNotAttached, 0);
+    NotifyPhyConnectStatus(false);
+    if (on_done) {
+      on_done();
+    }
+    return;
+  }
   QuiesceCore();
 
-  if (power_on_ && (!platform_extension_ || !platform_extension_->PowersDownCoreOnDisconnect())) {
+  if (!platform_extension_ || !platform_extension_->PowersDownCoreOnDisconnect()) {
     // For platforms that do not power down the core via external reset controller,
     // perform a software core reset on disconnect while still powered to safely halt
     // active DMA transfers and deassert level-triggered interrupts.

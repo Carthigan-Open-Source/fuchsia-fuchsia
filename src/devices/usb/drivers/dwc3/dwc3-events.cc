@@ -322,6 +322,9 @@ void Dwc3::HandleIrq(async_dispatcher_t* dispatcher, async::IrqBase* irq, zx_sta
 
 void Dwc3::StartEvents() {
   TRACE_DURATION("dwc3", "Dwc3::StartEvents");
+  // StartEvents() is private and only called by StartPeripheralMode() before setting
+  // peripheral_started_ = true; it must not re-run while DCTL.RUN_STOP is already asserted.
+  ZX_DEBUG_ASSERT(!peripheral_started_);
   ep0_.out.stale_starts_to_end = 0;
   ep0_.in.stale_starts_to_end = 0;
   if (ep0_.shared_fifo.TotalSlots() > 0) {

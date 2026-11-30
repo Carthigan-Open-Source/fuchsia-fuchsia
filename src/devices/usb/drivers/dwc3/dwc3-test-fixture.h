@@ -50,6 +50,7 @@ class Dwc3TestHelper {
  public:
   using State = Dwc3::Ep0::State;
   using TransferState = Dwc3::Endpoint::TransferState;
+  using ConnectionWatcherState = Dwc3::ConnectionWatcherState;
   static void HandleEp0TransferCompleteEvent(Dwc3& drv, uint8_t ep_num) {
     if (!drv.ep0_.shared_fifo.IsEmpty()) {
       dwc3_trb_t* trb = drv.ep0_.shared_fifo.current_read();
@@ -102,6 +103,11 @@ class Dwc3TestHelper {
   }
   static void SetPowerOn(Dwc3& drv, bool power_on) { drv.power_on_ = power_on; }
   static void SetLinkConnected(Dwc3& drv, bool connected) { drv.link_connected_ = connected; }
+  static bool GetLinkConnected(const Dwc3& drv) { return drv.link_connected_; }
+  static bool IsPeripheralStarted(const Dwc3& drv) { return drv.peripheral_started_; }
+  static ConnectionWatcherState GetConnectionWatcherState(const Dwc3& drv) {
+    return drv.connection_watcher_state_;
+  }
   static bool HasConnectionLease(const Dwc3& drv) { return drv.connection_lease_.is_valid(); }
   static fuchsia_hardware_usb_descriptor::UsbSpeed GetConnectionSpeed(const Dwc3& drv) {
     return drv.connection_speed_;
@@ -509,6 +515,20 @@ class FakeUsbPhy : public fidl::Server<fphy::UsbPhy>, public fidl::Server<fphy::
   }
 
   void TriggerDisconnect() { TriggerConnection(false); }
+
+  void ReplyConnectionWatcherError(zx_status_t status) {
+    ZX_ASSERT(completer_.has_value());
+    completer_->Reply(zx::error(status));
+    completer_.reset();
+  }
+
+  void CloseConnectionWatcherBindings(zx_status_t epitaph = ZX_ERR_PEER_CLOSED) {
+    if (completer_.has_value()) {
+      completer_->Close(epitaph);
+      completer_.reset();
+    }
+    watcher_bindings_.CloseAll(epitaph);
+  }
 
   libsync::Completion* completion() { return &completion_; }
 
