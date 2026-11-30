@@ -68,6 +68,7 @@ if (!is_host) {
   # A host variant is selected (e.g. `host_asan`, `host_asan-ubsan`): GN builds
   # host executables in that variant toolchain (e.g. `host_x64-asan-ubsan/`).
   _tool_paths_toolchain = toolchain_variant.default_host_variant_toolchain
+  # LINT.IfChange(novariant_host_toolchain)
 } else if (select_variant_canonical != []) {
   # Only target variants are selected (e.g. `lto`, `thinlto`, `kasan`): none
   # of them match host executables, so the catch-all `novariant` selector that
@@ -75,6 +76,7 @@ if (!is_host) {
   # `[ "clang" ]`) does, and GN builds host executables in
   # `${toolchain_variant.base}-novariant` (e.g. `host_x64-novariant/`).
   _tool_paths_toolchain = "${toolchain_variant.base}-novariant"
+  # LINT.ThenChange(//build/config/BUILDCONFIG.gn:novariant_selector)
 } else {
   # No variant is selected: GN builds host executables in the base toolchain.
   _tool_paths_toolchain = toolchain_variant.base

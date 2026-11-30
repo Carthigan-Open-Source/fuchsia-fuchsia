@@ -851,6 +851,7 @@ if (in_default_toolchain) {
 
   # Add the "novariant" variant, necessary to handle excluded variant toolchains
   # properly. See comments in variant_target() for details.
+  # LINT.IfChange(novariant_selector)
   if (select_variant != [] && select_variant != [ "clang" ]) {
     select_variant_canonical += [
       {
@@ -858,6 +859,9 @@ if (in_default_toolchain) {
       },
     ]
   }
+
+  # LINT.ThenChange(//build/bazel/bazel_host_tool.gni:novariant_host_toolchain,
+  # //build/bazel/bazel_shared_library.gni:novariant_shared_toolchain)
 
   # Expand the list of all variants, based on the values of known_variants,
   # and extra_variants. Note that the items in the list are not in their full
@@ -1057,6 +1061,8 @@ foreach(selector, select_variant_canonical) {
     _host_toolchain_variant_name = selector.variant
   }
 }
+
+# LINT.IfChange(fuchsia_default_variant_toolchain)
 if (_fuchsia_toolchain_variant_name == false ||
     _fuchsia_toolchain_variant_name == "novariant") {
   fuchsia_toolchain_tags = []
@@ -1070,6 +1076,8 @@ if (_fuchsia_toolchain_variant_name == false ||
   fuchsia_default_variant_toolchain =
       "${target_toolchain}-${_fuchsia_toolchain_variant_name}"
 }
+
+# LINT.ThenChange(//build/bazel/bazel_shared_library.gni:novariant_shared_toolchain)
 if (_host_toolchain_variant_name == false ||
     _host_toolchain_variant_name == "novariant") {
   host_toolchain_tags = []
