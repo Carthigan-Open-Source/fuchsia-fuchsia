@@ -23,6 +23,7 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//examples/drivers/transport/banjo/v1",
     "//examples/drivers/transport/driver/v1",
     "//examples/drivers/transport/zircon/v1",
+    "//sdk/lib/driver_test_realm/fake_driver",
     "//src/camera/drivers/bus/aml_mipicsi",
     "//src/camera/drivers/controller",
     "//src/camera/drivers/hw_accel/gdc",
