@@ -1430,7 +1430,7 @@ If set, tries to initialize the dap debug aperture at a hard coded address for t
 system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2, amlogic-s905d3g, and
 amlogic-a311d.
 
-### kernel.phys.psci-reset=\[disabled | shutdown | reboot | reboot-bootloader | reboot-recovery\]
+### kernel.arm64.phys.psci-reset=\[disabled | shutdown | reboot | reboot-bootloader | reboot-recovery\]
 
 **Default:** `reboot`
 
