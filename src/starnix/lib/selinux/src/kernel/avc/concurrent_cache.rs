@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 use super::cache_stats::{AtomicCacheStats, CacheStats, ShardedCacheStats};
 use crate::HashStats;
-use crate::sync::{LockDepRwLock, SeLinuxQueryCacheResetLock};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::arch::asm;
 use crossbeam_utils::CachePadded;
 use starnix_logging::CATEGORY_STARNIX_SECURITY;
+use starnix_sync::{LockDepRwLock, SeLinuxQueryCacheResetLock};
 use std::hint::cold_path;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};

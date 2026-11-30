@@ -70,31 +70,6 @@ impl AtomicCacheStats {
     }
 }
 
-/// Number of shards to use for the cache stats.
-fn num_shards() -> usize {
-    #[cfg(target_os = "fuchsia")]
-    {
-        zx::system_get_num_cpus() as usize
-    }
-    #[cfg(not(target_os = "fuchsia"))]
-    {
-        1
-    }
-}
-
-/// Returns the current CPU index from RCU when available.
-#[inline(always)]
-fn current_cpu_index() -> usize {
-    #[cfg(target_os = "fuchsia")]
-    {
-        fuchsia_rcu::try_current_cpu().unwrap_or(0) as usize
-    }
-    #[cfg(not(target_os = "fuchsia"))]
-    {
-        0
-    }
-}
-
 /// Sharded accumulator for cache statistics.
 pub(super) struct ShardedCacheStats {
     shards: Box<[CachePadded<AtomicCacheStats>]>,
@@ -102,7 +77,7 @@ pub(super) struct ShardedCacheStats {
 
 impl ShardedCacheStats {
     pub fn new() -> ShardedCacheStats {
-        let num_shards = num_shards().next_power_of_two();
+        let num_shards = (zx::system_get_num_cpus() as usize).next_power_of_two();
         ShardedCacheStats {
             shards: (0..num_shards)
                 .map(|_| CachePadded::new(AtomicCacheStats::default()))
@@ -114,7 +89,8 @@ impl ShardedCacheStats {
     pub fn shard(&self) -> &AtomicCacheStats {
         // `self.shards.len()` is a power of two, so masking with `len() - 1` avoids a runtime
         // remainder division while keeping the index in bounds.
-        let index = current_cpu_index() & (self.shards.len() - 1);
+        let cpu_index = fuchsia_rcu::try_current_cpu().unwrap_or(0) as usize;
+        let index = cpu_index & (self.shards.len() - 1);
         &self.shards[index]
     }
 

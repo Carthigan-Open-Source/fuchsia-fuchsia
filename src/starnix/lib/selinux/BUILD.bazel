@@ -73,7 +73,6 @@ rustc_library(
         "src/policy/users.rs",
         "src/security_server.rs",
         "src/sid_table.rs",
-        "src/sync.rs",
     ],
     compile_data = [
         "testdata/composite_policies/compiled/allow_fork_policy",
@@ -120,26 +119,25 @@ rustc_library(
         "testdata/policies/emulator",
         "testdata/policies/selinux_testsuite",
     ],
-    crate_features = select({
-        "//build/bazel/platforms:is_host_os": [],
-        "//conditions:default": ["selinux_starnix"],
-    }),
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
     proc_macro_deps = [
         "//src/starnix/lib/selinux/src/policy/derive_macros",
         "//third_party/rust_crates/vendor:strum_macros",
     ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/modules/selinuxfs:__pkg__",
         "//src/starnix/tests/selinux/bench:__pkg__",
     ],
     deps = [
+        "//sdk/rust/zx",
         "//src/lib/fuchsia-rcu",
         "//src/lib/fuchsia-rcu-collections",
         "//src/lib/trace/rust:trace",
         "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_uapi",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bstr",
@@ -149,25 +147,14 @@ rustc_library(
         "//third_party/rust_crates/vendor:strum",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
-    ] + select({
-        "//build/bazel/platforms:is_host_os": [
-            "//third_party/rust_crates/vendor:parking_lot",
-        ],
-        "//conditions:default": [
-            "//sdk/rust/zx",
-            "//src/starnix/lib/starnix_sync",
-        ],
-    }),
+    ],
 )
 
 rustc_test(
     name = "selinux_lib_test",
     crate = ":selinux",
-    crate_features = select({
-        "//build/bazel/platforms:is_host_os": [],
-        "//conditions:default": ["selinux_starnix"],
-    }),
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:serde",

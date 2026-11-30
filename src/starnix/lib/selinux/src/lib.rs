@@ -10,7 +10,6 @@ pub mod permission_check;
 pub mod policy;
 pub mod security_server;
 mod sid_table;
-mod sync;
 
 pub use kernel::*;
 pub use policy::{ClassId, FsUseType, PolicyCap};

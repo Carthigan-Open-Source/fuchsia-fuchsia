@@ -14,9 +14,6 @@ use crate::policy::{
     SecurityContext, XpermsBitmap, XpermsKind,
 };
 use crate::sid_table::{PortableSidTable, SidTable};
-use crate::sync::{
-    LockDepGuard, LockDepMutex, LockGuarded, SeLinuxSecurityServerStateLock, SeLinuxStatusLock,
-};
 use crate::{
     FileClass, FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions,
     FileSystemMountSids, HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr,
@@ -25,6 +22,9 @@ use crate::{
 use anyhow::Context as _;
 use fuchsia_rcu::{RcuDroppable, RcuOptionArc, RcuReadScope};
 use starnix_logging::log_info;
+use starnix_sync::{
+    LockDepGuard, LockDepMutex, LockGuarded, SeLinuxSecurityServerStateLock, SeLinuxStatusLock,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
