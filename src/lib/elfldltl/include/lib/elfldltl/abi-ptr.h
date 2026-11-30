@@ -17,7 +17,7 @@ namespace elfldltl {
 // address size, or address space, than the current process.  Its main purpose
 // is for conversions from pointers in the local address space into pointers in
 // a different address space and possibly different format.  The conversions
-// are handled elsewhere (TODO(mcgrathr): not yet implemented).
+// are handled elsewhere (see <lib/ld/remote-abi-transcriber.h>).
 //
 // The byte order and address are represented by an elfldltl::Elf<...> type in
 // the Elf template parameter; it defaults to the native elfldltl::Elf<>.  The
