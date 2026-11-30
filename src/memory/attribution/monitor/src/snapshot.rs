@@ -104,7 +104,7 @@ impl AttributionSnapshot {
                 c"compress:snapshot",
                 "uncompressed" => data.len()
             );
-            zstd::compress_sized(&data[..], zstd::DEFAULT_COMPRESSION_LEVEL, data.len() as u64)?
+            zstd::bulk::compress(&data, zstd::DEFAULT_COMPRESSION_LEVEL)?
         };
         std::mem::drop(data);
         Ok(Self { compressed_data: compressed_data.into_boxed_slice() })
