@@ -13,11 +13,7 @@
         bind: { service: "fuchsia.wlan.softmac.Service" },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.wlan.softmac.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.wlan.softmac.Service" },
         { protocol: "fuchsia.power.system.ActivityGovernor" },
     ],
 }

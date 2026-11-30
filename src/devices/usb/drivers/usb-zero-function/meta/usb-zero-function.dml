@@ -18,10 +18,6 @@
         },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.usb.function.UsbFunctionService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
     ],
 }

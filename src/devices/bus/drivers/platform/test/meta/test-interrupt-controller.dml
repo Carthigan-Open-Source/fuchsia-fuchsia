@@ -13,10 +13,6 @@
         },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.interrupt.ControllerRegistryService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.interrupt.ControllerRegistryService" },
     ],
 }

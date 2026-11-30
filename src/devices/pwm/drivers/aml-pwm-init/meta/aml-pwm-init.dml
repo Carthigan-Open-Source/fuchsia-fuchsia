@@ -8,11 +8,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.clock.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.clock.Service" },
         {
             name: "gpio-bt",
             service: "fuchsia.hardware.gpio.Service",

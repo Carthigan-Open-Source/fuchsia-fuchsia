@@ -29,11 +29,7 @@
         { service: "fuchsia.hardware.bluetooth.Service" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.bluetooth.HciService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.bluetooth.HciService" },
     ],
     expose: [
         {

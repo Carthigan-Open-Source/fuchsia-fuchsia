@@ -17,11 +17,7 @@
                 rules: { "fuchsia.nodemanagerbind.test.TEST_DEVICE_TYPE": "fuchsia.nodemanagerbind.test.TEST_DEVICE_TYPE.LEFT_SPKR" },
             },
         },
-        {
-            name: "default",
-            service: "fuchsia.nodemanager.test.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.nodemanager.test.Service" },
         {
             name: "right",
             bind: {

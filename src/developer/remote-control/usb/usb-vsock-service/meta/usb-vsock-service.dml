@@ -12,11 +12,7 @@
         { service: "fuchsia.hardware.vsock.Service" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.vsockbridge.UsbService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.vsockbridge.UsbService" },
     ],
     expose: [
         {

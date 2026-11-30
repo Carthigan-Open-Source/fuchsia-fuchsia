@@ -22,11 +22,7 @@
         { service: "fuchsia.hardware.network.Service" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.network.driver.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.network.driver.Service" },
     ],
     expose: [
         {

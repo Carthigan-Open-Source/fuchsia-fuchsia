@@ -14,11 +14,7 @@
         { service: "fuchsia.hardware.power.Service" },
     ],
     use: [
-        {
-            name: "domain_metadata",
-            service: "fuchsia.hardware.power.DomainMetadata",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.power.DomainMetadata" },
     ],
     expose: [
         {

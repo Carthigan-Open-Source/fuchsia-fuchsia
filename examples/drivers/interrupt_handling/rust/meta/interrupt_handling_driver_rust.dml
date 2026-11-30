@@ -8,10 +8,6 @@
         bind: { protocol: "fuchsia.gpio.BIND_PROTOCOL.DEVICE" },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.gpio.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.gpio.Service" },
     ],
 }

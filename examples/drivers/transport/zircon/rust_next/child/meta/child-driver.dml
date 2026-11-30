@@ -9,10 +9,6 @@
         bind: { service: "fuchsia.hardware.i2c.Service" },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.i2c.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.i2c.Service" },
     ],
 }

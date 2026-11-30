@@ -12,11 +12,7 @@
         { service: "fuchsia.hardware.interconnect.PathService" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.interconnect.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.interconnect.Service" },
     ],
     expose: [
         {

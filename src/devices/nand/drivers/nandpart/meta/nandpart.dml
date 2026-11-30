@@ -16,11 +16,7 @@
         { service: "fuchsia.hardware.badblock.Service" },
     ],
     use: [
-        {
-            name: "partition_map",
-            service: "fuchsia.boot.metadata.PartitionMap",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.boot.metadata.PartitionMap" },
     ],
     expose: [
         {

@@ -13,16 +13,8 @@
             name: "acpi",
             service: "fuchsia.hardware.acpi.Service",
         },
-        {
-            name: "default",
-            service: "fuchsia.hardware.gpio.Service",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.i2c.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.gpio.Service" },
+        { service: "fuchsia.hardware.i2c.Service" },
         {
             name: "irq000",
             service: "fuchsia.hardware.interrupt.Service",

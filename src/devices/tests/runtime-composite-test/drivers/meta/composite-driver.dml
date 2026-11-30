@@ -9,11 +9,7 @@
         colocate: "true",
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.runtime.composite.test.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.runtime.composite.test.Service" },
         {
             name: "test_primary",
             primary: true,

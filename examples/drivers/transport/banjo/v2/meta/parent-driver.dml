@@ -18,11 +18,7 @@
         { service: "fuchsia.driver.compat.Service" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.driver.compat.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.driver.compat.Service" },
     ],
     expose: [
         {

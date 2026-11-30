@@ -15,11 +15,7 @@
         { service: "fuchsia.hardware.tpmimpl.Service" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.acpi.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.acpi.Service" },
     ],
     expose: [
         {

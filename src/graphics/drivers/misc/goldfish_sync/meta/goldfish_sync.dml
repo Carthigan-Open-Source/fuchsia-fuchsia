@@ -13,11 +13,7 @@
         { service: "fuchsia.hardware.goldfish.SyncService" },
     ],
     use: [
-        {
-            name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "irq000",
             service: "fuchsia.hardware.interrupt.Service",

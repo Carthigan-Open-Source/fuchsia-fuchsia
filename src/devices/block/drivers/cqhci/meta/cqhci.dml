@@ -24,11 +24,7 @@
         { protocol: "fuchsia.power.system.ActivityGovernor" },
         { protocol: "fuchsia.power.system.CpuElementManager" },
         { protocol: "fuchsia.scheduler.RoleManager" },
-        {
-            name: "default",
-            service: "fuchsia.hardware.cqhci.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.cqhci.Service" },
     ],
     expose: [
         {

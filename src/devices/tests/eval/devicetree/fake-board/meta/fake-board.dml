@@ -13,15 +13,7 @@
         },
     },
     use: [
-        {
-            name: "composite_node_manager",
-            protocol: "fuchsia.driver.framework.CompositeNodeManager",
-            generate_bind_rule: false,
-        },
-        {
-            name: "platform_bus",
-            service: "fuchsia.hardware.platform.bus.Service",
-            generate_bind_rule: false,
-        },
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+        { service: "fuchsia.hardware.platform.bus.Service" },
     ],
 }

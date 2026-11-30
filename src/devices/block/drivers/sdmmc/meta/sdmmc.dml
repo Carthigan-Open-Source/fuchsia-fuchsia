@@ -72,31 +72,13 @@
         { protocol: "fuchsia.power.system.ActivityGovernor" },
         { protocol: "fuchsia.power.system.CpuElementManager" },
         {
-            name: "default",
             service: "fuchsia.driver.compat.Service",
             availability: "optional",
-            generate_bind_rule: false,
         },
-        {
-            name: "default",
-            service: "fuchsia.hardware.power.PowerTokenService",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.sdmmc.SdmmcMetadata",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.sdio.Metadata",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.sdmmc.SdmmcService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+        { service: "fuchsia.hardware.sdmmc.SdmmcMetadata" },
+        { service: "fuchsia.hardware.sdio.Metadata" },
+        { service: "fuchsia.hardware.sdmmc.SdmmcService" },
     ],
     expose: [
         {

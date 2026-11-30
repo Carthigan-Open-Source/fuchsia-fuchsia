@@ -16,11 +16,7 @@
     ],
     use: [
         { protocol: "fuchsia.power.broker.Topology" },
-        {
-            name: "default",
-            service: "fuchsia.hardware.power.PowerTokenService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
         {
             name: "power",
             primary: true,

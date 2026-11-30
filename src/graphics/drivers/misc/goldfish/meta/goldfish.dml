@@ -14,11 +14,7 @@
         { service: "fuchsia.hardware.goldfish.pipe.Service" },
     ],
     use: [
-        {
-            name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "acpi",
             primary: true,

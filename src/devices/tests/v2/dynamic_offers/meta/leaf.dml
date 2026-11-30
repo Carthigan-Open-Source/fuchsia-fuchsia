@@ -8,15 +8,7 @@
         bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
     },
     use: [
-        {
-            name: "waiter",
-            protocol: "fuchsia.offers.test.Waiter",
-            generate_bind_rule: false,
-        },
-        {
-            name: "service",
-            service: "fuchsia.offers.test.Service",
-            generate_bind_rule: false,
-        },
+        { protocol: "fuchsia.offers.test.Waiter" },
+        { service: "fuchsia.offers.test.Service" },
     ],
 }

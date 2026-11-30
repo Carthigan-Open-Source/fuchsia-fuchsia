@@ -8,15 +8,7 @@
         bind: { service: "fuchsia.dictionaryoffers.test.DataService" },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.dictionaryoffers.test.ControlService",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.dictionaryoffers.test.DataService",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.dictionaryoffers.test.ControlService" },
+        { service: "fuchsia.dictionaryoffers.test.DataService" },
     ],
 }

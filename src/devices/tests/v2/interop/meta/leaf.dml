@@ -8,10 +8,6 @@
         bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
     },
     use: [
-        {
-            name: "waiter",
-            protocol: "fuchsia.interop.test.Waiter",
-            generate_bind_rule: false,
-        },
+        { protocol: "fuchsia.interop.test.Waiter" },
     ],
 }

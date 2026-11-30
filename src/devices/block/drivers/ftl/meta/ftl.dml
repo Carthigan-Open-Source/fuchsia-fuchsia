@@ -17,15 +17,9 @@
     ],
     use: [
         { protocol: "fuchsia.scheduler.RoleManager" },
+        { service: "fuchsia.driver.compat.Service" },
         {
-            name: "default",
-            service: "fuchsia.driver.compat.Service",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
             service: "fuchsia.hardware.badblock.Service",
-            generate_bind_rule: false,
             availability: "optional",
         },
     ],

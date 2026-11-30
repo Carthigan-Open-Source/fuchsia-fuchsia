@@ -15,11 +15,7 @@
         { service: "fuchsia.boot.metadata.PartitionMap" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.boot.metadata.PartitionMap",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.boot.metadata.PartitionMap" },
         {
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",

@@ -14,11 +14,7 @@
         { service: "fuchsia.examples.metadata.Metadata" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.examples.metadata.Metadata",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.examples.metadata.Metadata" },
     ],
     expose: [
         {

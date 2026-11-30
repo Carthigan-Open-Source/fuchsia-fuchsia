@@ -14,10 +14,6 @@
         { protocol: "fuchsia.gpu.virtio.VirtioGpu" },
         { protocol: "fuchsia.kernel.InfoResource" },
         { protocol: "fuchsia.scheduler.RoleManager" },
-        {
-            name: "default",
-            service: "fuchsia.gpu.virtio.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.gpu.virtio.Service" },
     ],
 }

@@ -17,11 +17,7 @@
                 rules: { "fuchsia.resourceboundcompositebind.test.TEST_DEVICE_TYPE": "fuchsia.resourceboundcompositebind.test.TEST_DEVICE_TYPE.LEFT_SPKR" },
             },
         },
-        {
-            name: "default",
-            service: "fuchsia.resourceboundcomposite.test.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.resourceboundcomposite.test.Service" },
         {
             name: "right",
             bind: {

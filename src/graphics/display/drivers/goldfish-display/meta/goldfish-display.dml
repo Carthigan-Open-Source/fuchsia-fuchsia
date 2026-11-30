@@ -13,16 +13,8 @@
     ],
     use: [
         { protocol: "fuchsia.sysmem2.Allocator" },
-        {
-            name: "default",
-            service: "fuchsia.hardware.goldfish.ControlService",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.goldfish.pipe.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.goldfish.ControlService" },
+        { service: "fuchsia.hardware.goldfish.pipe.Service" },
     ],
     expose: [
         {

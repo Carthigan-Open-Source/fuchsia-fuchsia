@@ -23,21 +23,9 @@
             availability: "optional",
         },
         { protocol: "fuchsia.scheduler.RoleManager" },
-        {
-            name: "default",
-            service: "fuchsia.hardware.power.PowerTokenService",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.sdhci.Service",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
-            service: "fuchsia.hardware.sdmmc.SdmmcMetadata",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+        { service: "fuchsia.hardware.sdhci.Service" },
+        { service: "fuchsia.hardware.sdmmc.SdmmcMetadata" },
     ],
     expose: [
         {

@@ -31,14 +31,8 @@
             name: "irq000",
             service: "fuchsia.hardware.interrupt.Service",
         },
-        {
-            service: "fuchsia.hardware.acpi.Service",
-            generate_bind_rule: false,
-        },
-        {
-            service: "fuchsia.hardware.spi.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.acpi.Service" },
+        { service: "fuchsia.hardware.spi.Service" },
     ],
     expose: [
         {

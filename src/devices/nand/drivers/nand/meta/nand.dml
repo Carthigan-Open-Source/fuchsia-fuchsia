@@ -14,16 +14,8 @@
         { service: "fuchsia.boot.metadata.PartitionMap" },
     ],
     use: [
-        {
-            name: "role_manager",
-            protocol: "fuchsia.scheduler.RoleManager",
-            generate_bind_rule: false,
-        },
-        {
-            name: "partition_map",
-            service: "fuchsia.boot.metadata.PartitionMap",
-            generate_bind_rule: false,
-        },
+        { protocol: "fuchsia.scheduler.RoleManager" },
+        { service: "fuchsia.boot.metadata.PartitionMap" },
     ],
     expose: [
         {

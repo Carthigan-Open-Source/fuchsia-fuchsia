@@ -12,16 +12,10 @@
         bind: { service: "fuchsia.hardware.display.engine.Service" },
     },
     use: [
+        { service: "fuchsia.driver.compat.Service" },
         {
-            name: "default",
-            service: "fuchsia.driver.compat.Service",
-            generate_bind_rule: false,
-        },
-        {
-            name: "default",
             service: "fuchsia.hardware.display.engine.Service",
             availability: "optional",
-            generate_bind_rule: false,
         },
         {
             config: "fuchsia.display.FallbackHorizontalSizeMm",

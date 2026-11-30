@@ -10,15 +10,7 @@
         bind: { protocol: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
     },
     use: [
-        {
-            name: "waiter",
-            protocol: "fuchsia.runtime.test.Waiter",
-            generate_bind_rule: false,
-        },
-        {
-            name: "service",
-            service: "fuchsia.runtime.test.Service",
-            generate_bind_rule: false,
-        },
+        { protocol: "fuchsia.runtime.test.Waiter" },
+        { service: "fuchsia.runtime.test.Service" },
     ],
 }

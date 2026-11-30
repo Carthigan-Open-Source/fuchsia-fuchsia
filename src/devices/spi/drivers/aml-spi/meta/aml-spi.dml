@@ -14,11 +14,7 @@
         { service: "fuchsia.scheduler.RoleName" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.driver.compat.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.driver.compat.Service" },
         {
             name: "gpio-init-0",
             service: "fuchsia.gpio.Init",

@@ -15,10 +15,6 @@
         },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.platform.bus.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.platform.bus.Service" },
     ],
 }

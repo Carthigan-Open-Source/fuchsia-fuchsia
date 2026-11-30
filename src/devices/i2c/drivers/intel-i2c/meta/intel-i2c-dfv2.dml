@@ -14,16 +14,8 @@
         { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
     ],
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
-            generate_bind_rule: false,
-        },
-        {
-            name: "acpi",
-            service: "fuchsia.hardware.acpi.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
+        { service: "fuchsia.hardware.acpi.Service" },
         {
             name: "pci",
             service: "fuchsia.hardware.pci.Service",

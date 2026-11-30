@@ -14,10 +14,6 @@
         },
     },
     use: [
-        {
-            name: "default",
-            service: "fuchsia.hardware.platform.device.Service",
-            generate_bind_rule: false,
-        },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
 }
