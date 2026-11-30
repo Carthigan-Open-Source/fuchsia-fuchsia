@@ -2,11 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
+# LINT.IfChange(headers)
 # These APIs are close to being universally portable.  They depend only on
 # standard C++20, <lib/fit/result.h>, <lib/stdcompat/bit.h>,
 # <lib/stdcompat/inplace_vector.h> and rely only on library features
@@ -101,4 +102,44 @@ fx_cc_library_headers(
         "//conditions:default": [],
     }),
 )
-# LINT.ThenChange(BUILD.gn)
+# LINT.ThenChange(BUILD.gn:headers)
+
+# LINT.IfChange(elfldltl)
+# Userland Bazel equivalent of GN `:elfldltl` + `:hermetic` + `:self`.
+# All Bazel C/C++ platforms are ELF/POSIX userland using Clang/LLD, so
+# `self.cc`, `mapped-fd-file.cc`, and `self-base.ld` apply unconditionally,
+# while GN-only kernel, `user_basic_redirect`, `complete_static_lib`, and
+# GCC/BFD (`self-base-bfd.ld`) details remain in BUILD.gn.
+fx_cc_library(
+    name = "elfldltl",
+    srcs = [
+        "leb128.cc",
+        "mapped-fd-file.cc",
+        "self.cc",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "mapped-vmo-file.cc",
+            "vmar-loader.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    additional_linker_inputs = ["self-base.ld"],
+    implementation_deps = [
+        "//sdk/lib/fit",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+    # `self-base.ld` is an input linker script providing `elfldltl.kBase`;
+    # pass it as a positional linker input rather than with `-T`.
+    linkopts = ["$(execpath self-base.ld)"],
+    visibility = [
+        "//sdk/lib:__subpackages__",
+        "//src:__subpackages__",
+        "//zircon:__subpackages__",
+    ],
+    deps = [":headers"],
+)
+# LINT.ThenChange(BUILD.gn:elfldltl)
