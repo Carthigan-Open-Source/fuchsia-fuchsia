@@ -76,7 +76,8 @@ constexpr auto OstreamDiagnosticsReport(Ostream& ostream, Args&&... prefix) {
 // This returns a Diagnostics object using OstreamDiagnosticsReport.
 template <typename Ostream, class Flags = DiagnosticsFlags, typename... Args>
 constexpr auto OstreamDiagnostics(Ostream& ostream, Flags&& flags = {}, Args&&... prefix) {
-  return Diagnostics(OstreamDiagnosticsReport(ostream, std::forward<Args>(prefix)...), flags);
+  return Diagnostics(OstreamDiagnosticsReport(ostream, std::forward<Args>(prefix)...),
+                     std::forward<Flags>(flags));
 }
 
 }  // namespace elfldltl
