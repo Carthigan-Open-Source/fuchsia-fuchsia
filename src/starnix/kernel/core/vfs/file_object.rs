@@ -1863,6 +1863,15 @@ impl FileObject {
         let fs = name.entry.node.fs();
         let id = FileObjectId(current_task.kernel.next_file_object_id.next());
         let security_state = security::file_alloc_security(current_task);
+        // Strip file creation flags and `O_CLOEXEC` from the open file description flags.
+        // Per `open(2)`/`fcntl(2)`, `O_CLOEXEC` is a per-FD flag (`FdFlags::CLOEXEC`) rather than
+        // a file status flag, and none of these flags are returned by `fcntl(F_GETFL)`.
+        let file_flags = flags
+            - (OpenFlags::CREAT
+                | OpenFlags::EXCL
+                | OpenFlags::NOCTTY
+                | OpenFlags::TRUNC
+                | OpenFlags::CLOEXEC);
         let file = FileHandle::new_cyclic(|weak_handle| {
             Self {
                 ops,
@@ -1872,7 +1881,7 @@ impl FileObject {
                     name: name.into_active(),
                     fs,
                     offset: RcuAtomic::new(0),
-                    flags: AtomicOpenFlags::new(flags - OpenFlags::CREAT),
+                    flags: AtomicOpenFlags::new(file_flags),
                     async_owner: Default::default(),
                     epoll_files: Default::default(),
                     lease: Default::default(),
@@ -2645,7 +2654,7 @@ mod tests {
     use crate::vfs::fs_registry::FsRegistry;
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::pipe::{new_pipe, register_pipe_fs};
-    use crate::vfs::{Anon, MountInfo, XattrOp};
+    use crate::vfs::{Anon, FdNumber, MountInfo, XattrOp};
     use linux_uapi::{
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, vfs_cap_data,
         vfs_cap_data__bindgen_ty_1,
@@ -2655,6 +2664,7 @@ mod tests {
     use starnix_uapi::errno;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::vfs::ResolveFlags;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use zerocopy::{FromBytes, IntoBytes, LE, U64};
@@ -2933,6 +2943,59 @@ mod tests {
                 .expect("create_node");
             let chr_file = chr_node.open(&current_task, OpenFlags::RDWR).expect("open chr");
             assert!(chr_file.node().has_no_privileges());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn file_object_strips_creation_and_cloexec_flags() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = current_task
+                .open_file_at(
+                    FdNumber::AT_FDCWD,
+                    "flag_test".into(),
+                    OpenFlags::RDWR
+                        | OpenFlags::CREAT
+                        | OpenFlags::EXCL
+                        | OpenFlags::NOCTTY
+                        | OpenFlags::TRUNC
+                        | OpenFlags::CLOEXEC
+                        | OpenFlags::APPEND
+                        | OpenFlags::NONBLOCK,
+                    FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    ResolveFlags::empty(),
+                )
+                .expect("open_file_at");
+
+            let stripped = OpenFlags::CREAT
+                | OpenFlags::EXCL
+                | OpenFlags::NOCTTY
+                | OpenFlags::TRUNC
+                | OpenFlags::CLOEXEC;
+            let flags = file.flags();
+            assert!(!flags.intersects(stripped), "unexpected flags: {flags:?}");
+            assert_eq!(
+                flags,
+                OpenFlags::RDWR | OpenFlags::APPEND | OpenFlags::NONBLOCK | OpenFlags::LARGEFILE
+            );
+
+            let opath_file = current_task
+                .open_file_at(
+                    FdNumber::AT_FDCWD,
+                    "/".into(),
+                    OpenFlags::PATH
+                        | OpenFlags::CLOEXEC
+                        | OpenFlags::DIRECTORY
+                        | OpenFlags::NOFOLLOW,
+                    FileMode::EMPTY,
+                    ResolveFlags::empty(),
+                )
+                .expect("open_file_at O_PATH");
+            assert!(!opath_file.flags().contains(OpenFlags::CLOEXEC));
+            assert_eq!(
+                opath_file.flags(),
+                OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW
+            );
         })
         .await;
     }
