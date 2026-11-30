@@ -445,6 +445,7 @@ if (current_toolchain == libc_toolchain) {
     deps = [
       ":components",
       ":legacy-components",
+      "compiler:shared-only",
       "ld:musl-glue",
       "startup:musl-glue",
       "startup:shared-only",
@@ -510,6 +511,7 @@ if (current_toolchain == libc_toolchain) {
     deps = [
       ":components",
       ":legacy-components",
+      "compiler:shared-only",
       "dlfcn",
       "ld",
       "link",
