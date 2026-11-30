@@ -1678,7 +1678,7 @@ This option controls whether PCIDs are used, if there is sufficient CPU support.
 If this option is enabled and there is not sufficient CPU support, then this
 option has no effect.
 
-### kernel.wallclock=\[auto | tsc | pit | hpet\]
+### kernel.x86.wallclock=\[auto | tsc | pit | hpet\]
 
 **Default:** `auto`
 
