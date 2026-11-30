@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 import asyncio
+import collections.abc
 import json
 import os
 import os.path
@@ -22,6 +23,83 @@ from fuchsia_controller_py import (
 )
 
 from fidl import AsyncChannel, DomainError
+
+# Default `python_host_test` runner timeout is 300s for the entire test binary;
+# keep the per-subprocess timeout at 80s (3 * 80s = 240s) so all three detect
+# tests can time out and report partial output within the 300s budget.
+_SUBPROCESS_TIMEOUT_SECS = 80
+
+_EXCLUDED_SUBPROCESS_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "FFX_LOG_DIR",
+        "FFX_LOG_ENABLED",
+        "FUCHSIA_DEVICE_ADDR",
+        "FUCHSIA_NODENAME",
+        "FUCHSIA_TEST_OUTDIR",
+        "PWD",
+        # Child inline scripts rely on `assert` statements; stripping them via
+        # `PYTHONOPTIMIZE` would silently turn checks into no-ops.
+        "PYTHONOPTIMIZE",
+    }
+)
+
+
+def _format_subprocess_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _write_user_config(
+    tmp_root: str, config: collections.abc.Mapping[str, typing.Any]
+) -> None:
+    if sys.platform == "darwin":
+        cfg_dir = os.path.join(
+            tmp_root,
+            "Library",
+            "Preferences",
+            "Fuchsia",
+            "ffx",
+            "config",
+        )
+    else:
+        cfg_dir = os.path.join(tmp_root, "config", "Fuchsia", "ffx", "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    with open(
+        os.path.join(cfg_dir, ".ffx_user_config.json"),
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(dict(config), f)
+
+
+def _make_subprocess_env(tmp_root: str) -> dict[str, str]:
+    python_paths = [os.path.abspath(p) if p else os.getcwd() for p in sys.path]
+    fc_internal_mod = sys.modules.get("fuchsia_controller_internal")
+    fc_internal_file = getattr(fc_internal_mod, "__file__", None)
+    if fc_internal_file:
+        python_paths.append(os.path.dirname(os.path.abspath(fc_internal_file)))
+    runtime_dir = os.path.join(tmp_root, "runtime")
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _EXCLUDED_SUBPROCESS_ENV_VARS
+    } | {
+        "PYTHONPATH": os.pathsep.join(dict.fromkeys(python_paths)),
+        "HOME": tmp_root,
+        "XDG_CONFIG_HOME": os.path.join(tmp_root, "config"),
+        "XDG_CACHE_HOME": os.path.join(tmp_root, "cache"),
+        "XDG_DATA_HOME": os.path.join(tmp_root, "data"),
+        "XDG_STATE_HOME": os.path.join(tmp_root, "state"),
+        # `ffx_config` intentionally reads `XDG_RUNTIME_HOME` (not the standard
+        # `XDG_RUNTIME_DIR`) in `src/developer/ffx/config/src/paths.rs`.
+        "XDG_RUNTIME_HOME": runtime_dir,
+        # Isolate `XDG_RUNTIME_DIR` as well for defaults in `config.json`
+        # (e.g. `connectivity.usb_socket_path` and `ssh.controlmaster.dir`).
+        "XDG_RUNTIME_DIR": runtime_dir,
+    }
 
 
 class TestSocketServer(fc_test.TestingServer):
@@ -280,134 +358,91 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         default_ctx.close()
         self.assertFalse(os.path.exists(temp_isolate_path))
 
-    def test_detect_context_and_mode_isolation(self) -> None:
-        """Verifies Context.detect(), Context.isolated(), and strict Context() in a fresh subprocess.
+    def _skip_if_ancestor_marker(
+        self, tmp_root: str, *, include_fx_root: bool
+    ) -> None:
+        """Skips the test if an ancestor directory has a shadowing ffx marker.
 
-        Running in a child process avoids mutating `os.environ` or `cwd` while
-        the parent process's Rust LibContext background threads are running.
+        Both `EnvironmentContext::detect` and `EnvironmentContext::isolated`
+        resolve the working directory via `std::env::current_dir()` (`getcwd(3)`
+        physical path) and walk upward for `fuchsia_env.{toml,json5}`
+        (`ConfigDomain::find_root`, which uses `Path::exists()`).
+        `EnvironmentContext::detect` also walks upward for `.fx-root`
+        (`EnvironmentContext::find_fx_root`, which checks `Path::is_file()`).
+        Staying under `tempfile.TemporaryDirectory()` avoids writing outside the
+        task's isolated `$TMPDIR`.
         """
-        with tempfile.TemporaryDirectory() as tmp_root:
-            # Verify no ancestor directory holds an ffx environment marker that
-            # would cause `EnvironmentContext::detect` to escape `tmp_root`.
-            cursor = os.path.realpath(tmp_root)
-            while True:
-                for marker in (
-                    ".fx-root",
-                    "fuchsia_env.toml",
-                    "fuchsia_env.json5",
-                ):
-                    self.assertFalse(
-                        os.path.exists(os.path.join(cursor, marker)),
-                        f"temp dir ancestor contains {marker}: {cursor}",
+        cursor = os.path.realpath(tmp_root)
+        while True:
+            for marker in ("fuchsia_env.toml", "fuchsia_env.json5"):
+                marker_path = os.path.join(cursor, marker)
+                if os.path.exists(marker_path):
+                    self.skipTest(
+                        f"temp dir {tmp_root} has ancestor marker {marker_path}"
                     )
-                parent = os.path.dirname(cursor)
-                if parent == cursor:
-                    break
-                cursor = parent
+            if include_fx_root:
+                fx_root_path = os.path.join(cursor, ".fx-root")
+                if os.path.isfile(fx_root_path):
+                    self.skipTest(
+                        f"temp dir {tmp_root} has ancestor marker {fx_root_path}"
+                    )
+            parent = os.path.dirname(cursor)
+            if parent == cursor:
+                break
+            cursor = parent
 
-            if sys.platform == "darwin":
-                cfg_dir = os.path.join(
-                    tmp_root,
-                    "Library",
-                    "Preferences",
-                    "Fuchsia",
-                    "ffx",
-                    "config",
-                )
-            else:
-                cfg_dir = os.path.join(
-                    tmp_root, "config", "Fuchsia", "ffx", "config"
-                )
-            os.makedirs(cfg_dir)
-            with open(
-                os.path.join(cfg_dir, ".ffx_user_config.json"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                json.dump(
-                    {
-                        "detect_test_user_key": "from_user_config",
-                        # Stateful user `target.default` must NOT be selected as
-                        # the target specifier by `get_target_specifier`.
-                        "target": {"default": "stale-user-target"},
-                    },
-                    f,
-                )
+    def _run_context_script(
+        self,
+        label: str,
+        script: str,
+        cwd: str,
+        env: collections.abc.Mapping[str, str],
+    ) -> None:
+        # Run in a child process to avoid mutating `os.environ` or `cwd` while
+        # the parent process's Rust LibContext background threads are live.
+        try:
+            completed_process = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_SUBPROCESS_TIMEOUT_SECS,
+            )
+        except subprocess.TimeoutExpired as err:
+            stdout = _format_subprocess_stream(err.stdout)
+            stderr = _format_subprocess_stream(err.stderr)
+            self.fail(
+                f"{label} subprocess timed out after "
+                f"{_SUBPROCESS_TIMEOUT_SECS}s:\nstdout={stdout}\nstderr={stderr}"
+            )
+        self.assertEqual(
+            completed_process.returncode,
+            0,
+            f"{label} subprocess failed:\n"
+            f"stdout={completed_process.stdout}\n"
+            f"stderr={completed_process.stderr}",
+        )
 
+    def test_detect_context_no_context_isolation(self) -> None:
+        """Verifies NoContext mode reads user config and ignores stateful target.default."""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            self._skip_if_ancestor_marker(tmp_root, include_fx_root=True)
+            _write_user_config(
+                tmp_root,
+                {
+                    "detect_test_user_key": "from_user_config",
+                    # Stateful user `target.default` must NOT be selected as
+                    # the target specifier by `get_target_specifier`.
+                    "target": {"default": "stale-user-target"},
+                },
+            )
             no_ctx_dir = os.path.join(tmp_root, "no_ctx")
             os.makedirs(no_ctx_dir)
+            base_env = _make_subprocess_env(tmp_root)
 
-            tree_root = os.path.join(tmp_root, "fake_tree")
-            build_dir = os.path.join(tree_root, "out", "test")
-            os.makedirs(build_dir)
-            with open(
-                os.path.join(tree_root, ".fx-root"), "w", encoding="utf-8"
-            ):
-                pass
-            with open(
-                os.path.join(tree_root, ".fx-build-dir"), "w", encoding="utf-8"
-            ) as f:
-                f.write("out/test\n")
-            with open(
-                os.path.join(build_dir, "ffx-config.json"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                json.dump({"detect_test_build_key": "from_build_config"}, f)
-
-            domain_root = os.path.join(tmp_root, "fake_domain")
-            os.makedirs(domain_root)
-            with open(
-                os.path.join(domain_root, "fuchsia_env.toml"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(
-                    "[fuchsia.project]\n"
-                    'build_config_path = "domain-build-config.json"\n'
-                    "[fuchsia.project.default_config]\n"
-                    'detect_test_domain_default = "from_domain_default"\n'
-                )
-            with open(
-                os.path.join(domain_root, "domain-build-config.json"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                json.dump({"detect_test_domain_build": "from_domain_build"}, f)
-
-            base_env = os.environ.copy()
-            for var in (
-                "FUCHSIA_NODENAME",
-                "FUCHSIA_DEVICE_ADDR",
-                "FUCHSIA_TEST_OUTDIR",
-                "FFX_LOG_DIR",
-            ):
-                base_env.pop(var, None)
-            python_paths = [
-                os.path.abspath(p) if p else os.getcwd() for p in sys.path
-            ]
-            fc_internal_mod = sys.modules.get("fuchsia_controller_internal")
-            fc_internal_file = getattr(fc_internal_mod, "__file__", None)
-            if fc_internal_file:
-                python_paths.append(
-                    os.path.dirname(os.path.abspath(fc_internal_file))
-                )
-            base_env.update(
-                {
-                    "PYTHONPATH": os.pathsep.join(dict.fromkeys(python_paths)),
-                    "HOME": tmp_root,
-                    "XDG_CONFIG_HOME": os.path.join(tmp_root, "config"),
-                    "XDG_CACHE_HOME": os.path.join(tmp_root, "cache"),
-                    "XDG_DATA_HOME": os.path.join(tmp_root, "data"),
-                    "XDG_STATE_HOME": os.path.join(tmp_root, "state"),
-                    "XDG_RUNTIME_HOME": os.path.join(tmp_root, "runtime"),
-                }
-            )
-
-            # 1) NoContext: reads user config and runtime overrides; ignores
-            #    stateful user `target.default` for target resolution; strict
-            #    and isolated contexts ignore user config.
-            script_no_ctx = """
+            script = """
 from fuchsia_controller_py import Context
 
 ctx_detect = Context.detect(config={"detect_test_runtime_key": "from_runtime"})
@@ -434,31 +469,40 @@ ctx_isolated = Context.isolated()
 assert ctx_isolated.config_get_string("detect_test_user_key") is None
 ctx_isolated.close()
 """
-            res = subprocess.run(
-                [sys.executable, "-c", script_no_ctx],
-                cwd=no_ctx_dir,
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(
-                res.returncode,
-                0,
-                f"NoContext subprocess failed:\nstdout={res.stdout}\nstderr={res.stderr}",
-            )
+            self._run_context_script("NoContext", script, no_ctx_dir, base_env)
 
-            # 2) InTree: detects `.fx-root` / `.fx-build-dir` and loads `ffx-config.json`,
-            #    plus picks up ambient `FUCHSIA_NODENAME` (rewrite user config without
-            #    `target.default` so `config_get_string` resolves the default-level fallback).
+    def test_detect_context_in_tree_isolation(self) -> None:
+        """Verifies InTree mode detects `.fx-root` / `.fx-build-dir` and `FUCHSIA_NODENAME`."""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            # `tree_root` creates its own `.fx-root`, which stops
+            # `EnvironmentContext::find_fx_root` locally, so only an ancestor
+            # `fuchsia_env.{toml,json5}` can shadow `InTree` detection.
+            self._skip_if_ancestor_marker(tmp_root, include_fx_root=False)
+            _write_user_config(
+                tmp_root, {"detect_test_user_key": "from_user_config"}
+            )
+            tree_root = os.path.join(tmp_root, "fake_tree")
+            build_dir = os.path.join(tree_root, "out", "test")
+            os.makedirs(build_dir)
             with open(
-                os.path.join(cfg_dir, ".ffx_user_config.json"),
+                os.path.join(tree_root, ".fx-root"), "w", encoding="utf-8"
+            ):
+                pass
+            with open(
+                os.path.join(tree_root, ".fx-build-dir"), "w", encoding="utf-8"
+            ) as f:
+                f.write("out/test\n")
+            with open(
+                os.path.join(build_dir, "ffx-config.json"),
                 "w",
                 encoding="utf-8",
             ) as f:
-                json.dump({"detect_test_user_key": "from_user_config"}, f)
-            tree_env = base_env | {"FUCHSIA_NODENAME": "ambient-node"}
-            script_in_tree = """
+                json.dump({"detect_test_build_key": "from_build_config"}, f)
+
+            tree_env = _make_subprocess_env(tmp_root) | {
+                "FUCHSIA_NODENAME": "ambient-node"
+            }
+            script = """
 from fuchsia_controller_py import Context
 
 ctx_detect = Context.detect()
@@ -494,48 +538,60 @@ assert ctx_strict.config_get_string("detect_test_build_key") is None
 assert ctx_strict.config_get_string("target.default") is None
 ctx_strict.close()
 """
-            res_tree = subprocess.run(
-                [sys.executable, "-c", script_in_tree],
-                cwd=tree_root,
-                env=tree_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(
-                res_tree.returncode,
-                0,
-                f"InTree subprocess failed:\nstdout={res_tree.stdout}\nstderr={res_tree.stderr}",
-            )
+            self._run_context_script("InTree", script, tree_root, tree_env)
 
-            # 3) ConfigDomain: detects `fuchsia_env.toml` default overrides and
-            #    build config file in both `Context.detect()` and `Context.isolated()`.
-            script_domain = """
+    def test_detect_context_config_domain_isolation(self) -> None:
+        """Verifies ConfigDomain mode detects `fuchsia_env.toml` defaults and build config."""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            # `domain_root` creates its own `fuchsia_env.toml`, stopping
+            # `ConfigDomain::find_root` regardless of any ancestor markers.
+            _write_user_config(
+                tmp_root, {"detect_test_user_key": "from_user_config"}
+            )
+            domain_root = os.path.join(tmp_root, "fake_domain")
+            os.makedirs(domain_root)
+            with open(
+                os.path.join(domain_root, "fuchsia_env.toml"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "[fuchsia.project]\n"
+                    'build_config_path = "domain-build-config.json"\n'
+                    "[fuchsia.project.default_config]\n"
+                    'detect_test_domain_default = "from_domain_default"\n'
+                )
+            with open(
+                os.path.join(domain_root, "domain-build-config.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump({"detect_test_domain_build": "from_domain_build"}, f)
+
+            base_env = _make_subprocess_env(tmp_root)
+            script = """
 from fuchsia_controller_py import Context
 
-for factory in (Context.detect, Context.isolated):
-    ctx = factory(target="")
-    assert ctx.config_get_string("detect_test_domain_default") == "from_domain_default"
-    assert ctx.config_get_string("detect_test_domain_build") == "from_domain_build"
-    ctx.close()
+ctx_detect = Context.detect(target="")
+assert ctx_detect.config_get_string("detect_test_domain_default") == "from_domain_default"
+assert ctx_detect.config_get_string("detect_test_domain_build") == "from_domain_build"
+assert ctx_detect.config_get_string("detect_test_user_key") == "from_user_config"
+ctx_detect.close()
+
+ctx_isolated = Context.isolated(target="")
+assert ctx_isolated.config_get_string("detect_test_domain_default") == "from_domain_default"
+assert ctx_isolated.config_get_string("detect_test_domain_build") == "from_domain_build"
+assert ctx_isolated.config_get_string("detect_test_user_key") is None
+ctx_isolated.close()
 
 ctx_strict = Context()
 assert ctx_strict.config_get_string("detect_test_domain_default") is None
 assert ctx_strict.config_get_string("detect_test_domain_build") is None
+assert ctx_strict.config_get_string("detect_test_user_key") is None
 ctx_strict.close()
 """
-            res_domain = subprocess.run(
-                [sys.executable, "-c", script_domain],
-                cwd=domain_root,
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(
-                res_domain.returncode,
-                0,
-                f"ConfigDomain subprocess failed:\nstdout={res_domain.stdout}\nstderr={res_domain.stderr}",
+            self._run_context_script(
+                "ConfigDomain", script, domain_root, base_env
             )
 
     def test_context_creation_conflicting_config_raises_error(
