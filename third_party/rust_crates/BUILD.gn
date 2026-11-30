@@ -1945,12 +1945,16 @@ group("rustls-webpki-0.103.17") {
   public_deps = [ ":rustls-webpki-v0_103_17" ]
 }
 
-group("rustyline") {
-  public_deps = [ ":rustyline-v19_0_0" ]
+if (!(current_os == "fuchsia")) {
+  group("rustyline") {
+    public_deps = [ ":rustyline-v19_0_0" ]
+  }
 }
 
-group("rustyline-19.0.0") {
-  public_deps = [ ":rustyline-v19_0_0" ]
+if (!(current_os == "fuchsia")) {
+  group("rustyline-19.0.0") {
+    public_deps = [ ":rustyline-v19_0_0" ]
+  }
 }
 
 group("rutabaga_gfx") {
