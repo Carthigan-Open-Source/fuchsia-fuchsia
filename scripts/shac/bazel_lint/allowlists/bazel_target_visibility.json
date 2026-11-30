@@ -639,13 +639,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/driver-lab/fidl/BUILD.bazel",
-            "targets": [
-                "fuchsia.driver.lab"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/gpio/drivers/aml-gpio/BUILD.bazel",
             "targets": [
                 "aml-gpio",
