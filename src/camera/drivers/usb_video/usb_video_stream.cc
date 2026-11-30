@@ -18,8 +18,10 @@
 #include <lib/zx/vmar.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zircon/assert.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 #include <fbl/algorithm.h>
@@ -160,15 +162,16 @@ void UsbVideoStream::GetDeviceInfo(GetDeviceInfoCallback callback) {
 }
 
 void UsbVideoStream::GetFormats(uint32_t index, GetFormatsCallback callback) {
-  auto uvc_formats = usb_state_->GetUvcFormats();
+  ZX_ASSERT(usb_state_.has_value());
+  const auto& uvc_formats = usb_state_->GetUvcFormats();
   std::vector<fuchsia::camera::VideoFormat> formats;
   while ((index < uvc_formats.size()) &&
          (formats.size() < fuchsia::camera::MAX_FORMATS_PER_RESPONSE)) {
     formats.push_back(uvc_formats[index].ToFidl());
     ++index;
   }
-  static_assert(fuchsia::camera::MAX_FORMATS_PER_RESPONSE < std::numeric_limits<uint32_t>::max());
-  callback(std::move(formats), static_cast<uint32_t>(formats.size()), ZX_OK);
+  ZX_ASSERT(uvc_formats.size() <= std::numeric_limits<uint32_t>::max());
+  callback(std::move(formats), static_cast<uint32_t>(uvc_formats.size()), ZX_OK);
 }
 
 // Fidl call:

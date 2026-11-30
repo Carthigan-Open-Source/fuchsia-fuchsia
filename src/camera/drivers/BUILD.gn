@@ -28,6 +28,7 @@ group("tests") {
     "hw_accel:tests",
     "sensors:tests",
     "test_utils:tests",
+    "usb_video:tests",
   ]
 }
 

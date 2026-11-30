@@ -47,9 +47,10 @@ void AppendDescriptor(std::vector<uint8_t>& blob, const T& descriptor) {
   blob.insert(blob.end(), bytes, bytes + sizeof(T));
 }
 
-// Builds the descriptor blob that `LoadStreamingSettings` parses.  It describes a
-// single NV12 640x480 format served over an isochronous endpoint.
-std::vector<uint8_t> BuildDescriptors() {
+// Builds the descriptor blob that `LoadStreamingSettings` parses. It describes an
+// uncompressed NV12 format with `num_frames` frame descriptors served over an
+// isochronous endpoint.
+std::vector<uint8_t> BuildDescriptors(uint8_t num_frames = 1) {
   std::vector<uint8_t> blob;
 
   // Standard VideoControl interface.  Only its presence matters; it marks the start
@@ -112,14 +113,14 @@ std::vector<uint8_t> BuildDescriptors() {
                 .bControlSize = 0,
             });
 
-  // Uncompressed NV12 format with a single frame descriptor.
+  // Uncompressed NV12 format with `num_frames` frame descriptors.
   usb_video_vs_uncompressed_format_desc format_desc{
       .bLength = sizeof(usb_video_vs_uncompressed_format_desc),
       .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
       .bDescriptorSubType =
           fidl::ToUnderlying(fdescriptor::VideoVsDescriptorSubtype::kFormatUncompressed),
       .bFormatIndex = 1,
-      .bNumFrameDescriptors = 1,
+      .bNumFrameDescriptors = num_frames,
       .guidFormat = {},
       .bBitsPerPixel = 12,
       .bDefaultFrameIndex = 1,
@@ -132,22 +133,26 @@ std::vector<uint8_t> BuildDescriptors() {
   AppendDescriptor(blob, format_desc);
 
   // The driver derives the stride from dwMaxVideoFrameBufferSize / wHeight.
-  AppendDescriptor(
-      blob, usb_video_vs_frame_desc{
-                .bLength = sizeof(usb_video_vs_frame_desc),
-                .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
-                .bDescriptorSubType =
-                    fidl::ToUnderlying(fdescriptor::VideoVsDescriptorSubtype::kFrameUncompressed),
-                .bFrameIndex = 1,
-                .bmCapabilities = 0,
-                .wWidth = kWidth,
-                .wHeight = kHeight,
-                .dwMinBitRate = 0,
-                .dwMaxBitRate = 0,
-                .dwMaxVideoFrameBufferSize = kStride * kHeight,
-                .dwDefaultFrameInterval = kFrameInterval,
-                .bFrameIntervalType = 0,
-            });
+  for (uint8_t i = 0; i < num_frames; ++i) {
+    const uint16_t width = static_cast<uint16_t>(kWidth + (2u * i));
+    const uint32_t stride = width;
+    AppendDescriptor(
+        blob, usb_video_vs_frame_desc{
+                  .bLength = sizeof(usb_video_vs_frame_desc),
+                  .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
+                  .bDescriptorSubType =
+                      fidl::ToUnderlying(fdescriptor::VideoVsDescriptorSubtype::kFrameUncompressed),
+                  .bFrameIndex = static_cast<uint8_t>(i + 1),
+                  .bmCapabilities = 0,
+                  .wWidth = width,
+                  .wHeight = kHeight,
+                  .dwMinBitRate = 0,
+                  .dwMaxBitRate = 0,
+                  .dwMaxVideoFrameBufferSize = stride * kHeight,
+                  .dwDefaultFrameInterval = kFrameInterval,
+                  .bFrameIntervalType = 0,
+              });
+  }
 
   // Standard VideoStreaming interface, alternate setting 1, and its isochronous
   // endpoint.  This is the setting the driver selects for streaming.
@@ -185,7 +190,7 @@ std::vector<uint8_t> BuildDescriptors() {
 // driver's threads. Its state is therefore guarded by |lock_|.
 class FakeUsbServer : public ddk::UsbProtocol<FakeUsbServer, ddk::internal::base_protocol> {
  public:
-  FakeUsbServer() : descriptors_(BuildDescriptors()) {}
+  FakeUsbServer() = default;
 
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {
     compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
@@ -193,9 +198,18 @@ class FakeUsbServer : public ddk::UsbProtocol<FakeUsbServer, ddk::internal::base
     return config;
   }
 
-  uint64_t UsbGetDescriptorsLength() { return descriptors_.size(); }
+  void SetNumFrames(uint8_t num_frames) {
+    std::scoped_lock guard(lock_);
+    descriptors_ = BuildDescriptors(num_frames);
+  }
+
+  uint64_t UsbGetDescriptorsLength() {
+    std::scoped_lock guard(lock_);
+    return descriptors_.size();
+  }
 
   void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual) {
+    std::scoped_lock guard(lock_);
     size_t copied = std::min(descs_size, descriptors_.size());
     memcpy(out_descs_buffer, descriptors_.data(), copied);
     *out_descs_actual = copied;
@@ -296,8 +310,8 @@ class FakeUsbServer : public ddk::UsbProtocol<FakeUsbServer, ddk::internal::base
     usb_request_complete_callback_t callback;
   };
 
-  const std::vector<uint8_t> descriptors_;
   std::mutex lock_;
+  std::vector<uint8_t> descriptors_ __TA_GUARDED(lock_) = BuildDescriptors();
   std::vector<QueuedRequest> queued_requests_ __TA_GUARDED(lock_);
   size_t probe_len_ __TA_GUARDED(lock_) = sizeof(usb_video_vc_probe_and_commit_controls);
   compat::BanjoServer banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};
@@ -317,6 +331,8 @@ class UsbVideoTestEnvironment : public fdf_testing::Environment {
     }
     return zx::ok();
   }
+
+  void SetNumFrames(uint8_t num_frames) { usb_server_.SetNumFrames(num_frames); }
 
   void SetProbeLen(size_t len) { usb_server_.SetProbeLen(len); }
 
@@ -356,6 +372,10 @@ fuchsia::sysmem::BufferCollectionInfo CreateBufferCollection(uint64_t declared_v
 class UsbVideoTest : public ::testing::Test {
  public:
   void SetUp() override {
+    if (const uint8_t num_frames = NumFrames(); num_frames != 1) {
+      driver_test_.RunInEnvironmentTypeContext(
+          [num_frames](UsbVideoTestEnvironment& env) { env.SetNumFrames(num_frames); });
+    }
     ASSERT_EQ(driver_test_.StartDriver().status_value(), ZX_OK);
     // Obtain a control channel from the camera device the driver advertises.
     zx::result device = driver_test_.Connect<fuchsia_hardware_camera::Service::Device>();
@@ -370,6 +390,7 @@ class UsbVideoTest : public ::testing::Test {
   void TearDown() override { ASSERT_EQ(driver_test_.StopDriver().status_value(), ZX_OK); }
 
  protected:
+  virtual uint8_t NumFrames() const { return 1; }
   // Returns whether or not `channel` is closed. If wait is true, wait for async channel closure.
   static bool IsChannelClosed(const zx::channel& channel, bool wait = false) {
     zx_signals_t observed = 0;
@@ -493,6 +514,62 @@ TEST_F(UsbVideoTest, CreateStream_Success34ByteProbe) {
       client_token.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed);
   EXPECT_EQ(status, ZX_OK);
   EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
+}
+
+TEST_F(UsbVideoTest, GetFormats) {
+  std::vector<fuchsia::camera::VideoFormat> formats;
+  uint32_t total_format_count = 0;
+  zx_status_t out_status = ZX_ERR_INTERNAL;
+  ASSERT_EQ(control_->GetFormats(0, &formats, &total_format_count, &out_status), ZX_OK);
+  ASSERT_EQ(out_status, ZX_OK);
+  EXPECT_EQ(total_format_count, 1u);
+  ASSERT_EQ(formats.size(), 1u);
+  EXPECT_EQ(formats[0].format.width, kWidth);
+  EXPECT_EQ(formats[0].format.height, kHeight);
+  EXPECT_EQ(formats[0].format.pixel_format.type, fuchsia::sysmem::PixelFormatType::NV12);
+}
+
+class UsbVideoMultiFormatTest : public UsbVideoTest {
+ protected:
+  static constexpr uint8_t kNumFormats =
+      static_cast<uint8_t>(fuchsia::camera::MAX_FORMATS_PER_RESPONSE + 2);
+
+  uint8_t NumFrames() const override { return kNumFormats; }
+};
+
+TEST_F(UsbVideoMultiFormatTest, GetFormatsPaginated) {
+  std::vector<fuchsia::camera::VideoFormat> first_page;
+  uint32_t total_format_count = 0;
+  zx_status_t out_status = ZX_ERR_INTERNAL;
+  ASSERT_EQ(control_->GetFormats(0, &first_page, &total_format_count, &out_status), ZX_OK);
+  ASSERT_EQ(out_status, ZX_OK);
+  EXPECT_EQ(total_format_count, kNumFormats);
+  ASSERT_EQ(first_page.size(), fuchsia::camera::MAX_FORMATS_PER_RESPONSE);
+  EXPECT_EQ(first_page.front().format.width, kWidth);
+  EXPECT_EQ(first_page.back().format.width,
+            kWidth + (2u * (fuchsia::camera::MAX_FORMATS_PER_RESPONSE - 1)));
+
+  std::vector<fuchsia::camera::VideoFormat> second_page;
+  total_format_count = 0;
+  out_status = ZX_ERR_INTERNAL;
+  ASSERT_EQ(control_->GetFormats(fuchsia::camera::MAX_FORMATS_PER_RESPONSE, &second_page,
+                                 &total_format_count, &out_status),
+            ZX_OK);
+  ASSERT_EQ(out_status, ZX_OK);
+  EXPECT_EQ(total_format_count, kNumFormats);
+  ASSERT_EQ(second_page.size(), 2u);
+  EXPECT_EQ(second_page[0].format.width, kWidth + (2u * fuchsia::camera::MAX_FORMATS_PER_RESPONSE));
+  EXPECT_EQ(second_page[1].format.width,
+            kWidth + (2u * (fuchsia::camera::MAX_FORMATS_PER_RESPONSE + 1)));
+
+  std::vector<fuchsia::camera::VideoFormat> empty_page;
+  total_format_count = 0;
+  out_status = ZX_ERR_INTERNAL;
+  ASSERT_EQ(control_->GetFormats(kNumFormats, &empty_page, &total_format_count, &out_status),
+            ZX_OK);
+  ASSERT_EQ(out_status, ZX_OK);
+  EXPECT_EQ(total_format_count, kNumFormats);
+  EXPECT_TRUE(empty_page.empty());
 }
 
 }  // namespace
