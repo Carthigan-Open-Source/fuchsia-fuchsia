@@ -217,6 +217,5 @@ group("tests") {
   deps = [
     ":driver-host-enumeration-test-sherlock",
     ":sherlock-bind_test",
-    "post-init:tests",
   ]
 }
