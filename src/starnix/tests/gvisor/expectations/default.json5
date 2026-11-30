@@ -249,6 +249,13 @@
 
                 // TODO(https://fxbug.dev/581946201): Validate event pointer and target pollability in Linux epoll_ctl order.
                 "EpollTest.BadEventPointerCheckedFirst",
+                "EpollTest.ExclusiveAddEpollTargetCycleEINVAL",
+                "EpollTest.ExclusiveAddEpollTargetEINVAL",
+                "EpollTest.ExclusiveAddInvalidBitsEINVAL",
+                "EpollTest.ExclusiveAddInvalidBitsExistingEINVAL",
+                "EpollTest.ExclusiveInterestModEINVAL",
+                "EpollTest.ExclusiveModEINVAL",
+                "EpollTest.ExclusiveModNotRegisteredEINVAL",
                 "EpollTest.RegularFiles",
                 "EpollTest.TargetCheckedBeforeEpollType",
 
@@ -550,6 +557,11 @@
                 // TODO(https://fxbug.dev/537429210): Starnix does not support nr_blocks option.
                 "MountTest.TmpfsNrBlocksAllocation",
 
+                // TODO(https://fxbug.dev/591764705): Enforce nsfs mount
+                // namespace bind-mount rules and implement open_tree.
+                "MountTest.BindMountNamespaceFile",
+                "MountTest.BindMountNamespaceFileInTree",
+
                 // mremap_test
                 // TODO(https://fxbug.dev/586788473): Return EFAULT when MREMAP_FIXED with old_size 0 unmaps source.
                 "MremapTest.MustMove_CopyOntoSource",
@@ -599,6 +611,7 @@
                 "NetworkNamespaceTest.IPv6FlushedOnDown",
                 "NetworkNamespaceTest.LinkChangeFlagsLikeLinux",
                 "NetworkNamespaceTest.LoopbackUpAcrossSave",
+                "NetworkNamespaceTest.RecursiveBindMount",
 
                 // open_test
                 // TODO(https://fxbug.dev/584256561): Return ENOTDIR when opening symlink to directory with trailing slash and O_DIRECTORY|O_NOFOLLOW.
@@ -736,6 +749,14 @@
                 "ProcSysVmOvercommitMemory.HasNumericValue",
                 "Proc.PidReuse",
                 "Proc.PidTidIOAccounting",
+
+                // TODO(https://fxbug.dev/396221597): Track committed bytes
+                // high water mark for VmHWM.
+                "ProcPidStatusTest.VmHWM",
+
+                // TODO(https://fxbug.dev/591765067): Omit Vm* lines in
+                // /proc/[pid]/status for exited zombie leader.
+                "ProcPidStatusTest.ExitedLeaderOmitsVmLines",
 
                 // proc_isolated_test
                 "ProcDefaults.PresenceOfSem",
@@ -900,7 +921,15 @@
                 "AbstractUnixSockets/UnixSocketPairCmsgTest.BasicFDPassNullControlMsgCtrunc/*",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
+                "AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
                 "AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
+
+                // TODO(https://fxbug.dev/591764747): Release queued SCM_RIGHTS
+                // FDs on receiver close and deliver zero-length non-stream
+                // messages.
+                "AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassReceiverClose/*",
+                "AbstractUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/[234589]",
+                "AbstractUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/1[01]",
 
                 // socket_bind_to_device_sequence_test
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindTwiceWithDeviceFails/*",
@@ -950,7 +979,15 @@
                 "FilesystemUnixSockets/UnixSocketPairCmsgTest.BasicFDPassNullControlMsgCtrunc/*",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
+                "FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
+
+                // TODO(https://fxbug.dev/591764747): Release queued SCM_RIGHTS
+                // FDs on receiver close and deliver zero-length non-stream
+                // messages.
+                "FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassReceiverClose/*",
+                "FilesystemUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/[234589]",
+                "FilesystemUnixSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/1[01]",
 
                 // socket_inet_loopback_isolated_test
                 // TODO(https://fxbug.dev/414851239): Fix and re-enable
@@ -1085,7 +1122,15 @@
                 "AllUnixDomainSockets/UnixSocketPairCmsgTest.BasicFDPassNullControlMsgCtrunc/*",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
+                "AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/*",
                 "AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
+
+                // TODO(https://fxbug.dev/591764747): Release queued SCM_RIGHTS
+                // FDs on receiver close and deliver zero-length non-stream
+                // messages.
+                "AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassReceiverClose/*",
+                "AllUnixDomainSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/[234589]",
+                "AllUnixDomainSockets/UnixSocketPairCmsgTest.ZeroLengthSendWithFD/1[01]",
 
                 // socket_unix_non_stream_blocking_local_test
                 "UnixSeqpacketBlockingTest.RecvfromTruncPeekNullBufferRestarted",
@@ -1126,6 +1171,10 @@
                 "AllInetTests/SimpleTcpSocketTest.GetSocketAcceptConnWithShutdown/*",
                 "AllInetTests/SimpleTcpSocketTest.SetSocketDetachFilterNoInstalledFilter/*",
                 "AllInetTests/SimpleTcpSocketTest.SetTCPCorkOff/*",
+
+                // TODO(https://fxbug.dev/591764655): TCP send stalls after
+                // SO_RCVBUF/SO_SNDBUF shrink with unread data.
+                "AllInetTests/TcpSocketTest.SendProgressesAfterRcvBufShrinkWithUnreadData/*",
 
                 // socket_ip_tcp_loopback_test
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0",
@@ -1215,6 +1264,10 @@
                 "FuseTest.CloneToConnectedDeviceFails",
                 "FuseTest.CloneFromUnconnectedDeviceFails",
 
+                // TODO(https://fxbug.dev/591763937): Overlay mount over FUSE
+                // lower root returns ENOENT on FUSE_GETATTR EIO.
+                "FuseTest.OverlayLowerRootGetattrFails",
+
                 // partial usercopy
                 "WriteTest.PartialWriteSIGSEGV",
                 "WriteTest.PartialWriteSIGBUS",
@@ -1259,6 +1312,12 @@
             matchers: [
                 // TODO(https://fxbug.dev/530576820): De-flake and re-enable.
                 "AIOTest.CloneVm",
+
+                // TODO(https://fxbug.dev/591764315): AIO partial-fault tests
+                // hang aio_test and aio.rs lacks partial fault progress.
+                "AIOTest.ReadPartialFault",
+                "AIOTest.ReadNoProgressFault",
+                "AIOTest.WritePartialFault",
 
                 // Passes on arm64, fails on x64.
                 "SysretTest.BadRsp",

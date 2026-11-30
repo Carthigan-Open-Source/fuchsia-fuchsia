@@ -1,6 +1,11 @@
-fuchsia.starnix.gvisor_benchmarks: PollTimeout/0
-fuchsia.starnix.gvisor_benchmarks: PollTimeout/1
-fuchsia.starnix.gvisor_benchmarks: PollTimeout/8
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/0 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/0/3 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/1 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/1/3 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/1/256 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/1/1000 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/8 [optional]
+fuchsia.starnix.gvisor_benchmarks: PollTimeout/8/3 [optional]
 fuchsia.starnix.gvisor_benchmarks: PollAllEvents/2
 fuchsia.starnix.gvisor_benchmarks: PollAllEvents/8
 fuchsia.starnix.gvisor_benchmarks: PollAllEvents/64
