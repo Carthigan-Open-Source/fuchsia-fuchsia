@@ -39,13 +39,13 @@ usb_desk_init_env() {
   export FUCHSIA_DIR FX
 }
 
-# Rejects a missing option value or a value that looks like another flag, so
-# that e.g. `-t -n` reports an error instead of sending "-n" to fx as a device.
+# Rejects a missing or empty option value, or a value that looks like another
+# flag, so that e.g. `-t -n` or `--test ""` reports an error cleanly.
 usb_desk_require_value() {
   local flag="$1"
   local count="$2"
   local value="${3-}"
-  if [[ "${count}" -lt 2 || "${value}" == -* ]]; then
+  if [[ "${count}" -lt 2 || -z "${value}" || "${value}" == -* ]]; then
     echo "ERROR: ${flag} requires a value" >&2
     exit 1
   fi
