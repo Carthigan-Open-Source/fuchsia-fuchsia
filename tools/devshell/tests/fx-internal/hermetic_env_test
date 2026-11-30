@@ -1,0 +1,30 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+BT_FILE_DEPS=("scripts/hermetic-env" "tools/devshell/lib/platform.sh")
+BT_SET_UP() { touch "${BT_TEMP_DIR}/.fx-root"; }
+
+_run_probe() {
+  local probe='if [[ -n "${FUCHSIA_ANALYTICS_DISABLED+x}" ]]; then printf "set:%s" "${FUCHSIA_ANALYTICS_DISABLED}"; else printf "unset"; fi'
+  (cd "${BT_TEMP_DIR}" && PATH="/usr/bin:/bin" "${BT_TEMP_DIR}/scripts/hermetic-env" /bin/bash -c "${probe}")
+}
+
+TEST_hermetic_env_forwards_analytics_disabled() {
+  local val out
+  for val in "1" ""; do
+    out="$(FUCHSIA_ANALYTICS_DISABLED="${val}" _run_probe)"
+    BT_EXPECT_EQ 0 "$?"
+    BT_EXPECT_EQ "set:${val}" "${out}"
+  done
+}
+
+TEST_hermetic_env_omits_analytics_disabled_when_unset() {
+  local out
+  out="$(unset FUCHSIA_ANALYTICS_DISABLED && _run_probe)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "unset" "${out}"
+}
+
+BT_RUN_TESTS "$@"
