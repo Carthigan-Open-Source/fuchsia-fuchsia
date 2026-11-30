@@ -14,6 +14,7 @@ test_suite(
         "//src/graphics/lib/compute/forma:forma-tests",
         "//src/graphics/lib/compute/rive-rs:rive-rs-tests",
         "//src/graphics/lib/compute/surpass:surpass-tests",
+        "//src/graphics/lib/magma/src/tools:tests",
     ],
 )
 
