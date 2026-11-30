@@ -12,6 +12,7 @@ template("python_c_extension_shared_lib") {
   assert(is_host, "python C extensions can only be built on host")
 
   shared_library(target_name) {
+    public = []
     output_prefix_override = true
     output_extension = "so"
     forward_variables_from(invoker,

@@ -185,8 +185,8 @@ template("bazel_shared_library_copy_outputs") {
 #     Additional metadata. As for shared_library(), these values override the
 #     defaults for `distribution_entries` and `sdk_runtime_deps`.
 #
-#   public, public_configs, public_deps, data_deps, testonly, visibility,
-#   applicable_licenses
+#   check_includes_strict, friend, public, public_configs, public_deps,
+#   data_deps, testonly, visibility, applicable_licenses
 #     Usual GN meaning.
 #
 template("bazel_shared_library_import") {
@@ -294,12 +294,16 @@ template("bazel_shared_library_import") {
                            [
                              "applicable_licenses",
                              "data_deps",
+                             "friend",
                              "public",
                              "public_configs",
                              "public_deps",
                              "testonly",
                              "visibility",
                            ])
+    if (defined(invoker.check_includes_strict)) {
+      check_includes_strict = invoker.check_includes_strict
+    }
 
     # As in _fuchsia_shared_library() in //build/config/BUILDCONFIG.gn, allow
     # the shared_library() redirect group in other toolchains (e.g. the
@@ -462,6 +466,7 @@ template("bazel_shared_library") {
                              [
                                "applicable_licenses",
                                "data_deps",
+                               "friend",
                                "install_name",
                                "metadata",
                                "public",
@@ -470,6 +475,9 @@ template("bazel_shared_library") {
                                "testonly",
                                "visibility",
                              ])
+      if (defined(invoker.check_includes_strict)) {
+        check_includes_strict = invoker.check_includes_strict
+      }
       copy_outputs_target = ":${_copy_outputs_target}"
       output_name = _output_name
     }

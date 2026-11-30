@@ -131,6 +131,9 @@ template("fidlmerge_cpp") {
                              "testonly",
                              "visibility",
                            ])
+    if (defined(invoker.check_includes_strict)) {
+      check_includes_strict = invoker.check_includes_strict
+    }
 
     sources = []
     foreach(ext, generated_source_extensions) {

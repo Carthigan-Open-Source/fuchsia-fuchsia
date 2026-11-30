@@ -166,6 +166,9 @@ template("_fidl_cpp_library_impl") {
                              "testonly",
                              "visibility",
                            ])
+    if (defined(invoker.check_includes_strict)) {
+      check_includes_strict = invoker.check_includes_strict
+    }
     sources = []
     public = []
     if (defined(invoker.generated_sources)) {
@@ -404,6 +407,12 @@ template("fidl_cpp_family") {
       } else {
         additional_public_deps += [ "//sdk/lib/fidl/hlcpp:hlcpp_base" ]
       }
+
+      # Allow dependents to #include transitive public_deps headers (from
+      # //sdk/lib/fidl/hlcpp:{hlcpp,hlcpp_sync,hlcpp_base}) without declaring
+      # direct dependencies on them, which are visibility-restricted.
+      # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+      check_includes_strict = false
 
       # Restrict non-testonly HLCPP bindings to the allowlist unless the
       # invoker deliberately set a narrow visibility. A public visibility is
