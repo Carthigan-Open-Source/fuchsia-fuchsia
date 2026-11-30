@@ -131,9 +131,6 @@ import("//build/rust/rustc_test.gni")
 #     Label of a config with target-specific Rust lints, appended on top of the
 #     lint configs applied to every Rust target.
 #
-#   public (optional)
-#     List of C/C++ header files exposed to dependents of this static library.
-#
 #   validations (optional)
 #     List of validation targets to run whenever this target is built.
 #
@@ -239,7 +236,6 @@ template("rustc_staticlib") {
                                "name",
                                "non_test_deps",
                                "output_name",
-                               "public",
                                "test_configs",
                                "test_deps",
                                "test_disable_rbe",
@@ -384,26 +380,6 @@ template("rustc_staticlib") {
     }
   }
 
-  public_hdrs = []
-  if (defined(invoker.public)) {
-    public_hdrs += invoker.public
-  }
-
-  header_target = "_${rustc_target}_staticlib_headers"
-
-  source_set(header_target) {
-    forward_variables_from(invoker, [ "testonly" ])
-    public = public_hdrs
-    visibility = [ ":${group_target}" ]
-    deps = []
-    if (defined(invoker.non_rust_deps)) {
-      # TODO(https://fxbug.dev/42120123): This allows propagating non rust dependencies through a
-      # single level of indirection, but does not handle propagating
-      # dependencies through an intermediate Rust target.
-      deps += invoker.non_rust_deps
-    }
-  }
-
   group(group_target) {
     forward_variables_from(invoker,
                            [
@@ -412,9 +388,12 @@ template("rustc_staticlib") {
                              "testonly",
                              "visibility",
                            ])
-    public_deps = [
-      ":$header_target",
-      ":$rustc_target",
-    ]
+    public_deps = [ ":$rustc_target" ]
+    if (defined(invoker.non_rust_deps)) {
+      # TODO(https://fxbug.dev/42120123): This allows propagating non rust dependencies through a
+      # single level of indirection, but does not handle propagating
+      # dependencies through an intermediate Rust target.
+      deps = invoker.non_rust_deps
+    }
   }
 }

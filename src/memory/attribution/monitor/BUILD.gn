@@ -272,6 +272,7 @@ rustc_staticlib("memory-monitor2-trace-rust-cpp-lib") {
   version = "0.1.0"
   edition = "2024"
   testonly = true
+  visibility = [ ":*" ]
 
   deps = [
     ":stalls",
@@ -283,16 +284,21 @@ rustc_staticlib("memory-monitor2-trace-rust-cpp-lib") {
     "//third_party/rust_crates:anyhow",
   ]
 
-  public = [ "tests/traces/lib.h" ]
-
   source_root = "tests/traces/lib.rs"
   sources = [ "tests/traces/lib.rs" ]
+}
+
+source_set("memory-monitor2-trace-rust-cpp-lib_headers") {
+  testonly = true
+  visibility = [ ":*" ]
+  public = [ "tests/traces/lib.h" ]
+  public_deps = [ ":memory-monitor2-trace-rust-cpp-lib" ]
 }
 
 test("memory-monitor2-trace-test") {
   sources = [ "tests/traces/test_runner.cc" ]
   deps = [
-    ":memory-monitor2-trace-rust-cpp-lib",
+    ":memory-monitor2-trace-rust-cpp-lib_headers",
     "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-default",
