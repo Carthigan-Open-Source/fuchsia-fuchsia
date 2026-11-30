@@ -11,6 +11,7 @@ use diagnostics_data::{InspectData, InspectHandleName};
 use diagnostics_hierarchy::{
     DiagnosticsHierarchy, SelectResult, filter_tree, select_from_hierarchy,
 };
+use fidl::encoding::{DefaultFuchsiaResourceDialect, clear_tls_buf};
 use fidl::endpoints::{ControlHandle, DiscoverableProtocolMarker, ServerEnd};
 use fidl_fuchsia_diagnostics::{
     BatchIteratorMarker, BatchIteratorRequestStream, ConfigurationError, DataType, Format,
@@ -134,6 +135,9 @@ impl SampleServer {
                     accumulator = SampleParameters { data: Some(vec![]), ..Default::default() };
                     accumulation_error = Ok(());
                     let _ = responder.send(Ok(()));
+                    // Release TLS FIDL buffer capacity grown by paginated Set requests
+                    // (~88 KiB / 128 KiB Scudo slot observed retained after boot).
+                    clear_tls_buf::<DefaultFuchsiaResourceDialect>();
                 }
                 SampleRequest::Set { sample_parameters, .. } => {
                     if accumulation_error.is_err() {
@@ -168,13 +172,13 @@ impl SampleServer {
         sink: SampleSinkProxy,
     ) -> Result<(), Error> {
         validate_parameters(&sample_parameters)?;
-        let data = sample_parameters
-            .data
-            .unwrap()
-            .into_iter()
-            .enumerate()
-            .map(Datum::try_from)
-            .collect::<Result<Vec<Datum>, Error>>()?;
+        // Pre-allocate exact capacity; Result::from_iter doubles from 0 and Scudo realloc
+        // shrinks in-place without freeing trailing pages or changing size class.
+        let raw_data = sample_parameters.data.unwrap();
+        let mut data = Vec::with_capacity(raw_data.len());
+        for item in raw_data.into_iter().enumerate() {
+            data.push(Datum::try_from(item)?);
+        }
 
         let sample_period = extract_sample_period(&data);
         if sample_period < self.minimum_sample_period {
@@ -793,6 +797,19 @@ mod tests {
             sample_proxy.commit(sample_sink_client).await,
             Ok(Err(ConfigurationError::SamplePeriodTooSmall))
         );
+    }
+
+    #[fuchsia::test]
+    fn commit_clears_tls_buf() {
+        let mut exec = TestExecutor::new();
+        let (_pipeline, inspect_repo) = permissive_pipeline(exec.global_scope());
+        let data = (0..100).map(|i| on_diff_datum(&format!("core/c_{i:02}:root:p"), 300)).collect();
+        let _ = start_sampling(&mut exec, &inspect_repo, data);
+        let cap =
+            fidl::encoding::with_tls_decode_buf::<_, DefaultFuchsiaResourceDialect>(|bytes, _| {
+                bytes.capacity()
+            });
+        assert_eq!(cap, 0);
     }
 
     #[fuchsia::test]
