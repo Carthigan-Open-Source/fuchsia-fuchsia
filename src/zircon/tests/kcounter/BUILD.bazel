@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Fuchsia-only bootfs test; depends on //sdk/rust/zx and //src/lib/fdio/rust:fdio
+# and reads /boot/kernel/counters/* directly via GN bootfs_test("kcounter-bootfs-test").
+rustc_test(
+    name = "kcounter_test",
+    srcs = ["kcounter_test.rs"],
+    build_flags = ["//build/config/rust:bootfs"],
+    crate_root = "kcounter_test.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fdio/rust:fdio",
+        "//src/zircon/bin/kcounter/lib:kcounter-lib",
+        "//third_party/rust_crates/vendor:zerocopy",
+        "//zircon/kernel/lib/counters/abi:counters-abi",
+    ],
+)
