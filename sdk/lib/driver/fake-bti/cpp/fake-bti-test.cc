@@ -285,12 +285,14 @@ TEST(FakeBti, GetPhysFromPinnedVmo) {
   zx::result phys_result = GetVmoPhysAddress(zx::unowned_bti(bti), pinned_vmo_info[0]);
   EXPECT_TRUE(phys_result.is_ok());
   std::vector<zx_paddr_t> paddrs = std::move(phys_result.value());
-  EXPECT_EQ(std::memcmp(addrs.data(), paddrs.data(), addrs.size()), 0);
+  ASSERT_EQ(addrs.size(), paddrs.size());
+  EXPECT_BYTES_EQ(addrs.data(), paddrs.data(), addrs.size() * sizeof(zx_paddr_t));
 
   phys_result = GetVmoPhysAddress(zx::unowned_bti(bti), pinned_vmo_info[1]);
   EXPECT_TRUE(phys_result.is_ok());
   paddrs = std::move(phys_result.value());
-  EXPECT_EQ(std::memcmp(addrs2.data(), paddrs.data(), addrs2.size()), 0);
+  ASSERT_EQ(addrs2.size(), paddrs.size());
+  EXPECT_BYTES_EQ(addrs2.data(), paddrs.data(), addrs2.size() * sizeof(zx_paddr_t));
 
   // Close the returned VMO handles.
   EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.get()), ZX_OK);

@@ -30,7 +30,6 @@ namespace {
 struct Context {
   zx::vmo vmo;
   bool supports_read_at;
-  bool supports_seek;
   bool supports_get_backing_memory;
   size_t content_size;  // Must be <= zx_system_get_page_size().
   fuchsia_io::wire::VmoFlags last_flags;
@@ -85,13 +84,6 @@ class TestServer final : public fidl::testing::WireTestBase<fuchsia_io::File> {
       return;
     }
     completer.ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(buffer.data(), actual));
-  }
-
-  void Seek(SeekRequestView request, SeekCompleter::Sync& completer) final {
-    if (!context->supports_seek) {
-      completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
-    }
-    completer.ReplySuccess(0);
   }
 
   void GetBackingMemory(GetBackingMemoryRequestView request,
