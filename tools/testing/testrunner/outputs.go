@@ -135,6 +135,7 @@ func (o *TestOutputs) Record(ctx context.Context, result runtests.TestDetails) e
 		TestResult: runtests.TestResult{
 			OutputFiles:       suiteOutputFiles,
 			OutputDir:         outputRelPath,
+			DataSinks:         result.DataSinks,
 			Cases:             cases,
 			FailureReason:     result.FailureReason,
 			SetupSucceeded:    result.SetupSucceeded,
@@ -144,7 +145,6 @@ func (o *TestOutputs) Record(ctx context.Context, result runtests.TestDetails) e
 		},
 		StartTime:      result.StartTime,
 		DurationMillis: duration.Milliseconds(),
-		DataSinks:      result.DataSinks,
 		Affected:       result.Affected,
 		Tags:           result.Tags,
 		Metadata:       result.Metadata,

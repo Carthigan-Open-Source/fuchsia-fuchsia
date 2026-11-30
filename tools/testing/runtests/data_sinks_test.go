@@ -78,8 +78,10 @@ func TestCopyDataSinks(t *testing.T) {
 	summary := TestSummary{
 		Tests: []TestDetails{
 			{
-				Name:      "foo_test",
-				DataSinks: expectedSinks["foo_test"].Sinks,
+				Name: "foo_test",
+				TestResult: TestResult{
+					DataSinks: expectedSinks["foo_test"].Sinks,
+				},
 			},
 		},
 	}

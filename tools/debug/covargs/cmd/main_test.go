@@ -54,9 +54,11 @@ func TestReadSummary(t *testing.T) {
 		summaryBytes, err := json.Marshal(runtests.TestSummary{
 			Tests: []runtests.TestDetails{
 				{
-					Name:      fmt.Sprintf("foo%d", i),
-					Status:    runtests.TestSuccess,
-					DataSinks: runtests.DataSinkMap{"llvm-profile": []runtests.DataSink{{Name: fmt.Sprintf("profile%d", i), File: fmt.Sprintf("llvm-profile/profile%d", i)}}},
+					Name:   fmt.Sprintf("foo%d", i),
+					Status: runtests.TestSuccess,
+					TestResult: runtests.TestResult{
+						DataSinks: runtests.DataSinkMap{"llvm-profile": []runtests.DataSink{{Name: fmt.Sprintf("profile%d", i), File: fmt.Sprintf("llvm-profile/profile%d", i)}}},
+					},
 				},
 			},
 		})

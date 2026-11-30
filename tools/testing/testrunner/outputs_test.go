@@ -63,20 +63,20 @@ func TestRecordingOfOutputs(t *testing.T) {
 			GNLabel:   "//a/b/c:test_a(//toolchain)",
 			StartTime: start,
 			EndTime:   start.Add(5 * time.Millisecond),
-			DataSinks: runtests.DataSinkMap{
-				"sinks": []runtests.DataSink{
-					{
-						Name: "SINK_A1",
-						File: "sink_a1.txt",
-					},
-					{
-						Name: "SINK_A2",
-						File: "sink_a2.txt",
+			Status:    runtests.TestFailure,
+			TestResult: runtests.TestResult{
+				DataSinks: runtests.DataSinkMap{
+					"sinks": []runtests.DataSink{
+						{
+							Name: "SINK_A1",
+							File: "sink_a1.txt",
+						},
+						{
+							Name: "SINK_A2",
+							File: "sink_a2.txt",
+						},
 					},
 				},
-			},
-			Status: runtests.TestFailure,
-			TestResult: runtests.TestResult{
 				Cases: []runtests.TestCaseResult{
 					{
 						DisplayName: "case1",
@@ -205,21 +205,21 @@ func TestRecordingOfOutputs(t *testing.T) {
 				SetupSucceeded:    &setupSucceeded,
 				TeardownSucceeded: &teardownSucceeded,
 				ExitCode:          &exitCode,
-			},
-			StartTime:      start,
-			DurationMillis: 5,
-			DataSinks: runtests.DataSinkMap{
-				"sinks": []runtests.DataSink{
-					{
-						Name: "SINK_A1",
-						File: "sink_a1.txt",
-					},
-					{
-						Name: "SINK_A2",
-						File: "sink_a2.txt",
+				DataSinks: runtests.DataSinkMap{
+					"sinks": []runtests.DataSink{
+						{
+							Name: "SINK_A1",
+							File: "sink_a1.txt",
+						},
+						{
+							Name: "SINK_A2",
+							File: "sink_a2.txt",
+						},
 					},
 				},
 			},
+			StartTime:      start,
+			DurationMillis: 5,
 		}, {
 			Name:    "test_b",
 			GNLabel: "//a/b/c:test_b(//toolchain)",
@@ -227,18 +227,18 @@ func TestRecordingOfOutputs(t *testing.T) {
 			TestResult: runtests.TestResult{
 				OutputFiles: []string{filepath.Base(testBStdout)},
 				OutputDir:   testBOutDir,
-			},
-			StartTime:      start,
-			DurationMillis: 10,
-			// The data sinks will be added through a call to updateDataSinks().
-			DataSinks: runtests.DataSinkMap{
-				"sinks": []runtests.DataSink{
-					{
-						Name: "SINK_B",
-						File: "other_dir/sink_b.txt",
+				// The data sinks will be added through a call to updateDataSinks().
+				DataSinks: runtests.DataSinkMap{
+					"sinks": []runtests.DataSink{
+						{
+							Name: "SINK_B",
+							File: "other_dir/sink_b.txt",
+						},
 					},
 				},
 			},
+			StartTime:      start,
+			DurationMillis: 10,
 		}},
 	}
 

@@ -174,9 +174,6 @@ type TestDetails struct {
 	// Status is the status of the test.
 	Status TestStatus `json:"result"`
 
-	// DataSinks gives the data sinks attached to a test.
-	DataSinks DataSinkMap `json:"data_sinks,omitempty"`
-
 	// StartTime is the UTC time when the test was started.
 	StartTime time.Time `json:"start_time"`
 
@@ -226,6 +223,9 @@ type TestResult struct {
 
 	// OutputDir is the common dir that all the OutputFiles should be located in.
 	OutputDir string `json:"output_dir"`
+
+	// DataSinks gives the data sinks attached to a test.
+	DataSinks DataSinkMap `json:"data_sinks,omitempty"`
 
 	// Cases is individual test case results.
 	Cases []TestCaseResult `json:"cases"`

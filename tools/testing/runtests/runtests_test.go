@@ -27,8 +27,13 @@ func TestTestSummarySerialization(t *testing.T) {
 				StartTime:      time.Unix(1700000000, 0).UTC(),
 				DurationMillis: 1234,
 				TestResult: TestResult{
-					OutputDir:              "my-test",
-					OutputFiles:            []string{"stdout-and-stderr.txt"},
+					OutputDir:   "my-test",
+					OutputFiles: []string{"stdout-and-stderr.txt"},
+					DataSinks: DataSinkMap{
+						"llvm-profile": {
+							{Name: "profile.profraw", File: "test/debug/llvm-profile/profile.profraw"},
+						},
+					},
 					FailureReason:          FailureReasonFromMessage("Assertion failed in main.cc:42"),
 					ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
 					SetupSucceeded:         &setupOk,
@@ -87,6 +92,9 @@ func TestTestSummarySerialization(t *testing.T) {
 	if test.ExonerationExplanation != summary.Tests[0].ExonerationExplanation {
 		t.Errorf("test.ExonerationExplanation mismatch: got %q, want %q", test.ExonerationExplanation, summary.Tests[0].ExonerationExplanation)
 	}
+	if diff := cmp.Diff(test.DataSinks, summary.Tests[0].DataSinks); diff != "" {
+		t.Errorf("test.DataSinks mismatch (-got +want):\n%s", diff)
+	}
 	if len(test.Cases) != 1 {
 		t.Fatalf("expected 1 case, got %d", len(test.Cases))
 	}
@@ -110,7 +118,7 @@ func TestTestResultOmitEmpty(t *testing.T) {
 	}
 
 	jsonStr := string(data)
-	for _, field := range []string{"setup_succeeded", "teardown_succeeded", "exit_code", "failure_reason", "exoneration_explanation"} {
+	for _, field := range []string{"data_sinks", "setup_succeeded", "teardown_succeeded", "exit_code", "failure_reason", "exoneration_explanation"} {
 		if jsonContainsField(jsonStr, field) {
 			t.Errorf("expected field %q to be omitted when unset, got json: %s", field, jsonStr)
 		}
