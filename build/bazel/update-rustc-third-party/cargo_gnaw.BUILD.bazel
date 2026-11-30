@@ -1,0 +1,43 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Standalone cargo-gnaw build definition for fx update-rustc-third-party.
+
+Staged as tools/cargo-gnaw/BUILD.bazel inside the temporary workspace created
+by fx update-rustc-third-party so cargo-gnaw can be built with raw
+@rules_rust rules independent of the main Fuchsia Bazel workspace and
+in-tree toolchain configuration.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load(
+    ":sources.bzl",
+    "CARGO_GNAW_BIN_DEPS",
+    "CARGO_GNAW_BIN_SRCS",
+    "CARGO_GNAW_EDITION",
+    "CARGO_GNAW_LIB_COMPILE_DATA",
+    "CARGO_GNAW_LIB_DEPS",
+    "CARGO_GNAW_LIB_PROC_MACRO_DEPS",
+    "CARGO_GNAW_LIB_SRCS",
+)
+
+# LINT.IfChange(cargo_gnaw_targets)
+rust_binary(
+    name = "cargo-gnaw-bin",
+    srcs = CARGO_GNAW_BIN_SRCS,
+    crate_name = "gnaw",
+    edition = CARGO_GNAW_EDITION,
+    deps = CARGO_GNAW_BIN_DEPS,
+)
+
+rust_library(
+    name = "cargo-gnaw-lib",
+    srcs = CARGO_GNAW_LIB_SRCS,
+    compile_data = CARGO_GNAW_LIB_COMPILE_DATA,
+    crate_name = "gnaw_lib",
+    edition = CARGO_GNAW_EDITION,
+    proc_macro_deps = CARGO_GNAW_LIB_PROC_MACRO_DEPS,
+    deps = CARGO_GNAW_LIB_DEPS,
+)
+# LINT.ThenChange(//tools/cargo-gnaw/BUILD.bazel:cargo_gnaw_targets)

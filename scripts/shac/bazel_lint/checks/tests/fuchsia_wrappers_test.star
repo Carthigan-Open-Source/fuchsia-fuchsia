@@ -556,6 +556,11 @@ def test_policy_exempt_directories():
     res = _run_fuchsia_wrappers_test({
         "build/bazel/rules/cc/fx_cc_library.bzl": _VIOLATION_CALL,
         "build/bazel/rules/rust/rustc_library.bzl": _VIOLATION_CALL,
+        "build/bazel/update-rustc-third-party/cargo_gnaw.BUILD.bazel": (
+            'load("@rules_rust//rust:defs.bzl", "rust_binary")\n' +
+            _VIOLATION_CALL +
+            'rust_binary(name = "cargo_gnaw")\n'
+        ),
         "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/fuchsia_cc.bzl": _VIOLATION_CALL,
         "build/bazel_sdk/tests/foo/BUILD.bazel": _VIOLATION_CALL,
     })

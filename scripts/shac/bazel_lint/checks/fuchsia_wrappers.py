@@ -125,6 +125,10 @@ class FuchsiaWrappersCheck(BazelCheck):
     name = "bazel_fuchsia_wrappers"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
     policy_exempt_globs = (
+        # Standalone workspace that only runs during development when updating
+        # third-party Rust crates and cannot depend on platform wrappers under
+        # //build/bazel/rules/.
+        "build/bazel/update-rustc-third-party/**",
         # The Fuchsia C/C++ and Rust wrapper rules themselves load and invoke
         # the underlying @rules_cc and @rules_rust rules.
         "build/bazel/rules/cc/**",

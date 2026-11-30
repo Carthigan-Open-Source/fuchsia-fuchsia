@@ -19,8 +19,20 @@ single_version_override(
     version = "2.0.3",
 )
 
-# Use local override instead of specifying a version to avoid this from
-# falling out of sync with the version used in fuchsia.git.
+# Use local overrides instead of specifying versions to avoid falling out of
+# sync with the versions used in fuchsia.git.
+bazel_dep(name = "rules_cc", version = "")
+local_path_override(
+    module_name = "rules_cc",
+    path = "rules_cc",
+)
+
+bazel_dep(name = "rules_license", version = "")
+local_path_override(
+    module_name = "rules_license",
+    path = "rules_license",
+)
+
 bazel_dep(name = "rules_rust", version = "")
 local_path_override(
     module_name = "rules_rust",
