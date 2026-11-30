@@ -10,12 +10,16 @@ group("tests") {
     # this test will be included in product-specific test targets.
     # "bt-a2dp-loopback:tests",
     "bt-a2dp-offload-integration-tests:tests",
-    "bt-a2dp-source-integration-tests:tests",
 
     # Fake cobalt component that is injected into the integration tests.
     "//src/cobalt/bin/testing/fake_cobalt",
 
     # Mock piconet server component that is injected into the integration tests.
     "//src/connectivity/bluetooth/testing/mock-piconet-server",
+
+    # Codec Factory component which provides the
+    # `fuchsia.mediacodec.CodecFactory` capability for
+    # bt-a2dp-source-integration-tests.
+    "//src/media/codec:codec_factory",
   ]
 }

@@ -65,6 +65,7 @@ fx_component_manifest(
 fx_component(
     name = "component_v2",
     compiled_manifest = ":component_v2_manifest",
+    visibility = ["//:__subpackages__"],
     deps = [":fake_cobalt_packaged_bin"],
 )
 

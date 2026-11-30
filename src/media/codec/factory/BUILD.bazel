@@ -12,6 +12,12 @@ exports_files(
 )
 
 cml_shard(
+    name = "meta/include_codecfactory.shard",
+    shard = "meta/include_codecfactory.shard.cml",
+    visibility = ["//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__"],
+)
+
+cml_shard(
     name = "meta/include_codecfactory_testonly.shard",
     shard = "meta/include_codecfactory_testonly.shard.cml",
     visibility = ["//src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:__pkg__"],

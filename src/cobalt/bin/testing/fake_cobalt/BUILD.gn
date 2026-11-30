@@ -92,6 +92,7 @@ fuchsia_component_manifest("component_v2_manifest") {
 
 fuchsia_component("component_v2") {
   cm_label = ":component_v2_manifest"
+  visibility = [ "//*" ]
   deps = [ ":bin" ]
 }
 
