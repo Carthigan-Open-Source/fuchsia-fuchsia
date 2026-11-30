@@ -99,6 +99,42 @@ TEST_F(SinglePreviousBootLogsTest, DeletesPreviousBootLogAfterMaxAge) {
   EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kCustom)));
 }
 
+TEST_F(SinglePreviousBootLogsTest, DeletesPreviousBootLogAfterComponentRestart) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+
+  // Simulate component restart after suspend: boot uptime is 20h (4h remaining until 24h expiry),
+  // while monotonic runtime is only 2h.
+  timekeeper::TestClock clock;
+  clock.SetBoot(zx::time_boot(0) + zx::hour(20));
+  clock.SetMonotonic(zx::time_monotonic(0) + zx::hour(2));
+
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::hour(24), path);
+
+  RunLoopFor(zx::hour(3));
+  EXPECT_TRUE(files::IsFile(path));
+
+  RunLoopFor(zx::hour(1));
+  EXPECT_FALSE(files::IsFile(path));
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kCustom)));
+}
+
+TEST_F(SinglePreviousBootLogsTest, DeletesAlreadyExpiredPreviousBootLogAtConstruction) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+
+  // Simulate component restart after suspend where boot uptime has already passed max age even
+  // though monotonic runtime has not.
+  timekeeper::TestClock clock;
+  clock.SetBoot(zx::time_boot(0) + zx::hour(25));
+  clock.SetMonotonic(zx::time_monotonic(0) + zx::hour(1));
+
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::hour(24), path);
+  EXPECT_FALSE(files::IsFile(path));
+
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kCustom)));
+}
+
 TEST_F(SinglePreviousBootLogsTest, DoesNotDeleteAfterDestruction) {
   const std::string path = LogPath();
   ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));

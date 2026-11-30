@@ -6,9 +6,10 @@
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_PREVIOUS_BOOT_LOGS_SINGLE_PREVIOUS_BOOT_LOGS_H_
 
 #include <lib/async/dispatcher.h>
-#include <lib/fit/function.h>
 #include <lib/fpromise/promise.h>
+#include <lib/zx/time.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -19,10 +20,10 @@
 
 namespace forensics::feedback {
 
-// Collects the previous boot log and proactively deletes the previous boot log after
-// |delete_previous_boot_log_at| of device runtime. When the previous boot log is collected, the
-// previous boot log will also be lazily deleted if more than |delete_previous_boot_log_at| of
-// device uptime has passed.
+// Collects the previous boot log from |path| and deletes it after |delete_previous_boot_log_at| of
+// uptime. Deletion is attempted in 3 different ways: proactively at construction, "proactively" via
+// a delayed task (which does not advance during suspend), and lazily at snapshot generation if
+// |delete_previous_boot_log_at| has passed.
 class SinglePreviousBootLogs : public FileBackedProvider {
  public:
   SinglePreviousBootLogs(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
@@ -32,7 +33,7 @@ class SinglePreviousBootLogs : public FileBackedProvider {
   ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override;
 
  private:
-  async_dispatcher_t* dispatcher_;
+  void DeletePreviousBootLog(bool lazy);
 
   timekeeper::Clock* clock_;
   bool is_file_deleted_;

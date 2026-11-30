@@ -6,8 +6,11 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/fpromise/promise.h>
+#include <lib/syslog/cpp/macros.h>
 
-#include <string>
+#include <cstdint>
+#include <format>
+#include <utility>
 
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/lib/files/path.h"
@@ -18,31 +21,34 @@ SinglePreviousBootLogs::SinglePreviousBootLogs(
     async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
     const std::optional<zx::duration> delete_previous_boot_log_at, std::string path)
     : FileBackedProvider(feedback_data::kAttachmentLogSystemPrevious, path),
-      dispatcher_(dispatcher),
       clock_(clock),
       is_file_deleted_(false),
-      path_(std::move(path)) {
+      path_(std::move(path)),
+      delete_previous_boot_log_at_(std::nullopt) {
   if (!delete_previous_boot_log_at.has_value()) {
     return;
   }
 
   delete_previous_boot_log_at_ = zx::time_boot(0) + *delete_previous_boot_log_at;
+  const zx::time_boot now = clock_->BootNow();
+  if (now >= *delete_previous_boot_log_at_) {
+    DeletePreviousBootLog(/*lazy=*/false);
+    return;
+  }
 
   // The previous boot logs will eventually be lazily deleted, but we should still try to
   // proactively delete them to save space.
   fxl::WeakPtr<SinglePreviousBootLogs> self = weak_factory_.GetWeakPtr();
   async::PostDelayedTask(
-      dispatcher_,
+      dispatcher,
       [self] {
-        if (self && !self->is_file_deleted_) {
-          FX_LOGS(INFO) << "Deleting previous boot logs after 24 hours of device runtime";
-          self->is_file_deleted_ = true;
-          files::DeletePath(self->path_, /*recursive=*/true);
+        if (self) {
+          self->DeletePreviousBootLog(/*lazy=*/false);
         }
       },
-      // The previous boot logs are proactively deleted after |delete_previous_boot_log_at| of
-      // device runtime, not component runtime.
-      zx::time_monotonic(0) + *delete_previous_boot_log_at - clock_->MonotonicNow());
+      // Delayed tasks run on the monotonic clock, so account for elapsed boot uptime at scheduling
+      // time; any later suspend is caught lazily by Get().
+      *delete_previous_boot_log_at_ - now);
 }
 
 ::fpromise::promise<AttachmentDataMap> SinglePreviousBootLogs::Get(const uint64_t ticket) {
@@ -50,9 +56,7 @@ SinglePreviousBootLogs::SinglePreviousBootLogs(
   // async work based on the boot clock.
   if (!is_file_deleted_ && delete_previous_boot_log_at_.has_value() &&
       (clock_->BootNow() >= *delete_previous_boot_log_at_)) {
-    FX_LOGS(INFO) << "Lazily deleting previous boot logs after 24 hours of device uptime";
-    is_file_deleted_ = true;
-    files::DeletePath(path_, /*recursive=*/true);
+    DeletePreviousBootLog(/*lazy=*/true);
   }
 
   if (is_file_deleted_) {
@@ -61,6 +65,22 @@ SinglePreviousBootLogs::SinglePreviousBootLogs(
   }
 
   return FileBackedProvider::Get(ticket);
+}
+
+void SinglePreviousBootLogs::DeletePreviousBootLog(const bool lazy) {
+  if (is_file_deleted_) {
+    return;
+  }
+
+  FX_CHECK(delete_previous_boot_log_at_.has_value());
+  const int64_t max_age_hours = (*delete_previous_boot_log_at_ - zx::time_boot(0)).to_hours();
+  FX_LOGS(INFO) << std::format("{} previous boot logs after {} {} of uptime",
+                               lazy ? "Lazily deleting" : "Deleting", max_age_hours,
+                               max_age_hours == 1 ? "hour" : "hours");
+  is_file_deleted_ = true;
+  if (!files::DeletePath(path_, /*recursive=*/false)) {
+    FX_LOGS(WARNING) << "Failed to delete previous boot logs at " << path_;
+  }
 }
 
 }  // namespace forensics::feedback
