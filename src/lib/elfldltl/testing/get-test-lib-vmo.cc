@@ -40,9 +40,12 @@ zx::vmo TryGetTestLibVmo(std::string_view libname) {
   fidl::WireResult result = fidl::WireCall(ldsvc_endpoint)->LoadObject({arena, libname});
   // Expect the FIDL call to succeed.
   EXPECT_TRUE(result.ok()) << libname << ": " << zx_status_get_string(result.status());
+  if (!result.ok()) {
+    return {};
+  }
   // If the VMO was not found, return an empty object.
   if (result->rv == ZX_ERR_NOT_FOUND) {
-    return zx::vmo(ZX_HANDLE_INVALID);
+    return {};
   }
   EXPECT_EQ(result->rv, ZX_OK) << libname << ": " << zx_status_get_string(result->rv);
   return std::move(result->object);

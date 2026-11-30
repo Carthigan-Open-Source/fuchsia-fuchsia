@@ -44,7 +44,7 @@ struct LocalVmarLoaderTraits {
   using Info = LoadInfo<Elf, Container>;
 
   // The Loader object is move-constructible and move-assignable.
-  // It might be default-constructible for not.
+  // It might be default-constructible or not.
   using Loader = elfldltl::LocalVmarLoader;
 
   // This returns a Loader usable for in-process testing.

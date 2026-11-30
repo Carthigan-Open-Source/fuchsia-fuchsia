@@ -2,15 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fidl/fuchsia.ldsvc/cpp/wire.h>
 #include <lib/elfldltl/testing/get-test-data.h>
 #include <lib/fdio/fd.h>
-#include <lib/zx/channel.h>
-#include <zircon/dlfcn.h>
+#include <lib/zx/vmo.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
-
-#include <cerrno>
 
 #include <gtest/gtest.h>
 
