@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
@@ -67,47 +66,16 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# Stage testing/*.py under an agents_testing/ package directory so tests can
-# `import agents_testing` without renaming the source directory or exposing
-# top-level tools/agents/ modules on sys.path.
-copy_file(
-    name = "copy_agents_testing_init",
-    testonly = True,
-    src = "testing/__init__.py",
-    out = "_agents_testing_pkg/agents_testing/__init__.py",
-)
-
-copy_file(
-    name = "copy_agents_testing_base",
-    testonly = True,
-    src = "testing/base.py",
-    out = "_agents_testing_pkg/agents_testing/base.py",
-)
-
-copy_file(
-    name = "copy_agents_testing_runner",
-    testonly = True,
-    src = "testing/runner.py",
-    out = "_agents_testing_pkg/agents_testing/runner.py",
-)
-
-copy_file(
-    name = "copy_agents_testing_workspace",
-    testonly = True,
-    src = "testing/workspace.py",
-    out = "_agents_testing_pkg/agents_testing/workspace.py",
-)
-
 py_library(
     name = "agents_testing",
     testonly = True,
     srcs = [
-        "_agents_testing_pkg/agents_testing/__init__.py",
-        "_agents_testing_pkg/agents_testing/base.py",
-        "_agents_testing_pkg/agents_testing/runner.py",
-        "_agents_testing_pkg/agents_testing/workspace.py",
+        "agents_testing/__init__.py",
+        "agents_testing/base.py",
+        "agents_testing/runner.py",
+        "agents_testing/workspace.py",
     ],
-    imports = ["_agents_testing_pkg"],
+    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 

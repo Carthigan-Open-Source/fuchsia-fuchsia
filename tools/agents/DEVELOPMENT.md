@@ -18,6 +18,11 @@ tools/agents/
 ├── README.md                        # User-facing guide for fx agents
 ├── __init__.py
 ├── main.py                          # CLI parser and subcommand dispatcher
+├── agents_testing/
+│   ├── __init__.py
+│   ├── base.py                      # Hermetic base test case with tempdir & stream capture
+│   ├── runner.py                    # Parallel thread-pool unittest runner
+│   └── workspace.py                 # Fast git workspace test fixture with template cache
 ├── commands/
 │   ├── __init__.py
 │   └── setup.py                     # CLI argument parsing and setup subcommand handler
@@ -47,11 +52,6 @@ tools/agents/
 │   ├── permissions.py               # Command regex generator, profile manifests loader
 │   ├── services.py                  # Multi-repo daemon discovery and systemctl restart
 │   └── state.py                     # State tracking, rolling backups, and 3-way reconciliation
-├── testing/
-│   ├── __init__.py
-│   ├── base.py                      # Hermetic base test case with tempdir & stream capture
-│   ├── runner.py                    # Parallel thread-pool unittest runner
-│   └── workspace.py                 # Fast git workspace test fixture with template cache
 └── tests/
     ├── __init__.py
     ├── agent_hooks_engine_test.py   # Shell lexer, CommandSchema & router unit tests
@@ -248,10 +248,9 @@ py_library(
 py_library(
     name = "agents_testing",
     testonly = True,
-    # testing/*.py, staged under _agents_testing_pkg/agents_testing/ with
-    # copy_file() so tests can `import agents_testing`.
+    # Makes agents_testing/*.py importable as `agents_testing`.
     srcs = [ ... ],
-    imports = ["_agents_testing_pkg"],
+    imports = ["."],
 )
 
 host_py_test(
