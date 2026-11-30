@@ -9,6 +9,7 @@
                     "prebuilt/tools/buildbucket",
                     "prebuilt/tools/buildidtool/linux-x64",
                     "prebuilt/tools/cas",
+                    "prebuilt/tools/casfs-tree",
                     "prebuilt/tools/cgpt/linux-x64",
                     "prebuilt/tools/futility/linux-x64",
                     "prebuilt/tools/gsutil",

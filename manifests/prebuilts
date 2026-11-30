@@ -546,6 +546,10 @@
              path="prebuilt/tools/artifacts"
              version="git_revision:bbc413d93a51228144134ea0fe3af2d3313a13c3"
              platforms="linux-amd64,linux-arm64"/>
+    <package name="fuchsia/infra/casfs-tree/${platform}"
+             path="prebuilt/tools/casfs-tree"
+             version="git_revision:3984e345d50470945e5321e5e256c13773105ccb"
+             platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/lkg/${platform}"
              path="prebuilt/tools/lkg"
              version="git_revision:bbc413d93a51228144134ea0fe3af2d3313a13c3"
