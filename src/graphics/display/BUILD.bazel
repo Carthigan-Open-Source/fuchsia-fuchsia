@@ -14,6 +14,7 @@ test_suite(
         "//src/graphics/display/lib/designware-dsi:tests",
         "//src/graphics/display/lib/designware-hdmi:tests",
         "//src/graphics/display/lib/driver-framework-migration-utils/logging:tests",
+        "//src/graphics/display/lib/driver-framework-migration-utils/metadata:tests",
         "//src/graphics/display/lib/driver-utils:tests",
         "//src/graphics/display/lib/edid:tests",
         "//src/graphics/display/lib/virtio-driver:tests",
