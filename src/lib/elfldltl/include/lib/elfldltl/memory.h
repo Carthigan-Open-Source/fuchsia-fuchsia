@@ -52,10 +52,10 @@ concept MemoryReaderForType =
     std::integral<Size> && requires(Memory& memory, Size address, Size count, T value) {
       // MemoryReader classes must provide these methods, which take a memory
       // address as used in the ELF metadata in this file, guaranteed to be
-      // correctly aligned with respect to T.  They just return false for any
-      // kind of failure (whether an invalid address range in the call, or an
-      // underlying error in the backing memory), and the Memory object should
-      // do its own error reporting by other means as a side effect.
+      // correctly aligned with respect to T.  They just return std::nullopt
+      // for any kind of failure (whether an invalid address range in the call,
+      // or an underlying error in the backing memory), and the Memory object
+      // should do its own error reporting by other means as a side effect.
       {
         // This returns a view of T[count] if that's accessible at the address.
         // The data must be permanently accessible for the lifetime of the
@@ -87,10 +87,10 @@ concept MemoryWriterForType =
     std::integral<Size> && requires(Memory& memory, Size address, T value) {
       // MemoryWriter classes must provide these methods, which take a memory
       // address as used in the ELF metadata in this file, guaranteed to be
-      // correctly aligned with respect to T.  They just return std::nullopt
-      // for any kind of failure (whether an invalid address range in the call,
-      // or an underlying error in the backing memory), and the Memory object
-      // should do its own error reporting by other means as a side effect.
+      // correctly aligned with respect to T.  They just return false for any
+      // kind of failure (whether an invalid address range in the call, or an
+      // underlying error in the backing memory), and the Memory object should
+      // do its own error reporting by other means as a side effect.
       {
         // This stores a T at the given address, which is in some writable
         // segment of the file previously arranged with this Memory object.  It
@@ -314,16 +314,21 @@ class DirectMemory {
     return reinterpret_cast<T*>(&image_[ptr - base_]);
   }
 
-  // Given a an address range previously handed out by GetPointer,
+  // Given an address range previously handed out by GetPointer,
   // ReadArrayFromFile, or ReadArray, yield the address value that
   // must have been passed to ReadArray et al.
   template <typename T>
   std::optional<uintptr_t> GetVaddr(std::span<const T> data) const {
-    std::span bytes = std::as_bytes(data);
-    if (bytes.data() < image_.data() || bytes.data() > &image_.back()) [[unlikely]] {
+    if (image_.empty()) [[unlikely]] {
       return std::nullopt;
     }
-    const size_t data_offset = bytes.data() - image_.data();
+    std::span bytes = std::as_bytes(data);
+    const std::byte* begin = image_.data();
+    const std::byte* end = begin + image_.size_bytes();
+    if (bytes.data() < begin || bytes.data() >= end) [[unlikely]] {
+      return std::nullopt;
+    }
+    const size_t data_offset = static_cast<size_t>(bytes.data() - begin);
     if (image_.size_bytes() - data_offset < bytes.size_bytes()) [[unlikely]] {
       return std::nullopt;
     }
@@ -331,7 +336,7 @@ class DirectMemory {
   }
 
   template <typename T>
-  std::optional<uintptr_t> GetVaddr(const T* ptr) const {
+  [[gnu::nonnull]] std::optional<uintptr_t> GetVaddr(const T* ptr) const {
     return GetVaddr(std::span{ptr, 1});
   }
 

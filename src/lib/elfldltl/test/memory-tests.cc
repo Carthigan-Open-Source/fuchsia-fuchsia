@@ -68,6 +68,8 @@ TEST(ElfldltlDirectMemoryTests, MemoryApi) {
   elfldltl::DirectMemory empty;
   EXPECT_TRUE(empty.image().empty());
   EXPECT_EQ(empty.base(), 0u);
+  EXPECT_EQ(empty.GetVaddr(std::span<const char>{}), std::nullopt);
+  EXPECT_EQ(empty.GetVaddr(file_image), std::nullopt);
   empty.set_image(image_bytes);
   empty.set_base(kBaseAddress);
   EXPECT_EQ(empty.image().data(), image_bytes.data());
@@ -78,6 +80,12 @@ TEST(ElfldltlDirectMemoryTests, MemoryApi) {
   ASSERT_TRUE(array.has_value());
   EXPECT_EQ(4u, array->size());
   EXPECT_EQ(std::string_view(array->data(), array->size()), "Data");
+  EXPECT_EQ(file.GetVaddr(*array), kBaseAddress + 16);
+  EXPECT_EQ(file.GetVaddr(array->data()), kBaseAddress + 16);
+  EXPECT_EQ(file.GetVaddr(std::span<const char>{file_image + sizeof(file_image), 0}), std::nullopt);
+  elfldltl::DirectMemory subfile(image_bytes.subspan(0, 20), kBaseAddress);
+  EXPECT_EQ(subfile.GetVaddr(std::span<const char>{file_image + 16, sizeof(file_image) - 16}),
+            std::nullopt);
 
   auto bad_address_low = file.ReadArray<uint64_t>(kBaseAddress - 4, 16);
   EXPECT_FALSE(bad_address_low.has_value());
