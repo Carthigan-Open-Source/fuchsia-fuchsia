@@ -52,6 +52,9 @@ rust_library(
             "WORKSPACE.bazel",
         ],
     ),
+    crate_features = [
+        "zeroize",
+    ],
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_flags = [
@@ -74,6 +77,7 @@ rust_library(
     }),
     version = "0.12.1",
     deps = [
+        "//third_party/rust_crates/forks/zeroize",
         "//third_party/rust_crates/vendor/hybrid-array-0.4.15:hybrid_array",
     ],
 )

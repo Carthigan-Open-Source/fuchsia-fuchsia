@@ -470,7 +470,7 @@ _NORMAL_DEPENDENCIES = {
             "regex-lite": Label("//third_party/rust_crates/vendor/regex-lite-0.1.9:regex_lite"),
             "ring": Label("//third_party/rust_crates/vendor/ring-0.17.14:ring"),
             "rkyv": Label("//third_party/rust_crates/vendor/rkyv-0.8.18:rkyv"),
-            "rsa": Label("//third_party/rust_crates/vendor/rsa-0.9.10:rsa"),
+            "rsa": Label("//third_party/rust_crates/vendor/rsa-0.10.0:rsa"),
             "rustc-hash": Label("//third_party/rust_crates/vendor/rustc-hash-2.1.3:rustc_hash"),
             "rustls": Label("//third_party/rust_crates/vendor/rustls-0.23.46:rustls"),
             "rustls-pemfile": Label("//third_party/rust_crates/vendor/rustls-pemfile-2.2.0:rustls_pemfile"),

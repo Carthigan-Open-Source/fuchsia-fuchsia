@@ -53,6 +53,7 @@ rust_library(
         ],
     ),
     crate_features = [
+        "alloc",
         "getrandom",
         "hybrid-array",
         "rand_core",
