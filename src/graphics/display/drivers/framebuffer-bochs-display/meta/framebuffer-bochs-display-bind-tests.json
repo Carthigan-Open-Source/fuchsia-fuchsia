@@ -4,8 +4,7 @@
         "tests": [
             {
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE",
-                    "fuchsia.BIND_COMPOSITE": "1"
+                    "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE"
                 },
                 "expected": "abort",
                 "name": "Protocol"
@@ -14,8 +13,7 @@
                 "device": {
                     "fuchsia.BIND_PCI_DID": "0x1111",
                     "fuchsia.BIND_PCI_VID": "0x1234",
-                    "fuchsia.Service": "\"fuchsia.hardware.pci.Service\"",
-                    "fuchsia.BIND_COMPOSITE": "1"
+                    "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
                 },
                 "expected": "match",
                 "name": "Bochs"

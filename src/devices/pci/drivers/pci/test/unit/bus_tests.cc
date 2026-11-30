@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.hardware.pci/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
-#include <lib/driver/legacy-bind-constants/legacy-bind-constants.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -462,7 +461,7 @@ TEST_F(PciBusTests, ChildNodeProperties) {
     assert_int_property(bind_fuchsia::PCI_VID, 0x8086u);
     assert_int_property(bind_fuchsia::PCI_DID, 1u);
     assert_int_property(bind_fuchsia::PCI_CLASS, 0u);
-    assert_int_property(bind_fuchsia::PCI_TOPO, static_cast<uint32_t>(BIND_PCI_TOPO_PACK(0, 0, 0)));
+    assert_int_property(bind_fuchsia::PCI_TOPO, PackPciBindTopo(0, 0, 0));
     assert_int_property(bind_fuchsia_pci::SEGMENT, 0u);
   });
 }

@@ -72,7 +72,6 @@ fuchsia_cc_driver("parent_driver") {
     "//sdk/lib/driver/compat/cpp:symbols",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
-    "//sdk/lib/driver/legacy-bind-constants",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]

@@ -27,6 +27,11 @@ struct CompositeInfo {
   bool has_acpi;
 };
 
+// Packs PCI bus/device/function into the `fuchsia.BIND_PCI_TOPO` property format.
+constexpr uint32_t PackPciBindTopo(uint32_t bus, uint32_t dev, uint32_t func) {
+  return (bus << 8u) | (dev << 3u) | func;
+}
+
 // Builds the composite node spec for a PCI function. The spec name and PCI bind rules include
 // the segment group so functions with the same BDF in different segments get distinct specs.
 fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const CompositeInfo& info);

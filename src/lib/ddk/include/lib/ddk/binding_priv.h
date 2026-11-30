@@ -14,7 +14,6 @@
 
 __BEGIN_CDECLS
 
-// LINT.IfChange
 // global binding variables at 0x00XX
 // BIND_FLAGS was 0x0000, the value of the flags register
 // #define BIND_PROTOCOL 0x0001  // primary protocol of the device
@@ -109,7 +108,6 @@ __BEGIN_CDECLS
 
 // Power sensor binding variables at 0x0A9X
 // BIND_POWER_SENSOR_DOMAIN was 0x0A90
-// LINT.ThenChange(/sdk/lib/driver/legacy-bind-constants/legacy-bind-constants.h)
 
 #define ZIRCON_NOTE_NAME "Zircon"
 #define ZIRCON_NOTE_DRIVER 0x31565244  // DRV1

@@ -6,7 +6,6 @@
 
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
-#include <lib/driver/legacy-bind-constants/legacy-bind-constants.h>
 
 #include <cstdio>
 #include <string>
@@ -18,7 +17,7 @@
 namespace pci {
 
 fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const CompositeInfo& info) {
-  uint32_t kPciBindTopo = BIND_PCI_TOPO_PACK(info.bus_id, info.dev_id, info.func_id);
+  uint32_t kPciBindTopo = PackPciBindTopo(info.bus_id, info.dev_id, info.func_id);
 
   const std::vector<fuchsia_driver_framework::BindRule2> kPciBindRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
@@ -30,7 +29,6 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
       fdf::MakeAcceptBindRule(bind_fuchsia::PCI_REVISION, info.revision_id),
       fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, kPciBindTopo),
       fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, info.segment_group),
-      fdf::MakeRejectBindRule(bind_fuchsia::COMPOSITE, 1u),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> kPciBindProperties = {

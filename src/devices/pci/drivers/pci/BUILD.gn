@@ -47,7 +47,6 @@ source_set("user_pci") {
     "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/component/cpp",
-    "//sdk/lib/driver/legacy-bind-constants",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/outgoing/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",

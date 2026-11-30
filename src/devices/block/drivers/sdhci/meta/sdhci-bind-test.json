@@ -8,7 +8,7 @@
     },
     {
         "device": {
-            "fuchsia.BIND_COMPOSITE": "1"
+            "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE"
         },
         "expected": "abort",
         "name": "Invalid protocol"

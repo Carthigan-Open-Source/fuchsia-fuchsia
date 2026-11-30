@@ -11,7 +11,7 @@
     },
     {
         "device": {
-            "fuchsia.BIND_COMPOSITE": "1"
+            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DEVICE"
         },
         "expected": "abort",
         "name": "Bad protocol"

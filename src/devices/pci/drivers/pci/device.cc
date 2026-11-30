@@ -9,7 +9,6 @@
 #include <fidl/fuchsia.hardware.pci/cpp/common_types.h>
 #include <inttypes.h>
 #include <lib/driver/component/cpp/node_add_args.h>
-#include <lib/driver/legacy-bind-constants/legacy-bind-constants.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/pci/constants.h>
@@ -236,7 +235,7 @@ zx_status_t Device::Publish() {
     return ZX_OK;
   }
 
-  auto pci_bind_topo = static_cast<uint32_t>(BIND_PCI_TOPO_PACK(bus_id(), dev_id(), func_id()));
+  auto pci_bind_topo = PackPciBindTopo(bus_id(), dev_id(), func_id());
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> pci_device_props = {
       fdf::MakeProperty2(bind_fuchsia::PCI_VID, static_cast<uint32_t>(vendor_id())),
