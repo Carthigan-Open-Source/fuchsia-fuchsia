@@ -5,8 +5,10 @@
 use crate::atomic_stack::{AtomicListIterator, AtomicStack};
 use crate::rcu_callback::RcuCallback;
 use crate::rcu_droppable::RcuDroppable;
-use fuchsia_sync::{Completion, Mutex};
+use fuchsia_sync::Mutex;
+use fuchsia_sync::oneshot::Oneshot;
 use std::marker::PhantomData;
+use std::pin::pin;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::thread_local;
 use std::time::Duration;
@@ -483,15 +485,15 @@ pub fn rcu_synchronize() {
         assert!(!block.holding_read_lock());
     });
 
-    let completion = std::sync::Arc::new(Completion::new());
-    let c = completion.clone();
+    let mut channel = pin!(Oneshot::new());
+    let (sender, receiver) = channel.as_mut().split();
     rcu_call(move || {
-        c.signal();
+        let _ = sender.send(());
     });
 
     // If callbacks have run, then we know all read operations must have completed for the
     // generation we registered the callback on.
-    completion.wait();
+    receiver.recv().expect("rcu callback dropped before running");
 }
 
 /// Check if there is any work waiting to be processed by the RCU advancer.
@@ -592,18 +594,18 @@ mod tests {
             rcu_run_callbacks();
         });
 
-        let completion = Arc::new(Completion::new());
-        let c = completion.clone();
+        let mut channel = pin!(Oneshot::new());
+        let (sender, receiver) = channel.as_mut().split();
 
         rcu_call(move || {
-            c.signal();
+            let _ = sender.send(());
         });
 
         rcu_synchronize();
 
         // Callbacks within a batch are not guaranteed to execute in a specific order,
         // so the callback may complete slightly before or after rcu_synchronize() returns.
-        completion.wait();
+        receiver.recv().expect("rcu callback dropped before running");
 
         stop.store(true, Ordering::Relaxed);
         rcu_advancer_wake();
