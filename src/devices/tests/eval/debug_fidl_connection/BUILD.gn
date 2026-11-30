@@ -31,7 +31,6 @@ fuchsia_rust_driver("driver") {
   sources = [ "src/lib.rs" ]
   deps = [
     "//sdk/lib/driver/component/rust",
-    "//sdk/rust/zx",
     "//src/devices/tests/fidl-service:echo_rust",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",

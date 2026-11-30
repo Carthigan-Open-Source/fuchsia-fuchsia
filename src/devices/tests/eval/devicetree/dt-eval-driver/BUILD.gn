@@ -19,11 +19,8 @@ fuchsia_rust_driver("dt-eval-driver-driver") {
   sources = [ "src/lib.rs" ]
   deps = [
     ":dt-eval-driver-bind",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/lib/driver/component/rust",
-    "//sdk/rust/zx",
     "//src/devices/tests/fidl-service:echo_rust",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//third_party/rust_crates:futures",

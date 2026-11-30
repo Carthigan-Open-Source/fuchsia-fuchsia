@@ -74,16 +74,8 @@ fuchsia_rust_driver("child_driver_bin") {
   source_root = "child_driver.rs"
   sources = [ "child_driver.rs" ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
-    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/lib/driver/component/rust",
-    "//sdk/lib/driver/metadata/rust",
     "//sdk/lib/driver/platform-device/rust:pdev",
-    "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-component",
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:serde",
   ]

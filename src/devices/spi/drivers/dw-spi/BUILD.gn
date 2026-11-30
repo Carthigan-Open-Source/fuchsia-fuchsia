@@ -57,14 +57,12 @@ fuchsia_rust_driver("dw-spi-driver") {
     "//sdk/lib/driver/platform-device/rust:pdev",
     "//sdk/lib/driver/power/rust",
     "//sdk/lib/driver/resource/rust:fdf_resource",
-    "//sdk/lib/driver/runtime/rust",
     "//sdk/rust/zx",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:bitfield",
     "//third_party/rust_crates:futures",
@@ -83,6 +81,7 @@ fuchsia_rust_driver("dw-spi-driver") {
     "//sdk/lib/driver/fake-reset/rust",
     "//sdk/lib/driver/runtime/rust/fidl",
     "//src/lib/fuchsia",
+    "//src/lib/fuchsia-sync",
     "//src/lib/mapped-vmo",
   ]
 }

@@ -40,7 +40,6 @@ fuchsia_rust_driver("driver") {
     "//sdk/rust/zx",
     "//src/devices/bind/fuchsia:fuchsia_rust",
     "//src/devices/driver-lab/bind:fuchsia.driver.lab_rust",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/mapped-vmo",

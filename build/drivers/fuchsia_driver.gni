@@ -243,9 +243,5 @@ template("fuchsia_rust_driver") {
 set_defaults("fuchsia_rust_driver") {
   # Sets the default configs for fuchsia_rust_driver, which can be modified
   # later by the invoker. This overrides the rustc_cdylib default.
-  configs = default_shared_library_configs + [
-              # TODO(https://fxbug.dev/42055130): Figure out why this is necessary. The build fails
-              # if unused crates are removed at call sites.
-              "//build/config/rust/lints:allow_unused_crate_dependencies",
-            ]
+  configs = default_shared_library_configs
 }

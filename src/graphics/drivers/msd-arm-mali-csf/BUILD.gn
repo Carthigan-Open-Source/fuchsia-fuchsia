@@ -42,26 +42,20 @@ fuchsia_rust_driver("driver") {
     "src/utils.rs",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/lib/driver/component/rust",
     "//sdk/lib/driver/mmio/rust:mmio",
     "//sdk/lib/driver/platform-device/rust:pdev",
-    "//sdk/lib/driver/runtime/rust",
     "//sdk/rust/zx",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-runtime",
     "//third_party/rust_crates:bitfield",
-    "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
-    "//third_party/rust_crates:strum",
-    "//third_party/rust_crates:strum_macros",
   ]
   test_deps = [
     "//sdk/lib/driver/mock-mmio/rust:mock-mmio",

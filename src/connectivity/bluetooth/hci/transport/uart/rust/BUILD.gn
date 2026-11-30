@@ -43,7 +43,6 @@ fuchsia_rust_driver("bt-transport-uart-rust-driver") {
   ]
 
   deps = [
-    ":bt-transport-uart-rust-config",
     "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_rust",
     "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_rust_next",
     "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_rust_next",

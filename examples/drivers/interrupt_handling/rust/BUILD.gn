@@ -22,12 +22,9 @@ fuchsia_rust_driver("driver") {
   output_name = "interrupt_handling_driver_rust"
   sources = [ "src/lib.rs" ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_rust",
     "//sdk/lib/driver/component/rust",
-    "//sdk/lib/driver/runtime/rust",
     "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",

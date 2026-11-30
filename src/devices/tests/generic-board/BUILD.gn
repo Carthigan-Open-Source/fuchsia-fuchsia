@@ -31,7 +31,6 @@ fuchsia_rust_driver("generic-board-driver") {
     "//sdk/lib/driver/component/rust",
     "//sdk/lib/driver/runtime/rust/fidl",
     "//src/devices/board/lib/dml-config",
-    "//src/devices/board/lib/dml-config:fuchsia.board.dml.config_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-component",

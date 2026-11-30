@@ -29,22 +29,16 @@ fuchsia_rust_driver("usb-vsock-service-driver") {
     "src/vsock_service.rs",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.hardware.vsock:fuchsia.hardware.vsock_rust",
     "//sdk/fidl/fuchsia.hardware.vsockbridge:fuchsia.hardware.vsockbridge_rust",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/lib/driver/component/rust",
-    "//sdk/lib/driver/runtime/rust",
     "//sdk/rust/zx",
     "//src/developer/lib/usb_vsock",
-    "//src/devices/bind/fuchsia.test:fuchsia.test_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
-    "//src/sys/lib/cm_types",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
-    "//third_party/rust_crates:zerocopy",
   ]
 
   test_deps = [

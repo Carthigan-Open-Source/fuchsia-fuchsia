@@ -45,11 +45,7 @@ fuchsia_rust_driver("wlan-virtio-hwsim-driver") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
-  test_deps = [
-    "//sdk/lib/driver/runtime/rust/env",
-    "//sdk/lib/driver/runtime/rust/fidl",
-    "//src/lib/fuchsia",
-  ]
+  test_deps = [ "//src/lib/fuchsia" ]
 }
 
 fuchsia_unittest_package("wlan-virtio-hwsim-driver-tests") {

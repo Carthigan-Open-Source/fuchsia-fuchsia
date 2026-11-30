@@ -39,11 +39,7 @@ fuchsia_rust_driver("driver") {
   sources = [ "src/lib.rs" ]
   deps = [
     ":example-config-driver-config",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/lib/driver/component/rust",
-    "//sdk/lib/driver/runtime/rust",
-    "//sdk/rust/zx",
-    "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:log",
   ]
 }
