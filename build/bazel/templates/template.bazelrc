@@ -249,3 +249,11 @@ build --host_per_file_copt=external/googletest.*/.*@-Wno-undef,-Wno-character-co
 # sources directly without crossing subpackage boundaries.
 common --deleted_packages=third_party/android/platform/bootable/libbootloader/src,third_party/android/platform/bootable/libbootloader/src/gbl,third_party/android/platform/bootable/libbootloader/src/gbl/libabr,third_party/android/platform/system/tools/mkbootimg/src,third_party/boringssl/src,third_party/boringssl/src/rust/bssl-macros,third_party/boringssl/src/rust/bssl-sys,third_party/gfxstream/src,third_party/gfxstream/src/host,third_party/perfetto,third_party/re2/src
 
+# Temporarily disable Starlark type syntax, which Bazel 8.9.0 enables by
+# default (`--experimental_starlark_type_syntax=true`). When enabled, the
+# Starlark lexer reserves `cast` and `isinstance` as keywords, which breaks
+# downstream vendor `.bzl` files (in `//vendor/google-smart`) that define a
+# `cast()` function.
+# TODO(https://fxbug.dev/590489784): Remove once downstream `.bzl` files no
+# longer use `cast` or `isinstance` as identifiers.
+common --experimental_starlark_type_syntax=false
