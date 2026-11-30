@@ -356,7 +356,6 @@ lock_ordering! {
     Terminal(ActivityGovernorProxyLock),
     Terminal(AioEventsLock),
     Terminal(AndroidUsbCcToggleEnableLock),
-    Terminal(AuditDenyCountsLock),
     Terminal(AuditNetlinkClientAuditResponseLock),
     Terminal(AuditSinkLock),
     Terminal(BinderAvailableThreadsLock),

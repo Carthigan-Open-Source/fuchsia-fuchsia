@@ -12,43 +12,9 @@ use fuchsia_rcu::RcuReadScope;
 use hex;
 use linux_uapi::AUDIT_AVC;
 use selinux::permission_check::{PermissionCheck, PermissionCheckResult};
-use selinux::{KernelClass, KernelPermissionSet, SecurityId};
+use selinux::{KernelPermissionSet, SecurityId};
 use starnix_logging::CATEGORY_STARNIX_SECURITY;
-use starnix_sync::{AuditDenyCountsLock, LockDepMutex};
-use std::collections::HashMap;
 use std::fmt::{Display, Error};
-use std::num::NonZeroU32;
-use std::sync::LazyLock;
-
-/// Represents a unique auditable instance, for rate limiting purposes.
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct AuditableInstance {
-    source_sid: SecurityId,
-    target_sid: SecurityId,
-    class: KernelClass,
-    bug: NonZeroU32,
-}
-
-/// Stores count of todo_deny logged per auditable instance.
-static TODO_DENY_COUNTS: LazyLock<
-    LockDepMutex<HashMap<AuditableInstance, u32>, AuditDenyCountsLock>,
-> = LazyLock::new(|| Default::default());
-
-/// Checks whether an audit log entry should still be emitted for this audit instance.
-fn should_audit(
-    source_sid: SecurityId,
-    target_sid: SecurityId,
-    class: KernelClass,
-    bug: NonZeroU32,
-) -> bool {
-    // Audit-log the first few denials, but skip further denials to avoid logspamming.
-    const MAX_TODO_AUDIT_DENIALS: u32 = 5;
-
-    let mut counts = TODO_DENY_COUNTS.lock();
-    let count = counts.entry(AuditableInstance { source_sid, target_sid, class, bug }).or_default();
-    *count += 1;
-    *count <= MAX_TODO_AUDIT_DENIALS
-}
 
 /// Container for a reference to kernel state from which to include details when emitting audit
 /// logging.  [`Auditable`] instances are created from references to objects via `into()`, e.g:
@@ -75,7 +41,6 @@ fn should_audit(
 pub enum Auditable<'a> {
     // keep-sorted start
     AuditContext(&'a [Auditable<'a>]),
-    Bug(u32),
     CurrentTask,
     DirEntry(&'a DirEntry),
     FileObject(&'a FileObject),
@@ -90,12 +55,6 @@ pub enum Auditable<'a> {
     SockOptArguments(u32, u32),
     Task(&'a Task),
     // keep-sorted end
-}
-
-impl Auditable<'_> {
-    fn from_bug(bug_id: u32) -> Self {
-        Auditable::Bug(bug_id)
-    }
 }
 
 impl<'a> From<&'a CurrentTask> for Auditable<'a> {
@@ -182,10 +141,6 @@ impl<'a, const N: usize> From<&'a [Auditable<'a>; N]> for Auditable<'a> {
 /// [`PermissionCheckResult::audit_permissions`]). They are logged in kernel permission-Id order,
 /// which may differ from policy declaration order.
 ///
-/// If the `result` has a `todo_bug` then the audit entry's decision will be "todo_deny", instead of
-/// the standard "granted" or "denied" decisions, to indicate that the check failed, but was granted
-/// nonetheless, via the todo-deny exceptions configuration.
-///
 /// Callers must supply an [`Auditable`] with context for the check (e.g. the calling task, target
 /// file object or filesystem node, etc.).
 pub(super) fn audit_decision(
@@ -200,35 +155,11 @@ pub(super) fn audit_decision(
     debug_assert!(!permissions.is_empty());
     fuchsia_trace::instant!(
         CATEGORY_STARNIX_SECURITY,
-        match (result.granted, result.todo_bug) {
-            (true, None) => c"audit.granted",
-            (true, Some(_)) => c"audit.todo_deny",
-            _ => c"audit.denied",
-        },
+        if result.granted { c"audit.granted" } else { c"audit.denied" },
         fuchsia_trace::Scope::Thread
     );
 
-    let decision = if let Some(todo_bug) = result.todo_bug {
-        // If `todo_bug` is set then this check is being granted to accommodate errata, rather than
-        // the denial being enforced.
-
-        // Re-using the `track_stub!()` internals to track the denial, and determine whether
-        // too many denial audit logs have already been emit for this case.
-        if !should_audit(source_sid, target_sid, permissions.class(), todo_bug) {
-            return;
-        }
-
-        // The first few of each `todo_bug` are logged as "todo_deny", and the denial tracked.
-        "todo_deny"
-    } else {
-        if result.granted { "granted" } else { "denied" }
-    };
-
-    // If there is an associated bug then add it to the audit context.
-    let audit_data_with_bug =
-        [Auditable::from_bug(result.todo_bug.map(NonZeroU32::get).unwrap_or(0)), audit_data];
-    let audit_data =
-        if result.todo_bug.is_some() { (&audit_data_with_bug).into() } else { audit_data };
+    let decision = if result.granted { "granted" } else { "denied" };
 
     let audit_logger = current_task.kernel().audit_logger();
     audit_logger.audit_log(
@@ -266,9 +197,6 @@ impl Display for Auditable<'_> {
                     item.fmt(f)?;
                 }
                 Ok(())
-            }
-            Auditable::Bug(bug_id) => {
-                write!(f, " bug={}", bug_id)
             }
             Auditable::CurrentTask => Ok(()),
             Auditable::DirEntry(entry) => {

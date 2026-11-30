@@ -296,14 +296,6 @@ fn file_class_from_file_mode(mode: FileMode) -> Result<FileClass, Errno> {
     }
 }
 
-#[macro_export]
-macro_rules! TODO_DENY {
-    ($bug_url:literal, $message:literal) => {{
-        use starnix_logging::bug_ref;
-        bug_ref!($bug_url)
-    }};
-}
-
 /// Returns the `SecurityId` and `FsNodeClass` that should be used for SELinux access control checks
 /// against `fs_node`.
 fn fs_node_effective_sid_and_class(fs_node: NonPrivateFsNode<'_>) -> FsNodeSidAndClass {
