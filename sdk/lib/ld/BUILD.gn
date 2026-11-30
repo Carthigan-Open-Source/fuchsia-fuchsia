@@ -29,6 +29,7 @@ group("startup") {
   data_deps = [ ":ld-startup.user" ]
 }
 
+# LINT.IfChange(remote)
 # This is for users of <lib/ld/remote-dynamic-linker.h> and related APIs.  It
 # provides compile and link time dependencies for using that API.  It also
 # brings data_deps and metadata for packaging the required stub dynamic linker
@@ -38,6 +39,8 @@ group("remote") {
   data_deps = [ ":ld-stub.user" ]
 }
 
+# LINT.ThenChange(BUILD.bazel:remote)
+
 # Make sure that there's no transitive deps on libzircon, so header-only
 # use of the library doesn't affect dynamic linking dependencies.
 if (zircon_toolchain == false) {
@@ -46,6 +49,7 @@ if (zircon_toolchain == false) {
   _headers_dep = ":headers"
 }
 
+# LINT.IfChange(headers)
 # This provides access to additional <lib/ld/...> headers for support code in
 # the `ld` namespace, which isn't itself part of of the passive ABI.
 library_headers("headers") {
@@ -96,6 +100,8 @@ library_headers("headers") {
   }
 }
 
+# LINT.ThenChange(BUILD.bazel:headers)
+
 library_headers("ld-log-posix.headers") {
   headers = [ "lib/ld/log-posix.h" ]
 }
@@ -141,6 +147,7 @@ compiler_config("abi-interp") {
 # being a checked-in ld.ifs file in the source tree so that can differ by OS
 # (and perhaps machine) where appropriate but still be maintained in one place.
 
+# LINT.IfChange(ld)
 # Note that the IFS file checking omits the st_size values, even though they
 # are effectively part of the ABI for these data objects.  But they may differ
 # by machine, etc.  And if hand-maintained to do so, they can grow larger while
@@ -184,6 +191,7 @@ ifs_shared_library("ld") {
   public_deps = [ ":abi-headers" ]
 }
 
+# LINT.ThenChange(BUILD.bazel:ld)
 # This provides the __tls_get_addr ABI symbol used by TLS GD accesses when
 # TLSDESC is not in use.  This implementation uses the passive ABI to resolve
 # references in the initial exec set's static TLS layout.  A different
@@ -301,6 +309,7 @@ template("ld_abi_user") {
   }
 }
 
+# LINT.IfChange(ld-stub)
 # There's no real difference between a shared library and a loadable module
 # with a SONAME, but loadable_module() does its own variant selection.  Since
 # the stub ld.so is really just a data ABI image, there's no meaningful sense
@@ -368,6 +377,8 @@ source_set("abi") {
   sources = [ "mutable-abi.cc" ]
   deps = [ ":headers" ]
 }
+
+# LINT.ThenChange(BUILD.bazel:ld-stub)
 
 source_set("startup-bootstrap") {
   visibility = [ ":*" ]
