@@ -109,9 +109,6 @@ fx_test_component(
     ],
 )
 
-# The GN copy of this test package is written by hand in BUILD.gn because
-# bazel2gn does not support `create_no_exception_channel` on `fx_test`.
-# @bazel2gn:skip
 fx_package(
     name = "starnix-loop-tests-package",
     package_name = "starnix-loop-tests",

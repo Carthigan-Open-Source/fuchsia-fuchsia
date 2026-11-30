@@ -561,13 +561,13 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 			if val > 0 {
 				specs = append(specs, fmt.Sprintf("%s = %d", ident.Name, val))
 			}
-		case "build_only":
+		case "build_only", "create_no_exception_channel":
 			rhs, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident)
 			if !ok || (rhs.Name != "True" && rhs.Name != "False") {
-				return nil, fmt.Errorf("fx_test %q build_only must be True or False", testName)
+				return nil, fmt.Errorf("fx_test %q %s must be True or False", testName, ident.Name)
 			}
 			if rhs.Name == "True" {
-				specs = append(specs, "build_only = true")
+				specs = append(specs, fmt.Sprintf("%s = true", ident.Name))
 			}
 		case "environments":
 			envs, err := fxTestEnvironmentsToGN(binaryExpr.Y)

@@ -32,7 +32,7 @@ set -euo pipefail
 #    `//build/bazel/rules/testing:fx_test.bzl`, flags a GN `fuchsia_unittest_package` /
 #    `fuchsia_test_package` that packages C/C++ or Rust tests and uses nothing Bazel device
 #    tests cannot express yet (other test_specs than log_settings.{max,min}_severity, parallel,
-#    test_type, subpackages, data_deps, or an unmigrated `shared_library` / `sdk_shared_library` behind a
+#    create_no_exception_channel, test_type, subpackages, data_deps, or an unmigrated `shared_library` / `sdk_shared_library` behind a
 #    `system_provided = True` `cc_link_stub_from_ifs_file` stub; excluding pre-existing pre-sentinel
 #    test packages in ancillary packages outside `PLANTER_TARGET_DIRS`), or that duplicates a Bazel
 #    `fx_package`. Rust device tests migrate the same way (explicit `.cml` with the Rust test
@@ -5320,16 +5320,9 @@ for pkg_dir in sorted(candidate_dirs):
                             else ""
                         )
                         + ", `fx_package`"
-                        + (
-                            " (annotated with `# @bazel2gn:skip` because `bazel2gn` does "
-                            "not translate `create_no_exception_channel` on `fx_test`, "
-                            f"keeping `{ptmpl}(\"{pname}\")` above the sentinel in "
-                            f"'{gn_rel}' with `package_name = \"{pname}-gn\"` and "
-                            f"`component_name = \"{pname}\"`)"
-                            if has_no_exc
-                            else ""
-                        )
-                        + f", and `fx_test(name = \"{pname}\", ...)` in '{bazel_rel}', and "
+                        + f", and `fx_test(name = \"{pname}\", "
+                        + ("create_no_exception_channel = True, " if has_no_exc else "")
+                        + f"...)` in '{bazel_rel}', and "
                         f"wire `bazel_test_suite(\"bazel_tests\")` (`target_tests = "
                         f"[\"//{pkg_dir}:{pname}\"]`) into `group(\"tests\")` in "
                         f"'{gn_rel}' (guarded by `if (!is_asan)` when the test excludes "
@@ -6483,6 +6476,7 @@ for pkg_dir in sorted(candidate_dirs):
             "min_log_severity",
             "parallel",
             "build_only",
+            "create_no_exception_channel",
             "environments",
             "test_type",
             "tags",
@@ -6522,7 +6516,7 @@ for pkg_dir in sorted(candidate_dirs):
                 log_m = re.search(r"\blog_settings\s*=\s*\{([^{}]*)\}", specs)
                 flat = re.sub(r"\{[^{}]*\}", "{}", specs)
                 keys = set(re.findall(r"\b([A-Za-z_]\w*)\s*=", flat))
-                if keys - {"log_settings", "parallel"} or (
+                if keys - {"log_settings", "parallel", "create_no_exception_channel"} or (
                     log_m
                     and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1)))
                     - {"max_severity", "min_severity"}
@@ -6990,7 +6984,7 @@ for pkg_dir in sorted(candidate_dirs):
                 log_m = re.search(r"\blog_settings\s*=\s*\{([^{}]*)\}", specs)
                 flat = re.sub(r"\{[^{}]*\}", "{}", specs)
                 keys = set(re.findall(r"\b([A-Za-z_]\w*)\s*=", flat))
-                if keys - {"log_settings", "parallel"} or (
+                if keys - {"log_settings", "parallel", "create_no_exception_channel"} or (
                     log_m
                     and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1)))
                     - {"max_severity", "min_severity"}

@@ -649,6 +649,43 @@ fuchsia_component("component") {
 }`,
 		},
 		{
+			name: "fx_unittest_package with create_no_exception_channel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	max_log_severity = "ERROR",
+	create_no_exception_channel = True,
+)`,
+			wantGN: `fuchsia_unittest_package("foo-test") {
+	package_name = "foo-test-gn"
+	component_name = "foo-test"
+	deps = [
+		":foo_bin",
+	]
+	test_specs = {
+		log_settings = {
+			max_severity = "ERROR"
+		}
+		create_no_exception_channel = true
+	}
+}`,
+		},
+		{
+			name: "fx_unittest_package with create_no_exception_channel false",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	create_no_exception_channel = False,
+)`,
+			wantGN: `fuchsia_unittest_package("foo-test") {
+	package_name = "foo-test-gn"
+	component_name = "foo-test"
+	deps = [
+		":foo_bin",
+	]
+}`,
+		},
+		{
 			name: "fx_unittest_package with multiple unit tests and parallel",
 			bazel: `fx_unittest_package(
 	name = "foo-test",
@@ -3346,6 +3383,14 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 	name = "foo-test",
 	unit_tests = [":foo_bin"],
 	package_resolution_timeout_secs = "660",
+)`,
+		},
+		{
+			name: "fx_unittest_package with non-boolean create_no_exception_channel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	create_no_exception_channel = "yes",
 )`,
 		},
 	} {

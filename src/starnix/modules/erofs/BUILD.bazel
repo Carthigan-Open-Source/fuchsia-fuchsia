@@ -95,9 +95,6 @@ fx_test_component(
     ],
 )
 
-# Hand-maintained in BUILD.gn above the sentinel because bazel2gn does not
-# support create_no_exception_channel on fx_test.
-# @bazel2gn:skip
 fx_package(
     name = "starnix-erofs-tests-package",
     package_name = "starnix-erofs-tests",

@@ -3,25 +3,9 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
 
 bazel_test_suite("bazel_tests") {
   target_tests = [ "//src/starnix/modules/erofs:starnix-erofs-tests" ]
-}
-
-fuchsia_unittest_package("starnix-erofs-tests-package") {
-  package_name = "starnix-erofs-tests-gn"
-  component_name = "starnix-erofs-tests"
-  manifest = "meta/starnix_erofs_tests.cml"
-  deps = [
-    ":erofs_test",
-    "//src/storage/erofs/testing:simple_erofs_image",
-    "//src/storage/erofs/testing:simple_raw_files",
-  ]
-  test_type = "starnix"
-  test_specs = {
-    create_no_exception_channel = true
-  }
 }
 
 group("tests") {
@@ -118,4 +102,29 @@ rustc_test("erofs_test") {
     "asan",
     "hwasan",
   ]
+}
+
+fuchsia_component_manifest("starnix-erofs-tests-manifest") {
+  testonly = true
+  component_name = "starnix-erofs-tests"
+  manifest = "meta/starnix_erofs_tests.cml"
+}
+
+fuchsia_test_component("starnix-erofs-tests-component") {
+  cm_label = ":starnix-erofs-tests-manifest"
+  test_type = "starnix"
+  deps = [
+    ":erofs_test",
+    "//src/starnix/kernel/vdso",
+    "//src/storage/erofs/testing:simple_erofs_image",
+    "//src/storage/erofs/testing:simple_raw_files",
+  ]
+}
+
+fuchsia_test_package("starnix-erofs-tests-package") {
+  package_name = "starnix-erofs-tests-gn"
+  test_components = [ ":starnix-erofs-tests-component" ]
+  test_specs = {
+    create_no_exception_channel = true
+  }
 }

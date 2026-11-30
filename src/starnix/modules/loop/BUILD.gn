@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
 import("//build/dist/resource.gni")
 
 bazel_test_suite("bazel_tests") {
@@ -12,7 +11,7 @@ bazel_test_suite("bazel_tests") {
 
 group("tests") {
   testonly = true
-  deps = [ ":starnix-loop-tests" ]
+  deps = [ ":starnix-loop-tests-package" ]
 
   # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
   if (!is_asan) {
@@ -30,22 +29,6 @@ resource("test_files") {
 }
 
 # LINT.ThenChange(BUILD.bazel)
-
-# GN copy of the Bazel `starnix-loop-tests` package, written by hand because
-# bazel2gn does not support `create_no_exception_channel` on `fx_test`.
-fuchsia_unittest_package("starnix-loop-tests") {
-  package_name = "starnix-loop-tests-gn"
-  component_name = "starnix-loop-tests"
-  manifest = "meta/starnix_loop_tests.cml"
-  deps = [
-    ":starnix_modules_loop_lib_test",
-    ":test_files",
-  ]
-  test_type = "starnix"
-  test_specs = {
-    create_no_exception_channel = true
-  }
-}
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -126,4 +109,28 @@ rustc_test("starnix_modules_loop_lib_test") {
     "asan",
     "hwasan",
   ]
+}
+
+fuchsia_component_manifest("starnix-loop-tests-manifest") {
+  testonly = true
+  component_name = "starnix-loop-tests"
+  manifest = "meta/starnix_loop_tests.cml"
+}
+
+fuchsia_test_component("starnix-loop-tests-component") {
+  cm_label = ":starnix-loop-tests-manifest"
+  test_type = "starnix"
+  deps = [
+    ":starnix_modules_loop_lib_test",
+    ":test_files",
+    "//src/starnix/kernel/vdso",
+  ]
+}
+
+fuchsia_test_package("starnix-loop-tests-package") {
+  package_name = "starnix-loop-tests-gn"
+  test_components = [ ":starnix-loop-tests-component" ]
+  test_specs = {
+    create_no_exception_channel = true
+  }
 }

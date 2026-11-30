@@ -30,6 +30,7 @@ const gnTestPackageNameSuffix = "-gn"
 func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName, maxLogSeverity, minLogSeverity string
 	var parallel, packageResolutionTimeoutSecs int64
+	var createNoExceptionChannel bool
 	var unitTests, resources *syntax.ListExpr
 	var visArg *syntax.BinaryExpr
 
@@ -81,6 +82,12 @@ func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("fx_unittest_package package_resolution_timeout_secs: %v; use # @bazel2gn:skip and write the GN copy by hand", err)
 			}
+		case "create_no_exception_channel":
+			rhs, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident)
+			if !ok || (rhs.Name != "True" && rhs.Name != "False") {
+				return nil, fmt.Errorf("fx_unittest_package create_no_exception_channel must be True or False; use # @bazel2gn:skip and write the GN copy by hand")
+			}
+			createNoExceptionChannel = rhs.Name == "True"
 		case "unit_tests":
 			listExpr, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.ListExpr)
 			if !ok {
@@ -208,6 +215,9 @@ func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	}
 	if packageResolutionTimeoutSecs > 0 {
 		specs = append(specs, fmt.Sprintf("package_resolution_timeout_secs = %d", packageResolutionTimeoutSecs))
+	}
+	if createNoExceptionChannel {
+		specs = append(specs, "create_no_exception_channel = true")
 	}
 	if testSpecs := wrapTestSpecs(specs); len(testSpecs) > 0 {
 		ret = append(ret, indent(testSpecs, 1)...)

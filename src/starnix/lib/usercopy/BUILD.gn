@@ -2,12 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("tests") {
   testonly = true
   deps = [
-    ":starnix-usercopy-unittests",
+    ":starnix-usercopy-unittests-package",
 
     # Make sure that the hermetic copy/zero routines do not bitrot.
     ":usercopy_cpp_reference_routines",
@@ -17,22 +15,6 @@ group("tests") {
 config("leaf-frame-pointer") {
   visibility = [ ":*" ]
   cflags = [ "-mno-omit-leaf-frame-pointer" ]
-}
-
-fuchsia_test_component("usercopy-unittests-component") {
-  component_name = "usercopy_test"
-  manifest = "meta/usercopy_test.cml"
-  deps = [ ":usercopy_test" ]
-}
-
-# GN copy of the Bazel `starnix-usercopy-unittests` package, written by hand
-# because bazel2gn does not support `create_no_exception_channel` on `fx_test`.
-fuchsia_test_package("starnix-usercopy-unittests") {
-  package_name = "starnix-usercopy-unittests-gn"
-  test_components = [ ":usercopy-unittests-component" ]
-  test_specs = {
-    create_no_exception_channel = true
-  }
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -147,5 +129,24 @@ if (is_fuchsia) {
            ]
     output_name = "usercopy_lib_test"
     lint_config = "//src/starnix/build:kernel_library_config"
+  }
+}
+
+fuchsia_component_manifest("usercopy-unittests-manifest") {
+  testonly = true
+  component_name = "usercopy_test"
+  manifest = "meta/usercopy_test.cml"
+}
+
+fuchsia_test_component("usercopy-unittests-component") {
+  cm_label = ":usercopy-unittests-manifest"
+  deps = [ ":usercopy_test" ]
+}
+
+fuchsia_test_package("starnix-usercopy-unittests-package") {
+  package_name = "starnix-usercopy-unittests-gn"
+  test_components = [ ":usercopy-unittests-component" ]
+  test_specs = {
+    create_no_exception_channel = true
   }
 }

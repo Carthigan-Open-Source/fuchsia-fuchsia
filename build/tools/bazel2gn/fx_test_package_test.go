@@ -310,6 +310,63 @@ fuchsia_test_package("foo-tests") {
 }`,
 		},
 		{
+			name: "create_no_exception_channel true",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	create_no_exception_channel = True,
+	package = ":foo-tests",
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	test_specs = {
+		create_no_exception_channel = true
+	}
+}`,
+		},
+		{
+			name: "create_no_exception_channel false",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	create_no_exception_channel = False,
+	package = ":foo-tests",
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+}`,
+		},
+		{
 			name: "fx_test parallel",
 			bazel: `fx_test_component(
 	name = "component",
@@ -689,6 +746,25 @@ fx_test(
 	package = ":foo-tests",
 )`,
 			wantErr: "build_only must be True or False",
+		},
+		{
+			name: "non-boolean fx_test create_no_exception_channel",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	create_no_exception_channel = "yes",
+	package = ":foo-tests",
+)`,
+			wantErr: "create_no_exception_channel must be True or False",
 		},
 		{
 			name: "non-literal fx_test test_type",

@@ -127,9 +127,6 @@ fx_test_component(
     ],
 )
 
-# bazel2gn does not translate fx_test(create_no_exception_channel = True);
-# the GN copy is hand-written in BUILD.gn.
-# @bazel2gn:skip
 fx_package(
     name = "starnix-fastrpc-tests-package",
     package_name = "starnix-fastrpc-tests",

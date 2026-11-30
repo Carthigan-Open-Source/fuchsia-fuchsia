@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
 
 bazel_test_suite("bazel_tests") {
   target_tests = [ "//src/starnix/modules/binderfs:starnix-binderfs-tests" ]
@@ -11,7 +10,7 @@ bazel_test_suite("bazel_tests") {
 
 group("tests") {
   testonly = true
-  deps = [ ":starnix-binderfs-tests" ]
+  deps = [ ":starnix-binderfs-tests-package" ]
 
   # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
   # The GN copy's test binary is excluded from asan/hwasan variants with
@@ -19,23 +18,6 @@ group("tests") {
   if (!is_asan) {
     deps += [ ":bazel_tests" ]
   }
-}
-
-# Hand-maintained because bazel2gn does not support create_no_exception_channel
-# on fx_test.
-fuchsia_unittest_package("starnix-binderfs-tests") {
-  package_name = "starnix-binderfs-tests-gn"
-  component_name = "starnix-binderfs-tests"
-  manifest = "meta/starnix_binderfs_tests.cml"
-  deps = [ ":binderfs_test" ]
-  test_specs = {
-    log_settings = {
-      # Tests exercise failure cases, so ERROR logs are expected.
-      max_severity = "ERROR"
-    }
-    create_no_exception_channel = true
-  }
-  test_type = "starnix"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -200,6 +182,32 @@ if (is_fuchsia) {
       _concurrent_jobs = concurrent_jobs.link_highmem
       configs += _concurrent_jobs.configs
       forward_variables_from(_concurrent_jobs.vars, "*")
+    }
+  }
+}
+
+fuchsia_component_manifest("starnix-binderfs-tests-manifest") {
+  testonly = true
+  component_name = "starnix-binderfs-tests"
+  manifest = "meta/starnix_binderfs_tests.cml"
+}
+
+fuchsia_test_component("starnix-binderfs-tests-component") {
+  cm_label = ":starnix-binderfs-tests-manifest"
+  test_type = "starnix"
+  deps = [
+    ":binderfs_test",
+    "//src/starnix/kernel/vdso",
+  ]
+}
+
+fuchsia_test_package("starnix-binderfs-tests-package") {
+  package_name = "starnix-binderfs-tests-gn"
+  test_components = [ ":starnix-binderfs-tests-component" ]
+  test_specs = {
+    create_no_exception_channel = true
+    log_settings = {
+      max_severity = "ERROR"
     }
   }
 }

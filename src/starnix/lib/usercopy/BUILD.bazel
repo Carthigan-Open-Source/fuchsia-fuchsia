@@ -134,9 +134,6 @@ fx_test_component(
     deps = [":usercopy_test_packaged_bin"],
 )
 
-# The GN copy of this test package is written by hand in BUILD.gn because
-# bazel2gn does not support `create_no_exception_channel` on `fx_test`.
-# @bazel2gn:skip
 fx_package(
     name = "starnix-usercopy-unittests-package",
     package_name = "starnix-usercopy-unittests",
