@@ -2,11 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
 load(":staticlib_shared_link_deps_test.bzl", "staticlib_shared_link_deps_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
+
+cdylib_with_hdrs_test_suite(
+    name = "cdylib_with_hdrs_tests",
+)
 
 clippy_test_suite(
     name = "clippy_tests",
@@ -31,6 +36,7 @@ filegroup(
 test_suite(
     name = "tests",
     tests = [
+        ":cdylib_with_hdrs_tests",
         ":clippy_tests",
         ":dylib_link_boundary_tests",
         ":staticlib_shared_link_deps_tests",

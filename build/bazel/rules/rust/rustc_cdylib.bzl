@@ -27,15 +27,24 @@ def _cdylib_with_hdrs_impl(ctx):
     cdylib = ctx.attr.shared_library
     providers = [
         cdylib[DefaultInfo],
-        # Pass `headers` via `direct_cc_infos` so its public headers are
-        # re-exported as direct headers on the merged `CcInfo`, and `cdylib`
-        # via `cc_infos` to merge its linking context.
+        # Pass only `headers`'s `compilation_context` via `direct_cc_infos` so
+        # its public headers are re-exported as direct headers on the merged
+        # `CcInfo` without leaking its `linking_context`, and pass `cdylib`
+        # via `cc_infos` to merge its filtered linking context.
         cc_common.merge_cc_infos(
-            direct_cc_infos = [ctx.attr.headers[CcInfo]],
+            direct_cc_infos = [
+                CcInfo(
+                    compilation_context = ctx.attr.headers[CcInfo].compilation_context,
+                ),
+            ],
             cc_infos = [cdylib[CcInfo]],
         ),
         cdylib[rust_common.test_crate_info],
         cdylib[rust_common.dep_info],
+        coverage_common.instrumented_files_info(
+            ctx,
+            dependency_attributes = ["shared_library"],
+        ),
     ]
     if OutputGroupInfo in cdylib:
         providers.append(cdylib[OutputGroupInfo])
@@ -122,6 +131,14 @@ def _rustc_cdylib_impl(
         target_type = "rust_shared_library",
         fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps"),
     )
+
+    if hdrs:
+        # Preserve `CARGO_PKG_NAME` as the public target `name` rather than
+        # `<name>_rustc`, while still allowing callers to override it.
+        existing_rustc_env = library_kwargs.get("rustc_env")
+        library_kwargs["rustc_env"] = (
+            {"CARGO_PKG_NAME": name} if existing_rustc_env == None else {"CARGO_PKG_NAME": name} | existing_rustc_env
+        )
 
     rust_shared_library(
         name = rust_target_name,
