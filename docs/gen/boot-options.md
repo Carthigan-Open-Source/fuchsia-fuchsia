@@ -1525,7 +1525,7 @@ Enables kernel assisted Yielding SMCCC calls that conform to QCOM's protocol.
 
 The kernel will automatically resume preempted SMCCC Yielding calls on behalf of the caller.
 
-### kernel.arm-smmu-mode=\<string>
+### kernel.arm64.smmu-mode=\<string>
 
 **Default:** `disabled`
 
