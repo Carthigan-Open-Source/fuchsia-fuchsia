@@ -7,6 +7,9 @@
 
 #include "test-start.h"
 
-extern decltype(ld::abi::_ld_abi) ld::abi::_ld_abi [[gnu::weak]];
-
-extern "C" int64_t TestStart() { return &ld::abi::_ld_abi ? 17 : 0; }
+extern "C" int64_t TestStart() {
+  // Keep a strong volatile pointer reference so the compiler does not fold
+  // away `&ld::abi::_ld_abi` and AS_NEEDED still records DT_NEEDED for ld.so.
+  const void* volatile ptr = &ld::abi::_ld_abi;
+  return ptr ? 17 : 0;
+}
