@@ -19,20 +19,19 @@ load(
     "with_fuchsia_rust_stdlib_link_deps",
     "with_fuchsia_rust_tags",
     "with_fuchsia_rustc_flags",
+    "wrap_fuchsia_rust_executable_build_flags",
 )
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
 
 def _nonstatic_linker_inputs(linker_inputs):
-    """Drops static libraries from `linker_inputs`, keeping shared libraries and link flags."""
+    """Drops static libraries, user link flags, and additional inputs, keeping shared libraries."""
     result = []
     for linker_input in linker_inputs:
         dylibs = [lib for lib in linker_input.libraries if not (lib.static_library or lib.pic_static_library)]
-        if dylibs or linker_input.user_link_flags or linker_input.additional_inputs:
+        if dylibs:
             result.append(cc_common.create_linker_input(
                 owner = linker_input.owner,
                 libraries = depset(dylibs),
-                user_link_flags = depset(linker_input.user_link_flags),
-                additional_inputs = depset(linker_input.additional_inputs),
             ))
     return result
 
@@ -48,7 +47,8 @@ def _rustc_dylib_link_boundary_impl(ctx):
     # A Rust dylib already bundles its static native dependencies (C/C++
     # archives, rlibs and, with link_std_dylib = False, the static std).
     # rules_rust still propagates all of them to dependents, which relink them
-    # into every binary. Only forward shared libraries and link flags.
+    # into every binary. Match cdylib's include_final_link_requirements = False
+    # by forwarding only shared libraries.
     dep_info_fields = {
         field: getattr(dep_info, field)
         for field in dir(dep_info)
@@ -137,6 +137,7 @@ def _rustc_dylib_impl(
         rust_rule_name = "rust_dylib_library",
         build_flags = build_flags,
         target_type = "rust_shared_library",
+        fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps"),
     )
 
     # The real dylib is a private target. `name` is a link boundary in front of
@@ -171,12 +172,11 @@ def _rustc_dylib_impl(
     )
 
     if with_unit_tests:
-        test_kwargs = wrap_rust_macro_args_with_build_flags(
+        test_kwargs = wrap_fuchsia_rust_executable_build_flags(
             kwargs = kwargs,
             name = "{}_test".format(name),
             rust_rule_name = "rust_test",
             build_flags = build_flags,
-            target_type = "rust_executable",
         )
 
         # Not supported by rust_test(), see rustc_library.bzl.

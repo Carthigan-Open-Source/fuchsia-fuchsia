@@ -5,6 +5,7 @@
 """Analysis tests for rustc_dylib link-boundary provider filtering."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
@@ -48,11 +49,33 @@ def _dylib_boundary_providers_test_impl(ctx):
     cc_static, cc_dynamic = _collect_libs(
         target[CcInfo].linking_context.linker_inputs.to_list(),
     )
+    cc_additional_inputs = [
+        f.basename
+        for li in target[CcInfo].linking_context.linker_inputs.to_list()
+        for f in li.additional_inputs
+    ]
+    cc_user_link_flags = [
+        flag
+        for li in target[CcInfo].linking_context.linker_inputs.to_list()
+        for flag in li.user_link_flags
+    ]
     asserts.equals(
         env,
         [],
         cc_static,
         "Expected no static archives in rustc_dylib CcInfo, got {}.".format(cc_static),
+    )
+    asserts.equals(
+        env,
+        [],
+        cc_additional_inputs,
+        "Expected no additional_inputs in rustc_dylib CcInfo, got {}.".format(cc_additional_inputs),
+    )
+    asserts.equals(
+        env,
+        [],
+        cc_user_link_flags,
+        "Expected no user_link_flags in rustc_dylib CcInfo, got {}.".format(cc_user_link_flags),
     )
     asserts.true(
         env,
@@ -68,11 +91,33 @@ def _dylib_boundary_providers_test_impl(ctx):
     noncrate_static, noncrate_dynamic = _collect_libs(
         variant.dep_info.transitive_noncrates.to_list(),
     )
+    noncrate_additional_inputs = [
+        f.basename
+        for li in variant.dep_info.transitive_noncrates.to_list()
+        for f in li.additional_inputs
+    ]
+    noncrate_user_link_flags = [
+        flag
+        for li in variant.dep_info.transitive_noncrates.to_list()
+        for flag in li.user_link_flags
+    ]
     asserts.equals(
         env,
         [],
         noncrate_static,
         "Expected no static archives in DepInfo.transitive_noncrates, got {}.".format(noncrate_static),
+    )
+    asserts.equals(
+        env,
+        [],
+        noncrate_additional_inputs,
+        "Expected no additional_inputs in DepInfo.transitive_noncrates, got {}.".format(noncrate_additional_inputs),
+    )
+    asserts.equals(
+        env,
+        [],
+        noncrate_user_link_flags,
+        "Expected no user_link_flags in DepInfo.transitive_noncrates, got {}.".format(noncrate_user_link_flags),
     )
     asserts.true(
         env,
@@ -105,6 +150,11 @@ def _dylib_dependent_binary_link_args_test_impl(ctx):
         env,
         any([arg.startswith("-lstatic=std-") for arg in argv]),
         "Expected static libstd not to be relinked into dependent binary.",
+    )
+    asserts.false(
+        env,
+        any(["-Wl,-z,relro" in arg for arg in argv]),
+        "Expected user_link_flags from rustc_dylib build_flags(link_deps) not to propagate to dependent binary.",
     )
     asserts.true(
         env,
@@ -182,9 +232,24 @@ def dylib_link_boundary_test_suite(name):
         edition = "2024",
     )
 
+    cc_library(
+        name = "dylib_local_link_dep",
+        additional_linker_inputs = ["dep.cc"],
+        linkopts = ["-Wl,-z,relro"],
+        visibility = ["//visibility:private"],
+    )
+
+    extra_linker_flags(
+        name = "dylib_local_link_inputs",
+        link_deps = [":dylib_local_link_dep"],
+        link_inputs = ["dep.cc"],
+        visibility = ["//visibility:private"],
+    )
+
     rustc_dylib(
         name = "boundary_dylib",
         srcs = ["lib.rs"],
+        build_flags = [":dylib_local_link_inputs"],
         edition = "2024",
         link_deps = [":dylib_static_cc_dep"],
         public_deps = [":dylib_shared_cc_dep"],

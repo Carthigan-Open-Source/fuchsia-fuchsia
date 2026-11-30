@@ -7,6 +7,14 @@ development to print the values in a more human-friendly way. Not used
 during the build or by any tool at the moment."""
 
 def format(target):
+    """Formats BuildFlagsListInfo for a configured target as human-readable text.
+
+    Args:
+      target: A configured Bazel target.
+
+    Returns:
+      Formatted summary string of BuildFlagsListInfo fields.
+    """
     p = providers(target)
 
     # Avoid depending on the canonical repository name which may change between
@@ -47,6 +55,16 @@ def format(target):
         rustenv.extend(info.rustenv)
         # Note: link_inputs, link_deps, link_deps_runfiles, executable_link_deps, and executable_link_deps_runfiles in BuildFlagsInfo are not command-line flags.
         # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/providers.bzl:BuildFlagsInfo)
+
+    target_infos = getattr(list_info, "target_infos", None)
+    if target_infos != None:
+        lib_dirs = []
+        rustflags = []
+        rustenv = []
+        for info in target_infos:
+            lib_dirs.extend(info.lib_dirs)
+            rustflags.extend(info.rustflags)
+            rustenv.extend(info.rustenv)
 
     # Print in a nice format
     out = []

@@ -5,7 +5,12 @@
 """Helper rules for verifying `BuildFlagsInfo` providers in host tests."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
-load("@fuchsia_rules_common//build_flags:providers.bzl", "BuildFlagsInfo", "DefaultBuildFlagsSetInfo")
+load("@fuchsia_rules_common//build_flags:providers.bzl", "BuildFlagsInfo", "BuildFlagsListInfo", "DefaultBuildFlagsSetInfo")
+load(
+    "@fuchsia_rules_common//build_flags:rust.bzl",
+    "final_rust_build_flags",
+    "wrap_rust_macro_args_with_build_flags",
+)
 load(
     "@fuchsia_rules_common//build_flags:toolchain.bzl",
     "apply_rust_non_lto_optimize_swap",
@@ -842,3 +847,189 @@ feature_flag_derivation_test = macro(
     implementation = _feature_flag_derivation_test_impl,
     inherit_attrs = _verify_feature_flag_derivation_bin,
 )
+
+def _verify_final_rust_build_flags_bin_impl(ctx):
+    failures = []
+    shlib = ctx.attr.shared_library_flags
+    shlib_info = shlib[BuildFlagsListInfo]
+    shlib_info_labels = [str(i.label) for i in shlib_info.infos]
+    shlib_target_labels = [str(i.label) for i in shlib_info.target_infos]
+
+    if str(Label("//build/config:default_optimize")) not in shlib_info_labels:
+        failures.append("Expected //build/config:default_optimize in shlib infos, got {}".format(shlib_info_labels))
+    if str(Label("//build/config:default_optimize")) in shlib_target_labels:
+        failures.append("Expected //build/config:default_optimize deduplicated from shlib target_infos, got {}".format(shlib_target_labels))
+    if str(ctx.attr.expected_target_flag[BuildFlagsInfo].label) not in shlib_target_labels:
+        failures.append("Expected target flag in shlib target_infos, got {}".format(shlib_target_labels))
+    if not shlib[CcInfo].linking_context.linker_inputs.to_list():
+        failures.append("Expected non-empty CcInfo linking_context on rust_shared_library final_rust_build_flags")
+    if not shlib[DefaultInfo].files.to_list():
+        failures.append("Expected non-empty link_inputs files on rust_shared_library final_rust_build_flags")
+
+    pm = ctx.attr.proc_macro_flags
+    pm_info = pm[BuildFlagsListInfo]
+    pm_info_labels = [str(i.label) for i in pm_info.infos]
+    pm_target_labels = [str(i.label) for i in pm_info.target_infos]
+    if str(Label("//build/config:default_optimize_without_lto")) not in pm_info_labels:
+        failures.append("Expected default_optimize_without_lto swap in rust_proc_macro infos, got {}".format(pm_info_labels))
+    if str(Label("//build/config:default_optimize_without_lto")) in pm_target_labels:
+        failures.append("Expected default_optimize_without_lto deduplicated from rust_proc_macro target_infos, got {}".format(pm_target_labels))
+    if str(Label("//build/config:default_optimize")) in pm_info_labels:
+        failures.append("Expected //build/config:default_optimize swapped out of rust_proc_macro infos, got {}".format(pm_info_labels))
+    if str(Label("//build/config:shared_library_config")) not in pm_info_labels:
+        failures.append("Expected //build/config:shared_library_config in rust_proc_macro infos, got {}".format(pm_info_labels))
+    if pm[CcInfo].linking_context.linker_inputs.to_list():
+        failures.append("Expected empty CcInfo linking_context on rust_proc_macro final_rust_build_flags")
+    if pm[DefaultInfo].files.to_list():
+        failures.append("Expected empty link_inputs files on rust_proc_macro final_rust_build_flags")
+
+    if failures:
+        fail("final_rust_build_flags mismatch:\n  {}".format("\n  ".join(failures)))
+
+    return _write_passing_test_script(ctx)
+
+_verify_final_rust_build_flags_bin = rule(
+    doc = "Verifies final_rust_build_flags() default/target split, LTO swap, and CcInfo behavior.",
+    implementation = _verify_final_rust_build_flags_bin_impl,
+    executable = True,
+    attrs = {
+        "shared_library_flags": attr.label(
+            doc = "The rust_shared_library final_rust_build_flags target under test.",
+            mandatory = True,
+            providers = [BuildFlagsListInfo, CcInfo],
+        ),
+        "proc_macro_flags": attr.label(
+            doc = "The rust_proc_macro final_rust_build_flags target under test.",
+            mandatory = True,
+            providers = [BuildFlagsListInfo, CcInfo],
+        ),
+        "expected_target_flag": attr.label(
+            doc = "Per-target build_flags label expected in target_infos.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+    },
+)
+
+def final_rust_build_flags_test(
+        *,
+        name,
+        target_flag,
+        link_flag,
+        visibility = None):
+    """Defines targets and a host test verifying final_rust_build_flags() and fast-path wrapping.
+
+    Args:
+      name: Name of the generated host_test target.
+      target_flag: Build flags target label used as a per-target flag.
+      link_flag: Extra linker flags target label providing link_deps and link_inputs.
+      visibility: Optional visibility list for the generated host_test target.
+    """
+    shlib_name = name + "_shlib"
+    pm_name = name + "_proc_macro"
+    final_rust_build_flags(
+        name = shlib_name,
+        build_flags = [
+            Label("//build/config:default_optimize"),
+            target_flag,
+            link_flag,
+        ],
+        target_type = "rust_shared_library",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+    final_rust_build_flags(
+        name = pm_name,
+        build_flags = [
+            Label("//build/config:default_optimize_without_lto"),
+            target_flag,
+            link_flag,
+        ],
+        target_type = "rust_proc_macro",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    # Verify fast-path wrap_rust_macro_args_with_build_flags() link_deps attachment.
+    exec_fast = wrap_rust_macro_args_with_build_flags(
+        kwargs = {},
+        name = name + "_exec_fast",
+        rust_rule_name = "rust_binary",
+        build_flags = [],
+        target_type = "rust_executable",
+    )
+    expected_exec_fallback = ":" + name + "_exec_fast.final_build_flags"
+    if exec_fast.get("link_deps") != [expected_exec_fallback]:
+        fail("Expected per-target fallback link_deps on fast-path executable without fast_path_link_dep, got {}".format(exec_fast))
+    if native.existing_rule(name + "_exec_fast.final_build_flags") == None:
+        fail("Expected per-target .final_build_flags fallback when fast_path_link_dep is None")
+
+    shared_fast_label = Label("//build/bazel/rules/rust:default_rust_executable_link_deps")
+    exec_shared_fast = wrap_rust_macro_args_with_build_flags(
+        kwargs = {},
+        name = name + "_exec_shared_fast",
+        rust_rule_name = "rust_binary",
+        build_flags = [],
+        target_type = "rust_executable",
+        default_build_flags = [Label("//build/config/fuchsia:maybe_scudo_default_options")],
+        fast_path_link_dep = shared_fast_label,
+    )
+    if exec_shared_fast.get("link_deps") != [shared_fast_label]:
+        fail("Expected fast_path_link_dep on fast-path executable, got {}".format(exec_shared_fast))
+    if native.existing_rule(name + "_exec_shared_fast.final_build_flags") != None:
+        fail("Did not expect per-target .final_build_flags when fast_path_link_dep is provided")
+
+    shlib_shared_fast_label = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps")
+    shlib_fast = wrap_rust_macro_args_with_build_flags(
+        kwargs = {},
+        name = name + "_shlib_fast",
+        rust_rule_name = "rust_shared_library",
+        build_flags = [],
+        target_type = "rust_shared_library",
+        fast_path_link_dep = shlib_shared_fast_label,
+    )
+    if shlib_fast.get("link_deps") != [shlib_shared_fast_label]:
+        fail("Expected fast_path_link_dep on fast-path shlib, got {}".format(shlib_fast))
+    if native.existing_rule(name + "_shlib_fast.final_build_flags") != None:
+        fail("Did not expect per-target .final_build_flags on fast-path shlib when fast_path_link_dep is provided")
+
+    shlib_fallback_fast = wrap_rust_macro_args_with_build_flags(
+        kwargs = {},
+        name = name + "_shlib_fallback_fast",
+        rust_rule_name = "rust_shared_library",
+        build_flags = [],
+        target_type = "rust_shared_library",
+    )
+    expected_shlib_fallback = ":" + name + "_shlib_fallback_fast.final_build_flags"
+    if shlib_fallback_fast.get("link_deps") != [expected_shlib_fallback]:
+        fail("Expected per-target fallback link_deps on fast-path shlib without fast_path_link_dep, got {}".format(shlib_fallback_fast))
+
+    for rule_name, ttype in (("rust_library", "rust_common"), ("rust_proc_macro", "rust_proc_macro")):
+        compile_fast = wrap_rust_macro_args_with_build_flags(
+            kwargs = {},
+            name = name + "_" + ttype + "_fast",
+            rust_rule_name = rule_name,
+            build_flags = [],
+            target_type = ttype,
+        )
+        if "link_deps" in compile_fast:
+            fail("Did not expect link_deps on fast-path {}, got {}".format(ttype, compile_fast))
+
+    bin_name = name + "_bin"
+    _verify_final_rust_build_flags_bin(
+        name = bin_name,
+        expected_target_flag = target_flag,
+        proc_macro_flags = ":" + pm_name,
+        shared_library_flags = ":" + shlib_name,
+        tags = ["manual"],
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        testonly = True,
+        visibility = ["//visibility:private"],
+    )
+    host_test(
+        name = name,
+        binary = ":" + bin_name,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        testonly = True,
+        visibility = visibility,
+    )

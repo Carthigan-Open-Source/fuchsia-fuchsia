@@ -247,17 +247,20 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
         ]
     elif kind in ("_final_cc_build_flags", "_final_rust_build_flags"):
         # Mirror `_final_cc_build_flags_impl` in `cc.bzl` and `_final_rust_build_flags_impl` in `rust.bzl`:
-        # - `cxx_common` (`fx_cc_library`) and `rust_common` (`rustc_library`) do not link `link_deps` or
+        # - `cxx_common` (`fx_cc_library`), `rust_common` (`rustc_library`), and
+        #   `rust_proc_macro` (`rustc_proc_macro`) do not link `link_deps` or
         #   `executable_link_deps`.
-        # - `cxx_shared_library` and `cxx_executable` link `link_deps` from
-        #   active (non-disabled) `build_flags` in `BuildFlagsListInfo.infos`.
+        # - `cxx_shared_library`, `cxx_executable`, `rust_shared_library`, and
+        #   `rust_executable` link `link_deps` from active (non-disabled)
+        #   `build_flags` (and `default_build_flags`) in `BuildFlagsListInfo.infos`.
         # - Only `cxx_executable` and `rust_executable` link `executable_link_deps`.
         dep_infos = []
-        if attr.target_type not in ("cxx_common", "rust_common"):
+        if attr.target_type not in ("cxx_common", "rust_common", "rust_proc_macro"):
             active_labels = [info.label for info in target[BuildFlagsListInfo].infos]
+            all_build_flags = list(attr.build_flags) + list(getattr(attr, "default_build_flags", []))
             active_deps = [
                 dep[DebugSymbolManifestInfo]
-                for dep in attr.build_flags
+                for dep in all_build_flags
                 if DebugSymbolManifestInfo in dep and BuildFlagsInfo in dep and dep[BuildFlagsInfo].label in active_labels
             ]
             dep_infos.extend(active_deps)

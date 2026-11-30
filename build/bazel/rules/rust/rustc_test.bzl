@@ -4,7 +4,7 @@
 
 """A macro for defining a Rust test with Fuchsia-specific lint config by default."""
 
-load("@fuchsia_rules_common//build_flags:rust.bzl", "BUILD_FLAGS_RUST_MACRO_ATTRS", "wrap_rust_macro_args_with_build_flags")
+load("@fuchsia_rules_common//build_flags:rust.bzl", "BUILD_FLAGS_RUST_MACRO_ATTRS")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load(
     "//build/bazel/rules/rust:common.bzl",
@@ -13,6 +13,7 @@ load(
     "with_fuchsia_rust_tags",
     "with_fuchsia_rust_test_aspect_hints",
     "with_fuchsia_rustc_flags",
+    "wrap_fuchsia_rust_executable_build_flags",
 )
 
 def _rustc_test_impl(
@@ -31,15 +32,11 @@ def _rustc_test_impl(
     kwargs["exec_properties"] = with_fuchsia_rust_link_exec_properties(kwargs.get("exec_properties"))
     kwargs["aspect_hints"] = with_fuchsia_rust_test_aspect_hints(kwargs.get("aspect_hints"))
 
-    wrapped_kwargs = wrap_rust_macro_args_with_build_flags(
+    wrapped_kwargs = wrap_fuchsia_rust_executable_build_flags(
         kwargs = kwargs,
         name = name,
         rust_rule_name = "rust_test",
         build_flags = build_flags,
-        target_type = "rust_executable",
-        default_build_flags = [
-            Label("//build/config/fuchsia:maybe_scudo_default_options"),
-        ],
     )
 
     rust_test(

@@ -56,6 +56,18 @@ def format(target):
         # For debuggability, record the labels of the input build_flags()
         sources.append(str(info.label))
 
+    # _final_rust_build_flags writes only target_infos into response/env files
+    # because toolchain defaults are already on the Rustc action command line.
+    target_infos = getattr(list_info, "target_infos", None)
+    if target_infos != None:
+        lib_dirs = []
+        rustflags = []
+        rustenv = []
+        for info in target_infos:
+            lib_dirs.extend(info.lib_dirs)
+            rustflags.extend(info.rustflags)
+            rustenv.extend(info.rustenv)
+
     extra_fields = {}
 
     # extra_cpp_link_flags carries link_deps flags serialized into

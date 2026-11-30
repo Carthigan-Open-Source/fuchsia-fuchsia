@@ -15,6 +15,7 @@ load(
     "with_fuchsia_rust_link_exec_properties",
     "with_fuchsia_rust_tags",
     "with_fuchsia_rustc_flags",
+    "wrap_fuchsia_rust_executable_build_flags",
 )
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
 
@@ -45,7 +46,7 @@ def _rustc_proc_macro_impl(
         name = name,
         rust_rule_name = "rust_proc_macro",
         build_flags = build_flags,
-        target_type = "rust_shared_library",
+        target_type = "rust_proc_macro",
     )
 
     rust_proc_macro(
@@ -58,12 +59,11 @@ def _rustc_proc_macro_impl(
     )
 
     if with_host_unit_tests or with_unit_tests:
-        test_kwargs = wrap_rust_macro_args_with_build_flags(
+        test_kwargs = wrap_fuchsia_rust_executable_build_flags(
             kwargs = kwargs,
             name = "{}_test".format(name),
             rust_rule_name = "rust_test",
             build_flags = build_flags,
-            target_type = "rust_executable",
         )
         generate_unit_tests(
             name = name,

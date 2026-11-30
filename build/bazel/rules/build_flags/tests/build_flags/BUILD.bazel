@@ -15,6 +15,7 @@ load(
     "build_flags_info_test",
     "default_optimize_without_lto_test",
     "feature_flag_derivation_test",
+    "final_rust_build_flags_test",
     "mock_rust_toolchain_provider",
     "resolve_default_rust_build_flags_test",
     "rust_toolchain_with_build_flags_test",
@@ -574,4 +575,10 @@ feature_flag_derivation_test(
     enabled_features = ["cfi"],
     expect_cfi = True,
     expect_lto = True,
+)
+
+final_rust_build_flags_test(
+    name = "final_rust_build_flags_test",
+    link_flag = ":extra_link_flags_1",
+    target_flag = ":resolve_common_flag",
 )

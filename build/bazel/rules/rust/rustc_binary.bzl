@@ -7,7 +7,6 @@
 load(
     "@fuchsia_rules_common//build_flags:rust.bzl",
     "BUILD_FLAGS_RUST_MACRO_ATTRS",
-    "wrap_rust_macro_args_with_build_flags",
 )
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 load(
@@ -16,6 +15,7 @@ load(
     "with_fuchsia_rust_stdlib_link_deps",
     "with_fuchsia_rust_tags",
     "with_fuchsia_rustc_flags",
+    "wrap_fuchsia_rust_executable_build_flags",
 )
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
 
@@ -41,15 +41,11 @@ def _rustc_binary_impl(
     kwargs["tags"] = with_fuchsia_rust_tags(kwargs.get("tags"), disable_clippy)
     kwargs["rustc_flags"] = with_fuchsia_rustc_flags(rustc_flags)
 
-    binary_kwargs = wrap_rust_macro_args_with_build_flags(
+    binary_kwargs = wrap_fuchsia_rust_executable_build_flags(
         kwargs = kwargs,
         name = name,
         rust_rule_name = "rust_binary",
         build_flags = build_flags,
-        target_type = "rust_executable",
-        default_build_flags = [
-            Label("//build/config/fuchsia:maybe_scudo_default_options"),
-        ],
     )
 
     rust_binary(
@@ -63,15 +59,22 @@ def _rustc_binary_impl(
     )
 
     if with_host_unit_tests or with_unit_tests:
-        test_kwargs = dict(binary_kwargs)
+        test_raw_kwargs = dict(kwargs)
 
         # The following values are set for rust_binary() but are not supported by rust_test()
         # so remove them from kwargs to avoid Bazel error messages.
-        test_kwargs.pop("output_licenses", None)
-        test_kwargs.pop("crate_type", None)
-        test_kwargs.pop("linker_script", None)
-        test_kwargs.pop("binary_name", None)
-        test_kwargs.pop("out_binary", None)
+        test_raw_kwargs.pop("output_licenses", None)
+        test_raw_kwargs.pop("crate_type", None)
+        test_raw_kwargs.pop("linker_script", None)
+        test_raw_kwargs.pop("binary_name", None)
+        test_raw_kwargs.pop("out_binary", None)
+
+        test_kwargs = wrap_fuchsia_rust_executable_build_flags(
+            kwargs = test_raw_kwargs,
+            name = "{}_test".format(name),
+            rust_rule_name = "rust_test",
+            build_flags = build_flags,
+        )
 
         generate_unit_tests(
             name = name,

@@ -2,7 +2,31 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_rules_common//build_flags:rust.bzl", "final_rust_build_flags")
+
 package(default_applicable_licenses = ["//:license"])
+
+# Shared fast-path executable link_deps target combining toolchain default
+# executable link dependencies with //build/config/fuchsia:maybe_scudo_default_options
+# so fast-path binaries and unit tests share one target instead of generating
+# per-target `.final_build_flags` helpers.
+final_rust_build_flags(
+    name = "default_rust_executable_link_deps",
+    default_build_flags = [
+        "//build/config/fuchsia:maybe_scudo_default_options",
+    ],
+    target_type = "rust_executable",
+    visibility = ["//:__subpackages__"],
+)
+
+# Shared fast-path shared-library link_deps target providing toolchain default
+# shared-library link dependencies so fast-path cdylib and dylib targets share
+# one target instead of generating per-target `.final_build_flags` helpers.
+final_rust_build_flags(
+    name = "default_rust_shared_library_link_deps",
+    target_type = "rust_shared_library",
+    visibility = ["//:__subpackages__"],
+)
 
 # The Fuchsia Rust toolchain links the Rust standard library dynamically
 # (-Cprefer-dynamic), and libstd has an implicit link attribute on libfdio.so.

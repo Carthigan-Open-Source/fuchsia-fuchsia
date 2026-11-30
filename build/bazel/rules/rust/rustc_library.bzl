@@ -10,7 +10,12 @@ load(
     "wrap_rust_macro_args_with_build_flags",
 )
 load("@rules_rust//rust:defs.bzl", "rust_library")
-load("//build/bazel/rules/rust:common.bzl", "with_fuchsia_rust_tags", "with_fuchsia_rustc_flags")
+load(
+    "//build/bazel/rules/rust:common.bzl",
+    "with_fuchsia_rust_tags",
+    "with_fuchsia_rustc_flags",
+    "wrap_fuchsia_rust_executable_build_flags",
+)
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
 
 def _rustc_library_impl(
@@ -70,12 +75,11 @@ def _rustc_library_impl(
     )
 
     if with_host_unit_tests or with_unit_tests:
-        test_kwargs = wrap_rust_macro_args_with_build_flags(
+        test_kwargs = wrap_fuchsia_rust_executable_build_flags(
             kwargs = kwargs,
             name = "{}_test".format(name),
             rust_rule_name = "rust_test",
             build_flags = build_flags,
-            target_type = "rust_executable",
         )
 
         # Even when not set in the parent rustc_library() call, these values appear

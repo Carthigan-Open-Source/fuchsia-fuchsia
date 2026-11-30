@@ -120,6 +120,7 @@ def _rustc_cdylib_impl(
         rust_rule_name = "rust_shared_library",
         build_flags = build_flags,
         target_type = "rust_shared_library",
+        fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps"),
     )
 
     rust_shared_library(

@@ -3,6 +3,10 @@
 # found in the LICENSE file.
 
 load("@fuchsia_build_info//:args.bzl", "rust_cap_lints")
+load(
+    "@fuchsia_rules_common//build_flags:rust.bzl",
+    "wrap_rust_macro_args_with_build_flags",
+)
 load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
 
 def with_fuchsia_rustc_flags(rustc_flags):
@@ -55,3 +59,27 @@ def with_fuchsia_rust_tags(tags, disable_clippy):
     if "noclippy" not in tags:
         tags.append("noclippy")
     return tags
+
+def wrap_fuchsia_rust_executable_build_flags(*, kwargs, name, rust_rule_name, build_flags):
+    """Wrap macro kwargs with Fuchsia default build_flags() for Rust executables and tests.
+
+    Args:
+      kwargs: Keyword-argument dictionary from the wrapping Rust macro.
+      name: Target name of the Rust executable or test rule.
+      rust_rule_name: Underlying `@rules_rust` rule name (e.g. `"rust_binary"`, `"rust_test"`).
+      build_flags: List of per-target `build_flags()` labels.
+
+    Returns:
+      Updated keyword-argument dictionary with default and per-target build flags wired.
+    """
+    return wrap_rust_macro_args_with_build_flags(
+        kwargs = kwargs,
+        name = name,
+        rust_rule_name = rust_rule_name,
+        build_flags = build_flags,
+        target_type = "rust_executable",
+        default_build_flags = [
+            Label("//build/config/fuchsia:maybe_scudo_default_options"),
+        ],
+        fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_executable_link_deps"),
+    )

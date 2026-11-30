@@ -11,7 +11,12 @@ load(
     ":build_flags.bzl",
     "compute_final_build_flags_from",
 )
-load(":providers.bzl", "BuildFlagsInfo", "BuildFlagsListInfo")
+load(
+    ":providers.bzl",
+    "BuildFlagsInfo",
+    "BuildFlagsListInfo",
+)
+load(":toolchain.bzl", "resolve_default_rust_build_flags")
 
 # Common attributes for all Rust macros that support build_flags().
 # Two important points:
@@ -38,7 +43,7 @@ BUILD_FLAGS_RUST_MACRO_ATTRS = {
 }
 
 # The set of valid Rust "target_type" values for wrap_rust_macro_args_with_build_flags()
-BUILD_FLAGS_RUST_TARGET_TYPES = set(["rust_common", "rust_executable", "rust_shared_library"])
+BUILD_FLAGS_RUST_TARGET_TYPES = set(["rust_common", "rust_proc_macro", "rust_executable", "rust_shared_library"])
 
 # LINT.IfChange(rust_action_kinds)
 ACTION_KIND_RUST_COMPILE = "rust_compile"
@@ -55,56 +60,86 @@ RUST_ACTION_KINDS = [
 #####
 
 def _final_rust_build_flags_impl(ctx):
+    target_type = ctx.attr.target_type
+    if target_type in ("rust_common", "rust_proc_macro") and ctx.attr.default_build_flags:
+        fail(
+            "default_build_flags cannot be non-empty for {} (target {}).".format(
+                target_type,
+                ctx.label,
+            ),
+        )
+
+    bin_parts = ctx.bin_dir.path.split("/")
+    config_dir = bin_parts[1] if len(bin_parts) >= 3 and bin_parts[0] == "bazel-out" else ""
+    is_exec = "-exec-" in config_dir or config_dir.endswith("-exec")
+
+    raw_default_build_flags = [target[BuildFlagsInfo] for target in ctx.attr.default_build_flags]
+
+    # Default build_flags passed to _final_rust_build_flags() (e.g. from macro
+    # wrappers) only forward link-time inputs/deps here; rustflags, rustenv,
+    # and lib_dirs would otherwise be dropped silently.
+    validated_default_infos = compute_final_build_flags_from(
+        raw_default_build_flags,
+        [],
+    )
+    for info in validated_default_infos:
+        if info.rustflags or info.rustenv or info.lib_dirs:
+            fail(
+                ("default_build_flags target {} on {} sets rustflags, rustenv, or " +
+                 "lib_dirs, which are only applied for link-time attributes without " +
+                 "default compiler flag/env response files.").format(
+                    info.label,
+                    ctx.label,
+                ),
+            )
+
+    use_default_build_flags = ctx.attr._use_default_build_flags[BuildSettingInfo].value
+    toolchain = ctx.toolchains["@fuchsia_rules_common//build_flags:toolchain_type"]
+    if use_default_build_flags:
+        if not toolchain:
+            fail("@fuchsia_rules_common//build_flags:use_default_build_flags is True, but no @fuchsia_rules_common//build_flags:toolchain_type toolchain is registered.")
+        default_infos = resolve_default_rust_build_flags(
+            toolchain.default_flags,
+            target_type,
+            is_exec = is_exec,
+            extra_default_infos = raw_default_build_flags,
+        )
+    else:
+        default_infos = compute_final_build_flags_from(raw_default_build_flags, [])
+
     # Compute per-target build_flags for response files (default rustflags are
     # already set on the rust_toolchain via rust_toolchain_with_build_flags).
     target_infos = compute_final_build_flags_from(
         [target[BuildFlagsInfo] for target in ctx.attr.build_flags],
-        [],  # no disable_build_flags support in Rust for now.
+        [info.label for info in default_infos],
     )
+    final_infos = default_infos + target_infos
 
-    if ctx.attr.target_type != "rust_common":
-        build_flags_infos = []
-        use_default_build_flags = ctx.attr._use_default_build_flags[BuildSettingInfo].value
-        toolchain = ctx.toolchains["@fuchsia_rules_common//build_flags:toolchain_type"]
-        if use_default_build_flags:
-            if not toolchain:
-                fail("@fuchsia_rules_common//build_flags:use_default_build_flags is True, but no @fuchsia_rules_common//build_flags:toolchain_type toolchain is registered.")
-            target_type = ctx.attr.target_type
-            if target_type == "rust_executable":
-                build_flags_infos.extend(toolchain.default_flags.rust_common_infos)
-                build_flags_infos.extend(toolchain.default_flags.rust_executable_infos)
-            elif target_type == "rust_shared_library":
-                build_flags_infos.extend(toolchain.default_flags.rust_common_infos)
-                build_flags_infos.extend(toolchain.default_flags.rust_shared_library_infos)
-            else:
-                fail("Invalid target_type {}".format(target_type))
-        build_flags_infos.extend(target_infos)
-        all_infos = compute_final_build_flags_from(build_flags_infos, [])
-
+    if target_type not in ("rust_common", "rust_proc_macro"):
         link_inputs = [
             f
-            for info in all_infos
+            for info in final_infos
             for f in info.link_inputs
         ]
         cc_infos = [
             cc_info
-            for info in all_infos
+            for info in final_infos
             for cc_info in info.link_deps
         ]
         runfiles_list = [
             rf
-            for info in all_infos
+            for info in final_infos
             for rf in info.link_deps_runfiles
         ]
-        if ctx.attr.target_type == "rust_executable":
+        if target_type == "rust_executable":
             cc_infos.extend([
                 cc_info
-                for info in all_infos
+                for info in final_infos
                 for cc_info in info.executable_link_deps
             ])
             runfiles_list.extend([
                 rf
-                for info in all_infos
+                for info in final_infos
                 for rf in info.executable_link_deps_runfiles
             ])
         if link_inputs:
@@ -126,12 +161,13 @@ def _final_rust_build_flags_impl(ctx):
         cc_info = CcInfo(linking_context = merged_cc_info.linking_context)
         runfiles = ctx.runfiles().merge_all(runfiles_list)
     else:
+        link_inputs = []
         cc_info = CcInfo()
         runfiles = ctx.runfiles()
 
     return [
-        DefaultInfo(runfiles = runfiles),
-        BuildFlagsListInfo(infos = target_infos),
+        DefaultInfo(files = depset(link_inputs), runfiles = runfiles),
+        BuildFlagsListInfo(infos = final_infos, target_infos = target_infos),
         cc_info,
     ]
 
@@ -142,6 +178,11 @@ _final_rust_build_flags = rule(
     attrs = {
         "build_flags": attr.label_list(
             doc = "List of build_flags() target labels.",
+            providers = [BuildFlagsInfo],
+            default = [],
+        ),
+        "default_build_flags": attr.label_list(
+            doc = "List of default build_flags() target labels.",
             providers = [BuildFlagsInfo],
             default = [],
         ),
@@ -163,6 +204,8 @@ _final_rust_build_flags = rule(
     ],
     implementation = _final_rust_build_flags_impl,
 )
+
+final_rust_build_flags = _final_rust_build_flags
 
 def _compute_build_flags_for_rust_action(build_flags_infos, action_kind):
     """Compute the list of build flags for a given action kind.
@@ -189,7 +232,7 @@ def _compute_build_flags_for_rust_action(build_flags_infos, action_kind):
     return result
 
 def _rust_response_file_internal_impl(ctx):
-    build_flags_infos = ctx.attr.final_build_flags[BuildFlagsListInfo].infos
+    build_flags_infos = ctx.attr.final_build_flags[BuildFlagsListInfo].target_infos
     flags = _compute_build_flags_for_rust_action(build_flags_infos, ctx.attr.action_kind)
     output = ctx.actions.declare_file(ctx.label.name)
     args = ctx.actions.args()
@@ -243,14 +286,20 @@ def _rust_response_file(target_name, action_kind, final_build_flags, testonly):
         name = name,
         action_kind = action_kind,
         final_build_flags = final_build_flags,
+        tags = ["manual"],
         testonly = testonly,
+        visibility = ["//visibility:private"],
     )
     return name
 
 def _rustc_env_file_internal_impl(ctx):
-    build_flags_infos = ctx.attr.final_build_flags[BuildFlagsListInfo].infos
+    build_flags_infos = ctx.attr.final_build_flags[BuildFlagsListInfo].target_infos
     env_vars = []
     for info in build_flags_infos:
+        for entry in info.rustenv:
+            key, sep, _ = entry.partition("=")
+            if not sep or not key:
+                fail("Invalid rustenv item {!r} in {}: must follow NAME=value format.".format(entry, info.label))
         env_vars.extend(info.rustenv)
 
     output = ctx.actions.declare_file(ctx.label.name)
@@ -277,21 +326,49 @@ def _rustc_env_file(target_name, final_build_flags, testonly):
     _rustc_env_file_internal(
         name = name,
         final_build_flags = final_build_flags,
+        tags = ["manual"],
         testonly = testonly,
+        visibility = ["//visibility:private"],
     )
     return name
 
+_LINKING_RUST_TARGET_TYPES = set([
+    "rust_executable",
+    "rust_shared_library",
+])
+
+def _attach_fast_path_link_deps(result, name, target_type, testonly, default_build_flags, fast_path_link_dep = None):
+    if target_type not in _LINKING_RUST_TARGET_TYPES:
+        return
+    if fast_path_link_dep != None:
+        link_dep = fast_path_link_dep
+    else:
+        final_build_flags_name = name + ".final_build_flags"
+        _final_rust_build_flags(
+            name = final_build_flags_name,
+            default_build_flags = default_build_flags,
+            target_type = target_type,
+            tags = ["manual"],
+            testonly = testonly,
+            visibility = ["//visibility:private"],
+        )
+        link_dep = ":" + final_build_flags_name
+    link_deps = result.get("link_deps")
+    result["link_deps"] = (link_deps if link_deps != None else []) + [link_dep]
+
 def wrap_rust_macro_args_with_build_flags(
+        *,
         kwargs,
         name,
         rust_rule_name,
         build_flags,
         target_type,
-        default_build_flags = []):
+        default_build_flags = [],
+        fast_path_link_dep = None):
     """Wrap the keyword arguments of a given rust_xxx() wrapping macro.
 
     This is useful in macros that need to wrap regular rust_xxxx() rules
-    to add support for with_build_flags and without_build_flags.
+    to add support for `build_flags`.
 
     Example usage:
         ```
@@ -301,7 +378,7 @@ def wrap_rust_macro_args_with_build_flags(
                 name = name,
                 rust_rule_name = "rust_library",
                 build_flags = build_flags,
-                target_type = "common",
+                target_type = "rust_common",
             )
 
             rust_library(
@@ -316,9 +393,15 @@ def wrap_rust_macro_args_with_build_flags(
        rust_rule_name: (string) Name of wrapped rust_xxxx() rule.
        build_flags: (list[string]) List of build_flags() labels.
        target_type: (string) The type of target being wrapped, must
-           be one of "rust_common", "rust_executable" or "rust_shared_library".
+           be one of "rust_common", "rust_proc_macro", "rust_executable",
+           or "rust_shared_library".
        default_build_flags: (list[Label]) List of default build_flags() labels
            to apply to this target (e.g. for executables).
+       fast_path_link_dep: (Label or None) Optional pre-built
+           `final_rust_build_flags` target combining toolchain defaults with
+           `default_build_flags` so fast-path targets (`build_flags == []`)
+           can share one `link_deps` target without creating per-target
+           `.final_build_flags` helpers.
     Returns:
        A new keyword-argument with updated values.
     """
@@ -328,73 +411,97 @@ def wrap_rust_macro_args_with_build_flags(
             ", ".join(BUILD_FLAGS_RUST_TARGET_TYPES),
         ))
 
-    if not build_flags and not default_build_flags and (target_type == "rust_common" or rust_rule_name == "rust_proc_macro"):
-        # Note that this check will not work when the lists are empty
-        # `select("//conditions/default": [])` values, which happens
-        # when the attributes are defined without `configurable = False`
-        # in the respective rustc_xxxx() macro.
-        #
-        # There is no way to inspect the content of a select() value
-        # in a macro. This code path is only here due to
-        # https://fxbug.dev/516778625 and will be removed once it is fixed.
-        return kwargs
+    effective_target_type = "rust_proc_macro" if rust_rule_name == "rust_proc_macro" else target_type
+    if effective_target_type in ("rust_common", "rust_proc_macro"):
+        if default_build_flags:
+            fail(
+                "default_build_flags cannot be non-empty for {} (target {}).".format(
+                    effective_target_type,
+                    name,
+                ),
+            )
+        if fast_path_link_dep != None:
+            fail(
+                "fast_path_link_dep cannot be set for {} (target {}).".format(
+                    effective_target_type,
+                    name,
+                ),
+            )
 
-    testonly = kwargs.get("testonly", False)
+    result = dict(kwargs)
+    testonly = bool(result.get("testonly")) or (rust_rule_name == "rust_test")
+
+    if not build_flags:
+        _attach_fast_path_link_deps(
+            result,
+            name,
+            effective_target_type,
+            testonly,
+            default_build_flags,
+            fast_path_link_dep = fast_path_link_dep,
+        )
+        return result
 
     # Compute the final set of build flags for this target.
     final_build_flags_name = name + ".final_build_flags"
     _final_rust_build_flags(
         name = final_build_flags_name,
-        build_flags = default_build_flags + build_flags,
-        target_type = target_type,
+        default_build_flags = default_build_flags,
+        build_flags = build_flags,
+        target_type = effective_target_type,
+        tags = ["manual"],
+        testonly = testonly,
+        visibility = ["//visibility:private"],
+    )
+
+    # Generate response files for all action types that may be generated by rust targets.
+    # This response file will include rustflags, and its
+    # path will be added to the result's compile_data list to make it available
+    # to the rust compiler's sandbox.
+    rustc_flags_response_name = _rust_response_file(
+        target_name = name,
+        action_kind = ACTION_KIND_RUST_COMPILE,
+        final_build_flags = final_build_flags_name,
         testonly = testonly,
     )
 
-    result = dict(kwargs)
+    # This env file contains the rustenv environment variable definitions
+    # that need to be passed to the rustc action.
+    rustc_env_file_name = _rustc_env_file(
+        target_name = name,
+        final_build_flags = final_build_flags_name,
+        testonly = testonly,
+    )
 
-    if build_flags:
-        # Generate response files for all action types that may be generated by rust targets.
-        # This response file will include rustflags, and its
-        # path will be added to the result's compile_data list to make it available
-        # to the rust compiler's sandbox.
-        rustc_flags_response_name = _rust_response_file(
-            target_name = name,
-            action_kind = ACTION_KIND_RUST_COMPILE,
-            final_build_flags = final_build_flags_name,
-            testonly = testonly,
-        )
+    # Add the response files to the corresponding action attributes.
+    rustc_flags = kwargs.get("rustc_flags")
+    result["rustc_flags"] = ["@$(execpath {})".format(rustc_flags_response_name)] + (rustc_flags if rustc_flags != None else [])
+    rustc_env_files = kwargs.get("rustc_env_files")
+    result["rustc_env_files"] = (rustc_env_files if rustc_env_files != None else []) + [":" + rustc_env_file_name]
 
-        # This env file contains the rustenv environment variable definitions
-        # that need to be passed to the rustc action.
-        rustc_env_file_name = _rustc_env_file(
-            target_name = name,
-            final_build_flags = final_build_flags_name,
-            testonly = testonly,
-        )
-
-        # Add the response files to the corresponding action attributes.
-        result["rustc_flags"] = ["@$(execpath {})".format(rustc_flags_response_name)] + (kwargs.get("rustc_flags") or [])
-        result["rustc_env_files"] = (kwargs.get("rustc_env_files") or []) + [":" + rustc_env_file_name]
-
-        result["compile_data"] = (kwargs.get("compile_data") or []) + [
-            ":" + rustc_flags_response_name,
-        ]
+    compile_data = kwargs.get("compile_data")
+    result["compile_data"] = (compile_data if compile_data != None else []) + [
+        ":" + rustc_flags_response_name,
+    ]
 
     # Forward extra_linker_flags() dependencies (link_inputs, link_deps, and
     # executable_link_deps) provided via CcInfo on the .final_build_flags target
-    # to terminal Rust executable targets.
+    # to terminal Rust executable and shared library targets.
     #
-    # Note: Even though rustc_proc_macro() passes target_type = "rust_shared_library",
+    # Note: Even though rustc_proc_macro() sets effective_target_type = "rust_proc_macro",
     # @rules_rust's rust_proc_macro rule explicitly omits the `link_deps` attribute
     # from _COMMON_ATTRS and deprecates passing CcInfo targets in `deps`. In GN
     # (//build/rust/rustc_macro.gni), proc-macros are also always built in the
     # unvarianted host_toolchain without variant executable_deps/link_deps, so
     # rust_proc_macro targets must not receive .final_build_flags in link_deps.
     #
-    # Furthermore, to prevent link dependencies from leaking into downstream
-    # binaries that depend on rust_shared_library, link_deps is only attached
-    # to rust_executable targets.
-    if target_type == "rust_executable":
-        result["link_deps"] = (result.get("link_deps") or []) + [":" + final_build_flags_name]
+    # For rust_shared_library targets: @rules_rust's establish_cc_info() filters
+    # cdylib (rustc_cdylib) deps with include_final_link_requirements = False
+    # (dropping static archives, user_link_flags, and additional_inputs), and
+    # _rustc_dylib_link_boundary matches that filtering for rustc_dylib
+    # dependents.
+    if effective_target_type in ("rust_executable", "rust_shared_library"):
+        link_deps = result.get("link_deps")
+        result["link_deps"] = (link_deps if link_deps != None else []) + [":" + final_build_flags_name]
 
     return result
