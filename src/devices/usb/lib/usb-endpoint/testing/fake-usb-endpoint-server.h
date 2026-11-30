@@ -22,6 +22,8 @@
 #include <gtest/gtest.h>
 #endif
 
+#include "usb-endpoint/internal/vmo-validation.h"
+
 namespace fake_usb_endpoint {
 
 // FakeEndpoint generally should not be used unless accessed from FakeUsbFidlProvider, but may be
@@ -154,27 +156,35 @@ class FakeEndpoint : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint
     }
   }
 
-  // RegisterVmos: creates VMOs on demand.
+  // RegisterVmos: registers client-supplied VMOs or creates VMOs on demand.
   void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
     std::lock_guard<std::mutex> _(lock_);
+    const uint64_t max_vmo_size = usb::internal::MaxPinnableVmoSize(zx_system_get_page_size());
     std::vector<fuchsia_hardware_usb_endpoint::VmoHandle> ret;
-    for (const auto& vmo_id : request.vmo_ids()) {
-      if (vmos_.contains(vmo_id.id().value())) {
+    for (auto& vmo_id : request.vmo_ids()) {
+      const auto& opt_id = vmo_id.id();
+      if (!opt_id.has_value() || vmos_.contains(*opt_id)) {
         continue;
       }
-      zx::vmo vmo;
-      zx_status_t status = zx::vmo::create(*vmo_id.size(), 0, &vmo);
-      if (status != ZX_OK) {
+      const auto id = *opt_id;
+      auto validated = usb::internal::ValidateRegisterVmoInfo(vmo_id, max_vmo_size);
+      if (!validated.is_ok()) {
         continue;
+      }
+      zx::vmo vmo = std::move(validated.vmo);
+      if (!vmo.is_valid()) {
+        if (zx::vmo::create(validated.size, 0, &vmo) != ZX_OK) {
+          continue;
+        }
       }
       zx::vmo duplicate;
-      status = vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &duplicate);
+      zx_status_t status = vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &duplicate);
       if (status != ZX_OK) {
         continue;
       }
-      vmos_.emplace(*vmo_id.id(), std::move(vmo));
-      ret.emplace_back(std::move(
-          fuchsia_hardware_usb_endpoint::VmoHandle().id(vmo_id.id()).vmo(std::move(duplicate))));
+      vmos_.emplace(id, std::move(vmo));
+      ret.emplace_back(
+          std::move(fuchsia_hardware_usb_endpoint::VmoHandle().id(id).vmo(std::move(duplicate))));
     }
     completer.Reply(std::move(ret));
   }

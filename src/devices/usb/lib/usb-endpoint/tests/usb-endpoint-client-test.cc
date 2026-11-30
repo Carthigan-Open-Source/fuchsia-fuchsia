@@ -7,6 +7,10 @@
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/pager.h>
+#include <lib/zx/port.h>
+
+#include <limits>
 
 #include <zxtest/zxtest.h>
 
@@ -371,6 +375,171 @@ TEST_F(UsbEndpointClientTest, TxRequests) {
     client_->PutRequest(std::move(ret_req));
     server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(1);
   }
+}
+
+TEST_F(UsbEndpointClientTest, FakeEndpointRegisterClientProvidedVmo) {
+  const size_t page_size = zx_system_get_page_size();
+  zx::vmo shared_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &shared_vmo));
+
+  zx_info_handle_basic_t orig_info{};
+  ASSERT_OK(
+      shared_vmo.get_info(ZX_INFO_HANDLE_BASIC, &orig_info, sizeof(orig_info), nullptr, nullptr));
+
+  const uint8_t pattern[] = {0x99, 0x88, 0x77, 0x66, 0x55};
+  ASSERT_OK(shared_vmo.write(pattern, 0, sizeof(pattern)));
+
+  zx::vmo dup_for_ep;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_for_ep));
+  zx::vmo dup_duplicate_id;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_duplicate_id));
+  zx::vmo dup_invalid_both;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_invalid_both));
+  zx::vmo resizable_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, ZX_VMO_RESIZABLE, &resizable_vmo));
+  zx::pager pager;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  zx::port pager_port;
+  ASSERT_OK(zx::port::create(0, &pager_port));
+  zx::vmo pager_vmo;
+  ASSERT_OK(pager.create_vmo(0, pager_port, 0, page_size, &pager_vmo));
+  zx::vmo no_dup_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_DUPLICATE, &no_dup_vmo));
+  zx::vmo unbounded_vmo;
+  ASSERT_OK(zx::vmo::create(0, ZX_VMO_UNBOUNDED, &unbounded_vmo));
+  zx::vmo zero_vmo;
+  ASSERT_OK(zx::vmo::create(0, 0, &zero_vmo));
+  zx::vmo no_map_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_MAP, &no_map_vmo));
+  zx::vmo no_read_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_READ, &no_read_vmo));
+  zx::vmo no_write_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_WRITE, &no_write_vmo));
+  zx::vmo discardable_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, ZX_VMO_DISCARDABLE, &discardable_vmo));
+  zx::vmo uncached_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &uncached_vmo));
+  ASSERT_OK(uncached_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED));
+
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
+  // Valid client-supplied VMO (`size` omitted).
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(42).vmo(std::move(dup_for_ep))));
+  // Invalid: missing `id`.
+  vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().size(page_size)));
+  // Invalid: duplicate `id`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(42).vmo(std::move(dup_duplicate_id))));
+  // Invalid: `size == 0`.
+  vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(43).size(0)));
+  // Invalid: both `size` and `vmo` provided.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(44).size(page_size).vmo(
+          std::move(dup_invalid_both))));
+  // Invalid: neither `size` nor `vmo` provided.
+  vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(45)));
+  // Invalid: resizable VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(46).vmo(std::move(resizable_vmo))));
+  // Invalid: pager-backed VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(47).vmo(std::move(pager_vmo))));
+  // Invalid: missing `ZX_RIGHT_DUPLICATE`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(48).vmo(std::move(no_dup_vmo))));
+  // Invalid: oversized `ZX_VMO_UNBOUNDED` VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(49).vmo(std::move(unbounded_vmo))));
+  // Invalid: oversized `size`.
+  vmo_info.emplace_back(std::move(
+      fuchsia_hardware_usb_endpoint::VmoInfo().id(50).size(std::numeric_limits<uint64_t>::max())));
+  // Invalid: 0-byte client VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(51).vmo(std::move(zero_vmo))));
+  // Invalid: missing `ZX_RIGHT_MAP`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(52).vmo(std::move(no_map_vmo))));
+  // Invalid: missing `ZX_RIGHT_READ`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(53).vmo(std::move(no_read_vmo))));
+  // Invalid: missing `ZX_RIGHT_WRITE`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(54).vmo(std::move(no_write_vmo))));
+  // Invalid: discardable VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(55).vmo(std::move(discardable_vmo))));
+  // Invalid: non-cached VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(56).vmo(std::move(uncached_vmo))));
+
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(static_cast<uint32_t>(vmo_info.size()));
+
+  libsync::Completion reg_wait;
+  zx::vmo returned_vmo;
+  (*client_)
+      ->RegisterVmos({std::move(vmo_info)})
+      .Then([&](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+        EXPECT_TRUE(result.is_ok());
+        if (result.is_ok()) {
+          EXPECT_EQ(result->vmos().size(), 1u);
+          if (result->vmos().size() == 1u) {
+            EXPECT_EQ(result->vmos().at(0).id(), 42u);
+            EXPECT_TRUE(result->vmos().at(0).vmo().has_value());
+            if (result->vmos().at(0).vmo().has_value()) {
+              returned_vmo = std::move(*result->vmos().at(0).vmo());
+            }
+          }
+        }
+        reg_wait.Signal();
+      });
+  reg_wait.Wait();
+  ASSERT_TRUE(returned_vmo.is_valid());
+
+  zx_info_handle_basic_t ret_info{};
+  ASSERT_OK(
+      returned_vmo.get_info(ZX_INFO_HANDLE_BASIC, &ret_info, sizeof(ret_info), nullptr, nullptr));
+  EXPECT_EQ(ret_info.koid, orig_info.koid);
+
+  libsync::Completion read_completion;
+  libsync::Completion event_completion;
+  set_on_completion([&](const std::vector<fuchsia_hardware_usb_endpoint::Completion>&) {
+    event_completion.Signal();
+  });
+
+  server_->fake_endpoint(kEpAddr).set_on_queue_requests([&](FakeUsbEndpoint& ep) {
+    auto complete = fit::defer([&] { read_completion.Signal(); });
+    zx::result read_res = ep.ReadPendingRequestData();
+    EXPECT_OK(read_res.status_value());
+    if (read_res.is_ok()) {
+      EXPECT_EQ(read_res->size(), sizeof(pattern));
+      if (read_res->size() == sizeof(pattern)) {
+        EXPECT_BYTES_EQ(read_res->data(), pattern, sizeof(pattern));
+      }
+    }
+  });
+
+  usb::FidlRequest req(usb::EndpointType::BULK);
+  req.add_vmo_id(42, sizeof(pattern), 0);
+  std::vector<fuchsia_hardware_usb_request::Request> f_reqs;
+  f_reqs.push_back(req.take_request());
+  fit::result<fidl::OneWayError> queue_res = (*client_)->QueueRequests({std::move(f_reqs)});
+  ASSERT_TRUE(queue_res.is_ok(), "%s", queue_res.error_value().FormatDescription().c_str());
+
+  read_completion.Wait();
+  server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, 0);
+  event_completion.Wait();
+
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(1);
+  libsync::Completion unreg_wait;
+  (*client_)->UnregisterVmos({{42}}).Then(
+      [&](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::UnregisterVmos>& result) {
+        EXPECT_TRUE(result.is_ok());
+        if (result.is_ok()) {
+          EXPECT_TRUE(result->failed_vmo_ids().empty());
+        }
+        unreg_wait.Signal();
+      });
+  unreg_wait.Wait();
 }
 
 }  // namespace

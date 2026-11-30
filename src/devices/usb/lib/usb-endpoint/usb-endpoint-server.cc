@@ -16,6 +16,8 @@
 #include <utility>
 #include <variant>
 
+#include "usb-endpoint/internal/vmo-validation.h"
+
 namespace usb {
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
 namespace frequest = fuchsia_hardware_usb_request;
@@ -610,31 +612,66 @@ void EndpointServer::OnUnbound(fidl::UnbindInfo info,
 void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
                                   RegisterVmosCompleter::Sync& completer) {
   std::vector<fendpoint::VmoHandle> vmos;
+  static_assert(kMaxRegisteredVmoSize == usb::internal::kDefaultMaxRegisteredVmoSize);
+  const size_t max_addrs = usb::internal::MaxBtiPinAddrs(kPageSize);
+  const uint64_t max_pin_size = usb::internal::MaxPinnableVmoSize(kPageSize, kMaxRegisteredVmoSize);
   {
     std::lock_guard<std::mutex> lock(lock_);
-    for (const auto& info : request.vmo_ids()) {
-      if (!info.id().has_value() || !info.size().has_value()) {
-        zxlogf(ERROR, "VMO registration missing id or size");
+    for (auto& info : request.vmo_ids()) {
+      const auto& opt_id = info.id();
+      if (!opt_id.has_value()) {
+        zxlogf(ERROR, "VmoInfo missing required id");
         continue;
       }
-      auto id = *info.id();
-      auto size = *info.size();
-      if (size == 0 || size > kMaxRegisteredVmoSize) {
-        zxlogf(ERROR, "VMO ID %lu invalid size %lu", id, size);
-        continue;
-      }
+      auto id = *opt_id;
+
       if (registered_vmos_.size() >= kMaxRegisteredVmos) {
         zxlogf(ERROR, "VMO ID %lu exceeds maximum registered VMO count (%zu)", id,
                kMaxRegisteredVmos);
         continue;
       }
 
-      if (registered_vmos_.find(id) != registered_vmos_.end()) {
+      if (registered_vmos_.contains(id)) {
         zxlogf(ERROR, "VMO ID %lu already registered", id);
         continue;
       }
 
+      auto validated = usb::internal::ValidateRegisterVmoInfo(info, max_pin_size);
+      if (!validated.is_ok()) {
+        switch (validated.error) {
+          case usb::internal::VmoInfoError::kMissingOrBothSizeAndVmo:
+            zxlogf(ERROR, "VmoInfo ID %lu must specify exactly one of size or vmo", id);
+            break;
+          case usb::internal::VmoInfoError::kInvalidHandle:
+            zxlogf(ERROR, "Invalid VMO handle for VMO ID %lu", id);
+            break;
+          case usb::internal::VmoInfoError::kGetInfoFailed:
+            zxlogf(ERROR, "vmo.get_info(ZX_INFO_VMO) failed for VMO ID %lu: %s", id,
+                   zx_status_get_string(validated.get_info_status));
+            break;
+          case usb::internal::VmoInfoError::kInvalidSuppliedVmoProperties:
+            zxlogf(ERROR,
+                   "Invalid supplied VMO (size=%lu, flags=0x%x, cache_policy=%u, rights=0x%x) for "
+                   "VMO ID %lu",
+                   validated.vmo_info.size_bytes, validated.vmo_info.flags,
+                   validated.vmo_info.cache_policy, validated.vmo_info.handle_rights, id);
+            break;
+          case usb::internal::VmoInfoError::kInvalidSize:
+            zxlogf(ERROR, "Invalid VMO size %lu (max=%lu) for VMO ID %lu", validated.size,
+                   max_pin_size, id);
+            break;
+          case usb::internal::VmoInfoError::kNone:
+            break;
+        }
+        continue;
+      }
+
+      zx::vmo vmo = std::move(validated.vmo);
+      const bool client_supplied = vmo.is_valid();
+      const uint64_t size = validated.size;
+
       const size_t num_addrs = USB_ROUNDUP(size, kPageSize) / kPageSize;
+      ZX_DEBUG_ASSERT(num_addrs > 0 && num_addrs <= max_addrs);
       const uint64_t pinned_size = static_cast<uint64_t>(num_addrs) * kPageSize;
       const uint64_t current_pinned = GetTotalPinnedBytesLocked();
       if (pinned_size > kMaxTotalPinnedBytes ||
@@ -644,11 +681,13 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
         continue;
       }
 
-      zx::vmo vmo;
-      auto status = zx::vmo::create(size, 0, &vmo);
-      if (status != ZX_OK) {
-        zxlogf(ERROR, "Failed to pin registered VMO %d", status);
-        continue;
+      zx_status_t status = ZX_OK;
+      if (!client_supplied) {
+        status = zx::vmo::create(size, 0, &vmo);
+        if (status != ZX_OK) {
+          zxlogf(ERROR, "Failed to create registered VMO %d", status);
+          continue;
+        }
       }
 
       // Pin VMO. Abusing usb_request_physmap
@@ -664,6 +703,18 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
       if (status != ZX_OK) {
         zxlogf(ERROR, "Failed to pin registered VMO %d", status);
         continue;
+      }
+
+      if (client_supplied) {
+        uint32_t post_pin_cache_policy = 0;
+        status = usb::internal::VerifyPinnedVmoCached(vmo, &post_pin_cache_policy);
+        if (status != ZX_OK) {
+          zxlogf(ERROR, "Supplied VMO ID %lu cache policy changed before pin (cache_policy=%u): %s",
+                 id, post_pin_cache_policy, zx_status_get_string(status));
+          zx_pmt_unpin(req.pmt);
+          free(req.phys_list);
+          continue;
+        }
       }
 
       zx_vaddr_t virt_addr = 0;

@@ -12,6 +12,7 @@ package(
 cc_library(
     name = "usb-endpoint-server",
     srcs = [
+        "include/usb-endpoint/internal/vmo-validation.h",
         "usb-endpoint-server-sdk.cc",
     ],
     hdrs = [

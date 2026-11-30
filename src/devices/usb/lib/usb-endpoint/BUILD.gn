@@ -59,6 +59,16 @@ source_set("usb-endpoint-client-syslog") {
   ]
 }
 
+source_set("vmo-validation") {
+  visibility = [ ":*" ]
+  public = [ "include/usb-endpoint/internal/vmo-validation.h" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//zircon/system/ulib/zx",
+  ]
+  public_configs = [ ":includes" ]
+}
+
 source_set("usb-endpoint-server") {
   public = [ "include/usb-endpoint/usb-endpoint-server.h" ]
   sources = [ "usb-endpoint-server.cc" ]
@@ -68,7 +78,10 @@ source_set("usb-endpoint-server") {
     "//src/devices/usb/lib/usb",
     "//src/devices/usb/lib/usb:usb-fidl",
   ]
-  deps = [ "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp" ]
+  deps = [
+    ":vmo-validation",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+  ]
   public_configs = [ ":includes" ]
 }
 
@@ -79,7 +92,10 @@ source_set("usb-endpoint-server-sdk") {
     "//src/devices/lib/dma-buffer",
     "//src/devices/usb/lib/usb:usb-fidl-sdk",
   ]
-  deps = [ "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp" ]
+  deps = [
+    ":vmo-validation",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+  ]
   public_configs = [ ":includes" ]
 }
 
@@ -92,7 +108,10 @@ source_set("usb-endpoint-server-dfv2-compat-logging") {
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
   ]
-  deps = [ "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp" ]
+  deps = [
+    ":vmo-validation",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+  ]
   public_configs = [
     ":includes",
     ":enable-dfv2-compat-logging",
@@ -105,6 +124,7 @@ source_set("fake-server-sources") {
   public = [ "testing/fake-usb-endpoint-server.h" ]
   sources = [ "testing/fake-usb-endpoint-server.h" ]
   public_deps = [
+    ":vmo-validation",
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",

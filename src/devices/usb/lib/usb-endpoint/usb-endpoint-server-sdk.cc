@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <utility>
@@ -21,6 +22,7 @@
 #include <usb/sdk/request-fidl.h>
 
 #include "src/devices/usb/lib/usb-endpoint/include/usb-endpoint/sdk/usb-endpoint-server.h"
+#include "usb-endpoint/internal/vmo-validation.h"
 
 namespace usb {
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
@@ -554,62 +556,109 @@ void EndpointServer::OnUnbound(fidl::UnbindInfo info,
 void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
                                   RegisterVmosCompleter::Sync& completer) {
   std::vector<fendpoint::VmoHandle> vmos;
+  static_assert(kMaxRegisteredVmoSize == usb::internal::kDefaultMaxRegisteredVmoSize);
+  const size_t max_addrs = usb::internal::MaxBtiPinAddrs(kPageSize);
+  const uint64_t max_pin_size = usb::internal::MaxPinnableVmoSize(kPageSize, kMaxRegisteredVmoSize);
   {
     std::lock_guard<std::mutex> lock(lock_);
-    for (const auto& info : request.vmo_ids()) {
-      if (!info.id().has_value() || !info.size().has_value()) {
-        fdf::error("VMO registration missing id or size");
+    for (auto& info : request.vmo_ids()) {
+      const auto& opt_id = info.id();
+      if (!opt_id.has_value()) {
+        fdf::error("VmoInfo missing required id");
         continue;
       }
-      auto id = *info.id();
-      auto size = *info.size();
-      if (size == 0 || size > kMaxRegisteredVmoSize) {
-        fdf::error("VMO ID {} invalid size {}", id, size);
-        continue;
-      }
+      auto id = *opt_id;
+
       if (registered_vmos_.size() >= kMaxRegisteredVmos) {
         fdf::error("VMO ID {} exceeds maximum registered VMO count ({})", id, kMaxRegisteredVmos);
         continue;
       }
 
-      if (registered_vmos_.find(id) != registered_vmos_.end()) {
+      if (registered_vmos_.contains(id)) {
         fdf::error("VMO ID {} already registered", id);
         continue;
       }
 
-      const size_t num_addrs = USB_ROUNDUP(size, kPageSize) / kPageSize;
+      auto validated = usb::internal::ValidateRegisterVmoInfo(info, max_pin_size);
+      if (!validated.is_ok()) {
+        switch (validated.error) {
+          case usb::internal::VmoInfoError::kMissingOrBothSizeAndVmo:
+            fdf::error("VmoInfo ID {} must specify exactly one of size or vmo", id);
+            break;
+          case usb::internal::VmoInfoError::kInvalidHandle:
+            fdf::error("Invalid VMO handle for VMO ID {}", id);
+            break;
+          case usb::internal::VmoInfoError::kGetInfoFailed:
+            fdf::error("vmo.get_info(ZX_INFO_VMO) failed for VMO ID {}: {}", id,
+                       zx_status_get_string(validated.get_info_status));
+            break;
+          case usb::internal::VmoInfoError::kInvalidSuppliedVmoProperties:
+            fdf::error(
+                "Invalid supplied VMO (size={}, flags=0x{:x}, cache_policy={}, rights=0x{:x}) "
+                "for ID {}",
+                validated.vmo_info.size_bytes, validated.vmo_info.flags,
+                validated.vmo_info.cache_policy, validated.vmo_info.handle_rights, id);
+            break;
+          case usb::internal::VmoInfoError::kInvalidSize:
+            fdf::error("Invalid VMO size {} (max={}) for VMO ID {}", validated.size, max_pin_size,
+                       id);
+            break;
+          case usb::internal::VmoInfoError::kNone:
+            break;
+        }
+        continue;
+      }
+
+      zx::vmo vmo = std::move(validated.vmo);
+      const bool client_supplied = vmo.is_valid();
+      const uint64_t size = validated.size;
+
+      zx_handle_t pmt = ZX_HANDLE_INVALID;
+      const size_t pin_size = USB_ROUNDUP(size, kPageSize);
+      const size_t num_addrs = pin_size / kPageSize;
+      ZX_DEBUG_ASSERT(num_addrs > 0 && num_addrs <= max_addrs);
       const uint64_t pinned_size = static_cast<uint64_t>(num_addrs) * kPageSize;
       const uint64_t current_pinned = GetTotalPinnedBytesLocked();
       if (pinned_size > kMaxTotalPinnedBytes ||
           current_pinned > kMaxTotalPinnedBytes - pinned_size) {
-        fdf::error("VMO ID {} size {} exceeds total pinned bytes quota ({})", id, size,
+        fdf::error("VMO ID {} size {} (num_addrs={}) exceeds quota ({})", id, size, num_addrs,
                    kMaxTotalPinnedBytes);
         continue;
       }
 
-      zx::vmo vmo;
-      auto status = zx::vmo::create(size, 0, &vmo);
-      if (status != ZX_OK) {
-        fdf::error("Failed to pin registered VMO {}", zx_status_get_string(status));
-        continue;
+      if (!client_supplied) {
+        auto status = zx::vmo::create(size, 0, &vmo);
+        if (status != ZX_OK) {
+          fdf::error("Failed to create registered VMO: {}", zx_status_get_string(status));
+          continue;
+        }
       }
 
-      zx_handle_t pmt;
-      std::unique_ptr<zx_paddr_t[]> paddrs{new zx_paddr_t[num_addrs]};
-
-      uint64_t vmo_size;
-      vmo.get_size(&vmo_size);
-
-      status = zx_bti_pin(bti_.get(), ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo.get(), 0, vmo_size,
-                          paddrs.get(), num_addrs, &pmt);
-
+      std::unique_ptr<zx_paddr_t[]> paddrs{new (std::nothrow) zx_paddr_t[num_addrs]};
+      if (!paddrs) {
+        fdf::error("Failed to allocate {} paddrs for VMO ID {}", num_addrs, id);
+        continue;
+      }
+      zx_status_t status = zx_bti_pin(bti_.get(), ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo.get(),
+                                      0, pin_size, paddrs.get(), num_addrs, &pmt);
       if (status != ZX_OK) {
         fdf::error("zx_bti_pin(): {}", zx_status_get_string(status));
         continue;
       }
 
+      if (client_supplied) {
+        uint32_t post_pin_cache_policy = 0;
+        status = usb::internal::VerifyPinnedVmoCached(vmo, &post_pin_cache_policy);
+        if (status != ZX_OK) {
+          fdf::error("Supplied VMO ID {} cache policy changed before pin (cache_policy={}): {}", id,
+                     post_pin_cache_policy, zx_status_get_string(status));
+          zx_pmt_unpin(pmt);
+          continue;
+        }
+      }
+
       zx_vaddr_t virt_addr = 0;
-      const size_t map_size = USB_ROUNDUP(size, kPageSize);
+      const size_t map_size = pin_size;
       if (map_size > 0) {
         status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, map_size,
                                             &virt_addr);

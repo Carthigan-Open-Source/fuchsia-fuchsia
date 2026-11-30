@@ -10,9 +10,12 @@
 #include <lib/fake-bti/bti.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/zx/pager.h>
+#include <lib/zx/port.h>
 
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -2914,4 +2917,202 @@ TEST_F(UsbEndpointServerTest, DisconnectAndDestroyUnpinsDeferredVmosTest) {
   ep_.reset();
   VerifyRegisteredVmos(0);
 }
+
+TEST_F(UsbEndpointServerTest, RegisterClientProvidedVmoSharesPhysicalMemoryTest) {
+  const size_t page_size = zx_system_get_page_size();
+  zx::vmo shared_vmo;
+  ASSERT_OK(zx::vmo::create(page_size * 2, 0, &shared_vmo));
+
+  zx_info_handle_basic_t orig_info{};
+  ASSERT_OK(
+      shared_vmo.get_info(ZX_INFO_HANDLE_BASIC, &orig_info, sizeof(orig_info), nullptr, nullptr));
+
+  const uint8_t pattern[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+  ASSERT_OK(shared_vmo.write(pattern, 0, sizeof(pattern)));
+
+  zx::vmo dup_for_ep;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_for_ep));
+  zx::vmo dup_duplicate_id;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_duplicate_id));
+  zx::vmo dup_invalid_both;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_invalid_both));
+  zx::vmo resizable_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, ZX_VMO_RESIZABLE, &resizable_vmo));
+  zx::pager pager;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  zx::port pager_port;
+  ASSERT_OK(zx::port::create(0, &pager_port));
+  zx::vmo pager_vmo;
+  ASSERT_OK(pager.create_vmo(0, pager_port, 0, page_size, &pager_vmo));
+  zx::vmo no_dup_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_DUPLICATE, &no_dup_vmo));
+  zx::vmo unbounded_vmo;
+  ASSERT_OK(zx::vmo::create(0, ZX_VMO_UNBOUNDED, &unbounded_vmo));
+  zx::vmo zero_vmo;
+  ASSERT_OK(zx::vmo::create(0, 0, &zero_vmo));
+  zx::vmo no_map_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_MAP, &no_map_vmo));
+  zx::vmo no_read_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_READ, &no_read_vmo));
+  zx::vmo no_write_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_WRITE, &no_write_vmo));
+  zx::vmo discardable_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, ZX_VMO_DISCARDABLE, &discardable_vmo));
+  zx::vmo uncached_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &uncached_vmo));
+  ASSERT_OK(uncached_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED));
+
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
+  // Valid client-supplied VMO (`size` omitted).
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(42).vmo(std::move(dup_for_ep))));
+  // Invalid: missing `id`.
+  vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().size(page_size)));
+  // Invalid: duplicate `id`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(42).vmo(std::move(dup_duplicate_id))));
+  // Invalid: `size == 0`.
+  vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(43).size(0)));
+  // Invalid: both `size` and `vmo` provided.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(44).size(page_size).vmo(
+          std::move(dup_invalid_both))));
+  // Invalid: neither `size` nor `vmo` provided.
+  vmo_info.emplace_back(std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(45)));
+  // Invalid: resizable VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(46).vmo(std::move(resizable_vmo))));
+  // Invalid: pager-backed VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(47).vmo(std::move(pager_vmo))));
+  // Invalid: missing `ZX_RIGHT_DUPLICATE`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(48).vmo(std::move(no_dup_vmo))));
+  // Invalid: oversized `ZX_VMO_UNBOUNDED` VMO exceeds `zx_bti_pin` address limit.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(49).vmo(std::move(unbounded_vmo))));
+  // Invalid: oversized `size` exceeds `zx_bti_pin` address limit.
+  vmo_info.emplace_back(std::move(
+      fuchsia_hardware_usb_endpoint::VmoInfo().id(50).size(std::numeric_limits<uint64_t>::max())));
+  // Invalid: 0-byte client VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(51).vmo(std::move(zero_vmo))));
+  // Invalid: missing `ZX_RIGHT_MAP`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(52).vmo(std::move(no_map_vmo))));
+  // Invalid: missing `ZX_RIGHT_READ`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(53).vmo(std::move(no_read_vmo))));
+  // Invalid: missing `ZX_RIGHT_WRITE`.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(54).vmo(std::move(no_write_vmo))));
+  // Invalid: discardable VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(55).vmo(std::move(discardable_vmo))));
+  // Invalid: non-cached VMO.
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(56).vmo(std::move(uncached_vmo))));
+
+  sync_completion_t wait;
+  zx::vmo returned_vmo;
+  client_->RegisterVmos({std::move(vmo_info)})
+      .Then([&](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+        EXPECT_TRUE(result.is_ok());
+        if (result.is_ok()) {
+          EXPECT_EQ(result->vmos().size(), 1u);
+          if (result->vmos().size() == 1u) {
+            EXPECT_EQ(result->vmos().at(0).id(), 42u);
+            EXPECT_TRUE(result->vmos().at(0).vmo().has_value());
+            if (result->vmos().at(0).vmo().has_value()) {
+              returned_vmo = std::move(*result->vmos().at(0).vmo());
+            }
+          }
+        }
+        sync_completion_signal(&wait);
+      });
+  sync_completion_wait(&wait, zx::time::infinite().get());
+  ASSERT_TRUE(returned_vmo.is_valid());
+
+  zx_info_handle_basic_t ret_info{};
+  ASSERT_OK(
+      returned_vmo.get_info(ZX_INFO_HANDLE_BASIC, &ret_info, sizeof(ret_info), nullptr, nullptr));
+  EXPECT_EQ(ret_info.koid, orig_info.koid);
+
+  VerifyRegisteredVmos(1);
+
+  auto verify_read = [&](FakeEndpoint* endpoint, const uint8_t* expected, size_t len) {
+    usb::FidlRequest req;
+    req.add_vmo_id(42, len, 0);
+    usb::RequestVariant req_var(std::move(req));
+    auto iters = endpoint->get_iter(req_var, page_size);
+    ASSERT_OK(iters);
+    ASSERT_EQ(iters->size(), 1u);
+    EXPECT_EQ((*iters->at(0).begin()).second, len);
+
+    auto& fidl_req = std::get<usb::FidlRequest>(req_var);
+    std::vector<uint8_t> read_back(len, 0);
+    auto copy_res =
+        fidl_req.CachedCopyFrom(0, read_back.data(), read_back.size(),
+                                [endpoint](const fuchsia_hardware_usb_request::Buffer& buffer) {
+                                  return endpoint->GetMapped(buffer);
+                                });
+    ASSERT_OK(copy_res);
+    EXPECT_BYTES_EQ(read_back.data(), expected, len);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep_.get(), pattern, sizeof(pattern)));
+
+  // Register the same shared_vmo under the same VmoId (42) on a second endpoint sharing the BTI.
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto ep2 = std::make_unique<FakeEndpoint>(fake_bti_, 3, std::move(endpoints2.server));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
+
+  zx::vmo dup_for_ep2;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_for_ep2));
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info2;
+  vmo_info2.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(42).vmo(std::move(dup_for_ep2))));
+  auto reg2 = client2->RegisterVmos({std::move(vmo_info2)});
+  ASSERT_TRUE(reg2.is_ok(), "%s", reg2.error_value().FormatDescription().c_str());
+  ASSERT_EQ(reg2->vmos().size(), 1u);
+  EXPECT_EQ(reg2->vmos().at(0).id(), 42u);
+  const auto& opt_vmo2 = reg2->vmos().at(0).vmo();
+  ASSERT_TRUE(opt_vmo2.has_value());
+  zx_info_handle_basic_t ret2_info{};
+  ASSERT_OK(
+      opt_vmo2->get_info(ZX_INFO_HANDLE_BASIC, &ret2_info, sizeof(ret2_info), nullptr, nullptr));
+  EXPECT_EQ(ret2_info.koid, orig_info.koid);
+  VerifyRegisteredVmos(2);
+
+  // Writes to shared_vmo after registration must be visible to both endpoints.
+  const uint8_t updated_pattern[] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+  ASSERT_OK(shared_vmo.write(updated_pattern, 0, sizeof(updated_pattern)));
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep_.get(), updated_pattern, sizeof(updated_pattern)));
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep2.get(), updated_pattern, sizeof(updated_pattern)));
+
+  // Unregistering VmoId 42 on ep_ must unpin only ep_'s PMT while keeping ep2 pinned and usable.
+  sync_completion_reset(&wait);
+  client_->UnregisterVmos({{42}}).Then(
+      [&](const fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::UnregisterVmos>& result) {
+        EXPECT_TRUE(result.is_ok());
+        if (result.is_ok()) {
+          EXPECT_TRUE(result->failed_vmo_ids().empty());
+          EXPECT_TRUE(result->errors().empty());
+        }
+        sync_completion_signal(&wait);
+      });
+  sync_completion_wait(&wait, zx::time::infinite().get());
+  VerifyRegisteredVmos(1);
+
+  const uint8_t post_unreg_pattern[] = {0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54};
+  ASSERT_OK(shared_vmo.write(post_unreg_pattern, 0, sizeof(post_unreg_pattern)));
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep2.get(), post_unreg_pattern, sizeof(post_unreg_pattern)));
+
+  auto unreg2 = client2->UnregisterVmos({{42}});
+  ASSERT_TRUE(unreg2.is_ok(), "%s", unreg2.error_value().FormatDescription().c_str());
+  EXPECT_TRUE(unreg2->failed_vmo_ids().empty());
+  EXPECT_TRUE(unreg2->errors().empty());
+  VerifyRegisteredVmos(0);
+}
+
 }  // namespace

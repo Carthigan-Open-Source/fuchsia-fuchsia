@@ -9,8 +9,11 @@
 #include <lib/fake-bti/bti.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
+#include <lib/zx/pager.h>
+#include <lib/zx/port.h>
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -334,6 +337,214 @@ TEST_F(UsbEndpointServerSdkTest, UnregisterVmosDefersWhilePendingRequestsAndEnfo
 
   ASSERT_NO_FATAL_FAILURE(RegisterOneVmo(client, 2, page_size));
   EXPECT_EQ(ep->GetTotalPinnedBytes(), page_size);
+}
+
+TEST_F(UsbEndpointServerSdkTest, RegisterClientProvidedVmoSharesPhysicalMemoryTest) {
+  const size_t page_size = zx_system_get_page_size();
+  auto endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto ep = std::make_unique<FakeSdkEndpoint>(fake_bti_, 2, server_loop_.dispatcher(),
+                                              std::move(endpoints.server));
+  auto shutdown_loop = fit::defer([&] { server_loop_.Shutdown(); });
+  fidl::SyncClient<fendpoint::Endpoint> client(std::move(endpoints.client));
+
+  zx::vmo shared_vmo;
+  ASSERT_OK(zx::vmo::create(page_size * 2, 0, &shared_vmo));
+
+  zx_info_handle_basic_t orig_info{};
+  ASSERT_OK(
+      shared_vmo.get_info(ZX_INFO_HANDLE_BASIC, &orig_info, sizeof(orig_info), nullptr, nullptr));
+
+  const uint8_t pattern[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+  ASSERT_OK(shared_vmo.write(pattern, 0, sizeof(pattern)));
+
+  zx::vmo dup_for_ep;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_for_ep));
+  zx::vmo dup_duplicate_id;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_duplicate_id));
+  zx::vmo dup_invalid_both;
+  ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_invalid_both));
+  zx::vmo resizable_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, ZX_VMO_RESIZABLE, &resizable_vmo));
+  zx::pager pager;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  zx::port pager_port;
+  ASSERT_OK(zx::port::create(0, &pager_port));
+  zx::vmo pager_vmo;
+  ASSERT_OK(pager.create_vmo(0, pager_port, 0, page_size, &pager_vmo));
+  zx::vmo no_dup_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_DUPLICATE, &no_dup_vmo));
+  zx::vmo unbounded_vmo;
+  ASSERT_OK(zx::vmo::create(0, ZX_VMO_UNBOUNDED, &unbounded_vmo));
+  zx::vmo zero_vmo;
+  ASSERT_OK(zx::vmo::create(0, 0, &zero_vmo));
+  zx::vmo no_map_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_MAP, &no_map_vmo));
+  zx::vmo no_read_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_READ, &no_read_vmo));
+  zx::vmo no_write_vmo;
+  ASSERT_OK(shared_vmo.duplicate(orig_info.rights & ~ZX_RIGHT_WRITE, &no_write_vmo));
+  zx::vmo discardable_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, ZX_VMO_DISCARDABLE, &discardable_vmo));
+  zx::vmo uncached_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &uncached_vmo));
+  ASSERT_OK(uncached_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED));
+
+  std::vector<fendpoint::VmoInfo> vmo_info;
+  // Valid client-supplied VMO (`size` omitted).
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(42).vmo(std::move(dup_for_ep))));
+  // Invalid: missing `id`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().size(page_size)));
+  // Invalid: duplicate `id`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(42).vmo(std::move(dup_duplicate_id))));
+  // Invalid: `size == 0`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(43).size(0)));
+  // Invalid: both `size` and `vmo` provided.
+  vmo_info.emplace_back(
+      std::move(fendpoint::VmoInfo().id(44).size(page_size).vmo(std::move(dup_invalid_both))));
+  // Invalid: neither `size` nor `vmo` provided.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(45)));
+  // Invalid: resizable VMO.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(46).vmo(std::move(resizable_vmo))));
+  // Invalid: pager-backed VMO.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(47).vmo(std::move(pager_vmo))));
+  // Invalid: missing `ZX_RIGHT_DUPLICATE`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(48).vmo(std::move(no_dup_vmo))));
+  // Invalid: oversized `ZX_VMO_UNBOUNDED` VMO exceeds quota / address limit.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(49).vmo(std::move(unbounded_vmo))));
+  // Invalid: oversized `size` exceeds quota / address limit.
+  vmo_info.emplace_back(
+      std::move(fendpoint::VmoInfo().id(50).size(std::numeric_limits<uint64_t>::max())));
+  // Invalid: 0-byte client VMO.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(51).vmo(std::move(zero_vmo))));
+  // Invalid: missing `ZX_RIGHT_MAP`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(52).vmo(std::move(no_map_vmo))));
+  // Invalid: missing `ZX_RIGHT_READ`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(53).vmo(std::move(no_read_vmo))));
+  // Invalid: missing `ZX_RIGHT_WRITE`.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(54).vmo(std::move(no_write_vmo))));
+  // Invalid: discardable VMO.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(55).vmo(std::move(discardable_vmo))));
+  // Invalid: non-cached VMO.
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(56).vmo(std::move(uncached_vmo))));
+
+  auto res = client->RegisterVmos({std::move(vmo_info)});
+  ASSERT_TRUE(res.is_ok(), "%s", res.error_value().FormatDescription().c_str());
+  ASSERT_EQ(res->vmos().size(), 1u);
+  EXPECT_EQ(res->vmos().at(0).id(), 42u);
+  auto& opt_vmo = res->vmos().at(0).vmo();
+  ASSERT_TRUE(opt_vmo.has_value());
+  zx::vmo returned_vmo = std::move(*opt_vmo);
+  ASSERT_TRUE(returned_vmo.is_valid());
+
+  zx_info_handle_basic_t ret_info{};
+  ASSERT_OK(
+      returned_vmo.get_info(ZX_INFO_HANDLE_BASIC, &ret_info, sizeof(ret_info), nullptr, nullptr));
+  EXPECT_EQ(ret_info.koid, orig_info.koid);
+
+  EXPECT_EQ(GetPinnedVmoCount(), 1u);
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), page_size * 2);
+
+  usb::FidlRequest req;
+  req.add_vmo_id(42, sizeof(pattern), 0);
+  usb::RequestVariant req_var(std::move(req));
+  auto iters = ep->get_iter(req_var, page_size);
+  ASSERT_OK(iters);
+  ASSERT_EQ(iters->size(), 1u);
+  EXPECT_EQ((*iters->at(0).begin()).second, sizeof(pattern));
+
+  auto& fidl_req = std::get<usb::FidlRequest>(req_var);
+  uint8_t read_back[sizeof(pattern)] = {};
+  auto copy_res = fidl_req.CachedCopyFrom(
+      0, read_back, sizeof(read_back),
+      [&](const frequest::Buffer& buffer) { return ep->GetMapped(buffer); });
+  ASSERT_OK(copy_res);
+  EXPECT_BYTES_EQ(read_back, pattern, sizeof(pattern));
+}
+
+TEST_F(UsbEndpointServerSdkTest, RegisterClientProvidedVmoSharedAcrossEndpointsTest) {
+  const size_t page_size = zx_system_get_page_size();
+  auto endpoints1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto ep1 = std::make_unique<FakeSdkEndpoint>(fake_bti_, 2, server_loop_.dispatcher(),
+                                               std::move(endpoints1.server));
+  auto endpoints2 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto ep2 = std::make_unique<FakeSdkEndpoint>(fake_bti_, 3, server_loop_.dispatcher(),
+                                               std::move(endpoints2.server));
+  auto shutdown_loop = fit::defer([&] { server_loop_.Shutdown(); });
+  fidl::SyncClient<fendpoint::Endpoint> client1(std::move(endpoints1.client));
+  fidl::SyncClient<fendpoint::Endpoint> client2(std::move(endpoints2.client));
+
+  zx::vmo shared_vmo;
+  ASSERT_OK(zx::vmo::create(page_size * 2, 0, &shared_vmo));
+  zx_info_handle_basic_t orig_info{};
+  ASSERT_OK(
+      shared_vmo.get_info(ZX_INFO_HANDLE_BASIC, &orig_info, sizeof(orig_info), nullptr, nullptr));
+
+  auto register_shared = [&](fidl::SyncClient<fendpoint::Endpoint>& client) {
+    zx::vmo dup;
+    ASSERT_OK(shared_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
+    std::vector<fendpoint::VmoInfo> vmo_info;
+    vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(42).vmo(std::move(dup))));
+    auto res = client->RegisterVmos({std::move(vmo_info)});
+    ASSERT_TRUE(res.is_ok(), "%s", res.error_value().FormatDescription().c_str());
+    ASSERT_EQ(res->vmos().size(), 1u);
+    EXPECT_EQ(res->vmos().at(0).id(), 42u);
+    const auto& opt_vmo = res->vmos().at(0).vmo();
+    ASSERT_TRUE(opt_vmo.has_value());
+    zx_info_handle_basic_t ret_info{};
+    ASSERT_OK(
+        opt_vmo->get_info(ZX_INFO_HANDLE_BASIC, &ret_info, sizeof(ret_info), nullptr, nullptr));
+    EXPECT_EQ(ret_info.koid, orig_info.koid);
+  };
+
+  auto verify_read = [&](FakeSdkEndpoint* endpoint, const uint8_t* expected, size_t len) {
+    usb::FidlRequest req;
+    req.add_vmo_id(42, len, 0);
+    usb::RequestVariant req_var(std::move(req));
+    auto iters = endpoint->get_iter(req_var, page_size);
+    ASSERT_OK(iters);
+    ASSERT_EQ(iters->size(), 1u);
+    EXPECT_EQ((*iters->at(0).begin()).second, len);
+
+    auto& fidl_req = std::get<usb::FidlRequest>(req_var);
+    std::vector<uint8_t> read_back(len, 0);
+    auto copy_res = fidl_req.CachedCopyFrom(
+        0, read_back.data(), read_back.size(),
+        [endpoint](const frequest::Buffer& buffer) { return endpoint->GetMapped(buffer); });
+    ASSERT_OK(copy_res);
+    EXPECT_BYTES_EQ(read_back.data(), expected, len);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(register_shared(client1));
+  ASSERT_NO_FATAL_FAILURE(register_shared(client2));
+  EXPECT_EQ(GetPinnedVmoCount(), 2u);
+  EXPECT_EQ(ep1->GetTotalPinnedBytes(), page_size * 2);
+  EXPECT_EQ(ep2->GetTotalPinnedBytes(), page_size * 2);
+
+  // Writes to shared_vmo after registration must be visible to both endpoints.
+  const uint8_t updated_pattern[] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+  ASSERT_OK(shared_vmo.write(updated_pattern, 0, sizeof(updated_pattern)));
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep1.get(), updated_pattern, sizeof(updated_pattern)));
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep2.get(), updated_pattern, sizeof(updated_pattern)));
+
+  // Unregistering VmoId 42 on ep1 must unpin only ep1's PMT while keeping ep2 pinned and usable.
+  auto unreg1 = client1->UnregisterVmos({{42}});
+  ASSERT_TRUE(unreg1.is_ok(), "%s", unreg1.error_value().FormatDescription().c_str());
+  EXPECT_TRUE(unreg1->failed_vmo_ids().empty());
+  EXPECT_TRUE(unreg1->errors().empty());
+  EXPECT_EQ(GetPinnedVmoCount(), 1u);
+  EXPECT_EQ(ep1->GetTotalPinnedBytes(), 0u);
+  EXPECT_EQ(ep2->GetTotalPinnedBytes(), page_size * 2);
+
+  const uint8_t post_unreg_pattern[] = {0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54};
+  ASSERT_OK(shared_vmo.write(post_unreg_pattern, 0, sizeof(post_unreg_pattern)));
+  ASSERT_NO_FATAL_FAILURE(verify_read(ep2.get(), post_unreg_pattern, sizeof(post_unreg_pattern)));
+
+  auto unreg2 = client2->UnregisterVmos({{42}});
+  ASSERT_TRUE(unreg2.is_ok(), "%s", unreg2.error_value().FormatDescription().c_str());
+  EXPECT_TRUE(unreg2->failed_vmo_ids().empty());
+  EXPECT_TRUE(unreg2->errors().empty());
+  EXPECT_EQ(GetPinnedVmoCount(), 0u);
+  EXPECT_EQ(ep2->GetTotalPinnedBytes(), 0u);
 }
 
 }  // namespace
