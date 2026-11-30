@@ -1305,12 +1305,24 @@ impl VfsDirectory for FxDirectory {
             self.watchers.lock().add(scope.clone(), self.clone(), mask, watcher).clone();
         if mask.contains(fio::WatchMask::EXISTING) && !self.is_deleted() {
             scope.spawn(async move {
-                let layer_set = self.store().tree().layer_set();
+                let store = self.store();
+                let fs = store.filesystem();
+                let _read_guard = fs
+                    .lock_manager()
+                    .read_lock(lock_keys![LockKey::object(
+                        store.store_object_id(),
+                        self.object_id()
+                    )])
+                    .await;
+                if self.is_deleted() {
+                    return;
+                }
+                let layer_set = store.tree().layer_set();
                 let mut merger = layer_set.merger();
-                let mut iter = match self.directory.iter_from(&mut merger, "").await {
+                let mut iter = match self.directory.iter(&mut merger).await {
                     Ok(iter) => iter,
                     Err(e) => {
-                        error!(error:? = e; "Failed to iterate directory for watch",);
+                        error!(error:? = e; "Failed to iterate directory for watch");
                         // TODO(https://fxbug.dev/42178164): This really should close the watcher connection
                         // with an epitaph so that the watcher knows.
                         return;
@@ -1318,11 +1330,15 @@ impl VfsDirectory for FxDirectory {
                 };
                 // TODO(https://fxbug.dev/42178165): It is possible that we'll duplicate entries that are added
                 // as we iterate over directories.  I suspect fixing this might be non-trivial.
-                controller.send_event(&mut SingleNameEventProducer::existing("."));
+                if !controller.send_event(&mut SingleNameEventProducer::existing(".")) {
+                    return;
+                }
                 while let Some((name, _, _)) = iter.get() {
-                    controller.send_event(&mut SingleNameEventProducer::existing(name));
+                    if !controller.send_event(&mut SingleNameEventProducer::existing(name)) {
+                        return;
+                    }
                     if let Err(e) = iter.advance().await {
-                        error!(error:? = e; "Failed to iterate directory for watch",);
+                        error!(error:? = e; "Failed to iterate directory for watch");
                         return;
                     }
                 }
@@ -1374,6 +1390,7 @@ mod tests {
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
+    use test_case::test_case;
     use vfs::ObjectRequest;
     use vfs::node::Node;
     use vfs::path::Path;
@@ -6800,5 +6817,186 @@ mod tests {
         assert_eq!(file::read(&file).await.expect("read failed"), b"new");
         close_file_checked(file).await;
         reopened.close().await;
+    }
+
+    #[test_case(false; "standard")]
+    #[test_case(true; "casefold")]
+    #[fuchsia::test]
+    async fn test_watch_encrypted_directory(casefold: bool) {
+        let dir_name = if casefold { "enc_casefold" } else { "enc" };
+        let device = {
+            let fixture = TestFixture::new().await;
+            let crypt: Arc<CryptBase> = fixture.crypt().unwrap();
+            crypt
+                .add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into())
+                .expect("Failed to add wrapping key");
+            let root = fixture.root();
+
+            let dir = open_dir_checked(
+                root,
+                dir_name,
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_DIRECTORY,
+                Default::default(),
+            )
+            .await;
+            if casefold {
+                enable_casefold(&dir).await;
+            }
+            dir.update_attributes(&fio::MutableNodeAttributes {
+                encryption_policy: Some(fio::FscryptPolicy {
+                    key_identifier: WRAPPING_KEY_ID,
+                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::ok)
+            .expect("update_attributes failed");
+
+            for file_name in ["foo", "bar"] {
+                let file = open_file_checked(
+                    &dir,
+                    file_name,
+                    fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::PROTOCOL_FILE,
+                    &Default::default(),
+                )
+                .await;
+                close_file_checked(file).await;
+            }
+
+            // Watch with EXISTING on an unlocked encrypted directory must report decrypted
+            // entry names followed by IDLE.
+            let mut watcher = Watcher::new(&dir).await.expect("Watcher::new failed");
+            assert_watch_event(&mut watcher, WatchEvent::EXISTING, ".").await;
+            let mut existing = std::collections::HashSet::from([
+                std::path::PathBuf::from("foo"),
+                std::path::PathBuf::from("bar"),
+            ]);
+            while !existing.is_empty() {
+                let msg = watcher.next().await.unwrap().unwrap();
+                assert_eq!(msg.event, WatchEvent::EXISTING);
+                let filename = msg.filename;
+                assert!(existing.remove(&filename), "Unexpected existing file: {filename:?}");
+            }
+            assert_watch_event(&mut watcher, WatchEvent::IDLE, "").await;
+
+            // Subsequent mutations emit ADD_FILE / REMOVE_FILE events.
+            let file = open_file_checked(
+                &dir,
+                "baz",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            close_file_checked(file).await;
+            assert_watch_event(&mut watcher, WatchEvent::ADD_FILE, "baz").await;
+
+            dir.unlink("foo", &fio::UnlinkOptions::default())
+                .await
+                .expect("FIDL call failed")
+                .map_err(zx::ok)
+                .expect("unlink failed");
+            assert_watch_event(&mut watcher, WatchEvent::REMOVE_FILE, "foo").await;
+
+            drop(watcher);
+            close_dir_checked(dir).await;
+            fixture.close().await
+        };
+
+        // Reopen without adding the wrapping key so the encrypted directory is locked, and
+        // verify Watch(EXISTING) yields the same proxy filenames as readdir followed by IDLE.
+        let fixture = TestFixture::new_with_device(device).await;
+        let root = fixture.root();
+        let dir = open_dir_checked(
+            root,
+            dir_name,
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+
+        let expected: std::collections::HashSet<std::path::PathBuf> =
+            fuchsia_fs::directory::readdir(&dir)
+                .await
+                .expect("readdir failed")
+                .into_iter()
+                .map(|entry| std::path::PathBuf::from(entry.name))
+                .collect();
+        assert_eq!(expected.len(), 2);
+
+        let mut watcher = Watcher::new(&dir).await.expect("Watcher::new failed");
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, ".").await;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..expected.len() {
+            let msg = watcher.next().await.unwrap().unwrap();
+            assert_eq!(msg.event, WatchEvent::EXISTING);
+            assert!(seen.insert(msg.filename));
+        }
+        assert_eq!(seen, expected);
+        assert_watch_event(&mut watcher, WatchEvent::IDLE, "").await;
+
+        drop(watcher);
+        close_dir_checked(dir).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_watch_disconnect_while_blocked_on_lock() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let file = open_file_checked(
+            root,
+            "foo",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        close_file_checked(file).await;
+
+        let store = fixture.volume().volume().store();
+        let write_guard = fixture
+            .fs()
+            .lock_manager()
+            .write_lock(lock_keys![LockKey::object(
+                store.store_object_id(),
+                store.root_directory_object_id()
+            )])
+            .await;
+
+        let root_dir = fixture.volume().root_dir();
+        let (client_end, server_end) = fidl::endpoints::create_endpoints();
+        let status = root
+            .watch(fio::WatchMask::EXISTING | fio::WatchMask::IDLE, 0, server_end)
+            .await
+            .expect("FIDL call failed");
+        zx::Status::ok(status).expect("watch failed");
+        assert!(!root_dir.watchers.lock().is_empty());
+
+        // Close the watcher handle while the EXISTING task is suspended on `read_lock`, then
+        // suspend on a port-backed FIDL round-trip that does not acquire the directory lock so the
+        // executor drains PEER_CLOSED and the watcher controller task unregisters and drops its
+        // receiver before we release `write_guard`.
+        drop(client_end);
+        let _ = root.query().await.expect("FIDL call failed");
+        assert!(root_dir.watchers.lock().is_empty());
+        drop(root_dir);
+
+        // Release the directory lock so the EXISTING task resumes; it must exit gracefully
+        // without hitting a debug panic when sending to the disconnected controller.
+        drop(write_guard);
+        fixture.close().await;
     }
 }

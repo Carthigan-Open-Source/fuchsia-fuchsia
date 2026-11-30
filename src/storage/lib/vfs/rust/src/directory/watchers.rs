@@ -84,6 +84,11 @@ impl Watchers {
         }
     }
 
+    /// Returns `true` if no watchers are currently connected.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Disconnects a watcher with the specified key.  A directory will use this method during the
     /// `unregister_watcher` call.
     pub fn remove(&mut self, key: usize) {
@@ -229,5 +234,65 @@ mod tests {
         let _ = executor.run_until_stalled(&mut std::future::pending::<()>());
         assert!(directory.0.lock().remove_called);
         assert_eq!(directory.0.lock().watchers.0.len(), 0);
+    }
+
+    #[fuchsia::test]
+    fn test_send_event_on_disconnected_controller() {
+        struct CountingProducer {
+            remaining: usize,
+            buffers_produced: usize,
+        }
+
+        impl EventProducer for CountingProducer {
+            fn mask(&self) -> fio::WatchMask {
+                fio::WatchMask::EXISTING
+            }
+
+            fn event(&self) -> fio::WatchEvent {
+                fio::WatchEvent::Existing
+            }
+
+            fn prepare_for_next_buffer(&mut self) -> bool {
+                self.remaining > 0
+            }
+
+            fn buffer(&mut self) -> Vec<u8> {
+                self.remaining -= 1;
+                self.buffers_produced += 1;
+                vec![fio::WatchEvent::Existing.into_primitive(), 1, b'a']
+            }
+        }
+
+        let mut executor = fasync::TestExecutor::new();
+        let directory = FakeDirectory::new();
+        #[cfg(feature = "fdomain")]
+        let client_domain = fdomain_local::local_client_empty();
+
+        #[cfg(feature = "fdomain")]
+        let (client, server) = client_domain.create_endpoints::<fio::DirectoryWatcherMarker>();
+        #[cfg(not(feature = "fdomain"))]
+        let (client, server) = flex_client::fidl::create_endpoints::<fio::DirectoryWatcherMarker>();
+
+        #[cfg(feature = "fdomain")]
+        let scope = ExecutionScope::new(client_domain.clone());
+        #[cfg(not(feature = "fdomain"))]
+        let scope = ExecutionScope::new();
+
+        let controller = directory
+            .0
+            .lock()
+            .watchers
+            .add(scope, directory.clone(), fio::WatchMask::EXISTING, server.into())
+            .clone();
+        assert!(!directory.0.lock().watchers.is_empty());
+
+        std::mem::drop(client);
+        let _ = executor.run_until_stalled(&mut std::future::pending::<()>());
+        assert!(directory.0.lock().remove_called);
+        assert!(directory.0.lock().watchers.is_empty());
+
+        let mut producer = CountingProducer { remaining: 3, buffers_produced: 0 };
+        assert!(!controller.send_event(&mut producer));
+        assert_eq!(producer.buffers_produced, 1);
     }
 }

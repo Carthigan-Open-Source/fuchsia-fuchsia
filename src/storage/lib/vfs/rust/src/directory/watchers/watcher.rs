@@ -98,8 +98,10 @@ impl Controller {
     /// Uses a `producer` to generate one or more buffers and send them all to the connected
     /// watcher.  `producer.mask()` is used to determine the type of the event - in case the
     /// watcher mask does not specify that it needs to receive this event, then the producer is not
-    /// used and `false` is returned.  If the producers mask and the watcher mask overlap, then
-    /// `true` is returned (even if the producer did not generate a single buffer).
+    /// used and `false` is returned.  If the watcher has disconnected (which can happen when a
+    /// cloned `Controller` sends events asynchronously, e.g. while enumerating existing entries),
+    /// sending stops immediately and `false` is returned.  Otherwise, `true` is returned (even if
+    /// the producer did not generate a single buffer).
     pub fn send_event(&self, producer: &mut dyn EventProducer) -> bool {
         if !self.mask.intersects(producer.mask()) {
             return false;
@@ -107,17 +109,12 @@ impl Controller {
 
         while producer.prepare_for_next_buffer() {
             let buffer = producer.buffer();
-            if self.messages.unbounded_send(buffer).is_ok() {
-                continue;
+            if self.messages.unbounded_send(buffer).is_err() {
+                return false;
             }
-
-            // An error to send indicates the execution task has been disconnected.  Controller
-            // should always be removed from the watchers list before it is destroyed.  So this is
-            // some logical bug.
-            debug_assert!(false, "Watcher controller failed to send a command to the watcher.");
         }
 
-        return true;
+        true
     }
 }
 
