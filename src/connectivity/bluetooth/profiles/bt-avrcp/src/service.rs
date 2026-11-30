@@ -826,6 +826,7 @@ mod tests {
                             }
                             NotificationEventId::EventVolumeChanged => {
                                 let intirm_response = VolumeChangedNotificationResponse::new(0x22)
+                                    .expect("valid volume")
                                     .encode_packet()
                                     .expect("unable to encode volume response packet");
                                 let _ = avc_command

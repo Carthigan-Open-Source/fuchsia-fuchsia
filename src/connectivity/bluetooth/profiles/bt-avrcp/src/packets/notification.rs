@@ -198,15 +198,22 @@ impl Encodable for RegisterNotificationCommand {
     }
 }
 
+/// Maximum valid Absolute Volume value (0x00 = 0%, 0x7F = 100%; bit 7 is RFA).
+/// See AVRCP 1.6.2 Section 6.13.1, Section 6.13.3.1, and Section 1.3.2.1.
+const MAX_ABSOLUTE_VOLUME: u8 = 0x7F;
+
 #[derive(Debug)]
-/// AVRCP 1.6.1 section 6.7.2 RegisterNotification
+/// AVRCP 1.6.2 Section 6.7.2 RegisterNotification and Section 6.13.3 Notify Volume Change.
 pub struct VolumeChangedNotificationResponse {
     volume: u8,
 }
 
 impl VolumeChangedNotificationResponse {
-    pub fn new(volume: u8) -> Self {
-        Self { volume }
+    pub fn new(volume: u8) -> Result<Self, Error> {
+        if volume > MAX_ABSOLUTE_VOLUME {
+            return Err(Error::InvalidMessage);
+        }
+        Ok(Self { volume })
     }
 
     pub fn volume(&self) -> u8 {
@@ -233,7 +240,7 @@ impl Decodable for VolumeChangedNotificationResponse {
             return Err(Error::InvalidMessage);
         }
 
-        Ok(Self { volume: buf[1] & 0x7F }) // high bit is reserved
+        Ok(Self { volume: buf[1] & MAX_ABSOLUTE_VOLUME }) // high bit is RFA
     }
 }
 
@@ -249,8 +256,12 @@ impl Encodable for VolumeChangedNotificationResponse {
             return Err(Error::InvalidMessageLength);
         }
 
+        if self.volume > MAX_ABSOLUTE_VOLUME {
+            return Err(Error::InvalidMessage);
+        }
+
         buf[0] = u8::from(&NotificationEventId::EventVolumeChanged);
-        buf[1] = self.volume & 0x7F; // high bit is reserved
+        buf[1] = self.volume;
         Ok(())
     }
 }
@@ -768,20 +779,42 @@ mod tests {
         let a = VolumeChangedNotificationResponse::decode(&[0x0d, 0x0f])
             .expect("unable to decode packet");
         assert_eq!(15, a.volume());
+
+        // Reserved high bit (bit 7) is masked off on decode.
+        let b = VolumeChangedNotificationResponse::decode(&[0x0d, 0x8f])
+            .expect("unable to decode packet with reserved bit");
+        assert_eq!(15, b.volume());
     }
 
     #[test]
     fn test_volume_changed_notification_encode() {
-        let cmd = VolumeChangedNotificationResponse::new(20);
+        let cmd = VolumeChangedNotificationResponse::new(20).expect("valid volume");
         assert_eq!(20, cmd.volume());
         let mut buf = vec![0; cmd.encoded_len()];
         cmd.encode(&mut buf[..]).expect("unable to encode packet");
         assert_eq!(buf, &[0x0d, 0x14]);
+
+        let max = VolumeChangedNotificationResponse::new(MAX_ABSOLUTE_VOLUME).expect("max volume");
+        assert_eq!(MAX_ABSOLUTE_VOLUME, max.volume());
+        max.encode(&mut buf[..]).expect("unable to encode max volume");
+        assert_eq!(buf, &[0x0d, 0x7f]);
+    }
+
+    #[test]
+    fn test_volume_changed_notification_invalid_volume() {
+        assert_eq!(
+            VolumeChangedNotificationResponse::new(0x80).unwrap_err(),
+            Error::InvalidMessage
+        );
+        assert_eq!(
+            VolumeChangedNotificationResponse::new(0xFF).unwrap_err(),
+            Error::InvalidMessage
+        );
     }
 
     #[test]
     fn test_volume_changed_notification_encode_decode() {
-        let cmd = VolumeChangedNotificationResponse::new(30);
+        let cmd = VolumeChangedNotificationResponse::new(30).expect("valid volume");
         let mut buf = vec![0; cmd.encoded_len()];
         cmd.encode(&mut buf[..]).expect("unable to encode packet");
         let b =

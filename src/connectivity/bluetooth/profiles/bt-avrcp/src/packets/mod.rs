@@ -190,10 +190,13 @@ decodable_enum! {
 }
 
 /// The size, in bytes, of an attributes id.
+/// See AVRCP 1.6.2 Section 26 (Appendix E, Table 26.1).
 pub const ATTRIBUTE_ID_LEN: usize = 4;
 
 decodable_enum! {
-    pub enum MediaAttributeId<u8, Error, OutOfRange> {
+    /// Media attribute IDs.
+    /// See AVRCP 1.6.2 Section 26 (Appendix E, Table 26.1) and Section 6.15.3 (Table 6.49).
+    pub enum MediaAttributeId<u32, Error, InvalidParameter> {
         Title = 0x1,
         ArtistName = 0x2,
         AlbumName = 0x3,
@@ -428,6 +431,11 @@ impl VendorDependentPreamble {
     /// See AVRCP 1.6.2 Section 6.3.1, Table 6.1.
     const SIZE: usize = 4;
 
+    /// Bitmask for the 2-bit Packet Type field in octet 1 of the AVRCP-specific AV/C PDU preamble.
+    /// Bits 7..2 are reserved and ignored on decode.
+    /// See AVRCP 1.6.2 Section 6.3.1 (Table 6.1) and Section 1.5.2.
+    const PACKET_TYPE_MASK: u8 = 0b11;
+
     pub fn new(
         pdu_id: u8,
         packet_type: PacketType,
@@ -454,7 +462,7 @@ impl Decodable for VendorDependentPreamble {
         }
         Ok(Self {
             pdu_id: buf[0],
-            packet_type: PacketType::try_from(buf[1])?,
+            packet_type: PacketType::try_from(buf[1] & Self::PACKET_TYPE_MASK)?,
             parameter_length: ((buf[2] as u16) << 8) | buf[3] as u16,
         })
     }
@@ -468,6 +476,9 @@ impl Encodable for VendorDependentPreamble {
     }
 
     fn encode(&self, buf: &mut [u8]) -> PacketResult<()> {
+        if buf.len() < self.encoded_len() {
+            return Err(Error::BufferLengthOutOfRange);
+        }
         buf[0] = self.pdu_id;
         buf[1] = u8::from(&self.packet_type);
         buf[2] = (self.parameter_length >> 8) as u8;
@@ -506,7 +517,8 @@ impl<T: VendorDependentRawPdu + Encodable<Error = Error>> PacketEncodable for T 
     /// Encode packet for single command/response.
     fn encode_packet(&self) -> Result<Vec<u8>, Error> {
         let len = self.encoded_len();
-        let preamble = VendorDependentPreamble::new_single(self.raw_pdu_id(), len as u16);
+        let param_len = u16::try_from(len).map_err(|_| Error::InvalidMessageLength)?;
+        let preamble = VendorDependentPreamble::new_single(self.raw_pdu_id(), param_len);
         let prelen = preamble.encoded_len();
         let mut buf = vec![0; len + prelen];
         preamble.encode(&mut buf[..])?;
@@ -717,7 +729,7 @@ impl MediaAttributeEntries {
             return Err(Error::BufferLengthOutOfRange);
         }
 
-        let attr_id = u8::from(&attribute_id) as u32;
+        let attr_id = u32::from(&attribute_id);
         buf[0..4].copy_from_slice(&attr_id.to_be_bytes());
         buf[4..6].copy_from_slice(&CharsetId::Utf8.to_be_bytes());
         if value_len > u16::MAX.into() {
@@ -778,9 +790,12 @@ impl AdvancedDecodable for MediaAttributeEntries {
             }
 
             let attr_id = u32::from_be_bytes(buf[next_idx..next_idx + 4].try_into().unwrap());
-            // AVRCP spec 1.6.2 Appendix E
-            // Values 0x9-0xFFFFFFFF are reserved.
-            let attr_id = u8::try_from(attr_id).map_err(|_| Error::InvalidMessage)?;
+            // AVRCP spec 1.6.2 Appendix E: values 0x9-0xFFFFFFFF are reserved.
+            // Reject values with non-zero upper bytes as malformed (also catches misaligned
+            // fallback decoding when `should_adjust` is true).
+            if attr_id > u8::MAX.into() {
+                return Err(Error::InvalidMessage);
+            }
             let attribute_id_or = MediaAttributeId::try_from(attr_id);
             next_idx += 4;
 
@@ -1097,6 +1112,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(expected, attributes.into());
+    }
+
+    #[fuchsia::test]
+    fn vendor_dependent_preamble_decode_masks_reserved_bits() {
+        for (raw_byte, expected_type) in [
+            (0b1111_1100, PacketType::Single),
+            (0b1010_0101, PacketType::Start),
+            (0b0101_1010, PacketType::Continue),
+            (0b1100_0011, PacketType::Stop),
+        ] {
+            let preamble = VendorDependentPreamble::decode(&[0x20, raw_byte, 0x00, 0x05])
+                .expect("should ignore reserved bits");
+            assert_eq!(preamble.pdu_id, 0x20);
+            assert_eq!(preamble.packet_type(), expected_type);
+            assert_eq!(preamble.parameter_length, 5);
+        }
+    }
+
+    #[fuchsia::test]
+    fn vendor_dependent_preamble_encode_short_buffer_fails() {
+        let preamble = VendorDependentPreamble::new_single(0x20, 5);
+        for len in 0..4 {
+            let mut buf = vec![0; len];
+            assert_eq!(preamble.encode(&mut buf), Err(Error::BufferLengthOutOfRange));
+        }
+    }
+
+    #[fuchsia::test]
+    fn encode_packet_rejects_payload_exceeding_u16_max() {
+        let oversized = vec![0u8; usize::from(u16::MAX) + 1];
+        let packet = RawVendorDependentPacket::new(PduId::GetElementAttributes, &oversized);
+        assert_eq!(packet.encode_packet(), Err(Error::InvalidMessageLength));
     }
 
     #[fuchsia::test]

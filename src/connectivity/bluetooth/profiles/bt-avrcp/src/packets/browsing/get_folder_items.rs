@@ -144,12 +144,10 @@ impl Decodable for GetFolderItemsCommand {
             }
 
             let mut attributes = vec![];
-            let mut chunks = buf[10..].chunks_exact(4);
+            let mut chunks = buf[10..expected_buf_length].chunks_exact(ATTRIBUTE_ID_LEN);
             while let Some(chunk) = chunks.next() {
-                // As per AVRCP 1.6 Section 26, Appendix E, `MediaAttributeId`s are
-                // only the lower byte of the 4 byte representation, so we can ignore
-                // the upper 3 bytes.
-                attributes.push(MediaAttributeId::try_from(chunk[3])?);
+                let attr_id = u32::from_be_bytes(chunk.try_into().unwrap());
+                attributes.push(MediaAttributeId::try_from(attr_id)?);
             }
 
             Some(attributes)
@@ -187,7 +185,7 @@ impl Encodable for GetFolderItemsCommand {
         // Traverse the attribute list in chunks of 4 bytes (u32 size).
         // Copy the converted attribute ID into the 4 byte chunk in `buf`.
         for i in 0..attribute_list.len() {
-            let id: u32 = u32::from(u8::from(&attribute_list[i]));
+            let id = u32::from(&attribute_list[i]);
             let start_idx = Self::MIN_PACKET_SIZE + 4 * i;
             let end_idx = Self::MIN_PACKET_SIZE + 4 * (i + 1);
 
@@ -1023,6 +1021,15 @@ mod tests {
         ];
         let cmd = GetFolderItemsCommand::decode(&invalid_id_buf[..]);
         assert!(cmd.is_err());
+
+        // Invalid MediaAttributeId with non-zero upper bytes.
+        let invalid_upper_bytes_buf =
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x01, 0x00, 0x00, 0x01];
+        assert_eq!(
+            GetFolderItemsCommand::decode(&invalid_upper_bytes_buf[..])
+                .expect_err("should reject non-zero upper bytes"),
+            Error::InvalidParameter
+        );
     }
 
     /// Tests encoding a response buffer for GetFolderItemsResponse works as intended.

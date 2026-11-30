@@ -5,8 +5,8 @@
 use packet_encoding::{Decodable, Encodable};
 
 use crate::packets::{
-    AdvancedDecodable, Error, MediaAttributeEntries, MediaAttributeId, PacketResult, Scope,
-    StatusCode, ATTRIBUTE_ID_LEN,
+    ATTRIBUTE_ID_LEN, AdvancedDecodable, Error, MediaAttributeEntries, MediaAttributeId,
+    PacketResult, Scope, StatusCode,
 };
 
 /// See AVRCP 1.6.2 section 6.10.4.3.1 GetItemAttributes command parameters.
@@ -88,10 +88,8 @@ impl Decodable for GetItemAttributesCommand {
                 let mut id_chunks =
                     buf[Self::MIN_PACKET_SIZE..total_packet_size].chunks_exact(ATTRIBUTE_ID_LEN);
                 while let Some(chunk) = id_chunks.next() {
-                    // As per AVRCP 1.6 Section 26, Appendix E, `MediaAttributeId`s are
-                    // only the lower byte of the 4 byte representation, so we can ignore
-                    // the upper 3 bytes.
-                    attrs.push(MediaAttributeId::try_from(chunk[3])?);
+                    let attr_id = u32::from_be_bytes(chunk.try_into().unwrap());
+                    attrs.push(MediaAttributeId::try_from(attr_id)?);
                 }
                 attrs
             }
@@ -119,7 +117,7 @@ impl Encodable for GetItemAttributesCommand {
         buf[11] = self.attributes.len() as u8;
         let mut next_idx = Self::MIN_PACKET_SIZE;
         for attr_id in &self.attributes {
-            let id: u32 = u32::from(u8::from(attr_id));
+            let id = u32::from(attr_id);
             buf[next_idx..next_idx + ATTRIBUTE_ID_LEN].copy_from_slice(&id.to_be_bytes());
 
             next_idx += ATTRIBUTE_ID_LEN;
@@ -282,6 +280,17 @@ mod tests {
         // Buffer not long enough including attributes.
         let buf = vec![0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xEC, 0x00, 0x01, 0x01];
         let _ = GetItemAttributesCommand::decode(&buf[..]).expect_err("should have failed");
+
+        // Invalid attribute ID with non-zero upper bytes.
+        let buf = vec![
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xEC, 0x00, 0x01, 0x01, 0x01, 0x00,
+            0x00, 0x01,
+        ];
+        assert_eq!(
+            GetItemAttributesCommand::decode(&buf[..])
+                .expect_err("should reject non-zero upper bytes"),
+            Error::InvalidParameter
+        );
     }
 
     #[fuchsia::test]

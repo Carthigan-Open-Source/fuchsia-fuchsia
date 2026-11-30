@@ -334,11 +334,12 @@ fn notification_response(
                 notification.pos.ok_or(StatusCode::InternalError)?,
             ))
         }
-        &NotificationEventId::EventVolumeChanged => {
-            Box::new(VolumeChangedNotificationResponse::new(
+        &NotificationEventId::EventVolumeChanged => Box::new(
+            VolumeChangedNotificationResponse::new(
                 notification.volume.ok_or(StatusCode::InternalError)?,
-            ))
-        }
+            )
+            .map_err(|_| StatusCode::InternalError)?,
+        ),
         &NotificationEventId::EventPlayerApplicationSettingChanged => Box::new(
             PlayerApplicationSettingChangedResponse::from(PlayerApplicationSettings::from(
                 notification.application_settings.as_ref().ok_or(StatusCode::InternalError)?,

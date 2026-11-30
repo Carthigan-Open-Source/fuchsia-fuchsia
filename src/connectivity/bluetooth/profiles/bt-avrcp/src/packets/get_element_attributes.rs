@@ -83,13 +83,11 @@ impl Decodable for GetElementAttributesCommand {
             }
 
             attributes = vec![];
-            const START_OFFSET: usize = IDENTIFIER_LEN + ATTRIBUTE_COUNT_LEN + 3;
-            // Attributes are excessively long at 4 bytes. We only care about the last byte.
-            // Skip the first 3 bytes.
-            for i in (START_OFFSET..((attribute_count * ATTRIBUTE_ID_LEN) + START_OFFSET))
-                .step_by(ATTRIBUTE_ID_LEN)
-            {
-                attributes.push(MediaAttributeId::try_from(buf[i])?);
+            const START_OFFSET: usize = IDENTIFIER_LEN + ATTRIBUTE_COUNT_LEN;
+            let end_offset = START_OFFSET + (attribute_count * ATTRIBUTE_ID_LEN);
+            for chunk in buf[START_OFFSET..end_offset].chunks_exact(ATTRIBUTE_ID_LEN) {
+                let attr_id = u32::from_be_bytes(chunk.try_into().unwrap());
+                attributes.push(MediaAttributeId::try_from(attr_id)?);
             }
         }
 
@@ -120,12 +118,10 @@ impl Encodable for GetElementAttributesCommand {
         } else {
             buf[ATTRIBUTE_COUNT_OFFSET] =
                 u8::try_from(self.attributes.len()).map_err(|_| Error::InvalidMessageLength)?;
-            // Attributes are excessively long at 4 bytes. We only care about the last byte.
-            // Skip the first 3 bytes.
-            const START_OFFSET: usize = IDENTIFIER_LEN + ATTRIBUTE_COUNT_LEN + 3;
+            const START_OFFSET: usize = IDENTIFIER_LEN + ATTRIBUTE_COUNT_LEN;
             let mut i = START_OFFSET;
             for attr in self.attributes.iter() {
-                buf[i] = u8::from(attr);
+                buf[i..i + ATTRIBUTE_ID_LEN].copy_from_slice(&u32::from(attr).to_be_bytes());
                 i += ATTRIBUTE_ID_LEN;
             }
         }
@@ -217,7 +213,8 @@ mod tests {
         assert_eq!(b.command_type(), AvcCommandType::Status);
         assert_eq!(b.attributes(), &[MediaAttributeId::Title, MediaAttributeId::ArtistName]);
         assert_eq!(b.encoded_len(), 8 + 1 + 4 + 4); // identifier, length, 2 attributes
-        let mut buf = vec![0; b.encoded_len()];
+        // Fill with non-zero bytes to verify encode writes all 4 bytes of each attribute ID.
+        let mut buf = vec![0xFF; b.encoded_len()];
         assert!(b.encode(&mut buf[..]).is_ok());
         assert_eq!(
             buf,
@@ -369,5 +366,16 @@ mod tests {
         for p in packets {
             assert!(p.len() <= AVC_MAX_FRAME_SIZE - AVC_VENDOR_HEADER_SIZE);
         }
+    }
+
+    #[test]
+    fn test_get_element_attributes_command_decode_rejects_nonzero_upper_bytes() {
+        let err = GetElementAttributesCommand::decode(&[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // NOW_PLAYING identifier
+            0x01, // 1 attribute
+            0x01, 0x00, 0x00, 0x01, // Invalid ID (upper byte non-zero)
+        ])
+        .expect_err("should reject attribute ID with non-zero upper bytes");
+        assert_eq!(err, Error::InvalidParameter);
     }
 }
