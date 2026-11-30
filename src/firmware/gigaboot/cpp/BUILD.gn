@@ -98,7 +98,7 @@ if (current_toolchain == default_toolchain) {
     }
 
     deps = [
-      "//zircon/kernel/phys:ubsan-runtime",
+      ":ubsan_runtime",
 
       # In instrumented builds, every TU has a reference that needs to be
       # satisfied by the runtime even if the data isn't being used.  The
@@ -106,6 +106,21 @@ if (current_toolchain == default_toolchain) {
       # uninstrumented builds.  It's simplest to just always include it.
       "//src/lib/llvm-profdata",
     ]
+  }
+
+  # This is always in efi_config_deps, but it only does anything in a
+  # toolchain that enables ubsan, which will be via ubsan-custom since the EFI
+  # environment is standalone.
+  source_set("ubsan_runtime") {
+    visibility = [ ":efi_config_deps" ]
+    if (is_ubsan) {
+      sources = [ "ubsan_runtime.cc" ]
+      deps = [
+        "//src/lib/ubsan-custom:handlers",
+        "//zircon/kernel/lib/ktl",
+        "//zircon/kernel/lib/libc",
+      ]
+    }
   }
 }
 

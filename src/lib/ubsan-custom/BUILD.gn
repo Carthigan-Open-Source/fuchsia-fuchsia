@@ -94,6 +94,7 @@ source_set("handlers") {
   visibility = [
     ":*",
     "//sdk/lib/ld/*",
+    "//src/firmware/gigaboot/cpp:*",
     "//zircon/kernel/lib/instrumentation/ubsan:*",
     "//zircon/kernel/phys:*",
   ]

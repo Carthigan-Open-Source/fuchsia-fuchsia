@@ -83,6 +83,7 @@ fx_cc_library(
     public_configs = [":no-ubsan"],
     visibility = [
         "//sdk/lib/ld:__subpackages__",
+        "//src/firmware/gigaboot/cpp:__pkg__",
         "//zircon/kernel/lib/instrumentation/ubsan:__pkg__",
         "//zircon/kernel/phys:__pkg__",
     ],
