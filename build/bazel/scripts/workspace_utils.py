@@ -28,6 +28,10 @@ GN_TARGETS_DIR_SYMLINK = "fuchsia_build_generated/gn_targets_dir"
 # See https://bazel.build/external/extension#repository_names_and_visibility
 _BAZEL_REPO_NAME_SEPARATOR = "+"
 
+# The file that the Bazel workspace's top-level BUILD.bazel is a symlink to,
+# relative to the Fuchsia source directory.
+TOPLEVEL_BUILD_FILE = Path("build/bazel/toplevel.BUILD.bazel")
+
 
 def workspace_should_exclude_file(path: str) -> bool:
     """Return true if a file path must be excluded from the symlink list.
@@ -432,8 +436,7 @@ def record_fuchsia_workspace(
     )
 
     generated.record_symlink(
-        "workspace/BUILD.bazel",
-        fuchsia_dir / "build" / "bazel" / "toplevel.BUILD.bazel",
+        "workspace/BUILD.bazel", fuchsia_dir / TOPLEVEL_BUILD_FILE
     )
 
     generated.record_symlink(

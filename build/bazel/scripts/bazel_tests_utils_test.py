@@ -2160,14 +2160,20 @@ def _device_cquery_line(label: str) -> str:
     )
 
 
-def _query_output(*rules: str, manual: Sequence[str] = ()) -> str:
+def _query_output(
+    *rules: str, manual: Sequence[str] = (), source_files: Sequence[str] = ()
+) -> str:
     """Fake `bazel query --output=streamed_jsonproto` output.
 
     Args:
         rules: Rules, as "<kind> <label>".
         manual: Labels of rules tagged "manual".
+        source_files: Labels of source files, e.g. from `buildfiles()`.
     """
-    lines = []
+    lines = [
+        json.dumps({"type": "SOURCE_FILE", "sourceFile": {"name": label}})
+        for label in source_files
+    ]
     for rule in rules:
         kind, label = rule.split()
         tags: dict[str, object] = {"name": "tags", "type": "STRING_LIST"}
@@ -2334,10 +2340,10 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         query, host_cquery, device_cquery = runner.queries
         self.assertIn("--output=streamed_jsonproto", runner.commands[0])
         self.assertNotIn("--keep_going", runner.commands[0])
-        self.assertEqual(
-            query,
+        self.assertIn(
             'kind("^(host_test|fx_test|test_suite) rule$", set(//other:t '
             "//src/area/... //src/area/flaky/... //src/barriered/...))",
+            query,
         )
         self.assertIn("--config=host", runner.commands[1])
         self.assertEqual(
@@ -2587,6 +2593,82 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             r"//src/foo:bazel_tests matched none of the suite's tests\.$",
         ):
             self._generate(runner)
+
+    def test_tracks_build_files_under_patterns(self) -> None:
+        self._write_suites(
+            ungrouped=[],
+            built=[
+                (
+                    "//src:bazel_tests",
+                    ["//src/area/...", "//other:t", "//:root_test"],
+                )
+            ],
+            exclude_tests={
+                "//src:bazel_tests": [
+                    "//src/area/vendored/...",
+                    "//src/area/hw:t",
+                ]
+            },
+        )
+        runner = _QueryCapturingRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test //src/area/tests:t",
+                "host_test //src/area/hw:t",
+                "host_test //src/area/hw:u",
+                "host_test //src/area/vendored:t",
+                "host_test //other:t",
+                "host_test //:root_test",
+                source_files=(
+                    # The workspace's top-level BUILD.bazel is a symlink.
+                    "//:BUILD.bazel",
+                    # A package with no tests yet still needs to be tracked,
+                    # so that adding one regenerates tests.json.
+                    "//src/area/lib:BUILD.bazel",
+                    "//src/area/tests:BUILD.bazel",
+                    # Only one test is excluded here, so the package is still
+                    # covered.
+                    "//src/area/hw:BUILD",
+                    "//other:BUILD.bazel",
+                    # Loaded .bzl files, the BUILD files of their packages
+                    # outside the patterns, excluded packages and external
+                    # repositories aren't tracked.
+                    "//src/area/lib:defs.bzl",
+                    "//build/bazel/rules:BUILD.bazel",
+                    "//src/area/vendored:BUILD.bazel",
+                    "@rules_cc//cc:BUILD",
+                ),
+            )
+        )
+        runner.push_result(
+            stdout="\n".join(
+                _host_cquery_line(label)
+                for label in (
+                    "//:root_test",
+                    "//other:t",
+                    "//src/area/hw:u",
+                    "//src/area/tests:t",
+                )
+            )
+        )
+
+        inputs = self._generate(runner).inputs
+
+        self.assertIn(
+            " + buildfiles(set(//:root_test //other:t //src/area/...:*))",
+            runner.queries[0],
+        )
+        fuchsia_dir = self.bazel_paths.fuchsia_dir
+        self.assertEqual(
+            {p for p in inputs if p.is_relative_to(fuchsia_dir)},
+            {
+                fuchsia_dir / "build/bazel/toplevel.BUILD.bazel",
+                fuchsia_dir / "src/area/lib/BUILD.bazel",
+                fuchsia_dir / "src/area/tests/BUILD.bazel",
+                fuchsia_dir / "src/area/hw/BUILD",
+                fuchsia_dir / "other/BUILD.bazel",
+            },
+        )
 
     def test_fails_on_exclusion_outside_tests(self) -> None:
         # A test that `tests` doesn't run can't be excluded, so that a stale

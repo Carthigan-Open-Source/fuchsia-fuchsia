@@ -133,6 +133,10 @@ class _DiscoveredTests:
     # Maps each discovered test's label to its rule kind, e.g. "fx_test".
     kind_by_label: dict[str, str]
 
+    # The BUILD.bazel files of the packages that the suites' patterns cover,
+    # relative to the Fuchsia source directory.
+    build_files: Collection[Path]
+
 
 class TestDiscoveryError(Exception):
     """A problem with the labels passed to `discover_tests()`.
@@ -268,14 +272,21 @@ class _DiscoveryQueryResult:
     # The labels in `kind_by_label` that are tagged "manual".
     manual_tests: Set[str]
 
+    # Maps each main-repo package that `buildfiles()` returned to its
+    # BUILD.bazel file, relative to the Fuchsia source directory, e.g.
+    # "//src/foo" to `Path("src/foo/BUILD.bazel")`.
+    build_files: Mapping[str, Path]
+
 
 def _run_discovery_query(
     bazel_launcher: BazelLauncher, suites: Collection[_GNBazelTestSuite]
 ) -> _DiscoveryQueryResult:
-    """Run the `bazel query` for the tests under `suites`.
+    """Run the `bazel query` for the tests and BUILD files under `suites`.
 
     The query finds every test and `test_suite()` that a `tests` or
-    `exclude_tests` entry matches.
+    `exclude_tests` entry matches. It also lists the BUILD.bazel files of the
+    packages that `tests` entries cover, so that adding a test to any of them
+    regenerates tests.json, even to a package with no tests yet.
     """
     patterns = sorted(
         {
@@ -284,9 +295,21 @@ def _run_discovery_query(
             for pattern in (*suite.tests, *suite.exclude_tests)
         }
     )
+    # "//foo/..." only matches packages with rules, but "//foo/...:*" also
+    # matches each package's BUILD file.
+    buildfiles_args = sorted(
+        {
+            f"{pattern}:*" if pattern.endswith("/...") else pattern
+            for suite in suites
+            for pattern in suite.tests
+        }
+    )
     kinds = "|".join(_RuleKind)
     with tempfile.NamedTemporaryFile(mode="w") as query_file:
-        query_file.write(f'kind("^({kinds}) rule$", {_set_expr(patterns)})')
+        query_file.write(
+            f'kind("^({kinds}) rule$", {_set_expr(patterns)}) + '
+            f"buildfiles({_set_expr(buildfiles_args)})"
+        )
         query_file.flush()
         # IMPORTANT: Do not use --keep_going, because a broken BUILD file or a
         # pattern that matches no package must fail `fx gen`, rather than
@@ -306,10 +329,24 @@ def _run_discovery_query(
 
     kind_by_label: dict[str, str] = {}
     manual_tests: set[str] = set()
+    build_files: dict[str, Path] = {}
     for line in ret.stdout.splitlines():
         if not line.strip():
             continue
-        rule = json.loads(line)["rule"]
+        target = json.loads(line)
+        if (source_file := target.get("sourceFile")) is not None:
+            # `buildfiles()` also returns the .bzl files that each BUILD file
+            # loads, and the BUILD files of the packages (including external
+            # ones) that those .bzl files live in.
+            label = normalize_label(source_file["name"])
+            package, _, name = label.partition(":")
+            if package == "//" and name == "BUILD.bazel":
+                # The workspace's top-level BUILD.bazel is a symlink.
+                build_files[package] = workspace_utils.TOPLEVEL_BUILD_FILE
+            elif package.startswith("//") and name in ("BUILD.bazel", "BUILD"):
+                build_files[package] = Path(package.removeprefix("//")) / name
+            continue
+        rule = target["rule"]
         label = normalize_label(rule["name"])
         kind_by_label[label] = rule["ruleClass"]
         for attr in rule.get("attribute", []):
@@ -317,7 +354,38 @@ def _run_discovery_query(
                 "stringListValue", []
             ):
                 manual_tests.add(label)
-    return _DiscoveryQueryResult(kind_by_label, manual_tests)
+    return _DiscoveryQueryResult(kind_by_label, manual_tests, build_files)
+
+
+def _build_files_covered(
+    suites: Collection[_GNBazelTestSuite], build_files: Mapping[str, Path]
+) -> Collection[Path]:
+    """Return the BUILD files of the packages that some suite covers.
+
+    A suite covers the packages that its `tests` entries match, except those
+    under its recursive `exclude_tests` patterns.
+    """
+    packages_by_pattern: dict[str, set[str]] = {}
+    for package in build_files:
+        for pattern in _recursive_patterns_covering(package):
+            packages_by_pattern.setdefault(pattern, set()).add(package)
+
+    covered: set[str] = set()
+    for suite in suites:
+        suite_packages: set[str] = set()
+        for pattern in suite.tests:
+            if pattern.endswith("/..."):
+                suite_packages |= packages_by_pattern.get(pattern, set())
+            else:
+                suite_packages.add(_package_of(pattern))
+        for pattern in suite.exclude_tests:
+            # Excluding one test doesn't stop its package from having others.
+            if pattern.endswith("/..."):
+                suite_packages -= packages_by_pattern.get(pattern, set())
+        covered |= suite_packages
+    return tuple(
+        path for package, path in build_files.items() if package in covered
+    )
 
 
 def _check_not_test_suite(
@@ -386,7 +454,9 @@ def _discover_tests(
     `host_test` and `fx_test` results are configured later, as leaf labels.
     """
     if not suites:
-        return _DiscoveredTests(tests_by_suite={}, kind_by_label={})
+        return _DiscoveredTests(
+            tests_by_suite={}, kind_by_label={}, build_files=()
+        )
 
     # The same `bazel_test_suite()` can appear several times, e.g. once per
     # product bundle group that includes it. Sorting keeps errors about the
@@ -413,6 +483,7 @@ def _discover_tests(
             for suite in unique_suites
         },
         kind_by_label=kind_by_label,
+        build_files=_build_files_covered(unique_suites, query.build_files),
     )
 
 
@@ -560,7 +631,9 @@ def generate_tests_json(
                 device_tests.product_bundle_tests, pb_host_tests, strict=True
             )
         ],
-        inputs=host_inputs | device_tests.inputs,
+        inputs=host_inputs
+        | device_tests.inputs
+        | {bazel_paths.fuchsia_dir / f for f in discovered.build_files},
     )
 
 
