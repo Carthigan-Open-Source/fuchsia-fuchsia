@@ -160,9 +160,7 @@ zx_status_t Nelson::Spi0Init() {
   static const spi_channel_t spi_0_channels[] = {
       {
           .cs = 0,  // index into matching chip-select map
-          .vid = PDEV_VID_NORDIC,
-          .pid = PDEV_PID_NORDIC_NRF52811,
-          .did = PDEV_DID_NORDIC_THREAD,
+          .global_id = NELSON_SPICC0,
       },
   };
 
@@ -269,9 +267,7 @@ zx_status_t Nelson::Spi1Init() {
       // Radar sensor head.
       {
           .cs = 0,  // index into matching chip-select map
-          .vid = PDEV_VID_INFINEON,
-          .pid = PDEV_PID_INFINEON_BGT60TR13C,
-          .did = PDEV_DID_RADAR_SENSOR,
+          .global_id = NELSON_SPICC1,
       },
   };
 

@@ -41,12 +41,19 @@ static void check_encodes(uint32_t bus_id,
       ASSERT_TRUE(channels[i].has_did());
       ASSERT_EQ(channels[i].did(), spi_channels[i].did);
     }
+    if (spi_channels[i].global_id.has_value()) {
+      ASSERT_TRUE(channels[i].has_global_id());
+      ASSERT_EQ(channels[i].global_id(), *spi_channels[i].global_id);
+    } else {
+      ASSERT_FALSE(channels[i].has_global_id());
+    }
   }
 }
 
 TEST(SpiMetadataTest, TestEncodeNoPlatformIDs) {
   static constexpr fidl_metadata::spi::Channel kSpiChannels[] = {{
       .cs = 0,
+      .global_id = 7,
   }};
 
   ASSERT_NO_FATAL_FAILURE(check_encodes(4, kSpiChannels));

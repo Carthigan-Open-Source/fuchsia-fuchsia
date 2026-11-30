@@ -7,8 +7,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.spi.Service\"",
-                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.nordic.platform.BIND_PLATFORM_DEV_DID.THREAD",
-                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.nordic.platform.BIND_PLATFORM_DEV_VID.NORDIC"
+                    "fuchsia.NAME": "\"spi\""
                 }
             }
         ]

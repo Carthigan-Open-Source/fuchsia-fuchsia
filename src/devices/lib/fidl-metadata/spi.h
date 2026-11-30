@@ -11,6 +11,7 @@
 #include <zircon/types.h>
 
 #include <memory>
+#include <optional>
 
 namespace fidl_metadata::spi {
 struct Channel {
@@ -19,6 +20,8 @@ struct Channel {
   uint32_t vid;
   uint32_t pid;
   uint32_t did;
+
+  std::optional<uint32_t> global_id = std::nullopt;
 };
 
 // Convert an array of spi_channel to fuchsia.hardware.spi.SpiBusMetadata encoded

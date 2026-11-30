@@ -14,7 +14,6 @@
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
-#include <bind/fuchsia/nordic/platform/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "nelson-gpios.h"
@@ -40,21 +39,12 @@ static const std::vector<fpbus::Metadata> kNrf52811RadioMetadata{
 
 const std::vector<fuchsia_driver_framework::BindRule2> kSpiRules = std::vector{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.spi.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                            bind_fuchsia_nordic_platform::BIND_PLATFORM_DEV_VID_NORDIC),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                            bind_fuchsia_nordic_platform::BIND_PLATFORM_DEV_PID_NRF52811),
-    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                            bind_fuchsia_nordic_platform::BIND_PLATFORM_DEV_DID_THREAD),
-
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(nelson::NELSON_SPICC0)),
 };
 
 const std::vector<fuchsia_driver_framework::NodeProperty2> kSpiProperties = std::vector{
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.spi.Service"),
-    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                       bind_fuchsia_nordic_platform::BIND_PLATFORM_DEV_VID_NORDIC),
-    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                       bind_fuchsia_nordic_platform::BIND_PLATFORM_DEV_DID_THREAD),
+    fdf::MakeProperty2(bind_fuchsia::NAME, "spi"),
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{

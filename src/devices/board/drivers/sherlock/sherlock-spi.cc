@@ -57,9 +57,7 @@ static const spi_channel_t spi_channels[] = {
     // Thread SPI
     {
         .cs = 0,  // index into matching chip-select map
-        .vid = PDEV_VID_NORDIC,
-        .pid = PDEV_PID_NORDIC_NRF52840,
-        .did = PDEV_DID_NORDIC_THREAD,
+        .global_id = SHERLOCK_SPICC0,
     },
 };
 
