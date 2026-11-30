@@ -3,10 +3,14 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":rust_test_util_tests"],
+    visibility = ["//src/lib:__pkg__"],
 )
 
 rustc_library(
@@ -15,5 +19,11 @@ rustc_library(
     srcs = ["src/lib.rs"],
     crate_name = "test_util",
     edition = "2024",
+    visibility = ["//:__subpackages__"],
     with_unit_tests = True,
+)
+
+fx_unittest_package(
+    name = "rust_test_util_tests",
+    unit_tests = [":test_util_test"],
 )

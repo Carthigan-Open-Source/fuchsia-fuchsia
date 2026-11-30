@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":mundane-tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "mundane",
@@ -40,7 +47,7 @@ rustc_library(
     crate_name = "mundane",
     edition = "2015",
     visibility = ["//visibility:public"],
-    with_host_unit_tests = True,
+    with_unit_tests = True,
     deps = select({
         "@platforms//os:fuchsia": [
             "//third_party/boringssl/rust:bssl-sys.shared-no-ssl",
@@ -49,4 +56,9 @@ rustc_library(
             "//third_party/boringssl/rust:bssl-sys.static",
         ],
     }),
+)
+
+fx_unittest_package(
+    name = "mundane-tests",
+    unit_tests = [":mundane_test"],
 )
