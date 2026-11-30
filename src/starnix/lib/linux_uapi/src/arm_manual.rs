@@ -111,28 +111,35 @@ arch_translate_data! {
     }
 }
 
-translate_data! {
-    TryFrom<crate::stat> for crate::arch32::stat64 {
-        st_dev = st_dev;
-        __st_ino = st_ino(0);
-        st_mode = st_mode;
-        st_nlink = st_nlink;
-        st_uid = st_uid;
-        st_gid = st_gid;
-        st_rdev = st_rdev;
-        st_size = st_size;
-        st_blksize = st_blksize;
-        st_blocks = st_blocks;
-        st_atime = st_atime;
-        st_atime_nsec = st_atime_nsec;
-        st_mtime = st_mtime;
-        st_mtime_nsec = st_mtime_nsec;
-        st_ctime = st_ctime;
-        st_ctime_nsec = st_ctime_nsec;
-        st_ino = st_ino;
-        ..Default::default()
+impl From<crate::stat> for crate::arch32::stat64 {
+    fn from(src: crate::stat) -> Self {
+        Self {
+            st_dev: src.st_dev,
+            __st_ino: src.st_ino as u32,
+            st_mode: src.st_mode,
+            st_nlink: src.st_nlink,
+            st_uid: src.st_uid,
+            st_gid: src.st_gid,
+            st_rdev: src.st_rdev,
+            st_size: src.st_size,
+            // Truncate/bitcast block counts, block size, and 32-bit timestamps to match Linux's
+            // 32-bit `stat64(2)` ABI (`arch/arm/include/uapi/asm/stat.h`) so pre-1970 timestamps
+            // and large block fields do not fail.
+            st_blksize: src.st_blksize as u32,
+            st_blocks: src.st_blocks as u64,
+            st_atime: src.st_atime as u32,
+            st_atime_nsec: src.st_atime_nsec as u32,
+            st_mtime: src.st_mtime as u32,
+            st_mtime_nsec: src.st_mtime_nsec as u32,
+            st_ctime: src.st_ctime as u32,
+            st_ctime_nsec: src.st_ctime_nsec as u32,
+            st_ino: src.st_ino,
+            ..Default::default()
+        }
     }
+}
 
+translate_data! {
     TryFrom<crate::statfs> for crate::arch32::statfs {
         f_type = f_type;
         f_bsize = f_bsize;
@@ -554,5 +561,32 @@ mod tests {
             };
             assert!(crate::arch32::sigval::try_from(native).is_err());
         }
+    }
+
+    #[test]
+    fn stat64_conversion_preserves_negative_timestamps_and_large_blocks() {
+        let native = crate::stat {
+            st_ino: (1u64 << 32) | 0x1234_5678,
+            st_blksize: i32::MIN,
+            st_blocks: -1,
+            st_atime: -10,
+            st_atime_nsec: 500_000_000,
+            st_mtime: i64::MAX,
+            st_mtime_nsec: 999_999_999,
+            st_ctime: i64::MIN,
+            st_ctime_nsec: 0,
+            ..Default::default()
+        };
+        let compat = crate::arch32::stat64::from(native);
+        assert_eq!(compat.__st_ino, 0x1234_5678);
+        assert_eq!(compat.st_ino, (1u64 << 32) | 0x1234_5678);
+        assert_eq!(compat.st_blksize, i32::MIN as u32);
+        assert_eq!(compat.st_blocks, u64::MAX);
+        assert_eq!(compat.st_atime, (-10i32) as u32);
+        assert_eq!(compat.st_atime_nsec, 500_000_000);
+        assert_eq!(compat.st_mtime, i64::MAX as u32);
+        assert_eq!(compat.st_mtime_nsec, 999_999_999);
+        assert_eq!(compat.st_ctime, i64::MIN as u32);
+        assert_eq!(compat.st_ctime_nsec, 0);
     }
 }

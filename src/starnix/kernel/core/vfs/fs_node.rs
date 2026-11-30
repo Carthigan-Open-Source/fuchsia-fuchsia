@@ -35,7 +35,7 @@ use starnix_sync::{
     FuseFsNodeInfoLevel, LockDepMutex, LockDepReadGuard, allow_subclass,
 };
 use starnix_types::ownership::{Releasable, ReleaseGuard};
-use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
+use starnix_types::time::timespec_from_time;
 use starnix_uapi::as_any::AsAny;
 use starnix_uapi::auth::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_MKNOD,
@@ -75,6 +75,20 @@ impl Default for FsNodeLinkBehavior {
 
 pub type AppendLockGuard<'a> = RwQueueReadGuard<'a>;
 pub type AppendLockWriteGuard<'a> = RwQueueWriteGuard<'a>;
+
+// Field type of `uapi::stat::st_{a,m,c}time`: `__kernel_ulong_t` (`u64`) in Linux's
+// `arch/x86/include/uapi/asm/stat.h` and `long` (`i64`) in `include/uapi/asm-generic/stat.h`.
+#[cfg(target_arch = "x86_64")]
+type StatTimeSec = uapi::__kernel_ulong_t;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+type StatTimeSec = uapi::c_long;
+
+// Field type of `uapi::stat::st_blksize`: `__kernel_long_t` (`i64`) in Linux's
+// `arch/x86/include/uapi/asm/stat.h` and `int` (`i32`) in `include/uapi/asm-generic/stat.h`.
+#[cfg(target_arch = "x86_64")]
+type StatBlksize = uapi::__kernel_long_t;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+type StatBlksize = uapi::c_int;
 
 atomic_bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2293,16 +2307,21 @@ impl FsNode {
 
         let info = self.fetch_and_refresh_info(current_task)?;
 
+        // Linux's `stat(2)` UAPI defines `struct stat` differently across architectures
+        // (`arch/x86/include/uapi/asm/stat.h` uses `__kernel_ulong_t` for `st_*time` and
+        // `__kernel_long_t` for `st_blksize`/`st_blocks`, while `include/uapi/asm-generic/stat.h`
+        // uses `long` for `st_*time`/`st_blocks` and `int` for `st_blksize`). Convert via C-style
+        // casts rather than fallible `TryFrom` so negative (pre-1970) `time_t` timestamps (see
+        // `stat(3type)`) and full-range `u32` block sizes / `u64` block counts do not fail with
+        // `EINVAL`.
         let time_to_kernel_timespec_pair = |t| {
             let timespec { tv_sec, tv_nsec } = timespec_from_time(t);
-            let time = tv_sec.try_into().map_err(|_| errno!(EINVAL))?;
-            let time_nsec = tv_nsec.try_into().map_err(|_| errno!(EINVAL))?;
-            Ok((time, time_nsec))
+            (tv_sec as StatTimeSec, tv_nsec as uapi::c_ulong)
         };
 
-        let (st_atime, st_atime_nsec) = time_to_kernel_timespec_pair(info.time_access)?;
-        let (st_mtime, st_mtime_nsec) = time_to_kernel_timespec_pair(info.time_modify)?;
-        let (st_ctime, st_ctime_nsec) = time_to_kernel_timespec_pair(info.time_status_change)?;
+        let (st_atime, st_atime_nsec) = time_to_kernel_timespec_pair(info.time_access);
+        let (st_mtime, st_mtime_nsec) = time_to_kernel_timespec_pair(info.time_modify);
+        let (st_ctime, st_ctime_nsec) = time_to_kernel_timespec_pair(info.time_status_change);
 
         Ok(uapi::stat {
             st_dev: self.dev().bits(),
@@ -2313,8 +2332,8 @@ impl FsNode {
             st_gid: info.gid,
             st_rdev: info.rdev.bits(),
             st_size: info.size.try_into().map_err(|_| errno!(EINVAL))?,
-            st_blksize: info.blksize.try_into().map_err(|_| errno!(EINVAL))?,
-            st_blocks: info.blocks.try_into().map_err(|_| errno!(EINVAL))?,
+            st_blksize: u32::try_from(info.blksize).map_err(|_| errno!(EINVAL))? as StatBlksize,
+            st_blocks: info.blocks as uapi::c_long,
             st_atime,
             st_atime_nsec,
             st_mtime,
@@ -2336,12 +2355,8 @@ impl FsNode {
     }
 
     fn statx_timestamp_from_time(time: UtcInstant) -> statx_timestamp {
-        let nanos = time.into_nanos();
-        statx_timestamp {
-            tv_sec: nanos / NANOS_PER_SECOND,
-            tv_nsec: (nanos % NANOS_PER_SECOND) as u32,
-            ..Default::default()
-        }
+        let timespec { tv_sec, tv_nsec } = timespec_from_time(time);
+        statx_timestamp { tv_sec, tv_nsec: tv_nsec as u32, ..Default::default() }
     }
 
     pub fn statx(
@@ -2996,6 +3011,55 @@ mod tests {
             assert_eq!(node.cached_file_mode(), FileMode::IFSOCK | FileMode::from_bits(0o755));
             assert!(node.is_sock());
             assert!(!node.is_reg());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn node_info_negative_timestamps_and_large_stat_fields() {
+        spawn_kernel_and_run(async |current_task| {
+            let created = current_task
+                .fs()
+                .root()
+                .create_node(&current_task, "neg".into(), FileMode::IFREG, DeviceId::NONE)
+                .expect("create_node");
+            let node = &created.entry.node;
+            node.update_info(|info| {
+                info.blocks = usize::MAX;
+                info.blksize = u32::MAX as usize;
+                info.time_access = UtcInstant::from_nanos(-9_500_000_000);
+                info.time_modify = UtcInstant::from_nanos(-1);
+                info.time_status_change = UtcInstant::from_nanos(-1_000_000_000);
+            });
+
+            let stat = node.stat(&current_task).expect("stat");
+            assert_eq!(stat.st_blocks as u64, u64::MAX);
+            assert_eq!(stat.st_blksize, u32::MAX as StatBlksize);
+            assert_eq!(stat.st_atime, (-10i64) as StatTimeSec);
+            assert_eq!(stat.st_atime_nsec, 500_000_000);
+            assert_eq!(stat.st_mtime, (-1i64) as StatTimeSec);
+            assert_eq!(stat.st_mtime_nsec, 999_999_999);
+            assert_eq!(stat.st_ctime, (-1i64) as StatTimeSec);
+            assert_eq!(stat.st_ctime_nsec, 0);
+
+            let statx = node.statx(&current_task, StatxFlags::empty(), 0).expect("statx");
+            assert_eq!(statx.stx_blocks, u64::MAX);
+            assert_eq!(statx.stx_blksize, u32::MAX);
+            assert_eq!(statx.stx_atime.tv_sec, -10);
+            assert_eq!(statx.stx_atime.tv_nsec, 500_000_000);
+            assert_eq!(statx.stx_mtime.tv_sec, -1);
+            assert_eq!(statx.stx_mtime.tv_nsec, 999_999_999);
+            assert_eq!(statx.stx_ctime.tv_sec, -1);
+            assert_eq!(statx.stx_ctime.tv_nsec, 0);
+
+            node.update_info(|info| {
+                info.blksize = u32::MAX as usize + 1;
+            });
+            assert_eq!(node.stat(&current_task).unwrap_err(), errno!(EINVAL));
+            assert_eq!(
+                node.statx(&current_task, StatxFlags::empty(), 0).unwrap_err(),
+                errno!(EINVAL)
+            );
         })
         .await;
     }

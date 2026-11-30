@@ -3283,7 +3283,7 @@ mod arch32 {
     use starnix_uapi::signals::SigSet;
     use starnix_uapi::user_address::{MultiArchUserRef, UserAddress, UserCString, UserRef};
     use starnix_uapi::vfs::EpollEvent;
-    use starnix_uapi::{AT_REMOVEDIR, errno, error, uapi};
+    use starnix_uapi::{AT_REMOVEDIR, error, uapi};
 
     type StatFs64Ptr = MultiArchUserRef<uapi::statfs, uapi::arch32::statfs64>;
 
@@ -3313,7 +3313,7 @@ mod arch32 {
         arch32_stat_buf: UserRef<uapi::arch32::stat64>,
     ) -> Result<(), Errno> {
         let stat_buffer = node.stat(current_task)?;
-        let result: uapi::arch32::stat64 = stat_buffer.try_into().map_err(|_| errno!(EINVAL))?;
+        let result: uapi::arch32::stat64 = stat_buffer.into();
         // Now we copy to the arch32 version and write.
         current_task.write_object(arch32_stat_buf, &result)?;
         Ok(())
