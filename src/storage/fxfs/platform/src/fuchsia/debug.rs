@@ -3,9 +3,10 @@
 // found in the LICENSE file.
 
 use crate::directory::FxDirectory;
+use crate::fuchsia::FxRemoteVolume;
 use crate::fuchsia::errors::map_to_status;
 use crate::volume::FxVolume;
-use crate::volumes_directory::VolumesDirectory;
+use crate::volumes_directory::{MountedVolumeRef, VolumesDirectory};
 use anyhow::{Context, Error};
 use fidl_fuchsia_io as fio;
 use fxfs::filesystem::FxFilesystem;
@@ -497,10 +498,15 @@ impl Directory for ObjectDirectory {
     fn unregister_watcher(self: Arc<Self>, _key: usize) {}
 }
 
+enum DebugVolume {
+    Local(Weak<FxVolume>),
+    Remote(Weak<FxRemoteVolume>),
+}
+
 /// Stores the information to construct the debug directory until it's accessed.
 struct FxfsDebugInfo {
     fs: Weak<FxFilesystem>,
-    volumes: BTreeMap<String, Weak<FxVolume>>,
+    volumes: BTreeMap<String, DebugVolume>,
 }
 
 impl FxfsDebugInfo {
@@ -554,11 +560,24 @@ impl FxfsDebugInfo {
             .add_entry("volumes", volumes_dir.clone())
             .context("Failed to add volumes directory")?;
         for (name, volume) in self.volumes {
-            let volume =
-                volume.upgrade().with_context(|| format!("Failed to upgrade volume \"{name}\""))?;
-            let object_store_dir =
-                ObjectStoreDirectory::new_from_volume(volume, fs.root_store())
-                    .with_context(|| format!("Failed to create volume directory for \"{name}\""))?;
+            let object_store_dir = match volume {
+                DebugVolume::Local(volume) => {
+                    let volume = volume
+                        .upgrade()
+                        .with_context(|| format!("Failed to upgrade volume \"{name}\""))?;
+                    ObjectStoreDirectory::new_from_volume(volume, fs.root_store())
+                }
+                DebugVolume::Remote(volume) => {
+                    let volume = volume
+                        .upgrade()
+                        .with_context(|| format!("Failed to upgrade volume \"{name}\""))?;
+                    ObjectStoreDirectory::new_from_object_store(
+                        volume.store().clone(),
+                        Some(fs.root_store()),
+                    )
+                }
+            }
+            .with_context(|| format!("Failed to create volume directory for \"{name}\""))?;
             volumes_dir
                 .add_entry(&name, object_store_dir.vfs_root.clone())
                 .with_context(|| format!("Failed to add volume directory for \"{name}\""))?;
@@ -626,16 +645,28 @@ fn get_volumes_dir(debug_dir: &Arc<PseudoDirectory>) -> Result<Arc<PseudoDirecto
 fn add_volume(
     debug_dir: &LazyPseudoDirectory<FxfsDebugInfo>,
     name: &str,
-    volume: Arc<FxVolume>,
+    volume: MountedVolumeRef,
     parent_store: Arc<ObjectStore>,
 ) -> Result<(), Error> {
     match debug_dir.state() {
         LazyPseudoDirectoryState::Data(mut debug_info) => {
-            debug_info.volumes.insert(name.to_string(), Arc::downgrade(&volume));
+            let entry = match volume {
+                MountedVolumeRef::Local(volume) => DebugVolume::Local(Arc::downgrade(&volume)),
+                MountedVolumeRef::Remote(volume) => DebugVolume::Remote(Arc::downgrade(&volume)),
+            };
+            debug_info.volumes.insert(name.to_string(), entry);
         }
         LazyPseudoDirectoryState::Directory(debug_dir) => {
-            let object_store_dir = ObjectStoreDirectory::new_from_volume(volume, parent_store)
-                .with_context(|| format!("Failed to create volume directory for \"{name}\""))?;
+            let object_store_dir = match volume {
+                MountedVolumeRef::Local(volume) => {
+                    ObjectStoreDirectory::new_from_volume(volume, parent_store)
+                }
+                MountedVolumeRef::Remote(volume) => ObjectStoreDirectory::new_from_object_store(
+                    volume.store().clone(),
+                    Some(parent_store),
+                ),
+            }
+            .with_context(|| format!("Failed to create volume directory for \"{name}\""))?;
             get_volumes_dir(&debug_dir)?
                 .add_entry(name, object_store_dir.vfs_root.clone())
                 .with_context(|| format!("Failed to add volume entry for \"{name}\""))?;
@@ -1101,6 +1132,55 @@ mod tests {
                 .unwrap();
             let data = file_proxy.read(64).await.unwrap().unwrap();
             assert_eq!(data.len(), 64);
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_debug_directory_remote_volume_entries_lazy_and_live() {
+        use fidl_fuchsia_fxfs as ffxfs;
+
+        let fixture = TestFixture::new().await;
+        {
+            let volumes = fixture.volumes_directory();
+            for name in ["remote_before", "remote_after"] {
+                let vol = volumes
+                    .create_and_mount_volume(name, None, false, CreateOptions::default())
+                    .await
+                    .expect("failed to create volume");
+                let store_id = vol.volume().store().store_object_id();
+                volumes.lock().await.unmount(store_id).await.expect("unmount failed");
+            }
+
+            let debug_dir = create_debug_directory(fixture.fs(), volumes);
+
+            // Mount `remote_before` remotely while `debug_dir` is still lazy.
+            let (before_proxy, before_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+            volumes
+                .mount_remote_volume("remote_before", None, before_server)
+                .await
+                .expect("mount_remote_volume before failed");
+
+            // Materialize `debug_dir` and verify `remote_before` appears.
+            let (debug_dir_proxy, _scope) = serve_debug_dir(debug_dir);
+            debug_dir_proxy.get_flags().await.unwrap().unwrap();
+            verify_debug_directory_entries(&debug_dir_proxy, &["remote_before"]).await;
+
+            // Mount `remote_after` remotely after `debug_dir` is materialized (live update).
+            let (after_proxy, after_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+            volumes
+                .mount_remote_volume("remote_after", None, after_server)
+                .await
+                .expect("mount_remote_volume after failed");
+            verify_debug_directory_entries(&debug_dir_proxy, &["remote_after", "remote_before"])
+                .await;
+
+            // Closing removes entries from the materialized debug directory.
+            before_proxy.close().await.unwrap().unwrap();
+            verify_debug_directory_entries(&debug_dir_proxy, &["remote_after"]).await;
+
+            after_proxy.close().await.unwrap().unwrap();
+            verify_debug_directory_entries(&debug_dir_proxy, &[]).await;
         }
         fixture.close().await;
     }

@@ -25,11 +25,13 @@ use fidl_fuchsia_fxfs::{
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectTree, FsInspectVolume};
 use fuchsia_async as fasync;
+use fuchsia_sync::Mutex;
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{FlushReason, ForceMajor, FxFilesystem};
 use fxfs::fsck;
+use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::*;
 use fxfs::object_store::transaction::{LockKey, Options, ReservationOptions, lock_keys};
 use fxfs::object_store::volume::RootVolume;
@@ -44,6 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use vfs::directory::entry_container::MutableDirectory;
 use vfs::directory::helper::DirectlyMutable;
+use vfs::execution_scope::ExecutionScope;
 const MEBIBYTE: u64 = 1024 * 1024;
 
 struct ProfileState {
@@ -60,11 +63,20 @@ struct ProfileState {
 pub struct VolumesDirectory {
     root_volume: RootVolume,
     directory_node: Arc<vfs::directory::immutable::Simple>,
-    mounted_volumes: futures::lock::Mutex<HashMap<u64, MountedVolume>>,
+    // Serializes volume lifecycle operations (mount, unmount, remove, check, install, terminate,
+    // and profile setup/teardown). Never acquired from `report_pager_dirty` so awaiting
+    // `scope.wait()` / `pager_scope.wait()` during unmount cannot deadlock with
+    // `flush-before-mark-dirty` tasks holding an active scope guard.
+    mount_lock: futures::lock::Mutex<()>,
+    // Leaf synchronous lock protecting the mounted-volume map; never held across `.await` or
+    // external callbacks.
+    mounted_volumes: Mutex<HashMap<u64, MountedVolume>>,
+    // Coalesces concurrent `flush-before-mark-dirty` flushes under critical memory pressure.
+    critical_flush_lock: futures::lock::Mutex<()>,
     inspect_tree: Weak<FsInspectTree>,
     mem_monitor: Option<MemoryPressureMonitor>,
     page_fault_counter: Arc<PageFaultCounter>,
-    // The state of profile recordings. Should be locked *after* mounted_volumes.
+    // The state of profile recordings. Should be locked *after* mount_lock.
     profiling_state: futures::lock::Mutex<Option<ProfileState>>,
 
     /// A running estimate of the number of dirty bytes outstanding in all pager-backed VMOs across
@@ -78,7 +90,7 @@ pub struct VolumesDirectory {
     // A callback to invoke when a volume is added.  When the volume is removed, this is called
     // again with `None` as the second parameter.
     on_volume_added:
-        OnceLock<Box<dyn Fn(&str, Option<(Arc<FxVolume>, Arc<ObjectStore>)>) + Send + Sync>>,
+        OnceLock<Box<dyn Fn(&str, Option<(MountedVolumeRef, Arc<ObjectStore>)>) + Send + Sync>>,
 
     /// The cache configuration to use under different memory pressure levels.
     memory_pressure_config: MemoryPressureConfig,
@@ -91,16 +103,62 @@ pub struct VolumesDirectory {
 /// volume creation/removal ops) should exist on this guard instead of VolumesDirectory.
 pub struct MountedVolumesGuard<'a> {
     volumes_directory: Arc<VolumesDirectory>,
-    mounted_volumes: futures::lock::MutexGuard<'a, HashMap<u64, MountedVolume>>,
+    _guard: futures::lock::MutexGuard<'a, ()>,
+}
+
+#[derive(Clone)]
+pub enum MountedVolumeRef {
+    Local(Arc<FxVolume>),
+    Remote(Arc<FxRemoteVolume>),
+}
+
+#[derive(Clone)]
+enum MountedVolumeKind {
+    Local(FxVolumeAndRoot),
+    Remote(Arc<FxRemoteVolume>),
+}
+
+impl MountedVolumeKind {
+    fn name(&self) -> &str {
+        match self {
+            Self::Local(volume) => volume.volume().name(),
+            Self::Remote(remote) => remote.name(),
+        }
+    }
+
+    fn try_active_guard(&self) -> Option<vfs::execution_scope::ActiveGuard> {
+        match self {
+            Self::Local(volume) => volume.volume().scope().try_active_guard(),
+            Self::Remote(remote) => remote.pager_scope().try_active_guard(),
+        }
+    }
+
+    fn clear_caches(&self) {
+        match self {
+            Self::Local(volume) => volume.volume().clear_caches(),
+            Self::Remote(remote) => remote.clear_caches(),
+        }
+    }
+
+    async fn minimize_memory(&self) {
+        match self {
+            Self::Local(volume) => volume.volume().minimize_memory().await,
+            Self::Remote(remote) => remote.minimize_memory().await,
+        }
+    }
 }
 
 struct MountedVolume {
     sequence: u64,
-    volume: FxVolumeAndRoot,
-    remote_volume: Option<Arc<FxRemoteVolume>>,
+    kind: MountedVolumeKind,
 
     // True if the volume was forcibly locked.
     locked: bool,
+}
+
+fn next_mount_sequence() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) enum Mode {
@@ -109,6 +167,22 @@ pub(crate) enum Mode {
 }
 
 impl MountedVolumesGuard<'_> {
+    fn has_mount(&self, store_id: u64) -> bool {
+        self.volumes_directory.mounted_volumes.lock().contains_key(&store_id)
+    }
+
+    fn has_mount_with_sequence(&self, store_id: u64, sequence: u64) -> bool {
+        matches!(
+            self.volumes_directory.mounted_volumes.lock().get(&store_id),
+            Some(m) if m.sequence == sequence
+        )
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.volumes_directory.mounted_volumes.lock().is_empty()
+    }
+
     /// Creates or mounts a volume. If |crypt| is set, the volume will be created or mounted as
     /// encrypted. The volume is mounted according to |as_blob|.
     async fn create_or_mount_volume(
@@ -137,10 +211,7 @@ impl MountedVolumesGuard<'_> {
                 self.volumes_directory.root_volume.volume(name, StoreOptions { crypt }).await?
             }
         };
-        ensure!(
-            !self.mounted_volumes.contains_key(&store.store_object_id()),
-            FxfsError::AlreadyBound
-        );
+        ensure!(!self.has_mount(store.store_object_id()), FxfsError::AlreadyBound);
 
         let volume = if as_blob {
             self.mount_store::<BlobDirectory>(
@@ -192,7 +263,7 @@ impl MountedVolumesGuard<'_> {
         let store = self.volumes_directory.root_volume.volume(name, StoreOptions { crypt }).await?;
 
         let store_object_id = store.store_object_id();
-        ensure!(!self.mounted_volumes.contains_key(&store_object_id), FxfsError::AlreadyBound);
+        ensure!(!self.has_mount(store_object_id), FxfsError::AlreadyBound);
 
         // Wait for any initial graveyard reaping queued on volume unlock or filesystem open to
         // finish before flushing the store, so the background reaper task cannot mutate the
@@ -211,25 +282,16 @@ impl MountedVolumesGuard<'_> {
 
         let guid = store.guid();
         let root_dir_id = store.root_directory_object_id();
-
-        let fx_volume_and_root = self
-            .mount_store::<FxDirectory>(
-                name,
-                store.clone(),
-                self.volumes_directory.memory_pressure_config,
-            )
-            .await?;
-        let fx_volume = fx_volume_and_root.volume().clone();
-        let sequence = self.mounted_volumes.get(&store_object_id).unwrap().sequence;
+        let sequence = next_mount_sequence();
+        let fs_id = zx::Event::create().koid()?.raw_koid();
 
         let volumes_dir_weak = Arc::downgrade(&self.volumes_directory);
         let unmount_fn: UnmountFn = Box::new(move || {
             Box::pin(async move {
                 if let Some(volumes_dir) = volumes_dir_weak.upgrade() {
                     let mut mounted_volumes = volumes_dir.lock().await;
-                    match mounted_volumes.mounted_volumes.get(&store_object_id) {
-                        Some(m) if m.sequence == sequence => {}
-                        _ => return Ok(()),
+                    if !mounted_volumes.has_mount_with_sequence(store_object_id, sequence) {
+                        return Ok(());
                     }
                     let root_store = volumes_dir.root_volume.volume_directory().store();
                     let fs = root_store.filesystem();
@@ -240,26 +302,37 @@ impl MountedVolumesGuard<'_> {
                             volumes_dir.root_volume.volume_directory().object_id(),
                         )])
                         .await;
-                    if let Ok(volume) = mounted_volumes.unmount(store_object_id).await {
-                        volume.admin_scope().shutdown();
-                    }
+                    mounted_volumes.unmount_remote_for_close(store_object_id, sequence).await;
                 }
                 Ok(())
             })
         });
 
-        let remote_vol = FxRemoteVolume::new(store.clone(), Some(fx_volume), Some(unmount_fn));
+        let remote_vol = FxRemoteVolume::new_for_mount(
+            Arc::downgrade(&self.volumes_directory),
+            store.clone(),
+            fs_id,
+            name.to_owned(),
+            self.volumes_directory.page_fault_counter.clone(),
+            Some(unmount_fn),
+        )?;
         let initial_layers = match remote_vol.get_layer_set().await {
             Ok(layers) => layers,
             Err(e) => {
-                let _ = self.unmount(store_object_id).await;
+                remote_vol.terminate_storage().await;
                 return Err(e);
             }
         };
-
-        if let Some(mounted_volume) = self.mounted_volumes.get_mut(&store_object_id) {
-            mounted_volume.remote_volume = Some(remote_vol.clone());
-        }
+        remote_vol.start_background_task(
+            self.volumes_directory.memory_pressure_config,
+            self.volumes_directory.mem_monitor.as_ref(),
+        );
+        self.register_mount(
+            sequence,
+            store_object_id,
+            name,
+            MountedVolumeKind::Remote(remote_vol.clone()),
+        );
 
         remote_vol.serve(server_end.into_stream());
 
@@ -286,11 +359,19 @@ impl MountedVolumesGuard<'_> {
             .await
             .map_err(map_to_status)?
             .ok_or(zx::Status::NOT_FOUND)?;
-        if let Some(MountedVolume { volume, .. }) = self.mounted_volumes.get(&store_object_id) {
-            let is_blob = volume.root().clone().into_any().downcast::<BlobDirectory>().is_ok();
-            Ok((volume.clone(), is_blob))
-        } else {
-            Err(zx::Status::UNAVAILABLE)
+        let kind = self
+            .volumes_directory
+            .mounted_volumes
+            .lock()
+            .get(&store_object_id)
+            .map(|m| m.kind.clone());
+        match kind {
+            Some(MountedVolumeKind::Local(volume)) => {
+                let is_blob = volume.root().clone().into_any().downcast::<BlobDirectory>().is_ok();
+                Ok((volume, is_blob))
+            }
+            Some(MountedVolumeKind::Remote(_)) => Err(zx::Status::NOT_SUPPORTED),
+            None => Err(zx::Status::UNAVAILABLE),
         }
     }
 
@@ -341,43 +422,95 @@ impl MountedVolumesGuard<'_> {
 
     /// Adds a volume (`FxVolumeAndRoot`) into the mount list.
     pub fn add_mount(&mut self, name: &str, volume: &FxVolumeAndRoot) {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        self.mounted_volumes.insert(
+        self.register_mount(
+            next_mount_sequence(),
             volume.volume().store().store_object_id(),
-            MountedVolume { sequence, volume: volume.clone(), remote_volume: None, locked: false },
+            name,
+            MountedVolumeKind::Local(volume.clone()),
         );
+    }
+
+    fn register_mount(
+        &mut self,
+        sequence: u64,
+        store_id: u64,
+        name: &str,
+        kind: MountedVolumeKind,
+    ) {
+        self.volumes_directory
+            .mounted_volumes
+            .lock()
+            .insert(store_id, MountedVolume { sequence, kind: kind.clone(), locked: false });
         if let Some(inspect) = self.volumes_directory.inspect_tree.upgrade() {
-            inspect.register_volume(
-                name.to_string(),
-                Arc::downgrade(volume.volume()) as Weak<dyn FsInspectVolume + Send + Sync>,
-            )
+            let weak: Weak<dyn FsInspectVolume + Send + Sync> = match &kind {
+                MountedVolumeKind::Local(volume) => {
+                    Arc::downgrade(volume.volume()) as Weak<dyn FsInspectVolume + Send + Sync>
+                }
+                MountedVolumeKind::Remote(remote) => {
+                    Arc::downgrade(remote) as Weak<dyn FsInspectVolume + Send + Sync>
+                }
+            };
+            inspect.register_volume(name.to_string(), weak);
         }
         if let Some(callback) = self.volumes_directory.on_volume_added.get() {
+            let vol_ref = match &kind {
+                MountedVolumeKind::Local(volume) => {
+                    MountedVolumeRef::Local(volume.volume().clone())
+                }
+                MountedVolumeKind::Remote(remote) => MountedVolumeRef::Remote(remote.clone()),
+            };
             callback(
                 name,
-                Some((
-                    volume.volume().clone(),
-                    self.volumes_directory.root_volume.filesystem().root_store(),
-                )),
+                Some((vol_ref, self.volumes_directory.root_volume.filesystem().root_store())),
             );
         }
     }
 
-    async fn lock_mount(&self, mounted_volume: &mut MountedVolume) {
-        let MountedVolume { volume, locked, .. } = mounted_volume;
-
+    fn unregister_mount(&self, name: &str, locked: bool) {
         if let Some(callback) = self.volumes_directory.on_volume_added.get() {
-            callback(&volume.volume().name(), None);
+            callback(name, None);
         }
-        if !*locked {
-            if let Some(inspect) = self.volumes_directory.inspect_tree.upgrade() {
-                inspect.unregister_volume(volume.volume().name());
+        if !locked && let Some(inspect) = self.volumes_directory.inspect_tree.upgrade() {
+            inspect.unregister_volume(name);
+        }
+    }
+
+    async fn unmount_remote_for_close(&mut self, store_id: u64, sequence: u64) {
+        let mut mounted_volume = {
+            let mut mounted = self.volumes_directory.mounted_volumes.lock();
+            let Some(m) = mounted.get(&store_id) else {
+                return;
+            };
+            if m.sequence != sequence {
+                return;
             }
-            // We must make sure to remove the root entry which holds strong references to the
-            // volume since otherwise `Volume::try_unwrap` might fail.
-            let _ = volume.outgoing_dir().remove_entry("root", true);
-            volume.volume().terminate().await;
+            mounted.remove(&store_id).unwrap()
+        };
+        if let MountedVolumeKind::Remote(remote_volume) = &mounted_volume.kind {
+            self.unregister_mount(mounted_volume.kind.name(), mounted_volume.locked);
+            if !mounted_volume.locked {
+                remote_volume.terminate_storage().await;
+                mounted_volume.locked = true;
+            }
+        }
+    }
+
+    async fn lock_mount(&self, mounted_volume: &mut MountedVolume) {
+        let MountedVolume { kind, locked, .. } = mounted_volume;
+
+        self.unregister_mount(kind.name(), *locked);
+        if !*locked {
+            match kind {
+                MountedVolumeKind::Local(volume) => {
+                    // We must make sure to remove the root entry which holds strong references to
+                    // the volume since otherwise `Volume::try_unwrap` might fail.
+                    let _ = volume.outgoing_dir().remove_entry("root", true);
+                    volume.volume().terminate().await;
+                }
+                MountedVolumeKind::Remote(remote_volume) => {
+                    remote_volume.terminate().await;
+                }
+            }
             *locked = true;
         }
     }
@@ -395,7 +528,7 @@ impl MountedVolumesGuard<'_> {
             .await?;
 
         // Cowardly refuse to delete a mounted volume.
-        ensure!(!self.mounted_volumes.contains_key(&object_id), FxfsError::AlreadyBound);
+        ensure!(!self.has_mount(object_id), FxfsError::AlreadyBound);
         let directory_node = self.volumes_directory.directory_node.clone();
         self.volumes_directory
             .root_volume
@@ -408,15 +541,13 @@ impl MountedVolumesGuard<'_> {
     }
 
     async fn terminate(&mut self) {
-        let mut volumes = std::mem::take(&mut *self.mounted_volumes);
+        let mut volumes = std::mem::take(&mut *self.volumes_directory.mounted_volumes.lock());
         for mounted_volume in volumes.values_mut() {
-            if let Some(remote_volume) = &mounted_volume.remote_volume {
-                remote_volume.shutdown();
-                remote_volume.wait().await;
+            if let MountedVolumeKind::Local(volume) = &mounted_volume.kind {
+                let admin_scope = volume.admin_scope();
+                admin_scope.shutdown();
+                admin_scope.wait().await;
             }
-            let admin_scope = mounted_volume.volume.admin_scope();
-            admin_scope.shutdown();
-            admin_scope.wait().await;
 
             self.lock_mount(mounted_volume).await;
         }
@@ -426,20 +557,31 @@ impl MountedVolumesGuard<'_> {
     // necessary.
     //
     // NOTE: This will not terminate any connections on the admin scope.
-    pub async fn unmount(&mut self, store_id: u64) -> Result<FxVolumeAndRoot, Error> {
-        let mut mounted_volume =
-            self.mounted_volumes.remove(&store_id).ok_or(FxfsError::NotFound)?;
+    pub async fn unmount(&mut self, store_id: u64) -> Result<Option<FxVolumeAndRoot>, Error> {
+        let mut mounted_volume = self
+            .volumes_directory
+            .mounted_volumes
+            .lock()
+            .remove(&store_id)
+            .ok_or(FxfsError::NotFound)?;
         self.lock_mount(&mut mounted_volume).await;
-        Ok(mounted_volume.volume)
+        Ok(match mounted_volume.kind {
+            MountedVolumeKind::Local(volume) => Some(volume),
+            MountedVolumeKind::Remote(_) => None,
+        })
     }
 
     // Auto-unmount the volume when the last connection to the volume is closed.
     fn auto_unmount(&self, store_id: u64) {
         let volumes_directory = self.volumes_directory.clone();
-        let mounted_volume = self.mounted_volumes.get(&store_id).unwrap();
-        let sequence = mounted_volume.sequence;
-        let admin_scope = mounted_volume.volume.admin_scope().clone();
-        let scope = mounted_volume.volume.volume().scope().clone();
+        let (sequence, admin_scope, scope) = {
+            let mounted = self.volumes_directory.mounted_volumes.lock();
+            let mounted_volume = mounted.get(&store_id).unwrap();
+            let MountedVolumeKind::Local(volume) = &mounted_volume.kind else {
+                return;
+            };
+            (mounted_volume.sequence, volume.admin_scope().clone(), volume.volume().scope().clone())
+        };
         fasync::Task::spawn(
             async move {
                 // Check the admin_scope first because once that has finished, there can never be
@@ -450,9 +592,8 @@ impl MountedVolumesGuard<'_> {
                 // Check that the same volume is still mounted i.e. there wasn't an explicit
                 // unmount.
                 let mut mounted_volumes = volumes_directory.lock().await;
-                match mounted_volumes.mounted_volumes.get(&store_id) {
-                    Some(m) if m.sequence == sequence => {}
-                    _ => return,
+                if !mounted_volumes.has_mount_with_sequence(store_id, sequence) {
+                    return;
                 }
 
                 warn!(store_id; "Last connection to volume closed without unmount, shutting down");
@@ -491,7 +632,9 @@ impl VolumesDirectory {
         let me = Arc::new(Self {
             root_volume,
             directory_node: vfs::directory::immutable::simple(),
-            mounted_volumes: futures::lock::Mutex::new(HashMap::default()),
+            mount_lock: futures::lock::Mutex::new(()),
+            mounted_volumes: Mutex::new(HashMap::default()),
+            critical_flush_lock: futures::lock::Mutex::new(()),
             inspect_tree,
             mem_monitor,
             page_fault_counter,
@@ -538,9 +681,9 @@ impl VolumesDirectory {
     /// mounted volumes and filesystem metadata stores.
     pub async fn clear_caches(&self) {
         let volumes: Vec<_> =
-            self.mounted_volumes.lock().await.values().map(|v| v.volume.volume().clone()).collect();
-        for volume in volumes {
-            volume.clear_caches();
+            self.mounted_volumes.lock().values().map(|v| v.kind.clone()).collect();
+        for kind in volumes {
+            kind.clear_caches();
         }
         let fs = self.root_volume.filesystem();
         fs.root_store().clear_caches();
@@ -555,8 +698,8 @@ impl VolumesDirectory {
         volume_name: &str,
         profile_name: &str,
     ) -> Result<(), zx::Status> {
-        // Volumes lock is taken first to provide consistent lock ordering with mounting a volume.
-        let volumes = self.mounted_volumes.lock().await;
+        // Mount lock is taken first to provide consistent lock ordering with mounting a volume.
+        let _volumes = self.lock().await;
         let state = self.profiling_state.lock().await;
 
         // Only allow deletion when no operations are in flight. This removes confusion around
@@ -568,17 +711,26 @@ impl VolumesDirectory {
             warn!("Failing profile deletion while profile operations are in flight.");
             return Err(zx::Status::SHOULD_WAIT);
         }
-        for MountedVolume { volume, .. } in volumes.values() {
-            if volume.volume().name() == volume_name {
+        let target_kind = self
+            .mounted_volumes
+            .lock()
+            .values()
+            .find(|MountedVolume { kind, .. }| kind.name() == volume_name)
+            .map(|MountedVolume { kind, .. }| kind.clone());
+        match target_kind {
+            Some(MountedVolumeKind::Local(volume)) => {
                 let dir = Arc::new(FxDirectory::new(
                     None,
                     volume.volume().get_profile_directory().await.map_err(map_to_status)?,
                 ));
-                return dir.unlink(profile_name, false).await;
+                dir.unlink(profile_name, false).await
+            }
+            Some(MountedVolumeKind::Remote(_)) => Err(zx::Status::NOT_SUPPORTED),
+            None => {
+                warn!(volume_name, profile_name; "Volume not found while deleting profile");
+                Err(zx::Status::NOT_FOUND)
             }
         }
-        warn!(volume_name, profile_name; "Volume not found while deleting profile");
-        Err(zx::Status::NOT_FOUND)
     }
 
     pub fn memory_pressure_monitor(&self) -> Option<&MemoryPressureMonitor> {
@@ -589,17 +741,20 @@ impl VolumesDirectory {
     pub async fn stop_profile_tasks(self: &Arc<Self>) {
         let mut state;
         let volumes;
-        // Take the mounted_volumes lock first to keep consistent lock ordering with other
-        // operations, but don't need to hold it for the entire operation. We need to take the
-        // profiling_state lock before the mounted_volumes lock is dropped to ensure that another
-        // thread doesn't mount a volume and start a profile task on it in between.
+        // Take `mount_lock` first to keep consistent lock ordering with other operations, but
+        // don't need to hold it for the entire operation. We need to take `profiling_state` before
+        // `mount_lock` is dropped to ensure that another thread doesn't mount a volume and start a
+        // profile task on it in between.
         {
+            let _guard = self.lock().await;
             volumes = self
                 .mounted_volumes
                 .lock()
-                .await
                 .values()
-                .map(|v| v.volume.volume().clone()) // Clones of each FxVolume.
+                .filter_map(|v| match &v.kind {
+                    MountedVolumeKind::Local(volume) => Some(volume.volume().clone()),
+                    MountedVolumeKind::Remote(_) => None,
+                })
                 .collect::<Vec<Arc<FxVolume>>>();
             state = self.profiling_state.lock().await;
         }
@@ -647,7 +802,16 @@ impl VolumesDirectory {
                 }
             }
             None => {
-                for MountedVolume { volume, .. } in volumes.mounted_volumes.values() {
+                let local_volumes: Vec<FxVolumeAndRoot> = self
+                    .mounted_volumes
+                    .lock()
+                    .values()
+                    .filter_map(|MountedVolume { kind, .. }| match kind {
+                        MountedVolumeKind::Local(volume) => Some(volume.clone()),
+                        MountedVolumeKind::Remote(_) => None,
+                    })
+                    .collect();
+                for volume in local_volumes {
                     let is_blob =
                         volume.root().clone().into_any().downcast::<BlobDirectory>().is_ok();
                     if is_blob {
@@ -799,7 +963,7 @@ impl VolumesDirectory {
     pub async fn lock<'a>(self: &'a Arc<Self>) -> MountedVolumesGuard<'a> {
         MountedVolumesGuard {
             volumes_directory: self.clone(),
-            mounted_volumes: self.mounted_volumes.lock().await,
+            _guard: self.mount_lock.lock().await,
         }
     }
 
@@ -1141,21 +1305,23 @@ impl VolumesDirectory {
 
     /// Reports that a certain number of bytes will be dirtied in a pager-backed VMO. If the memory
     /// pressure level is critical and fxfs has lots of dirty pages then a new task will be spawned
-    /// in `volume` to flush the dirty pages before `mark_dirty` is called. If the memory pressure
-    /// level is not critical then `mark_dirty` will be synchronously called.
+    /// onto `executor` guarded by `scope` to flush the dirty pages before `mark_dirty` is called.
+    /// If the memory pressure level is not critical then `mark_dirty` will be synchronously called.
     pub fn report_pager_dirty(
         self: Arc<Self>,
         byte_count: u64,
-        volume: Arc<FxVolume>,
+        scope: &ExecutionScope,
+        executor: &fasync::EHandle,
         mark_dirty: impl FnOnce() + Send + 'static,
     ) {
         if !self.is_flush_required_to_dirty(byte_count) {
             self.pager_dirty_bytes_count.fetch_add(byte_count);
             mark_dirty();
-        } else {
-            volume.spawn(
+        } else if let Some(guard) = scope.try_active_guard() {
+            executor.spawn_detached(FutureWithGuard::new(
+                guard,
                 async move {
-                    let volumes = self.mounted_volumes.lock().await;
+                    let _flush_guard = self.critical_flush_lock.lock().await;
 
                     // Re-check the number of outstanding pager dirty bytes because another thread
                     // could have raced and flushed the volumes first.
@@ -1167,11 +1333,21 @@ impl VolumesDirectory {
                             self.max_dirty_bytes_when_critical.load(Ordering::Relaxed) / MEBIBYTE
                         );
 
+                        let kinds: Vec<_> = self
+                            .mounted_volumes
+                            .lock()
+                            .values()
+                            .filter_map(|v| {
+                                let guard = v.kind.try_active_guard()?;
+                                Some((v.kind.clone(), guard))
+                            })
+                            .collect();
                         let flushes = FuturesUnordered::new();
-                        for MountedVolume { volume, .. } in volumes.values() {
-                            let vol = volume.volume().clone();
+                        for (kind, guard) in kinds {
                             flushes.push(async move {
-                                vol.minimize_memory().await;
+                                kind.minimize_memory().await;
+                                drop(kind);
+                                drop(guard);
                             });
                         }
 
@@ -1181,7 +1357,7 @@ impl VolumesDirectory {
                     mark_dirty();
                 }
                 .trace(trace_future_args!("flush-before-mark-dirty")),
-            )
+            ))
         }
     }
 
@@ -1309,7 +1485,7 @@ impl VolumesDirectory {
                         .send()
                         .unwrap_or_else(|e| warn!("Failed to send shutdown response: {}", e));
 
-                    if let Ok(volume) = maybe_volume {
+                    if let Ok(Some(volume)) = maybe_volume {
                         // NOTE: After calling this, this task might be dropped at the next await
                         // point.
                         volume.admin_scope().shutdown();
@@ -1336,7 +1512,7 @@ impl VolumesDirectory {
     /// volume so the volume's layers can be accessed. Note that this can only be set once per
     /// VolumesDirectory; repeated calls will panic.
     pub fn set_on_mount_callback<
-        F: Fn(&str, Option<(Arc<FxVolume>, Arc<ObjectStore>)>) + Send + Sync + 'static,
+        F: Fn(&str, Option<(MountedVolumeRef, Arc<ObjectStore>)>) + Send + Sync + 'static,
     >(
         &self,
         callback: F,
@@ -1352,14 +1528,17 @@ impl VolumesDirectory {
     ) -> Result<(), Error> {
         let guard = self.lock().await;
         info!("installing {src}/{image_file} -> {dst}");
-        for MountedVolume { volume, .. } in guard.mounted_volumes.values() {
-            if volume.volume().name() == src {
-                return Err(zx::Status::ALREADY_BOUND)
-                    .with_context(|| format!("volume {src} is already mounted"));
-            }
-            if volume.volume().name() == dst {
-                return Err(zx::Status::ALREADY_BOUND)
-                    .with_context(|| format!("volume {dst} is already mounted"));
+        {
+            let mounted_volumes = self.mounted_volumes.lock();
+            for MountedVolume { kind, .. } in mounted_volumes.values() {
+                if kind.name() == src {
+                    return Err(zx::Status::ALREADY_BOUND)
+                        .with_context(|| format!("volume {src} is already mounted"));
+                }
+                if kind.name() == dst {
+                    return Err(zx::Status::ALREADY_BOUND)
+                        .with_context(|| format!("volume {dst} is already mounted"));
+                }
             }
         }
         guard.volumes_directory.root_volume.install_volume(&src, &image_file, &dst).await?;
@@ -2062,7 +2241,7 @@ mod tests {
                 // The volume should get unmounted a short time later.
                 let mut count = 0;
                 loop {
-                    if volumes_directory.mounted_volumes.lock().await.is_empty() {
+                    if volumes_directory.lock().await.is_empty() {
                         break;
                     }
                     count += 1;
@@ -2288,7 +2467,7 @@ mod tests {
 
         admin_proxy.shutdown().await.expect("shutdown failed");
 
-        assert!(volumes_directory.mounted_volumes.lock().await.is_empty());
+        assert!(volumes_directory.lock().await.is_empty());
     }
 
     #[fuchsia::test]
@@ -4151,7 +4330,7 @@ mod tests {
             loop {
                 {
                     let guard = volumes_directory.lock().await;
-                    if !guard.mounted_volumes.contains_key(&store_id) {
+                    if !guard.has_mount(store_id) {
                         break;
                     }
                 }
@@ -4168,13 +4347,13 @@ mod tests {
     async fn test_setup() -> (OpenFxFilesystem, Arc<VolumesDirectory>) {
         let device = DeviceHolder::new(FakeDevice::new(8192, 512));
         let filesystem = FxFilesystemBuilder::new().format(device).await.unwrap();
-        let blob_resupplied_count =
+        let page_fault_counter =
             Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
         let volumes_directory = VolumesDirectory::new(
             root_volume(filesystem.clone()).await.unwrap(),
             Weak::new(),
             None,
-            blob_resupplied_count,
+            page_fault_counter,
             MemoryPressureConfig::default(),
         )
         .await
@@ -4271,7 +4450,7 @@ mod tests {
         loop {
             {
                 let guard = volumes_directory.lock().await;
-                if guard.mounted_volumes.is_empty() {
+                if guard.is_empty() {
                     break;
                 }
             }
@@ -4339,7 +4518,7 @@ mod tests {
             .unwrap();
 
         // Volume is currently mounted.
-        assert!(volumes_directory.lock().await.mounted_volumes.contains_key(&store_id));
+        assert!(volumes_directory.lock().await.has_mount(store_id));
 
         // Call close on RemoteVolume proxy.
         let close_res = remote_proxy.close().await.expect("close FIDL failed");
@@ -4349,7 +4528,7 @@ mod tests {
         loop {
             {
                 let guard = volumes_directory.lock().await;
-                if !guard.mounted_volumes.contains_key(&store_id) {
+                if !guard.has_mount(store_id) {
                     break;
                 }
             }
@@ -4387,7 +4566,7 @@ mod tests {
             .unwrap();
 
         // Volume is currently mounted.
-        assert!(volumes_directory.lock().await.mounted_volumes.contains_key(&store_id));
+        assert!(volumes_directory.lock().await.has_mount(store_id));
 
         // Drop the client proxy (simulates client disconnect / crash).
         drop(remote_proxy);
@@ -4396,7 +4575,7 @@ mod tests {
         loop {
             {
                 let guard = volumes_directory.lock().await;
-                if !guard.mounted_volumes.contains_key(&store_id) {
+                if !guard.has_mount(store_id) {
                     break;
                 }
             }
@@ -4450,7 +4629,7 @@ mod tests {
         loop {
             {
                 let guard = volumes_directory.lock().await;
-                if !guard.mounted_volumes.contains_key(&store_id) {
+                if !guard.has_mount(store_id) {
                     break;
                 }
             }
@@ -4673,6 +4852,372 @@ mod tests {
         let close_res = remote_proxy.close().await.expect("close FIDL failed");
         assert!(close_res.is_ok());
 
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_remote_volume_unmount_under_critical_memory_pressure_does_not_deadlock() {
+        use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
+
+        let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+        let filesystem = FxFilesystem::new_empty(device).await.unwrap();
+        let (mem_pressure_proxy, watcher_server) = create_proxy();
+        let mem_monitor = MemoryPressureMonitor::try_from(watcher_server).unwrap();
+        let page_fault_counter =
+            Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
+        let volumes_directory = VolumesDirectory::new(
+            root_volume(filesystem.clone()).await.unwrap(),
+            Weak::new(),
+            Some(mem_monitor),
+            page_fault_counter,
+            MemoryPressureConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        mem_pressure_proxy
+            .on_level_changed(MemoryPressureLevel::Critical)
+            .await
+            .expect("memory pressure FIDL");
+
+        let (store_id, file_id) = {
+            let vol = volumes_directory
+                .create_and_mount_volume("crit_remote_vol", None, false, CreateOptions::default())
+                .await
+                .unwrap();
+            let store = vol.volume().store();
+            let store_id = store.store_object_id();
+            let root_dir = vol.root_dir();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.directory().object_id())],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let file_id = root_dir
+                .directory()
+                .create_child_file(&mut transaction, "f")
+                .await
+                .unwrap()
+                .object_id();
+            transaction.commit().await.unwrap();
+            volumes_directory.lock().await.unmount(store_id).await.unwrap();
+            (store_id, file_id)
+        };
+
+        // Case 1: Holding `mount_lock` (`volumes_directory.lock().await`) while a critical-pressure
+        // `report_pager_dirty` flush runs must not deadlock, and calling `unmount` afterward works.
+        {
+            let (remote_proxy, remote_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+            volumes_directory
+                .mount_remote_volume("crit_remote_vol", None, remote_server)
+                .await
+                .unwrap();
+
+            let (file_proxy, file_server) = create_proxy::<fio::FileMarker>();
+            let info = remote_proxy.open_file(file_id, file_server).await.unwrap().unwrap();
+            file_proxy.resize((page_size() * 2).into()).await.unwrap().unwrap();
+            file_proxy.sync().await.unwrap().unwrap();
+            let child_vmo = file_proxy
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(info.stream);
+            drop(file_proxy);
+
+            volumes_directory.max_dirty_bytes_when_critical.store(1, Ordering::Relaxed);
+            let mut mount_guard = volumes_directory.lock().await;
+            unblock(move || child_vmo.write(&[0xab], 0)).await.unwrap();
+            assert!(matches!(mount_guard.unmount(store_id).await.unwrap(), None));
+            drop(remote_proxy);
+        }
+
+        // Case 2: Concurrent `report_pager_dirty` (holding `pager_scope` guard) and
+        // `RemoteVolume.Close` (`unmount_remote_for_close`) must not deadlock.
+        {
+            let (remote_proxy, remote_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+            volumes_directory
+                .mount_remote_volume("crit_remote_vol", None, remote_server)
+                .await
+                .unwrap();
+
+            let (file_proxy, file_server) = create_proxy::<fio::FileMarker>();
+            let info = remote_proxy.open_file(file_id, file_server).await.unwrap().unwrap();
+            let child_vmo = file_proxy
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(info.stream);
+            drop(file_proxy);
+
+            let (write_res, close_res) = join!(
+                unblock(move || child_vmo.write(&[0xcd], page_size().get())),
+                remote_proxy.close(),
+            );
+            assert!(
+                write_res.is_ok() || matches!(write_res, Err(Status::BAD_STATE | Status::IO)),
+                "unexpected write_res: {write_res:?}"
+            );
+            close_res.unwrap().unwrap();
+            assert!(!volumes_directory.lock().await.has_mount(store_id));
+        }
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_mount_remote_volume_uses_standalone_remote_mount() {
+        let (filesystem, volumes_directory) = test_setup().await;
+        let crypt = Arc::new(new_insecure_crypt());
+
+        let store_id = {
+            let volume = volumes_directory
+                .create_and_mount_volume(
+                    "standalone_remote_vol",
+                    Some(crypt.clone()),
+                    false,
+                    CreateOptions::default(),
+                )
+                .await
+                .expect("create_and_mount_volume failed");
+            let store_id = volume.volume().store().store_object_id();
+            assert!(matches!(
+                volumes_directory.lock().await.unmount(store_id).await.expect("unmount failed"),
+                Some(_)
+            ));
+            store_id
+        };
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory
+            .mount_remote_volume("standalone_remote_vol", Some(crypt.clone()), remote_server_end)
+            .await
+            .expect("mount_remote_volume failed");
+
+        assert_eq!(
+            volumes_directory.delete_profile("standalone_remote_vol", "p").await,
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            volumes_directory
+                .clone()
+                .record_and_replay_profile(
+                    Some("standalone_remote_vol".to_string()),
+                    "p".to_string(),
+                    10
+                )
+                .await,
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+
+        volumes_directory.clear_caches().await;
+        assert!(matches!(
+            volumes_directory.lock().await.unmount(store_id).await.expect("unmount failed"),
+            None
+        ));
+
+        let store = filesystem.object_manager().store(store_id).unwrap();
+        assert!(!store.is_unlocked());
+        drop(remote_proxy);
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_remote_volume_profiles_and_install_collision() {
+        let (filesystem, volumes_directory) = test_setup().await;
+
+        let local_vol = volumes_directory
+            .create_and_mount_volume("local_vol", None, false, CreateOptions::default())
+            .await
+            .unwrap();
+        let remote_id = {
+            let vol = volumes_directory
+                .create_and_mount_volume("remote_vol", None, false, CreateOptions::default())
+                .await
+                .unwrap();
+            let id = vol.volume().store().store_object_id();
+            volumes_directory.lock().await.unmount(id).await.unwrap();
+            id
+        };
+
+        let (remote_proxy, remote_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory.mount_remote_volume("remote_vol", None, remote_server).await.unwrap();
+
+        // All-volume profiling skips remote mounts while recording local volumes.
+        volumes_directory
+            .clone()
+            .record_and_replay_profile(None, "all_vols".to_string(), 600)
+            .await
+            .expect("all-volume record_and_replay_profile should skip remote mounts");
+        volumes_directory.stop_profile_tasks().await;
+
+        assert_eq!(
+            volumes_directory.delete_profile("remote_vol", "all_vols").await,
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            volumes_directory
+                .clone()
+                .record_and_replay_profile(Some("remote_vol".to_string()), "p".to_string(), 10)
+                .await,
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+
+        // `install_volume` collides with an active remote mount whether it is `src` or `dst`.
+        let err_src = volumes_directory
+            .install_volume("remote_vol", "img", "local_vol")
+            .await
+            .expect_err("install_volume with remote src must fail");
+        assert_eq!(err_src.downcast_ref::<zx::Status>(), Some(&zx::Status::ALREADY_BOUND));
+
+        let err_dst = volumes_directory
+            .install_volume("local_vol", "img", "remote_vol")
+            .await
+            .expect_err("install_volume with remote dst must fail");
+        assert_eq!(err_dst.downcast_ref::<zx::Status>(), Some(&zx::Status::ALREADY_BOUND));
+
+        drop(local_vol);
+        remote_proxy.close().await.unwrap().unwrap();
+        assert!(!volumes_directory.lock().await.has_mount(remote_id));
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_critical_pressure_flush_racing_sibling_encrypted_unmount() {
+        use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let filesystem = FxFilesystem::new_empty(device).await.unwrap();
+        let (mem_pressure_proxy, watcher_server) = create_proxy();
+        let mem_monitor = MemoryPressureMonitor::try_from(watcher_server).unwrap();
+        let page_fault_counter =
+            Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
+        let volumes_directory = VolumesDirectory::new(
+            root_volume(filesystem.clone()).await.unwrap(),
+            Weak::new(),
+            Some(mem_monitor),
+            page_fault_counter,
+            MemoryPressureConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        mem_pressure_proxy
+            .on_level_changed(MemoryPressureLevel::Critical)
+            .await
+            .expect("memory pressure FIDL");
+
+        let crypt = Arc::new(new_insecure_crypt());
+
+        // Remote trigger volume with a file ready for dirty writes.
+        let (_remote_store_id, remote_file_id) = {
+            let vol = volumes_directory
+                .create_and_mount_volume("crit_trigger", None, false, CreateOptions::default())
+                .await
+                .unwrap();
+            let store = vol.volume().store();
+            let store_id = store.store_object_id();
+            let root_dir = vol.root_dir();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.directory().object_id())],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let file_id = root_dir
+                .directory()
+                .create_child_file(&mut transaction, "f")
+                .await
+                .unwrap()
+                .object_id();
+            transaction.commit().await.unwrap();
+            volumes_directory.lock().await.unmount(store_id).await.unwrap();
+            (store_id, file_id)
+        };
+        let (remote_proxy, remote_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory.mount_remote_volume("crit_trigger", None, remote_server).await.unwrap();
+        let (file_proxy, file_server) = create_proxy::<fio::FileMarker>();
+        let info = remote_proxy.open_file(remote_file_id, file_server).await.unwrap().unwrap();
+        file_proxy.resize((page_size() * 4).into()).await.unwrap().unwrap();
+        file_proxy.sync().await.unwrap().unwrap();
+        let remote_child_vmo = file_proxy
+            .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(info.stream);
+        drop(file_proxy);
+
+        // Encrypted local sibling volume with dirty data in cache so `minimize_memory()` works on
+        // it while `unmount()` awaits its scope and locks its encrypted store.
+        volumes_directory.max_dirty_bytes_when_critical.store(1, Ordering::Relaxed);
+        for iter in 0..4 {
+            let enc_name = format!("enc_sibling_{iter}");
+            let enc_vol = volumes_directory
+                .create_and_mount_volume(
+                    &enc_name,
+                    Some(crypt.clone()),
+                    false,
+                    CreateOptions::default(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("failed creating {enc_name}: {e:?}"));
+            let enc_store_id = enc_vol.volume().store().store_object_id();
+            let (out_dir, server_end) = create_proxy::<fio::DirectoryMarker>();
+            volumes_directory.serve_volume(&enc_vol, server_end, false).unwrap();
+            drop(enc_vol);
+            let root = open_dir_checked(
+                &out_dir,
+                "root",
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                Default::default(),
+            )
+            .await;
+            let f = open_file_checked(
+                &root,
+                "dirty",
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_MUST_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+                &Default::default(),
+            )
+            .await;
+            f.write(&[0x5a; 4096]).await.unwrap().unwrap();
+            close_file_checked(f).await;
+            root.close().await.unwrap().unwrap();
+            out_dir.close().await.unwrap().unwrap();
+
+            let offset = (iter as u64) * page_size().get();
+            let vmo_dup = remote_child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let (write_res, unmount_res) =
+                join!(unblock(move || vmo_dup.write(&[0xab], offset)), async {
+                    volumes_directory.lock().await.unmount(enc_store_id).await
+                });
+            write_res.unwrap();
+            let unmounted = unmount_res.unwrap().expect("expected local FxVolumeAndRoot");
+            // Critical-pressure flush must hold an active guard on the sibling and drop `kind`
+            // before releasing that guard so `FxVolume::try_unwrap()` succeeds.
+            assert!(
+                unmounted.into_volume().try_unwrap().is_some(),
+                "FxVolume leaked outliving unmount on iteration {iter}"
+            );
+            assert!(!filesystem.object_manager().store(enc_store_id).unwrap().is_unlocked());
+        }
+
+        drop(remote_child_vmo);
+        remote_proxy.close().await.unwrap().unwrap();
         volumes_directory.terminate().await;
         filesystem.close().await.expect("close failed");
     }

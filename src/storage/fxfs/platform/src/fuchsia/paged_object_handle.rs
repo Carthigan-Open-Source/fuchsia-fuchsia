@@ -19,7 +19,8 @@ use fxfs::object_store::transaction::{
     LockKey, Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, Transaction, lock_keys,
 };
 use fxfs::object_store::{
-    AttributeId, DataObjectHandle, ObjectStore, RangeType, StoreObjectHandle, Timestamp,
+    AttributeId, DataObjectHandle, LocalHandleOwner, ObjectStore, RangeType, StoreObjectHandle,
+    Timestamp,
 };
 use fxfs::range::RangeExt;
 use scopeguard::defer;
@@ -68,10 +69,16 @@ static CALLBACK_AFTER_SIZE_CAPTURE: TestCallback = TestCallback::new();
 #[cfg(test)]
 static CALLBACK_AFTER_READ_UNCACHED: TestCallback = TestCallback::new();
 
-pub struct PagedObjectHandle {
+/// Requirements for a handle owner that backs a [`PagedObjectHandle`].
+pub trait PagerOwner: LocalHandleOwner {
+    fn pager(&self) -> &Pager;
+    fn report_pager_clean(&self, byte_count: u64);
+}
+
+pub struct PagedObjectHandle<O: PagerOwner = FxVolume> {
     inner: Mutex<Inner>,
     vmo: TempClonable<zx::Vmo>,
-    handle: DataObjectHandle<FxVolume>,
+    handle: DataObjectHandle<O>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -496,13 +503,13 @@ impl FlushState {
     }
 }
 
-impl PagedObjectHandle {
-    pub fn new(handle: DataObjectHandle<FxVolume>, vmo: zx::Vmo) -> Self {
+impl<O: PagerOwner> PagedObjectHandle<O> {
+    pub fn new(handle: DataObjectHandle<O>, vmo: zx::Vmo) -> Self {
         let verified_file = handle.is_verified_file();
         Self { vmo: TempClonable::new(vmo), handle, inner: Inner::new(verified_file) }
     }
 
-    pub fn owner(&self) -> &Arc<FxVolume> {
+    pub fn owner(&self) -> &Arc<O> {
         self.handle.owner()
     }
 
@@ -552,7 +559,7 @@ impl PagedObjectHandle {
 
     // If there are keys to fetch, a future is returned that will prefetch them into the cache.
     // The caller must ensure that the object exists until this future is complete.
-    pub fn pre_fetch_keys(&self) -> Option<impl Future<Output = ()> + use<>> {
+    pub fn pre_fetch_keys(&self) -> Option<impl Future<Output = ()> + use<O>> {
         self.handle.pre_fetch_keys()
     }
 
@@ -580,7 +587,7 @@ impl PagedObjectHandle {
         self.store().filesystem().ensure_local().allocator()
     }
 
-    pub fn uncached_handle(&self) -> &DataObjectHandle<FxVolume> {
+    pub fn uncached_handle(&self) -> &DataObjectHandle<O> {
         &self.handle
     }
 
@@ -588,7 +595,7 @@ impl PagedObjectHandle {
         self.handle.get_size()
     }
 
-    pub fn store_handle(&self) -> &StoreObjectHandle<FxVolume> {
+    pub fn store_handle(&self) -> &StoreObjectHandle<O> {
         &*self.handle
     }
 
@@ -1347,7 +1354,7 @@ impl PagedObjectHandle {
     }
 }
 
-impl Drop for PagedObjectHandle {
+impl<O: PagerOwner> Drop for PagedObjectHandle<O> {
     fn drop(&mut self) {
         let page_size = page_size();
         let mut inner = self.inner.lock();
@@ -1366,7 +1373,7 @@ impl Drop for PagedObjectHandle {
     }
 }
 
-impl ObjectHandle for PagedObjectHandle {
+impl<O: PagerOwner> ObjectHandle for PagedObjectHandle<O> {
     fn set_trace(&self, v: bool) {
         self.handle.set_trace(v);
     }
@@ -1573,7 +1580,7 @@ impl FlushBatch {
         &self,
         transaction: &mut Transaction<'a>,
         vmo: &zx::Vmo,
-        handle: &'a DataObjectHandle<FxVolume>,
+        handle: &'a DataObjectHandle<impl LocalHandleOwner>,
         content_size: u64,
     ) -> Result<(), Error> {
         if self.mode == BatchMode::Zero {

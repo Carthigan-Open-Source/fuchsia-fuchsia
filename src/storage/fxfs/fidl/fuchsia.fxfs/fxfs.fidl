@@ -436,6 +436,8 @@ type VolumeInfo = resource struct {
 };
 
 closed protocol RemoteVolume {
+    // TODO(https://fxbug.dev/581829884): Remove OpenFile once remote_volume migrates to the
+    // stateless VMO RPCs.
     /// Opens a FIDL fuchsia.io.File connection to an object in the volume,
     /// returning FileInfo (including the stream) for direct I/O.
     strict OpenFile(resource struct {

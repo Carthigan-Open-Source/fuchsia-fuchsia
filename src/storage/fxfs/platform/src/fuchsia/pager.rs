@@ -7,6 +7,7 @@ use crate::fuchsia::node::{FxNode, OpenedNode};
 use crate::fuchsia::profile::Recorder;
 use anyhow::Error;
 use bitflags::bitflags;
+use fidl_fuchsia_io as fio;
 use fuchsia_async::epoch::{Epoch, EpochGuard};
 use fuchsia_async::{self as fasync};
 use fuchsia_sync::{Mutex, MutexGuard};
@@ -553,6 +554,65 @@ async fn page_in_chunk<P: PagerBacked>(this: Arc<P>, read_range: PageInRange<P>)
         buffer.len()
     );
     read_range.supply_pages(buffer.allocator().buffer_source().vmo(), buffer.range().start as u64);
+}
+
+/// Creates a child VMO for `node` according to `flags` and starts watching for `VMO_ZERO_CHILDREN`.
+///
+/// Rejects `VmoFlags::EXECUTE` (`NOT_SUPPORTED`), combined `PRIVATE_CLONE | SHARED_BUFFER`
+/// (`INVALID_ARGS`), and writable reference VMOs when `read_only` is true (`ACCESS_DENIED`).
+pub fn create_child_vmo<T: PagerBacked>(
+    node: &T,
+    flags: fio::VmoFlags,
+    read_only: bool,
+) -> Result<zx::Vmo, zx::Status> {
+    // We do not support executable VMO handles.
+    if flags.contains(fio::VmoFlags::EXECUTE) {
+        error!("get_backing_memory does not support execute rights!");
+        return Err(zx::Status::NOT_SUPPORTED);
+    }
+    if flags.contains(fio::VmoFlags::PRIVATE_CLONE | fio::VmoFlags::SHARED_BUFFER) {
+        return Err(zx::Status::INVALID_ARGS);
+    }
+
+    // Disallow requests for writable reference VMOs when read-only (including fs-verity files).
+    // Note that we have no way of revoking access to VMO handles that were already exposed prior
+    // to `enable_verity()` being called; subsequent writes to such VMOs fail via pager
+    // `mark_dirty()` checks.
+    if flags.contains(fio::VmoFlags::WRITE)
+        && !flags.contains(fio::VmoFlags::PRIVATE_CLONE)
+        && read_only
+    {
+        return Err(zx::Status::ACCESS_DENIED);
+    }
+
+    let vmo = node.vmo();
+    let mut rights = zx::Rights::BASIC | zx::Rights::MAP | zx::Rights::GET_PROPERTY;
+    if flags.contains(fio::VmoFlags::READ) {
+        rights |= zx::Rights::READ;
+    }
+    if flags.contains(fio::VmoFlags::WRITE) {
+        rights |= zx::Rights::WRITE;
+    }
+
+    let child_vmo = if flags.contains(fio::VmoFlags::PRIVATE_CLONE) {
+        // Allow for the VMO's content size and name to be changed even without ZX_RIGHT_WRITE.
+        rights |= zx::Rights::SET_PROPERTY;
+        let mut child_options = zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE;
+        if flags.contains(fio::VmoFlags::WRITE) {
+            child_options |= zx::VmoChildOptions::RESIZABLE;
+            rights |= zx::Rights::RESIZE;
+        }
+        vmo.create_child(child_options, 0, vmo.get_stream_size()?)?
+    } else {
+        vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0)?
+    };
+
+    let child_vmo = child_vmo.replace_handle(rights)?;
+    if node.pager().watch_for_zero_children(node).map_err(map_to_status)? {
+        // Take an open count to keep the object alive/cached while any child VMO exists.
+        node.open_count_add_one();
+    }
+    Ok(child_vmo)
 }
 
 /// Represents a dirty range of page aligned bytes within a pager backed VMO.

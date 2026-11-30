@@ -7,7 +7,8 @@ use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::node::{FxNode, OpenedNode};
 use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, PagedObjectHandle};
 use crate::fuchsia::pager::{
-    MarkDirtyRange, PageInRange, PagerBacked, PagerPacketReceiverRegistration, default_page_in,
+    MarkDirtyRange, PageInRange, PagerBacked, PagerPacketReceiverRegistration, create_child_vmo,
+    default_page_in,
 };
 use crate::fuchsia::volume::{FxVolume, READ_AHEAD_SIZE};
 use anyhow::Error;
@@ -757,51 +758,7 @@ impl File for FxFile {
 
     // Returns a VMO handle that supports paging.
     async fn get_backing_memory(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, Status> {
-        // We do not support executable VMO handles.
-        if flags.contains(fio::VmoFlags::EXECUTE) {
-            error!("get_backing_memory does not support execute rights!");
-            return Err(Status::NOT_SUPPORTED);
-        }
-
-        // If a file is verity-enabled (or read-only), disallow requests for writable reference
-        // VMOs. Note that we have no way of revoking access to VMO handles that were already
-        // exposed prior to `enable_verity()` being called; we must ensure that any subsequent
-        // writes to such VMOs fail via pager `mark_dirty()` checks.
-        if flags.contains(fio::VmoFlags::WRITE)
-            && !flags.contains(fio::VmoFlags::PRIVATE_CLONE)
-            && (self.is_verified_file() || self.handle.is_read_only())
-        {
-            return Err(Status::ACCESS_DENIED);
-        }
-
-        let vmo = self.handle.vmo();
-        let mut rights = zx::Rights::BASIC | zx::Rights::MAP | zx::Rights::GET_PROPERTY;
-        if flags.contains(fio::VmoFlags::READ) {
-            rights |= zx::Rights::READ;
-        }
-        if flags.contains(fio::VmoFlags::WRITE) {
-            rights |= zx::Rights::WRITE;
-        }
-
-        let child_vmo = if flags.contains(fio::VmoFlags::PRIVATE_CLONE) {
-            // Allow for the VMO's content size and name to be changed even without ZX_RIGHT_WRITE.
-            rights |= zx::Rights::SET_PROPERTY;
-            let mut child_options = zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE;
-            if flags.contains(fio::VmoFlags::WRITE) {
-                child_options |= zx::VmoChildOptions::RESIZABLE;
-                rights |= zx::Rights::RESIZE;
-            }
-            vmo.create_child(child_options, 0, vmo.get_stream_size()?)?
-        } else {
-            vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0)?
-        };
-
-        let child_vmo = child_vmo.replace_handle(rights)?;
-        if self.handle.owner().pager().watch_for_zero_children(self).map_err(map_to_status)? {
-            // Take an open count so that we keep this object alive if it is unlinked.
-            self.open_count_add_one();
-        }
-        Ok(child_vmo)
+        create_child_vmo(self, flags, self.is_verified_file() || self.handle.is_read_only())
     }
 
     async fn get_size(&self) -> Result<u64, Status> {

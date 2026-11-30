@@ -19,6 +19,7 @@ rustc_library(
 
 _PLATFORM_SRCS = [
     "src/fuchsia.rs",
+    "src/fuchsia/background.rs",
     "src/fuchsia/component.rs",
     "src/fuchsia/crash_report.rs",
     "src/fuchsia/debug.rs",

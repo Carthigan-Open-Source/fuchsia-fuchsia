@@ -2,12 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::fuchsia::background::{BackgroundFlushTarget, spawn_volume_background_task};
 use crate::fuchsia::component::map_to_raw_status;
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::dirent_cache::DirentCache;
 use crate::fuchsia::file::{FlushType, FxFile};
 use crate::fuchsia::memory_pressure::{MemoryPressureLevel, MemoryPressureMonitor};
 use crate::fuchsia::node::{FxNode, GetResult, NodeCache, OpenedNode};
+use crate::fuchsia::paged_object_handle::PagerOwner;
 use crate::fuchsia::pager::Pager;
 use crate::fuchsia::profile::{
     AttributeRecordingHandle, FileRecordingHandle, IO_SIZE, ProfileState, RecordingHandle,
@@ -26,9 +28,8 @@ use fs_inspect::{FsInspectVolume, VolumeData};
 use fuchsia_async as fasync;
 use fuchsia_async::epoch::Epoch;
 use fuchsia_sync::Mutex;
+use futures::TryStreamExt;
 use futures::channel::oneshot;
-use futures::stream::{self, FusedStream, Stream};
-use futures::{FutureExt, StreamExt, TryStreamExt};
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{self, SyncOptions};
 use fxfs::future_with_guard::FutureWithGuard;
@@ -45,9 +46,6 @@ use fxfs::object_store::{
 use refaults_vmo::PageFaultCounter;
 use scopeguard::ScopeGuard;
 use std::future::Future;
-use std::pin::pin;
-#[cfg(any(test, feature = "testing"))]
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -154,7 +152,7 @@ pub struct FxVolume {
     profile_state: Mutex<Option<Box<dyn ProfileState>>>,
 
     #[cfg(any(test, feature = "testing"))]
-    poisoned: AtomicBool,
+    poisoned: std::sync::atomic::AtomicBool,
 
     page_fault_counter: Arc<PageFaultCounter>,
 
@@ -198,7 +196,7 @@ impl FxVolume {
             dirent_cache: DirentCache::new(memory_pressure_config.mem_normal.cache_size_limit),
             profile_state: Mutex::new(None),
             #[cfg(any(test, feature = "testing"))]
-            poisoned: AtomicBool::new(false),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
             page_fault_counter,
             pager_dirty_byte_count: AtomicU64::new(0),
         })
@@ -667,96 +665,9 @@ impl FxVolume {
     ) {
         let mut background_task = self.background_task.lock();
         if background_task.is_none() {
-            let (tx, rx) = oneshot::channel();
-
-            let task = if let Some(mem_monitor) = mem_monitor {
-                fasync::Task::spawn(self.clone().background_task(
-                    config,
-                    mem_monitor.get_level_stream(),
-                    rx,
-                ))
-            } else {
-                // With no memory pressure monitoring, just stub the stream out as always pending.
-                fasync::Task::spawn(self.clone().background_task(config, stream::pending(), rx))
-            };
-
-            *background_task = Some((task, tx));
+            *background_task =
+                Some(spawn_volume_background_task(self.clone(), config, mem_monitor));
         }
-    }
-
-    #[trace]
-    async fn background_task(
-        self: Arc<Self>,
-        config: MemoryPressureConfig,
-        mut level_stream: impl Stream<Item = MemoryPressureLevel> + FusedStream + Unpin,
-        terminate: oneshot::Receiver<()>,
-    ) {
-        debug!(store_id = self.store.store_object_id(); "FxVolume::background_task start");
-        let mut terminate = terminate.fuse();
-        // Default to the normal period until updates come from the `level_stream`.
-        let mut level = MemoryPressureLevel::Normal;
-        let mut timer = pin!(fasync::Timer::new(config.for_level(&level).background_task_period));
-
-        loop {
-            let mut should_terminate = false;
-            let mut should_flush = false;
-            let mut low_mem = false;
-            let mut should_purge_layer_files = false;
-            let mut should_update_cache_limit = false;
-
-            futures::select_biased! {
-                _ = terminate => should_terminate = true,
-                new_level = level_stream.next() => {
-                    // Because `level_stream` will never terminate, this is safe to unwrap.
-                    let new_level = new_level.unwrap();
-                    // At critical levels, it's okay to undertake expensive work immediately
-                    // to reclaim memory.
-                    low_mem = matches!(new_level, MemoryPressureLevel::Critical);
-                    should_purge_layer_files = true;
-                    if new_level != level {
-                        level = new_level;
-                        should_update_cache_limit = true;
-                        let level_config = config.for_level(&level);
-                        timer.as_mut().reset(fasync::MonotonicInstant::after(
-                            level_config.background_task_period.into())
-                        );
-                        debug!(
-                            "Background task period changed to {:?} due to new memory pressure \
-                            level ({:?}).",
-                            config.for_level(&level).background_task_period, level
-                        );
-                    }
-                }
-                _ = timer => {
-                    timer.as_mut().reset(fasync::MonotonicInstant::after(
-                        config.for_level(&level).background_task_period.into())
-                    );
-                    should_flush = true;
-                    // Only purge layer file caches once we have elevated memory pressure.
-                    should_purge_layer_files = !matches!(level, MemoryPressureLevel::Normal);
-                }
-            };
-            if should_terminate {
-                break;
-            }
-            // Maybe close extra files *before* iterating them for flush/low mem.
-            if should_update_cache_limit {
-                self.dirent_cache.set_limit(config.for_level(&level).cache_size_limit);
-            }
-            if should_flush {
-                self.flush_all_files(FlushType::Sync).await;
-                self.dirent_cache.recycle_stale_files();
-            } else if low_mem {
-                // This is a softer version of flushing files, so don't bother if we're flushing.
-                self.minimize_memory().await;
-            }
-            if should_purge_layer_files {
-                for layer in self.store.tree().immutable_layer_set().layers {
-                    layer.purge_cached_data();
-                }
-            }
-        }
-        debug!(store_id = self.store.store_object_id(); "FxVolume::background_task end");
     }
 
     /// Reports that a certain number of bytes will be dirtied in a pager-backed VMO.
@@ -774,7 +685,7 @@ impl FxVolume {
             fxfs_trace::counter!("dirty-bytes", 0, this.name => prev.saturating_add(byte_count));
         };
         if let Some(parent) = self.parent.upgrade() {
-            parent.report_pager_dirty(byte_count, self, callback);
+            parent.report_pager_dirty(byte_count, &self.scope, &self.executor, callback);
         } else {
             callback();
         }
@@ -862,11 +773,9 @@ impl FxVolume {
                     this.dirent_cache.len(),
                     crate::pager::STRONG_FILE_REFS.load(Ordering::Relaxed),
                     {
-                        let mut no_tasks = pin!(this.scope.wait());
+                        let no_tasks = std::pin::pin!(this.scope.wait());
                         no_tasks
-                            .poll_unpin(&mut std::task::Context::from_waker(
-                                std::task::Waker::noop(),
-                            ))
+                            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
                             .is_ready()
                     },
                 );
@@ -1078,22 +987,57 @@ impl HandleOwner for FxVolume {
     }
 }
 
+impl PagerOwner for FxVolume {
+    fn pager(&self) -> &Pager {
+        &self.pager
+    }
+
+    fn report_pager_clean(&self, byte_count: u64) {
+        FxVolume::report_pager_clean(self, byte_count);
+    }
+}
+
+impl BackgroundFlushTarget for FxVolume {
+    fn store(&self) -> &Arc<ObjectStore> {
+        &self.store
+    }
+
+    fn set_cache_limit(&self, limit: usize) {
+        self.dirent_cache.set_limit(limit);
+    }
+
+    async fn flush_periodic(&self) {
+        self.flush_all_files(FlushType::Sync).await;
+        self.dirent_cache.recycle_stale_files();
+    }
+
+    async fn minimize_memory(&self) {
+        self.minimize_memory().await;
+    }
+}
+
+pub(super) fn get_store_volume_data(
+    scope: &ExecutionScope,
+    store: &ObjectStore,
+) -> Option<VolumeData> {
+    // Don't try to return data if the volume is shutting down.
+    let _guard = scope.try_active_guard()?;
+
+    let object_count = store.object_count();
+    let (used_bytes, bytes_limit) = store
+        .filesystem()
+        .ensure_local()
+        .allocator()
+        .owner_allocation_info(store.store_object_id());
+    let encrypted = store.crypt().is_some();
+    let port_koid = fasync::EHandle::local().port().koid().unwrap().raw_koid();
+    Some(VolumeData { bytes_limit, used_bytes, used_nodes: object_count, encrypted, port_koid })
+}
+
 #[async_trait]
 impl FsInspectVolume for FxVolume {
     async fn get_volume_data(&self) -> Option<VolumeData> {
-        // Don't try to return data if the volume is shutting down.
-        let _guard = self.scope.try_active_guard()?;
-
-        let object_count = self.store().object_count();
-        let (used_bytes, bytes_limit) = self
-            .store
-            .filesystem()
-            .ensure_local()
-            .allocator()
-            .owner_allocation_info(self.store.store_object_id());
-        let encrypted = self.store().crypt().is_some();
-        let port_koid = fasync::EHandle::local().port().as_handle_ref().koid().unwrap().raw_koid();
-        Some(VolumeData { bytes_limit, used_bytes, used_nodes: object_count, encrypted, port_koid })
+        get_store_volume_data(&self.scope, &self.store)
     }
 }
 

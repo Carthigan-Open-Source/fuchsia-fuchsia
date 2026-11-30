@@ -14,6 +14,7 @@ rustc_test("platform_test") {
   output_name = "fxfs_platform_lib_test"
   sources = [
     "src/fuchsia.rs",
+    "src/fuchsia/background.rs",
     "src/fuchsia/component.rs",
     "src/fuchsia/crash_report.rs",
     "src/fuchsia/debug.rs",
@@ -170,6 +171,7 @@ rustc_library("constants") {
 }
 _PLATFORM_SRCS = [
   "src/fuchsia.rs",
+  "src/fuchsia/background.rs",
   "src/fuchsia/component.rs",
   "src/fuchsia/crash_report.rs",
   "src/fuchsia/debug.rs",
