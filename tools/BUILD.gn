@@ -100,7 +100,6 @@ group("tests_no_e2e") {
     "//tools/fidlcat:fidlcat_host_tests($host_toolchain)",
     "//tools/fidlcat/tests",
     "//tools/integration:tests($host_toolchain)",
-    "//tools/jq5:tests($host_toolchain)",
     "//tools/lib:tests($host_toolchain)",
     "//tools/metadata:tests($host_toolchain)",
     "//tools/net/mdns:tests($host_toolchain)",

@@ -10,6 +10,7 @@ test_suite(
     name = "host_tests",
     tests = [
         "//src/lib/buf-read-ext:host_tests",
+        "//src/lib/cmdline/test:host_tests",
         "//src/lib/collections/packed:host_tests",
         "//src/lib/containers/cpp:host_tests",
         "//src/lib/debug/dap/python:host_tests",
@@ -69,6 +70,7 @@ test_suite(
         "//src/lib/callback:callback_tests",
         "//src/lib/captive-thread:tests",
         "//src/lib/chunked-compression:tests",
+        "//src/lib/cmdline/test:tests",
         "//src/lib/cobalt:cobalt_lib_tests",
         "//src/lib/collections/packed:tests",
         "//src/lib/containers/cpp:tests",

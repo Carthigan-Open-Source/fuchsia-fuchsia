@@ -81,6 +81,7 @@ test_suite(
         "//tools/integration/testsharder:testsharder_lib_tests",
         "//tools/integration/testsharder:testsharder_metadata_tests",
         "//tools/integration/testsharder:testsharder_tests",
+        "//tools/jq5:host_tests",
         "//tools/lib/agents:agents_tests",
         "//tools/lib/cache:cache_tests",
         "//tools/lib/clock:clock_tests",

@@ -11,6 +11,7 @@ test_suite(
     name = "bluetooth_host_tests",
     tests = [
         "//src/connectivity/bluetooth/lib/bt-rfcomm:host_tests",
+        "//src/connectivity/bluetooth/sunstone/sapphire-rpc-macro/tests:host_tests",
     ],
 )
 
