@@ -386,6 +386,95 @@ fn apply_simulated_overrides(info: &mut fpower::BatteryInfo, overrides: &fpower:
     }
 }
 
+/// How a driver's `Watch` push relates to the status last applied from a sample of that driver.
+#[derive(Debug, PartialEq)]
+enum PushRepeat {
+    /// The push does not repeat a sampled status.
+    No,
+    /// The push repeats a sampled status and brings watchers nothing new: it is dropped.
+    Drop,
+    /// The push repeats a sampled status whose notification carried no wake lease, and carries
+    /// one itself: it is applied, so that watchers are not left without a lease for the change.
+    ForwardLease,
+}
+
+/// Raw status of one driver last applied to watchers. A driver's `GetStatus` sample and its
+/// `Watch` push can report the same change, and this is used to apply only the first of the two.
+#[derive(Default)]
+enum AppliedDriver<S> {
+    /// No status has been applied: no driver is connected, or it has yet to report one.
+    #[default]
+    None,
+    /// The status was applied, and no `Watch` push that repeats it is expected.
+    Applied(S),
+    /// `status` was applied from a sample, and the driver's `Watch` push of the same status is
+    /// still expected. `leased` is whether the sample's notification carried a wake lease.
+    Sampled { status: S, leased: bool },
+}
+
+impl<S: Clone + PartialEq> AppliedDriver<S> {
+    /// Forgets the applied status. A newly connected driver's pushes repeat no earlier sample.
+    fn reset(&mut self) {
+        *self = Self::None;
+    }
+
+    /// Returns how the driver's `Watch` push of `push_status` relates to the status applied from
+    /// a sample, and ends the wait for the sample's repeat. Only the driver's first push after
+    /// the sample can be the repeat: a later push of the sampled status is a new report.
+    fn take_sampled(&mut self, push_status: &S, push_leased: bool) -> PushRepeat {
+        match std::mem::take(self) {
+            Self::Sampled { status, leased } => {
+                let repeat = if status != *push_status {
+                    PushRepeat::No
+                } else if leased || !push_leased {
+                    PushRepeat::Drop
+                } else {
+                    PushRepeat::ForwardLease
+                };
+                *self = Self::Applied(status);
+                repeat
+            }
+            other => {
+                *self = other;
+                PushRepeat::No
+            }
+        }
+    }
+
+    /// Records `status` as applied to watchers. `sample_leased` is `Some` if a sample applied it:
+    /// whether the sample's notification carried a wake lease.
+    ///
+    /// A sample marks the status it changed. Any update that replaces the marked status clears
+    /// the mark: the mark was for the status the sample applied, and a push of the new one is
+    /// not a repeat of that sample. An update that leaves the status alone, such as one from
+    /// the other driver, keeps the mark, so that the push stays recognizable as a repeat. The
+    /// driver's own push has ended the wait in [`Self::take_sampled`].
+    fn record(&mut self, status: Option<&S>, sample_leased: Option<bool>) {
+        let Some(status) = status else {
+            *self = Self::None;
+            return;
+        };
+        let unchanged = match self {
+            Self::Applied(applied) | Self::Sampled { status: applied, .. } => applied == status,
+            Self::None => false,
+        };
+        if unchanged {
+            return;
+        }
+        *self = match sample_leased {
+            Some(leased) => Self::Sampled { status: status.clone(), leased },
+            None => Self::Applied(status.clone()),
+        };
+    }
+}
+
+/// Raw driver statuses last applied to watchers, tracked per driver.
+#[derive(Default)]
+struct AppliedDriverState {
+    battery: AppliedDriver<fbattery::Status>,
+    charger: AppliedDriver<fcharger::Status>,
+}
+
 /// Core component for the battery manager system.
 ///
 /// BatteryManager maintains the current state info for the battery system
@@ -412,6 +501,9 @@ pub struct BatteryManager {
     charge_wake_lease: RefCell<Option<fsystem::LeaseToken>>,
     /// Caches raw battery and charger status and spec and serves them to governors.
     cache: Rc<Cache>,
+    /// Raw driver statuses last applied to watchers, so that a `GetStatus` sample and a `Watch`
+    /// push that report the same battery or charger status are not both applied.
+    last_applied_driver_state: RefCell<AppliedDriverState>,
 
     update_sender: mpsc::Sender<(fpower::BatteryInfo, Option<zx::EventPair>)>,
     _worker_task: fasync::Task<()>,
@@ -464,6 +556,7 @@ impl BatteryManager {
             info_recorders: BatteryInfoRecorders::new(recorder_config),
             charge_wake_lease: RefCell::new(None),
             cache,
+            last_applied_driver_state: RefCell::new(AppliedDriverState::default()),
             update_sender: sender,
             _worker_task: worker_task,
         }
@@ -678,6 +771,7 @@ impl BatteryManager {
         let wake_lease = match update {
             DriverUpdate::BatteryConnected { spec, subscription, proxy } => {
                 self.cache.battery_connected(spec, subscription, proxy);
+                self.last_applied_driver_state.borrow_mut().battery.reset();
                 return false;
             }
             DriverUpdate::BatteryStatus { status, sequence, wake_lease } => {
@@ -685,10 +779,27 @@ impl BatteryManager {
                 // wait on the queue. One that arrived before the re-read was sent holds an older
                 // status, and what it would tell watchers has been processed with the re-read,
                 // under the push's wake lease if the charger update had none.
-                if self.cache.take_battery_push(sequence) {
+                let overtaken = self.cache.take_battery_push(sequence);
+                // An overtaken push ends the wait for a sample's repeat too: it is the driver's
+                // first push after the sample, and a later push of the sampled status is a new
+                // report.
+                let repeat = self
+                    .last_applied_driver_state
+                    .borrow_mut()
+                    .battery
+                    .take_sampled(&status, wake_lease.is_some());
+                // A push that repeats a sampled status is not applied again: watchers were
+                // notified of the change under the sample's wake lease.
+                if overtaken || repeat == PushRepeat::Drop {
                     return false;
                 }
-                self.cache.publish_battery(&status, wake_lease.as_ref());
+                // A repeat that is applied for its wake lease is not published if a later sample
+                // has replaced the status in the cache, which then holds the newer one.
+                let superseded = repeat == PushRepeat::ForwardLease
+                    && self.cache.with_cached(|cached| cached.battery != Some(&status));
+                if !superseded {
+                    self.cache.publish_battery(&status, wake_lease.as_ref());
+                }
                 wake_lease
             }
             // Republish so clients see the battery is gone and the charging wake lease is
@@ -705,15 +816,28 @@ impl BatteryManager {
             }
             DriverUpdate::ChargerConnected { spec, subscription, proxy } => {
                 self.cache.charger_connected(spec, subscription, proxy);
+                self.last_applied_driver_state.borrow_mut().charger.reset();
                 return false;
             }
             DriverUpdate::ChargerStatus { status, wake_lease } => {
+                // As for the battery, a push that repeats a sampled status is dropped, or applied
+                // for its wake lease without being published over a later sample.
+                let repeat = self
+                    .last_applied_driver_state
+                    .borrow_mut()
+                    .charger
+                    .take_sampled(&status, wake_lease.is_some());
+                if repeat == PushRepeat::Drop {
+                    return false;
+                }
+                let superseded = repeat == PushRepeat::ForwardLease
+                    && self.cache.with_cached(|cached| cached.charger != Some(&status));
                 // The re-read shares the charger update's wake lease, so that battery `wake_on`
                 // changes it reveals carry it. If the update has none, and the re-read overtakes
                 // a battery push that waits on the queue with one, the push's lease is used for
                 // the re-read and for this update: the push is dropped when its turn comes.
                 let mut overtaken_push_lease = None;
-                if self.charger_update_needs_battery(&status) {
+                if !superseded && self.charger_update_needs_battery(&status) {
                     match self.refresh_battery_status(wake_lease.as_ref()).await {
                         Ok(lease) => overtaken_push_lease = lease,
                         Err(e) => {
@@ -722,7 +846,9 @@ impl BatteryManager {
                         }
                     }
                 }
-                self.cache.publish_charger(&status, wake_lease.as_ref());
+                if !superseded {
+                    self.cache.publish_charger(&status, wake_lease.as_ref());
+                }
                 wake_lease.or(overtaken_push_lease)
             }
             // Republish so clients see the battery-only view and the charging wake lease is
@@ -756,6 +882,14 @@ impl BatteryManager {
             *self.cached_battery_info.borrow_mut() = info;
             return false;
         }
+        // The cached statuses are still the ones `info` was built from: this function is their
+        // only writer.
+        self.cache.with_cached(|cached| {
+            let mut state = self.last_applied_driver_state.borrow_mut();
+            let sample_leased = sampled.then_some(wake_lease.is_some());
+            state.battery.record(cached.battery, sample_leased);
+            state.charger.record(cached.charger, sample_leased);
+        });
         self.update_cached_battery_info(info, wake_lease);
         true
     }
@@ -1140,10 +1274,11 @@ mod tests {
     use fidl::endpoints::create_request_stream;
     use fuchsia_inspect::{self as inspect};
     use futures::channel::oneshot;
-    use futures::future::{join, join3};
+    use futures::future::{Either, join, join3, select};
     use log::info;
     use std::collections::VecDeque;
     use std::fs;
+    use std::pin::pin;
     use std::sync::Arc;
     use tempfile::{TempDir, tempdir};
 
@@ -2924,6 +3059,534 @@ mod tests {
         drop(wake_lease.expect("0% sample should forward wake lease"));
         let _ =
             fasync::OnSignals::new(&lease_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+    }
+
+    /// A battery status that discharges at `level_percent`.
+    fn discharging_battery(level_percent: f32) -> fbattery::Status {
+        fbattery::Status {
+            present: Some(true),
+            level_percent: Some(level_percent),
+            voltage_uv: Some(3_900_000),
+            current_ua: Some(-500_000),
+            ..Default::default()
+        }
+    }
+
+    /// A charger status that charges from USB in `charge_phase`.
+    fn usb_charger(charge_phase: fcharger::ChargePhase) -> fcharger::Status {
+        fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(charge_phase),
+            ..Default::default()
+        }
+    }
+
+    /// A charger status with the charger unplugged.
+    fn unplugged_charger() -> fcharger::Status {
+        fcharger::Status {
+            online: Some(false),
+            operating_mode: Some(fcharger::OperatingMode::Discharging),
+            charge_phase: Some(fcharger::ChargePhase::None),
+            ..Default::default()
+        }
+    }
+
+    fn charger_push(status: &fcharger::Status, wake_lease: Option<zx::EventPair>) -> DriverUpdate {
+        DriverUpdate::ChargerStatus { status: status.clone(), wake_lease }
+    }
+
+    /// Asserts that `lease` is a handle to the lease whose peer is `lease_peer`.
+    fn assert_same_lease(lease: &zx::EventPair, lease_peer: &zx::EventPair) {
+        assert_eq!(lease.basic_info().unwrap().related_koid, lease_peer.basic_info().unwrap().koid);
+    }
+
+    /// Returns a battery manager with a `BatteryInfo` watcher, whose battery driver is never read
+    /// and has pushed `battery`.
+    async fn manager_with_pushed_battery(
+        battery: &fbattery::Status,
+    ) -> (TempDir, BatteryManager, fpower::BatteryInfoWatcherRequestStream) {
+        let (dir, battery_manager) = create_manager();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        connect_unread_battery_driver(&battery_manager);
+        let push = battery_push(&battery_manager, battery.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        (dir, battery_manager, watcher_stream)
+    }
+
+    /// As [`manager_with_pushed_battery`], with a charger driver that reported `charger` before
+    /// the battery pushed, so that both statuses have been applied to watchers.
+    async fn manager_with_pushed_battery_and_charger(
+        battery: &fbattery::Status,
+        charger: &fcharger::Status,
+    ) -> (TempDir, BatteryManager, fpower::BatteryInfoWatcherRequestStream) {
+        let (dir, battery_manager) = create_manager();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        connect_unread_battery_driver(&battery_manager);
+        let (charger_proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+        battery_manager.cache.charger_connected(
+            None,
+            Subscription::from_driver(None, None, None),
+            charger_proxy,
+        );
+        battery_manager.cache.publish_charger(charger, None);
+        let push = battery_push(&battery_manager, battery.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        (dir, battery_manager, watcher_stream)
+    }
+
+    /// Applies a battery sample of `status` that is read now, under `wake_lease`. Returns whether
+    /// watchers were notified.
+    async fn apply_battery_sample(
+        battery_manager: &BatteryManager,
+        status: &fbattery::Status,
+        wake_lease: Option<zx::EventPair>,
+    ) -> bool {
+        let sample = battery_manager.cache.battery_sample(status, wake_lease);
+        battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await
+    }
+
+    /// As [`apply_battery_sample`], for a charger sample.
+    async fn apply_charger_sample(
+        battery_manager: &BatteryManager,
+        status: &fcharger::Status,
+        wake_lease: Option<zx::EventPair>,
+    ) -> bool {
+        let sample = battery_manager.cache.charger_sample(status, wake_lease);
+        battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await
+    }
+
+    /// Verifies that the battery driver's `Watch` push of a status that a sample already applied
+    /// does not notify watchers again, and that a second push of that status does.
+    #[fuchsia::test]
+    async fn test_push_repeating_sample_is_dropped_once() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let (info, _) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.level_percent, Some(80.0));
+
+        let push = battery_push(&battery_manager, sampled.clone());
+        assert!(!battery_manager.apply_update(push, None).await);
+
+        let push = battery_push(&battery_manager, sampled);
+        assert!(battery_manager.apply_update(push, None).await);
+        let (info, _) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.level_percent, Some(80.0));
+    }
+
+    /// Verifies that a leased push which repeats a sample that notified watchers under a wake
+    /// lease is dropped, and that its own lease is released.
+    #[fuchsia::test]
+    async fn test_leased_push_repeating_leased_sample_is_dropped() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        let (sample_lease, sample_lease_peer) = zx::EventPair::create();
+        assert!(apply_battery_sample(&battery_manager, &sampled, Some(sample_lease)).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the sample should forward its wake lease");
+        assert_same_lease(&watcher_lease, &sample_lease_peer);
+
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        let push = battery_push_with_lease(&battery_manager, sampled, push_lease);
+        assert!(!battery_manager.apply_update(push, None).await);
+        assert!(is_released(&push_lease_peer));
+    }
+
+    /// Verifies that an unleased push which repeats a sample that notified watchers under a wake
+    /// lease is dropped.
+    #[fuchsia::test]
+    async fn test_unleased_push_repeating_leased_sample_is_dropped() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        let (sample_lease, sample_lease_peer) = zx::EventPair::create();
+        assert!(apply_battery_sample(&battery_manager, &sampled, Some(sample_lease)).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the sample should forward its wake lease");
+        assert_same_lease(&watcher_lease, &sample_lease_peer);
+
+        let push = battery_push(&battery_manager, sampled);
+        assert!(!battery_manager.apply_update(push, None).await);
+    }
+
+    /// Verifies that a leased push which repeats a sample that notified watchers without a wake
+    /// lease is applied, and hands its lease to watchers.
+    #[fuchsia::test]
+    async fn test_leased_push_repeating_unleased_sample_forwards_lease() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert!(watcher_lease.is_none());
+
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        let push = battery_push_with_lease(&battery_manager, sampled, push_lease);
+        assert!(battery_manager.apply_update(push, None).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the push should forward its wake lease");
+        assert_same_lease(&watcher_lease, &push_lease_peer);
+    }
+
+    /// Verifies that a leased push which is applied for its wake lease does not replace a sample
+    /// taken after the one it repeats: watchers get the lease with the newer telemetry.
+    #[fuchsia::test]
+    async fn test_leased_repeat_push_does_not_replace_newer_sample() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // A later sample changes only telemetry, which does not notify watchers.
+        let sagged = fbattery::Status { voltage_uv: Some(3_800_000), ..sampled.clone() };
+        assert!(!apply_battery_sample(&battery_manager, &sagged, None).await);
+
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        let push = battery_push_with_lease(&battery_manager, sampled, push_lease);
+        assert!(battery_manager.apply_update(push, None).await);
+        let (info, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the push should forward its wake lease");
+        assert_same_lease(&watcher_lease, &push_lease_peer);
+        assert_eq!(info.present_voltage_mv, Some(3800));
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.battery, Some(&sagged)));
+    }
+
+    /// Verifies that a push which is dropped as a repeat does not replace a sample taken after
+    /// the one it repeats.
+    #[fuchsia::test]
+    async fn test_dropped_repeat_push_does_not_replace_newer_sample() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // A later sample changes only telemetry, which does not notify watchers.
+        let sagged = fbattery::Status { voltage_uv: Some(3_800_000), ..sampled.clone() };
+        assert!(!apply_battery_sample(&battery_manager, &sagged, None).await);
+
+        let push = battery_push(&battery_manager, sampled);
+        assert!(!battery_manager.apply_update(push, None).await);
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.battery, Some(&sagged)));
+        assert_eq!(battery_manager.get_battery_info_copy().present_voltage_mv, Some(3800));
+    }
+
+    /// Verifies that the sample-then-`Watch` dedup is tracked per driver: a charger update between
+    /// a battery sample and the battery driver's `Watch` push of the same status does not make the
+    /// push notify watchers again.
+    #[fuchsia::test]
+    async fn test_sampled_dedup_is_tracked_per_driver() {
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let trickle = usb_charger(fcharger::ChargePhase::Trickle);
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery_and_charger(&charging_90, &trickle).await;
+
+        let sampled = fbattery::Status { level_percent: Some(80.0), ..charging_90 };
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let (info, _) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.level_percent, Some(80.0));
+
+        // A charger update arrives before the battery driver's `Watch` push. It changes only the
+        // charge phase, so the battery is not re-read.
+        let done = usb_charger(fcharger::ChargePhase::Done);
+        assert!(battery_manager.apply_update(charger_push(&done, None), None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // The battery push of the sampled status is still recognized as a repeat.
+        let push = battery_push(&battery_manager, sampled);
+        assert!(!battery_manager.apply_update(push, None).await);
+    }
+
+    /// Verifies that the charger driver's `Watch` push of a status that a sample already applied
+    /// does not notify watchers again.
+    #[fuchsia::test]
+    async fn test_charger_push_repeating_sample_is_dropped() {
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let trickle = usb_charger(fcharger::ChargePhase::Trickle);
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery_and_charger(&charging_90, &trickle).await;
+
+        let sampled = unplugged_charger();
+        assert!(apply_charger_sample(&battery_manager, &sampled, None).await);
+        let (info, _) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Discharging));
+
+        assert!(!battery_manager.apply_update(charger_push(&sampled, None), None).await);
+    }
+
+    /// Verifies that a leased charger push which repeats a sample that notified watchers under a
+    /// wake lease is dropped, and that its own lease is released.
+    #[fuchsia::test]
+    async fn test_leased_charger_push_repeating_leased_sample_is_dropped() {
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let trickle = usb_charger(fcharger::ChargePhase::Trickle);
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery_and_charger(&charging_90, &trickle).await;
+
+        let sampled = unplugged_charger();
+        let (sample_lease, sample_lease_peer) = zx::EventPair::create();
+        assert!(apply_charger_sample(&battery_manager, &sampled, Some(sample_lease)).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the sample should forward its wake lease");
+        assert_same_lease(&watcher_lease, &sample_lease_peer);
+
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        assert!(
+            !battery_manager.apply_update(charger_push(&sampled, Some(push_lease)), None).await
+        );
+        assert!(is_released(&push_lease_peer));
+    }
+
+    /// Verifies that a leased charger push which is applied for its wake lease does not replace
+    /// a charger sample taken after the one it repeats, and that the battery is not re-read for
+    /// it.
+    #[fuchsia::test]
+    async fn test_leased_charger_repeat_push_does_not_replace_newer_sample() {
+        let (_dir, battery_manager, mut battery_reads, _) = manager_with_held_battery_driver();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        let usb_trickle = usb_charger(fcharger::ChargePhase::Trickle);
+        battery_manager.cache.publish_charger(&usb_trickle, None);
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let push = battery_push(&battery_manager, charging_90);
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // A sample finds the charge source changed and notifies watchers without a wake lease.
+        let ac_trickle =
+            fcharger::Status { source_type: Some(fcharger::SourceType::Ac), ..usb_trickle };
+        assert!(apply_charger_sample(&battery_manager, &ac_trickle, None).await);
+        let (info, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.charge_source, Some(fpower::ChargeSource::AcAdapter));
+        assert!(watcher_lease.is_none());
+
+        // A later sample changes only the charge phase, which does not notify watchers.
+        let ac_fast = fcharger::Status {
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..ac_trickle.clone()
+        };
+        assert!(!apply_charger_sample(&battery_manager, &ac_fast, None).await);
+
+        // A governor has read the later sample. The earlier status would complete its next
+        // `Watch`, which calls for the battery to be re-read if that status is published.
+        let governor_charger = connect_governor_charger(&battery_manager);
+        let (status, _) = governor_charger.watch(None).await.unwrap().unwrap();
+        assert_eq!(status, ac_fast);
+        assert!(battery_manager.charger_update_needs_battery(&ac_trickle));
+
+        // The push is applied for its lease only: the battery driver is not read.
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        {
+            let apply = pin!(
+                battery_manager.apply_update(charger_push(&ac_trickle, Some(push_lease)), None)
+            );
+            let read = pin!(battery_reads.next());
+            match select(apply, read).await {
+                Either::Left((applied, _)) => assert!(applied),
+                Either::Right(_) => panic!("The battery was re-read for a superseded push"),
+            }
+        }
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the push should forward its wake lease");
+        assert_same_lease(&watcher_lease, &push_lease_peer);
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.charger, Some(&ac_fast)));
+    }
+
+    /// Verifies that the mark a sample leaves for the battery driver's `Watch` push is cleared
+    /// when the battery re-read on a charger update replaces the sampled status, so that the
+    /// driver's leased push of the newer status is applied and forwards its wake lease.
+    #[fuchsia::test]
+    async fn test_sampled_mark_cleared_when_status_replaced() {
+        let (_dir, battery_manager, mut battery_reads, _) = manager_with_held_battery_driver();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let push = battery_push(&battery_manager, charging_90.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // A leased sample changes the battery level and notifies watchers. The driver does not
+        // push this status, so the sample's mark stays set.
+        let sampled = fbattery::Status { level_percent: Some(80.0), ..charging_90 };
+        let (sample_lease, sample_lease_peer) = zx::EventPair::create();
+        assert!(apply_battery_sample(&battery_manager, &sampled, Some(sample_lease)).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the sample should forward its wake lease");
+        assert_same_lease(&watcher_lease, &sample_lease_peer);
+
+        // An unleased charger update re-reads the battery, which is now at a new level. Watchers
+        // are notified without a lease.
+        let reread = fbattery::Status { level_percent: Some(70.0), ..sampled };
+        let during_read = async {
+            let responder = battery_reads.next().await;
+            responder.send(Ok(&reread)).unwrap();
+        };
+        let (applied, ()) =
+            join(battery_manager.apply_update(charger_online_update(), None), during_read).await;
+        assert!(applied);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert!(watcher_lease.is_none());
+
+        // The driver's leased push of the new level is not a repeat of the sample: it is applied
+        // and forwards its wake lease.
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        let push = battery_push_with_lease(&battery_manager, reread, push_lease);
+        assert!(battery_manager.apply_update(push, None).await);
+        let (_, watcher_lease) = next_watcher_push(&mut watcher_stream).await;
+        let watcher_lease = watcher_lease.expect("the push should forward its wake lease");
+        assert_same_lease(&watcher_lease, &push_lease_peer);
+    }
+
+    /// Verifies that a push which repeats a sample ends the wait for that repeat when it is
+    /// dropped because a battery re-read overtook it: the next push of that status is applied.
+    #[fuchsia::test]
+    async fn test_overtaken_repeat_push_ends_wait_for_repeat() {
+        let (_dir, battery_manager, mut battery_reads, _) = manager_with_held_battery_driver();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let push = battery_push(&battery_manager, charging_90.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        let sampled = fbattery::Status { level_percent: Some(80.0), ..charging_90 };
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // The driver's push of the sampled status waits behind a charger update, whose battery
+        // re-read finds the same status and overtakes the push.
+        let repeat_push = battery_push(&battery_manager, sampled.clone());
+        let during_read = async {
+            let responder = battery_reads.next().await;
+            responder.send(Ok(&sampled)).unwrap();
+        };
+        let (applied, ()) =
+            join(battery_manager.apply_update(charger_online_update(), None), during_read).await;
+        assert!(applied);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        assert!(!battery_manager.apply_update(repeat_push, None).await);
+
+        // A later push of that status is not taken for the repeat.
+        let push = battery_push(&battery_manager, sampled);
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+    }
+
+    /// Verifies that a push of another status than the sampled one ends the wait for the
+    /// sample's repeat when it is dropped because a battery re-read overtook it: a later push
+    /// of the sampled status is a new report from the driver, and is applied.
+    #[fuchsia::test]
+    async fn test_overtaken_push_of_other_status_ends_wait_for_repeat() {
+        let (_dir, battery_manager, mut battery_reads, _) = manager_with_held_battery_driver();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let push = battery_push(&battery_manager, charging_90.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        let sampled = fbattery::Status { level_percent: Some(80.0), ..charging_90 };
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        // The driver pushes another status, which waits behind a charger update. The battery
+        // re-read for that update finds the sampled status again, and overtakes the push.
+        let other = fbattery::Status { level_percent: Some(79.0), ..sampled.clone() };
+        let other_push = battery_push(&battery_manager, other);
+        let during_read = async {
+            let responder = battery_reads.next().await;
+            responder.send(Ok(&sampled)).unwrap();
+        };
+        let (applied, ()) =
+            join(battery_manager.apply_update(charger_online_update(), None), during_read).await;
+        assert!(applied);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        assert!(!battery_manager.apply_update(other_push, None).await);
+
+        // The driver's later push of the sampled status is not taken for the sample's repeat.
+        let push = battery_push(&battery_manager, sampled);
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+    }
+
+    /// Verifies that a battery driver that connects after a sample was applied is not taken to
+    /// repeat that sample: its first push notifies watchers.
+    #[fuchsia::test]
+    async fn test_battery_reconnect_clears_sampled_mark() {
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery(&discharging_battery(90.0)).await;
+
+        let sampled = discharging_battery(80.0);
+        assert!(apply_battery_sample(&battery_manager, &sampled, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        let (proxy, _) = fidl::endpoints::create_proxy::<fbattery::BatteryMarker>();
+        let connected = DriverUpdate::BatteryConnected {
+            spec: None,
+            subscription: Subscription::from_driver(None, None, None),
+            proxy,
+        };
+        assert!(!battery_manager.apply_update(connected, None).await);
+
+        let push = battery_push(&battery_manager, sampled.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.battery, Some(&sampled)));
+    }
+
+    /// Verifies that a charger driver that connects after a sample was applied is not taken to
+    /// repeat that sample: its first push notifies watchers.
+    #[fuchsia::test]
+    async fn test_charger_reconnect_clears_sampled_mark() {
+        let charging_90 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_battery(90.0) };
+        let trickle = usb_charger(fcharger::ChargePhase::Trickle);
+        let (_dir, battery_manager, mut watcher_stream) =
+            manager_with_pushed_battery_and_charger(&charging_90, &trickle).await;
+
+        let sampled = unplugged_charger();
+        assert!(apply_charger_sample(&battery_manager, &sampled, None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+
+        let (proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+        let connected = DriverUpdate::ChargerConnected {
+            spec: None,
+            subscription: Subscription::from_driver(None, None, None),
+            proxy,
+        };
+        assert!(!battery_manager.apply_update(connected, None).await);
+
+        assert!(battery_manager.apply_update(charger_push(&sampled, None), None).await);
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.charger, Some(&sampled)));
     }
 
     #[fuchsia::test]
