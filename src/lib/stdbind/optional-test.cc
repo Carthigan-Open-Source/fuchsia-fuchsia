@@ -5,6 +5,7 @@
 #include <lib/stdbind/optional.h>
 
 #include <cstdint>
+#include <cstring>
 #include <optional>
 
 #include <zxtest/zxtest.h>
@@ -137,6 +138,143 @@ TEST(OptionalTest, AbiLayoutAndDiscriminant) {
   EXPECT_EQ(*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(&some) + 8),
             0x12345678);
 }
+
+struct MoveOnlyTracked {
+  static inline int destructions = 0;
+
+  explicit MoveOnlyTracked(int v) : value(v) {}
+  MoveOnlyTracked(const MoveOnlyTracked&) = delete;
+  MoveOnlyTracked& operator=(const MoveOnlyTracked&) = delete;
+  MoveOnlyTracked(MoveOnlyTracked&& other) noexcept : value(other.value) { other.value = -1; }
+  MoveOnlyTracked& operator=(MoveOnlyTracked&& other) noexcept {
+    value = other.value;
+    other.value = -1;
+    return *this;
+  }
+  ~MoveOnlyTracked() { ++destructions; }
+
+  int value;
+};
+
+struct CopyableTracked {
+  static inline int destructions = 0;
+
+  explicit CopyableTracked(int v) : value(v) {}
+  CopyableTracked(const CopyableTracked& other) : value(other.value) {}
+  CopyableTracked& operator=(const CopyableTracked& other) {
+    value = other.value;
+    return *this;
+  }
+  CopyableTracked(CopyableTracked&& other) noexcept : value(other.value) { other.value = -1; }
+  CopyableTracked& operator=(CopyableTracked&& other) noexcept {
+    value = other.value;
+    other.value = -1;
+    return *this;
+  }
+  ~CopyableTracked() { ++destructions; }
+
+  int value;
+};
+
+TEST(OptionalTest, MoveOnlyAndNonTrivialDestructor) {
+  MoveOnlyTracked::destructions = 0;
+  {
+    stdbind::optional<MoveOnlyTracked> opt;
+    EXPECT_FALSE(opt.has_value());
+    EXPECT_EQ(MoveOnlyTracked::destructions, 0);
+
+    // Resetting an empty optional is a no-op.
+    opt.reset();
+    EXPECT_FALSE(opt.has_value());
+    EXPECT_EQ(MoveOnlyTracked::destructions, 0);
+
+    opt = std::optional<MoveOnlyTracked>(std::in_place, 42);
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->value, 42);
+    // The temporary std::optional's moved-from element was destroyed.
+    EXPECT_EQ(MoveOnlyTracked::destructions, 1);
+
+    uint64_t tag = 0;
+    int payload = 0;
+    std::memcpy(&tag, &opt, sizeof(tag));
+    std::memcpy(&payload, reinterpret_cast<const uint8_t*>(&opt) + 8, sizeof(payload));
+    EXPECT_EQ(tag, 1u);
+    EXPECT_EQ(payload, 42);
+
+    // Move construction transfers the payload.
+    stdbind::optional<MoveOnlyTracked> moved_ctor(std::move(opt));
+    ASSERT_TRUE(moved_ctor.has_value());
+    EXPECT_EQ(moved_ctor->value, 42);
+
+    // Move assignment overwriting a live value and from an empty optional.
+    stdbind::optional<MoveOnlyTracked> target(MoveOnlyTracked(7));
+    target = std::move(moved_ctor);
+    ASSERT_TRUE(target.has_value());
+    EXPECT_EQ(target->value, 42);
+
+    // Self move-assignment leaves the live value intact.
+    stdbind::optional<MoveOnlyTracked>& target_ref = target;
+    target = std::move(target_ref);
+    ASSERT_TRUE(target.has_value());
+    EXPECT_EQ(target->value, 42);
+
+    stdbind::optional<MoveOnlyTracked> empty;
+    target = std::move(empty);
+    EXPECT_FALSE(target.has_value());
+
+    opt.reset();
+    EXPECT_FALSE(opt.has_value());
+    std::memcpy(&tag, &opt, sizeof(tag));
+    EXPECT_EQ(tag, 0u);
+
+    opt = MoveOnlyTracked(99);
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ((*opt).value, 99);
+  }
+  EXPECT_GT(MoveOnlyTracked::destructions, 0);
+}
+
+TEST(OptionalTest, NonTrivialCopyAndAssign) {
+  CopyableTracked::destructions = 0;
+  {
+    stdbind::optional<CopyableTracked> a(CopyableTracked(10));
+    stdbind::optional<CopyableTracked> b(a);
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(b->value, 10);
+
+    stdbind::optional<CopyableTracked> c;
+    c = a;
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(c->value, 10);
+
+    // Copy-assign over a live value and self-assign.
+    a = CopyableTracked(20);
+    c = a;
+    EXPECT_EQ(c->value, 20);
+    const stdbind::optional<CopyableTracked>& c_ref = c;
+    c = c_ref;
+    EXPECT_EQ(c->value, 20);
+
+    // Copy-assign from empty resets the destination.
+    stdbind::optional<CopyableTracked> empty;
+    c = empty;
+    EXPECT_FALSE(c.has_value());
+  }
+  EXPECT_GT(CopyableTracked::destructions, 0);
+}
+
+static_assert(std::is_trivially_copyable_v<stdbind::optional<int>>);
+static_assert(std::is_trivially_destructible_v<stdbind::optional<int>>);
+static_assert(std::is_standard_layout_v<stdbind::optional<MoveOnlyTracked>>);
+static_assert(!std::is_copy_constructible_v<stdbind::optional<MoveOnlyTracked>>);
+static_assert(!std::is_copy_assignable_v<stdbind::optional<MoveOnlyTracked>>);
+static_assert(std::is_move_constructible_v<stdbind::optional<MoveOnlyTracked>>);
+static_assert(std::is_move_assignable_v<stdbind::optional<MoveOnlyTracked>>);
+static_assert(!std::is_trivially_destructible_v<stdbind::optional<MoveOnlyTracked>>);
+static_assert(std::is_standard_layout_v<stdbind::optional<CopyableTracked>>);
+static_assert(std::is_copy_constructible_v<stdbind::optional<CopyableTracked>>);
+static_assert(std::is_copy_assignable_v<stdbind::optional<CopyableTracked>>);
+static_assert(!std::is_trivially_copyable_v<stdbind::optional<CopyableTracked>>);
 
 static_assert(sizeof(stdbind::optional<uint8_t>) == 16);
 static_assert(alignof(stdbind::optional<uint8_t>) == 8);
