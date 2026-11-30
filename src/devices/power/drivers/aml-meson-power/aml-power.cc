@@ -537,7 +537,7 @@ zx::result<> AmlPower::Start(fdf::DriverContext context) {
     offers.push_back(std::move(metadata_offer.value()));
   }
   std::vector<fuchsia_driver_framework::NodeProperty2> properties = {
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, static_cast<uint32_t>(ZX_PROTOCOL_POWER_IMPL))};
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,power-impl")};
   zx::result child = AddChild(kChildNodeName, properties, offers);
   if (child.is_error()) {
     fdf::error("Failed to add child: {}", child);

@@ -8,7 +8,7 @@
         colocate: "true",
         compat: "driver/power.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { protocol: "fuchsia.power.BIND_PROTOCOL.IMPL" },
+        bind: { compat: "fuchsia,power-impl" },
     },
     capabilities: [
         { service: "fuchsia.hardware.power.Service" },

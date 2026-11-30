@@ -24,10 +24,7 @@ driver_bind_rules("power-bind") {
   dml_label = ":power-dml"
   bind_output = "power.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.power",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("power-driver") {
