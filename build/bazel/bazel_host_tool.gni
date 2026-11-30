@@ -341,6 +341,13 @@ template("bazel_host_tool") {
 
         bazel_config = "host"
 
+        # Copy debug symbols to $root_build_dir/.build-id/ like GN executable()
+        # does, supporting local host tool crash/sanitizer symbolization and
+        # coverage.
+        if (!defined(copy_debug_symbols)) {
+          copy_debug_symbols = true
+        }
+
         # Set `ninja_base_dir` to `root_build_dir` (e.g. `//out/default`) rather
         # than the default `target_out_dir`
         # (`//out/default/host_x64/some/path/`) so output paths can target

@@ -203,8 +203,8 @@ def _host_test_impl(ctx):
             unstripped_file = ctx.attr.binary[DebugPackageInfo].unstripped_file
         elif CrateInfo in ctx.attr.binary:
             unstripped_file = ctx.attr.binary[CrateInfo].output
-        else:
-            unstripped_file = entry_point
+
+    default_outputs = outputs + ([unstripped_file] if unstripped_file else [])
 
     if ctx.attr.timeout_secs < 0:
         fail("timeout_secs must be non-negative, got: {}".format(ctx.attr.timeout_secs))
@@ -229,7 +229,7 @@ def _host_test_impl(ctx):
 
     return [
         DefaultInfo(
-            files = depset(outputs),
+            files = depset(default_outputs),
             runfiles = runfiles,
             executable = launcher,
         ),

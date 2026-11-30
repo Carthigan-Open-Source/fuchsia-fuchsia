@@ -86,9 +86,25 @@ class BazelTargetInfosMapTest(unittest.TestCase):
                 entry("foo", copy_debug_symbols=True),
                 entry("bar", copy_debug_symbols=False),
                 entry("baz"),
+                entry("multi_ft", copy_debug_symbols=False),
+                {
+                    **entry("multi_ft", copy_debug_symbols=True),
+                    "ninja_file": "multi_ft_2",
+                },
+                entry("multi_tf", copy_debug_symbols=True),
+                {
+                    **entry("multi_tf", copy_debug_symbols=False),
+                    "ninja_file": "multi_tf_2",
+                },
             ]
         )
-        for name, expected in [("foo", True), ("bar", False), ("baz", False)]:
+        for name, expected in [
+            ("foo", True),
+            ("bar", False),
+            ("baz", False),
+            ("multi_ft", True),
+            ("multi_tf", True),
+        ]:
             info = target_map.get_info(
                 f"//src:{name}", "//build/bazel/platforms:host"
             )

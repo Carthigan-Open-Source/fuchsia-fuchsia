@@ -2298,8 +2298,9 @@ build_api_module("nuc11_fastboot_images_location") {
 #     - Type: bool
 #
 #   copy_debug_symbols:
-#     - Optional: Whether to copy the debug symbols of all ELF binaries built by the Bazel
+#     - Required: Whether to copy the debug symbols of all ELF binaries built by the Bazel
 #                 invocation that includes this target to ${root_build_dir}/.build-id/
+#                 (true when enabled on either the bazel_action or the individual output).
 #     - Type: bool
 #
 #   extra_bazel_targets_file:
@@ -2341,11 +2342,6 @@ build_api_module("nuc11_fastboot_images_location") {
 #            the directory contents have changed.
 #          - Type: string
 #
-#        copy_debug_symbols:
-#          - Optional: whether or not to copy debug symbols from the outputs back to ninja.
-#          - Default: false
-#          - Type: boolean
-#
 #     "package":
 #
 #        ninja_archive:
@@ -2355,11 +2351,6 @@ build_api_module("nuc11_fastboot_images_location") {
 #        ninja_package_out_dir:
 #          - Required: path in the ninja outdir where the package archive is extracted to
 #          - Type: string
-#
-#        copy_debug_symbols:
-#          - Optional: whether or not to copy debug symbols from the package back to ninja.
-#          - Default: false
-#          - Type: boolean
 #
 #     "final_symlink":
 #        bazel_file:

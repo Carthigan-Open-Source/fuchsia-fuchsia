@@ -29,6 +29,10 @@ bazel_action("host_tests") {
 
   # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:test_targets_files)
 
+  # Host tests have no `package_outputs` or `directory_outputs` to request
+  # this, but their symbols are needed to symbolize test failures and coverage.
+  copy_debug_symbols = true
+
   deps = [
     # Expose GN-built ffx and subtools for Bazel host tests (e.g. system-tests).
     "//src/developer/ffx:host_test_data_bazel_inputs($host_toolchain)",

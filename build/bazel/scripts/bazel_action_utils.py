@@ -148,6 +148,7 @@ class BazelTargetInfosMap(object):
                     debug_symbols_manifest=debug_symbols_manifest,
                 ),
             )
+            target_info.copy_debug_symbols |= copy_debug_symbols
 
             # each entry is one of several different types, differentiated by a 'type' field
             entry_type: str = entry["type"]
