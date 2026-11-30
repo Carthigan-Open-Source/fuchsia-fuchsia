@@ -6,6 +6,15 @@ load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Media host tests defined in Bazel. These are exported to `fx test` and
+# infra builders through the `bazel_tests` target in //src/media/BUILD.gn.
+test_suite(
+    name = "host_tests",
+    tests = [
+        "//src/media/sessions:host_tests",
+    ],
+)
+
 # Media device tests defined in Bazel. These are exported to `fx test` and
 # infra builders through the `bazel_tests` target in //src/media/BUILD.gn.
 test_suite(

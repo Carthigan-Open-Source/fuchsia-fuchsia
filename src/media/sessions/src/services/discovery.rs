@@ -343,7 +343,6 @@ impl Discovery {
 mod test {
     use super::*;
     use crate::id::Id;
-    use crate::proxies::player::ValidPlayerInfoDelta;
     use crate::spawn_log_error;
     use assert_matches::assert_matches;
     use fidl::endpoints::{create_endpoints, create_proxy};
@@ -351,6 +350,7 @@ mod test {
     use fidl_fuchsia_media_sessions2::InterruptionBehavior;
     use fuchsia_inspect::Inspector;
     use futures::channel::oneshot;
+    use mediasession_types::ValidPlayerInfoDelta;
 
     #[fuchsia::test]
     async fn watchers_caught_up_to_existing_players() -> Result<()> {

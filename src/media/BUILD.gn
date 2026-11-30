@@ -34,7 +34,8 @@ group("tests") {
   ]
 }
 
-# Media device tests defined in Bazel. See //src/media/BUILD.bazel.
+# Media tests defined in Bazel. See //src/media/BUILD.bazel.
 bazel_test_suite("bazel_tests") {
+  host_tests = [ "//src/media:host_tests" ]
   target_tests = [ "//src/media:target_tests" ]
 }

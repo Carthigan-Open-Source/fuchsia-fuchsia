@@ -8,122 +8,23 @@ use crate::{Result, SessionId};
 use anyhow::format_err;
 use fidl::client::QueryResponseFut;
 use fidl::endpoints::{ClientEnd, ServerEnd};
-use fidl_fuchsia_media::*;
-use fidl_fuchsia_media_audio::*;
-use fidl_fuchsia_media_sessions2::*;
-use fidl_table_validation::*;
+use fidl_fuchsia_media::{AudioRenderUsage, AudioRenderUsage2, RENDER_USAGE2_COUNT};
+use fidl_fuchsia_media_audio::VolumeControlMarker;
+use fidl_fuchsia_media_sessions2::{
+    InterruptionBehavior, PlayerInfoDelta, PlayerMarker, PlayerProxy, PlayerRegistration,
+    RepeatMode, SessionControlRequest, SessionControlWatchStatusResponder, SessionInfoDelta,
+    WatchOptions,
+};
 use fuchsia_inspect as inspect;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::stream::{FusedStream, FuturesUnordered};
 use futures::{Future, FutureExt, Stream, StreamExt};
 use log::info;
-use std::convert::*;
+use mediasession_types::{DEFAULT_PLAYER_USAGE, ValidPlayerInfoDelta, ValidPlayerRegistration};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-
-const DEFAULT_PLAYER_USAGE: AudioRenderUsage2 = AudioRenderUsage2::Media;
-
-#[derive(Debug, Clone, ValidFidlTable, PartialEq)]
-#[fidl_table_src(PlayerRegistration)]
-pub struct ValidPlayerRegistration {
-    pub domain: String,
-
-    #[fidl_field_type(optional)]
-    pub usage: Option<AudioRenderUsage>,
-
-    #[fidl_field_with_default(DEFAULT_PLAYER_USAGE)]
-    pub usage2: AudioRenderUsage2,
-}
-
-#[derive(Debug, Clone, ValidFidlTable, PartialEq)]
-#[fidl_table_src(PlayerStatus)]
-pub struct ValidPlayerStatus {
-    #[fidl_field_type(optional)]
-    pub duration: Option<i64>,
-    #[fidl_field_type(default = false)]
-    pub is_live: bool,
-    pub player_state: PlayerState,
-    #[fidl_field_type(optional)]
-    pub timeline_function: Option<TimelineFunction>,
-    pub repeat_mode: RepeatMode,
-    pub shuffle_on: bool,
-    pub content_type: ContentType,
-    #[fidl_field_type(optional)]
-    pub error: Option<Error>,
-}
-
-#[derive(Debug, Clone, ValidFidlTable, PartialEq)]
-#[fidl_table_src(PlayerCapabilities)]
-pub struct ValidPlayerCapabilities {
-    pub flags: PlayerCapabilityFlags,
-}
-
-#[derive(Debug, Clone, ValidFidlTable, PartialEq)]
-#[fidl_table_src(MediaImage)]
-#[fidl_table_validator(MediaImageValidator)]
-pub struct ValidMediaImage {
-    pub image_type: MediaImageType,
-    pub sizes: Vec<ImageSizeVariant>,
-}
-
-#[derive(Debug)]
-pub enum MediaImageError {
-    NoSizesEnumerated,
-}
-
-pub struct MediaImageValidator;
-
-impl Validate<ValidMediaImage> for MediaImageValidator {
-    type Error = MediaImageError;
-    fn validate(candidate: &ValidMediaImage) -> std::result::Result<(), Self::Error> {
-        if candidate.sizes.len() == 0 {
-            return Err(MediaImageError::NoSizesEnumerated);
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Default, Debug, Clone, ValidFidlTable, PartialEq)]
-#[fidl_table_src(PlayerInfoDelta)]
-pub struct ValidPlayerInfoDelta {
-    #[fidl_field_type(optional)]
-    pub local: Option<bool>,
-    #[fidl_field_type(optional)]
-    pub player_status: Option<ValidPlayerStatus>,
-    #[fidl_field_type(optional)]
-    pub metadata: Option<Metadata>,
-    #[fidl_field_type(optional)]
-    pub media_images: Option<Vec<ValidMediaImage>>,
-    #[fidl_field_type(optional)]
-    pub player_capabilities: Option<ValidPlayerCapabilities>,
-    #[fidl_field_type(optional)]
-    pub interruption_behavior: Option<InterruptionBehavior>,
-}
-
-impl ValidPlayerInfoDelta {
-    /// Update this delta with a newer delta, overwriting now-out-of-date information.
-    pub fn apply(self, delta: ValidPlayerInfoDelta) -> Self {
-        Self {
-            local: delta.local.or(self.local),
-            player_status: delta.player_status.or(self.player_status),
-            metadata: delta.metadata.or(self.metadata),
-            media_images: delta.media_images.or(self.media_images),
-            player_capabilities: delta.player_capabilities.or(self.player_capabilities),
-            interruption_behavior: delta.interruption_behavior.or(self.interruption_behavior),
-        }
-    }
-
-    /// Returns whether the state represented by this delta is active.
-    pub fn is_active(&self) -> Option<bool> {
-        self.player_status
-            .as_ref()
-            .map(|status| status.player_state)
-            .map(|state| state == PlayerState::Playing)
-    }
-}
 
 /// A control request which can be forwarded to the proxied client.
 pub enum ForwardControlRequest {
@@ -228,7 +129,7 @@ impl Player {
                 Some(AudioRenderUsage::SystemAgent) => Some(AudioRenderUsage2::SystemAgent),
                 None => None,
             })
-            .unwrap_or(AudioRenderUsage2::Media);
+            .unwrap_or(DEFAULT_PLAYER_USAGE);
         let mut valid_registration = ValidPlayerRegistration::try_from(registration)?;
         valid_registration.usage2 = usage2;
         Ok(Player {
@@ -300,48 +201,7 @@ impl Player {
     /// Updates inspect tree from current state of player
     fn update_inspect(&mut self) {
         let inspect_state = self.inspect_handle.create_child("state");
-        if let Some(local) = self.state.local {
-            inspect_state.record_bool("local", local);
-        }
-
-        if let Some(player_status) = &self.state.player_status {
-            if let Some(duration) = player_status.duration {
-                inspect_state.record_int("duration", duration);
-            }
-            inspect_state.record_bool("is_live", player_status.is_live);
-            inspect_state
-                .record_string("player_state", format!("{:?}", player_status.player_state));
-            if let Some(timeline_function) = &player_status.timeline_function {
-                inspect_state
-                    .record_string("timeline_function", format!("{:?}", timeline_function));
-            }
-            inspect_state.record_string("repeat_mode", format!("{:?}", player_status.repeat_mode));
-            inspect_state.record_bool("shuffle_on", player_status.shuffle_on);
-            inspect_state
-                .record_string("content_type", format!("{:?}", player_status.content_type));
-            if let Some(error) = player_status.error {
-                inspect_state.record_string("error", format!("{:?}", error));
-            }
-        }
-
-        if let Some(metadata) = &self.state.metadata {
-            inspect_state.record_string("metadata", format!("{:#?}", metadata));
-        }
-
-        if let Some(media_images) = &self.state.media_images {
-            inspect_state.record_string("media_images", format!("{:#?}", media_images));
-        }
-
-        if let Some(player_capabilities) = &self.state.player_capabilities {
-            inspect_state
-                .record_string("player_capabilities", format!("{:?}", player_capabilities));
-        }
-
-        if let Some(interruption_behavior) = &self.state.interruption_behavior {
-            inspect_state
-                .record_string("interruption_behavior", format!("{:?}", interruption_behavior));
-        }
-
+        self.state.record_inspect(&inspect_state);
         self.inspect_state = inspect_state;
     }
 
@@ -411,16 +271,10 @@ impl Player {
             player_status: state.player_status.clone().map(Into::into),
             metadata: state.metadata.clone(),
             player_capabilities: state.player_capabilities.clone().map(Into::into),
-            media_images: state.media_images.clone().map(|media_images| {
-                media_images
-                    .into_iter()
-                    .map(|media_image| MediaImage {
-                        image_type: Some(media_image.image_type),
-                        sizes: Some(media_image.sizes),
-                        ..Default::default()
-                    })
-                    .collect()
-            }),
+            media_images: state
+                .media_images
+                .clone()
+                .map(|media_images| media_images.into_iter().map(Into::into).collect()),
             ..Default::default()
         }
     }
@@ -501,6 +355,11 @@ mod test {
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::{create_endpoints, create_proxy_and_stream};
     use fidl::prelude::*;
+    use fidl_fuchsia_media::TimelineFunction;
+    use fidl_fuchsia_media_sessions2::{
+        ContentType, Error, PlayerCapabilities, PlayerCapabilityFlags, PlayerState, PlayerStatus,
+        SessionControlMarker,
+    };
     use futures::future;
     use futures::stream::TryStreamExt;
     use inspect::Inspector;
@@ -661,6 +520,66 @@ mod test {
 
         assert_data_tree!(inspector, root: {
             test_player: {state: { player_capabilities: "ValidPlayerCapabilities { flags: PlayerCapabilityFlags(PLAY | PAUSE) }"}}
+        });
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn inspect_node_records_player_status() -> Result<()> {
+        let (inspector, mut player, player_server) = test_player();
+        let mut requests = player_server.into_stream();
+
+        let waker = Waker::noop();
+        let mut ctx = Context::from_waker(&waker);
+
+        let timeline_function = TimelineFunction {
+            subject_time: 100,
+            reference_time: 200,
+            subject_delta: 1,
+            reference_delta: 1,
+        };
+        let delta = PlayerInfoDelta {
+            player_status: Some(PlayerStatus {
+                duration: Some(5000),
+                is_live: Some(true),
+                player_state: Some(PlayerState::Playing),
+                timeline_function: Some(timeline_function),
+                repeat_mode: Some(RepeatMode::Single),
+                shuffle_on: Some(false),
+                content_type: Some(ContentType::Audio),
+                error: Some(Error::Other),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let poll_result = Pin::new(&mut player).poll_next(&mut ctx);
+        assert_matches!(poll_result, Poll::Pending);
+
+        let info_change_responder = requests
+            .try_next()
+            .await?
+            .expect("Receiving a request")
+            .into_watch_info_change()
+            .expect("Receiving info change responder");
+        info_change_responder.send(&delta)?;
+
+        let _ = player.next().await.expect("Polling player event");
+
+        assert_data_tree!(inspector, root: {
+            test_player: {
+                state: {
+                    duration: 5000i64,
+                    is_live: true,
+                    player_state: "Playing",
+                    timeline_function: format!("{timeline_function:?}"),
+                    repeat_mode: "Single",
+                    shuffle_on: false,
+                    content_type: "Audio",
+                    error: "Other",
+                },
+            },
         });
 
         Ok(())

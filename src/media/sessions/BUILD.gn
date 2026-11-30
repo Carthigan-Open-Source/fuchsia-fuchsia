@@ -16,7 +16,11 @@ group("sessions") {
 
 group("tests") {
   testonly = true
-  deps = [ ":mediasession_tests_package" ]
+  deps = [
+    ":mediasession_tests_package",
+    ":mediasession_types_test($host_toolchain)",
+    ":mediasession_types_tests",
+  ]
 }
 
 # TODO(https://fxbug.dev/570694755): Migrate to fx_package once GN callers such
@@ -50,6 +54,46 @@ fuchsia_package("mediasession") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+rustc_library("mediasession_types") {
+  sources = [ "src/types.rs" ]
+  configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  source_root = "src/types.rs"
+  edition = "2024"
+  visibility = [
+    ":*",
+    "//src/connectivity/bluetooth/profiles/bt-a2dp:*",
+  ]
+  deps = [
+    "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+    "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fidl_table_validation",
+  ]
+}
+
+rustc_test("mediasession_types_test") {
+  sources = [ "src/types.rs" ]
+  source_root = "src/types.rs"
+  edition = "2024"
+  deps = [
+           "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+           "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+           "//src/lib/diagnostics/inspect/rust",
+           "//src/lib/fidl_table_validation",
+         ] + [
+           "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+           "//src/lib/fuchsia",
+           "//third_party/rust_crates:assert_matches",
+         ]
+  configs += [ "//build/config/rust/lints:deny_unused_results" ]
+}
+
+fuchsia_unittest_package("mediasession_types_tests") {
+  package_name = "mediasession_types_tests-gn"
+  component_name = "mediasession_types_tests"
+  deps = [ ":mediasession_types_test" ]
+}
+
 rustc_binary("bin") {
   sources = [
     "src/id.rs",
@@ -70,6 +114,7 @@ rustc_binary("bin") {
   output_name = "mediasession"
   edition = "2024"
   deps = [
+    ":mediasession_types",
     "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
     "//sdk/fidl/fuchsia.media.audio:fuchsia.media.audio_rust",
     "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
@@ -78,7 +123,6 @@ rustc_binary("bin") {
     "//src/lib/diagnostics/inspect/runtime/rust",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fidl/rust/fidl",
-    "//src/lib/fidl_table_validation",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
@@ -118,6 +162,7 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
+             ":mediasession_types",
              "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
              "//sdk/fidl/fuchsia.media.audio:fuchsia.media.audio_rust",
              "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
@@ -126,7 +171,6 @@ if (is_fuchsia) {
              "//src/lib/diagnostics/inspect/runtime/rust",
              "//src/lib/diagnostics/inspect/rust",
              "//src/lib/fidl/rust/fidl",
-             "//src/lib/fidl_table_validation",
              "//src/lib/fuchsia",
              "//src/lib/fuchsia-async",
              "//src/lib/fuchsia-component",

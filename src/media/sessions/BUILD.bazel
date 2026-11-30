@@ -8,26 +8,77 @@ load(
     "fx_component_manifest",
     "fx_test_component",
 )
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    tests = [":mediasession_tests"],
+    tests = [
+        ":mediasession_tests",
+        ":mediasession_types_tests",
+    ],
+    visibility = ["//src/media:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":mediasession_types_host_test"],
     visibility = ["//src/media:__pkg__"],
 )
 
 exports_files(
     ["meta/mediasession.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_library(
+    name = "mediasession_types",
+    srcs = ["src/types.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/types.rs",
+    edition = "2024",
+    visibility = [
+        "//src/connectivity/bluetooth/profiles/bt-a2dp:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl_table_validation",
+    ],
+)
+
+rustc_test(
+    name = "mediasession_types_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":mediasession_types",
+    tags = ["manual"],
+    deps = [
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "mediasession_types_host_test",
+    binary_name = "mediasession_types_test",
+)
+
+fx_unittest_package(
+    name = "mediasession_types_tests",
+    unit_tests = [":mediasession_types_test"],
 )
 
 rustc_binary(
@@ -51,6 +102,7 @@ rustc_binary(
     binary_name = "mediasession",
     edition = "2024",
     deps = [
+        ":mediasession_types",
         "//sdk/fidl/fuchsia.media.audio:fuchsia.media.audio_rust",
         "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
         "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
@@ -59,7 +111,6 @@ rustc_binary(
         "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fidl/rust/fidl",
-        "//src/lib/fidl_table_validation",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
