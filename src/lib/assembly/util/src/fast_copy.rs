@@ -53,7 +53,10 @@ fn fast_copy_impl(src: &Path, dst: &Path) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("getting the real path for: {}", src.display()))?;
 
-    if let Some(parent) = dst.parent() {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating parent directories for {}: ", dst.display()))?;
     }
@@ -125,6 +128,20 @@ mod tests {
         let dst_string = String::from_utf8(dst_contents).unwrap();
 
         assert_eq!(dst_string, "some text");
+    }
+
+    #[test]
+    fn test_copy_fails_when_parent_is_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src.txt");
+        let parent_file = temp_dir.path().join("not_a_dir");
+        let dst = parent_file.join("dst.txt");
+
+        std::fs::write(&src, "some text").unwrap();
+        std::fs::write(&parent_file, "file blocking dir").unwrap();
+
+        let result = fast_copy(src, dst);
+        assert!(result.is_err());
     }
 }
 

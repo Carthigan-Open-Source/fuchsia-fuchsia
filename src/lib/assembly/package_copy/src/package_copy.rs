@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use assembly_util::{NamedMap, fast_copy};
 use camino::Utf8PathBuf;
 use fuchsia_pkg::{BlobInfo, MetaPackage, PackageManifest, PackageManifestBuilder, SubpackageInfo};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A builder-like struct that copies packages, along with their subpackages,
@@ -158,7 +159,7 @@ impl PackageCopier {
 
         // Write out each package manifest, altering the subpackage manifest and
         // blob paths to be in their respective directories.
-        for (name, manifest) in package_manifests {
+        package_manifests.entries.into_par_iter().try_for_each(|(name, manifest)| {
             Self::write_relocated_package_manifest(
                 name,
                 manifest,
@@ -166,8 +167,8 @@ impl PackageCopier {
                 &subpackages_dir,
                 &blobstore,
             )
-            .context("Copying package manifest")?;
-        }
+            .context("Copying package manifest")
+        })?;
 
         // Write out each subpackage manifest, altering the subpackage manifest and
         // blob paths to be in their respective directories.
@@ -175,7 +176,7 @@ impl PackageCopier {
         // Note that the 'name' of the package, in this case, is just the merkle of
         // the meta.far for the package, and the destination is the subpackages_dir
         // and not packages_dir.
-        for (merkle, manifest) in subpackage_manifests {
+        subpackage_manifests.into_par_iter().try_for_each(|(merkle, manifest)| {
             Self::write_relocated_package_manifest(
                 merkle.to_string(),
                 manifest,
@@ -183,19 +184,17 @@ impl PackageCopier {
                 &subpackages_dir,
                 &blobstore,
             )
-            .context("Copying package manifest for subpackage")?;
-        }
+            .context("Copying package manifest for subpackage")
+        })?;
 
         // Copy all the blobs needed for the above packages and subpackages.
-        for (merkle, source_path) in blobs {
-            // track the source_path for deps.
-            tracked_inputs.insert(source_path.clone());
-
+        tracked_inputs.extend(blobs.values().cloned());
+        blobs.into_par_iter().try_for_each(|(merkle, source_path)| {
             // Attempt to hardlink from the blobstore to the source path, falling back
             // to a copy if that fails.
             fast_copy(source_path, blobstore.join(merkle.to_string()))
-                .with_context(|| format!("Copying the blob: {}", merkle))?;
-        }
+                .with_context(|| format!("Copying the blob: {merkle}"))
+        })?;
 
         Ok(tracked_inputs)
     }
@@ -509,5 +508,30 @@ mod tests {
         let result = package_copier.add_package_from_manifest_path(&package_b_path);
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_perform_copy_propagates_missing_blob_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let working_dir = Utf8PathBuf::try_from(temp_dir.path().to_owned()).unwrap();
+        let src_dir = working_dir.join("src");
+
+        let file_names: Vec<String> = (0..64).map(|i| format!("blob_{i:03}")).collect();
+        let file_refs: Vec<&str> = file_names.iter().map(String::as_str).collect();
+        let (pkg_path, pkg) = make_package("pkg_err", &file_refs, &[], &src_dir).unwrap();
+
+        let deleted_blob =
+            pkg.blobs().iter().find(|b| b.path != PackageManifest::META_FAR_BLOB_PATH).unwrap();
+        std::fs::remove_file(&deleted_blob.source_path).unwrap();
+
+        let dst_dir = working_dir.join("dst");
+        let mut package_copier = PackageCopier::new(
+            dst_dir.join("packages"),
+            dst_dir.join("subpackages"),
+            dst_dir.join("blobs"),
+        );
+        package_copier.add_package_from_manifest_path(&pkg_path).unwrap();
+        let err = package_copier.perform_copy().unwrap_err();
+        assert_eq!(err.to_string(), format!("Copying the blob: {}", deleted_blob.merkle));
     }
 }

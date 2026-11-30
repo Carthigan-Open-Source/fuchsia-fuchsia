@@ -28,5 +28,6 @@ rustc_library(
         "//src/sys/pkg/lib/fuchsia-pkg",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:camino",
+        "//third_party/rust_crates/vendor:rayon",
     ],
 )
