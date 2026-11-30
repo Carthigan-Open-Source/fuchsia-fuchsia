@@ -68,6 +68,22 @@ skill distills the [.bzl files style guide][bazel-bzl] and complements
   file descriptively after the rule, macro, or concept it exports (such as
   `fx_cc_library.bzl`).
 
+## Review severity
+
+When reviewing `.bzl` files against these guidelines, distinguish **`blocking`**
+defects (Gerrit Checks `WARNING`) from **`suggestion`** / hygiene notes (Gerrit
+Checks `INFO`):
+
+- **`blocking` (Gerrit Checks `WARNING`):** SHAC-enforced errors (missing
+  top-level `visibility(...)`, calling `visibility("public")` outside
+  `//build/bazel_sdk/*rules*/...`, vendor subpath or partner name leaks in
+  public `fuchsia.git` `.bzl` files) and load-time Bazel errors such as invalid
+  negative load visibility specs.
+- **`suggestion` / hygiene (Gerrit Checks `INFO`):** Overly broad load
+  `visibility([...])` (such as `"//..."` when a tighter package list suffices),
+  missing leading `_` on file-private helpers, and `defs.bzl` grab-bag naming or
+  organization.
+
 ## Verification workflow
 
 Format and run SHAC static checks (`fx lint`, including

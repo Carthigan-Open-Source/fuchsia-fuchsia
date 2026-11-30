@@ -206,6 +206,40 @@ three strict layers:
       `bazel_test_suite()` without wiring it into a reachable GN test group
       silently omits the tests from `tests.json`.
 
+## Review severity
+
+When reviewing changes against these guidelines, distinguish **`blocking`**
+defects (Gerrit Checks `WARNING`) from **`suggestion`** / hygiene notes (Gerrit
+Checks `INFO`), respecting the temporary `vendor/google/` new-files-only scope
+and documented SHAC exemptions:
+
+- **`blocking` (Gerrit Checks `WARNING`):**
+  - SHAC-enforced errors (for non-exempt platform files): missing
+    `package(default_applicable_licenses = ["//:license"])`, `glob()` or
+    recursive `**` globs, `"//visibility:public"` (outside exempted paths such
+    as `build/config/**`), broad `default_visibility`, missing `visibility` on
+    `config_setting()` or `exports_files()`, vendor subpath leaks in public
+    `fuchsia.git` files, platform/SDK boundary mixing (outside exempted
+    `boards/**` and driver trees), `cc_*`/`rust_*` instead of
+    `fx_cc_*`/`rustc_*` (outside files loading `@fuchsia_sdk//` or
+    `@rules_fuchsia//fuchsia`), `HOST_CONSTRAINTS`, workspace-root `//:dir/foo`
+    labels, and `target_compatible_with` on `test_suite()`.
+  - Prohibited `//pkg:subdir/name` colon-slash labels and test-wiring bugs that
+    silently drop tests (`tests = []` in a package mixing Fuchsia and host
+    tests, `bazel_test_suite()` not wired into a reachable GN `group("tests")`,
+    or subpackage test recursion).
+  - Constraint or architectural errors (accidentally narrowing multi-platform
+    libraries, or exposing internal targets across GN `assert_no_deps`
+    boundaries).
+- **`suggestion` / hygiene (Gerrit Checks `INFO`):**
+  - CL-scoping workflow rules (such as modifying shared `.bzl` rules or macros
+    inside a target migration CL instead of a dedicated `[bazel][<area>]` CL
+    reviewed by `//build/bazel/BAZEL_OWNERS`).
+  - Target visibility audience cleanup (grouping 5+ `:__pkg__` callers to a
+    subsystem LCA, removing redundant `visibility` on package-private targets),
+    `BUILD.bazel` section ordering, string quoting, and `fuchsia_` naming
+    cleanup on non-SDK platform targets.
+
 ## Verification and review workflow
 
 After authoring or modifying Bazel files, run the Build -> Lint -> Test loop

@@ -222,6 +222,35 @@ fx_example = macro(
   paths like `rules_cc`'s `_solib_`, or cache/remote huge artifacts without
   disabling remote cache per [bazel_disk_cache.md][disk-cache].
 
+## Review severity
+
+When reviewing Starlark rules, macros, and providers against these guidelines,
+distinguish **`blocking`** defects (Gerrit Checks `WARNING`) from
+**`suggestion`** / hygiene notes (Gerrit Checks `INFO`):
+
+- **`blocking` (Gerrit Checks `WARNING`):**
+  - Concrete-value operations on configurable symbolic macro attributes (SHAC
+    error: truthiness checks, iteration, formatting, comparisons, or forwarding
+    to non-configurable attributes without `configurable = False`).
+  - Symbolic macro contract bugs (subtargets named `"_" + name`, default
+    parameter values in `def _<name>_impl(...)`, forwarding `**kwargs` to
+    incompatible helper rules) and legacy `def` macro helper targets that omit
+    explicit private visibility (`["//visibility:private"]`).
+  - Platform/SDK boundary violations, incomplete provider forwarding, `depset`
+    quadratic anti-patterns (`to_list()` in non-terminal rules, `+`, or
+    `depset()` in loops), committed `print()` calls, or `PATH`/`bazel-bin`
+    antipatterns.
+- **`suggestion` / hygiene (Gerrit Checks `INFO`):**
+  - CL-scoping workflow rules (modifying shared `//build/bazel/rules/...` `.bzl`
+    rules or macros inside a `[bazel_migration]` target CL instead of a
+    dedicated `[bazel][<area>]` CL reviewed by `//build/bazel/BAZEL_OWNERS`).
+  - Preferring symbolic `macro()` over legacy `def` macros when touching
+    existing legacy macros, subdirectory organization under
+    `//build/bazel/rules/`, identifier/provider casing or `fx_` naming hygiene
+    (platform wrappers under `//build/bazel/rules/...` only, excluding
+    `//build/bazel_sdk/fuchsia_rules_common/`), keyword-only `*,` signatures,
+    and `doc` string formatting.
+
 ## Verification workflow
 
 Format and run SHAC checks from the modified repository root, and **explicitly
