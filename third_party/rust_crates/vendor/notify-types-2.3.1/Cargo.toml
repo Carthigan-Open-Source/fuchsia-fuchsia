@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.91"
 name = "notify-types"
-version = "2.3.0"
+version = "2.3.1"
 authors = ["Daniel Faust <hessijames@gmail.com>"]
 build = false
 autolib = false
