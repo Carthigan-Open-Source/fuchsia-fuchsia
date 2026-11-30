@@ -67,6 +67,9 @@ pub struct StreamEndpoint {
     /// In-progress task. This is only used for the Release procedure which places the state in Closing
     /// and must wait for the peer to close transport channels.
     in_progress: Option<Task<()>>,
+    /// Automatic flush timeout applied to source MediaTransport L2CAP channels when opened.
+    /// `None` disables setting an automatic flush timeout.
+    source_flush_timeout: Option<MonotonicDuration>,
 }
 
 impl fmt::Debug for StreamEndpoint {
@@ -106,17 +109,26 @@ impl StreamEndpoint {
             configuration: vec![],
             update_callback: None,
             in_progress: None,
+            source_flush_timeout: Some(Self::DEFAULT_SOURCE_FLUSH_TIMEOUT),
         })
     }
 
     pub fn as_new(&self) -> Self {
-        StreamEndpoint::new(
+        let mut endpoint = StreamEndpoint::new(
             self.id.0,
             self.media_type.clone(),
             self.endpoint_type.clone(),
             self.capabilities.clone(),
         )
-        .expect("as_new")
+        .expect("as_new");
+        endpoint.source_flush_timeout = self.source_flush_timeout;
+        endpoint
+    }
+
+    /// Configures the automatic flush timeout applied to source MediaTransport L2CAP channels
+    /// when opened. Pass `None` to disable setting a flush timeout.
+    pub fn set_source_flush_timeout(&mut self, timeout: Option<MonotonicDuration>) {
+        self.source_flush_timeout = timeout;
     }
 
     /// Set the state to the given value and run the `update_callback` afterwards
@@ -156,6 +168,7 @@ impl StreamEndpoint {
             configuration: vec![],
             update_callback: None,
             in_progress: None,
+            source_flush_timeout: Some(Self::DEFAULT_SOURCE_FLUSH_TIMEOUT),
         }
     }
 
@@ -227,7 +240,7 @@ impl StreamEndpoint {
 
     // 100 milliseconds chosen based on end of range testing, to allow for recovery after normal
     // packet delivery continues.
-    const SRC_FLUSH_TIMEOUT: MonotonicDuration = MonotonicDuration::from_millis(100);
+    pub const DEFAULT_SOURCE_FLUSH_TIMEOUT: MonotonicDuration = MonotonicDuration::from_millis(100);
 
     /// When a L2CAP channel is received after an Open command is accepted, it should be
     /// delivered via receive_channel.
@@ -240,7 +253,9 @@ impl StreamEndpoint {
             return Err(Error::InvalidState);
         }
         self.transport = Some(Arc::new(RwLock::new(c)));
-        self.try_flush_timeout(Self::SRC_FLUSH_TIMEOUT);
+        if let Some(timeout) = self.source_flush_timeout {
+            self.try_flush_timeout(timeout);
+        }
         self.stream_held = Arc::new(Mutex::new(false));
         // TODO(jamuraa, https://fxbug.dev/42051664, https://fxbug.dev/42051776): Reporting and Recovery channels
         self.set_state(StreamState::Open);
@@ -1080,12 +1095,56 @@ mod tests {
                     responder,
                 }))) => {
                     assert_eq!(
-                        Some(StreamEndpoint::SRC_FLUSH_TIMEOUT.into_nanos()),
+                        Some(StreamEndpoint::DEFAULT_SOURCE_FLUSH_TIMEOUT.into_nanos()),
                         request.flush_timeout
                     );
                     responder.send(&request).expect("response to send cleanly");
                 }
                 x => panic!("Expected a item to be ready on the request stream, got {:?}", x),
+            };
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn sets_custom_flush_timeout_for_source_transports(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut s = test_endpoint(EndpointType::Source);
+        let custom_timeout = MonotonicDuration::from_millis(500);
+        s.set_source_flush_timeout(Some(custom_timeout));
+        // Verify `as_new()` preserves the configured timeout.
+        let mut s = s.as_new();
+        let (_remote, mut l2cap_params_requests) = receive_l2cap_params_channel(&mut s, transport);
+
+        if let Some(ref mut stream) = l2cap_params_requests {
+            match exec.run_until_stalled(&mut stream.next()) {
+                Poll::Ready(Some(Ok(bredr::L2capParametersExtRequest::RequestParameters {
+                    request,
+                    responder,
+                }))) => {
+                    assert_eq!(Some(custom_timeout.into_nanos()), request.flush_timeout);
+                    responder.send(&request).expect("response to send cleanly");
+                }
+                x => panic!("Expected a item to be ready on the request stream, got {:?}", x),
+            };
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn disables_flush_timeout_for_source_transports_when_none(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut s = test_endpoint(EndpointType::Source);
+        s.set_source_flush_timeout(None);
+        let mut s = s.as_new();
+        let (_remote, mut l2cap_params_requests) = receive_l2cap_params_channel(&mut s, transport);
+
+        if let Some(ref mut stream) = l2cap_params_requests {
+            match exec.run_until_stalled(&mut stream.next()) {
+                Poll::Pending => {}
+                x => panic!("Expected no request to set flush timeout, got {:?}", x),
             };
         }
     }

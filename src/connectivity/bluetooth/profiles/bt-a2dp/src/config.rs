@@ -13,6 +13,11 @@ use crate::media::AudioSourceType;
 pub(crate) const DEFAULT_DOMAIN: &str = "Bluetooth";
 pub(crate) const DEFAULT_INITIATOR_DELAY: zx::MonotonicDuration =
     zx::MonotonicDuration::from_millis(500);
+pub(crate) const DEFAULT_SOURCE_FLUSH_TIMEOUT: zx::MonotonicDuration =
+    bt_avdtp::StreamEndpoint::DEFAULT_SOURCE_FLUSH_TIMEOUT;
+/// Maximum BR/EDR automatic flush timeout in milliseconds (Core Spec Vol 4, Part E, Sec 7.3.30:
+/// `0x07FF` * 0.625 ms = 1279.375 ms, truncated).
+pub(crate) const MAX_SOURCE_FLUSH_TIMEOUT_MS: u32 = 1279;
 
 /// The MAX receive SDU size to ask the Profile Server when connecting or accepting a L2CAP
 /// connection.
@@ -55,6 +60,9 @@ pub struct A2dpConfiguration {
     /// create the signaling channel, configure, open and start the stream. Defaults
     /// to 500 milliseconds. Set to 0 to disable initiation.
     pub initiator_delay: zx::MonotonicDuration,
+    /// Automatic flush timeout for A2DP source L2CAP media transport channels.
+    /// `None` disables setting an automatic flush timeout. Defaults to 100 milliseconds.
+    pub source_flush_timeout: Option<zx::MonotonicDuration>,
 }
 
 impl Default for A2dpConfiguration {
@@ -67,6 +75,7 @@ impl Default for A2dpConfiguration {
             enable_avrcp_target: true,
             enable_aac: true,
             initiator_delay: DEFAULT_INITIATOR_DELAY,
+            source_flush_timeout: Some(DEFAULT_SOURCE_FLUSH_TIMEOUT),
         }
     }
 }
@@ -109,10 +118,22 @@ impl A2dpConfiguration {
             enable_avrcp_target,
             enable_aac,
             initiator_delay,
+            source_flush_timeout,
         } = str_config;
         let source = if source_type == "none" { None } else { Some(source_type.parse()?) };
         let channel_mode = channel_mode_from_str(channel_mode)?;
         let initiator_delay = zx::MonotonicDuration::from_millis(initiator_delay.into());
+        let source_flush_timeout = match source_flush_timeout {
+            0 => None,
+            ms if ms <= MAX_SOURCE_FLUSH_TIMEOUT_MS => {
+                Some(zx::MonotonicDuration::from_millis(ms.into()))
+            }
+            ms => {
+                return Err(format_err!(
+                    "source_flush_timeout ({ms} ms) exceeds HCI maximum ({MAX_SOURCE_FLUSH_TIMEOUT_MS} ms)"
+                ));
+            }
+        };
         Ok(Self {
             domain,
             source,
@@ -121,6 +142,7 @@ impl A2dpConfiguration {
             enable_avrcp_target,
             enable_aac,
             initiator_delay,
+            source_flush_timeout,
             ..self
         })
     }
@@ -164,9 +186,8 @@ mod tests {
         assert!(channel_mode_from_str(channel_string).is_err());
     }
 
-    #[test]
-    fn test_source_from_str() {
-        let config = Config {
+    fn default_test_config() -> Config {
+        Config {
             domain: "Bluetooth".to_string(),
             source_type: "none".to_string(),
             channel_mode: "basic".to_string(),
@@ -174,23 +195,47 @@ mod tests {
             enable_avrcp_target: true,
             enable_aac: true,
             initiator_delay: 500,
-        };
+            source_flush_timeout: 100,
+        }
+    }
 
-        let result = A2dpConfiguration::default().merge(config).unwrap();
+    #[test]
+    fn test_source_from_str() {
+        let result = A2dpConfiguration::default().merge(default_test_config()).unwrap();
         assert_eq!(None, result.source);
 
-        let config = Config {
-            domain: "Bluetooth".to_string(),
-            source_type: "audio_out".to_string(),
-            channel_mode: "basic".to_string(),
-            enable_sink: true,
-            enable_avrcp_target: true,
-            enable_aac: true,
-            initiator_delay: 500,
-        };
-
+        let config = Config { source_type: "audio_out".to_string(), ..default_test_config() };
         let result = A2dpConfiguration::default().merge(config).unwrap();
         assert_eq!(Some(AudioSourceType::AudioOut), result.source);
+    }
+
+    #[test]
+    fn test_source_flush_timeout_config() {
+        let make_config = |source_flush_timeout| Config {
+            source_type: "offload".to_string(),
+            enable_sink: false,
+            source_flush_timeout,
+            ..default_test_config()
+        };
+
+        let disabled = A2dpConfiguration::default().merge(make_config(0)).unwrap();
+        assert_eq!(None, disabled.source_flush_timeout);
+
+        let custom = A2dpConfiguration::default().merge(make_config(500)).unwrap();
+        assert_eq!(Some(zx::MonotonicDuration::from_millis(500)), custom.source_flush_timeout);
+
+        let max =
+            A2dpConfiguration::default().merge(make_config(MAX_SOURCE_FLUSH_TIMEOUT_MS)).unwrap();
+        assert_eq!(
+            Some(zx::MonotonicDuration::from_millis(MAX_SOURCE_FLUSH_TIMEOUT_MS.into())),
+            max.source_flush_timeout
+        );
+
+        assert!(
+            A2dpConfiguration::default()
+                .merge(make_config(MAX_SOURCE_FLUSH_TIMEOUT_MS + 1))
+                .is_err()
+        );
     }
 
     #[test]

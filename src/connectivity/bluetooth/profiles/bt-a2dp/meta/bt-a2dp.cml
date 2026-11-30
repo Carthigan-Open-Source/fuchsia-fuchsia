@@ -93,5 +93,16 @@
             availability: "optional",
             default: "basic",
         },
+
+        // Automatic flush timeout in milliseconds for A2DP source L2CAP media transport channels.
+        // Valid values are 0 (disable automatic flushing) or 1..=1279 (HCI maximum).
+        // Defaults to 100 milliseconds.
+        {
+            config: "fuchsia.bluetooth.SourceFlushTimeout",
+            key: "source_flush_timeout",
+            type: "uint32",
+            availability: "optional",
+            default: 100,
+        },
     ],
 }

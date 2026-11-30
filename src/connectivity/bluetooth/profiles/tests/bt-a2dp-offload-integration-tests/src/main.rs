@@ -204,6 +204,7 @@ async fn build_offload_realm() -> (RealmInstance, bredr::ConnectionReceiver2Prox
             Route::new()
                 .capability(Capability::configuration("fuchsia.bluetooth.Domain"))
                 .capability(Capability::configuration("fuchsia.bluetooth.ChannelMode"))
+                .capability(Capability::configuration("fuchsia.bluetooth.SourceFlushTimeout"))
                 .from(Ref::void())
                 .to(&a2dp),
         )

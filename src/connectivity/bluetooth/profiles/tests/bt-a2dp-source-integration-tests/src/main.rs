@@ -109,6 +109,7 @@ async fn setup_piconet_with_a2dp_source_and_mock_peer() -> A2dpSourceIntegration
                 .capability(Capability::configuration("fuchsia.bluetooth.EnableAac"))
                 .capability(Capability::configuration("fuchsia.bluetooth.InitiatorDelay"))
                 .capability(Capability::configuration("fuchsia.bluetooth.ChannelMode"))
+                .capability(Capability::configuration("fuchsia.bluetooth.SourceFlushTimeout"))
                 .from(Ref::void())
                 .to(Ref::child(A2DP_SOURCE_MONIKER)),
         )

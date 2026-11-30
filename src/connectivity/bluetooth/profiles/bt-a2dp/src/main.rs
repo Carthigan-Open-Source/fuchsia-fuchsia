@@ -111,6 +111,7 @@ async fn streams_builder(
     };
 
     let mut streams_builder = stream::StreamsBuilder::default();
+    streams_builder.set_source_flush_timeout(config.source_flush_timeout);
 
     if config.enable_sink {
         let publisher =

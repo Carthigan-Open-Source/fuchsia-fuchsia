@@ -94,6 +94,7 @@
                 "fuchsia.bluetooth.EnableAac",
                 "fuchsia.bluetooth.EnableAvrcpTarget",
                 "fuchsia.bluetooth.InitiatorDelay",
+                "fuchsia.bluetooth.SourceFlushTimeout",
             ],
             from: "void",
             to: "#bt-a2dp",

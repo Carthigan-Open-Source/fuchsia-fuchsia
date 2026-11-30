@@ -74,6 +74,7 @@ async fn setup_piconet_with_two_a2dp_components() -> LoopbackIntegrationTest {
                 .capability(Capability::configuration("fuchsia.bluetooth.EnableAac"))
                 .capability(Capability::configuration("fuchsia.bluetooth.InitiatorDelay"))
                 .capability(Capability::configuration("fuchsia.bluetooth.ChannelMode"))
+                .capability(Capability::configuration("fuchsia.bluetooth.SourceFlushTimeout"))
                 .from(Ref::void())
                 .to(Ref::child(A2DP_SOURCE_MONIKER)),
         )
@@ -137,6 +138,7 @@ async fn setup_piconet_with_two_a2dp_components() -> LoopbackIntegrationTest {
                 .capability(Capability::configuration("fuchsia.bluetooth.Domain"))
                 .capability(Capability::configuration("fuchsia.bluetooth.EnableAac"))
                 .capability(Capability::configuration("fuchsia.bluetooth.ChannelMode"))
+                .capability(Capability::configuration("fuchsia.bluetooth.SourceFlushTimeout"))
                 .from(Ref::void())
                 .to(Ref::child(A2DP_SINK_MONIKER)),
         )

@@ -311,6 +311,7 @@ pub struct StreamsBuilder {
     builders: Vec<Box<dyn MediaTaskBuilder>>,
     seid_range: SeidRangeFrom,
     node: inspect::Node,
+    source_flush_timeout: Option<zx::MonotonicDuration>,
 }
 
 impl Default for StreamsBuilder {
@@ -319,6 +320,7 @@ impl Default for StreamsBuilder {
             builders: Default::default(),
             seid_range: SeidRangeFrom { from: Self::START_SEID },
             node: Default::default(),
+            source_flush_timeout: Some(avdtp::StreamEndpoint::DEFAULT_SOURCE_FLUSH_TIMEOUT),
         }
     }
 }
@@ -329,6 +331,7 @@ impl Clone for StreamsBuilder {
             builders: self.builders.clone(),
             node: Default::default(),
             seid_range: self.seid_range.clone(),
+            source_flush_timeout: self.source_flush_timeout,
         }
     }
 }
@@ -342,6 +345,12 @@ impl StreamsBuilder {
     pub fn add_builder(&mut self, builder: impl MediaTaskBuilder + 'static) {
         self.builders.push(Box::new(builder));
         self.node.record_uint("builders", self.builders.len() as u64);
+    }
+
+    /// Configures the automatic flush timeout applied to source MediaTransport L2CAP channels.
+    /// Pass `None` to disable setting a flush timeout.
+    pub fn set_source_flush_timeout(&mut self, timeout: Option<zx::MonotonicDuration>) {
+        self.source_flush_timeout = timeout;
     }
 
     pub async fn peer_streams(
@@ -370,12 +379,13 @@ impl StreamsBuilder {
                         vec![ServiceCapability::MediaTransport, codec_cap]
                     }
                 };
-                let endpoint = avdtp::StreamEndpoint::new(
+                let mut endpoint = avdtp::StreamEndpoint::new(
                     seid_range.next().unwrap(),
                     avdtp::MediaType::Audio,
                     endpoint_type,
                     capabilities,
                 )?;
+                endpoint.set_source_flush_timeout(self.source_flush_timeout);
                 streams.insert(Stream::build(endpoint, builder.clone()));
             }
         }
@@ -491,8 +501,10 @@ impl Inspect for &mut Streams {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use assert_matches::assert_matches;
     use bt_channel_test_support::{Transport, create_test_channels};
     use fuchsia_async as fasync;
+    use futures::StreamExt;
     use std::pin::pin;
     use std::task::Poll;
     use test_case::test_case;
@@ -966,5 +978,69 @@ pub(crate) mod tests {
 
         let media_task = task_builder.expect_task();
         assert_eq!(delay_set, media_task.delay);
+    }
+
+    fn make_l2cap_params_channel() -> (
+        fuchsia_bluetooth::types::Channel,
+        fidl_fuchsia_bluetooth_bredr::L2capParametersExtRequestStream,
+    ) {
+        let (local, _remote) = zx::Socket::create_datagram();
+        let (ext_client, ext_stream) = fidl::endpoints::create_request_stream::<
+            fidl_fuchsia_bluetooth_bredr::L2capParametersExtMarker,
+        >();
+        let channel: fuchsia_bluetooth::types::Channel = fidl_fuchsia_bluetooth_bredr::Channel {
+            socket: Some(local),
+            channel_mode: Some(fidl_fuchsia_bluetooth::ChannelMode::Basic),
+            max_tx_sdu_size: Some(672),
+            ext_l2cap: Some(ext_client),
+            ..Default::default()
+        }
+        .try_into()
+        .expect("valid channel");
+        (channel, ext_stream)
+    }
+
+    #[test_case(Some(zx::MonotonicDuration::from_millis(500)) ; "custom")]
+    #[test_case(None ; "disabled")]
+    #[fuchsia::test]
+    fn streams_builder_propagates_source_flush_timeout(timeout: Option<zx::MonotonicDuration>) {
+        let mut exec = fasync::TestExecutor::new();
+        let peer_id = PeerId(1);
+        let remote_id = 1_u8.try_into().expect("good id");
+
+        let mut source_task_builder = TestMediaTaskBuilder::new();
+        let _ = source_task_builder.with_direction(avdtp::EndpointType::Source);
+
+        let mut builder = StreamsBuilder::default();
+        builder.builders.push(source_task_builder.builder());
+        builder.set_source_flush_timeout(timeout);
+
+        let mut streams = exec
+            .run_singlethreaded(builder.clone().peer_streams(&peer_id, None))
+            .expect("peer_streams");
+        let stream = streams.streams.values_mut().next().expect("source stream");
+        let min_sbc_cap = ServiceCapability::from(&MediaCodecConfig::min_sbc());
+        assert_eq!(stream.configure(&peer_id, &remote_id, vec![min_sbc_cap]), Ok(()));
+        stream.endpoint_mut().establish().expect("establish");
+
+        let (channel, mut ext_stream) = make_l2cap_params_channel();
+        assert_matches!(stream.endpoint_mut().receive_channel(channel), Ok(false));
+
+        match (timeout, exec.run_until_stalled(&mut ext_stream.next())) {
+            (
+                Some(expected),
+                Poll::Ready(Some(Ok(
+                    fidl_fuchsia_bluetooth_bredr::L2capParametersExtRequest::RequestParameters {
+                        request,
+                        responder,
+                    },
+                ))),
+            ) => {
+                assert_eq!(Some(expected.into_nanos()), request.flush_timeout);
+                responder.send(&request).expect("send response");
+            }
+            (None, Poll::Pending) => {}
+            (_, other) => panic!("unexpected flush timeout request state: {other:?}"),
+        }
     }
 }
