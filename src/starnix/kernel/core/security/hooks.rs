@@ -272,13 +272,11 @@ where
 pub fn kernel_init_security(
     enabled: bool,
     options: String,
-    exceptions: Vec<String>,
     inspect_node: &fuchsia_inspect::Node,
 ) -> KernelState {
     track_hook_duration!("security.hooks.kernel_init_security");
     KernelState {
-        state: enabled
-            .then(|| selinux_hooks::kernel_init_security(options, exceptions, inspect_node)),
+        state: enabled.then(|| selinux_hooks::kernel_init_security(options, inspect_node)),
     }
 }
 

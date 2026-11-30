@@ -402,10 +402,9 @@ fn check_self_permission(
 /// Returns the security state structure for the kernel.
 pub(super) fn kernel_init_security(
     options: String,
-    exceptions: Vec<String>,
     inspect_node: &fuchsia_inspect::Node,
 ) -> KernelState {
-    let server = SecurityServer::new(options, exceptions);
+    let server = SecurityServer::new(options, Vec::new());
     let inspect_node = inspect_node.create_child("selinux");
     let policy_bytes = inspect_node.create_uint("policy_bytes", 0);
 

@@ -270,7 +270,7 @@ fn create_test_kernel(options: TestKernelOptions) -> Arc<Kernel> {
         TestSeLinuxConfig::Enabled { inspect_node } => (true, inspect_node),
     };
     let security_state =
-        security::kernel_init_security(selinux_enabled, String::new(), Vec::new(), &inspect_node);
+        security::kernel_init_security(selinux_enabled, String::new(), &inspect_node);
     Kernel::new(
         b"".into(),
         options.features,

@@ -963,7 +963,6 @@ async fn create_container(
     let security_state = security::kernel_init_security(
         features.selinux.enabled,
         features.selinux.options.clone(),
-        features.selinux.exceptions.clone(),
         &kernel_node,
     );
 

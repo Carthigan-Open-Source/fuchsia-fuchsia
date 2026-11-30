@@ -66,9 +66,6 @@ pub struct SELinuxFeature {
 
     /// Optional set of options to pass to the SELinux module.
     pub options: String,
-
-    /// Optional set of access-check exceptions to pass to the SELinux module.
-    pub exceptions: Vec<String>,
 }
 
 impl Features {
@@ -190,7 +187,6 @@ pub fn parse_features(
         cached_zx_map_info_bytes,
         mlock_always_onfault,
         mlock_pin_flavor,
-        selinux_exceptions,
         ui_visual_debugging_level,
         additional_mounts,
         dirent_cache_size,
@@ -243,11 +239,8 @@ pub fn parse_features(
             }
             (Feature::RootfsRw, _) => features.rootfs_rw = true,
             (Feature::Selinux, arg) => {
-                features.selinux = SELinuxFeature {
-                    enabled: true,
-                    options: arg.unwrap_or_default(),
-                    exceptions: selinux_exceptions.clone(),
-                };
+                features.selinux =
+                    SELinuxFeature { enabled: true, options: arg.unwrap_or_default() };
             }
             (Feature::SelinuxTestSuite, _) => features.kernel.selinux_test_suite = true,
             (Feature::TestData, _) => features.test_data = true,
@@ -354,7 +347,6 @@ mod tests {
                 initial_view_id_annotation: String::new(),
                 mlock_always_onfault: false,
                 mlock_pin_flavor: "noop".to_string(),
-                selinux_exceptions: Vec::new(),
                 ui_visual_debugging_level: 0,
             },
         )
