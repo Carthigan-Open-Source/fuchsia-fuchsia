@@ -300,11 +300,11 @@ group("bt-vcs-0.0.1") {
 }
 
 group("bumpalo") {
-  public_deps = [ ":bumpalo-v3_20_3" ]
+  public_deps = [ ":bumpalo-v3_20_4" ]
 }
 
-group("bumpalo-3.20.3") {
-  public_deps = [ ":bumpalo-v3_20_3" ]
+group("bumpalo-3.20.4") {
+  public_deps = [ ":bumpalo-v3_20_4" ]
 }
 
 group("byteorder") {
@@ -5308,18 +5308,18 @@ rustc_library("bt-vcs-v0_0_1") {
   applicable_licenses = [ ":bt-vcs-v0_0_1.license" ]
 }
 
-license("bumpalo-v3_20_3.license") {
+license("bumpalo-v3_20_4.license") {
   public_package_name = "bumpalo"
   license_files = [
-    "//third_party/rust_crates/vendor/bumpalo-3.20.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bumpalo-3.20.3/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/bumpalo-3.20.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/bumpalo-3.20.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("bumpalo-v3_20_3") {
+rustc_library("bumpalo-v3_20_4") {
   crate_name = "bumpalo"
-  source_root = "//third_party/rust_crates/vendor/bumpalo-3.20.3/src/lib.rs"
-  output_name = "bumpalo-7cb26df299896b0f"
+  source_root = "//third_party/rust_crates/vendor/bumpalo-3.20.4/src/lib.rs"
+  output_name = "bumpalo-ab1741ace1716b9c"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -5331,15 +5331,15 @@ rustc_library("bumpalo-v3_20_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=7cb26df299896b0f",
-    "-Cextra-filename=-7cb26df299896b0f",
+    "-Cmetadata=ab1741ace1716b9c",
+    "-Cextra-filename=-ab1741ace1716b9c",
     "--cfg=feature=\"collections\"",
     "--cfg=feature=\"default\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bumpalo-v3_20_3.license" ]
+  applicable_licenses = [ ":bumpalo-v3_20_4.license" ]
 }
 
 license("bytecheck-v0_8_3.license") {

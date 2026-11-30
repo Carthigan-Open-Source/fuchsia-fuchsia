@@ -442,14 +442,14 @@ alias(
 )
 
 alias(
-    name = "bumpalo-3.20.3",
-    actual = "//third_party/rust_crates/vendor/bumpalo-3.20.3:bumpalo",
+    name = "bumpalo-3.20.4",
+    actual = "//third_party/rust_crates/vendor/bumpalo-3.20.4:bumpalo",
     tags = ["manual"],
 )
 
 alias(
     name = "bumpalo",
-    actual = "//third_party/rust_crates/vendor/bumpalo-3.20.3:bumpalo",
+    actual = "//third_party/rust_crates/vendor/bumpalo-3.20.4:bumpalo",
     tags = ["manual"],
 )
 
