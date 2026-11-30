@@ -7,6 +7,7 @@ use crate::project::Project;
 use anyhow::Error as AnyhowError;
 use argh::FromArgs;
 use diagnostics_reader::drain_batch_iterator;
+use fidl::encoding::{DefaultFuchsiaResourceDialect, clear_tls_buf};
 use fidl::endpoints::{ControlHandle, RequestStream, create_endpoints};
 use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_hardware_power_statecontrol::{
@@ -71,6 +72,10 @@ pub async fn main() -> Result<(), AnyhowError> {
         }
     }
 
+    // Release the thread-local FIDL buffer grown by the one-shot startup
+    // Sample::Set batches before entering steady-state Cobalt logging.
+    clear_tls_buf::<DefaultFuchsiaResourceDialect>();
+
     let metric_logger_factory = connect_to_protocol::<MetricEventLoggerFactoryMarker>()?;
 
     let mut projects = futures::stream::iter(config.project_configs)
@@ -103,6 +108,10 @@ pub async fn main() -> Result<(), AnyhowError> {
     let mut shutdown_stream = Either::Left(shutdown_watcher_request_stream);
     let mut shutdown = false;
     let mut shutdown_responder = None;
+
+    // Drain Scudo's per-thread cache (including the freed startup FIDL TLS
+    // buffer and config-parsing allocations) back to Zircon before steady state.
+    let _ = scudo::mallopt(scudo::M_PURGE_ALL, 0);
 
     component::health().set_ok();
 

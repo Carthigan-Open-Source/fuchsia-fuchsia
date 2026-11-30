@@ -32,6 +32,8 @@ rustc_library(
         "//src/devices/bin/driver-host:__pkg__",
         # Purges memory after all drivers that can be loaded are loaded on boot-up.
         "//src/devices/bin/driver_manager_rust:__pkg__",
+        # Purges startup FIDL TLS and config-parsing allocations before steady state.
+        "//src/diagnostics/sampler:__pkg__",
         # Depends on this crate for mallopt binding
         "//src/memory/attribution/monitor:__pkg__",
         "//src/sys/component_manager:__pkg__",

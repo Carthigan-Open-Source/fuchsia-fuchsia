@@ -50,6 +50,7 @@ rustc_library("rust") {
     ":*",
     "//src/devices/bin/driver-host:*",
     "//src/devices/bin/driver_manager_rust:*",
+    "//src/diagnostics/sampler:*",
     "//src/memory/attribution/monitor:*",
     "//src/sys/component_manager:*",
   ]
