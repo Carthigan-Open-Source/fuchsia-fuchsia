@@ -4,7 +4,6 @@
 
 from typing import TYPE_CHECKING, Any
 
-import package_server
 import portpicker
 from daemon.constants import DEFAULT_DAP_PORT, UDS_PATH
 from shared.protocol.base import Response
@@ -23,21 +22,21 @@ async def handle(daemon: Daemon, req: StartRequest) -> Response[Any]:
     if resp := daemon._check_already_running(req):
         return resp
 
-    daemon.connect_to_existing = req.connect
-
-    # An explicit port requested by the user or already configured on the daemon
-    # takes precedence. The default DAP port or a randomly picked port are only
-    # used as fallbacks when no port is specified.
-    if req.port is not None:
-        daemon.port = req.port
-    elif daemon.port is None:
-        if daemon.connect_to_existing:
-            daemon.port = DEFAULT_DAP_PORT
-        else:
-            daemon.port = portpicker.pick_unused_port()
-
     startup_success = False
     try:
+        daemon.connect_to_existing = req.connect
+
+        # An explicit port requested by the user or already configured on the daemon
+        # takes precedence. The default DAP port or a randomly picked port are only
+        # used as fallbacks when no port is specified.
+        if req.port is not None:
+            daemon.port = req.port
+        elif daemon.port is None:
+            if daemon.connect_to_existing:
+                daemon.port = DEFAULT_DAP_PORT
+            else:
+                daemon.port = portpicker.pick_unused_port()
+
         if not daemon.connect_to_existing:
             if err_resp := await daemon._start_dap_server():
                 return err_resp
@@ -52,29 +51,5 @@ async def handle(daemon: Daemon, req: StartRequest) -> Response[Any]:
         startup_success = True
         return Response(success=True, body={"uds_path": str(UDS_PATH)})
     finally:
-        if not startup_success:
-            for task in daemon.background_tasks:
-                task.cancel()
-            daemon.background_tasks.clear()
-            if daemon.zxdb_writer:
-                daemon.zxdb_writer.close()
-                try:
-                    await daemon.zxdb_writer.wait_closed()
-                except Exception:
-                    pass
-                daemon.zxdb_writer = None
-            if daemon.dap_proc:
-                daemon.dap_proc.terminate()
-                daemon.dap_proc = None
-            if (
-                daemon.package_server_proc is not None
-                or daemon.repo_name is not None
-            ):
-                proc = daemon.package_server_proc
-                repo_name = daemon.repo_name
-                daemon.package_server_proc = None
-                daemon.repo_name = None
-                await package_server.cleanup_foreground_server(
-                    proc,
-                    repo_name,
-                )
+        if not startup_success and not daemon.stop_event.is_set():
+            await daemon.cleanup_session_resources()

@@ -2,13 +2,30 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import asyncio
+import dataclasses
 import unittest
+from typing import Any
+from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
+import portpicker
 from daemon.daemon import Daemon
 from daemon.handlers import start
 from daemon.tests.helpers import DaemonTestCase
+from shared.protocol.base import Response
 from shared.protocol.start import StartRequest
+
+
+@dataclasses.dataclass(frozen=True)
+class _StartCleanupCase:
+    name: str
+    start_dap_outcome: Response[Any] | type[BaseException] | None = None
+    connect_outcome: bool | BaseException = False
+    stop_before: bool = False
+    expected_exc: type[BaseException] | None = None
+    expected_success: bool | None = None
+    expect_cleanup: bool = True
 
 
 class TestStartHandler(DaemonTestCase):
@@ -23,7 +40,10 @@ class TestStartHandler(DaemonTestCase):
         with patch.object(
             daemon, "_check_already_running", return_value=None
         ), patch.object(
-            daemon, "_start_dap_server", new_callable=AsyncMock
+            daemon,
+            "_start_dap_server",
+            new_callable=AsyncMock,
+            return_value=None,
         ), patch.object(
             daemon, "_connect_to_dap", new_callable=AsyncMock, return_value=True
         ):
@@ -68,7 +88,10 @@ class TestStartHandler(DaemonTestCase):
         with patch.object(
             daemon4, "_check_already_running", return_value=None
         ), patch.object(
-            daemon4, "_start_dap_server", new_callable=AsyncMock
+            daemon4,
+            "_start_dap_server",
+            new_callable=AsyncMock,
+            return_value=None,
         ), patch.object(
             daemon4,
             "_connect_to_dap",
@@ -79,50 +102,161 @@ class TestStartHandler(DaemonTestCase):
             self.assertTrue(resp4.success)
             self.assertEqual(daemon4.port, 9999)
 
-    async def test_start_handler_cleans_up_package_server_on_failure(
+    @mock.patch.object(
+        Daemon, "cleanup_session_resources", autospec=True, spec_set=True
+    )
+    @mock.patch.object(
+        Daemon,
+        "_connect_to_dap",
+        autospec=True,
+        spec_set=True,
+        return_value=False,
+    )
+    @mock.patch.object(
+        Daemon,
+        "_start_dap_server",
+        autospec=True,
+        spec_set=True,
+        return_value=None,
+    )
+    @mock.patch.object(
+        Daemon,
+        "_check_already_running",
+        autospec=True,
+        spec_set=True,
+        return_value=None,
+    )
+    async def test_start_handler_cleans_up_session_resources_on_failure(
+        self,
+        _mock_check: mock.Mock,
+        mock_start_dap: mock.Mock,
+        mock_connect: mock.Mock,
+        mock_cleanup: mock.Mock,
+    ) -> None:
+        cases = (
+            _StartCleanupCase(
+                name="connect_returns_false",
+                expected_success=False,
+            ),
+            _StartCleanupCase(
+                name="start_dap_returns_error",
+                start_dap_outcome=Response(
+                    success=False, message="dap server failed"
+                ),
+                expected_success=False,
+            ),
+            _StartCleanupCase(
+                name="connect_raises_runtime_error",
+                connect_outcome=RuntimeError("dap crashed"),
+                expected_exc=RuntimeError,
+            ),
+            _StartCleanupCase(
+                name="start_dap_cancelled",
+                start_dap_outcome=asyncio.CancelledError,
+                expected_exc=asyncio.CancelledError,
+            ),
+            _StartCleanupCase(
+                name="startup_succeeds",
+                connect_outcome=True,
+                expected_success=True,
+                expect_cleanup=False,
+            ),
+            _StartCleanupCase(
+                name="stop_event_already_set",
+                start_dap_outcome=Response(
+                    success=False, message="Daemon stopping"
+                ),
+                stop_before=True,
+                expected_success=False,
+                expect_cleanup=False,
+            ),
+        )
+        for case in cases:
+            with self.subTest(case=case.name):
+                mock_cleanup.reset_mock()
+                mock_start_dap.reset_mock()
+                mock_connect.reset_mock()
+                if isinstance(case.start_dap_outcome, type) and issubclass(
+                    case.start_dap_outcome, BaseException
+                ):
+                    mock_start_dap.side_effect = case.start_dap_outcome
+                    mock_start_dap.return_value = None
+                else:
+                    mock_start_dap.side_effect = None
+                    mock_start_dap.return_value = case.start_dap_outcome
+                if isinstance(case.connect_outcome, BaseException):
+                    mock_connect.side_effect = case.connect_outcome
+                    mock_connect.return_value = False
+                else:
+                    mock_connect.side_effect = None
+                    mock_connect.return_value = case.connect_outcome
+
+                daemon = Daemon(port=54321)
+                if case.stop_before:
+                    daemon.stop_event.set()
+
+                if case.expected_exc is not None:
+                    with self.assertRaises(case.expected_exc):
+                        await start.handle(daemon, StartRequest(connect=False))
+                else:
+                    resp = await start.handle(
+                        daemon, StartRequest(connect=False)
+                    )
+                    self.assertEqual(resp.success, case.expected_success)
+
+                if case.expect_cleanup:
+                    mock_cleanup.assert_awaited_once_with(daemon)
+                else:
+                    mock_cleanup.assert_not_called()
+
+    @mock.patch.object(
+        start,
+        "portpicker",
+        autospec=True,
+        spec_set=True,
+    )
+    async def test_start_handler_cleans_up_when_portpicker_raises(
+        self, mock_portpicker: mock.Mock
+    ) -> None:
+        mock_portpicker.pick_unused_port.side_effect = (
+            portpicker.NoFreePortFoundError("no free ports")
+        )
+        daemon = Daemon(port=None)
+        with mock.patch.object(
+            daemon,
+            "cleanup_session_resources",
+            autospec=True,
+            wraps=daemon.cleanup_session_resources,
+        ) as mock_cleanup:
+            with self.assertRaises(portpicker.NoFreePortFoundError):
+                await start.handle(daemon, StartRequest(connect=False))
+
+        mock_cleanup.assert_awaited_once_with()
+        self.assertIsNone(daemon.connect_to_existing)
+        self.assertIsNone(daemon.port)
+
+    async def test_failed_connect_with_explicit_port_does_not_pin_subsequent_connect(
         self,
     ) -> None:
-        daemon = Daemon(port=54321)
-        pkg_proc = Mock()
-        daemon.package_server_proc = pkg_proc
-        daemon.repo_name = "zxdb-123"
+        daemon = Daemon(port=None)
+        self.addAsyncCleanup(daemon.cleanup_session_resources)
 
-        def assert_cleared_before_cleanup(*_args: object) -> None:
-            self.assertIsNone(daemon.package_server_proc)
-            self.assertIsNone(daemon.repo_name)
-
-        with (
-            patch.object(start, "package_server", autospec=True) as mock_pkg,
-            patch.object(
-                daemon,
-                "_check_already_running",
-                autospec=True,
-                return_value=None,
-            ),
-            patch.object(
-                daemon,
-                "_start_dap_server",
-                autospec=True,
-                return_value=None,
-            ),
-            patch.object(
-                daemon,
-                "_connect_to_dap",
-                autospec=True,
-                return_value=False,
-            ),
+        with mock.patch.object(
+            daemon, "_connect_to_dap", autospec=True, return_value=False
         ):
-            mock_pkg.cleanup_foreground_server.side_effect = (
-                assert_cleared_before_cleanup
+            failed_resp = await start.handle(
+                daemon, StartRequest(connect=True, port=9999)
             )
-            resp = await start.handle(daemon, StartRequest(connect=False))
+        self.assertFalse(failed_resp.success)
+        self.assertIsNone(daemon.port)
+        self.assertIsNone(daemon.connect_to_existing)
 
-        self.assertFalse(resp.success)
-        mock_pkg.cleanup_foreground_server.assert_awaited_once_with(
-            pkg_proc, "zxdb-123"
-        )
-        self.assertIsNone(daemon.package_server_proc)
-        self.assertIsNone(daemon.repo_name)
+        with mock.patch.object(
+            daemon, "_connect_to_dap", autospec=True, return_value=True
+        ):
+            ok_resp = await start.handle(daemon, StartRequest(connect=True))
+        self.assertTrue(ok_resp.success)
+        self.assertEqual(daemon.port, 15678)
 
 
 if __name__ == "__main__":

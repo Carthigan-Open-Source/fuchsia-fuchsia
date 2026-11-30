@@ -81,6 +81,7 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//scripts/debug/zxdb_cli/tests:__pkg__"],
     deps = [
+        "//scripts/debug/zxdb_cli/shared:cleanup_lib",
         "//scripts/debug/zxdb_cli/shared:protocol_lib",
         "//scripts/lib/ffx_cmd",
         "//scripts/lib/package_server",

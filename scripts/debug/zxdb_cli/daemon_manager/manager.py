@@ -25,13 +25,14 @@ from shared.protocol.stop import StopRequest
 _LOGGER = logging.getLogger(__name__)
 
 UDS_PATH: Final[Path] = Path("/tmp/fx-debug-daemon.sock")
-# Covers worst-case sequential daemon startup under one shared deadline
-# (spawn + ready pipe + 10s handshake + ~45s package_server probe/start +
-# 30s DAP server SIGUSR1 wait + ~25s DAP connect/init = ~110s+) with margin
-# so slow cold starts return diagnostics over UDS before timing out.
+# Stay above worst-case startup (5s is_running probe + 30s package_server.start
+# [including 15s probe] + ~6s foreground cleanup + 30s _DAP_READY_TIMEOUT_SECS
+# + ~30s _connect_to_dap [20s poll + 5s initialize + 5s initialized] + ~8s
+# cleanup_session_resources = ~109s, plus 10s handshake) so daemon-side error
+# diagnostics return over UDS before DaemonManager times out.
 _DEFAULT_STARTUP_TIMEOUT_SECS = 150.0
-# Aligned above worst-case daemon teardown (5.0s active_handlers + 6.0s
-# cleanup_foreground_server = 11.0s, plus headroom for DAP/writer close)
+# Aligned above worst-case daemon teardown (1.0s active_handlers + 6.0s
+# cleanup_foreground_server = 7.0s, plus headroom for DAP/writer close)
 # so cooperative shutdown finishes before SIGTERM/SIGKILL fallback or early
 # socket unlink.
 _STOP_GRACE_PERIOD_SECS = 15.0

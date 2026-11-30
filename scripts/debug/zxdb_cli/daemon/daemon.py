@@ -8,11 +8,11 @@ import functools
 import logging
 import os
 import signal
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from typing import Any, Final, final
 
 import package_server
-from async_utils.command import AsyncCommand
+from async_utils.command import AsyncCommand, CommandOutput
 from daemon.constants import UDS_PATH
 from daemon.handlers import (
     aspace,
@@ -48,6 +48,7 @@ from ffx_cmd.lib import FfxCmd
 from pydap.client import READER_STOPPED_EVENT
 from pydap.dap_types import Breakpoint
 from pydap.models import InitializeArguments, PauseArguments
+from shared import cleanup
 from shared.protocol import (
     BaseRequest,
     Response,
@@ -68,6 +69,118 @@ logger = logging.getLogger(__name__)
 
 # Constants imported from daemon.constants
 MAX_EVENT_HISTORY_SIZE: Final[int] = 100
+_DAP_READY_TIMEOUT_SECS = 30.0
+_TEARDOWN_GRACE_PERIOD_SECS = 1.0
+_PACKAGE_SERVER_PROBE_TIMEOUT_SECS = 5.0
+_MAX_EARLY_EXIT_OUTPUT_CHARS = 2048
+
+
+def _ignore_sigusr1() -> None:
+    pass
+
+
+async def _wait_for_client_disconnect(reader: asyncio.StreamReader) -> None:
+    with contextlib.suppress(OSError, EOFError):
+        while await reader.read(4096):
+            pass
+
+
+def _consume_task_exception(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Session cleanup failed: %s", exc)
+
+
+async def _await_task_deferring_cancel(
+    task: asyncio.Task[Any],
+) -> asyncio.CancelledError | None:
+    current_task = asyncio.current_task()
+    deferred_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if not task.cancelled() or (
+                current_task is not None and current_task.cancelling() > 0
+            ):
+                deferred_cancel = exc
+            if not task.done():
+                task.cancel()
+        except Exception:
+            pass
+    if not task.cancelled():
+        task.exception()
+    return deferred_cancel
+
+
+async def _await_dap_wait_task(
+    wait_task: asyncio.Task[CommandOutput],
+    timeout: float,
+) -> bool:
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.shield(wait_task)
+        return True
+    except TimeoutError:
+        return False
+    except asyncio.CancelledError:
+        if wait_task.cancelled():
+            return True
+        raise
+    except Exception as e:
+        logger.warning("Failed waiting for zxdb process exit: %s", e)
+        return True
+
+
+async def _reap_dap_proc(
+    dap_proc: AsyncCommand,
+    dap_wait_task: asyncio.Task[CommandOutput] | None,
+) -> None:
+    if (
+        dap_wait_task is not None
+        and dap_wait_task.done()
+        and not dap_wait_task.cancelled()
+        and dap_wait_task.exception() is None
+    ):
+        return
+    try:
+        dap_proc.terminate()
+    except Exception as e:
+        logger.warning("Failed to terminate zxdb process: %s", e)
+    wait_task = (
+        dap_wait_task
+        if dap_wait_task is not None and not dap_wait_task.done()
+        else asyncio.create_task(dap_proc.run_to_completion())
+    )
+    if await _await_dap_wait_task(wait_task, _TEARDOWN_GRACE_PERIOD_SECS):
+        return
+    try:
+        dap_proc.kill()
+    except Exception as e:
+        logger.warning("Failed to kill zxdb process: %s", e)
+    if await _await_dap_wait_task(wait_task, _TEARDOWN_GRACE_PERIOD_SECS):
+        return
+    if not wait_task.done():
+        logger.warning(
+            "Timed out waiting for zxdb process to exit after SIGKILL; "
+            "cancelling wait task."
+        )
+        wait_task.cancel()
+        await asyncio.gather(wait_task, return_exceptions=True)
+
+
+def _format_early_exit_message(output: CommandOutput) -> str:
+    details = "\n".join(
+        stripped
+        for stream in (output.stderr, output.stdout)
+        if (stripped := stream.strip())
+    )
+    if len(details) > _MAX_EARLY_EXIT_OUTPUT_CHARS:
+        details = f"...{details[-_MAX_EARLY_EXIT_OUTPUT_CHARS:]}"
+    if details:
+        return f"zxdb exited early with code {output.return_code}: {details}"
+    return f"zxdb exited early with code {output.return_code}"
 
 
 class CommandHandlerRegistry:
@@ -190,6 +303,7 @@ class Daemon:
         self.dap_client = ZxdbDapClient()
         self.background_tasks: set[asyncio.Task[Any]] = set()
         self.active_handlers: set[asyncio.Task[Any]] = set()
+        self.startup_handlers: set[asyncio.Task[Any]] = set()
         self.event_queue: asyncio.Queue[Any] = asyncio.Queue()
         self.event_waiter = DapEventWaiter()
         self.active_breakpoints: dict[str, set[int]] = {}
@@ -207,6 +321,7 @@ class Daemon:
         self.dap_ready_event = asyncio.Event()
         self.dap_initialized_event = asyncio.Event()
         self._command_lock = asyncio.Lock()
+        self._cleanup_task: asyncio.Task[None] | None = None
         # We use a regular dict to store events, keyed by sequence number which
         # preserves insertion order. This is relevant because it allows us to
         # efficiently prune old events by iterating from the beginning of the
@@ -217,12 +332,14 @@ class Daemon:
         self.new_event_condition = asyncio.Condition()
         self.zxdb_writer: asyncio.StreamWriter | None = None
         self.zxdb_reader: asyncio.StreamReader | None = None
+        self._initial_port = port
         self.port = port
         self.connect_to_existing: bool | None = None
         self.processes: dict[int, Process] = {}
         self.threads: dict[int, Thread] = {}
         self.next_target_id = 1
         self.dap_proc: AsyncCommand | None = None
+        self._dap_wait_task: asyncio.Task[CommandOutput] | None = None
         self.package_server_proc: Any = None
         self.repo_name: str | None = None
         self.ready_fd = ready_fd
@@ -342,8 +459,102 @@ class Daemon:
             message="Daemon already started",
         )
 
-    async def _start_dap_server(self) -> Response[Any] | None:
-        if not await package_server.is_running():
+    def _reset_session_state(self) -> None:
+        while True:
+            try:
+                self.event_queue.get_nowait()
+                self.event_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+
+        self.clear_all_processes()
+        self.all_events.clear()
+        self.latest_seq = 0
+
+        self.dap_initialized_event.clear()
+        self.dap_ready_event.clear()
+        self.port = self._initial_port
+        self.connect_to_existing = None
+
+    async def _close_zxdb_streams(self) -> None:
+        if self.zxdb_writer is not None:
+            self.zxdb_writer.close()
+            with contextlib.suppress(OSError):
+                async with asyncio.timeout(_TEARDOWN_GRACE_PERIOD_SECS):
+                    await self.zxdb_writer.wait_closed()
+            self.zxdb_writer = None
+        self.zxdb_reader = None
+
+    async def _cleanup_dap_proc(
+        self, dap_wait_task: asyncio.Task[CommandOutput] | None
+    ) -> None:
+        if self.dap_proc is not None:
+            dap_proc = self.dap_proc
+            self.dap_proc = None
+            await _reap_dap_proc(dap_proc, dap_wait_task)
+        elif dap_wait_task is not None and not dap_wait_task.done():
+            dap_wait_task.cancel()
+            await asyncio.gather(dap_wait_task, return_exceptions=True)
+
+    async def _cleanup_package_server(self) -> None:
+        pkg_proc = self.package_server_proc
+        repo_name = self.repo_name
+        if pkg_proc is None and repo_name is None:
+            return
+        self.package_server_proc = None
+        self.repo_name = None
+        try:
+            await package_server.cleanup_foreground_server(
+                pkg_proc,
+                repo_name,
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to clean up package server %s: %s",
+                repo_name or "<unnamed>",
+                e,
+            )
+
+    async def _cleanup_session_resources_impl(self) -> None:
+        await self.dap_client.close()
+
+        dap_wait_task = self._dap_wait_task
+        self._dap_wait_task = None
+        tasks = tuple(
+            task for task in self.background_tasks if task is not dap_wait_task
+        )
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.background_tasks.clear()
+
+        self._reset_session_state()
+        await self._close_zxdb_streams()
+
+        results = await asyncio.gather(
+            self._cleanup_dap_proc(dap_wait_task),
+            self._cleanup_package_server(),
+            return_exceptions=True,
+        )
+        for res in results:
+            if isinstance(res, Exception):
+                logger.warning("Session resource cleanup step failed: %s", res)
+            elif isinstance(res, BaseException):
+                raise res
+
+    async def cleanup_session_resources(self) -> None:
+        if self._cleanup_task is None or self._cleanup_task.done():
+            self._cleanup_task = asyncio.create_task(
+                self._cleanup_session_resources_impl()
+            )
+            self._cleanup_task.add_done_callback(_consume_task_exception)
+        await asyncio.shield(self._cleanup_task)
+
+    async def _ensure_package_server(self) -> Response[Any] | None:
+        if not await package_server.is_running(
+            timeout=_PACKAGE_SERVER_PROBE_TIMEOUT_SECS
+        ):
             try:
                 repo_name = package_server.ephemeral_repository_name("zxdb")
                 self.package_server_proc = await package_server.start(repo_name)
@@ -356,68 +567,128 @@ class Daemon:
         else:
             self.package_server_proc = None
             self.repo_name = None
+        return None
 
-        ffx_cmd = FfxCmd()
-        pid = os.getpid()
-        args = [
+    async def _cleanup_failed_dap_start(
+        self,
+        *,
+        dap_wait_task: asyncio.Task[CommandOutput] | None,
+        stop_task: asyncio.Task[bool] | None,
+    ) -> None:
+        dap_proc_to_reap = self.dap_proc
+        self.dap_proc = None
+        if (
+            dap_proc_to_reap is None
+            and dap_wait_task is not None
+            and not dap_wait_task.done()
+        ):
+            dap_wait_task.cancel()
+
+        async def _finish_start_cleanup() -> None:
+            if stop_task is not None:
+                await asyncio.gather(stop_task, return_exceptions=True)
+            if dap_proc_to_reap is not None:
+                await _reap_dap_proc(dap_proc_to_reap, dap_wait_task)
+            elif dap_wait_task is not None and not dap_wait_task.done():
+                await asyncio.gather(dap_wait_task, return_exceptions=True)
+
+        cleanup_task = asyncio.create_task(_finish_start_cleanup())
+        await cleanup.await_shielded_cleanup(
+            cleanup_task, logger, "DAP startup cleanup failed"
+        )
+
+    def _build_dap_connect_args(self) -> Sequence[str]:
+        args = (
             "debug",
             "connect",
             "--new-agent",
             "--",
             "--enable-debug-adapter",
-            f"--signal-when-ready={pid}",
-        ]
+            f"--signal-when-ready={os.getpid()}",
+        )
         if self.port is not None:
-            args.extend(["--debug-adapter-port", str(self.port)])
+            return (*args, "--debug-adapter-port", str(self.port))
+        return args
 
-        try:
-            self.dap_proc = await ffx_cmd.start(*args)
-        except Exception as e:
-            return Response(success=False, message=f"Failed to start zxdb: {e}")
+    async def _start_dap_server(self) -> Response[Any] | None:
+        if (err_resp := await self._ensure_package_server()) is not None:
+            return err_resp
+        if self.stop_event.is_set():
+            return Response(success=False, message="Daemon stopping")
 
-        # Wait for signal from zxdb
+        ffx_cmd = FfxCmd()
+        args = self._build_dap_connect_args()
         loop = asyncio.get_running_loop()
         signal_fut = loop.create_future()
 
         def handle_sigusr1() -> None:
-            signal_fut.set_result(True)
+            if not signal_fut.done():
+                signal_fut.set_result(True)
 
-        loop.add_signal_handler(signal.SIGUSR1, handle_sigusr1)
+        dap_wait_task: asyncio.Task[CommandOutput] | None = None
+        stop_task: asyncio.Task[bool] | None = None
+        dap_started = False
 
         try:
+            loop.add_signal_handler(signal.SIGUSR1, handle_sigusr1)
+            try:
+                self.dap_proc = await ffx_cmd.start(*args)
+            except Exception as e:
+                return Response(
+                    success=False, message=f"Failed to start zxdb: {e}"
+                )
+
+            if self.stop_event.is_set():
+                return Response(success=False, message="Daemon stopping")
+
             dap_wait_task = asyncio.create_task(
                 self.dap_proc.run_to_completion()
             )
-            done, pending = await asyncio.wait(
-                [signal_fut, dap_wait_task],
-                timeout=30.0,
+            stop_task = asyncio.create_task(self.stop_event.wait())
+            done, _ = await asyncio.wait(
+                (signal_fut, dap_wait_task, stop_task),
+                timeout=_DAP_READY_TIMEOUT_SECS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
 
+            if not done:
+                return Response(
+                    success=False,
+                    message=(
+                        f"Timed out waiting {_DAP_READY_TIMEOUT_SECS}s for "
+                        "zxdb debug adapter to become ready"
+                    ),
+                )
+            if stop_task in done and self.stop_event.is_set():
+                return Response(success=False, message="Daemon stopping")
+            if dap_wait_task in done:
+                err_msg = _format_early_exit_message(dap_wait_task.result())
+                print(err_msg)
+                return Response(success=False, message=err_msg)
             if signal_fut in done:
                 print("Received SIGUSR1 from zxdb.")
                 # We don't cancel dap_wait_task here because we want it to
                 # keep consuming output from zxdb in the background to prevent
                 # unbounded memory growth.
                 self.background_tasks.add(dap_wait_task)
+                self._dap_wait_task = dap_wait_task
+                dap_started = True
                 return None
-            elif dap_wait_task in done:
-                for task in pending:
-                    task.cancel()
-                output = dap_wait_task.result()
-                err_msg = f"zxdb exited early with code {output.return_code}"
-                print(err_msg)
-                return Response(success=False, message=err_msg)
-            else:
-                for task in pending:
-                    task.cancel()
-                print("Timed out waiting for SIGUSR1 from zxdb.")
-                return Response(
-                    success=False,
-                    message="Timed out waiting for SIGUSR1 from zxdb",
-                )
+            raise RuntimeError("Unexpected asyncio.wait completion state")
         finally:
-            loop.remove_signal_handler(signal.SIGUSR1)
+            loop.add_signal_handler(signal.SIGUSR1, _ignore_sigusr1)
+            if not signal_fut.done():
+                signal_fut.cancel()
+            if stop_task is not None and not stop_task.done():
+                stop_task.cancel()
+            if dap_started:
+                if stop_task is not None:
+                    await asyncio.gather(stop_task, return_exceptions=True)
+            else:
+                await self._cleanup_failed_dap_start(
+                    dap_wait_task=dap_wait_task,
+                    stop_task=stop_task,
+                )
 
     def _notify_ready_fd(self) -> None:
         if self.ready_fd is None:
@@ -429,44 +700,49 @@ class Daemon:
             print(f"Failed to write to ready-fd: {e}")
 
     async def _teardown_resources(self) -> None:
-        if self.connect_to_existing and self.zxdb_writer:
-            try:
-                args = ZxdbDetachArguments(all=True)
-                await self.dap_client.zxdb_detach(args)
-            except Exception:
-                pass
+        startup_tasks = tuple(self.startup_handlers)
+        for task in startup_tasks:
+            task.cancel()
+        if startup_tasks:
+            await asyncio.gather(*startup_tasks, return_exceptions=True)
 
-        if self.active_handlers:
+        remaining_handlers = tuple(
+            task
+            for task in self.active_handlers
+            if task not in self.startup_handlers
+        )
+        if remaining_handlers:
             _done, pending = await asyncio.wait(
-                self.active_handlers, timeout=5.0
+                remaining_handlers,
+                timeout=_TEARDOWN_GRACE_PERIOD_SECS,
             )
             for task in pending:
                 task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
-        await self.dap_client.close()
-
-        for task in self.background_tasks:
-            task.cancel()
-
-        if self.zxdb_writer:
-            self.zxdb_writer.close()
+        if self._cleanup_task is not None and not self._cleanup_task.done():
             try:
-                await self.zxdb_writer.wait_closed()
+                await asyncio.shield(self._cleanup_task)
+            except Exception as e:
+                logger.warning("Session cleanup during teardown failed: %s", e)
+
+        if (
+            self.connect_to_existing
+            and self.zxdb_writer is not None
+            and self.dap_ready_event.is_set()
+        ):
+            try:
+                args = ZxdbDetachArguments(all=True)
+                async with asyncio.timeout(_TEARDOWN_GRACE_PERIOD_SECS):
+                    await self.dap_client.zxdb_detach(args)
             except Exception:
                 pass
 
-        if self.dap_proc:
-            self.dap_proc.terminate()
-
-        if self.package_server_proc is not None or self.repo_name is not None:
-            proc = self.package_server_proc
-            repo_name = self.repo_name
-            self.package_server_proc = None
-            self.repo_name = None
-            await package_server.cleanup_foreground_server(
-                proc,
-                repo_name,
-            )
+        try:
+            await self.cleanup_session_resources()
+        except Exception as e:
+            logger.warning("Session cleanup during teardown failed: %s", e)
 
     async def run(self) -> int:
         if UDS_PATH.exists():
@@ -476,24 +752,24 @@ class Daemon:
             self.handle_uds_client, UDS_PATH
         )
         print(f"Daemon listening on {UDS_PATH}")
-        self._notify_ready_fd()
-
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGINT, self.stop_event.set)
         loop.add_signal_handler(signal.SIGTERM, self.stop_event.set)
+        loop.add_signal_handler(signal.SIGUSR1, _ignore_sigusr1)
+        self._notify_ready_fd()
 
         # Wait for stop event (sent by handle_stop)
         await self.stop_event.wait()
         await self._teardown_resources()
 
         server.close()
+        if UDS_PATH.exists():
+            UDS_PATH.unlink(missing_ok=True)
         # Set shutdown_complete_event first to allow handle_uds_client to unblock
         # and close client connection. In Python 3.12+, server.wait_closed() blocks
         # until all connections drop; doing this out of order causes a mutual deadlock.
         self.shutdown_complete_event.set()
         await server.wait_closed()
-        if UDS_PATH.exists():
-            UDS_PATH.unlink(missing_ok=True)
 
         return 0
 
@@ -551,6 +827,51 @@ class Daemon:
         self.dap_ready_event.set()
         return True
 
+    async def _dispatch_locked(self, req: BaseRequest[Any]) -> Response[Any]:
+        async with self._command_lock:
+            if self.stop_event.is_set():
+                return Response(
+                    success=False, message="Daemon is shutting down"
+                )
+            if self._cleanup_task is not None and not self._cleanup_task.done():
+                await asyncio.shield(self._cleanup_task)
+            if self.stop_event.is_set():
+                return Response(
+                    success=False, message="Daemon is shutting down"
+                )
+            return await self.registry.handle(req.command, req)
+
+    async def _run_start_with_disconnect_watch(
+        self,
+        req: BaseRequest[Any],
+        reader: asyncio.StreamReader,
+    ) -> Response[Any] | None:
+        handler_task = asyncio.create_task(self._dispatch_locked(req))
+        disconnect_task = asyncio.create_task(
+            _wait_for_client_disconnect(reader)
+        )
+        try:
+            done, _ = await asyncio.wait(
+                (handler_task, disconnect_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if handler_task in done:
+                return handler_task.result()
+            return None
+        finally:
+            if not disconnect_task.done():
+                disconnect_task.cancel()
+            if not handler_task.done():
+                handler_task.cancel()
+            deferred_cancel = await _await_task_deferring_cancel(handler_task)
+            disconnect_cancel = await _await_task_deferring_cancel(
+                disconnect_task
+            )
+            if deferred_cancel is not None:
+                raise deferred_cancel
+            if disconnect_cancel is not None:
+                raise disconnect_cancel
+
     async def handle_uds_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -576,6 +897,8 @@ class Daemon:
             # it would wait for itself to complete.
             if req.command != "stop":
                 self.active_handlers.add(current_task)
+            if req.command == start.COMMAND_NAME:
+                self.startup_handlers.add(current_task)
 
             if req.ack_seq is not None:
                 # Note: this relies on the insertion order of dictionaries being preserved.
@@ -585,13 +908,24 @@ class Daemon:
                     else:
                         break
 
-            if req.command not in (
+            resp: Response[Any]
+            if req.command != stop.COMMAND_NAME and self.stop_event.is_set():
+                resp = Response(
+                    success=False, message="Daemon is shutting down"
+                )
+            elif req.command == start.COMMAND_NAME:
+                start_resp = await self._run_start_with_disconnect_watch(
+                    req, reader
+                )
+                if start_resp is None:
+                    return
+                resp = start_resp
+            elif req.command not in (
                 wait_for_event.COMMAND_NAME,
                 hello.COMMAND_NAME,
                 stop.COMMAND_NAME,
             ):
-                async with self._command_lock:
-                    resp = await self.registry.handle(req.command, req)
+                resp = await self._dispatch_locked(req)
             else:
                 resp = await self.registry.handle(req.command, req)
 
@@ -602,8 +936,12 @@ class Daemon:
                     if seq in self.all_events:
                         resp.events.append(self.all_events[seq])
 
-            writer.write(serialize(resp).encode("utf-8"))
-            await writer.drain()
+            payload = serialize(resp).encode("utf-8")
+            try:
+                writer.write(payload)
+                await writer.drain()
+            except OSError:
+                return
 
             if req.command == "stop":
                 await self.shutdown_complete_event.wait()
@@ -611,12 +949,15 @@ class Daemon:
             raise
         except Exception as e:
             resp = Response(success=False, message=f"Error: {e}")
-            writer.write(serialize(resp).encode("utf-8"))
-            await writer.drain()
+            with contextlib.suppress(OSError):
+                writer.write(serialize(resp).encode("utf-8"))
+                await writer.drain()
         finally:
             self.active_handlers.discard(current_task)
+            self.startup_handlers.discard(current_task)
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
 
     def get_or_create_process(self, process_id: int, name: str = "") -> Process:
         """Retrieves an existing Process or registers a new one."""

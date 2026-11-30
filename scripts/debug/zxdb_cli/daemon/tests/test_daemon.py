@@ -3,20 +3,108 @@
 # found in the LICENSE file.
 
 import asyncio
+import contextlib
+import json
+import os
+import signal
+import types
 import unittest
-from typing import Any
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, Callable
+from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
-from daemon import daemon as daemon_mod
+import daemon.daemon as daemon_mod
+from async_utils.command import AsyncCommand, AsyncCommandError, CommandOutput
 from daemon.daemon import CommandHandlerRegistry, Daemon
 from daemon.state import Process, Thread
 from daemon.tests.helpers import DaemonTestCase
-from pydap.models import PauseArguments
+from pydap.client import DapError
+from pydap.models import AttachRequestArguments, PauseArguments
 from pydap.models import Response as DapResponse
-from shared.protocol import BaseRequest, Response
+from shared.protocol import PROTOCOL_VERSION, BaseRequest, Response
 from shared.protocol.attach import AttachRequest
 from shared.protocol.continue_request import ContinueRequest
-from zxdb_dap import ZxdbPauseArguments
+from shared.protocol.start import StartRequest
+from zxdb_dap import ZxdbDapClient, ZxdbPauseArguments
+
+
+def _make_mock_dap_proc(
+    exit_event: asyncio.Event | None = None,
+    return_code: int = 0,
+    *,
+    started: asyncio.Event | None = None,
+    release: asyncio.Event | None = None,
+    cancelled: asyncio.Event | None = None,
+) -> mock.Mock:
+    mock_dap_proc = mock.create_autospec(
+        AsyncCommand, instance=True, spec_set=True
+    )
+    wait_event = release if release is not None else exit_event
+    if wait_event is not None:
+
+        async def wait_for_exit() -> CommandOutput:
+            if started is not None:
+                started.set()
+            try:
+                await wait_event.wait()
+            except asyncio.CancelledError:
+                if cancelled is not None:
+                    cancelled.set()
+                raise
+            return CommandOutput("", "", return_code, 0.1, None)
+
+        mock_dap_proc.run_to_completion.side_effect = wait_for_exit
+    if exit_event is not None:
+        mock_dap_proc.terminate.side_effect = exit_event.set
+    return mock_dap_proc
+
+
+def _make_connected_daemon(
+    *, dap_ready: bool = True
+) -> tuple[Daemon, mock.Mock, mock.Mock]:
+    daemon = Daemon(port=15678)
+    daemon.connect_to_existing = True
+    if dap_ready:
+        daemon.dap_ready_event.set()
+    mock_writer = mock.create_autospec(
+        asyncio.StreamWriter, instance=True, spec_set=True
+    )
+    daemon.zxdb_writer = mock_writer
+    mock_dap_client = mock.create_autospec(
+        ZxdbDapClient, instance=True, spec_set=True
+    )
+    mock_dap_client.close.return_value = None
+    daemon.dap_client = mock_dap_client
+    return daemon, mock_dap_client, mock_writer
+
+
+def _make_uds_streams(
+    request_line: bytes,
+) -> tuple[mock.Mock, mock.Mock]:
+    mock_reader = mock.create_autospec(
+        asyncio.StreamReader, instance=True, spec_set=True
+    )
+    mock_reader.readline.return_value = request_line
+    mock_writer = mock.create_autospec(
+        asyncio.StreamWriter, instance=True, spec_set=True
+    )
+    return mock_reader, mock_writer
+
+
+def _make_disconnecting_uds_streams(
+    request_line: bytes,
+) -> tuple[mock.Mock, mock.Mock, asyncio.Event]:
+    disconnect_gate = asyncio.Event()
+
+    async def blocking_read(_n: int = -1) -> bytes:
+        await disconnect_gate.wait()
+        return b""
+
+    mock_reader, mock_writer = _make_uds_streams(request_line)
+    mock_reader.read.side_effect = blocking_read
+    mock_writer.wait_closed.side_effect = ConnectionResetError("eof")
+    return mock_reader, mock_writer, disconnect_gate
 
 
 class TestDaemonCore(DaemonTestCase):
@@ -416,7 +504,10 @@ class TestDaemonCore(DaemonTestCase):
 
         daemon = Daemon(port=15678)
         daemon.connect_to_existing = True
-        daemon.zxdb_writer = Mock()  # Simulate active connection
+        daemon.dap_ready_event.set()
+        daemon.zxdb_writer = mock.create_autospec(
+            asyncio.StreamWriter, instance=True, spec_set=True
+        )  # Simulate active connection
 
         # Mock the unix server
         mock_server = AsyncMock()
@@ -440,18 +531,1263 @@ class TestDaemonCore(DaemonTestCase):
         args, _ = mock_dap_client.zxdb_detach.call_args
         self.assertTrue(args[0].detach_all)
 
-    @patch("daemon.daemon.FfxCmd")
-    @patch("daemon.daemon.package_server")
-    async def test_start_dap_server_uses_ephemeral_repository_name(
-        self, mock_package_server: Mock, mock_ffx_cmd: Mock
+    @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
+    async def test_teardown_resources_cancels_startup_handlers_immediately(
+        self,
     ) -> None:
-        mock_package_server.is_running = AsyncMock(return_value=False)
-        mock_package_server.ephemeral_repository_name = Mock(
-            return_value="zxdb-deadbeef12345678"
+        daemon = Daemon(port=15678)
+        started = asyncio.Event()
+        cancelled = False
+
+        async def blocked_startup_handler() -> None:
+            nonlocal cancelled
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        startup_task = asyncio.create_task(blocked_startup_handler())
+        await started.wait()
+        daemon.active_handlers.add(startup_task)
+        daemon.startup_handlers.add(startup_task)
+
+        await asyncio.wait_for(daemon._teardown_resources(), timeout=1.0)
+
+        self.assertTrue(cancelled)
+        self.assertTrue(startup_task.cancelled())
+
+    async def test_teardown_resources_drains_and_cancels_handlers_before_detach(
+        self,
+    ) -> None:
+        with self.subTest(case="drains_inflight_attach_before_detach"):
+            events: list[str] = []
+            handler_started = asyncio.Event()
+            release_handler = asyncio.Event()
+
+            daemon, mock_dap_client, _mock_writer = _make_connected_daemon()
+
+            async def record_attach(*_args: Any, **_kwargs: Any) -> Mock:
+                events.append("attach")
+                return Mock()
+
+            async def record_detach(*_args: Any, **_kwargs: Any) -> Mock:
+                events.append("zxdb_detach")
+                return Mock()
+
+            mock_dap_client.attach.side_effect = record_attach
+            mock_dap_client.zxdb_detach.side_effect = record_detach
+
+            async def inflight_attach_handler() -> None:
+                handler_started.set()
+                await release_handler.wait()
+                await daemon.dap_client.attach(
+                    AttachRequestArguments(restart=None)
+                )
+
+            handler_task = asyncio.create_task(inflight_attach_handler())
+            await handler_started.wait()
+            daemon.active_handlers.add(handler_task)
+
+            asyncio.get_running_loop().call_soon(release_handler.set)
+            with mock.patch.object(
+                daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0
+            ):
+                await asyncio.wait_for(
+                    daemon._teardown_resources(), timeout=1.0
+                )
+
+            self.assertSequenceEqual(events, ("attach", "zxdb_detach"))
+
+        with self.subTest(case="cancels_hung_attach_before_detach"):
+            handler_started = asyncio.Event()
+
+            daemon, mock_dap_client, _mock_writer = _make_connected_daemon()
+
+            async def hung_attach_handler() -> None:
+                handler_started.set()
+                await asyncio.Event().wait()
+                await daemon.dap_client.attach(
+                    AttachRequestArguments(restart=None)
+                )
+
+            handler_task = asyncio.create_task(hung_attach_handler())
+            await handler_started.wait()
+            daemon.active_handlers.add(handler_task)
+
+            with mock.patch.object(
+                daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01
+            ):
+                await asyncio.wait_for(
+                    daemon._teardown_resources(), timeout=1.0
+                )
+
+            self.assertTrue(handler_task.cancelled())
+            mock_dap_client.attach.assert_not_called()
+            mock_dap_client.zxdb_detach.assert_awaited_once()
+
+    async def test_teardown_resources_skips_detach_when_dap_not_ready(
+        self,
+    ) -> None:
+        daemon, mock_dap_client, mock_writer = _make_connected_daemon(
+            dap_ready=False
         )
-        mock_package_server.start = AsyncMock(return_value=Mock())
-        mock_ffx_cmd.return_value.start = AsyncMock(
-            side_effect=RuntimeError("stop before signal wait")
+
+        await asyncio.wait_for(daemon._teardown_resources(), timeout=1.0)
+
+        mock_dap_client.zxdb_detach.assert_not_called()
+        mock_dap_client.close.assert_awaited_once_with()
+        mock_writer.close.assert_called_once_with()
+        mock_writer.wait_closed.assert_awaited_once_with()
+        self.assertIsNone(daemon.zxdb_writer)
+        self.assertIsNone(daemon.connect_to_existing)
+
+    async def test_teardown_resources_waits_for_inflight_cleanup_before_detach(
+        self,
+    ) -> None:
+        with self.subTest(case="completes_concurrent_close_without_detach"):
+            daemon, mock_dap_client, mock_writer = _make_connected_daemon()
+            close_started = asyncio.Event()
+            release_close = asyncio.Event()
+            self.addCleanup(release_close.set)
+
+            async def blocking_close() -> None:
+                close_started.set()
+                await release_close.wait()
+
+            mock_dap_client.close.side_effect = blocking_close
+
+            prior_cleanup = asyncio.create_task(
+                daemon.cleanup_session_resources()
+            )
+            await asyncio.wait_for(close_started.wait(), timeout=1.0)
+
+            teardown_task = asyncio.create_task(daemon._teardown_resources())
+            await asyncio.sleep(0)
+            self.assertFalse(teardown_task.done())
+            mock_dap_client.zxdb_detach.assert_not_called()
+
+            release_close.set()
+            await asyncio.wait_for(teardown_task, timeout=1.0)
+            await asyncio.wait_for(prior_cleanup, timeout=1.0)
+
+            self.assertEqual(mock_dap_client.close.await_count, 2)
+            mock_dap_client.zxdb_detach.assert_not_called()
+            mock_writer.close.assert_called_once_with()
+            mock_writer.wait_closed.assert_awaited_once_with()
+            self.assertIsNone(daemon.zxdb_writer)
+            self.assertFalse(daemon.dap_ready_event.is_set())
+
+        with self.subTest(
+            case="logs_and_continues_when_inflight_reap_fails"
+        ), mock.patch.object(
+            daemon_mod, "package_server", autospec=True, spec_set=True
+        ) as mock_package_server:
+            daemon, mock_dap_client, mock_writer = _make_connected_daemon()
+            reap_started = asyncio.Event()
+            release_reap = asyncio.Event()
+            self.addCleanup(release_reap.set)
+
+            mock_dap_proc = _make_mock_dap_proc(
+                started=reap_started, release=release_reap
+            )
+            mock_dap_proc.terminate.side_effect = PermissionError(
+                "Operation not permitted"
+            )
+            daemon.dap_proc = mock_dap_proc
+            mock_pkg_proc = mock.create_autospec(
+                asyncio.subprocess.Process, instance=True, spec_set=True
+            )
+            daemon.package_server_proc = mock_pkg_proc
+            daemon.repo_name = "zxdb-inflight"
+
+            with self.assertLogs(
+                daemon_mod.logger, level="WARNING"
+            ) as logs, mock.patch.object(
+                daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0
+            ):
+                prior_cleanup = asyncio.create_task(
+                    daemon.cleanup_session_resources()
+                )
+                await asyncio.wait_for(reap_started.wait(), timeout=1.0)
+
+                teardown_task = asyncio.create_task(
+                    daemon._teardown_resources()
+                )
+                await asyncio.sleep(0)
+                self.assertFalse(teardown_task.done())
+                release_reap.set()
+                await asyncio.wait_for(teardown_task, timeout=1.0)
+                await asyncio.wait_for(prior_cleanup, timeout=1.0)
+
+            self.assertIn("Operation not permitted", "\n".join(logs.output))
+            mock_dap_client.zxdb_detach.assert_not_called()
+            mock_writer.close.assert_called_once_with()
+            mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
+                mock_pkg_proc, "zxdb-inflight"
+            )
+            self.assertIsNone(daemon.zxdb_writer)
+            self.assertIsNone(daemon.dap_proc)
+            self.assertIsNone(daemon.package_server_proc)
+            self.assertIsNone(daemon.repo_name)
+            self.assertFalse(daemon.dap_ready_event.is_set())
+
+        with self.subTest(
+            case="logs_and_continues_when_inflight_cleanup_raises"
+        ):
+            daemon, mock_dap_client, _mock_writer = _make_connected_daemon()
+            cleanup_started = asyncio.Event()
+            release_cleanup = asyncio.Event()
+            self.addCleanup(release_cleanup.set)
+            cleanup_calls = 0
+
+            async def flaky_cleanup_impl() -> None:
+                nonlocal cleanup_calls
+                cleanup_calls += 1
+                if cleanup_calls == 1:
+                    cleanup_started.set()
+                    await release_cleanup.wait()
+                    daemon.dap_ready_event.clear()
+                    daemon.connect_to_existing = None
+                    daemon.zxdb_writer = None
+                    raise RuntimeError("cleanup boom")
+
+            with mock.patch.object(
+                daemon,
+                "_cleanup_session_resources_impl",
+                autospec=True,
+                side_effect=flaky_cleanup_impl,
+            ), self.assertLogs(daemon_mod.logger, level="WARNING") as logs:
+                prior_cleanup = asyncio.create_task(
+                    daemon.cleanup_session_resources()
+                )
+                await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+
+                teardown_task = asyncio.create_task(
+                    daemon._teardown_resources()
+                )
+                await asyncio.sleep(0)
+                self.assertFalse(teardown_task.done())
+
+                release_cleanup.set()
+                await asyncio.wait_for(teardown_task, timeout=1.0)
+                with self.assertRaises(RuntimeError):
+                    await asyncio.wait_for(prior_cleanup, timeout=1.0)
+
+            self.assertEqual(cleanup_calls, 2)
+            self.assertIn(
+                "Session cleanup during teardown failed: cleanup boom",
+                "\n".join(logs.output),
+            )
+            mock_dap_client.zxdb_detach.assert_not_called()
+            self.assertIsNone(daemon.zxdb_writer)
+            self.assertIsNone(daemon.connect_to_existing)
+            self.assertFalse(daemon.dap_ready_event.is_set())
+
+    @mock.patch.object(
+        daemon_mod, "package_server", autospec=True, spec_set=True
+    )
+    async def test_cleanup_session_resources_cleans_handles_and_stops_package_server(
+        self, mock_package_server: mock.Mock
+    ) -> None:
+        daemon = Daemon(port=15678)
+        self.addAsyncCleanup(daemon.dap_client.close)
+        mock_pkg_proc = mock.create_autospec(
+            asyncio.subprocess.Process, instance=True, spec_set=True
+        )
+        daemon.package_server_proc = mock_pkg_proc
+        daemon.repo_name = "zxdb-cleanup123"
+        daemon.connect_to_existing = True
+        daemon.dap_initialized_event.set()
+        daemon.dap_ready_event.set()
+        bg_task = asyncio.create_task(asyncio.sleep(60.0))
+        daemon.background_tasks.add(bg_task)
+        mock_writer = mock.create_autospec(
+            asyncio.StreamWriter, instance=True, spec_set=True
+        )
+        daemon.dap_client.run(
+            asyncio.StreamReader(), mock_writer, daemon.event_queue
+        )
+        self.assertTrue(daemon.dap_client.is_running)
+        daemon.zxdb_writer = mock_writer
+        daemon.zxdb_reader = mock.create_autospec(
+            asyncio.StreamReader, instance=True, spec_set=True
+        )
+        mock_dap_proc = mock.create_autospec(
+            AsyncCommand, instance=True, spec_set=True
+        )
+        daemon.dap_proc = mock_dap_proc
+
+        await daemon.cleanup_session_resources()
+        await daemon.cleanup_session_resources()
+
+        self.assertFalse(daemon.dap_client.is_running)
+        self.assertTrue(daemon.event_queue.empty())
+        self.assertFalse(daemon.dap_initialized_event.is_set())
+        self.assertFalse(daemon.dap_ready_event.is_set())
+        self.assertIsNone(daemon.connect_to_existing)
+        self.assertTrue(bg_task.cancelled())
+        self.assertEqual(len(daemon.background_tasks), 0)
+        mock_writer.close.assert_called_once_with()
+        mock_writer.wait_closed.assert_awaited_once_with()
+        self.assertIsNone(daemon.zxdb_writer)
+        self.assertIsNone(daemon.zxdb_reader)
+        mock_dap_proc.terminate.assert_called_once_with()
+        self.assertIsNone(daemon.dap_proc)
+        mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
+            mock_pkg_proc, "zxdb-cleanup123"
+        )
+        self.assertIsNone(daemon.package_server_proc)
+        self.assertIsNone(daemon.repo_name)
+
+    async def test_cleanup_session_resources_allows_subsequent_start_after_dap_failure(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+        self.addAsyncCleanup(daemon.dap_client.close)
+        mock_writer = mock.create_autospec(
+            asyncio.StreamWriter, instance=True, spec_set=True
+        )
+        daemon.dap_client.run(
+            asyncio.StreamReader(), mock_writer, daemon.event_queue
+        )
+        daemon.dap_initialized_event.set()
+        daemon.dap_ready_event.set()
+        daemon.connect_to_existing = False
+
+        await daemon.cleanup_session_resources()
+
+        # Verify _process_events does not exit early on a stale READER_STOPPED_EVENT.
+        self.assertTrue(daemon.event_queue.empty())
+        process_task = asyncio.create_task(daemon._process_events())
+        await daemon.event_queue.put({"type": "event", "event": "initialized"})
+        await asyncio.wait_for(daemon.dap_initialized_event.wait(), timeout=1.0)
+        self.assertFalse(process_task.done())
+        process_task.cancel()
+        await asyncio.gather(process_task, return_exceptions=True)
+
+    async def test_cleanup_session_resources_clears_caches_populated_before_connect_failure(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+        self.addAsyncCleanup(daemon.dap_client.close)
+
+        async def connect_with_concurrent_events() -> bool:
+            process_task = asyncio.create_task(daemon._process_events())
+            daemon.background_tasks.add(process_task)
+            await daemon.event_queue.put(
+                {
+                    "type": "event",
+                    "event": "process",
+                    "body": {"systemProcessId": 1001, "name": "demo.cm"},
+                }
+            )
+            await daemon.event_queue.put(
+                {
+                    "type": "event",
+                    "event": "thread",
+                    "body": {
+                        "threadId": 2001,
+                        "processId": 1001,
+                        "isStopped": False,
+                    },
+                }
+            )
+            await daemon.event_queue.put(
+                {
+                    "type": "event",
+                    "event": "stopped",
+                    "body": {"threadId": 2001},
+                }
+            )
+            async with daemon.new_event_condition:
+                while daemon.latest_seq < 3:
+                    await daemon.new_event_condition.wait()
+            return False
+
+        with mock.patch.object(
+            daemon,
+            "_connect_to_dap",
+            autospec=True,
+            side_effect=connect_with_concurrent_events,
+        ):
+            resp = await daemon.registry.handle(
+                "start", StartRequest(connect=True)
+            )
+
+        self.assertFalse(resp.success)
+        self.assertEqual(daemon.processes, {})
+        self.assertEqual(daemon.threads, {})
+        self.assertEqual(daemon.next_target_id, 1)
+        self.assertEqual(daemon.active_watchpoints, {})
+        self.assertEqual(daemon.watchpoint_ids_by_bp_id, {})
+        self.assertEqual(daemon.all_events, {})
+        self.assertEqual(daemon.latest_seq, 0)
+
+    @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
+    @mock.patch.object(
+        daemon_mod, "package_server", autospec=True, spec_set=True
+    )
+    async def test_cleanup_session_resources_serializes_overlapping_calls(
+        self, mock_package_server: mock.Mock
+    ) -> None:
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+
+        async def blocking_cleanup(*_args: Any, **_kwargs: Any) -> None:
+            stop_entered.set()
+            await release_stop.wait()
+
+        mock_package_server.cleanup_foreground_server.side_effect = (
+            blocking_cleanup
+        )
+
+        daemon = Daemon(port=15678)
+        mock_pkg_proc = mock.create_autospec(
+            asyncio.subprocess.Process, instance=True, spec_set=True
+        )
+        daemon.package_server_proc = mock_pkg_proc
+        daemon.repo_name = "zxdb-lock123"
+
+        first_call = asyncio.create_task(daemon.cleanup_session_resources())
+        await stop_entered.wait()
+        second_call = asyncio.create_task(daemon.cleanup_session_resources())
+        await asyncio.sleep(0)
+        self.assertFalse(second_call.done())
+
+        release_stop.set()
+        await asyncio.gather(first_call, second_call)
+
+        mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
+            mock_pkg_proc, "zxdb-lock123"
+        )
+        self.assertIsNone(daemon.package_server_proc)
+        self.assertIsNone(daemon.repo_name)
+
+    async def test_reap_dap_proc_escalates_to_sigkill_on_timeout(self) -> None:
+        killed = asyncio.Event()
+
+        async def exit_only_on_kill() -> CommandOutput:
+            await killed.wait()
+            return CommandOutput("", "", -9, 0.1, None)
+
+        mock_dap_proc = mock.create_autospec(
+            AsyncCommand, instance=True, spec_set=True
+        )
+        mock_dap_proc.run_to_completion.side_effect = exit_only_on_kill
+        mock_dap_proc.kill.side_effect = killed.set
+
+        daemon = Daemon(port=15678)
+        daemon.dap_proc = mock_dap_proc
+        with mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01):
+            await asyncio.wait_for(
+                daemon.cleanup_session_resources(), timeout=1.0
+            )
+
+        mock_dap_proc.terminate.assert_called_once_with()
+        mock_dap_proc.kill.assert_called_once_with()
+        self.assertIsNone(daemon.dap_proc)
+
+    async def test_reap_dap_proc_handles_ended_stream_without_wait_task(
+        self,
+    ) -> None:
+        mock_dap_proc = mock.create_autospec(
+            AsyncCommand, instance=True, spec_set=True
+        )
+        mock_dap_proc.run_to_completion.side_effect = AsyncCommandError(
+            "Event stream unexpectedly stopped"
+        )
+
+        daemon = Daemon(port=15678)
+        daemon.dap_proc = mock_dap_proc
+        await daemon.cleanup_session_resources()
+
+        mock_dap_proc.terminate.assert_called_once_with()
+        mock_dap_proc.kill.assert_not_called()
+        self.assertIsNone(daemon.dap_proc)
+
+    async def test_reap_dap_proc_skips_terminate_when_wait_task_completed_cleanly(
+        self,
+    ) -> None:
+        mock_dap_proc = _make_mock_dap_proc()
+        mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            "", "", 0, 0.1, None
+        )
+        wait_task = asyncio.create_task(mock_dap_proc.run_to_completion())
+        await wait_task
+
+        daemon = Daemon(port=15678)
+        daemon.dap_proc = mock_dap_proc
+        daemon._dap_wait_task = wait_task
+        await daemon.cleanup_session_resources()
+
+        mock_dap_proc.terminate.assert_not_called()
+        mock_dap_proc.kill.assert_not_called()
+        self.assertIsNone(daemon.dap_proc)
+        self.assertIsNone(daemon._dap_wait_task)
+
+    async def test_reap_dap_proc_isolates_signal_permission_errors(
+        self,
+    ) -> None:
+        release_wait = asyncio.Event()
+        self.addCleanup(release_wait.set)
+        mock_dap_proc = _make_mock_dap_proc(release=release_wait)
+        mock_dap_proc.terminate.side_effect = PermissionError("deny term")
+        mock_dap_proc.kill.side_effect = PermissionError("deny kill")
+
+        daemon = Daemon(port=15678)
+        daemon.dap_proc = mock_dap_proc
+        with self.assertLogs(
+            daemon_mod.logger, level="WARNING"
+        ) as logs, mock.patch.object(
+            daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01
+        ):
+            await asyncio.wait_for(
+                daemon.cleanup_session_resources(),
+                timeout=1.0,
+            )
+
+        log_output = "\n".join(logs.output)
+        self.assertIn("deny term", log_output)
+        self.assertIn("deny kill", log_output)
+        mock_dap_proc.terminate.assert_called_once_with()
+        mock_dap_proc.kill.assert_called_once_with()
+        self.assertIsNone(daemon.dap_proc)
+
+    async def test_reap_dap_proc_ignores_cancelled_or_failed_wait_task(
+        self,
+    ) -> None:
+        async def wait_forever() -> CommandOutput:
+            await asyncio.Event().wait()
+            return CommandOutput("", "", 0, 0.1, None)
+
+        async def raise_error() -> CommandOutput:
+            raise AsyncCommandError("wait failed")
+
+        cancelled_task = asyncio.create_task(wait_forever())
+        cancelled_task.cancel()
+        await asyncio.gather(cancelled_task, return_exceptions=True)
+
+        failed_task = asyncio.create_task(raise_error())
+        await asyncio.gather(failed_task, return_exceptions=True)
+
+        for case_name, prior_task in (
+            ("cancelled", cancelled_task),
+            ("failed", failed_task),
+        ):
+            with self.subTest(case=case_name):
+                killed = asyncio.Event()
+
+                async def exit_on_kill() -> CommandOutput:
+                    await killed.wait()
+                    return CommandOutput("", "", -9, 0.1, None)
+
+                mock_dap_proc = _make_mock_dap_proc()
+                mock_dap_proc.run_to_completion.side_effect = exit_on_kill
+                mock_dap_proc.kill.side_effect = killed.set
+
+                daemon = Daemon(port=15678)
+                daemon.dap_proc = mock_dap_proc
+                daemon._dap_wait_task = prior_task
+                with mock.patch.object(
+                    daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01
+                ):
+                    await asyncio.wait_for(
+                        daemon.cleanup_session_resources(),
+                        timeout=1.0,
+                    )
+
+                mock_dap_proc.terminate.assert_called_once_with()
+                mock_dap_proc.kill.assert_called_once_with()
+                mock_dap_proc.run_to_completion.assert_called_once_with()
+                self.assertIsNone(daemon.dap_proc)
+                self.assertIsNone(daemon._dap_wait_task)
+
+    async def test_handle_uds_client_cancels_start_on_client_disconnect(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+        start_entered = asyncio.Event()
+        start_cancelled = False
+
+        async def blocking_start_dap_server() -> Response[Any] | None:
+            nonlocal start_cancelled
+            start_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                start_cancelled = True
+                raise
+            return None
+
+        (
+            mock_reader,
+            mock_writer,
+            disconnect_gate,
+        ) = _make_disconnecting_uds_streams(b'{"command": "start"}\n')
+
+        with mock.patch.object(
+            daemon,
+            "_start_dap_server",
+            autospec=True,
+            side_effect=blocking_start_dap_server,
+        ), mock.patch.object(
+            daemon,
+            "cleanup_session_resources",
+            autospec=True,
+            wraps=daemon.cleanup_session_resources,
+        ) as mock_cleanup:
+            client_task = asyncio.create_task(
+                daemon.handle_uds_client(mock_reader, mock_writer)
+            )
+            await start_entered.wait()
+            self.assertTrue(daemon._command_lock.locked())
+            self.assertFalse(daemon.connect_to_existing)
+
+            disconnect_gate.set()
+            await asyncio.wait_for(client_task, timeout=1.0)
+
+        self.assertTrue(start_cancelled)
+        mock_cleanup.assert_awaited_once_with()
+        self.assertIsNone(daemon.connect_to_existing)
+        self.assertFalse(daemon._command_lock.locked())
+        self.assertEqual(len(daemon.startup_handlers), 0)
+        self.assertEqual(len(daemon.active_handlers), 0)
+        mock_writer.close.assert_called_once_with()
+
+    async def test_teardown_cancels_startup_handler_while_disconnect_cleanup_awaits(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+        start_entered = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        forwarded_cancel_seen = asyncio.Event()
+        self.addCleanup(release_cleanup.set)
+        cleanup_finished = False
+
+        async def blocking_start_dap_server() -> Response[Any] | None:
+            nonlocal cleanup_finished
+            start_entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                release_task = asyncio.create_task(release_cleanup.wait())
+                while not release_task.done():
+                    try:
+                        await asyncio.shield(release_task)
+                    except asyncio.CancelledError:
+                        forwarded_cancel_seen.set()
+                cleanup_finished = True
+            return None
+
+        (
+            mock_reader,
+            mock_writer,
+            disconnect_gate,
+        ) = _make_disconnecting_uds_streams(b'{"command": "start"}\n')
+
+        with mock.patch.object(
+            daemon,
+            "_start_dap_server",
+            autospec=True,
+            side_effect=blocking_start_dap_server,
+        ):
+            client_task = asyncio.create_task(
+                daemon.handle_uds_client(mock_reader, mock_writer)
+            )
+            await asyncio.wait_for(start_entered.wait(), timeout=1.0)
+
+            disconnect_gate.set()
+            await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+
+            daemon.stop_event.set()
+            teardown_task = asyncio.create_task(daemon._teardown_resources())
+            await asyncio.wait_for(forwarded_cancel_seen.wait(), timeout=1.0)
+
+            self.assertFalse(teardown_task.done())
+            self.assertFalse(client_task.done())
+            self.assertFalse(cleanup_finished)
+
+            release_cleanup.set()
+            await asyncio.wait_for(teardown_task, timeout=1.0)
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(client_task, timeout=1.0)
+
+        self.assertTrue(cleanup_finished)
+        self.assertEqual(len(daemon.startup_handlers), 0)
+        self.assertEqual(len(daemon.active_handlers), 0)
+        mock_writer.close.assert_called_once_with()
+
+    async def test_failed_or_disconnected_start_restores_initial_port(
+        self,
+    ) -> None:
+        with self.subTest(case="disconnect_cancelled_start_restores_none_port"):
+            daemon = Daemon(port=None)
+            self.addAsyncCleanup(daemon.cleanup_session_resources)
+            connect_entered = asyncio.Event()
+
+            async def blocking_connect() -> bool:
+                connect_entered.set()
+                await asyncio.Event().wait()
+                return False
+
+            (
+                mock_reader,
+                mock_writer,
+                disconnect_gate,
+            ) = _make_disconnecting_uds_streams(
+                b'{"command": "start", "connect": true, "port": 9999}\n'
+            )
+
+            with mock.patch.object(
+                daemon,
+                "_connect_to_dap",
+                autospec=True,
+                side_effect=blocking_connect,
+            ):
+                client_task = asyncio.create_task(
+                    daemon.handle_uds_client(mock_reader, mock_writer)
+                )
+                await connect_entered.wait()
+                self.assertEqual(daemon.port, 9999)
+
+                disconnect_gate.set()
+                await asyncio.wait_for(client_task, timeout=1.0)
+
+            self.assertIsNone(daemon.port)
+            self.assertIsNone(daemon.connect_to_existing)
+
+        with self.subTest(case="explicit_initial_port_preserved_on_failure"):
+            daemon = Daemon(port=15678)
+            self.addAsyncCleanup(daemon.cleanup_session_resources)
+            with mock.patch.object(
+                daemon, "_connect_to_dap", autospec=True, return_value=False
+            ):
+                resp = await daemon.registry.handle(
+                    "start",
+                    StartRequest(connect=True, port=9999),
+                )
+            self.assertFalse(resp.success)
+            self.assertEqual(daemon.port, 15678)
+            self.assertIsNone(daemon.connect_to_existing)
+
+    @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
+    async def test_handle_uds_client_operational_command_waits_for_inflight_cleanup(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+        cleanup_in_flight = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        mock_zxdb_writer = mock.create_autospec(
+            asyncio.StreamWriter, instance=True, spec_set=True
+        )
+
+        async def blocking_wait_closed() -> None:
+            cleanup_in_flight.set()
+            await release_cleanup.wait()
+
+        mock_zxdb_writer.wait_closed.side_effect = blocking_wait_closed
+
+        async def failing_connect() -> bool:
+            daemon.zxdb_writer = mock_zxdb_writer
+            return False
+
+        (
+            start_reader,
+            start_writer,
+            disconnect_gate,
+        ) = _make_disconnecting_uds_streams(b'{"command": "start"}\n')
+
+        op_reader, op_writer = _make_uds_streams(b'{"command": "get-state"}\n')
+
+        with mock.patch.object(
+            daemon, "_start_dap_server", autospec=True, return_value=None
+        ), mock.patch.object(
+            daemon,
+            "_connect_to_dap",
+            autospec=True,
+            side_effect=failing_connect,
+        ), mock.patch.object(
+            daemon.dap_client, "zxdb_threads", autospec=True
+        ) as mock_zxdb_threads:
+            start_task = asyncio.create_task(
+                daemon.handle_uds_client(start_reader, start_writer)
+            )
+            await cleanup_in_flight.wait()
+
+            # Disconnecting the start client releases _command_lock while the
+            # shielded cleanup task is still running with zxdb_writer non-None.
+            disconnect_gate.set()
+            await asyncio.wait_for(start_task, timeout=1.0)
+            self.assertFalse(daemon._command_lock.locked())
+            self.assertIsNotNone(daemon._cleanup_task)
+            assert daemon._cleanup_task is not None
+            self.assertFalse(daemon._cleanup_task.done())
+            self.assertIs(daemon.zxdb_writer, mock_zxdb_writer)
+
+            op_task = asyncio.create_task(
+                daemon.handle_uds_client(op_reader, op_writer)
+            )
+            await asyncio.sleep(0)
+            self.assertTrue(daemon._command_lock.locked())
+            self.assertFalse(op_task.done())
+            mock_zxdb_threads.assert_not_awaited()
+
+            release_cleanup.set()
+            await asyncio.wait_for(op_task, timeout=1.0)
+
+        self.assertIsNone(daemon.zxdb_writer)
+        mock_zxdb_threads.assert_not_awaited()
+        op_writer.write.assert_called_once()
+        payload = json.loads(op_writer.write.call_args.args[0].decode("utf-8"))
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["message"], "Not connected to zxdb DAP server")
+
+    def _setup_run_server_mocks(
+        self,
+    ) -> tuple[mock.Mock, mock.Mock, asyncio.Event]:
+        mock_uds_path = self.enterContext(
+            mock.patch.object(
+                daemon_mod, "UDS_PATH", autospec=True, spec_set=True
+            )
+        )
+        mock_uds_path.exists.return_value = False
+        mock_server = mock.create_autospec(
+            asyncio.Server, instance=True, spec_set=True
+        )
+        server_started = asyncio.Event()
+
+        async def fake_start_unix_server(
+            *_args: Any, **_kwargs: Any
+        ) -> mock.Mock:
+            server_started.set()
+            return mock_server
+
+        self.enterContext(
+            mock.patch.object(
+                daemon_mod,
+                "asyncio",
+                types.SimpleNamespace(
+                    **(
+                        vars(asyncio)
+                        | {
+                            "start_unix_server": mock.create_autospec(
+                                asyncio.start_unix_server,
+                                spec_set=True,
+                                side_effect=fake_start_unix_server,
+                            )
+                        }
+                    )
+                ),
+            )
+        )
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1):
+            self.addCleanup(loop.remove_signal_handler, sig)
+        return mock_uds_path, mock_server, server_started
+
+    async def test_run_installs_persistent_sigusr1_handler(self) -> None:
+        _, _, server_started = self._setup_run_server_mocks()
+        sigusr1_handled = asyncio.Event()
+        orig_ignore_sigusr1 = daemon_mod._ignore_sigusr1
+
+        def record_sigusr1() -> None:
+            sigusr1_handled.set()
+            orig_ignore_sigusr1()
+
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(
+            daemon_mod,
+            "_ignore_sigusr1",
+            autospec=True,
+            side_effect=record_sigusr1,
+        ):
+            daemon = Daemon(port=15678)
+            run_task = asyncio.create_task(daemon.run())
+            await server_started.wait()
+            tick = loop.create_future()
+            loop.call_soon(tick.set_result, None)
+            await tick
+
+            self.assertNotIn(
+                signal.getsignal(signal.SIGUSR1),
+                (signal.SIG_DFL, signal.SIG_IGN),
+            )
+            os.kill(os.getpid(), signal.SIGUSR1)
+            await asyncio.wait_for(sigusr1_handled.wait(), timeout=1.0)
+            self.assertFalse(daemon.stop_event.is_set())
+            self.assertFalse(run_task.done())
+
+            daemon.stop_event.set()
+            self.assertEqual(await asyncio.wait_for(run_task, timeout=1.0), 0)
+
+    async def test_shutdown_rejects_non_stop_commands_without_invoking_handlers(
+        self,
+    ) -> None:
+        with self.subTest(case="handle_uds_client_while_stop_event_set"):
+            daemon = Daemon(port=15678)
+            daemon.stop_event.set()
+            hello_line = (
+                json.dumps(
+                    {"command": "hello", "version": PROTOCOL_VERSION}
+                ).encode("utf-8")
+                + b"\n"
+            )
+            mock_reader, mock_writer = _make_uds_streams(hello_line)
+
+            with mock.patch.object(
+                daemon.registry, "handle", autospec=True
+            ) as mock_handle:
+                await daemon.handle_uds_client(mock_reader, mock_writer)
+
+            mock_handle.assert_not_awaited()
+            mock_writer.write.assert_called_once()
+            payload = json.loads(
+                mock_writer.write.call_args.args[0].decode("utf-8")
+            )
+            self.assertFalse(payload["success"])
+            self.assertEqual(payload["message"], "Daemon is shutting down")
+
+        with self.subTest(case="dispatch_locked_while_stop_event_set"):
+            daemon = Daemon(port=15678)
+            daemon.stop_event.set()
+            cleanup_started = asyncio.Event()
+            release_cleanup = asyncio.Event()
+            self.addCleanup(release_cleanup.set)
+
+            async def blocking_cleanup() -> None:
+                cleanup_started.set()
+                await release_cleanup.wait()
+
+            daemon._cleanup_task = asyncio.create_task(blocking_cleanup())
+            await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+
+            try:
+                with mock.patch.object(
+                    daemon.registry, "handle", autospec=True
+                ) as mock_handle:
+                    resp = await asyncio.wait_for(
+                        daemon._dispatch_locked(
+                            BaseRequest[Any](command="get-state")
+                        ),
+                        timeout=1.0,
+                    )
+            finally:
+                release_cleanup.set()
+                await asyncio.wait_for(daemon._cleanup_task, timeout=1.0)
+
+            mock_handle.assert_not_awaited()
+            self.assertFalse(resp.success)
+            self.assertEqual(resp.message, "Daemon is shutting down")
+
+        with self.subTest(
+            case="dispatch_locked_stop_set_while_waiting_on_cleanup_task"
+        ):
+            daemon = Daemon(port=15678)
+            cleanup_started = asyncio.Event()
+            release_cleanup = asyncio.Event()
+
+            async def blocking_cleanup() -> None:
+                cleanup_started.set()
+                await release_cleanup.wait()
+
+            daemon._cleanup_task = asyncio.create_task(blocking_cleanup())
+            await cleanup_started.wait()
+
+            with mock.patch.object(
+                daemon.registry, "handle", autospec=True
+            ) as mock_handle:
+                dispatch_task = asyncio.create_task(
+                    daemon._dispatch_locked(
+                        BaseRequest[Any](command="get-state")
+                    )
+                )
+                await asyncio.sleep(0)
+                self.assertFalse(dispatch_task.done())
+
+                daemon.stop_event.set()
+                release_cleanup.set()
+                resp = await asyncio.wait_for(dispatch_task, timeout=1.0)
+
+            mock_handle.assert_not_awaited()
+            self.assertFalse(resp.success)
+            self.assertEqual(resp.message, "Daemon is shutting down")
+
+    async def test_run_unlinks_uds_path_before_setting_shutdown_complete_event(
+        self,
+    ) -> None:
+        events: list[str] = []
+        mock_uds_path, mock_server, _ = self._setup_run_server_mocks()
+        mock_uds_path.exists.side_effect = (False, True)
+
+        daemon = Daemon(port=15678)
+
+        def record_unlink(*, missing_ok: bool = False) -> None:
+            self.assertTrue(missing_ok)
+            self.assertFalse(daemon.shutdown_complete_event.is_set())
+            events.append("unlink")
+
+        mock_uds_path.unlink.side_effect = record_unlink
+
+        async def record_wait_closed() -> None:
+            self.assertTrue(daemon.shutdown_complete_event.is_set())
+            events.append("wait_closed")
+
+        mock_server.wait_closed.side_effect = record_wait_closed
+
+        orig_set = daemon.shutdown_complete_event.set
+
+        def record_shutdown_complete() -> None:
+            events.append("shutdown_complete")
+            orig_set()
+
+        with mock.patch.object(
+            daemon.shutdown_complete_event,
+            "set",
+            autospec=True,
+            side_effect=record_shutdown_complete,
+        ):
+            run_task = asyncio.create_task(daemon.run())
+            await asyncio.sleep(0)
+            daemon.stop_event.set()
+            self.assertEqual(await asyncio.wait_for(run_task, timeout=1.0), 0)
+
+        self.assertSequenceEqual(
+            events, ("unlink", "shutdown_complete", "wait_closed")
+        )
+
+    async def test_run_registers_signal_handlers_before_notifying_ready_fd(
+        self,
+    ) -> None:
+        self._setup_run_server_mocks()
+        loop = asyncio.get_running_loop()
+
+        events: list[str] = []
+        orig_add = loop.add_signal_handler
+
+        def record_add_signal_handler(
+            sig: int, callback: Any, *args: Any
+        ) -> None:
+            events.append(f"signal:{sig}")
+            orig_add(sig, callback, *args)
+
+        daemon = Daemon(port=15678)
+
+        def record_notify() -> None:
+            events.append("notify_ready_fd")
+            daemon.stop_event.set()
+
+        with mock.patch.object(
+            loop,
+            "add_signal_handler",
+            autospec=True,
+            side_effect=record_add_signal_handler,
+        ), mock.patch.object(
+            daemon, "_notify_ready_fd", autospec=True, side_effect=record_notify
+        ):
+            self.assertEqual(
+                await asyncio.wait_for(daemon.run(), timeout=1.0), 0
+            )
+
+        self.assertSequenceEqual(
+            events,
+            (
+                f"signal:{signal.SIGINT}",
+                f"signal:{signal.SIGTERM}",
+                f"signal:{signal.SIGUSR1}",
+                "notify_ready_fd",
+            ),
+        )
+
+    async def test_handle_uds_client_handles_disconnect_during_response_drain(
+        self,
+    ) -> None:
+        with self.subTest(case="normal_response_disconnect"):
+            daemon = Daemon(port=15678)
+            mock_reader, mock_writer = _make_uds_streams(
+                f'{{"command": "hello", "version": {PROTOCOL_VERSION}}}\n'.encode(
+                    "utf-8"
+                )
+            )
+            mock_writer.drain.side_effect = BrokenPipeError("broken pipe")
+
+            await daemon.handle_uds_client(mock_reader, mock_writer)
+
+            mock_writer.write.assert_called_once()
+            mock_writer.drain.assert_awaited_once_with()
+            mock_writer.close.assert_called_once_with()
+            mock_writer.wait_closed.assert_awaited_once_with()
+            self.assertEqual(len(daemon.active_handlers), 0)
+
+        with self.subTest(case="error_response_disconnect"):
+            daemon = Daemon(port=15678)
+            mock_reader, mock_writer = _make_uds_streams(b"not valid json\n")
+            mock_writer.drain.side_effect = ConnectionResetError(
+                "connection reset"
+            )
+
+            await daemon.handle_uds_client(mock_reader, mock_writer)
+
+            mock_writer.write.assert_called_once()
+            payload = json.loads(
+                mock_writer.write.call_args.args[0].decode("utf-8")
+            )
+            self.assertFalse(payload["success"])
+            self.assertIn("Error:", payload["message"])
+            mock_writer.drain.assert_awaited_once_with()
+            mock_writer.close.assert_called_once_with()
+            mock_writer.wait_closed.assert_awaited_once_with()
+            self.assertEqual(len(daemon.active_handlers), 0)
+
+    @mock.patch.object(
+        daemon_mod, "package_server", autospec=True, spec_set=True
+    )
+    async def test_teardown_clears_state_when_detach_close_and_stop_fail(
+        self, mock_package_server: mock.Mock
+    ) -> None:
+        hang_event = asyncio.Event()
+
+        async def hang(*_args: Any, **_kwargs: Any) -> Any:
+            await hang_event.wait()
+
+        cases = (
+            ("timeouts", hang, hang),
+            ("errors", DapError("detach"), OSError("close")),
+        )
+        for case_name, detach_effect, wait_closed_effect in cases:
+            with self.subTest(case=case_name):
+                mock_package_server.cleanup_foreground_server.reset_mock()
+
+                daemon, mock_dap_client, mock_writer = _make_connected_daemon()
+                daemon.repo_name = f"zxdb-{case_name}"
+                mock_dap_client.zxdb_detach.side_effect = detach_effect
+                mock_writer.wait_closed.side_effect = wait_closed_effect
+                daemon.zxdb_reader = mock.create_autospec(
+                    asyncio.StreamReader, instance=True, spec_set=True
+                )
+
+                with mock.patch.object(
+                    daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01
+                ):
+                    await asyncio.wait_for(
+                        daemon._teardown_resources(), timeout=1.0
+                    )
+
+                mock_dap_client.zxdb_detach.assert_awaited_once()
+                mock_writer.close.assert_called_once_with()
+                mock_writer.wait_closed.assert_awaited_once_with()
+                mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
+                    None, f"zxdb-{case_name}"
+                )
+                self.assertIsNone(daemon.zxdb_writer)
+                self.assertIsNone(daemon.zxdb_reader)
+                self.assertIsNone(daemon.repo_name)
+
+    async def test_run_completes_server_teardown_when_final_cleanup_fails(
+        self,
+    ) -> None:
+        (
+            mock_uds_path,
+            mock_server,
+            server_started,
+        ) = self._setup_run_server_mocks()
+        mock_uds_path.exists.side_effect = (False, True)
+        daemon = Daemon(port=15678)
+
+        with mock.patch.object(
+            daemon,
+            "cleanup_session_resources",
+            autospec=True,
+            side_effect=RuntimeError("final cleanup failed"),
+        ), self.assertLogs(daemon_mod.logger, level="WARNING") as logs:
+            run_task = asyncio.create_task(daemon.run())
+            await asyncio.wait_for(server_started.wait(), timeout=1.0)
+            daemon.stop_event.set()
+            exit_code = await asyncio.wait_for(run_task, timeout=1.0)
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("final cleanup failed", "\n".join(logs.output))
+        mock_server.close.assert_called_once_with()
+        mock_uds_path.unlink.assert_called_once_with(missing_ok=True)
+        self.assertTrue(daemon.shutdown_complete_event.is_set())
+        mock_server.wait_closed.assert_awaited_once_with()
+
+
+@contextlib.contextmanager
+def _intercept_sigusr1_handlers(
+    on_register: Callable[[Callable[..., Any]], Callable[..., Any] | None]
+    | None = None,
+    *,
+    install: bool = True,
+) -> Iterator[Sequence[Callable[..., Any]]]:
+    loop = asyncio.get_running_loop()
+    registered: list[Callable[..., Any]] = []
+    orig_add = loop.add_signal_handler
+
+    def wrapped_add(sig: int, callback: Callable[..., Any], *args: Any) -> None:
+        if sig == signal.SIGUSR1:
+            registered.append(callback)
+            effective_cb = (
+                on_register(callback) if on_register is not None else None
+            )
+            if install:
+                orig_add(
+                    sig,
+                    effective_cb if effective_cb is not None else callback,
+                    *args,
+                )
+        else:
+            orig_add(sig, callback, *args)
+
+    with mock.patch.object(
+        loop, "add_signal_handler", autospec=True, side_effect=wrapped_add
+    ):
+        yield registered
+
+
+class TestStartDapServer(DaemonTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.mock_ffx_cmd = self.enterContext(
+            mock.patch.object(
+                daemon_mod, "FfxCmd", autospec=True, spec_set=True
+            )
+        )
+        self.mock_package_server = self.enterContext(
+            mock.patch.object(
+                daemon_mod, "package_server", autospec=True, spec_set=True
+            )
+        )
+        self.mock_package_server.is_running.return_value = True
+        self.mock_dap_proc = _make_mock_dap_proc()
+        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+
+    def _capture_loop_exceptions(self) -> Sequence[Mapping[str, Any]]:
+        loop = asyncio.get_running_loop()
+        loop_exceptions: list[dict[str, Any]] = []
+        orig_exception_handler = loop.get_exception_handler()
+        self.addCleanup(loop.set_exception_handler, orig_exception_handler)
+        loop.set_exception_handler(
+            lambda _loop, context: loop_exceptions.append(context)
+        )
+        return loop_exceptions
+
+    async def test_start_dap_server_uses_ephemeral_repository_name(
+        self,
+    ) -> None:
+        self.mock_package_server.is_running.return_value = False
+        self.mock_package_server.ephemeral_repository_name.return_value = (
+            "zxdb-deadbeef12345678"
+        )
+        self.mock_package_server.start.return_value = mock.create_autospec(
+            asyncio.subprocess.Process, instance=True, spec_set=True
+        )
+        self.mock_ffx_cmd.return_value.start.side_effect = RuntimeError(
+            "stop before signal wait"
         )
 
         daemon = Daemon(port=15678)
@@ -461,23 +1797,25 @@ class TestDaemonCore(DaemonTestCase):
         assert resp is not None
         self.assertFalse(resp.success)
         self.assertEqual(daemon.repo_name, "zxdb-deadbeef12345678")
-        mock_package_server.ephemeral_repository_name.assert_called_once_with(
+        self.mock_package_server.is_running.assert_awaited_once_with(
+            timeout=daemon_mod._PACKAGE_SERVER_PROBE_TIMEOUT_SECS
+        )
+        self.mock_package_server.ephemeral_repository_name.assert_called_once_with(
             "zxdb"
         )
-        mock_package_server.start.assert_awaited_once_with(
+        self.mock_package_server.start.assert_awaited_once_with(
             "zxdb-deadbeef12345678"
         )
 
-    @patch("daemon.daemon.package_server")
     async def test_start_dap_server_does_not_set_repo_name_on_start_failure(
-        self, mock_package_server: Mock
+        self,
     ) -> None:
-        mock_package_server.is_running = AsyncMock(return_value=False)
-        mock_package_server.ephemeral_repository_name = Mock(
-            return_value="zxdb-deadbeef12345678"
+        self.mock_package_server.is_running.return_value = False
+        self.mock_package_server.ephemeral_repository_name.return_value = (
+            "zxdb-deadbeef12345678"
         )
-        mock_package_server.start = AsyncMock(
-            side_effect=RuntimeError("package server failed")
+        self.mock_package_server.start.side_effect = RuntimeError(
+            "package server failed"
         )
 
         daemon = Daemon(port=15678)
@@ -489,59 +1827,468 @@ class TestDaemonCore(DaemonTestCase):
         self.assertIsNone(daemon.repo_name)
         self.assertIsNone(daemon.package_server_proc)
 
-    @patch("daemon.daemon.FfxCmd")
-    @patch("daemon.daemon.package_server")
-    async def test_start_dap_server_early_exit(
-        self, mock_package_server: Mock, mock_ffx_cmd: Mock
-    ) -> None:
-        mock_package_server.is_running = AsyncMock(return_value=False)
-        mock_package_server.ephemeral_repository_name = Mock(
-            return_value="zxdb-123"
+    async def test_start_dap_server_early_exit(self) -> None:
+        # Simulate early exit without stderr/stdout output.
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            stdout="",
+            stderr="",
+            return_code=123,
+            runtime=0.1,
+            wrapper_return_code=None,
         )
-        mock_package_server.start = AsyncMock()
-
-        # Simulate early exit by having run_to_completion() return quickly
-        # without sending SIGUSR1.
-        mock_dap_proc = AsyncMock()
-        mock_output = Mock()
-        mock_output.return_code = 123
-        mock_dap_proc.run_to_completion = AsyncMock(return_value=mock_output)
-        mock_ffx_cmd.return_value.start = AsyncMock(return_value=mock_dap_proc)
 
         daemon = Daemon(port=15678)
-
         resp = await daemon._start_dap_server()
 
         self.assertIsNotNone(resp)
         assert resp is not None
         self.assertFalse(resp.success)
         self.assertEqual(resp.message, "zxdb exited early with code 123")
+        self.mock_dap_proc.terminate.assert_not_called()
+        self.mock_dap_proc.kill.assert_not_called()
 
-    @patch.object(daemon_mod, "package_server", autospec=True)
-    async def test_teardown_resources_cleans_up_package_server(
-        self, mock_package_server: Mock
+        # Simulate early exit with stderr, stdout, and oversized output.
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            stdout="stdout detail\n",
+            stderr="RepositoryNotFound\n",
+            return_code=1,
+            runtime=0.1,
+            wrapper_return_code=None,
+        )
+        resp_with_err = await daemon._start_dap_server()
+        self.assertIsNotNone(resp_with_err)
+        assert resp_with_err is not None
+        self.assertFalse(resp_with_err.success)
+        self.assertEqual(
+            resp_with_err.message,
+            "zxdb exited early with code 1: RepositoryNotFound\nstdout detail",
+        )
+        self.mock_dap_proc.terminate.assert_not_called()
+        self.mock_dap_proc.kill.assert_not_called()
+
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            stdout="HEAD" + "x" * 3000 + "TAIL",
+            stderr="",
+            return_code=2,
+            runtime=0.1,
+            wrapper_return_code=None,
+        )
+        resp_long = await daemon._start_dap_server()
+        self.assertIsNotNone(resp_long)
+        assert resp_long is not None
+        self.assertFalse(resp_long.success)
+        self.assertIsNotNone(resp_long.message)
+        assert resp_long.message is not None
+        self.assertIn("zxdb exited early with code 2: ...", resp_long.message)
+        self.assertIn("TAIL", resp_long.message)
+        self.assertNotIn("HEAD", resp_long.message)
+        self.assertLessEqual(len(resp_long.message), 2100)
+        self.mock_dap_proc.terminate.assert_not_called()
+        self.mock_dap_proc.kill.assert_not_called()
+
+        # Simulate SIGUSR1 and immediate process exit completing together.
+        loop = asyncio.get_running_loop()
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            stdout="",
+            stderr="crash after ready\n",
+            return_code=7,
+            runtime=0.1,
+            wrapper_return_code=None,
+        )
+
+        def fire_sigusr1_before_wait(callback: Callable[..., Any]) -> None:
+            if callback is not daemon_mod._ignore_sigusr1:
+                loop.call_soon(callback)
+
+        with _intercept_sigusr1_handlers(
+            fire_sigusr1_before_wait, install=False
+        ):
+            resp_race = await daemon._start_dap_server()
+        self.assertIsNotNone(resp_race)
+        assert resp_race is not None
+        self.assertFalse(resp_race.success)
+        self.assertEqual(
+            resp_race.message,
+            "zxdb exited early with code 7: crash after ready",
+        )
+        self.assertEqual(len(daemon.background_tasks), 0)
+        self.assertIsNone(daemon._dap_wait_task)
+
+    async def test_start_dap_server_aborts_on_stop_event_and_cancels_dap_wait_task(
+        self,
     ) -> None:
+        dap_wait_started = asyncio.Event()
+        dap_wait_cancelled = asyncio.Event()
+        release_wait = asyncio.Event()
+        self.addCleanup(release_wait.set)
+        self.mock_dap_proc = _make_mock_dap_proc(
+            started=dap_wait_started,
+            release=release_wait,
+            cancelled=dap_wait_cancelled,
+        )
+        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+
         daemon = Daemon(port=15678)
-        pkg_proc = Mock()
-        daemon.package_server_proc = pkg_proc
-        daemon.repo_name = "zxdb-123"
+        with mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01):
+            start_task = asyncio.create_task(daemon._start_dap_server())
+            await dap_wait_started.wait()
+            daemon.stop_event.set()
+            resp = await asyncio.wait_for(start_task, timeout=1.0)
 
-        def assert_cleared_before_cleanup(*_args: object) -> None:
-            self.assertIsNone(daemon.package_server_proc)
-            self.assertIsNone(daemon.repo_name)
-
-        mock_package_server.cleanup_foreground_server.side_effect = (
-            assert_cleared_before_cleanup
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "Daemon stopping")
+        self.assertTrue(dap_wait_cancelled.is_set())
+        self.assertEqual(len(daemon.background_tasks), 0)
+        self.mock_dap_proc.terminate.assert_called_once_with()
+        self.mock_dap_proc.kill.assert_called_once_with()
+        self.assertIsNone(daemon.dap_proc)
+        self.assertNotIn(
+            signal.getsignal(signal.SIGUSR1), (signal.SIG_DFL, signal.SIG_IGN)
         )
 
-        with patch.object(daemon.dap_client, "close", autospec=True):
-            await daemon._teardown_resources()
-
-        mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
-            pkg_proc, "zxdb-123"
+    async def test_start_dap_server_cancellation_terminates_dap_proc(
+        self,
+    ) -> None:
+        dap_wait_started = asyncio.Event()
+        release_wait = asyncio.Event()
+        self.addCleanup(release_wait.set)
+        self.mock_dap_proc = _make_mock_dap_proc(
+            started=dap_wait_started, release=release_wait
         )
-        self.assertIsNone(daemon.package_server_proc)
-        self.assertIsNone(daemon.repo_name)
+        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+
+        daemon = Daemon(port=15678)
+        with mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01):
+            start_task = asyncio.create_task(daemon._start_dap_server())
+            await dap_wait_started.wait()
+            start_task.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await start_task
+
+        self.mock_dap_proc.terminate.assert_called_once_with()
+        self.mock_dap_proc.kill.assert_called_once_with()
+        self.assertIsNone(daemon.dap_proc)
+        self.assertNotIn(
+            signal.getsignal(signal.SIGUSR1), (signal.SIG_DFL, signal.SIG_IGN)
+        )
+
+    async def test_reap_dap_proc_graceful_terminate_without_sigkill(
+        self,
+    ) -> None:
+        with self.subTest(
+            case="cleanup_session_resources_reuses_dap_wait_task"
+        ):
+            terminated = asyncio.Event()
+            mock_dap_proc = _make_mock_dap_proc(terminated, return_code=-15)
+            self.mock_ffx_cmd.return_value.start.return_value = mock_dap_proc
+
+            loop = asyncio.get_running_loop()
+
+            def trigger_sigusr1(callback: Callable[..., Any]) -> None:
+                if callback is not daemon_mod._ignore_sigusr1:
+                    loop.call_soon(callback)
+
+            daemon = Daemon(port=15678)
+            with _intercept_sigusr1_handlers(trigger_sigusr1):
+                resp = await daemon._start_dap_server()
+
+            self.assertIsNone(resp)
+            self.assertIsNotNone(daemon._dap_wait_task)
+            dap_wait_task = daemon._dap_wait_task
+            assert dap_wait_task is not None
+
+            await asyncio.wait_for(
+                daemon.cleanup_session_resources(), timeout=1.0
+            )
+
+            self.assertEqual(mock_dap_proc.run_to_completion.call_count, 1)
+            self.assertFalse(dap_wait_task.cancelled())
+            self.assertTrue(dap_wait_task.done())
+            mock_dap_proc.terminate.assert_called_once_with()
+            mock_dap_proc.kill.assert_not_called()
+            self.assertIsNone(daemon.dap_proc)
+            self.assertIsNone(daemon._dap_wait_task)
+
+        with self.subTest(case="start_dap_server_stop_event_graceful_exit"):
+            terminated = asyncio.Event()
+            wait_started = asyncio.Event()
+            mock_dap_proc = _make_mock_dap_proc(
+                terminated, return_code=-15, started=wait_started
+            )
+            self.mock_ffx_cmd.return_value.start.return_value = mock_dap_proc
+
+            daemon = Daemon(port=15678)
+            start_task = asyncio.create_task(daemon._start_dap_server())
+            await wait_started.wait()
+            daemon.stop_event.set()
+            resp = await asyncio.wait_for(start_task, timeout=1.0)
+
+            self.assertIsNotNone(resp)
+            assert resp is not None
+            self.assertFalse(resp.success)
+            self.assertEqual(resp.message, "Daemon stopping")
+            mock_dap_proc.terminate.assert_called_once_with()
+            mock_dap_proc.kill.assert_not_called()
+            self.assertIsNone(daemon.dap_proc)
+
+    @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
+    async def test_start_dap_server_finally_completes_cleanup_on_repeated_cancellation(
+        self,
+    ) -> None:
+        dap_wait_started = asyncio.Event()
+        terminate_called = asyncio.Event()
+        allow_exit = asyncio.Event()
+        self.addCleanup(allow_exit.set)
+        dap_wait_cancelled = asyncio.Event()
+
+        self.mock_dap_proc = _make_mock_dap_proc(
+            terminate_called,
+            return_code=-15,
+            started=dap_wait_started,
+            release=allow_exit,
+            cancelled=dap_wait_cancelled,
+        )
+        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+
+        daemon = Daemon(port=15678)
+        with _intercept_sigusr1_handlers() as registered_handlers:
+            start_task = asyncio.create_task(daemon._start_dap_server())
+            await dap_wait_started.wait()
+            start_task.cancel()
+            await asyncio.wait_for(terminate_called.wait(), timeout=1.0)
+
+            self.assertEqual(len(registered_handlers), 2)
+            self.assertIs(registered_handlers[1], daemon_mod._ignore_sigusr1)
+
+            # Send repeated cancellations while _reap_dap_proc is awaiting exit.
+            start_task.cancel()
+            await asyncio.sleep(0)
+            start_task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(start_task.done())
+
+            allow_exit.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(start_task, timeout=1.0)
+
+        self.assertFalse(dap_wait_cancelled.is_set())
+        self.mock_dap_proc.terminate.assert_called_once_with()
+        self.mock_dap_proc.kill.assert_not_called()
+        self.assertIsNone(daemon.dap_proc)
+
+    async def test_start_dap_server_duplicate_sigusr1_is_safe(self) -> None:
+        terminated = asyncio.Event()
+        self.mock_ffx_cmd.return_value.start.return_value = _make_mock_dap_proc(
+            terminated
+        )
+
+        daemon = Daemon(port=15678)
+        self.addAsyncCleanup(daemon.cleanup_session_resources)
+        loop = asyncio.get_running_loop()
+        loop_exceptions = self._capture_loop_exceptions()
+        first_registration = True
+
+        def fire_duplicate(callback: Callable[..., Any]) -> None:
+            nonlocal first_registration
+            if first_registration:
+                first_registration = False
+                loop.call_soon(callback)
+                loop.call_soon(callback)
+
+        with _intercept_sigusr1_handlers(
+            fire_duplicate, install=False
+        ) as registered_handlers, mock.patch.object(
+            loop,
+            "remove_signal_handler",
+            autospec=True,
+            wraps=loop.remove_signal_handler,
+        ) as mock_remove:
+            resp = await daemon._start_dap_server()
+
+        self.assertIsNone(resp)
+        self.assertSequenceEqual(loop_exceptions, ())
+        mock_remove.assert_not_called()
+        self.assertEqual(len(registered_handlers), 2)
+        self.assertIs(registered_handlers[1], daemon_mod._ignore_sigusr1)
+        self.assertEqual(len(daemon.background_tasks), 1)
+
+    async def test_start_dap_server_handles_early_sigusr1_during_ffx_start_repeatedly(
+        self,
+    ) -> None:
+        terminated = asyncio.Event()
+        mock_dap_proc = _make_mock_dap_proc(terminated)
+        sigusr1_handled = asyncio.Event()
+
+        def wrap_sigusr1_handler(
+            callback: Callable[..., Any],
+        ) -> Callable[..., Any]:
+            def wrapped_callback(*cb_args: Any) -> None:
+                try:
+                    callback(*cb_args)
+                finally:
+                    sigusr1_handled.set()
+
+            return wrapped_callback
+
+        async def start_and_signal(*_args: Any) -> AsyncCommand:
+            self.assertNotIn(
+                signal.getsignal(signal.SIGUSR1),
+                (signal.SIG_DFL, signal.SIG_IGN),
+            )
+            sigusr1_handled.clear()
+            os.kill(os.getpid(), signal.SIGUSR1)
+            await asyncio.wait_for(sigusr1_handled.wait(), timeout=1.0)
+            return mock_dap_proc
+
+        self.mock_ffx_cmd.return_value.start.side_effect = start_and_signal
+
+        daemon = Daemon(port=15678)
+        self.addAsyncCleanup(daemon.cleanup_session_resources)
+
+        with _intercept_sigusr1_handlers(wrap_sigusr1_handler):
+            first_resp = await daemon._start_dap_server()
+            self.assertIsNone(first_resp)
+            self.assertEqual(len(daemon.background_tasks), 1)
+
+            await daemon.cleanup_session_resources()
+            terminated.clear()
+
+            second_resp = await daemon._start_dap_server()
+            self.assertIsNone(second_resp)
+            self.assertEqual(len(daemon.background_tasks), 1)
+            self.assertNotIn(
+                signal.getsignal(signal.SIGUSR1),
+                (signal.SIG_DFL, signal.SIG_IGN),
+            )
+
+    async def test_start_dap_server_absorbs_late_sigusr1_without_removing_handler(
+        self,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        loop_exceptions = self._capture_loop_exceptions()
+
+        sigusr1_handled = asyncio.Event()
+        orig_ignore_sigusr1 = daemon_mod._ignore_sigusr1
+
+        def record_sigusr1() -> None:
+            try:
+                orig_ignore_sigusr1()
+            finally:
+                sigusr1_handled.set()
+
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            "", "", 1, 0.1, None
+        )
+
+        daemon = Daemon(port=15678)
+        self.addAsyncCleanup(daemon.cleanup_session_resources)
+
+        with mock.patch.object(
+            daemon_mod,
+            "_ignore_sigusr1",
+            autospec=True,
+            side_effect=record_sigusr1,
+        ), mock.patch.object(
+            loop,
+            "remove_signal_handler",
+            autospec=True,
+            wraps=loop.remove_signal_handler,
+        ) as mock_remove:
+            with self.subTest(case="after_early_exit"):
+                self.mock_ffx_cmd.return_value.start.side_effect = None
+                self.mock_ffx_cmd.return_value.start.return_value = (
+                    self.mock_dap_proc
+                )
+                resp = await daemon._start_dap_server()
+                self.assertIsNotNone(resp)
+                assert resp is not None
+                self.assertFalse(resp.success)
+                mock_remove.assert_not_called()
+                self.assertNotIn(
+                    signal.getsignal(signal.SIGUSR1),
+                    (signal.SIG_DFL, signal.SIG_IGN),
+                )
+                sigusr1_handled.clear()
+                os.kill(os.getpid(), signal.SIGUSR1)
+                await asyncio.wait_for(sigusr1_handled.wait(), timeout=1.0)
+
+            with self.subTest(case="after_spawn_failure"):
+                self.mock_ffx_cmd.return_value.start.side_effect = RuntimeError(
+                    "spawn failed"
+                )
+                resp = await daemon._start_dap_server()
+                self.assertIsNotNone(resp)
+                assert resp is not None
+                self.assertFalse(resp.success)
+                self.assertIsNotNone(resp.message)
+                assert resp.message is not None
+                self.assertIn("spawn failed", resp.message)
+                mock_remove.assert_not_called()
+                self.assertNotIn(
+                    signal.getsignal(signal.SIGUSR1),
+                    (signal.SIG_DFL, signal.SIG_IGN),
+                )
+                sigusr1_handled.clear()
+                os.kill(os.getpid(), signal.SIGUSR1)
+                await asyncio.wait_for(sigusr1_handled.wait(), timeout=1.0)
+
+        self.assertSequenceEqual(loop_exceptions, ())
+
+    async def test_start_dap_server_times_out_and_reaps_dap_proc(self) -> None:
+        terminated = asyncio.Event()
+        mock_dap_proc = _make_mock_dap_proc(terminated)
+        self.mock_ffx_cmd.return_value.start.return_value = mock_dap_proc
+
+        daemon = Daemon(port=15678)
+        with mock.patch.object(daemon_mod, "_DAP_READY_TIMEOUT_SECS", 0.01):
+            resp = await asyncio.wait_for(
+                daemon._start_dap_server(), timeout=1.0
+            )
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertEqual(
+            resp.message,
+            "Timed out waiting 0.01s for zxdb debug adapter to become ready",
+        )
+        mock_dap_proc.terminate.assert_called_once_with()
+        mock_dap_proc.kill.assert_not_called()
+        mock_dap_proc.run_to_completion.assert_called_once_with()
+        self.assertIsNone(daemon.dap_proc)
+        self.assertIsNone(daemon._dap_wait_task)
+        self.assertEqual(len(daemon.background_tasks), 0)
+        self.assertNotIn(
+            signal.getsignal(signal.SIGUSR1), (signal.SIG_DFL, signal.SIG_IGN)
+        )
+
+
+class TestDaemonTestCase(unittest.TestCase):
+    def test_restores_custom_sigusr1_handler_after_loop_teardown(self) -> None:
+        orig_handler = signal.getsignal(signal.SIGUSR1)
+        self.addCleanup(signal.signal, signal.SIGUSR1, orig_handler)
+
+        def custom_handler(_signum: int, _frame: Any) -> None:
+            pass
+
+        signal.signal(signal.SIGUSR1, custom_handler)
+
+        class _AsyncSignalTest(DaemonTestCase):
+            async def test_leaves_sigusr1_registered_on_loop(self) -> None:
+                asyncio.get_running_loop().add_signal_handler(
+                    signal.SIGUSR1, daemon_mod._ignore_sigusr1
+                )
+
+        test_result = _AsyncSignalTest(
+            "test_leaves_sigusr1_registered_on_loop"
+        ).run()
+        self.assertIsNotNone(test_result)
+        assert test_result is not None
+        self.assertTrue(test_result.wasSuccessful())
+        self.assertIs(signal.getsignal(signal.SIGUSR1), custom_handler)
 
 
 if __name__ == "__main__":
