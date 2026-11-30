@@ -101,6 +101,15 @@ generated_file("bazel_default_configs_json") {
 
   # LINT.ThenChange(//build/config/BUILDCONFIG.gn:default_rust_proc_macro_configs)
 
+  # LINT.IfChange(relative_paths)
+  # Omit `--remap-path-prefix==../..` (from `//build/config:relative_paths`) in
+  # Bazel `exec`-configured Rust compiles (`build.rs`, proc-macros, and
+  # `cfg = "exec"` host tools) so `file!()` stays execroot-relative (`<path>`)
+  # instead of resolving two directories above `execroot/_main`.
+  _rust_exec_excluded_flags = [ "--remap-path-prefix==../.." ]
+
+  # LINT.ThenChange(//build/config/BUILD.bazel:relative_paths)
+
   # Keep these definitions in sync with the set_defaults() calls in
   # //build/config/BUILDCONFIG.gn
   contents = {
@@ -122,6 +131,7 @@ generated_file("bazel_default_configs_json") {
     rust_proc_macro = _rust_proc_macro_configs
     non_lto_optimize_source = "//build/config:default_optimize"
     non_lto_optimize_target = "//build/config:default_optimize_without_lto"
+    rust_exec_excluded_flags = _rust_exec_excluded_flags
 
     # List of extra configs that apply to Rust executables.
     rust_executable_extra =

@@ -140,7 +140,7 @@ build_flags(
 )
 # LINT.ThenChange(
 #   BUILD.gn:relative_paths,
-#   //build/bazel/toolchains/rust/rust.BUILD.bazel:relative_paths,
+#   //build/bazel/config/BUILD.gn:relative_paths,
 #   //build/beads/scripts/normalize_rustc_args.py:relative_paths,
 # )
 

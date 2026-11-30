@@ -147,6 +147,9 @@ DefaultBuildFlagsSetInfo = provider(
             (list[BuildFlagsInfo]) list of extra build flags used for Rust shared libraries.""",
         "rust_executable_infos": """
             (list[BuildFlagsInfo]) list of extra build flags used for Rust executables.""",
+        "rust_exec_excluded_flags": """
+            (list[string]) Optional Rust compiler flags omitted from default build_flags() in the
+            Bazel exec configuration (e.g. `--remap-path-prefix==../..`).""",
     },
 )
 # LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:DefaultBuildFlagsSet)

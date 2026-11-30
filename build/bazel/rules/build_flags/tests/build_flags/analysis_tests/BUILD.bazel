@@ -16,6 +16,7 @@ test_suite(
     tests = [
         ":verify_toolchain_missing_non_lto_source_fails",
         ":verify_toolchain_missing_non_lto_target_fails",
+        ":verify_toolchain_missing_proc_macro_build_flags_failure_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -62,4 +63,21 @@ analysis_failure_test(
     name = "verify_toolchain_missing_non_lto_source_fails",
     expected_message = "rust_non_lto_optimize_source and rust_non_lto_optimize_target must both be set or both omitted.",
     target_under_test = ":missing_source_toolchain_instance",
+)
+
+build_flags_toolchain_instance(
+    name = "missing_proc_macro_toolchain_instance",
+    cxx_common_build_flags = [],
+    cxx_executable_build_flags = [],
+    cxx_shared_library_build_flags = [],
+    rust_common_build_flags = [":opt_source"],
+    rust_executable_build_flags = [],
+    rust_shared_library_build_flags = [],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "verify_toolchain_missing_proc_macro_build_flags_failure_test",
+    expected_message = "rust_proc_macro_build_flags must be set when rust_common_build_flags is non-empty.",
+    target_under_test = ":missing_proc_macro_toolchain_instance",
 )

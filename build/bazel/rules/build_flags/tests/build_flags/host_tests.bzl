@@ -5,7 +5,11 @@
 """Helper rules for verifying `BuildFlagsInfo` providers in host tests."""
 
 load("@fuchsia_rules_common//build_flags:providers.bzl", "BuildFlagsInfo", "DefaultBuildFlagsSetInfo")
-load("@fuchsia_rules_common//build_flags:toolchain.bzl", "apply_rust_non_lto_optimize_swap")
+load(
+    "@fuchsia_rules_common//build_flags:toolchain.bzl",
+    "apply_rust_non_lto_optimize_swap",
+    "resolve_default_rust_build_flags",
+)
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
@@ -333,6 +337,7 @@ def _verify_apply_rust_non_lto_optimize_swap_impl(ctx):
         rust_non_lto_optimize_target_info = None,
         rust_shared_library_infos = [],
         rust_executable_infos = [],
+        rust_exec_excluded_flags = [],
     )
     swap_flags = DefaultBuildFlagsSetInfo(
         cxx_common_infos = [],
@@ -344,6 +349,7 @@ def _verify_apply_rust_non_lto_optimize_swap_impl(ctx):
         rust_non_lto_optimize_target_info = target_info,
         rust_shared_library_infos = [],
         rust_executable_infos = [],
+        rust_exec_excluded_flags = [],
     )
 
     sample = [a_info, source_info, b_info]
@@ -410,4 +416,300 @@ apply_rust_non_lto_optimize_swap_test = macro(
     doc = "Define a host test verifying apply_rust_non_lto_optimize_swap().",
     implementation = _apply_rust_non_lto_optimize_swap_test_impl,
     inherit_attrs = _verify_apply_rust_non_lto_optimize_swap_bin,
+)
+
+def _verify_resolve_default_rust_build_flags_bin_impl(ctx):
+    common_info = ctx.attr.common[BuildFlagsInfo]
+    proc_macro_info = ctx.attr.proc_macro[BuildFlagsInfo]
+    shlib_info = ctx.attr.shared_library[BuildFlagsInfo]
+    exec_info = ctx.attr.executable[BuildFlagsInfo]
+    extra_info = ctx.attr.extra[BuildFlagsInfo]
+    source_info = ctx.attr.source[BuildFlagsInfo]
+    target_info = ctx.attr.target[BuildFlagsInfo]
+
+    default_flags = DefaultBuildFlagsSetInfo(
+        cxx_common_infos = [],
+        cxx_shared_library_infos = [],
+        cxx_executable_infos = [],
+        rust_common_infos = [common_info, source_info],
+        rust_proc_macro_infos = [proc_macro_info, source_info],
+        rust_non_lto_optimize_source_label = source_info.label,
+        rust_non_lto_optimize_target_info = target_info,
+        rust_shared_library_infos = [shlib_info],
+        rust_executable_infos = [exec_info],
+        rust_exec_excluded_flags = [],
+    )
+
+    cases = [
+        ("rust_common", False, [common_info.label, source_info.label, extra_info.label]),
+        ("rust_common", True, [proc_macro_info.label, target_info.label, extra_info.label]),
+        ("rust_proc_macro", False, [proc_macro_info.label, target_info.label, shlib_info.label, extra_info.label]),
+        ("rust_proc_macro", True, [proc_macro_info.label, target_info.label, shlib_info.label, extra_info.label]),
+        ("rust_shared_library", False, [common_info.label, source_info.label, shlib_info.label, extra_info.label]),
+        ("rust_shared_library", True, [proc_macro_info.label, target_info.label, shlib_info.label, extra_info.label]),
+        ("rust_executable", False, [common_info.label, source_info.label, exec_info.label, extra_info.label]),
+        ("rust_executable", True, [proc_macro_info.label, target_info.label, exec_info.label, extra_info.label]),
+    ]
+    for target_type, is_exec, expected in cases:
+        actual = [
+            i.label
+            for i in resolve_default_rust_build_flags(
+                default_flags,
+                target_type,
+                is_exec = is_exec,
+                extra_default_infos = [extra_info],
+            )
+        ]
+        if actual != expected:
+            fail(
+                "resolve_default_rust_build_flags({}, is_exec={}) expected {}, got {}".format(
+                    target_type,
+                    is_exec,
+                    expected,
+                    actual,
+                ),
+            )
+
+    disabled_actual = [
+        i.label
+        for i in resolve_default_rust_build_flags(
+            default_flags,
+            "rust_proc_macro",
+            is_exec = True,
+            disabled_labels = [target_info.label],
+        )
+    ]
+    disabled_expected = [proc_macro_info.label, shlib_info.label]
+    if disabled_actual != disabled_expected:
+        fail("Expected disabled target optimization to prune source without swapping: expected {}, got {}".format(
+            disabled_expected,
+            disabled_actual,
+        ))
+
+    return _write_passing_test_script(ctx)
+
+_verify_resolve_default_rust_build_flags_bin = rule(
+    doc = "Verifies resolve_default_rust_build_flags() across crate types and exec mode.",
+    implementation = _verify_resolve_default_rust_build_flags_bin_impl,
+    executable = True,
+    attrs = {
+        "common": attr.label(
+            doc = "Common default build_flags() target.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+        "proc_macro": attr.label(
+            doc = "Proc-macro and exec default build_flags() target.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+        "shared_library": attr.label(
+            doc = "Shared-library default build_flags() target.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+        "executable": attr.label(
+            doc = "Executable default build_flags() target.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+        "extra": attr.label(
+            doc = "Extra default build_flags() target appended before deduplication.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+        "source": attr.label(
+            doc = "Canonical optimization build_flags() target replaced in non-LTO builds.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+        "target": attr.label(
+            doc = "Non-LTO optimization build_flags() target substituted for source.",
+            mandatory = True,
+            providers = [BuildFlagsInfo],
+        ),
+    },
+)
+
+def _resolve_default_rust_build_flags_test_impl(
+        name,
+        visibility,
+        target_compatible_with,
+        tags,
+        testonly,
+        **kwargs):
+    bin_name = name + "_bin"
+    if target_compatible_with == None:
+        target_compatible_with = HOST_OS_CONSTRAINTS
+    bin_tags = list(tags or [])
+    if "manual" not in bin_tags:
+        bin_tags.append("manual")
+    _verify_resolve_default_rust_build_flags_bin(
+        name = bin_name,
+        tags = bin_tags,
+        target_compatible_with = target_compatible_with,
+        testonly = True,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    host_test(
+        name = name,
+        binary = ":" + bin_name,
+        tags = tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
+    )
+
+resolve_default_rust_build_flags_test = macro(
+    doc = "Define a host test verifying resolve_default_rust_build_flags().",
+    implementation = _resolve_default_rust_build_flags_test_impl,
+    inherit_attrs = _verify_resolve_default_rust_build_flags_bin,
+)
+
+def _mock_rust_toolchain_provider_impl(ctx):
+    return [
+        platform_common.ToolchainInfo(
+            extra_rustc_flags = list(ctx.attr.extra_rustc_flags),
+            extra_exec_rustc_flags = list(ctx.attr.extra_exec_rustc_flags),
+            extra_rustc_flags_for_crate_types = dict(ctx.attr.extra_rustc_flags_for_crate_types),
+            extra_exec_rustc_flags_for_crate_types = dict(ctx.attr.extra_exec_rustc_flags_for_crate_types),
+            env = dict(ctx.attr.env),
+        ),
+    ]
+
+mock_rust_toolchain_provider = rule(
+    doc = "Provides a minimal mock Rust ToolchainInfo for testing rust_toolchain_with_build_flags().",
+    implementation = _mock_rust_toolchain_provider_impl,
+    provides = [platform_common.ToolchainInfo],
+    attrs = {
+        "extra_rustc_flags": attr.string_list(
+            doc = "Base extra rustc flags exposed by the mock toolchain.",
+            default = [],
+        ),
+        "extra_exec_rustc_flags": attr.string_list(
+            doc = "Base extra exec rustc flags exposed by the mock toolchain.",
+            default = [],
+        ),
+        "extra_rustc_flags_for_crate_types": attr.string_list_dict(
+            doc = "Base per-crate-type target rustc flags exposed by the mock toolchain.",
+            default = {},
+        ),
+        "extra_exec_rustc_flags_for_crate_types": attr.string_list_dict(
+            doc = "Base per-crate-type exec rustc flags exposed by the mock toolchain.",
+            default = {},
+        ),
+        "env": attr.string_dict(
+            doc = "Base environment variables exposed by the mock toolchain.",
+            default = {},
+        ),
+    },
+)
+
+def _verify_rust_toolchain_with_build_flags_bin_impl(ctx):
+    tc_info = ctx.attr.toolchain_under_test[platform_common.ToolchainInfo]
+    failures = []
+
+    _assert_list_equals(
+        failures,
+        "extra_rustc_flags",
+        ctx.attr.expected_extra_rustc_flags,
+        tc_info.extra_rustc_flags,
+    )
+    _assert_list_equals(
+        failures,
+        "extra_exec_rustc_flags",
+        ctx.attr.expected_extra_exec_rustc_flags,
+        tc_info.extra_exec_rustc_flags,
+    )
+
+    if tc_info.extra_rustc_flags_for_crate_types.get("bin", [])[-1:] != ["--base-bin-flag"]:
+        failures.append("Expected bin flags to end with --base-bin-flag, got {}".format(
+            tc_info.extra_rustc_flags_for_crate_types.get("bin", []),
+        ))
+    if tc_info.extra_exec_rustc_flags_for_crate_types.get("proc-macro", [])[-1:] != ["--base-exec-pm-flag"]:
+        failures.append("Expected exec proc-macro flags to end with --base-exec-pm-flag, got {}".format(
+            tc_info.extra_exec_rustc_flags_for_crate_types.get("proc-macro", []),
+        ))
+    for crate_type in ("rlib", "proc-macro", "bin", "cdylib", "dylib"):
+        exec_flags = tc_info.extra_exec_rustc_flags_for_crate_types.get(crate_type, [])
+        if "-Zremap-cwd-prefix=." not in exec_flags:
+            failures.append("Expected -Zremap-cwd-prefix=. retained in exec {}, got {}".format(
+                crate_type,
+                exec_flags,
+            ))
+        if "--remap-path-prefix==../.." in exec_flags:
+            failures.append("Expected --remap-path-prefix==../.. excluded from exec {}, got {}".format(
+                crate_type,
+                exec_flags,
+            ))
+
+    if "--remap-path-prefix==../.." not in tc_info.extra_rustc_flags_for_crate_types.get("rlib", []):
+        failures.append("Expected --remap-path-prefix==../.. in target rlib flags, got {}".format(
+            tc_info.extra_rustc_flags_for_crate_types.get("rlib", []),
+        ))
+
+    if tc_info.env.get("BASE_VAR") != "1":
+        failures.append("Expected BASE_VAR=1 in merged env, got {}".format(tc_info.env))
+
+    if failures:
+        fail("rust_toolchain_with_build_flags mismatch:\n  {}".format("\n  ".join(failures)))
+
+    return _write_passing_test_script(ctx)
+
+_verify_rust_toolchain_with_build_flags_bin = rule(
+    doc = "Verifies crate-type maps, exec exclusions, and env merging on rust_toolchain_with_build_flags().",
+    implementation = _verify_rust_toolchain_with_build_flags_bin_impl,
+    executable = True,
+    attrs = {
+        "toolchain_under_test": attr.label(
+            doc = "The rust_toolchain_with_build_flags() target to verify.",
+            mandatory = True,
+            providers = [platform_common.ToolchainInfo],
+        ),
+        "expected_extra_rustc_flags": attr.string_list(
+            doc = "Expected merged extra_rustc_flags on the wrapped toolchain.",
+            default = [],
+        ),
+        "expected_extra_exec_rustc_flags": attr.string_list(
+            doc = "Expected merged extra_exec_rustc_flags on the wrapped toolchain.",
+            default = [],
+        ),
+    },
+)
+
+def _rust_toolchain_with_build_flags_test_impl(
+        name,
+        visibility,
+        target_compatible_with,
+        tags,
+        testonly,
+        **kwargs):
+    bin_name = name + "_bin"
+    if target_compatible_with == None:
+        target_compatible_with = HOST_OS_CONSTRAINTS
+    bin_tags = list(tags or [])
+    if "manual" not in bin_tags:
+        bin_tags.append("manual")
+    _verify_rust_toolchain_with_build_flags_bin(
+        name = bin_name,
+        tags = bin_tags,
+        target_compatible_with = target_compatible_with,
+        testonly = True,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    host_test(
+        name = name,
+        binary = ":" + bin_name,
+        tags = tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
+    )
+
+rust_toolchain_with_build_flags_test = macro(
+    doc = "Define a host test verifying rust_toolchain_with_build_flags().",
+    implementation = _rust_toolchain_with_build_flags_test_impl,
+    inherit_attrs = _verify_rust_toolchain_with_build_flags_bin,
 )

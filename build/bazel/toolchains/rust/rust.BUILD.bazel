@@ -89,60 +89,27 @@ _TARGET_STRIP_LEVEL = {
 # LINT.ThenChange(//build/bazel/debug_symbols/README.md)
 
 # Default GN configs that have a build_flags() port (e.g.
-# //build/config/rust:default_debug_assertions or :panic_abort) are NOT listed
-# below. rust_toolchain_with_build_flags() adds their flags from the generated
-# @fuchsia_build_info//default_build_flags toolchains, which follow GN build
-# args. The lists below are appended after those flags, so a hardcoded flag
-# with a different value here would silently override the GN-derived one. Only
-# list flags whose GN config has no build_flags() port yet, or that have no GN
-# equivalent.
+# //build/config:compiler, //build/config:werror, //build/config:frame_pointers,
+# //build/config/riscv64, //build/config/rust:default_debug_assertions,
+# or :panic_abort) are NOT listed below. rust_toolchain_with_build_flags()
+# adds their flags from the generated @fuchsia_build_info//default_build_flags
+# toolchains, which follow GN build args. The list below is appended after
+# those flags, so a hardcoded flag with a different value here would silently
+# override the GN-derived one or bypass `disable_build_flags`. Only list flags
+# that have no GN equivalent.
+#
+# In-tree, `-Dwarnings` comes from `//build/config:werror` in
+# `default_build_flags` for both target and `exec` Rust compiles
+# (`@rules_rust` internal crates compile with `--cap-lints=allow` via
+# patch `0007-rules_rust-cap-lints-for-internal-crates.patch`).
 #
 # Unlike the Clang toolchain (see the oot_only_* flags in cc_features.bzl),
-# these lists do not provide fallback values for when
+# this list does not provide fallback values for when
 # @fuchsia_rules_common//build_flags:use_default_build_flags is False, because
 # the Rust toolchain is not supported in out-of-tree SDK workspaces. If Rust is
 # ever officially supported out of tree, flags that only come from default
 # build_flags() today will need such a fallback.
-_DEFAULT_COMMON_RUST_FLAGS = [
-    # GN: //build/config:stack-size-section
-    "-Zemit-stack-sizes",
-    "-Clink-arg=-Wl,-mllvm=--stack-size-section",
-
-    # GN: //build/config:rust-depinfo
-    "-Zbinary-dep-depinfo",
-
-    # GN: //build/config/linux:compiler, which has no build_flags() port yet.
-    # GN only applies it on Linux, while Bazel also applies it to Fuchsia
-    # targets.
-    "-Cdefault-linker-libraries",
-
-    # GN: //build/config:werror
-    "-Dwarnings",
-]
-
-# TODO(https://fxbug.dev/529296820): Currently, using the "common" subset of default
-# build flags from @fuchsia_rules_common//build_flags:toolchain_type is sufficient
-# because the GN default config lists for Rust are identical for all crate types
-# (executables vs. shared libraries). If different flags per crate type become
-# necessary in the future, rust_toolchain_with_build_flags will need to populate
-# extra_rustc_flags_for_crate_types.
-_EXTRA_HOST_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS
-
-# LINT.IfChange(relative_paths)
-# Omit `--remap-path-prefix==../..` (from `//build/config:relative_paths`) in
-# `exec`-configured Rust compiles (`build.rs`, proc-macros, and `cfg = "exec"`
-# host tools) so `file!()` stays execroot-relative (`<path>`) instead of
-# resolving two directories above `execroot/_main`, while preserving
-# `-Zremap-cwd-prefix=.` and sandbox-stripping guards.
-_EXCLUDE_EXEC_RUST_FLAGS = [
-    "--remap-path-prefix==../..",
-]
-# LINT.ThenChange(//build/config/BUILD.bazel:relative_paths)
-
-_EXTRA_TARGET_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS + [
-    # GN: //build/config:frame_pointers
-    "-Cforce-frame-pointers",
-
+_EXTRA_TARGET_RUST_FLAGS = [
     # No GN equivalent, as GN links Rust with lld directly.
     #
     # rustc passes -pie to the linker for Fuchsia executables, but clang's
@@ -153,6 +120,14 @@ _EXTRA_TARGET_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS + [
     # TODO(https://fxbug.dev/567308599): Remove once the clang Fuchsia driver
     # claims -pie, or GN and Bazel converge on how Rust is linked.
     "-Clink-arg=-Wno-unused-command-line-argument",
+
+    # No GN equivalent on Fuchsia, as GN links Fuchsia Rust targets with lld
+    # directly (adding //build/config/fuchsia:dynamic_cpp_standard_library per
+    # target where needed), whereas Bazel links via clang++ from cc_toolchain
+    # (like GN does on Linux host via //build/config/linux:compiler). Without
+    # this flag, rustc passes -nodefaultlibs to clang++, stripping libc++ and
+    # compiler-rt needed when linking C++ dependencies.
+    "-Cdefault-linker-libraries",
 ]
 
 filegroup(
@@ -180,9 +155,8 @@ rust_toolchain(
     binary_ext = "",
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
     exec_triple = "x86_64-unknown-linux-gnu",
-    extra_exec_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
-    extra_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
     llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
     lto = "//:lto_manual",
@@ -202,7 +176,6 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_linux_x64_toolchain",
-    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_linux_x64_toolchain_base",
 )
@@ -233,9 +206,8 @@ rust_toolchain(
     binary_ext = "",
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
     exec_triple = "aarch64-unknown-linux-gnu",
-    extra_exec_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
-    extra_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
     llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
     lto = "//:lto_manual",
@@ -255,7 +227,6 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_linux_arm64_toolchain",
-    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_linux_arm64_toolchain_base",
 )
@@ -288,6 +259,7 @@ rust_toolchain(
     binary_ext = "",
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
     exec_triple = "x86_64-unknown-fuchsia",
     extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
@@ -306,7 +278,6 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_fuchsia_x64_toolchain",
-    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_fuchsia_x64_toolchain_base",
 )
@@ -339,6 +310,7 @@ rust_toolchain(
     binary_ext = "",
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
     exec_triple = "aarch64-unknown-fuchsia",
     extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
@@ -357,7 +329,6 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_fuchsia_arm64_toolchain",
-    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_fuchsia_arm64_toolchain_base",
 )
@@ -393,17 +364,9 @@ rust_toolchain(
     binary_ext = "",
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
     exec_triple = "riscv64gc-unknown-fuchsia",
-    extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS + [
-        # See https://fuchsia.dev/fuchsia-src/concepts/kernel/shadow_call_stack#use_in_zircon_fuchsia
-        # Rust compilers are detecting incompatible ABIs in rust builds. Any Rust
-        # code that is targeted for RISC-V64 Fuchsia must be compiled with shadow
-        # call stack to avoid build failures due to ABI mismatch.
-        "-Zsanitizer=shadow-call-stack",
-
-        # TODO(https://fxbug.dev/501183733) remove once rustc's frontend does this automatically
-        "-Ctarget-feature=+v",
-    ],
+    extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
     llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
     lto = "//:lto_manual",
@@ -420,7 +383,6 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_fuchsia_riscv64_toolchain",
-    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_fuchsia_riscv64_toolchain_base",
 )

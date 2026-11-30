@@ -378,6 +378,7 @@ compiler_build_flags(
             ],
             "non_lto_optimize_source": "//build/config:default_optimize",
             "non_lto_optimize_target": "//build/config:default_optimize_without_lto",
+            "rust_exec_excluded_flags": ["--remap-path-prefix==../.."],
         }
         with (self.default_configs_dir / "fuchsia.json").open("w") as f:
             json.dump(config_json, f)
@@ -430,6 +431,10 @@ compiler_build_flags(
         )
         self.assertIn(
             '    rust_non_lto_optimize_target = "@@//build/config:default_optimize_without_lto",',
+            generated,
+        )
+        self.assertIn(
+            '    rust_exec_excluded_flags = ["--remap-path-prefix==../.."],',
             generated,
         )
 

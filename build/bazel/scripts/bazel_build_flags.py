@@ -62,6 +62,9 @@ class DefaultBuildFlagsSet:
     rust_shared_library_build_flags: A list of extra build_flags() labels, used for actions
         of Rust shared library targets only.
 
+    rust_exec_excluded_flags: A list of Rust compiler flags omitted from default
+        build_flags() in the Bazel exec configuration.
+
     target_compatible_with: A string for a Bazel expression listing Bazel constraint labels
         to restrict these definitions to artifacts built in specific build configurations.
     """
@@ -83,6 +86,9 @@ class DefaultBuildFlagsSet:
         default_factory=list
     )
     rust_shared_library_build_flags: list[str] = dataclasses.field(
+        default_factory=list
+    )
+    rust_exec_excluded_flags: list[str] = dataclasses.field(
         default_factory=list
     )
     target_compatible_with: str = "[]"
@@ -370,6 +376,9 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
                 rust_shared_library_build_flags=resolve_and_filter_configs(
                     data.get("rust_shared_library_extra", [])
                 ),
+                rust_exec_excluded_flags=list(
+                    data.get("rust_exec_excluded_flags", [])
+                ),
                 target_compatible_with=target_compatible_with,
             )
             # LINT.ThenChange(//build/bazel/config/BUILD.gn:DefaultConfigsJsonSchema)
@@ -398,6 +407,7 @@ load("@@//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 """
 
         for name, info in self.items():
+            optional_attrs = ""
             if (
                 info.rust_non_lto_optimize_source is not None
                 and info.rust_non_lto_optimize_target is not None
@@ -408,12 +418,15 @@ load("@@//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
                 target_label = _resolve_main_label(
                     info.rust_non_lto_optimize_target
                 )
-                optional_attrs = (
+                optional_attrs += (
                     f'    rust_non_lto_optimize_source = "{source_label}",\n'
                     f'    rust_non_lto_optimize_target = "{target_label}",\n'
                 )
-            else:
-                optional_attrs = ""
+            if info.rust_exec_excluded_flags:
+                optional_attrs += (
+                    f"    rust_exec_excluded_flags = "
+                    f"{json.dumps(info.rust_exec_excluded_flags)},\n"
+                )
 
             content += """
 build_flags_toolchain_instance(

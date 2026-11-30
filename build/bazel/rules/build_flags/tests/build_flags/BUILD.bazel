@@ -6,6 +6,7 @@ load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("@fuchsia_rules_common//build_flags:toolchain.bzl", "rust_toolchain_with_build_flags")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_fuchsia//common/platforms:utils.bzl", "to_bazel_cpu_name")
 load(
@@ -13,6 +14,9 @@ load(
     "apply_rust_non_lto_optimize_swap_test",
     "build_flags_info_test",
     "default_optimize_without_lto_test",
+    "mock_rust_toolchain_provider",
+    "resolve_default_rust_build_flags_test",
+    "rust_toolchain_with_build_flags_test",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -442,4 +446,69 @@ apply_rust_non_lto_optimize_swap_test(
     flag_b = ":swap_flag_b",
     source = ":swap_source",
     target = ":swap_target",
+)
+
+build_flags(
+    name = "resolve_common_flag",
+    rustflags = ["--cfg=common"],
+)
+
+build_flags(
+    name = "resolve_proc_macro_flag",
+    rustflags = ["--cfg=proc_macro"],
+)
+
+build_flags(
+    name = "resolve_shlib_flag",
+    rustflags = ["--cfg=shlib"],
+)
+
+build_flags(
+    name = "resolve_exec_flag",
+    rustflags = ["--cfg=exec"],
+)
+
+resolve_default_rust_build_flags_test(
+    name = "resolve_default_rust_build_flags_test",
+    common = ":resolve_common_flag",
+    executable = ":resolve_exec_flag",
+    extra = ":swap_flag_a",
+    proc_macro = ":resolve_proc_macro_flag",
+    shared_library = ":resolve_shlib_flag",
+    source = ":swap_source",
+    target = ":swap_target",
+)
+
+mock_rust_toolchain_provider(
+    name = "mock_base_rust_toolchain",
+    env = {"BASE_VAR": "1"},
+    extra_exec_rustc_flags = ["--base-exec-extra"],
+    extra_exec_rustc_flags_for_crate_types = {"proc-macro": ["--base-exec-pm-flag"]},
+    extra_rustc_flags = ["--base-extra"],
+    extra_rustc_flags_for_crate_types = {"bin": ["--base-bin-flag"]},
+    tags = ["manual"],
+)
+
+rust_toolchain_with_build_flags(
+    name = "test_wrapped_rust_toolchain",
+    extra_rustc_flags = [
+        "--wrapper-extra",
+        "--remap-path-prefix==../..",
+    ],
+    tags = ["manual"],
+    toolchain = ":mock_base_rust_toolchain",
+)
+
+rust_toolchain_with_build_flags_test(
+    name = "rust_toolchain_with_build_flags_test",
+    expected_extra_exec_rustc_flags = [
+        "--wrapper-extra",
+        "--base-exec-extra",
+    ],
+    expected_extra_rustc_flags = [
+        "--wrapper-extra",
+        "--remap-path-prefix==../..",
+        "--base-extra",
+    ],
+    toolchain_under_test = ":test_wrapped_rust_toolchain",
 )
