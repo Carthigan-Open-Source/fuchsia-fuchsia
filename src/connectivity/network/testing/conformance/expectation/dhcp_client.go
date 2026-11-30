@@ -61,7 +61,13 @@ var dhcpClientExpectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumb
 	{11, 11}: Inconclusive,
 	{11, 12}: Inconclusive,
 	{11, 13}: Pass,
-	{11, 14}: Pass,
+	// ANVL asserts that DHCPDISCOVER retransmissions arrive within exact
+	// [3.000, 5.000]s and [7.000, 9.000]s intervals with zero tolerance. Per
+	// RFC 2131 Section 4.1, the DHCPv4 client randomizes its 4s and 8s
+	// retransmission delays across [-1s, +1s]; when a random delay lands at the
+	// upper bound, ~1ms of timer/scheduling/TX overhead in infra pushes the
+	// observed wire interval slightly past 5.000s or 9.000s.
+	{11, 14}: Flaky,
 	{11, 15}: Pass,
 	{12, 1}:  Pass,
 	{12, 2}:  Pass,
