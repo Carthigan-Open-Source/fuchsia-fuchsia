@@ -9,6 +9,7 @@
 #include <lib/fit/defer.h>
 #include <lib/trace/event.h>
 #include <zircon/errors.h>
+#include <zircon/status.h>
 
 #include <mutex>
 #include <optional>
@@ -72,6 +73,7 @@ void Dwc3::Ep0Start() {
 void Dwc3::Ep0QueueSetup() {
   TRACE_DURATION("dwc3", "Dwc3::Ep0QueueSetup");
   ep0_.setup_generation++;
+  ep0_.control_in_flight = false;
   // EP0 multiplexes `ep0_.out` and `ep0_.in` onto `ep0_.shared_fifo`, passing single-TRB physical
   // addresses to `DEPSTRTXFER`. If a prior `DEPSTRTXFER` is still in flight (`kStartingSingle`), we
   // do not yet have its `rsrc_id` to end it; `Ep0CancelTransfers()` records `stale_starts_to_end++`
@@ -446,6 +448,18 @@ void Dwc3::Ep0EndAndStall() {
 }
 
 void Dwc3::Ep0StartStatusIn() {
+  if (ep0_.control_in_flight) {
+    const std::string detail = std::format(
+        "Control([type=0x{:02x} req=0x{:02x} val=0x{:04x} idx=0x{:04x} len={}]) "
+        "still in flight (ep=1, state={})",
+        ep0_.cur_setup.bm_request_type, ep0_.cur_setup.b_request, ep0_.cur_setup.w_value,
+        ep0_.cur_setup.w_index, ep0_.cur_setup.w_length, ep0_.state);
+    fdf::error("Refusing EP0 IN status stage while {}", detail);
+    metrics_.RecordEvent(std::format("ep0: Aborted status stage with {}", detail));
+    Ep0EndAndStall();
+    Ep0QueueSetup();
+    return;
+  }
   const uint32_t trb_control =
       (ep0_.cur_setup.w_length == 0) ? TRB_TRBCTL_STATUS_2 : TRB_TRBCTL_STATUS_3;
   EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, trb_control, 0, 0);
@@ -556,22 +570,33 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
   }
 
   const uint64_t setup_gen = ep0_.setup_generation;
+  ep0_.control_in_flight = true;
   dci_intf_.buffer(arena)
       ->Control(setup, out_payload)
       .Then([this, is_out, fail, length, setup,
              setup_gen](fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDciInterface::Control>&
                             result) {
-        if (!power_on_ || !controller_started_) {
+        if (!power_on_ || !controller_started_ || stopping_) {
           // Return in case the core was powered off or disabled between the setup event and
           // the reply from our child.
           return;
         }
 
         if (ep0_.setup_generation != setup_gen) {
-          fdf::warn("Ignoring stale Control() completion: gen {} != current {}", setup_gen,
-                    ep0_.setup_generation);
+          const char* status_str = "ZX_OK";
+          if (!result.ok()) {
+            status_str = result.status_string();
+          } else if (result->is_error()) {
+            status_str = zx_status_get_string(result->error_value());
+          }
+          fdf::debug(
+              "Ignoring stale Control([type=0x{:02x} req=0x{:02x} val=0x{:04x} idx=0x{:04x} "
+              "len={}]) completion: gen {} != current {} (status={})",
+              setup.bm_request_type, setup.b_request, setup.w_value, setup.w_index, setup.w_length,
+              setup_gen, ep0_.setup_generation, status_str);
           return;
         }
+        ep0_.control_in_flight = false;
 
         if (!result.ok()) {
           fdf::error("(framework) Control() length = {}: {}", length, result.FormatDescription());

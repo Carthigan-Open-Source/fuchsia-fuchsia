@@ -1851,6 +1851,550 @@ TEST_F(UnmanagedTestFixture, Ep0QueueSetupIncrementsGenerationAndDropsStaleContr
   TearDownAndPowerOffDriver();
 }
 
+namespace {
+
+class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
+ public:
+  void SetUp() override {
+    UnmanagedTestFixture::SetUp();
+    SetUpAndPowerOnDriver();
+    driver_started_ = true;
+    WaitForPhyReportCount(/*connected=*/true, 1u);
+
+    dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+      env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([this](uint64_t val_raw) {
+        const uint32_t cmd_type = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+        if (cmd_type == DEPCMD::DEPSSTALL) {
+          ep0_stall_count_.fetch_add(1);
+        } else if (cmd_type == DEPCMD::DEPSTRTXFER) {
+          ep0_out_start_xfer_count_.fetch_add(1);
+        }
+      });
+      env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback([this](uint64_t val_raw) {
+        const uint32_t cmd_type = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+        if (cmd_type == DEPCMD::DEPSSTALL) {
+          ep0_stall_count_.fetch_add(1);
+          ADD_FAILURE() << "DEPSSTALL must target physical EP0 OUT (DEPCMD 0), never EP0 IN";
+        } else if (cmd_type == DEPCMD::DEPSTRTXFER) {
+          ep0_in_start_xfer_count_.fetch_add(1);
+        }
+      });
+    });
+
+    dci_ = ConnectController();
+    ASSERT_TRUE(dci_->StartController().is_ok());
+
+    fake_dci_.SetSetConnectedCallback([this](bool connected) {
+      if (connected) {
+        set_connected_true_received_.Signal();
+      } else {
+        set_connected_false_received_.Signal();
+      }
+    });
+
+    dut_.RunInDriverContext([this](Dwc3& drv) {
+      Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+      auto [client_end, server_end] =
+          fidl::Endpoints<fuchsia_hardware_usb_dci::UsbDciInterface>::Create();
+      dci_client_channel_ = client_end.channel().borrow();
+      binding_ = fidl::BindServer(
+          fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server_end), &fake_dci_,
+          [this](FakeUsbDciInterface*, fidl::UnbindInfo,
+                 fidl::ServerEnd<fuchsia_hardware_usb_dci::UsbDciInterface>) {
+            server_unbound_.Signal();
+          });
+      Dwc3TestHelper::BindDciInterface(drv, std::move(client_end), &dci_client_event_handler_);
+    });
+  }
+
+  void TearDown() override {
+    if (driver_started_) {
+      dut_.RunInDriverContext([this](Dwc3&) {
+        if (!HasFatalFailure()) {
+          EXPECT_FALSE(fake_dci_.has_deferred_set_connected());
+          EXPECT_FALSE(fake_dci_.has_deferred_control());
+        }
+        ResetFakeDciState();
+      });
+
+      if (binding_.has_value()) {
+        dut_.RunInDriverContext([this](Dwc3&) { binding_->Unbind(); });
+        server_unbound_.Wait();
+        client_error_observed_.Wait();
+        binding_.reset();
+      }
+
+      dci_client_channel_ = {};
+      dci_ = {};
+
+      TearDownAndPowerOffDriver();
+      driver_started_ = false;
+    }
+
+    UnmanagedTestFixture::TearDown();
+  }
+
+ protected:
+  class DciClientEventHandler
+      : public fidl::WireAsyncEventHandler<fuchsia_hardware_usb_dci::UsbDciInterface> {
+   public:
+    explicit DciClientEventHandler(libsync::Completion* error_observed)
+        : error_observed_(error_observed) {}
+
+    void on_fidl_error(fidl::UnbindInfo) override { error_observed_->Signal(); }
+    void handle_unknown_event(
+        fidl::UnknownEventMetadata<fuchsia_hardware_usb_dci::UsbDciInterface>) override {}
+
+   private:
+    libsync::Completion* error_observed_;
+  };
+
+  static fdescriptor::wire::UsbSetup MakeSetConfigurationSetup(uint16_t config = 1) {
+    return MakeSetupPacket(kStandardDeviceOut,
+                           fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+                           config, 0, 0);
+  }
+
+  size_t GetPhyReportCount(bool connected) {
+    size_t count = 0;
+    dut_.RunInEnvironmentTypeContext([&count, connected](Environment& env) {
+      count = connected ? env.usb_phy().connected_reports() : env.usb_phy().disconnected_reports();
+    });
+    return count;
+  }
+
+  void WaitForPhyReportCount(bool connected, size_t expected) {
+    dut_.runtime().RunUntil(
+        [this, connected, expected] { return GetPhyReportCount(connected) == expected; });
+  }
+
+  // Waits until Dwc3::dci_intf_ has read and dispatched every message currently queued in its
+  // Zircon channel on the synchronized driver dispatcher.
+  void WaitUntilDciClientDrained() {
+    ASSERT_TRUE(dci_client_channel_->is_valid());
+    dut_.runtime().RunUntil([this] {
+      return dut_.RunInDriverContext<bool>([this](Dwc3&) {
+        zx_signals_t observed = 0;
+        return dci_client_channel_->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                             &observed) == ZX_ERR_TIMED_OUT;
+      });
+    });
+  }
+
+  void DispatchDeferredControl(const fdescriptor::wire::UsbSetup& setup) {
+    const size_t prev_connected_reports = GetPhyReportCount(/*connected=*/true);
+    const bool is_set_configuration =
+        setup.bm_request_type == kStandardDeviceOut &&
+        setup.b_request == fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration);
+    control_deferred_.Reset();
+    dut_.RunInDriverContext([this, &setup](Dwc3& drv) {
+      fake_dci_.SetDeferControl(true, &control_deferred_);
+      Dwc3TestHelper::SimulateSetupReceived(drv, setup);
+    });
+    control_deferred_.Wait();
+    dut_.RunInDriverContext([this](Dwc3&) {
+      ASSERT_TRUE(fake_dci_.has_deferred_control());
+      fake_dci_.SetDeferControl(false, nullptr);
+    });
+    WaitUntilDciClientDrained();
+    if (is_set_configuration) {
+      WaitForPhyReportCount(/*connected=*/true, prev_connected_reports + 1);
+    }
+  }
+
+  void ResetFakeDciState() {
+    fake_dci_.SetDeferControl(false, nullptr);
+    fake_dci_.SetDeferSetConnectedFalse(false);
+    fake_dci_.SetControlCallback(nullptr);
+    fake_dci_.SetSetConnectedCallback(nullptr);
+    fake_dci_.ResetDeferredCompleters();
+  }
+
+  void WaitForDisconnectDrain(size_t prev_disconnected_reports) {
+    dut_.runtime().RunUntil([this] {
+      return dut_.RunInDriverContext<bool>(
+          [](Dwc3& drv) { return !Dwc3TestHelper::GetPowerOn(drv); });
+    });
+    WaitForPhy();
+    WaitForPhyReportCount(/*connected=*/false, prev_disconnected_reports + 1);
+    WaitUntilDciClientDrained();
+  }
+
+  void CompleteDisconnectDrain() {
+    const size_t prev_disconnected_reports = GetPhyReportCount(/*connected=*/false);
+    dut_.RunInDriverContext([this](Dwc3&) { fake_dci_.CompleteDeferredSetConnected(ZX_OK); });
+    WaitForDisconnectDrain(prev_disconnected_reports);
+  }
+
+  void TriggerUnplugAndDrain() {
+    const size_t prev_disconnected_reports = GetPhyReportCount(/*connected=*/false);
+    set_connected_false_received_.Reset();
+    dut_.RunInDriverContext([this](Dwc3&) { fake_dci_.SetDeferSetConnectedFalse(false); });
+    dut_.RunInEnvironmentTypeContext(
+        [](Environment& env) { env.usb_phy().TriggerConnection(false); });
+    set_connected_false_received_.Wait();
+    WaitForDisconnectDrain(prev_disconnected_reports);
+  }
+
+  void TriggerReplug() {
+    const size_t prev_connected_reports = GetPhyReportCount(/*connected=*/true);
+    set_connected_true_received_.Reset();
+    dut_.RunInEnvironmentTypeContext(
+        [](Environment& env) { env.usb_phy().TriggerConnection(true); });
+    set_connected_true_received_.Wait();
+    dut_.runtime().RunUntil([this] {
+      return dut_.RunInDriverContext<bool>(
+          [](Dwc3& drv) { return Dwc3TestHelper::GetPowerOn(drv); });
+    });
+    WaitForPhy();
+    WaitForPhyReportCount(/*connected=*/true, prev_connected_reports + 1);
+    WaitUntilDciClientDrained();
+    dut_.RunInDriverContext(
+        [](Dwc3& drv) { Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1); });
+  }
+
+  void TriggerLiveBusReset() {
+    set_connected_false_received_.Reset();
+    dut_.RunInDriverContext([this](Dwc3& drv) {
+      fake_dci_.SetDeferSetConnectedFalse(false);
+      Dwc3TestHelper::HandleResetEvent(drv);
+      Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+    });
+    set_connected_false_received_.Wait();
+    WaitUntilDciClientDrained();
+  }
+
+  void SimulateDciPeerCloseWithDeferredControl() {
+    ASSERT_TRUE(binding_.has_value());
+    dut_.RunInDriverContext([this](Dwc3&) {
+      fake_dci_.DropDeferredControl();
+      binding_->Unbind();
+    });
+    server_unbound_.Wait();
+    client_error_observed_.Wait();
+    dci_client_channel_ = {};
+    binding_.reset();
+  }
+
+  void StopDriverWithInFlightControl() {
+    ASSERT_TRUE(driver_started_);
+    dci_client_channel_ = {};
+    dci_ = {};
+    TearDownAndPowerOffDriver();
+    if (binding_.has_value()) {
+      server_unbound_.Wait();
+      binding_.reset();
+    }
+    ResetFakeDciState();
+    driver_started_ = false;
+  }
+
+  inspect::Hierarchy ReadDriverInspect() {
+    inspect::Hierarchy hierarchy;
+    dut_.RunInDriverContext([&hierarchy](Dwc3& drv) {
+      hierarchy =
+          fpromise::run_single_threaded(inspect::ReadFromInspector(drv.inspector().inspector()))
+              .take_value();
+    });
+    return hierarchy;
+  }
+
+  static std::vector<std::string> ExtractInspectEvents(const inspect::Hierarchy& metrics_root) {
+    std::vector<std::string> events;
+    // Dwc3Metrics::RecordMetrics() omits "event_history" when no events exist.
+    const auto* history = metrics_root.GetByPath({"event_history"});
+    if (history == nullptr) {
+      return events;
+    }
+    for (const auto& child : history->children()) {
+      const auto* evt = child.node().get_property<inspect::StringPropertyValue>("event");
+      if (evt != nullptr) {
+        events.push_back(evt->value());
+      }
+    }
+    return events;
+  }
+
+  std::vector<std::string> ReadInspectEvents() {
+    const inspect::Hierarchy hierarchy = ReadDriverInspect();
+    const auto* dwc3_node = hierarchy.GetByPath({"dwc3"});
+    if (dwc3_node == nullptr) {
+      ADD_FAILURE() << "Missing 'dwc3' Inspect node";
+      return {};
+    }
+    return ExtractInspectEvents(*dwc3_node);
+  }
+
+  std::vector<std::string> ReadMetricsInspectEvents() {
+    std::optional<inspect::Hierarchy> hierarchy;
+    dut_.RunInDriverContext([&hierarchy](Dwc3& drv) {
+      inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
+      auto result = inspect::ReadFromVmo(inspector.DuplicateVmo());
+      if (result.is_ok()) {
+        hierarchy = result.take_value();
+      }
+    });
+    if (!hierarchy.has_value()) {
+      ADD_FAILURE() << "Failed to read metrics Inspect VMO";
+      return {};
+    }
+    return ExtractInspectEvents(*hierarchy);
+  }
+
+  bool HasInspectEventContaining(std::string_view needle, bool driver_stopped = false) {
+    const std::vector<std::string> events =
+        driver_stopped ? ReadMetricsInspectEvents() : ReadInspectEvents();
+    return std::ranges::any_of(events,
+                               [needle](const std::string& evt) { return evt.contains(needle); });
+  }
+
+  void ResetEp0Counters() {
+    ep0_stall_count_.store(0);
+    ep0_out_start_xfer_count_.store(0);
+    ep0_in_start_xfer_count_.store(0);
+  }
+
+  void ExpectNoEp0Activity(bool driver_stopped = false) {
+    EXPECT_EQ(ep0_stall_count_.load(), 0u);
+    EXPECT_EQ(ep0_out_start_xfer_count_.load(), 0u);
+    EXPECT_EQ(ep0_in_start_xfer_count_.load(), 0u);
+    EXPECT_FALSE(HasInspectEventContaining("ep0: Stalled setup request", driver_stopped));
+  }
+
+  void CompleteDeferredControlAndExpectNoActivity(zx_status_t status, const char* context) {
+    SCOPED_TRACE(context);
+    ResetEp0Counters();
+    dut_.RunInDriverContext([this, status](Dwc3&) { fake_dci_.CompleteDeferredControl(status); });
+    WaitUntilDciClientDrained();
+    ExpectNoEp0Activity();
+  }
+
+  void VerifyLiveGetDescriptorRecovery() {
+    constexpr size_t kDescriptorLen = 18;
+    const std::vector<uint8_t> kExpectedDescriptor(kDescriptorLen, 0xab);
+    ResetEp0Counters();
+
+    dut_.RunInDriverContext([this, &kExpectedDescriptor](Dwc3& drv) {
+      fake_dci_.SetDeferControl(false, nullptr);
+      fake_dci_.SetControlStatus(ZX_OK);
+      fake_dci_.SetReadData(kExpectedDescriptor);
+      Dwc3TestHelper::SimulateSetupReceived(drv, MakeGetDescriptorSetup(kDescriptorLen));
+    });
+
+    dut_.runtime().RunUntil([this] { return ep0_in_start_xfer_count_.load() == 1u; });
+    EXPECT_EQ(ep0_stall_count_.load(), 0u);
+    EXPECT_EQ(ep0_out_start_xfer_count_.load(), 0u);
+
+    std::vector<uint8_t> dma_payload(kDescriptorLen, 0);
+    dut_.RunInDriverContext([&dma_payload](Dwc3& drv) {
+      dwc3_trb_t* trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+      ASSERT_NE(trb, nullptr);
+      EXPECT_EQ(TRB_TRBCTL(trb->control), static_cast<uint32_t>(TRB_TRBCTL_CONTROL_DATA));
+      Dwc3TestHelper::ReadEp0Buffer(drv, dma_payload.data(), 0, dma_payload.size());
+
+      Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 1, 1);
+      Dwc3TestHelper::SimulateDataInPhase(drv);
+      Dwc3TestHelper::SimulateStatusPhase(drv, /*is_in=*/false);
+      Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+    });
+    EXPECT_EQ(dma_payload, kExpectedDescriptor);
+  }
+
+  // Declared before `fake_dci_` and `binding_` so completion and handler pointers outlive all
+  // FIDL bindings across normal teardown and early ASSERT_* returns.
+  libsync::Completion server_unbound_;
+  libsync::Completion client_error_observed_;
+  libsync::Completion control_deferred_;
+  libsync::Completion set_connected_true_received_;
+  libsync::Completion set_connected_false_received_;
+  DciClientEventHandler dci_client_event_handler_{&client_error_observed_};
+  std::atomic<uint32_t> ep0_stall_count_{0};
+  std::atomic<uint32_t> ep0_out_start_xfer_count_{0};
+  std::atomic<uint32_t> ep0_in_start_xfer_count_{0};
+
+  FakeUsbDciInterface fake_dci_;
+  std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_dci::UsbDciInterface>> binding_;
+  zx::unowned_channel dci_client_channel_;
+  fidl::SyncClient<fuchsia_hardware_usb_dci::UsbDci> dci_;
+  bool driver_started_{false};
+};
+
+TEST_F(ControlDisconnectCancellationTest, StaleControlAfterDisconnectAndBusResetIsIgnoredCleanly) {
+  // 1. In-flight Control() canceled with ZX_ERR_CANCELED while SetConnected(false) drain is open.
+  set_connected_false_received_.Reset();
+  dut_.RunInDriverContext([this](Dwc3&) { fake_dci_.SetDeferSetConnectedFalse(true); });
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+
+  dut_.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.usb_phy().TriggerConnection(false); });
+  set_connected_false_received_.Wait();
+
+  dut_.RunInDriverContext([this](Dwc3&) { ASSERT_TRUE(fake_dci_.has_deferred_set_connected()); });
+  {
+    const inspect::Hierarchy drain_hierarchy = ReadDriverInspect();
+    const auto* dwc3_node = drain_hierarchy.GetByPath({"dwc3"});
+    ASSERT_NE(dwc3_node, nullptr);
+    const auto* hw_state =
+        dwc3_node->node().get_property<inspect::StringPropertyValue>("hardware_state");
+    ASSERT_NE(hw_state, nullptr);
+    EXPECT_EQ(hw_state->value(), "inactive");
+  }
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_CANCELED, "drain open");
+  EXPECT_FALSE(HasInspectEventContaining("ep0: Aborted status stage"));
+
+  CompleteDisconnectDrain();
+  TriggerReplug();
+
+  // 2. Synchronous ZX_OK GET_DESCRIPTOR reply arriving after unplug, drain, and replug: ignored
+  // without starting a stale Control-Read data stage or stalling EP0.
+  dut_.RunInDriverContext([this](Dwc3&) { fake_dci_.SetReadData(std::vector<uint8_t>(18, 0x5a)); });
+  DispatchDeferredControl(MakeGetDescriptorSetup(18));
+
+  TriggerUnplugAndDrain();
+  TriggerReplug();
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_OK, "GET_DESCRIPTOR after replug");
+  VerifyLiveGetDescriptorRecovery();
+
+  // 3. Stale ZX_ERR_INTERNAL after unplug/replug is also ignored cleanly at debug level.
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  TriggerUnplugAndDrain();
+  TriggerReplug();
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_INTERNAL, "ZX_ERR_INTERNAL after replug");
+
+  // 4. Live-link DEVT_USB_RESET ignores stale Control() cleanly and recovers.
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  TriggerLiveBusReset();
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_CANCELED, "live-link bus reset");
+  VerifyLiveGetDescriptorRecovery();
+
+  // 5. Hardware DEVT_DISCONNECT event (HandleDisconnectedEvent) ignores stale Control() cleanly.
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  set_connected_false_received_.Reset();
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    fake_dci_.SetDeferSetConnectedFalse(false);
+    Dwc3TestHelper::HandleDisconnectedEvent(drv);
+  });
+  set_connected_false_received_.Wait();
+  WaitUntilDciClientDrained();
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_IO_NOT_PRESENT, "DEVT_DISCONNECT");
+}
+
+TEST_F(ControlDisconnectCancellationTest, TransportPeerCloseAfterDisconnectIsIgnoredCleanly) {
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  TriggerUnplugAndDrain();
+  TriggerReplug();
+
+  ResetEp0Counters();
+  SimulateDciPeerCloseWithDeferredControl();
+
+  ExpectNoEp0Activity();
+  EXPECT_FALSE(HasInspectEventContaining("ep0: Aborted status stage"));
+}
+
+TEST_F(ControlDisconnectCancellationTest, ControllerStopAndDriverStopIgnoreInFlightControlCleanly) {
+  // 1. Reply arriving while controller_started_ is false (after StopController).
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  ASSERT_TRUE(dci_->StopController().is_ok());
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_INTERNAL, "while controller stopped");
+
+  ASSERT_TRUE(dci_->StartController().is_ok());
+  dut_.RunInDriverContext(
+      [](Dwc3& drv) { Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1); });
+
+  // 2. Reply arriving after StopController() + StartController() restart.
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  ASSERT_TRUE(dci_->StopController().is_ok());
+  ASSERT_TRUE(dci_->StartController().is_ok());
+  dut_.RunInDriverContext(
+      [](Dwc3& drv) { Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1); });
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_CANCELED, "after Stop/StartController");
+  VerifyLiveGetDescriptorRecovery();
+
+  // 3. Driver Stop() while Control() is still in flight on dci_intf_.
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+  ResetEp0Counters();
+  StopDriverWithInFlightControl();
+  ExpectNoEp0Activity(/*driver_stopped=*/true);
+}
+
+TEST_F(ControlDisconnectCancellationTest, Ep0StartStatusInRejectsOutstandingControl) {
+  DispatchDeferredControl(MakeSetConfigurationSetup(1));
+
+  ResetEp0Counters();
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::WaitHost);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 1, DEPEVT_XFER_NOT_READY_STAGE_STATUS);
+
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    dwc3_trb_t* trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(trb, nullptr);
+    EXPECT_EQ(TRB_TRBCTL(trb->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(trb->control & TRB_HWO, 0u);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+
+  EXPECT_EQ(ep0_in_start_xfer_count_.load(), 0u);
+  EXPECT_EQ(ep0_stall_count_.load(), 1u);
+  EXPECT_EQ(ep0_out_start_xfer_count_.load(), 1u);
+  EXPECT_TRUE(HasInspectEventContaining(
+      "ep0: Aborted status stage with Control([type=0x00 req=0x09 val=0x0001 idx=0x0000 len=0]) "
+      "still in flight (ep=1, state=WaitHost)"));
+
+  // Late Control() reply from the aborted transfer is ignored cleanly without stalling or
+  // starting a Status stage.
+  CompleteDeferredControlAndExpectNoActivity(ZX_OK, "late reply after status abort");
+  dut_.RunInDriverContext(
+      [](Dwc3& drv) { EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup); });
+
+  VerifyLiveGetDescriptorRecovery();
+}
+
+TEST_F(ControlDisconnectCancellationTest, StaleControlCompletionPreservesNewInFlightGuard) {
+  // Dispatch generation N Control(), then supersede it with a bus reset and generation N+1
+  // Control() while generation N is still queued in fake_dci_.
+  DispatchDeferredControl(MakeSetConfigurationSetup(1));
+  TriggerLiveBusReset();
+  DispatchDeferredControl(MakeSetConfigurationSetup(2));
+
+  // Complete the stale generation N reply first; it must not clear ep0_.control_in_flight for
+  // generation N+1.
+  CompleteDeferredControlAndExpectNoActivity(ZX_OK, "stale generation N reply");
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::TwoStage);
+  });
+
+  // Entering Ep0StartStatusIn while generation N+1 Control() is still outstanding must still catch
+  // the in-flight call, stall EP0, and re-arm Setup.
+  ResetEp0Counters();
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::WaitHost);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 1, DEPEVT_XFER_NOT_READY_STAGE_STATUS);
+
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+  EXPECT_EQ(ep0_in_start_xfer_count_.load(), 0u);
+  EXPECT_EQ(ep0_stall_count_.load(), 1u);
+  EXPECT_EQ(ep0_out_start_xfer_count_.load(), 1u);
+  EXPECT_TRUE(HasInspectEventContaining("ep0: Aborted status stage with Control"));
+
+  // Drain the now-stale generation N+1 reply and verify subsequent enumeration recovers cleanly.
+  CompleteDeferredControlAndExpectNoActivity(ZX_OK, "stale generation N+1 reply");
+
+  VerifyLiveGetDescriptorRecovery();
+}
+
+}  // namespace
+
 TEST_F(UnmanagedTestFixture, StartPeripheralModeRestoresCoreRegistersAfterExternalReset) {
   ver_number_ = 0x5533310a;
 

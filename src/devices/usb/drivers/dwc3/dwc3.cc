@@ -1832,6 +1832,7 @@ void Dwc3::UserEpReset(UserEndpoint& uep) {
 void Dwc3::Ep0Reset() {
   TRACE_DURATION("dwc3", "Dwc3::Ep0Reset");
   ep0_.setup_generation++;
+  ep0_.control_in_flight = false;
   Ep0CancelTransfers();
   EpReset(ep0_.out);
   EpReset(ep0_.in);

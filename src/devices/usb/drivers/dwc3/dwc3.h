@@ -413,6 +413,8 @@ class Dwc3 : public fdf::DriverBase2,
     fdescriptor::wire::UsbSetup cur_setup;
     fdescriptor::wire::UsbSpeed cur_speed{fdescriptor::wire::UsbSpeed::kUndefined};
     uint64_t setup_generation{0};
+    // True while an EP0 Control() FIDL call for the current setup_generation is awaiting a reply.
+    bool control_in_flight{false};
     // Latched 8-bit USB 2.0 test mode selector from the upper byte of wIndex (wIndex[15:8]).
     uint8_t test_mode{0};
   };
@@ -481,7 +483,8 @@ class Dwc3 : public fdf::DriverBase2,
   void Ep0Start();
   void Ep0QueueSetup();
   void Ep0StartEndpoints();
-  // Starts the EP0 IN status TRB (STATUS_2 or STATUS_3) and enters Ep0::State::Status.
+  // Starts the EP0 IN status TRB (STATUS_2 or STATUS_3) and enters Ep0::State::Status, or stalls
+  // and re-arms SETUP if Control() is still in flight.
   void Ep0StartStatusIn();
   void HandleEp0Setup(size_t length);
   void DoControlCall(fuchsia_hardware_usb_descriptor::wire::UsbSetup setup, size_t length);

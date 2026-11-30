@@ -388,15 +388,18 @@ class Dwc3TestHelper {
         .queued_trbs++;
   }
   static void HandleResetEvent(Dwc3& drv) { drv.HandleResetEvent(); }
+  static void HandleDisconnectedEvent(Dwc3& drv) { drv.HandleDisconnectedEvent(); }
   static uint8_t GetEp0TestMode(const Dwc3& drv) { return drv.ep0_.test_mode; }
   static uint64_t GetConnectFailures(const Dwc3& drv) { return drv.metrics_.connect_failures(); }
   static uint64_t GetCmdActTimeouts(const Dwc3& drv) { return drv.metrics_.cmd_act_timeouts(); }
 
   static bool IsSharedFifoEmpty(Dwc3& drv) { return drv.ep0_.shared_fifo.IsEmpty(); }
 
-  static void BindDciInterface(Dwc3& drv,
-                               fidl::ClientEnd<fuchsia_hardware_usb_dci::UsbDciInterface> client) {
-    drv.dci_intf_.Bind(std::move(client), drv.dispatcher());
+  static void BindDciInterface(
+      Dwc3& drv, fidl::ClientEnd<fuchsia_hardware_usb_dci::UsbDciInterface> client,
+      fidl::WireAsyncEventHandler<fuchsia_hardware_usb_dci::UsbDciInterface>* event_handler =
+          nullptr) {
+    drv.dci_intf_.Bind(std::move(client), drv.dispatcher(), event_handler);
   }
 
   // Simulation constructs for EP0
@@ -1238,6 +1241,14 @@ class FakeUsbDciInterface : public fidl::WireServer<fuchsia_hardware_usb_dci::Us
     control_deferred_signal_ = signal;
   }
   bool has_deferred_control() const { return !deferred_control_.empty(); }
+  void DropDeferredControl() {
+    ASSERT_FALSE(deferred_control_.empty());
+    deferred_control_.pop();
+  }
+  void ResetDeferredCompleters() {
+    deferred_control_ = {};
+    deferred_set_connected_.reset();
+  }
   void CompleteDeferredControl(zx_status_t status = ZX_OK) {
     ASSERT_FALSE(deferred_control_.empty());
     auto completer = std::move(deferred_control_.front());
