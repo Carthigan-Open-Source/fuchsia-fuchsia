@@ -56,7 +56,6 @@ host_go_test(
     embed = [":rules"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        # GN depends on the top-level go-cmp library target; Bazel depends on the cmp subpackage alias.
-        "//third_party/golibs:github.com/google/go-cmp/cmp",  # @bazel2gn:path_overwrite://third_party/golibs:github.com/google/go-cmp
+        "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],
 )

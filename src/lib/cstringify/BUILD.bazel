@@ -19,14 +19,9 @@ rustc_library(
     visibility = [
         "//src/lib/trace/rust/bench:__pkg__",
     ],
-    # Only run in Bazel: bazel2gn can't translate the `environments` of the
-    # fx_unittest_package below that packages these tests.
-    # @bazel2gn:skip
     with_unit_tests = True,
 )
 
-# Only run in Bazel: bazel2gn can't translate `environments`.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "cstringify-test",
     environments = ["//build/testing/environments:emu_env"],

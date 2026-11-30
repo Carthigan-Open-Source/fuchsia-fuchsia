@@ -25,7 +25,6 @@ library_headers("driver-integration-test-shim-headers") {
     "//src/devices/tests/driver-inspect-test:*",
     "//src/devices/tests/isolateddevmgr:*",
     "//src/lib/ddk:*",
-    "//src/recovery/factory_reset:*",
     "//src/storage/fvm:*",
   ]
   testonly = true
@@ -68,7 +67,6 @@ source_set("driver-integration-test-shim") {
     "//src/devices/tests/isolateddevmgr:*",
     "//src/firmware/paver/test:*",
     "//src/lib/ddk:*",
-    "//src/recovery/factory_reset:*",
     "//src/storage/fvm:*",
   ]
   testonly = true

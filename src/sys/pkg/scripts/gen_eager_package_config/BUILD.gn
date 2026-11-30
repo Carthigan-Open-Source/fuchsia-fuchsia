@@ -2,24 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("gen_eager_package_config_test") {
-  host_tests = [ "//src/sys/pkg/scripts/gen_eager_package_config:gen_eager_package_config_test" ]
-}
-
-bazel_test_suite("lib_test") {
-  host_tests = [ "//src/sys/pkg/scripts/gen_eager_package_config:lib_test" ]
-}
-
-group("host_tests") {
-  testonly = true
-  deps = [
-    ":gen_eager_package_config_test",
-    ":lib_test",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

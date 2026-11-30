@@ -16,7 +16,6 @@ _sources = [
     "src/writer.rs",
 ]
 
-# @bazel2gn:transformer=deps
 _deps = [
     "//sdk/rust/zx",
     "//src/lib/fuchsia-async",

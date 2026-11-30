@@ -194,8 +194,10 @@ hlcpp_visibility = [
     "//src/sys/test_manager/fidl/fuchsia.test.debug:__pkg__",
     "//src/sys/test_runners/gtest/test_data:__pkg__",
     "//src/sys/tools/activity-ctl:__pkg__",
+    # Bazel-only target (GN twin removed in https://fxrev.dev/2009101).
     "//src/testing/loadbench:__pkg__",
     "//src/testing/system-validation/web/apps:__pkg__",
+    # Bazel-only target (GN twin removed in https://fxrev.dev/2009101).
     "//src/tests/benchmarks:__pkg__",
     "//src/tests/microbenchmarks:__pkg__",
     "//src/ui/a11y/bin/a11y_manager:__subpackages__",

@@ -71,7 +71,20 @@ touch vendor/fidl-tutorials/building-fidl/BUILD.gn
 and add the following build rules:
 
 ```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/new/key_value_store/baseline/fidl/BUILD.gn" %}
+import("//build/fidl/fidl.gni")
+
+# Builds the FIDL library into a set of language specific bindings. Bindings for
+# a given language may be imported by depending on this target, followed by a
+# language-specific underscore:
+#
+#   ":examples.keyvaluestore.baseline_rust"
+#   ":examples.keyvaluestore.baseline_cpp"
+#   ...and so on
+#
+fidl("examples.keyvaluestore.baseline") {
+  sources = [ "key_value_store.test.fidl" ]
+  excluded_checks = [ "wrong-prefix-for-platform-source-library" ]
+}
 ```
 
 The `gn` template [`fidl("examples.keyvaluestore.baseline")`][fidl-template]

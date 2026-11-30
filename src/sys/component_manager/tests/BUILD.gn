@@ -19,7 +19,6 @@ group("hermetic_tests") {
     "boot:tests",
     "crash_introspect:tests",
     "diagnostics:tests",
-    "exit_code:tests",
     "realm:tests",
     "rights:tests",
     "structured_config/client_integration/cpp_driver",

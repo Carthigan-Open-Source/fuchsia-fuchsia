@@ -364,13 +364,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/sys/pkg/scripts/BUILD.bazel",
-            "targets": [
-                "all_tests"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/sys/test_runners/starnix/BUILD.bazel",
             "targets": [
                 "bin"

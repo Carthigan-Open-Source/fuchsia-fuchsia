@@ -30,14 +30,7 @@ within Markdown documents whose filenames match `docs/contribute/governance`:
 
 ## Testing
 
-Configure
-
-    fx set core.x64 --with //tools/mdlint:tests # or similar
-
-Then test
-
-    fx test mdlint_core_tests
-    fx test mdlint_rules_tests
+    fx bazel test --config=host //tools/mdlint/...
 
 ## Implementation
 
