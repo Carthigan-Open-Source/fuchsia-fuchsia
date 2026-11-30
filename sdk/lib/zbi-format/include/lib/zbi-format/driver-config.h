@@ -398,6 +398,68 @@ typedef struct {
   zbi_arm_smmu_irq_flags_t flags;
 } zbi_dcfg_arm_smmu_irq_t;
 
+// Flags describing an Arm SMMUv2 instance.
+//
+// Undefined bits must be zero; kernels reject entries with unknown bits set.
+typedef uint32_t zbi_arm_smmu_v2_flags_t;
+
+// The instance has no power when the kernel is entered; its registers
+// must not be accessed until the kernel is told that it has been powered,
+// so what the kernel would read from its ID registers is given by
+// `S1_TS`, `PAGESIZE`, `numpagendxb`, `numsidb`, and `oas` instead.
+#define ZBI_ARM_SMMU_V2_FLAGS_OFF_AT_BOOT ((zbi_arm_smmu_v2_flags_t)(1u << 0))
+
+// SMMU_IDR0.S1TS (stage 1 translation is supported).
+// Only meaningful when `OFF_AT_BOOT` is set; must be zero otherwise.
+#define ZBI_ARM_SMMU_V2_FLAGS_S1_TS ((zbi_arm_smmu_v2_flags_t)(1u << 1))
+
+// SMMU_IDR1.PAGESIZE (register pages are 64KB when set, 4KB when clear).
+// Only meaningful when `OFF_AT_BOOT` is set; must be zero otherwise.
+#define ZBI_ARM_SMMU_V2_FLAGS_PAGESIZE ((zbi_arm_smmu_v2_flags_t)(1u << 2))
+
+// Permanent "do not use" sentinel bit; a boot shim sets it when an
+// off-at-boot instance's description is incomplete or invalid so the
+// kernel refuses the instance without reading its unpowered registers.
+// Must be zero in valid items.
+#define ZBI_ARM_SMMU_V2_FLAGS_DO_NOT_USE ((zbi_arm_smmu_v2_flags_t)(1u << 3))
+
+// The instance is an Arm CoreLink MMU-500 (or compatible variant using
+// MMU-500 `SMMU_sACR` and `SMMU_CBn_ACTLR` definitions).  Applies whether
+// `OFF_AT_BOOT` is set or not.
+#define ZBI_ARM_SMMU_V2_FLAGS_MMU_500 ((zbi_arm_smmu_v2_flags_t)(1u << 4))
+
+// Boot-to-driver parameters for an Arm SMMUv2 instance.
+//
+// For an `OFF_AT_BOOT` instance `num_smr_override` and
+// `num_context_banks_override` in `DcfgArmSmmuV2Driver` are not optional:
+// they give the number of stream match register groups and of context banks
+// the kernel may use, and must not be more than the instance has.
+//
+// The kernel checks all of this against the hardware once it has power.
+// An instance which is laid out differently, or has less than was promised of
+// it, is a fatal error.
+typedef struct {
+  zbi_arm_smmu_v2_flags_t flags;
+
+  // SMMU_IDR1.NUMPAGENDXB (valid range `0..=7`).
+  // Only meaningful when `flags` has `OFF_AT_BOOT` set; must be zero
+  // otherwise.
+  uint8_t numpagendxb;
+
+  // SMMU_IDR0.NUMSIDB (the number of stream ID bits; valid range `0..=15`).
+  // Only meaningful when `flags` has `OFF_AT_BOOT` set; must be zero
+  // otherwise.
+  uint8_t numsidb;
+
+  // SMMU_IDR2.OAS (the output address size; valid range `0..=7`).
+  // Only meaningful when `flags` has `OFF_AT_BOOT` set; must be zero
+  // otherwise.
+  uint8_t oas;
+
+  // Must be zero.
+  uint8_t reserved;
+} zbi_dcfg_arm_smmu_v2_params_t;
+
 typedef struct {
   // Base physical address of the SMMU address space.  This is also the start of
   // Global Register Space 0 in the SMMU.  The effective size of these registers
@@ -446,6 +508,13 @@ typedef struct {
   // value packed into the lower 16 bits.
   uint32_t handoff_smr_cnt;
   uint32_t handoff_smrs[16];
+
+  // Boot-to-driver instance parameters (such as hardware variant identity
+  // and off-at-boot power state).
+  zbi_dcfg_arm_smmu_v2_params_t params;
+
+  // Must be zero.
+  uint8_t reserved[20];
 } zbi_dcfg_arm_smmu_v2_driver_t;
 
 #define ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS ((uint32_t)(32u))

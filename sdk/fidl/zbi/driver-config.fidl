@@ -376,6 +376,68 @@ type DcfgArmSmmuIrq = struct {
     flags ArmSmmuIrqFlags;
 };
 
+/// Flags describing an Arm SMMUv2 instance.
+///
+/// Undefined bits must be zero; kernels reject entries with unknown bits set.
+type ArmSmmuV2Flags = bits : uint32 {
+    /// The instance has no power when the kernel is entered; its registers
+    /// must not be accessed until the kernel is told that it has been powered,
+    /// so what the kernel would read from its ID registers is given by
+    /// `S1_TS`, `PAGESIZE`, `numpagendxb`, `numsidb`, and `oas` instead.
+    OFF_AT_BOOT = 0x1;
+
+    /// SMMU_IDR0.S1TS (stage 1 translation is supported).
+    /// Only meaningful when `OFF_AT_BOOT` is set; must be zero otherwise.
+    S1_TS = 0x2;
+
+    /// SMMU_IDR1.PAGESIZE (register pages are 64KB when set, 4KB when clear).
+    /// Only meaningful when `OFF_AT_BOOT` is set; must be zero otherwise.
+    PAGESIZE = 0x4;
+
+    /// Permanent "do not use" sentinel bit; a boot shim sets it when an
+    /// off-at-boot instance's description is incomplete or invalid so the
+    /// kernel refuses the instance without reading its unpowered registers.
+    /// Must be zero in valid items.
+    DO_NOT_USE = 0x8;
+
+    /// The instance is an Arm CoreLink MMU-500 (or compatible variant using
+    /// MMU-500 `SMMU_sACR` and `SMMU_CBn_ACTLR` definitions).  Applies whether
+    /// `OFF_AT_BOOT` is set or not.
+    MMU_500 = 0x10;
+};
+
+/// Boot-to-driver parameters for an Arm SMMUv2 instance.
+///
+/// For an `OFF_AT_BOOT` instance `num_smr_override` and
+/// `num_context_banks_override` in `DcfgArmSmmuV2Driver` are not optional:
+/// they give the number of stream match register groups and of context banks
+/// the kernel may use, and must not be more than the instance has.
+///
+/// The kernel checks all of this against the hardware once it has power.
+/// An instance which is laid out differently, or has less than was promised of
+/// it, is a fatal error.
+type DcfgArmSmmuV2Params = struct {
+    flags ArmSmmuV2Flags;
+
+    /// SMMU_IDR1.NUMPAGENDXB (valid range `0..=7`).
+    /// Only meaningful when `flags` has `OFF_AT_BOOT` set; must be zero
+    /// otherwise.
+    numpagendxb uint8;
+
+    /// SMMU_IDR0.NUMSIDB (the number of stream ID bits; valid range `0..=15`).
+    /// Only meaningful when `flags` has `OFF_AT_BOOT` set; must be zero
+    /// otherwise.
+    numsidb uint8;
+
+    /// SMMU_IDR2.OAS (the output address size; valid range `0..=7`).
+    /// Only meaningful when `flags` has `OFF_AT_BOOT` set; must be zero
+    /// otherwise.
+    oas uint8;
+
+    /// Must be zero.
+    reserved uint8;
+};
+
 type DcfgArmSmmuV2Driver = struct {
     /// Base physical address of the SMMU address space.  This is also the start of
     /// Global Register Space 0 in the SMMU.  The effective size of these registers
@@ -425,6 +487,13 @@ type DcfgArmSmmuV2Driver = struct {
     /// value packed into the lower 16 bits.
     handoff_smr_cnt uint32;
     handoff_smrs array<uint32, KERNEL_DRIVER_SMMU_MAX_HANDOFF_SMRS>;
+
+    /// Boot-to-driver instance parameters (such as hardware variant identity
+    /// and off-at-boot power state).
+    params DcfgArmSmmuV2Params;
+
+    /// Must be zero.
+    reserved array<uint8, 20>;
 };
 
 const KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS uint32 = 32;
