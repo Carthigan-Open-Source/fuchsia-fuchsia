@@ -10,7 +10,7 @@
 #include <lib/driver/devicetree/visitors/registration.h>
 #include <zircon/errors.h>
 
-#include <bind/fuchsia/block/gpt/cpp/bind.h>
+#include <bind/fuchsia/cpp/bind.h>
 
 namespace gpt_dt {
 
@@ -27,11 +27,11 @@ zx::result<> GptVisitor::Visit(fdf_devicetree::Node& node,
     node.AddNodeSpec({{
         .bind_rules =
             {
-                fdf::MakeAcceptBindRule(bind_fuchsia_block_gpt::PARTITION_NAME, partition_name),
+                fdf::MakeAcceptBindRule(bind_fuchsia::NAME, partition_name),
             },
         .properties =
             {
-                fdf::MakeProperty2(bind_fuchsia_block_gpt::PARTITION_NAME, partition_name),
+                fdf::MakeProperty2(bind_fuchsia::NAME, partition_name),
             },
     }});
     fdf::info("Adding partition {} node under {}", partition_name, node.name());

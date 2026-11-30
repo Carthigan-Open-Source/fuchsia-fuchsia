@@ -12,7 +12,7 @@
 
 #include <optional>
 
-#include <bind/fuchsia/block/gpt/cpp/bind.h>
+#include <bind/fuchsia/cpp/bind.h>
 #include <gtest/gtest.h>
 
 namespace gpt_dt {
@@ -41,24 +41,24 @@ TEST(GptVisitorTest, TestGptProperty) {
 
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
-          fdf::MakeAcceptBindRule(bind_fuchsia_block_gpt::PARTITION_NAME, "partition1"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "partition1"),
       }},
       (*mgr_request.parents2())[0].bind_rules(), false));
 
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{
-          fdf::MakeProperty2(bind_fuchsia_block_gpt::PARTITION_NAME, "partition1"),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "partition1"),
       }},
       (*mgr_request.parents2())[0].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
       {{
-          fdf::MakeAcceptBindRule(bind_fuchsia_block_gpt::PARTITION_NAME, "partition2"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "partition2"),
       }},
       (*mgr_request.parents2())[1].bind_rules(), false));
 
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{
-          fdf::MakeProperty2(bind_fuchsia_block_gpt::PARTITION_NAME, "partition2"),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "partition2"),
       }},
       (*mgr_request.parents2())[1].properties(), false));
 }

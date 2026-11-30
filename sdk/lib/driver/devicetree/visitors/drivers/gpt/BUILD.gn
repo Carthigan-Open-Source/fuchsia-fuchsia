@@ -24,10 +24,10 @@ devicetree_visitor("gpt-visitor") {
     "//sdk/lib/driver/devicetree/visitors:common-types",
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia",
   ]
   public_deps = [ "//sdk/lib/driver/devicetree/visitors:driver-visitor" ]
-  non_sdk_deps =
-      [ "//src/devices/bind/fuchsia.block.gpt:fuchsia.block.gpt_cpp" ]
+  non_sdk_deps = [ "//src/devices/bind/fuchsia:fuchsia_cpp" ]
 }
 
 test("gpt-visitor-test-bin") {
@@ -38,7 +38,6 @@ test("gpt-visitor-test-bin") {
     "//sdk/lib/driver/devicetree/visitors:registry",
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.block.gpt:fuchsia.block.gpt_cpp",
     "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
