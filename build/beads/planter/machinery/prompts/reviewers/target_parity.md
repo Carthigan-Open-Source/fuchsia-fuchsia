@@ -237,9 +237,10 @@ emit findings to re-litigate rules owned by passing checks:
    - Do **NOT** flag `dep_alignment` when a C/C++ target adds a split FIDL C++ sub-target
      dependency (`<fidl>_cpp_testing` for `test_base.h` / `wire_test_base.h`,
      `<fidl>_cpp_hlcpp_conversion` for `hlcpp_conversion.h`, or `<fidl>_cpp_driver_headers`)
-     alongside `<fidl>_cpp` (in GN, `<fidl>_cpp` exposed those headers from a shared codegen
-     include directory, whereas Bazel `fidl_library` separates them into dedicated sub-targets
-     that `bazel2gn` syncs back below `## BAZEL2GN SENTINEL`).
+     alongside or in place of `<fidl>_cpp` (in GN, `<fidl>_cpp` exposed those headers from a
+     shared codegen include directory, whereas Bazel `fidl_library` separates them into dedicated
+     sub-targets that publicly re-export `<fidl>_cpp` in both Bazel and GN and sync back below
+     `## BAZEL2GN SENTINEL`).
 2. **Public vs. Private Dependency Edges**:
    - In C/C++, `bazel2gn` maps `deps` to GN `public_deps` and `implementation_deps` to GN `deps`.
      Any dependency whose headers are `#include`d by public `hdrs` must be in `deps`.

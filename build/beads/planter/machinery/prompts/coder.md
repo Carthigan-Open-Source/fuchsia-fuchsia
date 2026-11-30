@@ -58,7 +58,10 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
      such as `//sdk/lib/...` or `//sdk/fidl/...` are still needed when they depend on the target).
    - Omit `":__pkg__"` (implicit; bazel2gn adds GN `":*"` itself, so never add it via
      `raw_attribute`), never use `"//visibility:public"` outside `//build/bazel_sdk/...`,
-     and expose vendor callers via `"//vendor/google:__subpackages__"`. Do NOT default to `visibility = ["//:__subpackages__"]` just because GN omitted `visibility`. When a target has a few callers (e.g. <= 5 or within 1-2 subsystems), list the exact consumer packages (e.g. `//caller:__pkg__`) instead of `//:__subpackages__`.
+     and expose vendor callers via `"//vendor/google:__subpackages__"`. Do NOT default to `["//:__subpackages__"]` just because GN omitted `visibility`; use it only
+     when `find_rdeps`/`visibility_audit` recommends it (unrestricted `idk_*`, `//sdk/lib/...`,
+     `//zircon/system/ulib/...`, or tree-wide libraries), confirming
+     `review_diff/visibility_wildcard` in `disputed_findings`.
    - A target that re-exports another (e.g. `fx_cc_library("<dir>")` with `deps = [":headers"]`)
      needs the re-exported target's `visibility` (never broader), even with no external rdeps;
      omitting it makes the GN copy public and bypasses the narrower list.
@@ -492,7 +495,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    `premature_pre_upload_git_commit`, `outside_changes`, `task_prompt`, dropped tests, or
    `build_failure_*` unless rebased on `origin/main`, re-run, and verified to reproduce. Else
    list **all** `(source, category, file)`: check contradictions,
-   `test_suite_layout/expanded_empty_test_suite`, missing-aggregation-`test_suite()`, or blocking
+   `test_suite_layout/expanded_empty_test_suite`, missing-aggregation-`test_suite()`, intentional
+   `review_diff/visibility_wildcard` confirmations (when `visibility_audit` passed), or blocking
    `review_diff` false positives (keep `expanded_empty_test_suite`; drop stale ones), with
    human-facing `reason` (no `$PLANTER_PROJECT_DIR`/vendor subpath: say "downstream vendor
    targets" + builders/shac rule).

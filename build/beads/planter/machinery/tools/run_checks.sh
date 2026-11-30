@@ -746,6 +746,83 @@ def _format_clean_pass_summary(
     )
 
 
+# Format CoderReport.disputed_findings guidance when only disputable items remain.
+def _format_disputable_guidance_note(
+    dispute_parts,
+    missing_agg_findings,
+    diff_warnings,
+    is_partial_run,
+    visibility_audit_ran=False,
+):
+    has_vis_wildcard = visibility_audit_ran and any(
+        cat == "visibility_wildcard" for cat, _ in diff_warnings
+    )
+    if is_partial_run:
+        vis_hint = ""
+        if has_vis_wildcard:
+            vis_hint = (
+                " `visibility_audit` accepted `[\"//:__subpackages__\"]` (do not narrow "
+                "visibility when `find_rdeps` / `visibility_audit` requires it; confirm "
+                "`review_diff/visibility_wildcard` in `CoderReport.disputed_findings` "
+                "after a full `run_checks.sh` run)."
+            )
+        return (
+            "NOTE: partial check preview only (`--skip-build` / `--only`): only "
+            + " and ".join(dispute_parts)
+            + " remain in the checks run so far, but build verification and "
+            "commit-message checks were skipped."
+            + vis_hint
+            + " Do NOT submit `CoderReport` or populate `disputed_findings` after a "
+            "`--skip-build` or `--only` run: finish targeted build/test verification, "
+            "amend `HEAD` with `Test:` and `Bazel-Migration-Target:` footers when "
+            "`HEAD` carries `TAG: planter` (otherwise keep Git edits uncommitted), "
+            "and run full `run_checks.sh` (with no flags) before reporting any "
+            "remaining `disputed_findings`."
+        )
+
+    extra_notes = []
+    if missing_agg_findings:
+        extra_notes.append(
+            "Ensure the package `test_suite()` is defined with explicit "
+            "`tests = [...]` (omitting `visibility` until the aggregation package "
+            "is known when unexported; never add a per-package `bazel_test_suite` "
+            "or guess an aggregation directory). In `summary`, for "
+            "`expanded_empty_test_suite`, request that a human reviewer ensure "
+            "that all relevant tests in the package have been included and state "
+            "that agents must not resolve that comment; for "
+            "`unexported_bazel_test`, ask the reviewer which aggregation "
+            "`test_suite()` -- or where a new one, with a matching "
+            "`bazel_test_suite` in `BUILD.gn`, should be added if none exists -- "
+            "the package's `test_suite()`(s) should be added to, suggesting asking "
+            "a member of //build/bazel/BAZEL_OWNERS if they do not know."
+        )
+    if has_vis_wildcard:
+        extra_notes.append(
+            "For `review_diff/visibility_wildcard`, `visibility_audit` passed: "
+            "when `[\"//:__subpackages__\"]` is required or intended (unrestricted "
+            "`idk_*`, `//sdk/lib/...`, or `//zircon/system/ulib/...` public "
+            "libraries, or codebase-wide / multi-area shared test-support "
+            "libraries), keep `visibility = [\"//:__subpackages__\"]` and confirm "
+            "it in `CoderReport.disputed_findings` (`source: \"review_diff\"`, "
+            "`category: \"visibility_wildcard\"`, `file: \"<dir>/BUILD.bazel\"`) "
+            "with a factual human-facing `reason` explaining why repository-wide "
+            "visibility is intended."
+        )
+    detail = (" " + " ".join(extra_notes)) if extra_notes else ""
+    return (
+        "NOTE: all fixable deterministic check scripts passed; only "
+        + " and ".join(dispute_parts)
+        + " remain."
+        + detail
+        + " List each remaining item in `CoderReport.disputed_findings` and drop "
+        "stale `disputed_findings` entries for checks that now pass (never drop "
+        "`test_suite_layout/expanded_empty_test_suite` while the `test_suite()` "
+        "expansion remains in the change). Each `reason` in `disputed_findings` "
+        "is posted directly to the human reviewer as a Gerrit review thread, so "
+        "write a short, factual message addressed to a human."
+    )
+
+
 has_workspace_write_error = any(
     f["category"] == "workspace_write_error" for f in blocking_findings
 )
@@ -801,56 +878,33 @@ if blocking_findings:
                 for cat, p in diff_warnings
             )
             dispute_parts.append(f"`review_diff` WARNING(s) ({warn_str})")
+        visibility_audit_ran = any(
+            spec.get("name") == "visibility_audit" for spec, _, _ in rows
+        )
         # Never instruct the coder to emit disputed_findings during partial preview runs.
-        if builds_skipped or only:
-            print(
-                "NOTE: partial check preview only (`--skip-build` / `--only`): only "
-                + " and ".join(dispute_parts)
-                + " remain in the checks run so far, but build verification and "
-                "commit-message checks were skipped. Do NOT submit `CoderReport` or "
-                "populate `disputed_findings` after a `--skip-build` or `--only` run: "
-                "finish targeted build/test verification, amend `HEAD` with `Test:` "
-                "and `Bazel-Migration-Target:` footers when `HEAD` carries `TAG: planter` "
-                "(otherwise keep Git edits uncommitted), and run full `run_checks.sh` "
-                "(with no flags) before reporting any remaining `disputed_findings`."
+        print(
+            _format_disputable_guidance_note(
+                dispute_parts,
+                missing_agg_findings,
+                diff_warnings,
+                bool(builds_skipped or only),
+                visibility_audit_ran=visibility_audit_ran,
             )
-        else:
-            print(
-                "NOTE: all fixable deterministic check scripts passed; only "
-                + " and ".join(dispute_parts)
-                + " remain. Ensure the package `test_suite()` is defined with explicit "
-                "`tests = [...]` (omitting `visibility` until the aggregation package is "
-                "known when unexported; never add a per-package `bazel_test_suite` or "
-                "guess an aggregation directory) and list each remaining item in "
-                "`CoderReport.disputed_findings` (plus `summary`: for "
-                "`expanded_empty_test_suite`, request that a human reviewer ensure that "
-                "all relevant tests in the package have been included and state that "
-                "agents must not resolve that comment; for `unexported_bazel_test`, ask "
-                "the reviewer which aggregation `test_suite()` -- or where a new one, "
-                "with a matching `bazel_test_suite` in `BUILD.gn`, should be added if "
-                "none exists -- the package's `test_suite()`(s) should be added to, "
-                "suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do not know). Drop stale "
-                "`disputed_findings` entries for checks that now pass (never drop "
-                "`test_suite_layout/expanded_empty_test_suite` while the `test_suite()` "
-                "expansion remains in the change). Each `reason` in "
-                "`disputed_findings` is posted directly to the human reviewer as a "
-                "Gerrit review thread, so write a short, factual message addressed to "
-                "a human."
+        )
+        if not (builds_skipped or only) and resolved_changed_files and (
+            change_base == "HEAD~1"
+            or (
+                bool(workdir)
+                and os.path.isdir(workdir)
+                and not pcl.has_uncommitted_worktree_edits(workdir)
             )
-            if resolved_changed_files and (
-                change_base == "HEAD~1"
-                or (
-                    bool(workdir)
-                    and os.path.isdir(workdir)
-                    and not pcl.has_uncommitted_worktree_edits(workdir)
+        ):
+            print(
+                "NOTE: "
+                + _format_committed_head_modified_files_note(
+                    resolved_changed_files
                 )
-            ):
-                print(
-                    "NOTE: "
-                    + _format_committed_head_modified_files_note(
-                        resolved_changed_files
-                    )
-                )
+            )
 else:
     print(
         _format_clean_pass_summary(

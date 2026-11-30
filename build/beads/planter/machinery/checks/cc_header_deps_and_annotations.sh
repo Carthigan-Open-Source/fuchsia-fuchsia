@@ -60,9 +60,10 @@ set -euo pipefail
 #    cc_binary_raw_output_name_annotation / rustc_test_raw_output_name_annotation.)
 #
 # 10. non_testonly_fidl_cpp_testing_dep: a non-testonly C/C++ target in
-#     BUILD.bazel that depends on a `<fidl>_cpp_testing` target (or includes
-#     `<fidl/.../cpp/*test_base.h>`), since `fidl_cc_library.bzl` marks all
-#     `<fidl>_cpp_testing` targets unconditionally `testonly = True`.
+#     BUILD.bazel that depends on a testonly `<fidl>_cpp_testing` target (or
+#     includes `<fidl/.../cpp/*test_base.h>` from a non-Partner or testonly FIDL
+#     library), since `fidl_cc_library.bzl` marks `<fidl>_cpp_testing` targets
+#     `testonly = True` unless the FIDL library is non-testonly `category = "partner"`.
 #
 # 11. redundant_gn_comment_block: newly added comment blocks in the hand-written
 #     prefix of BUILD.gn that repeat substantive explanation already covered by
@@ -333,13 +334,15 @@ def include_matches_label(includes, label):
     last = pkg.rsplit("/", 1)[-1]
     name = name or last
     # FIDL bindings: HLCPP <fuchsia/io/cpp/fidl.h>, new C++ <fidl/fuchsia.io/cpp/...>.
-    fm = re.match(r"(.+)_(hlcpp|cpp)$", name)
+    fm = re.match(
+        r"(.+)_(hlcpp|cpp(?:_testing|_hlcpp_conversion|_driver_headers)?)$", name
+    )
     if fm and (pkg.startswith("sdk/fidl/") or last == fm.group(1)):
         lib, flavor = fm.group(1), fm.group(2)
         for inc in includes:
             if flavor == "hlcpp" and inc.startswith(lib.replace(".", "/") + "/cpp/"):
                 return inc, "ERROR"
-            if flavor == "cpp" and inc.startswith(f"fidl/{lib}/cpp/"):
+            if flavor.startswith("cpp") and inc.startswith(f"fidl/{lib}/cpp/"):
                 return inc, "ERROR"
         return None
     # Common Fuchsia layouts: //<...>/<x> exports <x/...> or <lib/<x>/...>.
@@ -405,8 +408,121 @@ FIDL_TEST_BASE_INC_RE = re.compile(
 )
 
 
+_FIDL_PKG_TESTING_CACHE = {}
+
+
+# Parse a workspace or package-local Bazel label into (pkg_dir, target_name).
+def _parse_local_pkg_target(cur_pkg, label):
+    raw = label.lstrip("@")
+    if raw.startswith("//"):
+        pkg, _, tname = raw[2:].partition(":")
+        pkg = pkg.strip("/")
+        return pkg, (tname or os.path.basename(pkg))
+    if raw.startswith(":"):
+        return cur_pkg, raw[1:]
+    return None, None
+
+
+# Inspect <pkg>/BUILD.bazel (or fallback BUILD.gn) to map FIDL target/library names
+# to whether their <name>_cpp_testing sub-target is non-testonly (Partner IDK FIDL).
+def _fidl_pkg_partner_info(pkg):
+    if pkg in _FIDL_PKG_TESTING_CACHE:
+        return _FIDL_PKG_TESTING_CACHE[pkg]
+    by_target = {}
+    by_lib = {}
+    bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
+    if os.path.isfile(bz_path):
+        try:
+            with open(bz_path, encoding="utf-8", errors="replace") as bf:
+                ftext = bf.read()
+        except OSError:
+            ftext = ""
+        pkg_testonly = bool(re.search(r"\bdefault_testonly\s*=\s*True\b", ftext))
+        for fm in re.finditer(r"^\s*fidl_library\(\s*$", ftext, re.M):
+            fblk = block_at(ftext, fm.start())
+            nm = re.search(r'^\s+name\s*=\s*"([^"]+)"', fblk, re.M)
+            if not nm:
+                continue
+            fname = nm.group(1)
+            lm = re.search(r'^\s+library_name\s*=\s*"([^"]+)"', fblk, re.M)
+            flib = lm.group(1) if lm else fname
+            cm = re.search(r'^\s+category\s*=\s*"([^"]*)"', fblk, re.M)
+            cat = cm.group(1) if cm else ""
+            if re.search(r"^\s+testonly\s*=\s*True\b", fblk, re.M):
+                is_testonly = True
+            elif re.search(r"^\s+testonly\s*=\s*False\b", fblk, re.M):
+                is_testonly = False
+            else:
+                is_testonly = pkg_testonly
+            allowed = (cat == "partner") and not is_testonly
+            by_target[fname] = allowed
+            by_lib[flib] = allowed
+    if not by_target:
+        gn_path = os.path.join(workdir, pkg, "BUILD.gn")
+        if os.path.isfile(gn_path):
+            try:
+                with open(gn_path, encoding="utf-8", errors="replace") as gf:
+                    gtext = gf.read()
+            except OSError:
+                gtext = ""
+            for gm in re.finditer(r'^\s*fidl\(\s*"([^"]+)"\s*\)\s*\{', gtext, re.M):
+                depth = 0
+                end_idx = len(gtext)
+                for idx in range(gm.end() - 1, len(gtext)):
+                    ch = gtext[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            end_idx = idx + 1
+                            break
+                gblk = gtext[gm.end() - 1 : end_idx]
+                gname = gm.group(1)
+                lm = re.search(r'^\s+name\s*=\s*"([^"]+)"', gblk, re.M)
+                glib = lm.group(1) if lm else gname
+                cm = re.search(r'^\s+sdk_category\s*=\s*"([^"]*)"', gblk, re.M)
+                cat = cm.group(1) if cm else ""
+                is_testonly = bool(re.search(r"^\s+testonly\s*=\s*true\b", gblk, re.M))
+                allowed = (cat == "partner") and not is_testonly
+                by_target[gname] = allowed
+                by_lib[glib] = allowed
+    info = (by_target, by_lib)
+    _FIDL_PKG_TESTING_CACHE[pkg] = info
+    return info
+
+
+def _is_non_testonly_partner_fidl_dep(cur_pkg, label):
+    dep_pkg, dep_target = _parse_local_pkg_target(cur_pkg, label)
+    if not dep_pkg or not dep_target or not dep_target.endswith("_cpp_testing"):
+        return False
+    fidl_tname = dep_target[: -len("_cpp_testing")]
+    by_target, _ = _fidl_pkg_partner_info(dep_pkg)
+    return bool(by_target.get(fidl_tname, False))
+
+
+def _is_non_testonly_partner_fidl_inc(cur_pkg, all_deps, inc):
+    parts = inc.split("/", 2)
+    if len(parts) < 2 or parts[0] != "fidl":
+        return False
+    fidl_lib = parts[1]
+    cand_pkgs = []
+    for lab in all_deps:
+        dep_pkg, _ = _parse_local_pkg_target(cur_pkg, lab)
+        if dep_pkg and dep_pkg not in cand_pkgs:
+            cand_pkgs.append(dep_pkg)
+    for fallback_pkg in (cur_pkg, f"sdk/fidl/{fidl_lib}"):
+        if fallback_pkg and fallback_pkg not in cand_pkgs:
+            cand_pkgs.append(fallback_pkg)
+    for cand_pkg in cand_pkgs:
+        _, by_lib = _fidl_pkg_partner_info(cand_pkg)
+        if fidl_lib in by_lib:
+            return bool(by_lib[fidl_lib])
+    return False
+
+
 # Check non-testonly C/C++ targets depending on testonly <fidl>_cpp_testing targets
-# or including <fidl/.../cpp/*test_base.h> headers.
+# or including <fidl/.../cpp/*test_base.h> headers from non-Partner/testonly FIDL libraries.
 def check_non_testonly_fidl_cpp_testing_deps(d, rel, text):
     if re.search(r"\bdefault_testonly\s*=\s*True\b", text):
         return
@@ -419,7 +535,12 @@ def check_non_testonly_fidl_cpp_testing_deps(d, rel, text):
         tname = name_m.group(1) if name_m else "?"
         rule_line = text[: m.start()].count("\n") + 1
         all_deps = list_attr(block, "deps") + list_attr(block, "implementation_deps")
-        testing_deps = [lab for lab in all_deps if lab.endswith("_cpp_testing")]
+        testing_deps = [
+            lab
+            for lab in all_deps
+            if lab.endswith("_cpp_testing")
+            and not _is_non_testonly_partner_fidl_dep(d, lab)
+        ]
         test_base_incs = []
         for src_or_hdr in list_attr(block, "srcs") + list_attr(block, "hdrs"):
             if src_or_hdr.startswith((":", "//", "@")):
@@ -429,7 +550,8 @@ def check_non_testonly_fidl_cpp_testing_deps(d, rel, text):
                 continue
             with open(fpath, encoding="utf-8", errors="replace") as sf:
                 for inc in FIDL_TEST_BASE_INC_RE.findall(sf.read()):
-                    test_base_incs.append((src_or_hdr, inc))
+                    if not _is_non_testonly_partner_fidl_inc(d, all_deps, inc):
+                        test_base_incs.append((src_or_hdr, inc))
         if not testing_deps and not test_base_incs:
             continue
         rep_line = rule_line
@@ -458,18 +580,15 @@ def check_non_testonly_fidl_cpp_testing_deps(d, rel, text):
             if src_files
             else "from the C/C++ source/header file"
         )
-        _emit(
-            findings,
-            "non_testonly_fidl_cpp_testing_dep",
-            "ERROR",
-            rel,
-            rep_line,
+        msg = (
             f'{m.group(1)}(name = "{tname}") is not `testonly = True`, but '
             f"{dep_desc}{inc_desc}. In Bazel (`//build/bazel/rules/fidl:"
             "fidl_cc_library.bzl`), `<fidl>_cpp_testing` targets (which expose "
-            "`test_base.h` and `wire_test_base.h`) are unconditionally "
-            "`testonly = True`, so non-testonly targets fail Bazel analysis "
-            "when depending on them.",
+            "`test_base.h` and `wire_test_base.h`) are `testonly = True` unless "
+            'the FIDL library is non-testonly `category = "partner"`, so '
+            "non-testonly targets fail Bazel analysis when depending on them."
+        )
+        rem = (
             f"If `{tname}` must remain non-testonly (e.g. it was not `testonly` "
             "in `BUILD.gn` or is packaged into a non-testonly "
             "`assembly_input_bundle` in `//bundles/assembly/BUILD.bazel`) and "
@@ -483,7 +602,16 @@ def check_non_testonly_fidl_cpp_testing_deps(d, rel, text):
             "`fidl::testing::*TestBase` and all its transitive dependents are "
             "`testonly`, set `testonly = True` on the target (and its package "
             "wrappers) and remove `# @bazel2gn:skip` from the `*_cpp_testing` "
-            "dependency.",
+            "dependency."
+        )
+        _emit(
+            findings,
+            "non_testonly_fidl_cpp_testing_dep",
+            "ERROR",
+            rel,
+            rep_line,
+            msg,
+            rem,
         )
 
 
