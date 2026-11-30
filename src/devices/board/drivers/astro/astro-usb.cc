@@ -209,22 +209,12 @@ zx_status_t AddDwc2Composite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
 
   const std::vector<fuchsia_driver_framework::BindRule2> kDwc2PhyRules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                              bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                              bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                              bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_USB_DWC2),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "dwc2-phy"),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> kDwc2PhyProperties = std::vector{
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                         bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                         bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                         bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_USB_DWC2),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "dwc2-phy"),
   };
 
   const std::vector<fuchsia_driver_framework::ParentSpec2> kDwc2Parents{

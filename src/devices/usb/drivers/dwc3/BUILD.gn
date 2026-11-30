@@ -24,8 +24,6 @@ driver_bind_rules("dwc3_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.clock",
-    "//src/devices/bind/fuchsia.designware.platform",
-    "//src/devices/bind/fuchsia.platform",
     "//src/devices/bind/fuchsia.reset",
   ]
 }
@@ -53,7 +51,6 @@ source_set("common") {
   deps = [
     "//sdk/lib/memory_barriers",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.designware.platform:fuchsia.designware.platform_cpp",
   ]
   public_deps = [
     ":dwc3-config",

@@ -36,13 +36,17 @@
             {
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.usb.phy.Service\"",
-                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                    "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.platform.BIND_PLATFORM_DEV_DID.XHCI",
-                    "fuchsia.BIND_COMPOSITE": "1"
+                    "fuchsia.NAME": "\"wrong-phy\""
                 },
-                "expected": "match",
-                "name": "MatchDid"
+                "expected": "abort",
+                "name": "AbortWrongName"
+            },
+            {
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.usb.phy.Service\""
+                },
+                "expected": "abort",
+                "name": "AbortNoName"
             }
         ]
     },

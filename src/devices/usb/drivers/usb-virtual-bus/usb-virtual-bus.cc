@@ -13,7 +13,6 @@
 #include <string.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/platform/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb.h>
@@ -59,10 +58,6 @@ zx::result<std::unique_ptr<UsbVirtualHost>> UsbVirtualBus::CreateHost() {
   std::vector offers = child->compat_server().CreateOffers2();
   offers.push_back(fdf::MakeOffer2<UsbVirtualHost::Service>());
   auto properties = UsbVirtualHost::GetProperties();
-  properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                                          bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST));
-  properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                                          bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_USB));
 
   {
     zx::result result = AddChild(UsbVirtualHost::kName.c_str(), properties, offers);
@@ -94,10 +89,6 @@ zx::result<std::unique_ptr<UsbVirtualDevice>> UsbVirtualBus::CreateDevice() {
   std::vector<fdfw::Offer> offers;
   offers.push_back(fdf::MakeOffer2<UsbVirtualDevice::Service>());
   auto properties = UsbVirtualDevice::GetProperties();
-  properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                                          bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST));
-  properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                                          bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_USB));
 
   {
     zx::result result = AddChild(UsbVirtualDevice::kName.c_str(), properties, offers);

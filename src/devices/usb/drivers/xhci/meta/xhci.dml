@@ -46,12 +46,7 @@
             availability: "optional",
             bind: {
                 service: "fuchsia.hardware.usb.phy.Service",
-                one_of: [
-                    {
-                        rules: { "fuchsia.NAME": "xhci" },
-                    },
-                    { did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.XHCI" },
-                ],
+                rules: { "fuchsia.NAME": "xhci" },
             },
         },
         {

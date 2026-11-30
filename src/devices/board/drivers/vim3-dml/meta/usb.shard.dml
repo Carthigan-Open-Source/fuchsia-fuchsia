@@ -172,7 +172,6 @@
             service: "fuchsia.hardware.usb.phy.Service",
             from: "#usb-phy-ffe09000",
             to: "#usb-ff400000",
-            constraints: { did: 5 },
         },
         {
             name: "pdev",
@@ -206,7 +205,6 @@
             service: "fuchsia.hardware.usb.phy.Service",
             from: "#usb-phy-ffe09000",
             to: "#usb-ff500000",
-            constraints: { did: 31 },
         },
         {
             name: "clock-init",

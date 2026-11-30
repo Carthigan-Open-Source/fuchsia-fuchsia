@@ -8,23 +8,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             one_of: [
-                {
-                    service: "fuchsia.hardware.usb.dci.UsbDciService",
-                    one_of: [
-                        {
-                            vid: "fuchsia.designware.platform.BIND_PLATFORM_DEV_VID.DESIGNWARE",
-                            did: [
-                                "fuchsia.designware.platform.BIND_PLATFORM_DEV_DID.DWC2",
-                                "fuchsia.designware.platform.BIND_PLATFORM_DEV_DID.DWC3",
-                            ],
-                        },
-                        {
-                            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-                            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.USB",
-                            did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.VIRTUAL_DEVICE",
-                        },
-                    ],
-                },
+                { service: "fuchsia.hardware.usb.dci.UsbDciService" },
                 { protocol: "fuchsia.usb.BIND_PROTOCOL.DCI" },
             ],
         },

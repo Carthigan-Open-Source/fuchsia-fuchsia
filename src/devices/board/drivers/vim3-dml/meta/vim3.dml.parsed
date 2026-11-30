@@ -1488,10 +1488,8 @@ platform_bus_nodes {
       id = "fuchsia.hardware.usb.phy.Metadata"
       data {
         provider = 0
-        phys[].did = 5
         phys[].id = 3029628427
         phys[].name = "dwc2-phy"
-        phys[].did = 31
         phys[].id = 1159642622
         phys[].name = "xhci"
       }
@@ -2918,13 +2916,11 @@ composite_node_specs {
     parent {
       bind_rules {
         Accept(fuchsia.Service, ["fuchsia.hardware.usb.phy.Service"])
-        Accept(fuchsia.BIND_PLATFORM_DEV_DID, [5])
         Accept(fuchsia.ID, [3029628427])
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.usb.phy.Service" }
         property { fuchsia.hardware.usb.phy.Service = "fuchsia.hardware.usb.phy.Service.ZirconTransport" }
-        property { fuchsia.BIND_PLATFORM_DEV_DID = 5 }
         property { fuchsia.NAME = "dwc2-phy" }
       }
     }
@@ -2952,13 +2948,11 @@ composite_node_specs {
     parent {
       bind_rules {
         Accept(fuchsia.Service, ["fuchsia.hardware.usb.phy.Service"])
-        Accept(fuchsia.BIND_PLATFORM_DEV_DID, [31])
         Accept(fuchsia.ID, [1159642622])
       }
       properties {
         property { fuchsia.Service = "fuchsia.hardware.usb.phy.Service" }
         property { fuchsia.hardware.usb.phy.Service = "fuchsia.hardware.usb.phy.Service.ZirconTransport" }
-        property { fuchsia.BIND_PLATFORM_DEV_DID = 31 }
         property { fuchsia.NAME = "xhci" }
       }
     }

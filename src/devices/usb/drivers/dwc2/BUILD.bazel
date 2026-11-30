@@ -30,7 +30,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":dwc2-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.platform",
     ],
 )
 
@@ -54,7 +53,6 @@ cc_library(
         "//src/devices/usb/lib/fuchsia.hardware.usb.dwc2:fuchsia.hardware.usb.dwc2_cpp",
         "//src/devices/usb/lib/usb:descriptors",
         "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server",
-        "@fuchsia_sdk//bind/fuchsia.designware.platform:fuchsia.designware.platform_cc",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
         "@fuchsia_sdk//fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
         "@fuchsia_sdk//fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
