@@ -135,8 +135,8 @@ batch with:
 - **Client ID (`client_id`):** Persistent anonymized `METRICS_UUID`.
 - **Cross-Tool ID (`other_uuid`):** Correlation UUID for `ffx`, `zxdb`, and
   VS Code tools.
-- **User Properties:** `internal` (Googler vs external), `is_cog` (Cloud Cog vs
-  local workstation), `os`, `arch`, and `nproc`.
+- **User Properties:** `internal` (Googler vs external), `is_abfs` (ABFS
+  workspace vs local checkout), `os`, `arch`, and `nproc`.
 
 ---
 

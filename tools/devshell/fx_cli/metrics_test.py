@@ -1057,19 +1057,6 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(cfg_repair.level, 2)
         self.assertNotEqual(cfg_repair.uuid, "")
 
-        # os.getcwd() OSError in build_user_properties falls back cleanly
-        with mock.patch.object(
-            metrics.os,
-            "getcwd",
-            autospec=True,
-            spec_set=True,
-            side_effect=FileNotFoundError("deleted cwd"),
-        ):
-            props_cwd = metrics.build_user_properties(
-                self.fuchsia_dir, cfg_repair, env={"HOME": str(self.home_dir)}
-            )
-        self.assertEqual(props_cwd["is_cog"]["value"], 0)
-
         # args.json stat() OSError in build_build_event yields size 0
         build_dir = self.fuchsia_dir / "out" / "ro_stat"
         build_dir.mkdir(parents=True, exist_ok=True)
@@ -1121,7 +1108,7 @@ class MetricsTest(unittest.TestCase):
             self.fuchsia_dir / "out" / "from_file",
         )
 
-    def test_build_user_properties_and_abfs_cog_flags(self) -> None:
+    def test_build_user_properties_and_abfs_flag(self) -> None:
         abfs_ws = self.root_dir / "abfs_ws"
         abfs_fuchsia = abfs_ws / "fuchsia"
         abfs_fuchsia.mkdir(parents=True, exist_ok=True)
@@ -1141,7 +1128,6 @@ class MetricsTest(unittest.TestCase):
             extra={
                 "BASH_VERSION": "5.2.15(1)-release",
                 "NINJA_PERSISTENT_MODE": "on",
-                "PWD": "/google/cartfs/mount/user/fuchsia",
             },
         )
         props = metrics.build_user_properties(
@@ -1158,10 +1144,9 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(props["ninja_persistent"]["value"], "on")
         self.assertEqual(props["other_uuid"]["value"], "other-1")
         self.assertEqual(props["internal"]["value"], 1)
-        self.assertEqual(props["is_cog"]["value"], 1)
         self.assertEqual(props["is_abfs"]["value"], 1)
         self.assertEqual(props["metrics_level"]["value"], 1)
-        self.assertEqual(props["metrics_version"]["value"], 13)
+        self.assertEqual(props["metrics_version"]["value"], 14)
         self.assertEqual(props["nproc"]["value"], -1)
         self.assertIs(type(props["internal"]["value"]), int)
         self.assertIs(type(props["metrics_version"]["value"]), int)
@@ -1175,7 +1160,6 @@ class MetricsTest(unittest.TestCase):
                 extra={
                     "ZSH_VERSION": "5.9",
                     "NINJA_PERSISTENT_MODE": "invalid-mode",
-                    "PWD": str(self.fuchsia_dir),
                 },
             ),
         )
@@ -1183,7 +1167,6 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(props_lvl2["shell_version"]["value"], "5.9")
         self.assertEqual(props_lvl2["ninja_persistent"]["value"], "unsupported")
         self.assertEqual(props_lvl2["internal"]["value"], 0)
-        self.assertEqual(props_lvl2["is_cog"]["value"], 0)
         self.assertEqual(props_lvl2["is_abfs"]["value"], 0)
         self.assertGreater(int(props_lvl2["nproc"]["value"]), 0)
 

@@ -31,7 +31,7 @@ if _SCRIPT_DIR.is_dir() and str(_SCRIPT_DIR) not in sys.path:
 
 import metadata
 
-_METRICS_VERSION = 13
+_METRICS_VERSION = 14
 _BATCH_SIZE = 25
 _MAX_ARG_CHUNK = 500
 _MAX_ARGS_TOTAL = 1000
@@ -1186,13 +1186,6 @@ def build_user_properties(
         if ninja_mode in _ALLOWED_NINJA_PERSISTENT_MODES
         else "unsupported"
     )
-    pwd_val = env_map.get("PWD", "")
-    if not pwd_val:
-        try:
-            pwd_val = os.getcwd()
-        except OSError:
-            pwd_val = ""
-    is_cog = 1 if pwd_val.startswith("/google/cartfs/mount/") else 0
     is_abfs = 1 if (fuchsia_dir.parent / ".abfs.ws").exists() else 0
     nproc_val = (os.cpu_count() or 1) if cfg.level == 2 else -1
 
@@ -1205,7 +1198,6 @@ def build_user_properties(
         "ninja_persistent": {"value": ninja_persistent},
         "other_uuid": {"value": cfg.other_uuid},
         "internal": {"value": 1 if cfg.is_internal else 0},
-        "is_cog": {"value": is_cog},
         "is_abfs": {"value": is_abfs},
         "metrics_level": {"value": cfg.level},
         "metrics_version": {"value": _METRICS_VERSION},
