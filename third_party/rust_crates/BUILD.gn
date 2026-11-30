@@ -1704,11 +1704,11 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("rand") {
-  public_deps = [ ":rand-v0_10_3" ]
+  public_deps = [ ":rand-v0_10_4" ]
 }
 
-group("rand-0.10.3") {
-  public_deps = [ ":rand-v0_10_3" ]
+group("rand-0.10.4") {
+  public_deps = [ ":rand-v0_10_4" ]
 }
 
 group("rand_core") {
@@ -10963,7 +10963,7 @@ rustc_library("hickory-net-v0_26_3") {
   deps += [ ":hickory-proto-v0_26_3" ]
   deps += [ ":idna-v1_1_0" ]
   deps += [ ":ipnet-v2_12_2" ]
-  deps += [ ":rand-v0_10_3" ]
+  deps += [ ":rand-v0_10_4" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
@@ -11009,7 +11009,7 @@ rustc_library("hickory-proto-v0_26_3") {
   deps += [ ":ipnet-v2_12_2" ]
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":prefix-trie-v0_8_4" ]
-  deps += [ ":rand-v0_10_3" ]
+  deps += [ ":rand-v0_10_4" ]
   deps += [ ":ring-v0_17_14" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tinyvec-v1_13_3" ]
@@ -11062,7 +11062,7 @@ rustc_library("hickory-resolver-v0_26_3") {
   deps += [ ":moka-v0_12_16" ]
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":parking_lot-v0_12_5" ]
-  deps += [ ":rand-v0_10_3" ]
+  deps += [ ":rand-v0_10_4" ]
   deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tracing-v0_1_44" ]
@@ -16906,7 +16906,7 @@ rustc_library("proptest-v1_12_0") {
   deps += [ ":chacha20-v0_10_2" ]
   deps += [ ":core_detect-v1_0_0" ]
   deps += [ ":num-traits-v0_2_19" ]
-  deps += [ ":rand-v0_10_3" ]
+  deps += [ ":rand-v0_10_4" ]
   deps += [ ":rand_xorshift-v0_5_0" ]
   deps += [ ":regex-syntax-v0_8_11" ]
   deps += [ ":rusty-fork-v0_3_1" ]
@@ -17529,19 +17529,19 @@ rustc_library("rancor-v0_1_3") {
   applicable_licenses = [ ":rancor-v0_1_3.license" ]
 }
 
-license("rand-v0_10_3.license") {
+license("rand-v0_10_4.license") {
   public_package_name = "rand"
   license_files = [
-    "//third_party/rust_crates/vendor/rand-0.10.3/COPYRIGHT",
-    "//third_party/rust_crates/vendor/rand-0.10.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/rand-0.10.3/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/rand-0.10.4/COPYRIGHT",
+    "//third_party/rust_crates/vendor/rand-0.10.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/rand-0.10.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("rand-v0_10_3") {
+rustc_library("rand-v0_10_4") {
   crate_name = "rand"
-  source_root = "//third_party/rust_crates/vendor/rand-0.10.3/src/lib.rs"
-  output_name = "rand-a2453d6aa9527889"
+  source_root = "//third_party/rust_crates/vendor/rand-0.10.4/src/lib.rs"
+  output_name = "rand-c128ac097a96d45b"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -17558,8 +17558,8 @@ rustc_library("rand-v0_10_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a2453d6aa9527889",
-    "-Cextra-filename=-a2453d6aa9527889",
+    "-Cmetadata=c128ac097a96d45b",
+    "-Cextra-filename=-c128ac097a96d45b",
   ]
   if (!is_kernel) {
     rustflags += [
@@ -17574,7 +17574,7 @@ rustc_library("rand-v0_10_3") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":rand-v0_10_3.license" ]
+  applicable_licenses = [ ":rand-v0_10_4.license" ]
 }
 
 license("rand-v0_8_8.license") {
@@ -23914,7 +23914,7 @@ rustc_library("trust-dns-proto-v0_22_0") {
   deps += [ ":idna-v1_1_0" ]
   deps += [ ":ipnet-v2_12_2" ]
   deps += [ ":lazy_static-v1_5_1" ]
-  deps += [ ":rand-v0_10_3" ]
+  deps += [ ":rand-v0_10_4" ]
   deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":thiserror-v1_0_69" ]
   deps += [ ":tinyvec-v1_13_3" ]
