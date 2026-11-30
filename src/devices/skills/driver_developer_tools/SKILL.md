@@ -31,14 +31,6 @@ deps = [
   # Provides StreamExt for driving ServiceFs
   "//third_party/rust_crates:futures",
 ]
-
-# C++ drivers
-deps = [
-  # Provides fdf::DriverBase2 and outgoing()
-  "//sdk/lib/driver/component/cpp",
-  # Provides fdf_debug::DebugServer and fdf_debug::ExecutionResult
-  "//sdk/lib/driver/debug/cpp",
-]
 ```
 
 **Bazel**
@@ -55,8 +47,8 @@ deps = [
 
 # C++ drivers
 deps = [
-    "@fuchsia_sdk//pkg/driver_component_cpp",
-    "@fuchsia_sdk//pkg/driver_debug_cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/debug/cpp",
 ]
 ```
 

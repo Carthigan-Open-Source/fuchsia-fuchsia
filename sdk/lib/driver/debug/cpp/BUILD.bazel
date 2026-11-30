@@ -19,7 +19,6 @@ fx_cc_library(
     srcs = ["debug_server.cc"],
     hdrs = ["include/lib/driver/debug/cpp/debug_server.h"],
     includes = ["include"],
-    public_configs = [":includes"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     deps = [
@@ -37,9 +36,7 @@ fx_cc_test_binary(
     name = "cpp_test",
     srcs = ["debug_server_test.cc"],
     # Includes <src/lib/testing/...> relative to workspace root.
-    # @bazel2gn:skip
     copts = ["-I."],
-    gn_output_name = "driver-debug-cpp-test",
     deps = [
         ":cpp",
         "//sdk/lib/async-loop:async-loop-cpp",

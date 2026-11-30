@@ -179,27 +179,16 @@ C++ DFv2 drivers can use the `//sdk/lib/driver/debug/cpp` library to register de
 
 ### 1. Add Build Dependency
 
-Add `//sdk/lib/driver/debug/cpp` to your driver's target dependencies in GN (`BUILD.gn`) or Bazel (`BUILD.bazel`):
-
-GN (`BUILD.gn`):
-
-```gn
-fuchsia_cc_driver("my_driver") {
-  deps = [
-    "//sdk/lib/driver/component/cpp",
-    "//sdk/lib/driver/debug/cpp",
-  ]
-}
-```
-
-Bazel (`BUILD.bazel`):
+Add `//sdk/lib/driver/debug/cpp` to your driver's target dependencies in Bazel (`BUILD.bazel`):
 
 ```bazel
-fuchsia_cc_driver(
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+
+cc_driver(
     name = "my_driver",
     deps = [
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/debug/cpp",
-        "@fuchsia_sdk//pkg/driver_component_cpp",
     ],
 )
 ```
