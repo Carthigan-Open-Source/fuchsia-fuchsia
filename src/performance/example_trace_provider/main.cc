@@ -12,7 +12,6 @@
 #include <thread>
 
 #include "lib/async/cpp/task.h"
-#include "zircon/system/public/zircon/process.h"
 
 size_t async_id = 0;
 size_t flow_id = 0;
@@ -143,8 +142,7 @@ void EmitSomeEvents(async_dispatcher_t* dispatcher) {
   // Booleans with display as "true" or "false"
   TRACE_INSTANT("example", "example_instant_args", TRACE_SCOPE_THREAD, "somebool", true);
   TRACE_INSTANT("example", "example_instant_args", TRACE_SCOPE_THREAD, "someotherbool", false);
-  async::PostDelayedTask(
-      dispatcher, [dispatcher] { EmitSomeEvents(dispatcher); }, zx::msec(10));
+  async::PostDelayedTask(dispatcher, [dispatcher] { EmitSomeEvents(dispatcher); }, zx::msec(10));
 }
 
 int main() {
