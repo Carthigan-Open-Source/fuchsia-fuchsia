@@ -19,9 +19,10 @@ use binding::*;
 
 use anyhow::Error;
 use fuchsia_async as fasync;
-use futures::channel::mpsc as fmpsc;
+use futures::channel::{mpsc as fmpsc, oneshot};
 use lowpan_driver_common::spinel::*;
 use std::cell::RefCell;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
@@ -55,23 +56,21 @@ impl PlatformBuilder {
         self
     }
 
-    /// Initializes the OpenThread platform.
+    /// Initializes the OpenThread platform, constructing the Spinel sink and stream on the
+    /// dedicated RCP pump thread's executor so any FIDL handles are bound to that executor.
     ///
     /// The instance returned by this method must be passed to
     /// [`ot::Instance::new()`](openthread_rust::ot::Instance::new).
     ///
     /// The returned object is a singleton. Attempting to have more than one instance
     /// around at a time will cause a panic.
-    pub fn init<SpinelSink, SpinelStream>(
-        self,
-        spinel_sink: SpinelSink,
-        spinel_stream: SpinelStream,
-    ) -> Platform
+    pub fn init<F, SpinelSink, SpinelStream>(self, make_spinel: F) -> Platform
     where
+        F: FnOnce() -> (SpinelSink, SpinelStream) + Send + 'static,
         SpinelSink: SpinelDeviceClient + 'static,
-        SpinelStream: Stream<Item = Result<Vec<u8>, anyhow::Error>> + 'static + Unpin + Send,
+        SpinelStream: Stream<Item = Result<Vec<u8>, anyhow::Error>> + 'static + Unpin,
     {
-        Platform::init(self, spinel_sink, spinel_stream)
+        Platform::init(self, make_spinel)
     }
 }
 
@@ -86,8 +85,9 @@ pub struct Platform {
     timer_receiver: fmpsc::Receiver<usize>,
     rcp_to_ot_frame_ready_receiver: fmpsc::Receiver<()>,
     nat64_platform_instance: Nat64PlatformInstance,
-    ot_to_rcp_task: fasync::Task<()>,
-    rcp_to_ot_task: fasync::Task<()>,
+    rcp_pump_shutdown: Option<oneshot::Sender<()>>,
+    rcp_pump_ended: oneshot::Receiver<&'static str>,
+    rcp_pump_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Platform {
@@ -97,83 +97,105 @@ impl Platform {
     }
 
     /// This method is called by `PlatformBuilder::init`.
-    fn init<SpinelSink, SpinelStream>(
-        builder: PlatformBuilder,
-        mut spinel_sink: SpinelSink,
-        mut spinel_stream: SpinelStream,
-    ) -> Self
+    fn init<F, SpinelSink, SpinelStream>(builder: PlatformBuilder, make_spinel: F) -> Self
     where
+        F: FnOnce() -> (SpinelSink, SpinelStream) + Send + 'static,
         SpinelSink: SpinelDeviceClient + 'static,
-        SpinelStream: Stream<Item = Result<Vec<u8>, anyhow::Error>> + 'static + Unpin + Send,
+        SpinelStream: Stream<Item = Result<Vec<u8>, anyhow::Error>> + 'static + Unpin,
     {
         // OpenThread to RCP data-pump and related machinery.
         let (alarm, timer_receiver) = backing::AlarmInstance::new();
-        let (ot_to_rcp_sender, ot_to_rcp_receiver) = mpsc::channel::<Vec<u8>>();
-        let ot_to_rcp_task = fasync::Task::spawn(async move {
-            spinel_sink.open().await.expect("Unable to open spinel stream");
-            // Wait for initial allowance before sending any frames
-            spinel_sink.wait_for_allowance().await;
-            loop {
-                trace!(tag = "ot_to_rcp_task"; "waiting on frame from OpenThread");
-
-                let frame = match ot_to_rcp_receiver.recv() {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        warn!(
-                            tag = "ot_to_rcp_task";
-                            "ot_to_rcp_receiver.recv() failed with {:?}", e
-                        );
-                        break;
-                    }
-                };
-
-                trace!(tag = "ot_to_rcp_task"; "sending frame from OpenThread to RCP");
-                if let Err(e) = spinel_sink.send(frame.as_slice()).await {
-                    warn!(tag = "ot_to_rcp_task"; "spinel_sink.send() failed with {:?}", e);
-                    break;
-                }
-            }
-        });
+        // Unbounded because `platformCallbackSendOneFrameToRadio` is a synchronous C callback
+        // and cannot `.await` backpressure if a bounded channel were full.
+        let (ot_to_rcp_sender, mut ot_to_rcp_receiver) = fmpsc::unbounded::<Vec<u8>>();
 
         // RCP to OpenThread data-pump and related machinery.
         let (mut rcp_to_ot_frame_ready_sender, rcp_to_ot_frame_ready_receiver) =
             fmpsc::channel(FRAME_READY_BUFFER_LEN);
         let (rcp_to_ot_sender, rcp_to_ot_receiver) = mpsc::channel::<Vec<u8>>();
-        let rcp_to_ot_task = fasync::Task::spawn(async move {
-            while let Some(frame_result) = spinel_stream.next().await {
-                match frame_result {
-                    Ok(frame) => {
-                        trace!(tag = "rcp_to_ot_task"; "sending frame from RCP to OpenThread");
+        let (rcp_pump_shutdown, shutdown_rx) = oneshot::channel::<()>();
+        let (task_ended_tx, rcp_pump_ended) = oneshot::channel::<&'static str>();
 
-                        if let Err(e) = rcp_to_ot_sender.send(frame) {
-                            warn!(
-                                tag = "rcp_to_ot_task";
-                                "rcp_to_ot_sender.send() failed with {:?}", e
-                            );
-                            break;
-                        }
+        // OpenThread's C++ Spinel driver synchronously blocks the calling thread while waiting
+        // for RCP responses (`platformCallbackWaitForFrameFromRadio`). Drive the Spinel I/O tasks
+        // on a dedicated thread with its own LocalExecutor so they always make progress even when
+        // the caller's executor thread is synchronously blocked inside OpenThread.
+        let rcp_pump_thread = std::thread::Builder::new()
+            .name("openthread-rcp-pump".to_string())
+            .spawn(move || {
+                fasync::LocalExecutor::default().run_singlethreaded(async move {
+                    let (mut spinel_sink, mut spinel_stream) = make_spinel();
 
-                        // Notify our `process_poll` that it needs to call `platformRadioProcess`.
-                        match rcp_to_ot_frame_ready_sender.try_send(()) {
-                            Ok(()) => {}
-                            Err(e) if e.is_full() => {}
-                            Err(e) => {
-                                warn!(
-                                    tag = "rcp_to_ot_task";
-                                    "rcp_to_ot_frame_ready_sender.send() failed with {:?}", e
-                                );
+                    let ot_to_rcp_fut = async move {
+                        spinel_sink.open().await.expect("Unable to open spinel stream");
+                        // Wait for initial allowance before sending any frames
+                        spinel_sink.wait_for_allowance().await;
+                        while let Some(frame) = ot_to_rcp_receiver.next().await {
+                            trace!(tag = "ot_to_rcp_task"; "sending frame from OpenThread to RCP");
+                            if let Err(e) = spinel_sink.send(frame.as_slice()).await {
+                                warn!(tag = "ot_to_rcp_task"; "spinel_sink.send() failed with {e:?}");
                                 break;
                             }
                         }
+                        trace!(tag = "ot_to_rcp_task"; "ot_to_rcp_receiver ended.");
                     }
-                    Err(e) => {
-                        warn!(tag = "rcp_to_ot_task"; "spinel_stream.next() failed with {:?}", e);
-                        break;
+                    .fuse();
+
+                    let rcp_to_ot_fut = async move {
+                        while let Some(frame_result) = spinel_stream.next().await {
+                            match frame_result {
+                                Ok(frame) => {
+                                    trace!(tag = "rcp_to_ot_task"; "sending frame from RCP to OpenThread");
+
+                                    if let Err(e) = rcp_to_ot_sender.send(frame) {
+                                        warn!(
+                                            tag = "rcp_to_ot_task";
+                                            "rcp_to_ot_sender.send() failed with {e:?}",
+                                        );
+                                        break;
+                                    }
+
+                                    // Notify our `process_poll` that it needs to call `platformRadioProcess`.
+                                    match rcp_to_ot_frame_ready_sender.try_send(()) {
+                                        Ok(()) => {}
+                                        Err(e) if e.is_full() => {}
+                                        Err(e) => {
+                                            warn!(
+                                                tag = "rcp_to_ot_task";
+                                                "rcp_to_ot_frame_ready_sender.send() failed with {e:?}",
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(tag = "rcp_to_ot_task"; "spinel_stream.next() failed with {e:?}");
+                                    break;
+                                }
+                            }
+                        }
+                        trace!(tag = "rcp_to_ot_task"; "Stream ended.");
                     }
-                }
-            }
-            trace!(tag = "rcp_to_ot_task"; "Stream ended.");
-        });
+                    .fuse();
+
+                    let mut ot_to_rcp_fut = pin!(ot_to_rcp_fut);
+                    let mut rcp_to_ot_fut = pin!(rcp_to_ot_fut);
+                    let mut shutdown_rx = shutdown_rx.fuse();
+
+                    futures::select! {
+                        _ = shutdown_rx => {}
+                        _ = ot_to_rcp_fut => {
+                            // Ignore send errors: `Platform` may already have been dropped.
+                            let _ = task_ended_tx.send("ot_to_rcp_task");
+                        }
+                        _ = rcp_to_ot_fut => {
+                            // Ignore send errors: `Platform` may already have been dropped.
+                            let _ = task_ended_tx.send("rcp_to_ot_task");
+                        }
+                    }
+                });
+            })
+            .expect("spawn openthread-rcp-pump thread");
 
         let (nat64_prefix_req_sender, nat64_prefix_req_receiver) = fmpsc::unbounded();
 
@@ -199,9 +221,10 @@ impl Platform {
         Platform {
             timer_receiver,
             rcp_to_ot_frame_ready_receiver,
-            ot_to_rcp_task,
-            rcp_to_ot_task,
             nat64_platform_instance: Nat64PlatformInstance::new(nat64_prefix_req_receiver),
+            rcp_pump_shutdown: Some(rcp_pump_shutdown),
+            rcp_pump_ended,
+            rcp_pump_thread: Some(rcp_pump_thread),
         }
     }
 }
@@ -210,8 +233,18 @@ impl Drop for Platform {
     fn drop(&mut self) {
         debug!(tag = "openthread_fuchsia"; "Dropping Platform");
         unsafe {
-            // SAFETY: Both calls below must only be called from Drop.
+            // SAFETY: Must only be called from Drop.
             otSysDeinit();
+        }
+        if let Some(tx) = self.rcp_pump_shutdown.take() {
+            // Ignore send errors: the RCP pump thread may already have exited early.
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.rcp_pump_thread.take() {
+            handle.join().expect("join openthread-rcp-pump thread");
+        }
+        unsafe {
+            // SAFETY: Must only be called from Drop after the RCP pump thread has exited.
             PlatformBacking::drop_singleton()
         }
     }
@@ -295,12 +328,11 @@ impl Platform {
     }
 
     fn process_poll_tasks(&mut self, cx: &mut Context<'_>) {
-        if Poll::Ready(()) == self.rcp_to_ot_task.poll_unpin(cx) {
-            panic!("Platform: rcp_to_ot_task finished unexpectedly");
-        }
-
-        if Poll::Ready(()) == self.ot_to_rcp_task.poll_unpin(cx) {
-            panic!("Platform: ot_to_rcp_task finished unexpectedly");
+        if let Poll::Ready(result) = self.rcp_pump_ended.poll_unpin(cx) {
+            match result {
+                Ok(task_name) => panic!("Platform: {task_name} finished unexpectedly"),
+                Err(_) => panic!("Platform: rcp pump thread exited unexpectedly"),
+            }
         }
     }
 }

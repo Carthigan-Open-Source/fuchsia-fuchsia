@@ -106,7 +106,6 @@ if (is_fuchsia) {
       "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
       "//src/lib/network/packet",
       "//third_party/rust_crates:anyhow",
-      "//third_party/rust_crates:assert_matches",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:hex",
       "//third_party/rust_crates:log",
@@ -186,7 +185,6 @@ if (is_fuchsia) {
              "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
              "//src/lib/network/packet",
              "//third_party/rust_crates:anyhow",
-             "//third_party/rust_crates:assert_matches",
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:hex",
              "//third_party/rust_crates:log",
@@ -194,7 +192,11 @@ if (is_fuchsia) {
              "//third_party/rust_crates:socket2",
              "//third_party/rust_crates:static_assertions",
              "//third_party/rust_crates:thiserror",
-           ] + [ "//src/lib/fuchsia" ]
+           ] +
+           [
+             "//src/lib/fuchsia",
+             "//third_party/rust_crates:assert_matches",
+           ]
     features = [ "poll_debugger" ]
   }
 }

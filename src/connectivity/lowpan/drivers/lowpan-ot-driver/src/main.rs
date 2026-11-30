@@ -10,7 +10,7 @@ use fidl_fuchsia_buildinfo::{BuildInfo, ProviderMarker};
 use fidl_fuchsia_factory_lowpan::{FactoryRegisterMarker, FactoryRegisterProxyInterface};
 use fidl_fuchsia_lowpan_driver::{RegisterMarker, RegisterProxyInterface};
 use fidl_fuchsia_lowpan_spinel::{
-    self as fspinel, DeviceMarker as SpinelDeviceMarker, DeviceProxy as SpinelDeviceProxy,
+    self as fspinel, DeviceMarker as SpinelDeviceMarker,
     DeviceSetupMarker as SpinelDeviceSetupMarker,
 };
 use fuchsia_component::client::{Service, connect_to_protocol, connect_to_protocol_at};
@@ -21,7 +21,7 @@ use lowpan_driver_common::{register_and_serve_driver, register_and_serve_driver_
 use openthread_fuchsia::Platform as OtPlatform;
 
 use config::Config;
-use fidl::endpoints::create_proxy;
+use fidl::endpoints::{ClientEnd, create_proxy};
 
 use crate::driver::{OtDriver, ProductMetadata, get_product_metadata};
 use crate::prelude::*;
@@ -70,7 +70,7 @@ const SERVICE_CHANNEL_SIZE: usize = 100;
 const MAX_VENDOR_SW_VERSION_TLV_LENGTH: usize = 16;
 
 impl Config {
-    async fn open_spinel_device_proxy(&self) -> Result<SpinelDeviceProxy, Error> {
+    async fn open_spinel_device_client_end(&self) -> Result<ClientEnd<SpinelDeviceMarker>, Error> {
         let spinel_device_setup_proxy = if let Some(path) = self.ot_radio_path.as_deref() {
             info!("Attempting to use Spinel RCP at {}", path);
             fuchsia_component::client::connect_to_protocol_at_path::<SpinelDeviceSetupMarker>(path)
@@ -99,7 +99,7 @@ impl Config {
             "Unable to set server-side FIDL channel via spinel_device_setup_proxy.set_channel()",
         )?;
 
-        Ok(client_side.into_proxy())
+        Ok(client_side)
     }
 
     fn get_backbone_netif_index_by_config(&self) -> Option<ot::NetifIndex> {
@@ -125,7 +125,7 @@ impl Config {
         Some(index)
     }
 
-    fn get_backbone_netif_index_by_wlan_availability(&self) -> Option<ot::NetifIndex> {
+    async fn get_backbone_netif_index_by_wlan_availability(&self) -> Option<ot::NetifIndex> {
         let state = connect_to_protocol::<fidl_fuchsia_net_interfaces::StateMarker>()
             .expect("error connecting to StateMarker");
         let (watcher_client, watcher_server) =
@@ -134,49 +134,39 @@ impl Config {
             .get_watcher(&fidl_fuchsia_net_interfaces::WatcherOptions::default(), watcher_server)
             .expect("error getting interface watcher");
 
-        let get_nicid_fut = async move {
-            loop {
-                match watcher_client.watch().await.expect("") {
-                    fidl_fuchsia_net_interfaces::Event::Existing(
-                        fidl_fuchsia_net_interfaces::Properties {
-                            id,
-                            name,
-                            online,
-                            port_class,
-                            ..
-                        },
-                    ) => {
-                        info!(
-                            "NICID: {:?}, name: {:?}, online: {:?}, port_class: {:?}",
-                            id, name, online, port_class
-                        );
-                        if let (
-                            Some(fidl_fuchsia_net_interfaces::PortClass::Device(
-                                fidl_fuchsia_hardware_network::PortClass::WlanClient,
-                            )),
-                            Some(true),
-                        ) = (port_class, online)
-                        {
-                            return Some(id.unwrap_or(0) as ot::NetifIndex);
-                        }
+        loop {
+            match watcher_client.watch().await.expect("") {
+                fidl_fuchsia_net_interfaces::Event::Existing(
+                    fidl_fuchsia_net_interfaces::Properties {
+                        id, name, online, port_class, ..
+                    },
+                ) => {
+                    info!(
+                        "NICID: {:?}, name: {:?}, online: {:?}, port_class: {:?}",
+                        id, name, online, port_class
+                    );
+                    if let (
+                        Some(fidl_fuchsia_net_interfaces::PortClass::Device(
+                            fidl_fuchsia_hardware_network::PortClass::WlanClient,
+                        )),
+                        Some(true),
+                    ) = (port_class, online)
+                    {
+                        return Some(id.unwrap_or(0) as ot::NetifIndex);
                     }
-                    fidl_fuchsia_net_interfaces::Event::Idle(
-                        fidl_fuchsia_net_interfaces::Empty {},
-                    ) => {
-                        break;
-                    }
-                    _ => {}
                 }
+                fidl_fuchsia_net_interfaces::Event::Idle(fidl_fuchsia_net_interfaces::Empty {}) => {
+                    break;
+                }
+                _ => {}
             }
-            None
-        };
-
-        futures::executor::block_on(get_nicid_fut)
+        }
+        None
     }
 
-    fn get_backbone_netif_index(&self) -> Option<ot::NetifIndex> {
+    async fn get_backbone_netif_index(&self) -> Option<ot::NetifIndex> {
         if self.backbone_name.is_none() {
-            self.get_backbone_netif_index_by_wlan_availability()
+            self.get_backbone_netif_index_by_wlan_availability().await
         } else {
             self.get_backbone_netif_index_by_config()
         }
@@ -244,11 +234,8 @@ impl Config {
 
     /// Async method which returns the future that runs the driver.
     async fn prepare_to_run(&self) -> Result<impl Future<Output = Result<(), Error>>, Error> {
-        let spinel_device_proxy = self.open_spinel_device_proxy().await?;
-        debug!("Spinel device proxy initialized");
-
-        let spinel_sink = SpinelDeviceSink::new(spinel_device_proxy);
-        let spinel_stream = spinel_sink.take_stream();
+        let spinel_device_client_end = self.open_spinel_device_client_end().await?;
+        debug!("Spinel device channel initialized");
 
         let netif = TunNetworkInterface::try_new(Some(self.name.clone()))
             .await
@@ -271,14 +258,18 @@ impl Config {
             .await
             .expect("Unable to enable ipv4 packet forwarding on lowpan interface");
 
-        let backbone_netif_index = self.get_backbone_netif_index();
+        let backbone_netif_index = self.get_backbone_netif_index().await;
         let backbone_if = BackboneNetworkInterface::new(backbone_netif_index.unwrap_or(0).into());
 
         if let Some(index) = backbone_netif_index {
             builder = builder.backbone_netif_index(index);
         }
 
-        let ot_instance = ot::Instance::new(builder.init(spinel_sink, spinel_stream));
+        let ot_instance = ot::Instance::new(builder.init(move || {
+            let spinel_sink = SpinelDeviceSink::new(spinel_device_client_end.into_proxy());
+            let spinel_stream = spinel_sink.take_stream();
+            (spinel_sink, spinel_stream)
+        }));
 
         // TODO: might switch to check if the infra_if instance is constructed successfully
         if let Some(index) = backbone_netif_index.and_then(NonZeroU32::new) {

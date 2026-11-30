@@ -35,7 +35,7 @@ pub(crate) use resolver::*;
 pub(crate) use udp::*;
 
 pub(super) struct PlatformBacking {
-    pub(super) ot_to_rcp_sender: RefCell<mpsc::Sender<Vec<u8>>>,
+    pub(super) ot_to_rcp_sender: RefCell<fmpsc::UnboundedSender<Vec<u8>>>,
     pub(super) rcp_to_ot_receiver: RefCell<mpsc::Receiver<Vec<u8>>>,
     pub(super) alarm: AlarmInstance,
     pub(super) netif_index_thread: Option<ot::NetifIndex>,

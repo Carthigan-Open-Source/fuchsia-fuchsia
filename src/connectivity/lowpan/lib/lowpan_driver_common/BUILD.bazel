@@ -95,7 +95,6 @@ rustc_library(
         "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
         "//src/lib/network/packet",
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:log",
@@ -111,7 +110,10 @@ rustc_test(
     crate = ":lowpan_driver_common",
     crate_features = ["poll_debugger"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
 )
 
 fx_unittest_package(

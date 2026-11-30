@@ -4,7 +4,6 @@
 
 use super::*;
 
-use assert_matches::assert_matches;
 use fidl_fuchsia_lowpan_spinel::DeviceEvent as SpinelDeviceEvent;
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
@@ -962,6 +961,16 @@ pub fn new_fake_spinel_pair() -> (
         let mut is_open = false;
         let mut did_send_reset = false;
 
+        let mut send_event = |event: SpinelDeviceEvent| -> bool {
+            match device_event_sender.start_send(Ok(event)) {
+                Ok(()) => true,
+                // The client may drop its event stream during teardown right after receiving a
+                // response and before the mock sends follow-up flow-control credits.
+                Err(e) if e.is_disconnected() => false,
+                Err(e) => panic!("unexpected send error on mock spinel device: {e:?}"),
+            }
+        };
+
         traceln!("new_fake_spinel_device[ncp_task]: Start.");
 
         while let Some(request) = device_request_receiver.next().await {
@@ -976,7 +985,9 @@ pub fn new_fake_spinel_pair() -> (
                     let event = SpinelDeviceEvent::OnReadyForSendFrames {
                         number_of_frames: INBOUND_WINDOW_SIZE,
                     };
-                    assert_matches!(device_event_sender.start_send(Ok(event)), Ok(_));
+                    if !send_event(event) {
+                        return;
+                    }
                     inbound_frames_remaining = INBOUND_WINDOW_SIZE;
                     did_send_reset = false;
                     outbound_frames_remaining.reset();
@@ -999,27 +1010,25 @@ pub fn new_fake_spinel_pair() -> (
                         fake_device.on_reset();
 
                         outbound_frames_remaining.dec(1).await;
-                        assert_matches!(
-                            device_event_sender.start_send(Ok(SpinelDeviceEvent::OnReceiveFrame {
-                                data: vec![0x80, 0x06, 0x00, 113]
-                            })),
-                            Ok(_)
-                        );
+                        if !send_event(SpinelDeviceEvent::OnReceiveFrame {
+                            data: vec![0x80, 0x06, 0x00, 113],
+                        }) {
+                            return;
+                        }
                         did_send_reset = true;
                     } else {
                         for response in fake_device.handle_command(frame.as_slice()) {
                             outbound_frames_remaining.dec(1).await;
-                            assert_matches!(
-                                device_event_sender.start_send(Ok(
-                                    SpinelDeviceEvent::OnReceiveFrame { data: response }
-                                )),
-                                Ok(_)
-                            );
+                            if !send_event(SpinelDeviceEvent::OnReceiveFrame { data: response }) {
+                                return;
+                            }
                         }
                     }
 
                     let event = SpinelDeviceEvent::OnReadyForSendFrames { number_of_frames: 1 };
-                    assert_matches!(device_event_sender.start_send(Ok(event)), Ok(_));
+                    if !send_event(event) {
+                        return;
+                    }
                     inbound_frames_remaining += 1;
                 }
                 DeviceRequest::ReadyToReceiveFrames(n) => {
@@ -1028,12 +1037,11 @@ pub fn new_fake_spinel_pair() -> (
                     outbound_frames_remaining.inc(n);
                     if !did_send_reset && outbound_frames_remaining.dec(1).now_or_never().is_some()
                     {
-                        assert_matches!(
-                            device_event_sender.start_send(Ok(SpinelDeviceEvent::OnReceiveFrame {
-                                data: vec![0x80, 0x06, 0x00, 113]
-                            })),
-                            Ok(_)
-                        );
+                        if !send_event(SpinelDeviceEvent::OnReceiveFrame {
+                            data: vec![0x80, 0x06, 0x00, 113],
+                        }) {
+                            return;
+                        }
                         did_send_reset = true;
                     }
                 }

@@ -23,7 +23,10 @@ impl PlatformBacking {
         }
 
         debug!(tag = "rcp"; "OT-TO-RCP: {:?}", SpinelFrameRef::try_unpack_from_slice(buffer));
-        self.ot_to_rcp_sender.borrow_mut().send(buffer.to_vec()).expect("ot_to_rcp_sender::send");
+        self.ot_to_rcp_sender
+            .borrow_mut()
+            .unbounded_send(buffer.to_vec())
+            .expect("ot_to_rcp_sender::unbounded_send");
     }
 
     fn on_recv_wait_spinel_frame_from_rcp(

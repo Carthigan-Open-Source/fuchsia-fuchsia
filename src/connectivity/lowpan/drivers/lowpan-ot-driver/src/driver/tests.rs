@@ -24,6 +24,7 @@ use packet_formats::ip::{IpProto, Ipv6Proto};
 use packet_formats::ipv6::Ipv6PacketBuilder;
 use packet_formats::udp::UdpPacketBuilder;
 use std::num::NonZeroU16;
+use std::pin::pin;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 
@@ -44,6 +45,50 @@ static TEST_CREDENTIAL: LazyLock<Credential> = LazyLock::new(|| {
 
 const DEFAULT_TEST_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(45);
 
+/// Runs the fake Spinel NCP future on a dedicated background thread so synchronous OpenThread
+/// Spinel initialization and requests cannot deadlock against the test executor.
+struct BackgroundNcp {
+    shutdown_tx: Option<futures::channel::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    exited_rx: futures::channel::oneshot::Receiver<()>,
+}
+
+impl BackgroundNcp {
+    fn spawn(ncp_task: BoxFuture<'static, ()>) -> Self {
+        let (shutdown_tx, shutdown_rx) = futures::channel::oneshot::channel();
+        let (exited_tx, exited_rx) = futures::channel::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("fake-spinel-ncp".to_string())
+            .spawn(move || {
+                fasync::LocalExecutor::default().run_singlethreaded(async move {
+                    let mut ncp_fut = pin!(ncp_task.fuse());
+                    let mut shutdown_rx = shutdown_rx.fuse();
+                    futures::select! {
+                        _ = shutdown_rx => {}
+                        _ = ncp_fut => {
+                            // Ignore send errors: `BackgroundNcp` may already have been dropped.
+                            let _ = exited_tx.send(());
+                        }
+                    }
+                });
+            })
+            .expect("spawn fake-spinel-ncp thread");
+        Self { shutdown_tx: Some(shutdown_tx), thread: Some(thread), exited_rx }
+    }
+}
+
+impl Drop for BackgroundNcp {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            // Ignore send errors: the fake NCP thread may already have exited.
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            handle.join().expect("join fake-spinel-ncp thread");
+        }
+    }
+}
+
 /// This method is our test harness for all of our individual tests.
 /// It sets up a fake radio and fake network interface and allows
 /// the program flow to be tested in a fairly straightforward manner.
@@ -58,11 +103,7 @@ where
 
     let (sink, stream, ncp_task) = new_fake_spinel_pair();
 
-    // The following task must ultimately run in the background on
-    // a separate thread in order for the OpenThread Fuchsia platform
-    // to work properly. When used with the multithreaded executor,
-    // this `spawn` call does the trick.
-    let ncp_task = fasync::Task::spawn(ncp_task);
+    let ncp = BackgroundNcp::spawn(ncp_task);
 
     let network_interface = DummyNetworkInterface::default();
     let backbone_interface = DummyBackboneInterface::default();
@@ -70,7 +111,7 @@ where
     // Queue a network event that indicates we are enabled.
     network_interface.set_enabled(true).now_or_never().unwrap().unwrap();
 
-    let instance = ot::Instance::new(Platform::build().init(sink, stream));
+    let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
 
     // Ignore all persistent storage.
     instance.erase_persistent_info().unwrap();
@@ -121,6 +162,8 @@ where
     };
 
     async move {
+        let mut ncp = ncp;
+        let driver = driver;
         let driver_stream = driver.main_loop_stream(receiver, border_agent_receiver, publisher);
 
         let mut driver_stream_count = 0u32;
@@ -131,7 +174,7 @@ where
                 futures::future::ready(Ok(()))
             }).fuse()
                 => panic!("Driver stream error: {ret:?}"),
-            ret = ncp_task.fuse()
+            ret = (&mut ncp.exited_rx).fuse()
                 => panic!("NCP task error: {ret:?}"),
             _ = app_task.boxed().fuse() => (),
         }
@@ -139,6 +182,8 @@ where
         // Turn off OpenThread logging so that we don't see
         // the useless errors that crop up when we shutdown.
         ot::set_logging_level(ot::LogLevel::None);
+        drop(driver);
+        drop(ncp);
     }
 }
 
@@ -870,18 +915,18 @@ fn with_ot_instance(fun: impl FnOnce(&ot::Instance)) {
 
     let (sink, stream, ncp_task) = new_fake_spinel_pair();
 
-    // The fake RCP must be serviced on another executor thread while the
+    // The fake RCP must be serviced on a dedicated background thread while the
     // instance is created and used.
-    let _ncp_task = fasync::Task::spawn(ncp_task);
+    let _ncp = BackgroundNcp::spawn(ncp_task);
 
-    let instance = ot::Instance::new(Platform::build().init(sink, stream));
+    let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
     ot::set_logging_level(ot::LogLevel::Crit);
 
     fun(&instance);
 
     ot::set_logging_level(ot::LogLevel::None);
 
-    // `instance` is dropped before `_ncp_task`, because locals drop in reverse
+    // `instance` is dropped before `_ncp`, because locals drop in reverse
     // declaration order.
 }
 
@@ -990,9 +1035,9 @@ async fn test_epskc_callback_captures_intermediate_states_before_async_handling(
     let _singleton_lock = TEST_HARNESS_SINGLETON_LOCK.lock();
 
     let (sink, stream, ncp_task) = new_fake_spinel_pair();
-    let _ncp_task = fasync::Task::spawn(ncp_task);
+    let _ncp = BackgroundNcp::spawn(ncp_task);
 
-    let instance = ot::Instance::new(Platform::build().init(sink, stream));
+    let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
     ot::set_logging_level(ot::LogLevel::Crit);
 
     let (sender, _receiver) = mpsc::channel(100);
