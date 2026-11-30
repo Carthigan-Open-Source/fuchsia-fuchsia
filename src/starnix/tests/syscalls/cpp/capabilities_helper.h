@@ -92,6 +92,14 @@ fit::result<int, int> GetLastCap();
 [[nodiscard]] ::testing::AssertionResult SwitchToUnprivilegedUser(uid_t uid, gid_t gid,
                                                                   bool keep_caps = false);
 
+// Checks that the current real, effective, and saved-set UIDs match the expected values.
+[[nodiscard]] ::testing::AssertionResult CheckResUid(uid_t expected_ruid, uid_t expected_euid,
+                                                     uid_t expected_suid);
+
+// Checks that the current real, effective, and saved-set GIDs match the expected values.
+[[nodiscard]] ::testing::AssertionResult CheckResGid(gid_t expected_rgid, gid_t expected_egid,
+                                                     gid_t expected_sgid);
+
 }  // namespace test_helper
 
 #endif  // SRC_STARNIX_TESTS_SYSCALLS_CPP_CAPABILITIES_HELPER_H_

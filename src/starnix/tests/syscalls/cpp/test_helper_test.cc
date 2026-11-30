@@ -498,6 +498,42 @@ TEST(CapabilitiesHelperTest, RejectsInvalidCapabilityIndex) {
                           "Invalid capability");
 }
 
+TEST(CapabilitiesHelperTest, CheckResUidAndGid) {
+  uid_t ruid = 0, euid = 0, suid = 0;
+  ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
+  EXPECT_TRUE(test_helper::CheckResUid(ruid, euid, suid));
+  EXPECT_FALSE(test_helper::CheckResUid(ruid + 1, euid, suid));
+  EXPECT_FALSE(test_helper::CheckResUid(ruid, euid + 1, suid));
+  EXPECT_FALSE(test_helper::CheckResUid(ruid, euid, suid + 1));
+
+  gid_t rgid = 0, egid = 0, sgid = 0;
+  ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
+  EXPECT_TRUE(test_helper::CheckResGid(rgid, egid, sgid));
+  EXPECT_FALSE(test_helper::CheckResGid(rgid + 1, egid, sgid));
+  EXPECT_FALSE(test_helper::CheckResGid(rgid, egid + 1, sgid));
+  EXPECT_FALSE(test_helper::CheckResGid(rgid, egid, sgid + 1));
+
+  if (test_helper::HasCapability(CAP_SETUID) && test_helper::HasCapability(CAP_SETGID)) {
+    test_helper::ForkHelper fork_helper;
+    fork_helper.RunInForkedProcess([] {
+      // Set GIDs before dropping euid, which clears CAP_SETGID.
+      ASSERT_THAT(setresgid(1001, 2001, 3001), SyscallSucceeds());
+      ASSERT_THAT(setresuid(1000, 2000, 3000), SyscallSucceeds());
+
+      EXPECT_TRUE(test_helper::CheckResUid(1000u, 2000u, 3000u));
+      EXPECT_FALSE(test_helper::CheckResUid(2000u, 1000u, 3000u));
+      EXPECT_FALSE(test_helper::CheckResUid(1000u, 3000u, 2000u));
+      EXPECT_FALSE(test_helper::CheckResUid(3000u, 2000u, 1000u));
+
+      EXPECT_TRUE(test_helper::CheckResGid(1001u, 2001u, 3001u));
+      EXPECT_FALSE(test_helper::CheckResGid(2001u, 1001u, 3001u));
+      EXPECT_FALSE(test_helper::CheckResGid(1001u, 3001u, 2001u));
+      EXPECT_FALSE(test_helper::CheckResGid(3001u, 2001u, 1001u));
+    });
+    EXPECT_TRUE(fork_helper.WaitForChildren());
+  }
+}
+
 TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
   if (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID)) {
     GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID";
@@ -510,16 +546,8 @@ TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
     ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1UL, 0UL, 0UL, 0UL), SyscallSucceeds());
     ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/false));
 
-    uid_t ruid = 0, euid = 0, suid = 0;
-    gid_t rgid = 0, egid = 0, sgid = 0;
-    ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
-    ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
-    EXPECT_EQ(ruid, 65534u);
-    EXPECT_EQ(euid, 65534u);
-    EXPECT_EQ(suid, 65534u);
-    EXPECT_EQ(rgid, 65534u);
-    EXPECT_EQ(egid, 65534u);
-    EXPECT_EQ(sgid, 65534u);
+    EXPECT_TRUE(test_helper::CheckResUid(65534u, 65534u, 65534u));
+    EXPECT_TRUE(test_helper::CheckResGid(65534u, 65534u, 65534u));
     EXPECT_EQ(getgroups(0, nullptr), 0);
     EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 0);
     EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_SETUID));
@@ -536,16 +564,8 @@ TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
   fork_helper.RunInForkedProcess([] {
     ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/true));
 
-    uid_t ruid = 0, euid = 0, suid = 0;
-    gid_t rgid = 0, egid = 0, sgid = 0;
-    ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
-    ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
-    EXPECT_EQ(ruid, 65534u);
-    EXPECT_EQ(euid, 65534u);
-    EXPECT_EQ(suid, 65534u);
-    EXPECT_EQ(rgid, 65534u);
-    EXPECT_EQ(egid, 65534u);
-    EXPECT_EQ(sgid, 65534u);
+    EXPECT_TRUE(test_helper::CheckResUid(65534u, 65534u, 65534u));
+    EXPECT_TRUE(test_helper::CheckResGid(65534u, 65534u, 65534u));
     EXPECT_EQ(getgroups(0, nullptr), 0);
     EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 1);
     EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_SETUID));

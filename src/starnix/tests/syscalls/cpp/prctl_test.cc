@@ -111,20 +111,12 @@ TEST(PrctlTest, SetreuidNoopDoesNotCorruptSavedUid) {
   helper.RunInForkedProcess([&] {
     // Setup: uid=1000, euid=0, saved_uid=1000 (like a setuid-root binary)
     ASSERT_EQ(setresuid(1000, 0, 1000), 0);
-
-    uid_t ruid, euid, suid;
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-    ASSERT_EQ(ruid, 1000u);
-    ASSERT_EQ(euid, 0u);
-    ASSERT_EQ(suid, 1000u);
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
 
     // setreuid(-1, -1) should be a complete no-op
     ASSERT_EQ(setreuid(-1, -1), 0);
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-
-    EXPECT_EQ(ruid, 1000u) << "setreuid(-1,-1) should not change ruid";
-    EXPECT_EQ(euid, 0u) << "setreuid(-1,-1) should not change euid";
-    EXPECT_EQ(suid, 1000u) << "setreuid(-1,-1) should not change saved_uid";
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u))
+        << "setreuid(-1,-1) should not change credentials";
   });
 }
 
@@ -138,34 +130,22 @@ TEST(PrctlTest, SetreuidNoopToPrivilegeEscalation) {
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
-    uid_t ruid, euid, suid;
-
     // Step 1: Setuid-root binary state
     ASSERT_EQ(setresuid(1000, 0, 1000), 0);
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-    ASSERT_EQ(ruid, 1000u);
-    ASSERT_EQ(euid, 0u);
-    ASSERT_EQ(suid, 1000u);
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
 
     // Step 2: No-op call - should NOT corrupt saved_uid
     ASSERT_EQ(setreuid(-1, -1), 0);
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-    ASSERT_EQ(ruid, 1000u);
-    ASSERT_EQ(euid, 0u);
-    ASSERT_EQ(suid, 1000u);
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
 
     // Step 3: Drop euid
     ASSERT_EQ(seteuid(1000), 0);
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-    ASSERT_EQ(ruid, 1000u);
-    ASSERT_EQ(euid, 1000u);
-    ASSERT_EQ(suid, 1000u);
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
 
     // Step 4: Try to regain root - must fail
-    seteuid(0);
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-
-    EXPECT_NE(euid, 0u) << "Should not regain root after privilege drop";
+    EXPECT_THAT(seteuid(0), SyscallFailsWithErrno(EPERM));
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u))
+        << "Should not regain root after privilege drop";
   });
 }
 
@@ -183,12 +163,7 @@ TEST(PrctlTest, SetreuidRuidCannotUseSavedUid) {
     // Setup: uid=1000, euid=1000, saved_uid=0
     // Standard state after a setuid-root binary drops privileges
     ASSERT_EQ(setresuid(1000, 1000, 0), 0);
-
-    uid_t ruid, euid, suid;
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-    ASSERT_EQ(ruid, 1000u);
-    ASSERT_EQ(euid, 1000u);
-    ASSERT_EQ(suid, 0u);
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 1000u, 0u));
 
     // setreuid(0, -1) - ruid=saved_uid. Linux denies this with EPERM.
     int ret = setreuid(0, -1);
@@ -198,10 +173,7 @@ TEST(PrctlTest, SetreuidRuidCannotUseSavedUid) {
     }
 
     // Verify credentials are unchanged
-    ASSERT_EQ(getresuid(&ruid, &euid, &suid), 0);
-    EXPECT_EQ(ruid, 1000u);
-    EXPECT_EQ(euid, 1000u);
-    EXPECT_EQ(suid, 0u);
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 0u));
   });
 }
 
@@ -221,12 +193,7 @@ TEST(PrctlTest, SetregidRgidCannotUseSavedGid) {
     // particular clears CAP_SETGID so the setregid check below actually
     // exercises the saved_gid rule rather than being short-circuited by caps.
     ASSERT_EQ(setresuid(1000, 1000, 0), 0);
-
-    gid_t rgid, egid, sgid;
-    ASSERT_EQ(getresgid(&rgid, &egid, &sgid), 0);
-    ASSERT_EQ(rgid, 1000u);
-    ASSERT_EQ(egid, 1000u);
-    ASSERT_EQ(sgid, 0u);
+    ASSERT_TRUE(test_helper::CheckResGid(1000u, 1000u, 0u));
 
     // setregid(0, -1) - rgid=saved_gid. Linux denies this with EPERM.
     int ret = setregid(0, -1);
@@ -236,10 +203,7 @@ TEST(PrctlTest, SetregidRgidCannotUseSavedGid) {
     }
 
     // Verify credentials are unchanged
-    ASSERT_EQ(getresgid(&rgid, &egid, &sgid), 0);
-    EXPECT_EQ(rgid, 1000u);
-    EXPECT_EQ(egid, 1000u);
-    EXPECT_EQ(sgid, 0u);
+    EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 0u));
   });
 }
 
@@ -280,11 +244,7 @@ TEST(PrctlTest, SetresuidPrivilegeDropResetsFsuidAndCapabilities) {
     // Permanently drop saved_uid while leaving ruid/euid as -1.
     ASSERT_THAT(setresuid(-1, -1, 1000), SyscallSucceeds());
 
-    uid_t ruid, euid, suid;
-    ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
-    EXPECT_EQ(ruid, 1000u);
-    EXPECT_EQ(euid, 1000u);
-    EXPECT_EQ(suid, 1000u);
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
 
     // fsuid must have been reset to euid (1000), and cannot be raised back to 0.
     EXPECT_EQ(setfsuid(-1), 1000);
@@ -356,11 +316,7 @@ TEST(PrctlTest, SetreuidResetsFsuidWhenEuidUnchanged) {
 
     ASSERT_THAT(setreuid(1000, -1), SyscallSucceeds());
 
-    uid_t ruid, euid, suid;
-    ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
-    EXPECT_EQ(ruid, 1000u);
-    EXPECT_EQ(euid, 1000u);
-    EXPECT_EQ(suid, 1000u);
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
     EXPECT_EQ(setfsuid(-1), 1000);
     EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
     EXPECT_THAT(open(root_secret.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
@@ -423,11 +379,7 @@ TEST(PrctlTest, SetresgidAndSetregidPrivilegeDropResetsFsgid) {
 
     ASSERT_THAT(setresgid(-1, -1, 1000), SyscallSucceeds());
 
-    gid_t rgid, egid, sgid;
-    ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
-    EXPECT_EQ(rgid, 1000u);
-    EXPECT_EQ(egid, 1000u);
-    EXPECT_EQ(sgid, 1000u);
+    EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 1000u));
     EXPECT_EQ(setfsgid(-1), 1000);
     EXPECT_EQ(setfsgid(0), 1000);
     EXPECT_EQ(setfsgid(-1), 1000);
@@ -453,11 +405,7 @@ TEST(PrctlTest, SetresgidAndSetregidPrivilegeDropResetsFsgid) {
 
     ASSERT_THAT(setregid(1000, -1), SyscallSucceeds());
 
-    gid_t rgid, egid, sgid;
-    ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
-    EXPECT_EQ(rgid, 1000u);
-    EXPECT_EQ(egid, 1000u);
-    EXPECT_EQ(sgid, 1000u);
+    EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 1000u));
     EXPECT_EQ(setfsgid(-1), 1000);
 
     std::string after_drop = temp_dir.path() + "/after_setregid";

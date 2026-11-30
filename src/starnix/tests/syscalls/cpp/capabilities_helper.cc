@@ -261,4 +261,36 @@ fit::result<int, int> GetLastCap() {
   return ::testing::AssertionSuccess();
 }
 
+::testing::AssertionResult CheckResUid(uid_t expected_ruid, uid_t expected_euid,
+                                       uid_t expected_suid) {
+  uid_t ruid = 0, euid = 0, suid = 0;
+  if (getresuid(&ruid, &euid, &suid) != 0) {
+    int err = errno;
+    return ::testing::AssertionFailure()
+           << "getresuid() failed: " << strerror(err) << " (" << err << ")";
+  }
+  if (ruid != expected_ruid || euid != expected_euid || suid != expected_suid) {
+    return ::testing::AssertionFailure()
+           << "expected (ruid, euid, suid) = (" << expected_ruid << ", " << expected_euid << ", "
+           << expected_suid << "), got (" << ruid << ", " << euid << ", " << suid << ")";
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CheckResGid(gid_t expected_rgid, gid_t expected_egid,
+                                       gid_t expected_sgid) {
+  gid_t rgid = 0, egid = 0, sgid = 0;
+  if (getresgid(&rgid, &egid, &sgid) != 0) {
+    int err = errno;
+    return ::testing::AssertionFailure()
+           << "getresgid() failed: " << strerror(err) << " (" << err << ")";
+  }
+  if (rgid != expected_rgid || egid != expected_egid || sgid != expected_sgid) {
+    return ::testing::AssertionFailure()
+           << "expected (rgid, egid, sgid) = (" << expected_rgid << ", " << expected_egid << ", "
+           << expected_sgid << "), got (" << rgid << ", " << egid << ", " << sgid << ")";
+  }
+  return ::testing::AssertionSuccess();
+}
+
 }  // namespace test_helper
