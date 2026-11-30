@@ -205,7 +205,12 @@ fpromise::result<std::shared_ptr<ReadableStream>, zx_status_t> AudioOutput::Init
   // Ring buffers can be read concurrently by multiple streams, while each ReadableRingBuffer
   // object contains state for a single stream. Hence, create a duplicate object for each
   // destination link.
-  return fpromise::ok(pipeline_->dup_loopback());
+  auto loopback = pipeline_->dup_loopback();
+  if (!loopback) {
+    FX_LOGS(WARNING) << "Cannot initialize loopback link: output pipeline has no loopback stage";
+    return fpromise::error(ZX_ERR_NOT_SUPPORTED);
+  }
+  return fpromise::ok(std::move(loopback));
 }
 
 std::shared_ptr<OutputPipeline> AudioOutput::CreateOutputPipeline(

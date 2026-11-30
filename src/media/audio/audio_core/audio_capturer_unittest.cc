@@ -134,6 +134,29 @@ TEST_F(AudioCapturerTest, RegistersWithRouteGraphIfHasUsageStreamTypeAndBuffersD
   EXPECT_EQ(context().link_matrix().SourceLinkCount(*capturer_), 1u);
 }
 
+TEST_F(AudioCapturerTest, InitializeSourceLinkRejectsNullStream) {
+  EXPECT_EQ(context().link_matrix().SourceLinkCount(*capturer_), 0u);
+
+  zx::vmo duplicate;
+  ASSERT_EQ(
+      vmo_.duplicate(ZX_RIGHT_TRANSFER | ZX_RIGHT_WRITE | ZX_RIGHT_READ | ZX_RIGHT_MAP, &duplicate),
+      ZX_OK);
+
+  // AudioInput without a ring buffer returns fpromise::ok(nullptr) from InitializeDestLink.
+  fidl::InterfaceHandle<fuchsia::hardware::audio::StreamConfig> stream_config = {};
+  stream_config.set_channel(zx::channel());
+  auto input = AudioInput::Create(
+      "", context().process_config().device_config(), std::move(stream_config), &threading_model(),
+      &context().device_manager(), &context().link_matrix(), context().clock_factory());
+
+  context().route_graph().AddDeviceToRoutes(input.get());
+  fidl_capturer_->AddPayloadBuffer(0, std::move(duplicate));
+  RunLoopUntilIdle();
+
+  // BaseCapturer must reject the null stream rather than crashing or adding a broken link.
+  EXPECT_EQ(context().link_matrix().SourceLinkCount(*capturer_), 0u);
+}
+
 TEST_F(AudioCapturerTest, CanReleasePacketWithoutDroppingConnection) {
   bool channel_dropped = false;
   fidl_capturer_.set_error_handler([&channel_dropped](auto _) { channel_dropped = true; });

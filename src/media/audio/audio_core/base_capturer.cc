@@ -170,6 +170,10 @@ BaseCapturer::InitializeSourceLink(const AudioObject& source,
     BeginShutdown();
     return fpromise::error(ZX_ERR_BAD_STATE);
   }
+  if (!source_stream) {
+    FX_LOGS(WARNING) << "Cannot initialize source link with null stream";
+    return fpromise::error(ZX_ERR_BAD_STATE);
+  }
 
   switch (state_.load()) {
     // We are operational. Go ahead and add the input to our mix stage.

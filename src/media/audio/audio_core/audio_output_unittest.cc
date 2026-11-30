@@ -112,6 +112,7 @@ class TestAudioOutput : public AudioOutput {
   }
 
   using AudioOutput::FrameSpan;
+  using AudioOutput::InitializeDestLink;
   using AudioOutput::SetNextSchedTimeMono;
   void SetupMixTask(const DeviceConfig::OutputDeviceProfile& profile, uint32_t max_frames,
                     TimelineFunction clock_mono_to_output_frame) {
@@ -589,6 +590,34 @@ TEST_F(AudioOutputTest, UpdateOutputPipeline) {
   auto expected_transform = std::make_shared<MappedLoudnessTransform>(volume_curve);
   EXPECT_FLOAT_EQ(result_transform->Evaluate<1>({VolumeValue{.5}}),
                   expected_transform->Evaluate<1>({VolumeValue{.5}}));
+}
+
+// The default pipeline has a loopback stage, so InitializeDestLink succeeds. After
+// UpdateDeviceProfile swaps in a pipeline without one, it must fail instead of returning null.
+TEST_F(AudioOutputTest, InitializeDestLinkFailsAfterProfileDropsLoopback) {
+  SetupMixTask();
+  {
+    auto initial_result = audio_output_->InitializeDestLink(*audio_output_);
+    ASSERT_TRUE(initial_result.is_ok());
+    EXPECT_NE(initial_result.value(), nullptr);
+  }
+
+  auto pipeline_config = PipelineConfig::Default();
+  pipeline_config.mutable_root().loopback = false;
+  auto profile_params =
+      DeviceConfig::OutputDeviceProfile::Parameters{.pipeline_config = std::move(pipeline_config)};
+  bool updated_device_profile = false;
+  context().threading_model().FidlDomain().executor()->schedule_task(
+      audio_output_->UpdateDeviceProfile(profile_params)
+          .then([&updated_device_profile](fpromise::result<void, zx_status_t>& result) {
+            updated_device_profile = result.is_ok();
+          }));
+  RunLoopUntilIdle();
+  ASSERT_TRUE(updated_device_profile);
+
+  auto result = audio_output_->InitializeDestLink(*audio_output_);
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.error(), ZX_ERR_NOT_SUPPORTED);
 }
 
 }  // namespace
