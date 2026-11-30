@@ -857,6 +857,42 @@ mod tests {
         assert_eq!(update_sink.len(), 0);
     }
 
+    #[test]
+    fn test_supplicant_awaiting_msg3_stays_on_unexpected_msg() {
+        let mut env = test_util::FourwayTestEnv::new(test_util::HandshakeKind::Wpa2, 1, 3);
+
+        let msg1 = env.initiate(11.into());
+        let (msg2, _) = env.send_msg1_to_supplicant(msg1.keyframe(), 11.into());
+        let msg3 = env.send_msg2_to_authenticator(msg2.keyframe(), 12.into());
+
+        // Construct a FourwayHandshakeFrame carrying Message 2 to exercise the unexpected_msg arm
+        // of supplicant::State::AwaitingMsg3 directly.
+        let verified_msg2 = Dot11VerifiedKeyFrame::from_frame(
+            msg2.keyframe(),
+            &Role::Authenticator,
+            &test_util::get_rsne_protection(),
+            11,
+        )
+        .expect("error verifying msg2");
+        let unexpected_frame = FourwayHandshakeFrame(verified_msg2);
+        match &mut env.supplicant {
+            Fourway::Supplicant(state_machine) => {
+                let mut sink = UpdateSink::default();
+                state_machine
+                    .replace_state(|state| state.on_eapol_key_frame(&mut sink, unexpected_frame));
+                assert!(sink.is_empty());
+                assert!(matches!(state_machine.as_ref(), supplicant::State::AwaitingMsg3 { .. }));
+            }
+            Fourway::Authenticator(_) => panic!("expected Supplicant"),
+        }
+
+        // Valid Message 3 still succeeds afterwards.
+        let (msg4, s_ptk, s_gtk) = env.send_msg3_to_supplicant(msg3.keyframe(), 12.into());
+        let (a_ptk, a_gtk) = env.send_msg4_to_authenticator(msg4.keyframe(), 13.into());
+        assert_eq!(s_ptk, a_ptk);
+        assert_eq!(s_gtk, a_gtk);
+    }
+
     // First messages of 4-Way Handshake must carry a zeroed IV in all protocol versions.
 
     #[test]

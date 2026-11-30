@@ -302,7 +302,13 @@ impl State {
                                 error!("error: {}", e);
                                 // Note: No need to generate a new SNonce as the received frame is
                                 // dropped.
-                                State::AwaitingMsg1 { pmk, cfg, snonce }
+                                State::AwaitingMsg3 {
+                                    pmk,
+                                    ptk,
+                                    cfg,
+                                    snonce,
+                                    anonce: expected_anonce,
+                                }
                             }
                             Ok((msg4, gtk, igtk)) => {
                                 update_sink.push(SecAssocUpdate::TxEapolKeyFrame {
@@ -326,7 +332,7 @@ impl State {
                             Error::UnexpectedHandshakeMessage(unexpected_msg.into())
                         );
                         // Note: No need to generate a new SNonce as the received frame is dropped.
-                        State::AwaitingMsg1 { pmk, cfg, snonce }
+                        State::AwaitingMsg3 { pmk, ptk, cfg, snonce, anonce: expected_anonce }
                     }
                 }
             }

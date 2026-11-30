@@ -929,6 +929,95 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_mic_msg3_does_not_abort_handshake() {
+        let mut supplicant = test_util::get_wpa2_supplicant();
+        let mut updates = vec![];
+        supplicant.start(&mut updates).expect("Failed starting Supplicant");
+        test_util::expect_reported_status(&updates[..], SecAssocStatus::PmkSaEstablished);
+
+        let (result, updates) = send_fourway_msg1(&mut supplicant, |msg1| {
+            msg1.key_frame_fields.key_replay_counter.set(1);
+        });
+        assert!(result.is_ok());
+        let msg2 = expect_eapol_resp(&updates[..]);
+        let snonce = msg2.keyframe().key_frame_fields.key_nonce;
+        let ptk = test_util::get_ptk(&ANONCE[..], &snonce[..]);
+
+        // Inject a forged Message 3 with matching ANonce and invalid MIC.
+        let bad_msg3 = test_util::get_wpa2_4whs_msg3_with_mic_modifier(
+            &ptk,
+            &ANONCE[..],
+            &GTK,
+            |msg3| {
+                msg3.key_frame_fields.key_replay_counter = U64::new(2);
+            },
+            |mic| {
+                mic[0] ^= 0xFF;
+            },
+        );
+        let mut bad_updates = UpdateSink::default();
+        supplicant
+            .on_eapol_frame(&mut bad_updates, eapol::Frame::Key(bad_msg3.keyframe()))
+            .expect("Failed processing invalid msg3");
+        assert!(bad_updates.is_empty(), "{:?}", bad_updates);
+        assert_matches!(supplicant.incomplete_reason(), Error::LikelyWrongCredential);
+
+        // Subsequent genuine Message 3 from the Authenticator should still complete the handshake.
+        let (result, updates) = send_fourway_msg3(&mut supplicant, &ptk, |msg3| {
+            msg3.key_frame_fields.key_replay_counter = U64::new(2);
+        });
+        assert!(result.is_ok());
+        expect_eapol_resp(&updates[..]);
+        assert_eq!(test_util::expect_reported_ptk(&updates[..]), ptk);
+        test_util::expect_reported_gtk(&updates[..]);
+        test_util::expect_reported_status(&updates[..], SecAssocStatus::EssSaEstablished);
+    }
+
+    #[test]
+    fn test_msg1_new_anonce_after_invalid_msg3_regenerates_snonce() {
+        let mut supplicant = test_util::get_wpa2_supplicant();
+        let mut updates = vec![];
+        supplicant.start(&mut updates).expect("Failed starting Supplicant");
+        test_util::expect_reported_status(&updates[..], SecAssocStatus::PmkSaEstablished);
+
+        let (result, updates) = send_fourway_msg1(&mut supplicant, |msg1| {
+            msg1.key_frame_fields.key_replay_counter.set(1);
+        });
+        assert!(result.is_ok());
+        let first_msg2 = expect_eapol_resp(&updates[..]);
+        let first_snonce = first_msg2.keyframe().key_frame_fields.key_nonce;
+        let first_ptk = test_util::get_ptk(&ANONCE[..], &first_snonce[..]);
+
+        // Inject an invalid Message 3 while awaiting Message 3.
+        let bad_msg3 = test_util::get_wpa2_4whs_msg3_with_mic_modifier(
+            &first_ptk,
+            &ANONCE[..],
+            &GTK,
+            |msg3| {
+                msg3.key_frame_fields.key_replay_counter = U64::new(2);
+            },
+            |mic| {
+                mic[0] ^= 0xFF;
+            },
+        );
+        let mut bad_updates = UpdateSink::default();
+        supplicant
+            .on_eapol_frame(&mut bad_updates, eapol::Frame::Key(bad_msg3.keyframe()))
+            .expect("Failed processing invalid msg3");
+        assert!(bad_updates.is_empty(), "{:?}", bad_updates);
+
+        // A subsequent Message 1 with a different ANonce must still regenerate SNonce.
+        let (result, updates) = send_fourway_msg1(&mut supplicant, |msg1| {
+            msg1.key_frame_fields.key_replay_counter.set(3);
+            msg1.key_frame_fields.key_nonce = [99; 32];
+        });
+        assert!(result.is_ok());
+        let second_msg2 = expect_eapol_resp(&updates[..]);
+        let second_snonce = second_msg2.keyframe().key_frame_fields.key_nonce;
+        assert_ne!(first_snonce, second_snonce);
+    }
+
+    #[test]
     fn test_zero_key_replay_counter_valid_msg3() {
         let mut supplicant = test_util::get_wpa2_supplicant();
         let mut updates = vec![];
