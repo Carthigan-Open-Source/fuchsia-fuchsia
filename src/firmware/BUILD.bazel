@@ -10,6 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/firmware/lib/abr/test:host_tests",
         "//src/firmware/lib/zbi-rs:host_tests",
     ],
 )
