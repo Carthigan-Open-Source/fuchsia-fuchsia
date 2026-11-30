@@ -1269,7 +1269,7 @@ TEST_F(PowerTest, PowerDownResumeContinuesOnDegradedLanes) {
 
   SetPowerLevelSync(Ufs::kPowerLevelOn);
   ASSERT_TRUE(dut_->IsResumed());
-  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u, 2u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u, 1u}));
   EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{2u, 1u}));
 
   fpromise::result<inspect::Hierarchy> hierarchy =
@@ -1278,7 +1278,7 @@ TEST_F(PowerTest, PowerDownResumeContinuesOnDegradedLanes) {
   const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
   ASSERT_NE(unipro, nullptr);
   EXPECT_EQ(
-      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveTxDataLanes")->value(), 2u);
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveTxDataLanes")->value(), 1u);
   EXPECT_EQ(
       unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveRxDataLanes")->value(), 1u);
 }

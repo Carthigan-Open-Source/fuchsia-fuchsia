@@ -1725,9 +1725,53 @@ TEST_F(InitTest, RetryContinuesDegradedWhenSecondAttemptStillMissingLane) {
   ASSERT_NO_FATAL_FAILURE(StartDriver());
   EXPECT_EQ(link_startups.load(), 2u);
   EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
-  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{1u}));
   EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{1u}));
   EXPECT_EQ(uic.GetDmeSets(PA_PWRMode).size(), 1u);
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
+  ASSERT_NE(unipro, nullptr);
+  EXPECT_EQ(
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveTxDataLanes")->value(), 1u);
+  EXPECT_EQ(
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveRxDataLanes")->value(), 1u);
+}
+
+TEST_F(InitTest, AsymmetricConnectedLanesProgramSymmetricActiveLanes) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetMibValue(PA_AvailTxDataLanes, 2);
+  uic.SetMibValue(PA_AvailRxDataLanes, 2);
+  uic.SetMibValue(PA_ConnectedTxDataLanes, 1);
+  uic.SetMibValue(PA_ConnectedRxDataLanes, 2);
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(link_startups.load(), 2u);
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{1u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{1u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_PWRMode).size(), 1u);
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
+  ASSERT_NE(unipro, nullptr);
+  EXPECT_EQ(
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveTxDataLanes")->value(), 1u);
+  EXPECT_EQ(
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveRxDataLanes")->value(), 1u);
 }
 
 TEST_F(InitTest, SharedRetryBudgetAcceptsDegradedLinkAfterEarlierError) {
@@ -1779,7 +1823,7 @@ TEST_F(InitTest, SharedRetryBudgetAcceptsDegradedLinkAfterEarlierError) {
   ASSERT_NO_FATAL_FAILURE(StartDriver());
   EXPECT_EQ(link_startups.load(), 2u);
   EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
-  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u, 2u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u, 1u}));
   EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{2u, 1u}));
 }
 
@@ -1892,8 +1936,9 @@ TEST_F(InitTest, PeerAvailableLanesMatchOppositeDirection) {
 
   ASSERT_NO_FATAL_FAILURE(StartDriver());
   EXPECT_EQ(ReadBringUpRetries(*dut_), 0u);
+  // Active lanes are clamped symmetrically to min(connected_tx, connected_rx).
   EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{1u}));
-  EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{2u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{1u}));
   // Only host TX connected fewer lanes than the host has, so only peer RX is read.
   EXPECT_EQ(uic.GetDmeGetCount(PA_AvailRxDataLanes, /*peer=*/true), 1u);
   EXPECT_EQ(uic.GetDmeGetCount(PA_AvailTxDataLanes, /*peer=*/true), 0u);

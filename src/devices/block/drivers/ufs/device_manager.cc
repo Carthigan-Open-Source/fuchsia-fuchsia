@@ -1054,11 +1054,20 @@ zx::result<DeviceManager::UicPowerModeResult> DeviceManager::ConfigureUicPowerMo
   }
   const uint32_t hs_gear = std::min(max_rx_hs_gear, peer_max_rx_hs_gear);
 
-  // Set data lanes.
-  if (zx::result<> result = DmeSet(PA_ActiveTxDataLanes, tx_lanes); result.is_error()) {
+  // UFS 4.0 (JESD220F) section 9.6.6, Table 9.2 note specifies that a device supports one TX and
+  // one RX lane, or two of each. Clamp asymmetric connected counts to the smaller side so we never
+  // request an asymmetric power mode.
+  const uint32_t active_lanes = std::min(tx_lanes, rx_lanes);
+  if (tx_lanes != rx_lanes) {
+    fdf::warn(
+        "Asymmetric connected data lanes (tx={}, rx={}); programming {} active lane(s) per "
+        "direction",
+        tx_lanes, rx_lanes, active_lanes);
+  }
+  if (zx::result<> result = DmeSet(PA_ActiveTxDataLanes, active_lanes); result.is_error()) {
     return result.take_error();
   }
-  if (zx::result<> result = DmeSet(PA_ActiveRxDataLanes, rx_lanes); result.is_error()) {
+  if (zx::result<> result = DmeSet(PA_ActiveRxDataLanes, active_lanes); result.is_error()) {
     return result.take_error();
   }
 
@@ -1149,7 +1158,7 @@ zx::result<DeviceManager::UicPowerModeResult> DeviceManager::ConfigureUicPowerMo
   constexpr uint32_t kRxBitShift = 4;
   constexpr uint32_t kPwrMode = kFastMode << kRxBitShift | kFastMode;
   if (zx::result<> result = DmeSet(PA_PWRMode, kPwrMode); result.is_error()) {
-    LogRejectedPowerMode(tx_lanes, rx_lanes, hs_gear, adapt_type, kPwrMode, result);
+    LogRejectedPowerMode(active_lanes, active_lanes, hs_gear, adapt_type, kPwrMode, result);
     return result.take_error();
   }
 
@@ -1194,8 +1203,8 @@ zx::result<DeviceManager::UicPowerModeResult> DeviceManager::ConfigureUicPowerMo
     }
   }
 
-  properties_.pa_active_tx_data_lanes.Set(tx_lanes);
-  properties_.pa_active_rx_data_lanes.Set(rx_lanes);
+  properties_.pa_active_tx_data_lanes.Set(active_lanes);
+  properties_.pa_active_rx_data_lanes.Set(active_lanes);
   properties_.pa_max_rx_hs_gear.Set(max_rx_hs_gear);
   properties_.pa_tx_gear.Set(hs_gear);
   properties_.pa_rx_gear.Set(hs_gear);
@@ -1205,8 +1214,8 @@ zx::result<DeviceManager::UicPowerModeResult> DeviceManager::ConfigureUicPowerMo
   properties_.power_mode.Set(kPwrMode);
 
   if (!uic_power_mode_logged_) {
-    fdf::info("Configured UIC power mode: HS-G{}, tx_lanes={}, rx_lanes={}", hs_gear, tx_lanes,
-              rx_lanes);
+    fdf::info("Configured UIC power mode: HS-G{}, tx_lanes={}, rx_lanes={}", hs_gear, active_lanes,
+              active_lanes);
     uic_power_mode_logged_ = true;
   }
 
