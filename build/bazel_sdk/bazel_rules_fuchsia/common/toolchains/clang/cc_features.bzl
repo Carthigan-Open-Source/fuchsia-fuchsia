@@ -430,13 +430,14 @@ def get_default_compile_flags_feature(
     ]
 
     # Already in @fuchsia_build_info//default_build_flags (language, no_exceptions,
-    # no-template-backtrace-limit, relative_paths, symbol_visibility_hidden):
+    # no-template-backtrace-limit, relative_paths, symbol_visibility_hidden).
+    # no_rtti is applied conditionally in a separate OOT flag_set below so it
+    # is omitted when ubsan is active.
     oot_only_ccflags = [] if use_default_build_flags else [
         # NOTE: In-tree //build/config:language uses -std=c++23, but OOT keeps
         # -std=c++20 to avoid breaking petals.
         _flag_configs.language_cxx20,
         _flag_configs.no_exceptions,
-        _flag_configs.no_rtti,
         _flag_configs.no_template_backtrace_limit,
         _flag_configs.relpath_debug_info,
         _flag_configs.symbol_visibility_hidden,
@@ -449,14 +450,15 @@ def get_default_compile_flags_feature(
 
     # Already in @fuchsia_build_info//default_build_flags (color_diagnostics,
     # cpu_baseline, default_debuginfo, default_linker_gc, no_exceptions,
-    # no_frame_pointers, icf, relative_paths, shared_library_config):
+    # no_frame_pointers, icf, relative_paths, shared_library_config).
+    # no_rtti is applied conditionally in a separate OOT flag_set below so it
+    # is omitted when ubsan is active.
     oot_only_ldflags = [] if use_default_build_flags else [
         _flag_configs.color_diagnostics,
         _flag_configs.debuginfo,
         _flag_configs.linker_gc,
         _flag_configs.no_exceptions,
         _flag_configs.no_frame_pointers,
-        _flag_configs.no_rtti,
         _flag_configs.icf,
         _flag_configs.relpath_debug_info,
     ] + cpu_baseline_flag_configs
@@ -512,6 +514,16 @@ def get_default_compile_flags_feature(
             #     //build/config/BUILD.gn:clang_defaults,
             # )
         ] + ([] if use_default_build_flags else [
+            # Apply -fno-rtti unless ubsan is enabled (UBSan's vptr check
+            # requires RTTI; matches GN _ubsan_remove_common_configs and
+            # in-tree default_build_flags gating).
+            flag_set(
+                actions = _all_cpp_compile_actions,
+                flag_groups = _iter_ccflags([
+                    _flag_configs.no_rtti,
+                ]),
+                with_features = [with_feature_set(not_features = ["ubsan"])],
+            ),
             # These are cflags that will be added to dbg builds
             flag_set(
                 actions = _all_compile_actions,
@@ -549,6 +561,16 @@ def get_default_compile_flags_feature(
                     ]) if target_os == "fuchsia" else []
                 ),
             ),
+        ] + ([] if use_default_build_flags else [
+            # Apply -fno-rtti to link actions unless ubsan is enabled.
+            flag_set(
+                actions = _all_link_actions,
+                flag_groups = _iter_ldflags([
+                    _flag_configs.no_rtti,
+                ]),
+                with_features = [with_feature_set(not_features = ["ubsan"])],
+            ),
+        ]) + [
             # LINT.IfChange(symbol_no_undefined)
             # This is subtle, normally all binaries (executables and
             # shared libraries) should be linked with --no-undefined.
