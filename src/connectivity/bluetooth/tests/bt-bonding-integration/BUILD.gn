@@ -9,6 +9,7 @@ rustc_test("bt_bonding_integration_tests") {
   edition = "2024"
   source_root = "src/lib.rs"
   deps = [
+    "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
     "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
     "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
     "//src/connectivity/bluetooth/testing/bt-test-harness",
@@ -27,9 +28,9 @@ fuchsia_test_component("bt-bonding-integration-tests-component") {
 }
 
 fuchsia_test_package("bt-bonding-integration-tests") {
-  # These tests intentionally provide malformed bonding data to bt-host. Because
-  # this data is only expected to come from trusted sources in prod, bt-host
-  # logs this failure at an ERROR level.
+  # HostHarness tears down the virtual HCI emulator while bt-host is running,
+  # causing bt-host to log ERROR messages when the Vendor/HciTransport FIDL
+  # channels close.
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
