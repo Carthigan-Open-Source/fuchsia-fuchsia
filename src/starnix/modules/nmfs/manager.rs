@@ -395,60 +395,104 @@ mod tests {
         });
     }
 
+    struct TestNetworkManager {
+        manager: Option<NetworkManager>,
+        server_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for TestNetworkManager {
+        type Target = NetworkManager;
+
+        fn deref(&self) -> &Self::Target {
+            self.manager.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for TestNetworkManager {
+        fn drop(&mut self) {
+            // Drop `NetworkManager` first to close the synchronous FIDL proxy channel so the
+            // mock server thread exits cleanly.
+            self.manager.take();
+            if let Some(handle) = self.server_thread.take() {
+                if std::thread::panicking() {
+                    let _ = handle.join();
+                } else {
+                    handle.join().expect("mock NetworkRegistry server panicked");
+                }
+            }
+        }
+    }
+
     // Set the `NetworkRegistryMarker` in the NetworkManager and mock out
     // the responses to `NetworkRegistryRequest`s with provided results.
     fn setup_proxy(
         inspect_node: &fuchsia_inspect::Node,
         results: Vec<Result<(), NetworkManagerError>>,
-    ) -> NetworkManager {
-        let (proxy, mut stream) = fidl::endpoints::create_sync_proxy_and_stream::<
-            fnp_properties::NetworkRegistryMarker,
-        >();
+    ) -> TestNetworkManager {
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<fnp_properties::NetworkRegistryMarker>();
+        let proxy = fnp_properties::NetworkRegistrySynchronousProxy::new(client_end.into_channel());
         let manager = NetworkManager::new_with_proxy(proxy, inspect_node);
 
         let mut results = results.into_iter();
-        fuchsia_async::Task::spawn(async move {
-            while let Some(item) = stream.next().await {
-                let result = results
-                    .next()
-                    .expect("there should be an equivalent # of results and requests");
-                match item.expect("receive request") {
-                    fnp_properties::NetworkRegistryRequest::SetDefault {
-                        network_id: _,
-                        responder,
-                    } => {
-                        let res = result.map_err(|e| match e {
-                            NetworkManagerError::SetDefault(err) => err,
-                            _ => unreachable!("should have been SetDefault error variant"),
-                        });
-                        responder.send(res).expect("respond to SetDefault");
+        // Serve the mock FIDL server on a dedicated thread so synchronous FIDL calls on `proxy`
+        // do not deadlock against tasks queued on the test executor.
+        let server_thread = std::thread::Builder::new()
+            .name("nmfs-mock-netcfg".to_string())
+            .spawn(move || {
+                fuchsia_async::LocalExecutor::default().run_singlethreaded(async move {
+                    let mut stream = server_end.into_stream();
+                    while let Some(item) = stream.next().await {
+                        let result = results
+                            .next()
+                            .expect("there should be an equivalent # of results and requests");
+                        match item.expect("receive request") {
+                            fnp_properties::NetworkRegistryRequest::SetDefault {
+                                network_id: _,
+                                responder,
+                            } => {
+                                let res = result.map_err(|e| match e {
+                                    NetworkManagerError::SetDefault(err) => err,
+                                    _ => unreachable!("should have been SetDefault error variant"),
+                                });
+                                responder.send(res).expect("respond to SetDefault");
+                            }
+                            fnp_properties::NetworkRegistryRequest::Add {
+                                network: _,
+                                responder,
+                            } => {
+                                let res = result.map_err(|e| match e {
+                                    NetworkManagerError::Add(err) => err,
+                                    _ => unreachable!("should have been Add error variant"),
+                                });
+                                responder.send(res).expect("respond to Add");
+                            }
+                            fnp_properties::NetworkRegistryRequest::Update {
+                                network: _,
+                                responder,
+                            } => {
+                                let res = result.map_err(|e| match e {
+                                    NetworkManagerError::Update(err) => err,
+                                    _ => unreachable!("should have been Update error variant"),
+                                });
+                                responder.send(res).expect("respond to Update");
+                            }
+                            fnp_properties::NetworkRegistryRequest::Remove {
+                                network_id: _,
+                                responder,
+                            } => {
+                                let res = result.map_err(|e| match e {
+                                    NetworkManagerError::Remove(err) => err,
+                                    _ => unreachable!("should have been Remove error variant"),
+                                });
+                                responder.send(res).expect("respond to Remove");
+                            }
+                        }
                     }
-                    fnp_properties::NetworkRegistryRequest::Add { network: _, responder } => {
-                        let res = result.map_err(|e| match e {
-                            NetworkManagerError::Add(err) => err,
-                            _ => unreachable!("should have been Add error variant"),
-                        });
-                        responder.send(res).expect("respond to Add");
-                    }
-                    fnp_properties::NetworkRegistryRequest::Update { network: _, responder } => {
-                        let res = result.map_err(|e| match e {
-                            NetworkManagerError::Update(err) => err,
-                            _ => unreachable!("should have been Update error variant"),
-                        });
-                        responder.send(res).expect("respond to Update");
-                    }
-                    fnp_properties::NetworkRegistryRequest::Remove { network_id: _, responder } => {
-                        let res = result.map_err(|e| match e {
-                            NetworkManagerError::Remove(err) => err,
-                            _ => unreachable!("should have been Remove error variant"),
-                        });
-                        responder.send(res).expect("respond to Remove");
-                    }
-                }
-            }
-        })
-        .detach();
-        manager
+                });
+            })
+            .expect("spawn mock NetworkRegistry server thread");
+        TestNetworkManager { manager: Some(manager), server_thread: Some(server_thread) }
     }
 
     // Mock of private `manager::SeenSentData` to use for
@@ -475,7 +519,7 @@ mod tests {
         SeenSentData { seen: 2, sent: 0 };
         "all_errors"
     )]
-    #[::fuchsia::test(threads = 2)]
+    #[::fuchsia::test]
     async fn test_set_default_network_id_with_proxy(
         results: Vec<Result<(), NetworkManagerError>>,
         expected_data: SeenSentData,
@@ -528,7 +572,7 @@ mod tests {
         SeenSentData { seen: 2, sent: 0 };
         "all_errors"
     )]
-    #[::fuchsia::test(threads = 2)]
+    #[::fuchsia::test]
     async fn test_add_network_with_proxy(
         results: Vec<Result<(), NetworkManagerError>>,
         expected_data: SeenSentData,
@@ -591,7 +635,7 @@ mod tests {
         SeenSentData { seen: 2, sent: 0 };
         "all_errors"
     )]
-    #[::fuchsia::test(threads = 2)]
+    #[::fuchsia::test]
     async fn test_update_network_with_proxy(
         results: Vec<Result<(), NetworkManagerError>>,
         expected_data: SeenSentData,
@@ -652,7 +696,7 @@ mod tests {
         SeenSentData { seen: 1, sent: 0 };
         "error"
     )]
-    #[::fuchsia::test(threads = 2)]
+    #[::fuchsia::test]
     async fn test_remove_network_with_proxy(
         results: Vec<Result<(), NetworkManagerError>>,
         expected_data: SeenSentData,
@@ -702,7 +746,7 @@ mod tests {
         });
     }
 
-    #[::fuchsia::test(threads = 2)]
+    #[::fuchsia::test]
     async fn test_multiple_operations_with_proxy() {
         let inspector = fuchsia_inspect::Inspector::default();
         let results = vec![
