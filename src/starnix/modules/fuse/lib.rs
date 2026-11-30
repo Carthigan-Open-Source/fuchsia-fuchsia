@@ -36,7 +36,7 @@ use starnix_sync::{
     FuseNodeStateLock, LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepWriteGuard,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
-use starnix_types::time::{NANOS_PER_SECOND, duration_from_timespec, time_from_timespec};
+use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
 use starnix_uapi::device_id::DeviceId;
@@ -62,6 +62,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 const FUSE_ROOT_ID_U64: u64 = uapi::FUSE_ROOT_ID as u64;
 const CONFIGURATION_AVAILABLE_EVENT: u64 = u64::MAX;
+const FUSE_MODE_MASK: FileMode =
+    FileMode::from_bits(FileMode::IFMT.bits() | FileMode::PERMISSIONS.bits());
 
 uapi::check_arch_independent_layout! {
     fuse_access_in {}
@@ -115,14 +117,55 @@ pub fn open_fuse_device(
     Ok(Box::new(DevFuse { connection }))
 }
 
-fn attr_valid_to_duration(
-    attr_valid: u64,
-    attr_valid_nsec: u32,
-) -> Result<zx::MonotonicDuration, Errno> {
-    duration_from_timespec(uapi::timespec {
-        tv_sec: i64::try_from(attr_valid).unwrap_or(i64::MAX),
-        tv_nsec: attr_valid_nsec.into(),
-    })
+fn attr_valid_to_duration(attr_valid: u64, attr_valid_nsec: u32) -> zx::MonotonicDuration {
+    let clamped_nsec = std::cmp::min(attr_valid_nsec, (NANOS_PER_SECOND - 1) as u32);
+    zx::MonotonicDuration::from_seconds(i64::try_from(attr_valid).unwrap_or(i64::MAX))
+        + zx::MonotonicDuration::from_nanos(i64::from(clamped_nsec))
+}
+
+fn attr_time_to_instant<T: zx::Timeline>(sec: u64, nsec: u32) -> zx::Instant<T> {
+    // Match Linux FUSE attribute timestamp normalization: clamp `tv_nsec` to
+    // `NANOS_PER_SECOND - 1` without carrying into `tv_sec`, and treat `sec` as signed `i64`.
+    let clamped_nsec = std::cmp::min(nsec, (NANOS_PER_SECOND - 1) as u32);
+    let nanos = (i128::from(sec as i64) * i128::from(NANOS_PER_SECOND) + i128::from(clamped_nsec))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    zx::Instant::from_nanos(nanos)
+}
+
+fn is_valid_fuse_file_type(mode: FileMode) -> bool {
+    matches!(
+        mode.fmt(),
+        FileMode::IFREG
+            | FileMode::IFDIR
+            | FileMode::IFLNK
+            | FileMode::IFCHR
+            | FileMode::IFBLK
+            | FileMode::IFIFO
+            | FileMode::IFSOCK
+    )
+}
+
+fn validate_fuse_attr(attributes: &uapi::fuse_attr) -> Result<(), Errno> {
+    if !is_valid_fuse_file_type(FileMode::from_bits(attributes.mode))
+        || attributes.size > i64::MAX as u64
+    {
+        return error!(EIO);
+    }
+    Ok(())
+}
+
+fn validate_new_entry(
+    entry: &uapi::fuse_entry_out,
+    expected_file_type: FileMode,
+) -> Result<(), Errno> {
+    if entry.nodeid == 0 || entry.nodeid == FUSE_ROOT_ID_U64 {
+        return error!(EIO);
+    }
+    validate_fuse_attr(&entry.attr)?;
+    if FileMode::from_bits(entry.attr.mode).fmt() != expected_file_type {
+        return error!(EIO);
+    }
+    Ok(())
 }
 
 impl FileOps for DevFuse {
@@ -647,7 +690,7 @@ impl FuseNode {
         FuseNode::update_node_info_from_attr(
             &mut info,
             attr,
-            attr_valid_to_duration(attr_valid, attr_valid_nsec)?,
+            attr_valid_to_duration(attr_valid, attr_valid_nsec),
             &self.attributes_valid_until,
         )?;
         node.sync_cached_mode(info.mode);
@@ -658,36 +701,57 @@ impl FuseNode {
         self.attributes_valid_until.store(zx::MonotonicInstant::INFINITE_PAST, Ordering::Relaxed);
     }
 
+    /// Validates `attributes` before mutating `info`, returning `EIO` without modifying `info` on
+    /// failure.
     fn update_node_info_from_attr(
         info: &mut FsNodeInfo,
         attributes: uapi::fuse_attr,
         attr_valid_duration: zx::MonotonicDuration,
         node_attributes_valid_until: &AtomicMonotonicInstant,
     ) -> Result<(), Errno> {
-        info.mode = FileMode::from_bits(attributes.mode);
-        info.size = attributes.size.try_into().map_err(|_| errno!(EINVAL))?;
-        info.blocks = attributes.blocks.try_into().map_err(|_| errno!(EINVAL))?;
-        info.blksize = attributes.blksize.try_into().map_err(|_| errno!(EINVAL))?;
+        validate_fuse_attr(&attributes)?;
+        Self::apply_validated_attr(
+            info,
+            attributes,
+            attr_valid_duration,
+            node_attributes_valid_until,
+        );
+        Ok(())
+    }
+
+    fn apply_validated_attr(
+        info: &mut FsNodeInfo,
+        attributes: uapi::fuse_attr,
+        attr_valid_duration: zx::MonotonicDuration,
+        node_attributes_valid_until: &AtomicMonotonicInstant,
+    ) {
+        info.mode = FileMode::from_bits(attributes.mode) & FUSE_MODE_MASK;
+        info.size = attributes.size as usize;
+        info.blocks = attributes.blocks as usize;
+        info.blksize = attributes.blksize as usize;
         info.uid = attributes.uid;
         info.gid = attributes.gid;
-        info.link_count = attributes.nlink.try_into().map_err(|_| errno!(EINVAL))?;
-        info.time_status_change = time_from_timespec(uapi::timespec {
-            tv_sec: attributes.ctime as i64,
-            tv_nsec: attributes.ctimensec as i64,
-        })?;
-        info.time_access = time_from_timespec(uapi::timespec {
-            tv_sec: attributes.atime as i64,
-            tv_nsec: attributes.atimensec as i64,
-        })?;
-        info.time_modify = time_from_timespec(uapi::timespec {
-            tv_sec: attributes.mtime as i64,
-            tv_nsec: attributes.mtimensec as i64,
-        })?;
+        info.link_count = attributes.nlink as usize;
+        info.time_status_change = attr_time_to_instant(attributes.ctime, attributes.ctimensec);
+        info.time_access = attr_time_to_instant(attributes.atime, attributes.atimensec);
+        info.time_modify = attr_time_to_instant(attributes.mtime, attributes.mtimensec);
         info.rdev = DeviceId::from_bits(attributes.rdev as u64);
 
         node_attributes_valid_until
             .store(zx::MonotonicInstant::after(attr_valid_duration), Ordering::Relaxed);
-        Ok(())
+    }
+
+    /// Validates a newly created or linked `fuse_entry_out` against `expected_file_type` and
+    /// builds its `FsNodeHandle`.
+    fn fs_node_from_new_entry(
+        &self,
+        node: &FsNode,
+        name: &FsStr,
+        entry: &uapi::fuse_entry_out,
+        expected_file_type: FileMode,
+    ) -> Result<FsNodeHandle, Errno> {
+        validate_new_entry(entry, expected_file_type)?;
+        self.fs_node_from_entry(node, name, entry)
     }
 
     /// Build a FsNodeHandle from a FuseResponse that is expected to be a FuseResponse::Entry.
@@ -700,11 +764,15 @@ impl FuseNode {
         if entry.nodeid == 0 {
             return error!(ENOENT);
         }
-        let attr_valid_duration = attr_valid_to_duration(entry.attr_valid, entry.attr_valid_nsec)?;
+        if entry.nodeid == FUSE_ROOT_ID_U64 {
+            return error!(EIO);
+        }
+        validate_fuse_attr(&entry.attr)?;
+        let attr_valid_duration = attr_valid_to_duration(entry.attr_valid, entry.attr_valid_nsec);
         let entry_valid_until = zx::MonotonicInstant::after(attr_valid_to_duration(
             entry.entry_valid,
             entry.entry_valid_nsec,
-        )?);
+        ));
         let mut created = false;
         let node = node.fs().get_and_validate_or_create_node(
             entry.nodeid,
@@ -717,12 +785,12 @@ impl FuseNode {
                 let fuse_node =
                     FuseNode::new(self.connection.clone(), entry.nodeid, entry.generation);
                 let mut info = FsNodeInfo::default();
-                FuseNode::update_node_info_from_attr(
+                FuseNode::apply_validated_attr(
                     &mut info,
                     entry.attr,
                     attr_valid_duration,
                     &fuse_node.attributes_valid_until,
-                )?;
+                );
                 Ok(FsNode::new_uncached(
                     entry.attr.ino,
                     fuse_node,
@@ -742,13 +810,13 @@ impl FuseNode {
             }
             if !created {
                 node.update_info(|info| {
-                    FuseNode::update_node_info_from_attr(
+                    FuseNode::apply_validated_attr(
                         info,
                         entry.attr,
                         attr_valid_duration,
                         &fuse_node.attributes_valid_until,
-                    )
-                })?;
+                    );
+                });
             }
         }
         Ok(node)
@@ -1155,7 +1223,9 @@ impl FileOps for FuseFileObject {
         for (dirent, name, entry) in dirents {
             if let Some(entry) = entry {
                 // nodeid == 0 means the server doesn't want to send entry info.
-                if entry.nodeid != 0 {
+                // Skip `.` and `..` so READDIRPLUS replies for reserved names (which may carry
+                // `FUSE_ROOT_ID`) are never passed to `fs_node_from_entry`.
+                if entry.nodeid != 0 && !DirEntry::is_reserved_name(name.as_ref()) {
                     if let Err(e) = node.fs_node_from_entry(file.node(), name.as_ref(), &entry) {
                         log_error!("Unable to prefill entry: {e:?}");
                     }
@@ -1320,21 +1390,21 @@ impl DirEntryOps for FuseDirEntry {
             return Ok(false);
         }
 
+        validate_fuse_attr(&attr)?;
+        let attr_valid_duration = attr_valid_to_duration(attr_valid, attr_valid_nsec);
+        let entry_valid_until =
+            zx::MonotonicInstant::after(attr_valid_to_duration(entry_valid, entry_valid_nsec));
         dir_entry.node.update_info(|info| {
-            FuseNode::update_node_info_from_attr(
+            FuseNode::apply_validated_attr(
                 info,
                 attr,
-                attr_valid_to_duration(attr_valid, attr_valid_nsec)?,
+                attr_valid_duration,
                 &node.attributes_valid_until,
-            )?;
-
-            self.valid_until.store(
-                zx::MonotonicInstant::after(attr_valid_to_duration(entry_valid, entry_valid_nsec)?),
-                VALID_UNTIL_ORDERING,
             );
+            self.valid_until.store(entry_valid_until, VALID_UNTIL_ORDERING);
+        });
 
-            Ok(true)
-        })
+        Ok(true)
     }
 }
 
@@ -1473,7 +1543,7 @@ impl FsNodeOps for FuseNode {
             let umask = current_task.fs().umask().bits();
             let mut connection = self.connection.lock();
 
-            if dev == DeviceId::NONE && !connection.no_create {
+            if mode.is_reg() && dev == DeviceId::NONE && !connection.no_create {
                 match connection.execute_operation(
                     current_task,
                     self,
@@ -1491,6 +1561,7 @@ impl FsNodeOps for FuseNode {
                         let FuseResponse::Create(response) = response else {
                             return error!(EINVAL);
                         };
+                        validate_new_entry(&response.entry, FileMode::IFREG)?;
 
                         let fuse_node = FuseNode::new(
                             self.connection.clone(),
@@ -1541,7 +1612,7 @@ impl FsNodeOps for FuseNode {
         };
 
         let entry = get_entry()?;
-        self.fs_node_from_entry(node, name, &entry)
+        self.fs_node_from_new_entry(node, name, &entry, mode.fmt())
     }
 
     fn mkdir(
@@ -1563,7 +1634,8 @@ impl FsNodeOps for FuseNode {
                 name: name.to_owned(),
             },
         )?;
-        self.fs_node_from_entry(node, name, response.entry().ok_or_else(|| errno!(EINVAL))?)
+        let entry = response.entry().ok_or_else(|| errno!(EINVAL))?;
+        self.fs_node_from_new_entry(node, name, entry, FileMode::IFDIR)
     }
 
     fn create_symlink(
@@ -1579,7 +1651,8 @@ impl FsNodeOps for FuseNode {
             self,
             FuseOperation::Symlink { target: target.to_owned(), name: name.to_owned() },
         )?;
-        self.fs_node_from_entry(node, name, response.entry().ok_or_else(|| errno!(EINVAL))?)
+        let entry = response.entry().ok_or_else(|| errno!(EINVAL))?;
+        self.fs_node_from_new_entry(node, name, entry, FileMode::IFLNK)
     }
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
@@ -1611,6 +1684,8 @@ impl FsNodeOps for FuseNode {
             },
         )?;
         let entry = response.entry().ok_or_else(|| errno!(EINVAL))?;
+        let expected_file_type = child.info().mode.fmt();
+        validate_new_entry(entry, expected_file_type)?;
         if entry.nodeid != child_node.nodeid || entry.generation != child_node.generation {
             return error!(EINVAL);
         }
@@ -1670,7 +1745,7 @@ impl FsNodeOps for FuseNode {
             FuseNode::update_node_info_from_attr(
                 info,
                 attr,
-                attr_valid_to_duration(attr_valid, attr_valid_nsec)?,
+                attr_valid_to_duration(attr_valid, attr_valid_nsec),
                 &self.attributes_valid_until,
             )?;
             Ok(())
@@ -1701,7 +1776,7 @@ impl FsNodeOps for FuseNode {
         has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
         let mut valid = 0u32;
-        // Nb: We don't have a mechanism for 'FATTR_*TIME_NOW'.
+        // Nb: There is no mechanism for 'FATTR_*TIME_NOW'.
         if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
             valid |= uapi::FATTR_MTIME;
         }
@@ -1718,14 +1793,17 @@ impl FsNodeOps for FuseNode {
             valid |= uapi::FATTR_GID;
         }
 
+        let atime = timespec_from_time(info.time_access);
+        let mtime = timespec_from_time(info.time_modify);
+        let ctime = timespec_from_time(info.time_status_change);
         let attributes = uapi::fuse_setattr_in {
             valid,
-            atime: (info.time_access.into_nanos() / NANOS_PER_SECOND) as u64,
-            mtime: (info.time_modify.into_nanos() / NANOS_PER_SECOND) as u64,
-            ctime: (info.time_status_change.into_nanos() / NANOS_PER_SECOND) as u64,
-            atimensec: (info.time_access.into_nanos() % NANOS_PER_SECOND) as u32,
-            mtimensec: (info.time_modify.into_nanos() % NANOS_PER_SECOND) as u32,
-            ctimensec: (info.time_status_change.into_nanos() % NANOS_PER_SECOND) as u32,
+            atime: atime.tv_sec as u64,
+            mtime: mtime.tv_sec as u64,
+            ctime: ctime.tv_sec as u64,
+            atimensec: atime.tv_nsec as u32,
+            mtimensec: mtime.tv_nsec as u32,
+            ctimensec: ctime.tv_nsec as u32,
             mode: info.mode.bits(),
             uid: info.uid,
             gid: info.gid,
@@ -1737,7 +1815,10 @@ impl FsNodeOps for FuseNode {
             self,
             FuseOperation::SetAttr(attributes),
         )?;
-        if let FuseResponse::Attr(_attr) = response { Ok(()) } else { error!(EINVAL) }
+        let FuseResponse::Attr(attr_out) = response else {
+            return error!(EINVAL);
+        };
+        validate_fuse_attr(&attr_out.attr)
     }
 
     fn get_xattr(

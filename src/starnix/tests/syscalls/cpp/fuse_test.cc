@@ -547,6 +547,12 @@ class FuseServer {
                                  reinterpret_cast<const char*>(in_payload) + sizeof(mkdir_in)));
         break;
       }
+      case FUSE_SYMLINK: {
+        const char* name = reinterpret_cast<const char*>(in_payload);
+        const char* target = name + strlen(name) + 1;
+        OK_OR_RETURN(HandleSymlink(node, in_header, name, target));
+        break;
+      }
       case FUSE_OPENDIR:
       case FUSE_OPEN: {
         struct fuse_open_in open_in = {};
@@ -731,6 +737,12 @@ class FuseServer {
     fuse_entry_out entry_out;
     node->PopulateEntry(entry_out);
     return WriteStructResponse(in_header, entry_out);
+  }
+
+  virtual testing::AssertionResult HandleSymlink(const std::shared_ptr<Node>& dir_node,
+                                                 const struct fuse_in_header& in_header,
+                                                 const char* name, const char* target) {
+    return WriteDataFreeResponse(in_header, -ENOSYS);
   }
 
   virtual testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
@@ -3492,4 +3504,359 @@ TEST_F(FuseServerTest, FtruncateSendsFileHandle) {
             static_cast<uint32_t>(FATTR_SIZE | FATTR_FH));
   ASSERT_EQ(fstat(backing_fd.get(), &backing_st), 0) << strerror(errno);
   EXPECT_EQ(backing_st.st_size, 4096);
+}
+
+TEST_F(FuseServerTest, AttrTimestampsClampedAndNegativeSupported) {
+  class TimestampAttrServer : public FuseServer {
+   public:
+    void SetExtremeNodeId(uint64_t nodeid) { extreme_nodeid_ = nodeid; }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      fuse_entry_out entry_out = {};
+      if (!HandleLookupInner(dir_node, in_header, name, entry_out)) {
+        return testing::AssertionSuccess();
+      }
+      PopulateCustomAttr(name, entry_out.attr, entry_out.attr_valid, entry_out.attr_valid_nsec,
+                         entry_out.entry_valid, entry_out.entry_valid_nsec);
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      if (in_header.nodeid == FUSE_ROOT_ID) {
+        return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+      }
+      fuse_attr_out attr_out = {};
+      node->PopulateAttr(attr_out);
+      uint64_t dummy_entry_valid = 0;
+      uint32_t dummy_entry_valid_nsec = 0;
+      PopulateCustomAttr(in_header.nodeid == extreme_nodeid_ ? "extreme" : "clamped", attr_out.attr,
+                         attr_out.attr_valid, attr_out.attr_valid_nsec, dummy_entry_valid,
+                         dummy_entry_valid_nsec);
+      return WriteStructResponse(in_header, attr_out);
+    }
+
+   private:
+    static void PopulateCustomAttr(const char* name, fuse_attr& attr, uint64_t& attr_valid,
+                                   uint32_t& attr_valid_nsec, uint64_t& entry_valid,
+                                   uint32_t& entry_valid_nsec) {
+      attr_valid = 0;
+      attr_valid_nsec = 2'000'000'000u;
+      entry_valid = std::numeric_limits<uint64_t>::max();
+      entry_valid_nsec = std::numeric_limits<uint32_t>::max();
+      if (strcmp(name, "extreme") == 0) {
+        attr.mode = S_IFREG | 0644;
+        attr.atime = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        attr.atimensec = 999'999'999u;
+        attr.mtime = static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+        attr.mtimensec = 123u;
+        attr.ctime = 0;
+        attr.ctimensec = 1'000'000'000u;
+      } else {
+        // Upper 16 mode bits are ignored by Linux FUSE (`(S_IFMT | 07777)` mask).
+        attr.mode = 0x12340000u | static_cast<uint32_t>(S_IFREG) | 0640u;
+        attr.size = 5;
+        attr.blocks = std::numeric_limits<uint64_t>::max();
+        attr.nlink = std::numeric_limits<uint32_t>::max();
+        attr.atime = static_cast<uint64_t>(-10);
+        attr.atimensec = 500'000'000u;
+        attr.mtime = 200;
+        attr.mtimensec = 1'500'000'000u;
+        attr.ctime = 300;
+        attr.ctimensec = std::numeric_limits<uint32_t>::max();
+      }
+    }
+
+    uint64_t extreme_nodeid_ = 0;
+  };
+
+  auto server = std::make_shared<TimestampAttrServer>();
+  server->fs().AddFileAtRoot("clamped");
+  std::shared_ptr<File> extreme_file = server->fs().AddFileAtRoot("extreme");
+  fuse_entry_out extreme_entry = {};
+  extreme_file->PopulateEntry(extreme_entry);
+  server->SetExtremeNodeId(extreme_entry.nodeid);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string clamped_path = GetMountDir() + "/clamped";
+  struct stat64 st = {};
+  ASSERT_THAT(fstatat64(AT_FDCWD, clamped_path.c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0640));
+  EXPECT_EQ(st.st_size, 5);
+  EXPECT_EQ(static_cast<uint64_t>(st.st_blocks), std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(st.st_nlink, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(st.st_atim.tv_sec, -10);
+  EXPECT_EQ(st.st_atim.tv_nsec, 500'000'000);
+  EXPECT_EQ(st.st_mtim.tv_sec, 200);
+  EXPECT_EQ(st.st_mtim.tv_nsec, 999'999'999);
+  EXPECT_EQ(st.st_ctim.tv_sec, 300);
+  EXPECT_EQ(st.st_ctim.tv_nsec, 999'999'999);
+
+  struct statx stx = {};
+  ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, clamped_path.c_str(), AT_SYMLINK_NOFOLLOW,
+                      STATX_BASIC_STATS, &stx),
+              SyscallSucceeds());
+  EXPECT_EQ(stx.stx_mode, static_cast<uint16_t>(S_IFREG | 0640));
+  EXPECT_EQ(stx.stx_blocks, std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(stx.stx_nlink, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(stx.stx_atime.tv_sec, -10);
+  EXPECT_EQ(stx.stx_atime.tv_nsec, 500'000'000u);
+  EXPECT_EQ(stx.stx_mtime.tv_sec, 200);
+  EXPECT_EQ(stx.stx_mtime.tv_nsec, 999'999'999u);
+  EXPECT_EQ(stx.stx_ctime.tv_sec, 300);
+  EXPECT_EQ(stx.stx_ctime.tv_nsec, 999'999'999u);
+
+  // Extreme int64 sec values must not fail with EINVAL.
+  std::string extreme_path = GetMountDir() + "/extreme";
+  struct statx extreme_stx = {};
+  ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, extreme_path.c_str(), AT_SYMLINK_NOFOLLOW,
+                      STATX_BASIC_STATS, &extreme_stx),
+              SyscallSucceeds());
+  EXPECT_GT(extreme_stx.stx_atime.tv_sec, 0);
+  EXPECT_LT(extreme_stx.stx_mtime.tv_sec, 0);
+  EXPECT_EQ(extreme_stx.stx_ctime.tv_sec, 0);
+  EXPECT_EQ(extreme_stx.stx_ctime.tv_nsec, 999'999'999u);
+}
+
+TEST_F(FuseServerTest, InvalidAttrRejectedWithEio) {
+  class InvalidAttrServer : public FuseServer {
+   public:
+    uint64_t MknodCount() const { return mknod_count_.load(std::memory_order_relaxed); }
+    uint64_t ReleaseCount() const { return release_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      fuse_entry_out entry_out = {};
+      if (!HandleLookupInner(dir_node, in_header, name, entry_out)) {
+        return testing::AssertionSuccess();
+      }
+      if (strcmp(name, "zero_ifmt") == 0) {
+        entry_out.attr.mode = 0644u;
+      } else if (strcmp(name, "bad_ifmt") == 0) {
+        entry_out.attr.mode = 0170000u | 0644u;
+      } else if (strcmp(name, "overflow_size") == 0) {
+        entry_out.attr.size = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1;
+      } else if (strcmp(name, "max_valid_size") == 0) {
+        entry_out.attr.size = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      } else if (strcmp(name, "root_nodeid") == 0) {
+        entry_out.nodeid = FUSE_ROOT_ID;
+      }
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+    testing::AssertionResult HandleMkdir(const std::shared_ptr<Node>& dir_node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_mkdir_in* mkdir_in,
+                                         const char* name) override {
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (!dir) {
+        return WriteDataFreeResponse(in_header, -ENOTDIR);
+      }
+      fuse_entry_out entry_out = {};
+      if (strcmp(name, "wrong_dir") == 0) {
+        // Return a regular file mode instead of S_IFDIR to verify type mismatch rejection.
+        std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+        node->PopulateEntry(entry_out);
+      } else {
+        std::shared_ptr<Directory> node = fs().AddDirAt(dir, std::string(name));
+        node->PopulateEntry(entry_out);
+        if (strcmp(name, "zero_dir") == 0) {
+          entry_out.nodeid = 0;
+        } else if (strcmp(name, "root_dir") == 0) {
+          entry_out.nodeid = FUSE_ROOT_ID;
+        }
+      }
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+    testing::AssertionResult HandleCreate(const std::shared_ptr<Node>& dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_create_in* create_in,
+                                          const char* name) override {
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (!dir) {
+        return WriteDataFreeResponse(in_header, -ENOTDIR);
+      }
+      struct response {
+        fuse_entry_out entry_out;
+        fuse_open_out open_out;
+      } response = {};
+      if (strcmp(name, "wrong_file") == 0) {
+        // Return a directory mode instead of S_IFREG to verify type mismatch rejection.
+        std::shared_ptr<Directory> node = fs().AddDirAt(dir, std::string(name));
+        node->PopulateEntry(response.entry_out);
+      } else if (strcmp(name, "overflow_file") == 0) {
+        std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+        node->PopulateEntry(response.entry_out);
+        response.entry_out.attr.size =
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1;
+      } else if (strcmp(name, "zero_file") == 0 || strcmp(name, "root_file") == 0) {
+        std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+        node->PopulateEntry(response.entry_out);
+        response.entry_out.nodeid = strcmp(name, "zero_file") == 0 ? 0 : FUSE_ROOT_ID;
+      } else {
+        ADD_FAILURE() << "Unexpected FUSE_CREATE for: " << name;
+        return WriteDataFreeResponse(in_header, -EIO);
+      }
+      response.open_out.fh = GetNextFileHandle();
+      return WriteStructResponse(in_header, response);
+    }
+
+    testing::AssertionResult HandleRelease(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_release_in* release_in) override {
+      release_count_.fetch_add(1, std::memory_order_relaxed);
+      return FuseServer::HandleRelease(node, in_header, release_in);
+    }
+
+    testing::AssertionResult HandleMknod(const std::shared_ptr<Node>& dir_node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_mknod_in* mknod_in,
+                                         const char* name) override {
+      mknod_count_.fetch_add(1, std::memory_order_relaxed);
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (!dir) {
+        return WriteDataFreeResponse(in_header, -ENOTDIR);
+      }
+      std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+      fuse_entry_out entry_out = {};
+      node->PopulateEntry(entry_out);
+      if (strcmp(name, "wrong_fifo") == 0) {
+        // Return S_IFREG instead of S_IFIFO.
+        entry_out.attr.mode = static_cast<uint32_t>(S_IFREG) | 0644u;
+      } else {
+        entry_out.attr.mode = static_cast<uint32_t>(S_IFIFO) | 0644u;
+        if (strcmp(name, "zero_fifo") == 0) {
+          entry_out.nodeid = 0;
+        } else if (strcmp(name, "root_fifo") == 0) {
+          entry_out.nodeid = FUSE_ROOT_ID;
+        }
+      }
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+    testing::AssertionResult HandleSymlink(const std::shared_ptr<Node>& dir_node,
+                                           const struct fuse_in_header& in_header, const char* name,
+                                           const char* target) override {
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (!dir) {
+        return WriteDataFreeResponse(in_header, -ENOTDIR);
+      }
+      std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+      fuse_entry_out entry_out = {};
+      node->PopulateEntry(entry_out);
+      if (strcmp(name, "wrong_symlink") == 0) {
+        // Return S_IFREG instead of S_IFLNK.
+        entry_out.attr.mode = static_cast<uint32_t>(S_IFREG) | 0644u;
+      } else {
+        entry_out.attr.mode = static_cast<uint32_t>(S_IFLNK) | 0777u;
+        if (strcmp(name, "zero_symlink") == 0) {
+          entry_out.nodeid = 0;
+        } else if (strcmp(name, "root_symlink") == 0) {
+          entry_out.nodeid = FUSE_ROOT_ID;
+        }
+      }
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+    testing::AssertionResult HandleLink(const std::shared_ptr<Node>& dir_node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_link_in* link_in,
+                                        const char* name) override {
+      auto target_node = fs().Lookup(link_in->oldnodeid);
+      if (!target_node) {
+        return WriteDataFreeResponse(in_header, -ENOENT);
+      }
+      fuse_entry_out entry_out = {};
+      target_node->PopulateEntry(entry_out);
+      if (strcmp(name, "wrong_link") == 0) {
+        entry_out.attr.mode = static_cast<uint32_t>(S_IFIFO) | 0644u;
+      } else if (strcmp(name, "zero_link") == 0) {
+        entry_out.nodeid = 0;
+      } else if (strcmp(name, "root_link") == 0) {
+        entry_out.nodeid = FUSE_ROOT_ID;
+      }
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+   private:
+    std::atomic_uint64_t mknod_count_ = 0;
+    std::atomic_uint64_t release_count_ = 0;
+  };
+
+  auto server = std::make_shared<InvalidAttrServer>();
+  server->fs().AddFileAtRoot("zero_ifmt");
+  server->fs().AddFileAtRoot("bad_ifmt");
+  server->fs().AddFileAtRoot("overflow_size");
+  server->fs().AddFileAtRoot("root_nodeid");
+  std::shared_ptr<File> max_valid_file = server->fs().AddFileAtRoot("max_valid_size");
+  max_valid_file->SetAttrValidDuration(60);
+  std::shared_ptr<File> link_target = server->fs().AddFileAtRoot("link_target");
+  link_target->SetEntryValidDuration(60);
+  link_target->SetAttrValidDuration(60);
+
+  ASSERT_TRUE(Mount(server));
+
+  struct stat64 st = {};
+  EXPECT_THAT(fstatat64(AT_FDCWD, (GetMountDir() + "/zero_ifmt").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fstatat64(AT_FDCWD, (GetMountDir() + "/bad_ifmt").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(
+      fstatat64(AT_FDCWD, (GetMountDir() + "/overflow_size").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+      SyscallFailsWithErrno(EIO));
+
+  ASSERT_THAT(
+      fstatat64(AT_FDCWD, (GetMountDir() + "/max_valid_size").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+      SyscallSucceeds());
+  EXPECT_EQ(st.st_size, std::numeric_limits<int64_t>::max());
+
+  EXPECT_THAT(mkdir((GetMountDir() + "/wrong_dir").c_str(), 0755), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(mkdir((GetMountDir() + "/zero_dir").c_str(), 0755), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(mkdir((GetMountDir() + "/root_dir").c_str(), 0755), SyscallFailsWithErrno(EIO));
+
+  EXPECT_THAT(open((GetMountDir() + "/wrong_file").c_str(), O_CREAT | O_RDWR, 0644),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(open((GetMountDir() + "/overflow_file").c_str(), O_CREAT | O_RDWR, 0644),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(open((GetMountDir() + "/zero_file").c_str(), O_CREAT | O_RDWR, 0644),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(open((GetMountDir() + "/root_file").c_str(), O_CREAT | O_RDWR, 0644),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->ReleaseCount(), 0u);
+
+  EXPECT_THAT(mkfifo((GetMountDir() + "/wrong_fifo").c_str(), 0644), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(mkfifo((GetMountDir() + "/zero_fifo").c_str(), 0644), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(mkfifo((GetMountDir() + "/root_fifo").c_str(), 0644), SyscallFailsWithErrno(EIO));
+  ASSERT_THAT(mkfifo((GetMountDir() + "/valid_fifo").c_str(), 0644), SyscallSucceeds());
+  EXPECT_EQ(server->MknodCount(), 4u);
+
+  EXPECT_THAT(symlink("target", (GetMountDir() + "/wrong_symlink").c_str()),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(symlink("target", (GetMountDir() + "/zero_symlink").c_str()),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(symlink("target", (GetMountDir() + "/root_symlink").c_str()),
+              SyscallFailsWithErrno(EIO));
+
+  std::string link_target_path = GetMountDir() + "/link_target";
+  EXPECT_THAT(link(link_target_path.c_str(), (GetMountDir() + "/wrong_link").c_str()),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(link(link_target_path.c_str(), (GetMountDir() + "/zero_link").c_str()),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(link(link_target_path.c_str(), (GetMountDir() + "/root_link").c_str()),
+              SyscallFailsWithErrno(EIO));
+
+  // Keep the FUSE_ROOT_ID lookup check last because Linux marks the mount root inode bad when a
+  // lookup returns `FUSE_ROOT_ID` with a non-directory mode.
+  EXPECT_THAT(
+      fstatat64(AT_FDCWD, (GetMountDir() + "/root_nodeid").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+      SyscallFailsWithErrno(EIO));
 }
