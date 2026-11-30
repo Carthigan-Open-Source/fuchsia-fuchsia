@@ -294,29 +294,58 @@ impl TimerFile {
 
     /// Sets the `itimerspec` for the timer, which will either update the associated `zx::Timer`'s
     /// scheduled trigger or cancel the timer.
-    ///
-    /// Returns the previous `itimerspec` on success.
     pub fn set_timer_spec(
         &self,
         current_task: &CurrentTask,
         file_object: &FileObject,
         timer_spec: itimerspec,
         flags: u32,
+    ) -> Result<(), Errno> {
+        self.set_timer_spec_inner(current_task, file_object, timer_spec, flags, |_, _| ((), None))
+    }
+
+    /// Sets the `itimerspec` for the timer and returns the previous `itimerspec` on success.
+    pub fn replace_timer_spec(
+        &self,
+        current_task: &CurrentTask,
+        file_object: &FileObject,
+        timer_spec: itimerspec,
+        flags: u32,
     ) -> Result<itimerspec, Errno> {
+        self.set_timer_spec_inner(current_task, file_object, timer_spec, flags, |tfi, timeline| {
+            let now = timeline.now();
+            (tfi.timer_spec(now), Some(now))
+        })
+    }
+
+    fn set_timer_spec_inner<R>(
+        &self,
+        current_task: &CurrentTask,
+        file_object: &FileObject,
+        timer_spec: itimerspec,
+        flags: u32,
+        read_old: impl FnOnce(&TimerFileInfo, &Timeline) -> (R, Option<TargetTime>),
+    ) -> Result<R, Errno> {
         let mut tfi = self.timer_file_info.lock();
         // On each timer "set", we need to figure out if we want to set this flag again, since each
-        // timer can be used in both "cancel or set" or "regular" flavors over its lifetim.  Reset
+        // timer can be used in both "cancel or set" or "regular" flavors over its lifetime. Reset
         // it here first unconditionally, then set again below, if the right combination of
         // settings comes along.
         tfi.set_cancel_on_set(false);
-        let now = self.timeline.now();
-        let old_itimerspec = tfi.timer_spec(now);
+        let (old_itimerspec, now) = read_old(&tfi, &self.timeline);
+        let is_disarm = timespec_is_zero(timer_spec.it_value);
+        let is_abstime = flags & TFD_TIMER_ABSTIME != 0;
 
-        if timespec_is_zero(timer_spec.it_value) {
+        if is_disarm {
             // Sayeth timerfd_settime(2):
             // Setting both fields of new_value.it_value to zero disarms the timer.
+            // Skip the underlying `stop()` syscall when the timer is already disarmed (for
+            // example, when SurfaceFlinger's TimerDispatch cancels a one-shot timerfd immediately
+            // after `read()` has already disarmed it).
+            if !tfi.deadline.is_zero() {
+                self.timer.stop(current_task.kernel())?;
+            }
             tfi.set_deadline(self.timeline.zero_time()).set_interval(zx::MonotonicDuration::ZERO);
-            self.timer.stop(current_task.kernel())?;
 
             // Also sayeth timerfd_settime(2):
             // TFD_TIMER_CANCEL_ON_SET
@@ -327,10 +356,7 @@ impl TimerFile {
             // (settimeofday(2), clock_settime(2), or similar).  When such
             // changes occur, a current or future read(2) from the file
             // descriptor will fail with the error ECANCELED.
-            if (flags & TFD_TIMER_ABSTIME != 0)
-                && (flags & TFD_TIMER_CANCEL_ON_SET != 0)
-                && self.timeline.is_realtime()
-            {
+            if is_abstime && (flags & TFD_TIMER_CANCEL_ON_SET != 0) && self.timeline.is_realtime() {
                 // This timer is configured as "cancel on set", so mark it as such
                 // to allow wait_async to be configured properly. "Cancel on set"
                 // timers don't get scheduled anywhere, they just monitor timeline
@@ -338,12 +364,13 @@ impl TimerFile {
                 tfi.set_cancel_on_set(true);
             }
         } else {
-            let new_deadline = if flags & TFD_TIMER_ABSTIME != 0 {
+            let new_deadline = if is_abstime {
                 // If the time_spec represents an absolute time, then treat the
                 // `it_value` as the deadline..
                 self.timeline.target_from_timespec(timer_spec.it_value)?
             } else {
                 // .. otherwise the deadline is computed relative to the current time.
+                let now = now.unwrap_or_else(|| self.timeline.now());
                 now + GenericDuration::from(duration_from_timespec::<zx::SyntheticTimeline>(
                     timer_spec.it_value,
                 )?)
@@ -398,8 +425,10 @@ impl FileOps for TimerFile {
     fileops_impl_noop_sync!();
 
     fn close(self: Box<Self>, _file: &FileObjectState, current_task: &CurrentTask) {
-        if let Err(e) = self.timer.stop(current_task.kernel()) {
-            log_warn!("Failed to stop the timer when closing the timerfd: {e:?}");
+        if !self.timer_file_info.lock().deadline.is_zero() {
+            if let Err(e) = self.timer.stop(current_task.kernel()) {
+                log_warn!("Failed to stop the timer when closing the timerfd: {e:?}");
+            }
         }
     }
 
@@ -488,12 +517,13 @@ impl FileOps for TimerFile {
                 /*count=*/
                 num_intervals
             } else {
+                // The timer is non-repeating, so cancel the timer to clear the `ZX_TIMER_SIGNALED`
+                // signal before clearing the stored deadline so `deadline.is_zero()` always implies
+                // the underlying timer is stopped.
+                self.timer.stop(current_task.kernel())?;
                 tfi.set_deadline(self.timeline.zero_time())
                     .set_interval(zx::MonotonicDuration::ZERO)
                     .set_cancel_on_set(false);
-                // The timer is non-repeating, so cancel the timer to clear the `ZX_TIMER_SIGNALED`
-                // signal.
-                self.timer.stop(current_task.kernel())?;
 
                 /*count=*/
                 1
@@ -581,29 +611,41 @@ impl FileOps for TimerFile {
             .unwrap_or_else(|_| zx::Signals::empty());
         let events_from_counter = TimerFile::get_counter_events_from_signals(counter_signals);
 
-        let mut timer_signals = match self
-            .timer
-            .as_handle_ref()
-            .wait_one(zx::Signals::TIMER_SIGNALED, zx::MonotonicInstant::ZERO)
-            .to_result()
-        {
-            Err(zx::Status::TIMED_OUT) => zx::Signals::empty(),
-            res => res.unwrap(),
-        };
-        // Defensive re-arm: if `self.timer` asserted `ZX_TIMER_SIGNALED` before `guard.deadline`
-        // has passed, re-arm the timer for `guard.deadline` and suppress `POLLIN` so `epoll` /
-        // `poll` callers do not wake up before a subsequent `read()` would succeed. If `start()`
-        // fails, log a warning and keep reporting readiness rather than failing `query_events()`.
-        if timer_signals.contains(zx::Signals::TIMER_SIGNALED)
-            && !guard.deadline.is_zero()
-            && guard.deadline > self.timeline.now()
-        {
-            match self.timer.start(current_task, Some(file.weak_handle().clone()), guard.deadline) {
-                Ok(()) => timer_signals.remove(zx::Signals::TIMER_SIGNALED),
-                Err(e) => log_warn!("timerfd: failed to re-arm prematurely signaled timer: {e:?}"),
+        let events_from_timer = if guard.deadline.is_zero() {
+            // A disarmed timerfd always has its underlying timer stopped and `TIMER_SIGNALED`
+            // cleared, so avoid polling the kernel handle on epoll rechecks.
+            FdEvents::empty()
+        } else {
+            let mut timer_signals = match self
+                .timer
+                .as_handle_ref()
+                .wait_one(zx::Signals::TIMER_SIGNALED, zx::MonotonicInstant::ZERO)
+                .to_result()
+            {
+                Err(zx::Status::TIMED_OUT) => zx::Signals::empty(),
+                res => res.unwrap(),
+            };
+            // Defensive re-arm: if `self.timer` asserted `ZX_TIMER_SIGNALED` before
+            // `guard.deadline` has passed, re-arm the timer for `guard.deadline` and suppress
+            // `POLLIN` so `epoll` / `poll` callers do not wake up before a subsequent `read()`
+            // would succeed. If `start()` fails, log a warning and keep reporting readiness rather
+            // than failing `query_events()`.
+            if timer_signals.contains(zx::Signals::TIMER_SIGNALED)
+                && guard.deadline > self.timeline.now()
+            {
+                match self.timer.start(
+                    current_task,
+                    Some(file.weak_handle().clone()),
+                    guard.deadline,
+                ) {
+                    Ok(()) => timer_signals.remove(zx::Signals::TIMER_SIGNALED),
+                    Err(e) => {
+                        log_warn!("timerfd: failed to re-arm prematurely signaled timer: {e:?}")
+                    }
+                }
             }
-        }
-        let events_from_timer = TimerFile::get_events_from_signals(timer_signals);
+            TimerFile::get_events_from_signals(timer_signals)
+        };
         Ok(events_from_timer | events_from_counter)
     }
 }
@@ -616,6 +658,7 @@ mod tests {
     use crate::vfs::epoll::EpollFileObject;
     use starnix_uapi::timespec;
     use starnix_uapi::vfs::EpollEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[::fuchsia::test]
     async fn test_zx_timers_use_late_slack() {
@@ -834,5 +877,156 @@ mod tests {
         assert_eq!(fields(periodic.timer_spec(mono(16_000_000_000))), (2, 0, 2, 0));
         // Multi-interval overrun with partial remainder (`elapsed_nanos == 3 * interval + 0.25s`):
         assert_eq!(fields(periodic.timer_spec(mono(16_250_000_000))), (1, 750_000_000, 2, 0));
+    }
+
+    #[::fuchsia::test]
+    async fn test_disarmed_timerfd_skips_redundant_stop_and_query_poll() {
+        struct CountingTimer {
+            inner: MonotonicZxTimer,
+            start_calls: Arc<AtomicUsize>,
+            stop_calls: Arc<AtomicUsize>,
+            as_handle_ref_calls: Arc<AtomicUsize>,
+        }
+
+        impl TimerOps for CountingTimer {
+            fn start(
+                &self,
+                current_task: &CurrentTask,
+                source: Option<Weak<dyn OnWakeOps>>,
+                deadline: TargetTime,
+            ) -> Result<(), Errno> {
+                self.start_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.start(current_task, source, deadline)
+            }
+
+            fn stop(&self, kernel: &Arc<Kernel>) -> Result<(), Errno> {
+                self.stop_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.stop(kernel)
+            }
+
+            fn as_handle_ref(&self) -> HandleRef<'_> {
+                self.as_handle_ref_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.as_handle_ref()
+            }
+
+            fn get_timeline_change_observer(
+                &self,
+                current_task: &CurrentTask,
+            ) -> Option<TimelineChangeObserver> {
+                self.inner.get_timeline_change_observer(current_task)
+            }
+        }
+
+        fn new_counting_timer_file(
+            current_task: &CurrentTask,
+        ) -> (FileHandle, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let start_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let as_handle_ref_calls = Arc::new(AtomicUsize::new(0));
+            let timer: Arc<dyn TimerOps> = Arc::new(CountingTimer {
+                inner: MonotonicZxTimer::new(),
+                start_calls: Arc::clone(&start_calls),
+                stop_calls: Arc::clone(&stop_calls),
+                as_handle_ref_calls: Arc::clone(&as_handle_ref_calls),
+            });
+            let handle = Anon::new_private_file(
+                current_task,
+                Box::new(TimerFile {
+                    timer,
+                    timeline: Timeline::Monotonic,
+                    wakeup_type: TimerWakeup::Regular,
+                    timer_file_info: Arc::new(
+                        TimerFileInfo::new(
+                            Timeline::Monotonic.zero_time(),
+                            zx::MonotonicDuration::ZERO,
+                        )
+                        .into(),
+                    ),
+                }),
+                OpenFlags::RDONLY | OpenFlags::NONBLOCK,
+                "[timerfd]",
+            );
+            (handle, start_calls, stop_calls, as_handle_ref_calls)
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let (timer_file_handle, start_calls, stop_calls, as_handle_ref_calls) =
+                new_counting_timer_file(&current_task);
+            let timer_file = timer_file_handle.downcast_file::<TimerFile>().unwrap();
+            let zero_spec = itimerspec {
+                it_interval: timespec { tv_sec: 0, tv_nsec: 0 },
+                it_value: timespec { tv_sec: 0, tv_nsec: 0 },
+            };
+
+            // Disarming an already-disarmed timer skips `TimerOps::stop()`, and `query_events()`
+            // skips polling the underlying handle.
+            timer_file.set_timer_spec(&current_task, &timer_file_handle, zero_spec, 0).unwrap();
+            assert_eq!(stop_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(timer_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert_eq!(as_handle_ref_calls.load(Ordering::Relaxed), 0);
+
+            // Arm an already-expired one-shot timer via `replace_timer_spec`: returns zeroed old
+            // spec, invokes `start()`, and `query_events()` polls the armed handle.
+            let arm_spec = itimerspec {
+                it_interval: timespec { tv_sec: 0, tv_nsec: 0 },
+                it_value: timespec { tv_sec: 0, tv_nsec: 1 },
+            };
+            let old = timer_file
+                .replace_timer_spec(&current_task, &timer_file_handle, arm_spec, TFD_TIMER_ABSTIME)
+                .unwrap();
+            assert_eq!((old.it_value.tv_sec, old.it_value.tv_nsec), (0, 0));
+            assert_eq!(start_calls.load(Ordering::Relaxed), 1);
+            assert!(
+                timer_file_handle.query_events(&current_task).unwrap().contains(FdEvents::POLLIN)
+            );
+            assert_eq!(as_handle_ref_calls.load(Ordering::Relaxed), 1);
+
+            // Reading the expired one-shot timer disarms it once; subsequent `query_events()` and
+            // `set_timer_spec(0)` must skip handle polling and `stop()`.
+            let mut buf = VecOutputBuffer::new(8);
+            assert_eq!(timer_file_handle.read(&current_task, &mut buf).unwrap(), 8);
+            assert_eq!(stop_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(timer_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert_eq!(as_handle_ref_calls.load(Ordering::Relaxed), 1);
+            timer_file.set_timer_spec(&current_task, &timer_file_handle, zero_spec, 0).unwrap();
+            assert_eq!(stop_calls.load(Ordering::Relaxed), 1);
+
+            // Arm a future timer, verify `query_events()` polls the handle, then explicitly disarm
+            // via `replace_timer_spec(0)` and verify a second disarm skips `stop()`.
+            let future_spec = itimerspec {
+                it_interval: timespec { tv_sec: 0, tv_nsec: 0 },
+                it_value: timespec { tv_sec: 60, tv_nsec: 0 },
+            };
+            timer_file.set_timer_spec(&current_task, &timer_file_handle, future_spec, 0).unwrap();
+            assert_eq!(start_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(timer_file_handle.query_events(&current_task).unwrap(), FdEvents::empty());
+            assert_eq!(as_handle_ref_calls.load(Ordering::Relaxed), 2);
+            let old = timer_file
+                .replace_timer_spec(&current_task, &timer_file_handle, zero_spec, 0)
+                .unwrap();
+            assert!(old.it_value.tv_sec > 0 || old.it_value.tv_nsec > 0);
+            assert_eq!(stop_calls.load(Ordering::Relaxed), 2);
+            timer_file.set_timer_spec(&current_task, &timer_file_handle, zero_spec, 0).unwrap();
+            assert_eq!(stop_calls.load(Ordering::Relaxed), 2);
+
+            // Closing a disarmed timerfd skips `TimerOps::stop()`.
+            drop(timer_file_handle);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(stop_calls.load(Ordering::Relaxed), 2);
+
+            // Closing an armed timerfd calls `TimerOps::stop()` once.
+            let (armed_file_handle, armed_start_calls, armed_stop_calls, _) =
+                new_counting_timer_file(&current_task);
+            let armed_timer_file = armed_file_handle.downcast_file::<TimerFile>().unwrap();
+            armed_timer_file
+                .set_timer_spec(&current_task, &armed_file_handle, future_spec, 0)
+                .unwrap();
+            assert_eq!(armed_start_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(armed_stop_calls.load(Ordering::Relaxed), 0);
+            drop(armed_file_handle);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(armed_stop_calls.load(Ordering::Relaxed), 1);
+        })
+        .await;
     }
 }

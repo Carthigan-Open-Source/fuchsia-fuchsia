@@ -2145,7 +2145,12 @@ pub fn sys_timerfd_settime(
     }
 
     let new_timer_spec = current_task.read_multi_arch_object(user_new_value)?;
-    let old_timer_spec = timer_file.set_timer_spec(current_task, &file, new_timer_spec, flags)?;
+    let old_timer_spec = if user_old_value.is_null() {
+        timer_file.set_timer_spec(current_task, &file, new_timer_spec, flags)?;
+        None
+    } else {
+        Some(timer_file.replace_timer_spec(current_task, &file, new_timer_spec, flags)?)
+    };
     log_trace!(
         "timerfd_settime(fd={:?}, flags={:#x}, new_value={:?}, current_value={:?})",
         fd,
@@ -2153,7 +2158,7 @@ pub fn sys_timerfd_settime(
         new_timer_spec,
         old_timer_spec
     );
-    if !user_old_value.is_null() {
+    if let Some(old_timer_spec) = old_timer_spec {
         current_task.write_multi_arch_object(user_old_value, old_timer_spec)?;
     }
     Ok(())
