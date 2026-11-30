@@ -1113,6 +1113,15 @@ with arguments, and `;` characters can separate commands in the script.
 
 This option specifies whether the HyperThreading (HT) logical CPUs should be enabled or not.
 
+### kernel.smp.maxcpus=\[auto | \<uint32>\]
+
+**Default:** `auto`
+
+This option caps the number of CPUs to initialize.  It cannot be greater than *SMP\_MAX\_CPUS*
+for a specific architecture.
+
+The default "auto" value represents an architecture-specific default.
+
 ### kernel.test.ram.reserve=\<stdbind::optional<RamReservation>>
 
 
@@ -1421,15 +1430,6 @@ If set, tries to initialize the dap debug aperture at a hard coded address for t
 system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2, amlogic-s905d3g, and
 amlogic-a311d.
 
-### kernel.smp.maxcpus=\<uint32_t>
-
-**Default:** `0x10`
-
-This option caps the number of CPUs to initialize.  It cannot be greater than *SMP\_MAX\_CPUS*
-for a specific architecture.
-
-Note: The default value may vary for each architecture.
-
 ### kernel.phys.psci-reset=\[disabled | shutdown | reboot | reboot-bootloader | reboot-recovery\]
 
 **Default:** `reboot`
@@ -1571,15 +1571,6 @@ There are three valid values which may be used for modes:
 
 ## Options available only on riscv64 machines
 
-### kernel.smp.maxcpus=\<uint32_t>
-
-**Default:** `0x10`
-
-This option caps the number of CPUs to initialize.  It cannot be greater than *SMP\_MAX\_CPUS*
-for a specific architecture.
-
-Note: The default value may vary for each architecture.
-
 ### kernel.riscv64.enable-asid=\<bool>
 
 **Default:** `true`
@@ -1686,15 +1677,6 @@ system.
 This option controls whether PCIDs are used, if there is sufficient CPU support.
 If this option is enabled and there is not sufficient CPU support, then this
 option has no effect.
-
-### kernel.smp.maxcpus=\<uint32_t>
-
-**Default:** `0x20`
-
-This option caps the number of CPUs to initialize.  It cannot be greater than *SMP\_MAX\_CPUS*
-for a specific architecture.
-
-Note: The default value may vary for each architecture.
 
 ### kernel.wallclock=\[auto | tsc | pit | hpet\]
 
