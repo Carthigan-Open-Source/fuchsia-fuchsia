@@ -8,9 +8,12 @@
 # Skills referenced without a "/" resolve under //.agents/skills/<name>/SKILL.md.
 # Skills containing a "/" resolve relative to the fuchsia repository root.
 #
-# Entries invoked automatically by the Gerrit CL Review Agent must carry the
-# "code-review-agent" tag. On-demand Gerrit Checks entries set automatic: false
-# and omit "code-review-agent" so they run only when manually triggered.
+# Only the top-level default orchestrator entry ("fuchsia-code-review-agent")
+# carries the "code-review-agent" tag; the Gerrit CL Review Agent queries that
+# tag to load the gerrit_reviewer swarm, whose crcs_reviewer subagent then
+# queries untagged subsystem skills with automatic: true. On-demand entries
+# set automatic: false and omit "code-review-agent" so they run only when
+# manually triggered.
 
 # Default multi-perspective review agent for fuchsia CLs. Mirrors the
 # "turquoise-code-review-agent" entry in vendor/google; ids
@@ -35,7 +38,7 @@ configs: {
   id: "fuchsia-rust-best-practices"
   display_name: "Fuchsia Rust Best Practices"
   description: "Fuchsia Rust coding conventions, edition 2024 rules, and official Rust rubric."
-  tags: "code-review-agent"
+  automatic: true
   skills: "rust_best_practices"
   include_filters: {
     project: "fuchsia"
@@ -48,7 +51,7 @@ configs: {
   id: "fuchsia-cpp-guidelines"
   display_name: "Fuchsia C++ Guidelines"
   description: "Fuchsia C++ safety, lifetime/nullability, concurrency, and Zircon container guidelines."
-  tags: "code-review-agent"
+  automatic: true
   skills: "fuchsia-cpp-guidelines"
   include_filters: {
     project: "fuchsia"
@@ -61,7 +64,7 @@ configs: {
   id: "fuchsia-python-best-practices"
   display_name: "Fuchsia Python Best Practices"
   description: "Fuchsia Python coding conventions, immutability idioms, type annotation rules, exception handling, and unit test mocking."
-  tags: "code-review-agent"
+  automatic: true
   skills: "fuchsia-python-best-practices"
   include_filters: {
     project: "fuchsia"
@@ -74,7 +77,7 @@ configs: {
   id: "fuchsia-rust-driver-best-practices"
   display_name: "Fuchsia Rust Driver Best Practices"
   description: "Idiomatic patterns and standard libraries for Rust DFv2 drivers."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/devices/skills/rust_driver_best_practices"
   include_filters: {
     project: "fuchsia"
@@ -87,7 +90,7 @@ configs: {
   id: "fuchsia-driver-bind-devicetree"
   display_name: "Fuchsia Driver Bind & Devicetree"
   description: "Driver .bind rules and devicetree node bindings."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/devices/skills/driver_bind_devicetree"
   skills: "src/devices/skills/driver_bind_find_instance_name"
   include_filters: {
@@ -102,7 +105,7 @@ configs: {
   id: "fuchsia-devicetree-schema"
   display_name: "Fuchsia Devicetree Schema"
   description: "Devicetree binding schema YAML files and devicetree source conventions."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/devices/skills/devicetree_schema"
   include_filters: {
     project: "fuchsia"
@@ -116,7 +119,7 @@ configs: {
   id: "fuchsia-driver-structure-and-suspend"
   display_name: "Fuchsia Driver Structure & Suspend/Resume"
   description: "DFv2 driver directory layout, manifest/build conventions, and suspend/resume integration."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/devices/skills/driver_file_structure"
   skills: "src/devices/skills/fuchsia-suspendable"
   include_filters: {
@@ -130,7 +133,7 @@ configs: {
   id: "fuchsia-driver-developer-tools"
   display_name: "Fuchsia Driver Developer Tools"
   description: "In-driver fuchsia.driver.debug/Debug protocol and explore CLI tool conventions for DFv2 drivers."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/devices/skills/driver_developer_tools"
   include_filters: {
     project: "fuchsia"
@@ -143,7 +146,7 @@ configs: {
   id: "fuchsia-lacewing-e2e-tests"
   display_name: "Fuchsia Lacewing E2E Test Guidelines"
   description: "Hardware/driver E2E test layering, GN setup gating, FIDL capability discovery, sticky override cleanup, timeouts, deadlines, and cancellations in Lacewing end-to-end tests."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/tests/end_to_end/.agents/skills/lacewing-hardware-e2e-tests"
   skills: "src/testing/end_to_end/.agents/skills/lacewing-timeouts-deadlines-cancellations"
   include_filters: {
@@ -161,7 +164,7 @@ configs: {
   id: "fuchsia-doc-style"
   display_name: "Fuchsia Documentation Style"
   description: "Official Fuchsia documentation style guide and Markdown formatting standards."
-  tags: "code-review-agent"
+  automatic: true
   skills: "docs/skills/edit-fuchsia-doc"
   include_filters: {
     project: "fuchsia"
@@ -178,7 +181,7 @@ configs: {
   id: "fuchsia-skills-and-workflows"
   display_name: "Fuchsia Skills & Workflows Review"
   description: "Authoring and code review rubric for Fuchsia and Turquoise SKILL.md skills, saved dynamic workflows, and .agents discovery configurations."
-  tags: "code-review-agent"
+  automatic: true
   skills: "docs/skills/fuchsia-skills-and-workflows"
   include_filters: {
     project: "fuchsia"
@@ -194,7 +197,7 @@ configs: {
   id: "fuchsia-bazel-guidelines"
   display_name: "Fuchsia Bazel Guidelines"
   description: "Fuchsia BUILD.bazel, target visibility, platform/SDK boundaries, wrapper rules, host constraints, and test_suite() conventions."
-  tags: "code-review-agent"
+  automatic: true
   skills: "build/bazel/.agents/skills/fuchsia-bazel-guidelines"
   include_filters: {
     project: "fuchsia"
@@ -220,7 +223,7 @@ configs: {
   id: "fuchsia-bzl-file-guidelines"
   display_name: "Fuchsia .bzl File Guidelines"
   description: "Fuchsia Starlark .bzl load visibility, private symbol naming, and file naming conventions."
-  tags: "code-review-agent"
+  automatic: true
   skills: "build/bazel/.agents/skills/fuchsia-bzl-file-guidelines"
   include_filters: {
     project: "fuchsia"
@@ -246,7 +249,7 @@ configs: {
   id: "fuchsia-bazel-rules-and-macros-guidelines"
   display_name: "Fuchsia Bazel Rules & Macros Guidelines"
   description: "Starlark rules, symbolic and legacy macros, configurable select() attributes, depset/args performance, and .bzl conventions."
-  tags: "code-review-agent"
+  automatic: true
   skills: "build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines"
   include_filters: {
     project: "fuchsia"
@@ -272,7 +275,7 @@ configs: {
   id: "fuchsia-bazel-sdk-guidelines"
   display_name: "Fuchsia Bazel SDK Guidelines"
   description: "Fuchsia Bazel SDK repository boundaries, @fuchsia_rules_common layering, and intentional SDK style exceptions."
-  tags: "code-review-agent"
+  automatic: true
   skills: "build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines"
   include_filters: {
     project: "fuchsia"
@@ -284,7 +287,7 @@ configs: {
   id: "fuchsia-bazel-build-flags"
   display_name: "Fuchsia Bazel Build Flags"
   description: "Porting GN config() and compiler_config() targets to Bazel build_flags()."
-  tags: "code-review-agent"
+  automatic: true
   skills: "port-gn-config-to-bazel-build-flags"
   include_filters: {
     project: "fuchsia"
@@ -298,7 +301,7 @@ configs: {
   id: "fuchsia-assembly-bundles"
   display_name: "Fuchsia Assembly Input Bundles"
   description: "Maintaining Assembly Input Bundle Bazel targets and GN inputs bridge."
-  tags: "code-review-agent"
+  automatic: true
   skills: "build/assembly/skills/update-assembly-bundles"
   include_filters: {
     project: "fuchsia"
@@ -310,7 +313,7 @@ configs: {
   id: "fuchsia-wlan-review-api"
   display_name: "Fuchsia WLAN FIDL API Review"
   description: "WLAN FIDL API review guidelines and layer stability boundaries."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/wlan/.agents/skills/wlan-review-api"
   include_filters: {
     project: "fuchsia"
@@ -324,7 +327,7 @@ configs: {
   id: "fuchsia-wlan-review-stack"
   display_name: "Fuchsia WLAN Stack & In-Tree Driver Review"
   description: "WLAN stack and driver code review guidelines."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/wlan/.agents/skills/wlan-review-stack"
   include_filters: {
     project: "fuchsia"
@@ -339,7 +342,7 @@ configs: {
   id: "fuchsia-wlan-review-e2e"
   display_name: "Fuchsia WLAN E2E & Honeydew Review"
   description: "WLAN end-to-end test and Honeydew affordance code review guidelines."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/wlan/.agents/skills/wlan-review-e2e"
   include_filters: {
     project: "fuchsia"
@@ -357,7 +360,7 @@ configs: {
   id: "fuchsia-wlan-review-simplification"
   display_name: "Fuchsia WLAN Code Simplification"
   description: "WLAN Rust and Python simplification suggestions: WLAN crate, test helper, and affordance reuse, state shape, and focused tests."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/wlan/.agents/skills/wlan-review-simplification"
   include_filters: {
     project: "fuchsia"
@@ -376,7 +379,7 @@ configs: {
   id: "fuchsia-wlan-review-commit-message"
   display_name: "Fuchsia WLAN Commit Message Review"
   description: "WLAN commit message intent, supporting context links, and diff alignment."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/wlan/.agents/skills/wlan-review-commit-message"
   include_filters: {
     project: "fuchsia"
@@ -396,7 +399,7 @@ configs: {
   id: "fuchsia-devicetree-visitor"
   display_name: "Fuchsia Devicetree Visitor"
   description: "Devicetree visitor C++ implementation and guidelines."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/devices/skills/devicetree_visitor"
   include_filters: {
     project: "fuchsia"
@@ -408,7 +411,7 @@ configs: {
   id: "fuchsia-netstack3-review"
   display_name: "Netstack3 Review"
   description: "Netstack3 review rubric: Core/Bindings separation, lock ordering, panics, and Netstack Rust patterns."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/network/.agents/skills/netstack3-review"
   include_filters: {
     project: "fuchsia"
@@ -421,7 +424,7 @@ configs: {
   id: "fuchsia-netstack3-unit-tests"
   display_name: "Fuchsia Netstack3 Unit Tests"
   description: "Netstack3 unit and core functional test patterns."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/network/.agents/skills/netstack3-unit-tests"
   include_filters: {
     project: "fuchsia"
@@ -433,7 +436,7 @@ configs: {
   id: "fuchsia-netstack3-rust-testutils"
   display_name: "Fuchsia Netstack3 Rust Testutils"
   description: "Netstack3 testutil visibility and rustc_library_with_features GN pattern."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/network/.agents/skills/netstack3-rust-testutils"
   include_filters: {
     project: "fuchsia"
@@ -445,7 +448,7 @@ configs: {
   id: "fuchsia-netstack3-integration-tests"
   display_name: "Fuchsia Netstack3 Integration Tests"
   description: "Netstack3 integration and FIDL compatibility tests."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/connectivity/network/.agents/skills/netstack3-integration-tests"
   include_filters: {
     project: "fuchsia"
@@ -457,7 +460,7 @@ configs: {
   id: "fuchsia-fxfs-versioning"
   display_name: "Fuchsia Fxfs On-Disk Versioning"
   description: "Fxfs on-disk versioning, migration macros, type fingerprints, and golden images."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/storage/.agent/skills/fxfs-versioning"
   include_filters: {
     project: "fuchsia"
@@ -469,7 +472,7 @@ configs: {
   id: "fuchsia-honeydew-affordances"
   display_name: "Fuchsia Honeydew Affordances"
   description: "Honeydew FFX and FIDL affordance architecture and GN wiring."
-  tags: "code-review-agent"
+  automatic: true
   skills: "src/testing/end_to_end/.agents/skills/ffx-to-honeydew-affordance"
   skills: "src/testing/end_to_end/.agents/skills/fidl-to-honeydew-affordance"
   include_filters: {
@@ -482,7 +485,7 @@ configs: {
   id: "fuchsia-zircon-syscall-struct-versioning"
   display_name: "Zircon Syscall Struct Versioning"
   description: "Rules for evolving Zircon syscall ABI structs with versioned (_vN) structs and topics."
-  tags: "code-review-agent"
+  automatic: true
   skills: "zircon-syscall-struct-versioning"
   include_filters: {
     project: "fuchsia"
@@ -496,7 +499,7 @@ configs: {
   id: "fuchsia-zircon-cpp-to-rust"
   display_name: "Fuchsia Zircon C++ to Rust Porting"
   description: "Zircon C++ to Rust porting rubric and FBL intrusive container porting patterns."
-  tags: "code-review-agent"
+  automatic: true
   skills: "zircon/skills/cpp-to-rust-rubric"
   skills: "zircon/skills/fbl-intrusive-porting"
   include_filters: {
@@ -509,7 +512,7 @@ configs: {
   id: "fuchsia-zircon-cpp-to-rust-dispatcher"
   display_name: "Fuchsia Zircon Dispatcher C++ to Rust Porting"
   description: "Zircon kernel dispatcher facade objects, OpaqueRefCountedFacade, #[guarded] state, and FFI shim invariants."
-  tags: "code-review-agent"
+  automatic: true
   skills: "zircon/skills/cpp-to-rust-dispatcher"
   include_filters: {
     project: "fuchsia"
@@ -521,7 +524,7 @@ configs: {
   id: "starnix-guidelines"
   display_name: "Starnix Review Guidelines"
   description: "Starnix kernel coding guidelines, UAPI/ABI conformance, MemoryAccessor safety, and LockDep ordering."
-  tags: "code-review-agent"
+  automatic: true
   skills: "starnix-guidelines"
   include_filters: {
     path_regex: "(.*/)?starnix/.*"

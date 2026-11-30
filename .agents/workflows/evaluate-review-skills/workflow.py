@@ -41,7 +41,7 @@ VENDOR_DIR = os.path.join("vendor", "google")
 VENDOR_CONFIG_LABEL = (
     "vendor/google/.agents/code-review/agent_configs.textproto"
 )
-REQUIRED_TAG = "code-review-agent"
+ORCHESTRATOR_TAG = "code-review-agent"
 
 _TOKEN_RE = re.compile(
     r"\s*(?:(#[^\n]*)|([A-Za-z_][A-Za-z0-9_]*)\s*:?\s*(\{)|"
@@ -184,6 +184,9 @@ def _normalize_parsed_entry(entry, config_file):
         "id": (entry.get("id") or [""])[0],
         "display_name": (entry.get("display_name") or [""])[0],
         "description": (entry.get("description") or [""])[0],
+        "automatic": (
+            (entry.get("automatic") or ["false"])[0].lower() == "true"
+        ),
         "tags": list(entry.get("tags") or []),
         "use_default_subagents": (
             (entry.get("use_default_subagents") or ["false"])[0] == "true"
@@ -209,6 +212,7 @@ def _normalize_parsed_entry(entry, config_file):
 def _entry_to_raw(normalized_entry):
     return {
         "id": [normalized_entry.get("id", "")],
+        "automatic": ["true" if normalized_entry.get("automatic") else "false"],
         "tags": list(normalized_entry.get("tags") or []),
         "skills": list(normalized_entry.get("skills") or []),
         "include_filters": [
@@ -375,10 +379,19 @@ def validate_proposed_entry(
         owning_repo = "fuchsia"
         skill_root = workspace_root
 
-    tags = entry.get("tags") or []
-    if REQUIRED_TAG not in tags:
+    automatic = entry.get("automatic")
+    if not isinstance(automatic, bool):
         errors.append(
-            f"Missing required tag {REQUIRED_TAG!r} in tags={tags!r}."
+            "Entry must set a boolean `automatic` value (`true` for automatic"
+            " CRACS discovery, or `false` for on-demand entries)."
+        )
+
+    tags = entry.get("tags") or []
+    if ORCHESTRATOR_TAG in tags:
+        errors.append(
+            f"Subsystem skill entry must not include tag {ORCHESTRATOR_TAG!r}"
+            " (reserved for top-level `use_default_subagents: true`"
+            " orchestrator entries)."
         )
 
     skills = entry.get("skills") or []
@@ -563,7 +576,9 @@ def format_textproto_entry(entry):
         lines.append(
             f'  description: "{_escape_textproto_str(entry["description"])}"'
         )
-    for tag in entry.get("tags") or [REQUIRED_TAG]:
+    automatic_str = "true" if entry.get("automatic", True) else "false"
+    lines.append(f"  automatic: {automatic_str}")
+    for tag in entry.get("tags") or []:
         lines.append(f'  tags: "{_escape_textproto_str(tag)}"')
     for skill_ref in entry.get("skills") or []:
         lines.append(f'  skills: "{_escape_textproto_str(skill_ref)}"')
@@ -698,10 +713,21 @@ TEXTPROTO_ENTRY_SCHEMA = {
         },
         "display_name": {"type": "string"},
         "description": {"type": "string"},
+        "automatic": {
+            "type": "boolean",
+            "description": (
+                "Must be true for automatic subsystem review skills so CRACS"
+                " discovers them automatically."
+            ),
+        },
         "tags": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Must include 'code-review-agent'.",
+            "description": (
+                "Optional custom tags; must NOT include 'code-review-agent'"
+                " (reserved for top-level use_default_subagents orchestrator"
+                " entries). Leave empty [] unless a custom tag is needed."
+            ),
         },
         "skills": {
             "type": "array",
@@ -726,6 +752,7 @@ TEXTPROTO_ENTRY_SCHEMA = {
         "id",
         "display_name",
         "description",
+        "automatic",
         "tags",
         "skills",
         "include_filters",
@@ -977,7 +1004,7 @@ async def _run_workflow(workflow_args):
    - There are at most TWO `agent_configs.textproto` files:
      1. `{FUCHSIA_CONFIG_LABEL}`: Public `fuchsia.git` skills go here, with `projects` in `include_filters` set to the repos they should apply to (`["fuchsia"]`, or `["fuchsia", "vendor/google"]` when general across both repos; an empty `projects` list applies to all projects). Skills listed here resolve relative to `{workspace_root}` (`"{item['canonical_skill_ref']}"` without `/` resolves to `.agents/skills/<name>/SKILL.md`; paths with `/` resolve to `<fuchsia root>/<skill>/SKILL.md`).
      2. `{VENDOR_CONFIG_LABEL}` (only when `vendor/google` exists): `vendor/google`-only skills (internal boards, chips, code names, or skills located inside `vendor/google/`) MUST go here with `projects: ["vendor/google"]`. Skills listed here resolve relative to `{vendor_root}`.
-   - Every skill entry MUST carry `tags: ["code-review-agent"]` and a globally unique kebab-case `id`. Entries with `use_default_subagents: true` carry no skills and must never be modified or removed.
+   - Every automatic subsystem skill entry MUST set `automatic: true`, omit the `"code-review-agent"` tag (reserved for the top-level `use_default_subagents: true` orchestrator entries), and have a globally unique kebab-case `id`. Entries with `use_default_subagents: true` carry no skills and must never be modified or removed.
    - Filter semantics: an entry applies to a file when at least one `include_filters` block matches (`project` matches or is empty, and `path_regex` **full-matches** the entire repo-relative path via RE2 / `re.fullmatch`) and no `exclude_filters` block matches.
 
 3. **Validate Every `path_regex` Against `git ls-files` of the Target Repo(s)**:
@@ -993,8 +1020,8 @@ async def _run_workflow(workflow_args):
 
 5. **Assign Verdict**:
    - `ADD`: Suitable review rubric, `commits_since_cutoff >= {min_commits}`, validated `path_regex`, and not yet in `agent_configs.textproto`.
-   - `KEEP`: Already in the right `agent_configs.textproto` with accurate `projects`, `path_regexes`, `exclude_filters`, and `"code-review-agent"` tag, and meets rubric + commit criteria.
-   - `UPDATE`: Already in `agent_configs.textproto` and meets rubric + commit criteria, but its config file, `projects`, `path_regexes`, `exclude_filters`, `tags`, or `skills` need adjustment.
+   - `KEEP`: Already in the right `agent_configs.textproto` with accurate `projects`, `path_regexes`, `exclude_filters`, `automatic` (`true` for automatic CRACS discovery, or `false` for intentional on-demand entries), and without the `"code-review-agent"` tag, and meets rubric + commit criteria.
+   - `UPDATE`: Already in `agent_configs.textproto` and meets rubric + commit criteria, but its config file, `projects`, `path_regexes`, `exclude_filters`, `automatic`, `tags`, or `skills` need adjustment.
    - `REMOVE`: Currently in `agent_configs.textproto`, but fails the rubric check or falls below `min_commits`.
    - `SKIP`: Not in `agent_configs.textproto` and should not be added (set `recommended_entries` to `[]`).
 """
@@ -1037,7 +1064,7 @@ Review the parallel skill evaluations and their deterministic `git ls-files` val
 4. **Config File Placement & Resolver Semantics**:
    - Public `fuchsia.git` skills go in `{FUCHSIA_CONFIG_LABEL}` (skill paths resolved relative to `{workspace_root}`; `projects` set to `["fuchsia"]` and/or `["vendor/google"]`, or `[]` when intentionally matching all projects).
    - `vendor/google`-only skills (internal boards/chips/code names or any skill inside `vendor/google/`) MUST go in `{VENDOR_CONFIG_LABEL}` with `projects: ["vendor/google"]` (skill paths resolved relative to `{vendor_root}`). {vendor_note}
-   - Every entry MUST include `tags: ["code-review-agent"]` and have a unique `id` across both config files. Never touch `use_default_subagents: true` entries (`fuchsia-code-review-agent`, `turquoise-code-review-agent`).
+   - Every automatic subsystem skill entry MUST set `automatic: true`, omit the `"code-review-agent"` tag, and have a unique `id` across both config files. Never touch `use_default_subagents: true` entries (`fuchsia-code-review-agent`, `turquoise-code-review-agent`).
 5. **Strict `git ls-files` Full-Match `path_regex` Verification**:
    - Inspect `deterministic_validation` (`valid`, `errors`, `warnings`, `matched_counts`, `matched_top_dirs`, `sample_matches`, `per_regex_counts`) on every candidate entry.
    - Every `path_regex` MUST full-match real tracked paths in `git ls-files` (`count > 0`) and match **nothing unintended** outside the skill's domain. If a proposed regex has errors, 0 matches, or overbroad matches in `matched_top_dirs` / `sample_matches`, either refine the `path_regex` / `exclude_filters` and verify via `run_command` against `git ls-files`, or downgrade an unsalvageable entry.

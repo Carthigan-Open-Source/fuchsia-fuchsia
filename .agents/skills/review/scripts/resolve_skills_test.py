@@ -311,6 +311,12 @@ configs: {
             text = f.read()
         configs = resolve_skills.parse_textproto(text)["configs"]
         self.assertTrue(all("id" in c for c in configs))
+        for cfg in configs:
+            if cfg.get("use_default_subagents") == ["true"]:
+                self.assertIn("code-review-agent", cfg.get("tags", []))
+            else:
+                self.assertNotIn("code-review-agent", cfg.get("tags", []))
+                self.assertIn(cfg.get("automatic"), (["true"], ["false"]))
         dts_files = [
             "src/devices/board/drivers/vim3/vim3.dts",
             "src/devices/board/drivers/vim3/vim3.dtsi",
