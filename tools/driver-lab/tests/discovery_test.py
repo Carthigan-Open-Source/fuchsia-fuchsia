@@ -7,12 +7,14 @@
 import asyncio
 import unittest
 from typing import Any
+from unittest import mock
 
 import fidl_fuchsia_driver_development as fdd
 from driver_lab.discovery import (
     FakeNodeDiscovery,
     FidlNodeDiscovery,
     NodeDescription,
+    connect_discovery,
 )
 from fidl._ipc import GlobalHandleWaker
 from fuchsia_controller_py import Channel, Context
@@ -234,6 +236,21 @@ class FidlDiscoveryTest(unittest.IsolatedAsyncioTestCase):
 
         missing = await discovery.describe_node("missing-node")
         self.assertIsNone(missing)
+
+
+class ConnectDiscoveryTest(unittest.TestCase):
+    def test_connect_discovery_uses_detect_context(self) -> None:
+        with mock.patch("fuchsia_controller_py.Context") as ctx:
+            ctx.detect.return_value.connect_device_proxy.side_effect = (
+                RuntimeError("stop")
+            )
+            with self.assertRaisesRegex(RuntimeError, "^stop$"):
+                connect_discovery(target="fuchsia-emulator", config={"k": "v"})
+
+        ctx.detect.assert_called_once_with(
+            config={"k": "v"}, target="fuchsia-emulator"
+        )
+        ctx.isolated.assert_not_called()
 
 
 if __name__ == "__main__":

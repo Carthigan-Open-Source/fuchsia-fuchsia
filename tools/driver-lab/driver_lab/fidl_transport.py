@@ -144,15 +144,16 @@ def connect_transport(
 ) -> FidlProxyTransport:
     """Connects to the proxy served by a target device.
 
-    Establishes a fuchsia-controller `Context` (the same transport ffx
-    uses), connects to `capability` at the driver component `moniker`,
-    and returns the adapter. The adapter itself is exercised through
-    real FIDL encoding in host tests; this device connection path is
-    validated by the emulator conformance suite.
+    Establishes a fuchsia-controller `Context` by detecting ffx's ambient
+    environment from the working directory (the same transport and
+    environment detection ffx uses), connects to `capability` at the driver
+    component `moniker`, and returns the adapter. The adapter itself is
+    exercised through real FIDL encoding in host tests; this device
+    connection path is validated by the emulator conformance suite.
     """
     from fuchsia_controller_py import Context
 
-    context = Context.isolated(config=config, target=target)
+    context = Context.detect(config=config, target=target)
     channel = context.connect_device_proxy(moniker, capability)
     return FidlProxyTransport(fdl.ProxyClient(channel), context.channel_create)
 

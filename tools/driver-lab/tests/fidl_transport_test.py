@@ -17,11 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import fidl_fuchsia_driver_lab as fdl
 from driver_lab.api import EXIT_OPERATION, EXIT_STALE, DriverLab
 from driver_lab.consent import ConsentDecision
-from driver_lab.fidl_transport import FidlProxyTransport
+from driver_lab.fidl_transport import FidlProxyTransport, connect_transport
 from driver_lab.models import AccessClass, Decision, ReadGrant, ResourceKind
 from driver_lab.permissions import save_grants
 from driver_lab.transport import (
@@ -1041,6 +1042,25 @@ class FidlRoundTripTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(outcome), 123_456)
 
         await session.close()
+
+
+class ConnectTransportTest(unittest.TestCase):
+    def test_connect_transport_uses_detect_context(self) -> None:
+        with mock.patch("fuchsia_controller_py.Context") as ctx:
+            ctx.detect.return_value.connect_device_proxy.side_effect = (
+                RuntimeError("stop")
+            )
+            with self.assertRaisesRegex(RuntimeError, "^stop$"):
+                connect_transport(
+                    "bootstrap/full-drivers:x",
+                    target="fuchsia-emulator",
+                    config={"k": "v"},
+                )
+
+        ctx.detect.assert_called_once_with(
+            config={"k": "v"}, target="fuchsia-emulator"
+        )
+        ctx.isolated.assert_not_called()
 
 
 if __name__ == "__main__":

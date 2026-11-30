@@ -114,7 +114,7 @@ $(fx get-build-dir)/host_x64/obj/tools/driver-lab/driver-lab.pyz
 DRIVER_LAB="python3 $(fx get-build-dir)/host_x64/obj/tools/driver-lab/driver-lab.pyz"
 ```
 
-> **Note:** Always run host commands with your working directory set to `$(fx get-build-dir)` or ensure the build directory is in your library paths so bundled native `fuchsia-controller` libraries and `host_x64/ffx` resolve cleanly.
+> **Note:** Always run host commands with your working directory set to `$(fx get-build-dir)` (or ensure the build directory is in your library paths) so bundled native `fuchsia-controller` libraries and `host_x64/ffx` resolve cleanly. `driver-lab` detects the ambient ffx environment from the working directory, as `ffx` does, so running from `$(fx get-build-dir)` also picks up the in-tree ffx config. Because the detected build config is loaded without sanitization, do not run `driver-lab` from directories you don't trust. Like `ffx`, connecting may start `ffx usb-driver` in the background, and `--target` (or `FUCHSIA_NODENAME` / `FUCHSIA_DEVICE_ADDR`) is still needed to select a device.
 
 ### 2.3 Conformance Setup on Emulator
 
@@ -176,6 +176,7 @@ $DRIVER_LAB describe \
 ```
 
 Sample output:
+
 ```json
 {
   "node_id": "spi-0",
@@ -315,6 +316,7 @@ sequenceDiagram
 ```
 
 For plans containing **register writes (`mmio_write32`)**:
+
 * Persistent write grants are not permitted in `grants.toml`.
 * After obtaining operator approval for the exact write plan, run `driver-lab
   run` with `--consent` and pipe `"a\n"` (allow once) per write operation to
@@ -568,6 +570,7 @@ C/C++ across GN and Bazel builds) without unbinding it:
 Add the embedded library and FIDL service bindings to the driver's target:
 
 **Rust Driver (`BUILD.gn` or `BUILD.bazel`):**
+
 ```gn
 deps += [
   "//src/devices/driver-lab:driver_lab_rust",
@@ -576,6 +579,7 @@ deps += [
 ```
 
 **C / C++ Driver (`BUILD.gn` or `BUILD.bazel`):**
+
 ```gn
 deps += [
   "//src/devices/driver-lab:driver_lab_cpp",
@@ -651,6 +655,7 @@ For concurrency/race bugs, state-machine bugs, and timeout/retry tuning, attach
 a `StateBank` (`driver_lab_rust::embedded::StateBank`) via
 `with_state_bank("state0", state_bank)`. `StateBank` exposes a 32-bit
 word-addressed virtual resource with four primitives:
+
 * `define_state_slot(offset, initial) -> StateSlotHandle`: Read-only to the
   host; updated lock-free by the driver (`load()`, `store()`, `fetch_add()`,
   `fetch_or()`, `fetch_and()`).

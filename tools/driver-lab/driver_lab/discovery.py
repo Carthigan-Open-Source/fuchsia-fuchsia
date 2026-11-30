@@ -442,10 +442,14 @@ def connect_discovery(
     capability: str = "fuchsia.driver.development.Manager",
     config: dict[str, str] | None = None,
 ) -> FidlNodeDiscovery:
-    """Connects to the driver development manager on a Fuchsia target."""
+    """Connects to the driver development manager on a Fuchsia target.
+
+    Uses the ambient ffx environment detected from the working directory,
+    as `ffx` does.
+    """
     from fuchsia_controller_py import Context
 
-    context = Context.isolated(config=config, target=target)
+    context = Context.detect(config=config, target=target)
     channel = context.connect_device_proxy(moniker, capability)
     return FidlNodeDiscovery(fdd.ManagerClient(channel), context.channel_create)
 

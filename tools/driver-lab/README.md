@@ -48,12 +48,14 @@ in the universe, a running emulator, and a registered package repository
      --plan plan.json --evidence-dir evidence --grants grants.toml \
      --target-scope <scope> --node-id proxy-target \
      --moniker "bootstrap/full-drivers:dev.lab-station.proxy-target" \
-     --target <addr>
+     --target <name-or-addr>
    ```
 
    (Run from the build dir so the bundled fuchsia-controller native
-   libraries resolve. `--target` takes the address from `ffx target
-   list`; a plain name only resolves in the default ffx isolate.)
+   libraries resolve and driver-lab detects the in-tree ffx environment
+   from the working directory. `--target` resolves through your normal
+   ffx environment, like `ffx -t`, so an emulator name or device
+   address works.)
 
 3. Grant the exact read using the digest from
    `evidence/<run>/target.description.json`, then rerun with a new
