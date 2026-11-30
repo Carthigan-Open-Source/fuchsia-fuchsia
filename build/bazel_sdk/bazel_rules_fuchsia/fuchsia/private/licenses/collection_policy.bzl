@@ -13,6 +13,10 @@ ignore_policy = struct(
         "fuchsia_component_manifest": ["_sdk_coverage_shard"],
         "_build_fuchsia_package": ["_fuchsia_sdk_debug_symbols"],
         "_build_fuchsia_product_bundle": ["update_version_file"],
+        "genrule": [
+            "tools",
+            "exec_tools",
+        ],
     },
 
     # These rules will be ignored:
