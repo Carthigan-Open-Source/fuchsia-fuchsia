@@ -18,6 +18,10 @@ This script does the following:
 
 - Copy //build/bazel_sdk/fuchsia_rules_common to ${output_dir}/fuchsia_rules_common
 
+- Strip in-tree `# LINT.IfChange` / `# LINT.ThenChange` comment directives from
+  exported files so out-of-tree consumers do not hit broken cross-repo IFTTT
+  references.
+
 - Modify ${output_dir}/MODULE.bazel to remove section between markers
   '# BEGIN_FUCHSIA_IN_TREE_ONLY' and '# END_FUCHSIA_IN_TREE_ONLY'
 
@@ -27,6 +31,7 @@ This should ensure that the resulting output directory is a self-contained versi
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +41,20 @@ _SCRIPT_DIR = os.path.dirname(__file__)
 
 _EXCLUDED_DIR_NAMES = frozenset({".agents", "skills"})
 _EXCLUDED_FILE_NAMES = frozenset({"README.md"})
+_BAZEL_FILE_SUFFIXES = (".bzl", ".bazel")
+_IFTTT_STRIP_SUFFIXES = (
+    ".bzl",
+    ".bazel",
+    ".bzlmod",
+    ".gn",
+    ".py",
+    ".sh",
+    ".template",
+    ".tmpl",
+)
+_LINT_IFTTT_RE = re.compile(
+    r"^[ \t]*#[ \t]*LINT\.(?:IfChange|ThenChange)\b(?:[ \t]*\((?P<rest>.*))?"
+)
 
 
 def copy_tree(from_dir: Path, to_dir: Path) -> set[Path]:
@@ -66,7 +85,9 @@ def remove_marked_section_lines(
     lines: list[str] = []
     found_omitted_section = False
     in_omitted_section = False
-    for line in content.splitlines():
+    # Split strictly on '\n' rather than str.splitlines() to avoid splitting on
+    # Unicode line separators (e.g. U+2028/U+2029) inside comment lines.
+    for line in content.split("\n"):
         if in_omitted_section:
             if end_marker in line:
                 in_omitted_section = False
@@ -85,6 +106,37 @@ def remove_marked_section_lines(
     ), f"\n\nMissing [{end_marker}] marker from:\n{content}\n"
 
     return "\n".join(lines)
+
+
+def _strip_ifttt_directives(content: str, filepath: Path) -> str:
+    """Remove `# LINT.IfChange` and `# LINT.ThenChange` comment directives."""
+    # Split strictly on '\n' rather than str.splitlines() so Unicode line
+    # separators (e.g. U+2028/U+2029) or bare '\r' inside a comment cannot
+    # split a directive comment line into uncommented code.
+    kept_lines: list[str] = []
+    in_multiline_directive = False
+    for line in content.split("\n"):
+        if in_multiline_directive:
+            if not line.lstrip(" \t").startswith("#"):
+                raise ValueError(
+                    f"Unterminated multiline LINT directive in {filepath}"
+                )
+            if ")" in line:
+                in_multiline_directive = False
+            continue
+
+        if (match := _LINT_IFTTT_RE.match(line)) is not None:
+            args_rest = match.group("rest")
+            if args_rest is not None and ")" not in args_rest:
+                in_multiline_directive = True
+            continue
+
+        kept_lines.append(line)
+
+    if in_multiline_directive:
+        raise ValueError(f"Unterminated multiline LINT directive in {filepath}")
+
+    return "\n".join(kept_lines)
 
 
 def main() -> int:
@@ -131,41 +183,56 @@ def main() -> int:
         output_dir / "fuchsia_rules_common",
     )
 
-    # Step 3: Substitutue @fuchsia_rules_common// with //fuchsia_rules_common/ in output_dir
-    modified_files: list[Path] = []
-    for rootdir, dirnames, filenames in os.walk(output_dir):
+    # Step 3: Substitute @fuchsia_rules_common// with @rules_fuchsia//fuchsia_rules_common/
+    # in Bazel files and strip in-tree LINT.IfChange/LINT.ThenChange directives.
+    modified_bazel_files: list[Path] = []
+    for rootdir, _dirnames, filenames in os.walk(output_dir):
         for filename in filenames:
-            if filename.endswith(".bzl") or filename.endswith(".bazel"):
-                filepath = Path(rootdir) / filename
-                content = filepath.read_text()
-                if "@fuchsia_rules_common" in content:
-                    content = content.replace(
-                        "@fuchsia_rules_common//:",
-                        "@rules_fuchsia//fuchsia_rules_common:",
-                    ).replace(
-                        "@fuchsia_rules_common//",
-                        "@rules_fuchsia//fuchsia_rules_common/",
-                    )
-                    filepath.write_text(content)
-                    modified_files.append(filepath)
+            is_bazel_file = filename.endswith(_BAZEL_FILE_SUFFIXES)
+            if not is_bazel_file and not filename.endswith(
+                _IFTTT_STRIP_SUFFIXES
+            ):
+                continue
+            filepath = Path(rootdir) / filename
+            with filepath.open("r", encoding="utf-8", newline="") as f:
+                original_content = f.read()
+            content = original_content
+            if is_bazel_file and "@fuchsia_rules_common" in content:
+                content = content.replace(
+                    "@fuchsia_rules_common//:",
+                    "@rules_fuchsia//fuchsia_rules_common:",
+                ).replace(
+                    "@fuchsia_rules_common//",
+                    "@rules_fuchsia//fuchsia_rules_common/",
+                )
+            if "LINT." in content:
+                content = _strip_ifttt_directives(content, filepath)
+            if content != original_content:
+                with filepath.open("w", encoding="utf-8", newline="") as f:
+                    f.write(content)
+                if is_bazel_file:
+                    modified_bazel_files.append(filepath)
 
     # Step 4: modify MODULE.bazel to remove specific segment.
     module_bazel_path = output_dir / "MODULE.bazel"
-    module_bazel_path.write_text(
-        remove_marked_section_lines(
-            module_bazel_path.read_text(),
-            "BEGIN_FUCHSIA_IN_TREE_ONLY",
-            "END_FUCHSIA_IN_TREE_ONLY",
+    with module_bazel_path.open("r", encoding="utf-8", newline="") as f:
+        module_bazel_content = f.read()
+    with module_bazel_path.open("w", encoding="utf-8", newline="") as f:
+        f.write(
+            remove_marked_section_lines(
+                module_bazel_content,
+                "BEGIN_FUCHSIA_IN_TREE_ONLY",
+                "END_FUCHSIA_IN_TREE_ONLY",
+            )
         )
-    )
-    if module_bazel_path not in modified_files:
-        modified_files.append(module_bazel_path)
+    if module_bazel_path not in modified_bazel_files:
+        modified_bazel_files.append(module_bazel_path)
 
     # Step 5: Reformat modified Bazel files using buildifier, if available.
-    if args.buildifier and modified_files:
+    if args.buildifier and modified_bazel_files:
         subprocess.run(
             [str(args.buildifier.resolve()), "-mode=fix", "-lint=off"]
-            + [str(p) for p in sorted(modified_files)],
+            + [str(p) for p in sorted(modified_bazel_files)],
             check=True,
         )
 
