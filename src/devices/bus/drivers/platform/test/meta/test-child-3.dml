@@ -6,10 +6,6 @@
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.PBUS_TEST",
-            did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.CHILD_3",
-        },
+        bind: { compat: "fuchsia,test-child-3" },
     },
 }

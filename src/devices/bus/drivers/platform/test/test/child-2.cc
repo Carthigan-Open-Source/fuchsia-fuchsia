@@ -15,6 +15,7 @@ class Child2Driver : public fdf::DriverBase2 {
 
   zx::result<> Start(fdf::DriverContext context) override {
     auto properties = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-child-4"),
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
                            bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,

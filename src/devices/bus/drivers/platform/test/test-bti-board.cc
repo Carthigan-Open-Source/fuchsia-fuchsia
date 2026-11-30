@@ -8,10 +8,12 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/driver.h>
 #include <lib/ddk/platform-defs.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/syscalls.h>
 
 #include <memory>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/device.h>
 
 namespace {
@@ -59,6 +61,7 @@ zx_status_t TestBoard::Create(void*, zx_device_t* parent) {
     dev.vid() = PDEV_VID_TEST;
     dev.pid() = PDEV_PID_PBUS_TEST;
     dev.did() = PDEV_DID_TEST_BTI;
+    dev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-bti")}};
     dev.bti() = std::move(kBtis);
     return dev;
   }();

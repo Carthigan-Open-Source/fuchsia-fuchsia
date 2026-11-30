@@ -116,6 +116,7 @@ zx::result<> FakeParent::Start(fdf::DriverContext context) {
     fuchsia_driver_framework::NodeAddArgs node_args;
     node_args.name() = "fake-child";
     auto properties = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-child"),
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
                            bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
         fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
@@ -132,7 +133,7 @@ zx::result<> FakeParent::Start(fdf::DriverContext context) {
               {{.source_name = power_config.element.name,
                 .target_name = power_config.element.name}},
               {{.source_name = "default", .target_name = "default"}},
-          };
+      };
 
       fuchsia_component_decl::OfferService services = fuchsia_component_decl::OfferService{{
           .source_name = std::string(fuchsia_hardware_power::PowerTokenService::Name),

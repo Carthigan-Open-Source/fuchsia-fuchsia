@@ -24,17 +24,14 @@ zx_status_t TestBoard::CompositeNodeSpecInit() {
   dev.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
   dev.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_PBUS_TEST;
   dev.did() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_COMPOSITE_NODE_SPEC;
+  dev.properties() = {
+      {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-composite-node-spec")}};
 
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('DVGP');
 
   auto bind_rules = std::vector{
-      fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                              bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                              bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_PBUS_TEST),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                              bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_PARENT_SPEC),
+      fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,test-parent-spec"),
   };
 
   auto properties = std::vector{

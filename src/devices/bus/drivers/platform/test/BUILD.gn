@@ -141,11 +141,7 @@ driver_bind_rules("test-gpio-bind") {
   bind_output = "test-gpio.bindbc"
   testonly = true
   dml_label = ":test-gpio-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-gpio-driver") {
@@ -175,11 +171,7 @@ driver_bind_rules("test-interrupt-controller-bind") {
   bind_output = "test-interrupt-controller.bindbc"
   testonly = true
   dml_label = ":test-interrupt-controller-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-interrupt-controller-driver") {
@@ -208,11 +200,7 @@ driver_bind_rules("test-power-bind") {
   bind_output = "test-power.bindbc"
   testonly = true
   dml_label = ":test-power-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-power-driver") {
@@ -243,11 +231,7 @@ driver_bind_rules("test-spi-bind") {
   bind_output = "test-spi.bindbc"
   testonly = true
   dml_label = ":test-spi-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-spi-driver") {
@@ -286,9 +270,7 @@ driver_bind_rules("test-composite-node-spec-bind") {
   dml_label = ":test-composite-node-spec-dml"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
     "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
   ]
 }
 
@@ -326,11 +308,7 @@ foreach(driver, simple_drivers) {
     bind_output = "test-${driver}.bindbc"
     testonly = true
     dml_label = ":test-${driver}-dml"
-    deps = [
-      "//src/devices/bind/fuchsia.platform",
-      "//src/devices/bind/fuchsia.test",
-      "//src/devices/bind/fuchsia.test.platform",
-    ]
+    deps = [ "//src/devices/bind/fuchsia" ]
   }
 
   fuchsia_cc_driver("test-$driver-driver") {
@@ -402,6 +380,8 @@ fuchsia_cc_driver("test-bti-board-driver") {
   deps = [
     ":test-bti-board-bind",
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
@@ -425,10 +405,8 @@ driver_bind_rules("test-bti-bind") {
   testonly = true
   dml_label = ":test-bti-dml"
   deps = [
-    "//src/devices/bind/fuchsia.platform",
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.resource",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
   ]
 }
 

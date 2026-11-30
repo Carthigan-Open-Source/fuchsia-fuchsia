@@ -63,11 +63,7 @@ fuchsia_driver_component("test-power-integration-board") {
 driver_bind_rules("test-power-parent-bind") {
   bind_output = "test-power-parent.bindbc"
   dml_label = ":test-power-parent-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-power-parent-driver") {
@@ -93,11 +89,7 @@ fuchsia_cc_driver("test-power-parent-driver") {
 driver_bind_rules("test-power-child-bind") {
   bind_output = "test-power-child.bindbc"
   dml_label = ":test-power-child-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-power-child-driver") {

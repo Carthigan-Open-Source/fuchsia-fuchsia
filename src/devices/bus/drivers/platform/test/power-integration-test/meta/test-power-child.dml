@@ -22,18 +22,12 @@
             primary: true,
             bind: {
                 composite_name: "fake_power",
-                vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-                pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.POWER_TEST",
-                did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.FAKE_POWER_CHILD",
+                compat: "fuchsia,test-power-child",
             },
         },
         {
             name: "platform-device",
-            bind: {
-                vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-                pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.POWER_TEST",
-                did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.FAKE_POWER_PLATFORM_DEVICE_CHILD",
-            },
+            bind: { compat: "fuchsia,test-power-platform-device-child" },
         },
     ],
     expose: [

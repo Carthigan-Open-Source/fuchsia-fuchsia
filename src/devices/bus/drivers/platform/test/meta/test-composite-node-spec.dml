@@ -19,10 +19,7 @@
             primary: true,
             bind: {
                 composite_name: "composite_node_spec",
-                banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-                pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.PBUS_TEST",
-                did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.COMPOSITE_NODE_SPEC",
+                compat: "fuchsia,test-composite-node-spec",
             },
         },
         {

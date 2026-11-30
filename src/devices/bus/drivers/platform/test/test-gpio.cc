@@ -9,6 +9,9 @@
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+
+#include <bind/fuchsia/cpp/bind.h>
 
 #include "test.h"
 
@@ -51,6 +54,7 @@ zx_status_t TestBoard::GpioInit() {
       .pid = PDEV_PID_PBUS_TEST,
       .did = PDEV_DID_TEST_GPIO,
       .metadata = std::move(gpio_metadata),
+      .properties = {{{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-gpio")}}},
   }};
 
   fidl::Arena<> fidl_arena;

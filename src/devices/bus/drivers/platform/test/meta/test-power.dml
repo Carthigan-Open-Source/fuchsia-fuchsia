@@ -10,12 +10,7 @@
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.PBUS_TEST",
-            did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.POWER",
-        },
+        bind: { compat: "fuchsia,test-power" },
     },
     capabilities: [
         { service: "fuchsia.hardware.power.DomainMetadata" },

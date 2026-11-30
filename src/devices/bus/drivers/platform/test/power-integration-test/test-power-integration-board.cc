@@ -52,24 +52,15 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
     pdev.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
     pdev.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST;
     pdev.did() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PLATFORM_DEVICE_CHILD;
+    pdev.properties() = {
+        {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-platform-device-child")}};
     pdev.power_config() = std::move(config.value().power_elements());
 
-    auto bind_rules = std::vector{
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                                bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                                bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST),
-        fdf::MakeAcceptBindRule(
-            bind_fuchsia::PLATFORM_DEV_DID,
-            bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_CHILD)};
+    auto bind_rules =
+        std::vector{fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-child")};
 
-    auto properties = std::vector{
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_CHILD)};
+    auto properties =
+        std::vector{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-child")};
 
     auto parents = std::vector{fuchsia_driver_framework::ParentSpec2{
         {.bind_rules = bind_rules, .properties = properties}}};
@@ -98,6 +89,8 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
     parent_pdev.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST;
     parent_pdev.did() =
         bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PLATFORM_DEVICE_PARENT;
+    parent_pdev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE,
+                                                    "fuchsia,test-power-platform-device-parent")}};
 
     fuchsia_hardware_power::PowerLevel off;
     off.level() = 0;
@@ -132,22 +125,11 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
         config,
     };
 
-    auto bind_rules = std::vector{
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                                bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                                bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST),
-        fdf::MakeAcceptBindRule(
-            bind_fuchsia::PLATFORM_DEV_DID,
-            bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PARENT)};
+    auto bind_rules =
+        std::vector{fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-parent")};
 
-    auto properties = std::vector{
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PARENT)};
+    auto properties =
+        std::vector{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-parent")};
 
     auto parents = std::vector{fuchsia_driver_framework::ParentSpec2{
         {.bind_rules = bind_rules, .properties = properties}}};
@@ -176,6 +158,8 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
     fake_parent_device.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
     fake_parent_device.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST;
     fake_parent_device.did() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PARENT;
+    fake_parent_device.properties() = {
+        {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-parent")}};
 
     auto result = platform_bus.buffer(arena)->NodeAdd(fidl::ToWire(arena, fake_parent_device));
 

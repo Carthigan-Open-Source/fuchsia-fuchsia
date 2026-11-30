@@ -8,6 +8,9 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/platform-defs.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+
+#include <bind/fuchsia/cpp/bind.h>
 
 #include "test-resources.h"
 
@@ -20,6 +23,7 @@ zx_status_t TestBoard::TestInit() {
   test_dev.vid() = PDEV_VID_TEST;
   test_dev.pid() = PDEV_PID_PBUS_TEST;
   test_dev.did() = PDEV_DID_TEST_PARENT;
+  test_dev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-parent")}};
 
   fpbus::UserspaceIrq irq_spec{{
       .irq = 42,
@@ -53,6 +57,8 @@ zx_status_t TestBoard::InterruptControllerInit() {
   int_dev.vid() = PDEV_VID_TEST;
   int_dev.pid() = PDEV_PID_PBUS_TEST;
   int_dev.did() = PDEV_DID_TEST_INTERRUPT_CONTROLLER;
+  int_dev.properties() = {
+      {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-interrupt-controller")}};
   int_dev.interrupt_controller_id() = 1;
 
   fidl::Arena<> fidl_arena;

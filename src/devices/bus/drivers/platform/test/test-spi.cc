@@ -9,6 +9,9 @@
 #include <lib/ddk/device.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+
+#include <bind/fuchsia/cpp/bind.h>
 
 #include "src/devices/lib/fidl-metadata/spi.h"
 #include "test.h"
@@ -33,6 +36,7 @@ zx_status_t TestBoard::SpiInit() {
   spi_dev.vid() = PDEV_VID_TEST;
   spi_dev.pid() = PDEV_PID_PBUS_TEST;
   spi_dev.did() = PDEV_DID_TEST_SPI;
+  spi_dev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-spi")}};
 
   std::vector<uint8_t> persisted_spi_bus_metadata;
   {

@@ -5,12 +5,7 @@
     name: "test-interrupt-controller",
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.PBUS_TEST",
-            did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.INTERRUPT_CONTROLLER",
-        },
+        bind: { compat: "fuchsia,test-interrupt-controller" },
     },
     use: [
         { service: "fuchsia.hardware.interrupt.ControllerRegistryService" },
