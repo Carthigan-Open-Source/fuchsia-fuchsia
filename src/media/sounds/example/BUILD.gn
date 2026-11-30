@@ -8,20 +8,16 @@ group("example") {
   deps = [ ":soundplayer_example" ]
 }
 
+# LINT.IfChange
 resource("data") {
   sources = [ "//prebuilt/test_data/media/third_party/chromium_media_test_data/sfx_s16le.wav" ]
   outputs = [ "data/sfx.wav" ]
 }
 
-fuchsia_component("soundplayer") {
-  component_name = "soundplayer_example"
-  manifest = "meta/soundplayer_example.cml"
-  deps = [
-    ":bin",
-    ":data",
-  ]
-}
+# LINT.ThenChange(BUILD.bazel)
 
+# Kept in BUILD.gn above the sentinel for `:example` because `bazel2gn` does not
+# translate non-test `fx_package`.
 fuchsia_package("soundplayer_example") {
   deps = [ ":soundplayer" ]
 }
@@ -72,4 +68,17 @@ if (is_fuchsia) {
       "//third_party/rust_crates:zerocopy",
     ]
   }
+}
+
+fuchsia_component_manifest("soundplayer_manifest") {
+  component_name = "soundplayer_example"
+  manifest = "meta/soundplayer_example.cml"
+}
+
+fuchsia_component("soundplayer") {
+  cm_label = ":soundplayer_manifest"
+  deps = [
+    ":bin",
+    ":data",
+  ]
 }

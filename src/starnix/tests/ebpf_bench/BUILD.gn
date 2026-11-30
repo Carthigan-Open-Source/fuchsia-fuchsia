@@ -10,22 +10,8 @@ group("benchmarks") {
   deps = [ ":ebpf_benchmark" ]
 }
 
-resource("benchmark_prog") {
-  visibility = [ ":*" ]
-  sources = [ "prog/ebpf_bench.o" ]
-  outputs = [ "data/ebpf_bench.o" ]
-}
-
-fuchsia_component("ebpf_bench_component") {
-  testonly = true
-  component_name = "ebpf_bench"
-  manifest = "meta/ebpf_bench.cml"
-  deps = [
-    ":benchmark_prog",
-    ":bin",
-  ]
-}
-
+# Kept in BUILD.gn above the sentinel for `:ebpf_benchmark` because `bazel2gn`
+# does not translate non-test `fx_package`.
 fuchsia_package("ebpf_bench") {
   testonly = true
   package_name = "ebpf_bench"
@@ -65,6 +51,11 @@ fuchsia_component_perf_test("ebpf_benchmark") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+resource("benchmark_prog") {
+  sources = [ "prog/ebpf_bench.o" ]
+  outputs = [ "data/ebpf_bench.o" ]
+}
+
 rustc_binary("bin") {
   testonly = true
   sources = [ "src/main.rs" ]
@@ -81,5 +72,20 @@ rustc_binary("bin") {
     "//src/starnix/lib/ebpf_loader",
     "//third_party/rust_crates:clap",
     "//third_party/rust_crates:criterion",
+  ]
+}
+
+fuchsia_component_manifest("ebpf_bench_manifest") {
+  testonly = true
+  component_name = "ebpf_bench"
+  manifest = "meta/ebpf_bench.cml"
+}
+
+fuchsia_component("ebpf_bench_component") {
+  testonly = true
+  cm_label = ":ebpf_bench_manifest"
+  deps = [
+    ":benchmark_prog",
+    ":bin",
   ]
 }
