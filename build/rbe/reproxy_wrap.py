@@ -94,7 +94,7 @@ def relaunch_cmd_and_env(
     rbe_auth = env.get(auth_env.ENV_RBE_AUTH_TYPE)
     if rbe_auth:
         reproxy_args.extend(["--auth-type", rbe_auth])
-        if rbe_auth == auth_env.MACHINE.value:
+        if rbe_auth == auth_env.AuthType.MACHINE.value:
             reproxy_args.append("--use-machine-credentials")
 
     reproxy_args.append("--")
@@ -146,11 +146,11 @@ def _reproxy_cache_dir(env: Mapping[str, str]) -> Path:
 
 
 def _resolve_auth_type(
-    auth_type: str,
+    auth_type: auth_env.AuthType,
     use_machine_credentials: bool,
     env: Mapping[str, str],
     fuchsia_dir: Path,
-) -> str:
+) -> auth_env.AuthType:
     """Resolves the effective auth type for reproxy."""
     return auth_env.resolve_build_auth_type(
         auth_type=auth_type,
@@ -388,7 +388,7 @@ def _parse_args(
     parser.add_argument(
         "--auth-type",
         type=str,
-        default=auth_env.AUTO,
+        default=auth_env.AuthType.AUTO.value,
         help="Authentication method (loas, oauth, machine, none, auto).",
     )
     parser.add_argument(
@@ -438,7 +438,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     reproxy_bin = bindir / "reproxy"
 
     auth_type = _resolve_auth_type(
-        auth_type=args.auth_type,
+        auth_type=auth_env.AuthType(args.auth_type),
         use_machine_credentials=args.use_machine_credentials,
         env=env,
         fuchsia_dir=fuchsia_dir,
@@ -469,7 +469,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     server_address = f"unix://{socket_path}"
 
     cfg_files = list(args.cfg) or [_DEFAULT_CFG]
-    if auth_type == auth_env.LOAS and _GCERTAUTH_CFG not in cfg_files:
+    if auth_type == auth_env.AuthType.LOAS and _GCERTAUTH_CFG not in cfg_files:
         cfg_files.append(_GCERTAUTH_CFG)
 
     if len(cfg_files) > 1:
@@ -488,7 +488,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
 
     casfs_virtualize = env.get("FX_BUILD_INTERNAL_RBE_CASFS_VIRTUALIZE") == "1"
     use_machine_credentials = (
-        args.use_machine_credentials or auth_type == auth_env.MACHINE.value
+        args.use_machine_credentials or auth_type == auth_env.AuthType.MACHINE
     )
 
     boot_env = _generate_bootstrap_env(

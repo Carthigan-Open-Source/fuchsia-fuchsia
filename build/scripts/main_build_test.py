@@ -314,7 +314,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=False,
         ):
-            self.assertEqual(context._detected_auth_type, "none")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.NONE
+            )
 
     def test_auth_type_detected_when_needs_auth(self) -> None:
         context = self.create_context()
@@ -328,7 +330,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             "select_auth_method",
             return_value=select_auth_method.AuthType.OAUTH,
         ) as mock_select:
-            self.assertEqual(context._detected_auth_type, "oauth")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.OAUTH
+            )
             mock_select.assert_called_once()
 
     def test_auth_type_loas_detected(self) -> None:
@@ -343,7 +347,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             "select_auth_method",
             return_value=select_auth_method.AuthType.LOAS,
         ) as mock_select:
-            self.assertEqual(context._detected_auth_type, "loas")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.LOAS
+            )
             mock_select.assert_called_once()
 
     def test_needs_auth_matrix(self) -> None:
@@ -396,8 +402,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             ):
                 ctx = self.create_context(rbe=True, resultstore="all")
                 self.assertTrue(ctx.needs_auth)
-                self.assertEqual(ctx.rbe_auth_type, "none")
-                self.assertEqual(ctx.resultstore_auth_type, "oauth")
+                self.assertEqual(ctx.rbe_auth_type, auth_env.AuthType.NONE)
+                self.assertEqual(
+                    ctx.resultstore_auth_type, auth_env.AuthType.OAUTH
+                )
                 self.assertEqual(
                     ctx.auth_env[auth_env.ENV_RBE_AUTH_TYPE], "none"
                 )
@@ -417,8 +425,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             ):
                 ctx = self.create_context(rbe=True, resultstore="none")
                 self.assertTrue(ctx.needs_auth)
-                self.assertEqual(ctx.rbe_auth_type, "oauth")
-                self.assertEqual(ctx.resultstore_auth_type, "none")
+                self.assertEqual(ctx.rbe_auth_type, auth_env.AuthType.OAUTH)
+                self.assertEqual(
+                    ctx.resultstore_auth_type, auth_env.AuthType.NONE
+                )
                 self.assertEqual(
                     ctx.auth_env[auth_env.ENV_RBE_AUTH_TYPE], "oauth"
                 )
@@ -438,8 +448,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             ):
                 ctx = self.create_context(rbe=True, resultstore="all")
                 self.assertFalse(ctx.needs_auth)
-                self.assertEqual(ctx.rbe_auth_type, "none")
-                self.assertEqual(ctx.resultstore_auth_type, "none")
+                self.assertEqual(ctx.rbe_auth_type, auth_env.AuthType.NONE)
+                self.assertEqual(
+                    ctx.resultstore_auth_type, auth_env.AuthType.NONE
+                )
                 self.assertEqual(
                     ctx.auth_env[auth_env.ENV_RBE_AUTH_TYPE], "none"
                 )
@@ -731,7 +743,7 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
         """Verifies that authenticated_user raises BuildConfigurationError when USER cannot be resolved and auth_type is user-based."""
         context = self.create_context()
         context.env = {}
-        for auth_mode in ("loas", "oauth"):
+        for auth_mode in (auth_env.AuthType.LOAS, auth_env.AuthType.OAUTH):
             with self.subTest(auth_mode=auth_mode):
                 with mock.patch.object(
                     getpass, "getuser", side_effect=Exception()
@@ -756,7 +768,7 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 main_build.FuchsiaBuildContext,
                 "rbe_auth_type",
                 new_callable=mock.PropertyMock,
-                return_value="none",
+                return_value=auth_env.AuthType.NONE,
             ):
                 self.assertEqual(context.authenticated_user, "builder")
 
@@ -773,8 +785,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             return_value=False,
         ):
             env = context.auth_env
-            self.assertEqual(auth_env.rbe_auth_type(env), "none")
-            self.assertEqual(auth_env.rs_auth_type(env), "none")
+            self.assertEqual(
+                auth_env.rbe_auth_type(env), auth_env.AuthType.NONE
+            )
+            self.assertEqual(auth_env.rs_auth_type(env), auth_env.AuthType.NONE)
             self.assertEqual(env["USER"], "fake-user")
 
     @mock.patch.object(
@@ -793,8 +807,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             return_value=True,
         ), mock.patch.object(getpass, "getuser", side_effect=Exception()):
             env = context.auth_env
-            self.assertEqual(auth_env.rbe_auth_type(env), "none")
-            self.assertEqual(auth_env.rs_auth_type(env), "machine")
+            self.assertEqual(
+                auth_env.rbe_auth_type(env), auth_env.AuthType.NONE
+            )
+            self.assertEqual(
+                auth_env.rs_auth_type(env), auth_env.AuthType.MACHINE
+            )
             self.assertEqual(env["USER"], "builder")
             self.assertIsNone(auth_env.credentials_file(env))
 
@@ -862,11 +880,15 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             main_build.FuchsiaBuildContext,
             "_detected_auth_type",
             new_callable=mock.PropertyMock,
-            return_value="oauth",
+            return_value=auth_env.AuthType.OAUTH,
         ):
             env = context.auth_env
-            self.assertEqual(auth_env.rs_auth_type(env), "oauth")
-            self.assertEqual(auth_env.rbe_auth_type(env), "none")
+            self.assertEqual(
+                auth_env.rs_auth_type(env), auth_env.AuthType.OAUTH
+            )
+            self.assertEqual(
+                auth_env.rbe_auth_type(env), auth_env.AuthType.NONE
+            )
             self.assertEqual(env["USER"], "custom-user")
             self.assertEqual(auth_env.credentials_file(env), expected_creds)
 
@@ -889,11 +911,11 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 main_build.FuchsiaBuildContext,
                 "_detected_auth_type",
                 new_callable=mock.PropertyMock,
-                return_value="loas",
+                return_value=auth_env.AuthType.LOAS,
             ),
         ):
             env = context.auth_env
-            self.assertEqual(auth_env.rs_auth_type(env), "loas")
+            self.assertEqual(auth_env.rs_auth_type(env), auth_env.AuthType.LOAS)
             self.assertEqual(env["USER"], "corp-user")
             self.assertIsNone(auth_env.credentials_file(env))
 
@@ -915,13 +937,17 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             main_build.FuchsiaBuildContext,
             "_detected_auth_type",
             new_callable=mock.PropertyMock,
-            return_value="machine",
+            return_value=auth_env.AuthType.MACHINE,
         ), mock.patch.object(
             getpass, "getuser", side_effect=Exception()
         ):
             env = context.auth_env
-            self.assertEqual(auth_env.rs_auth_type(env), "machine")
-            self.assertEqual(auth_env.rbe_auth_type(env), "none")
+            self.assertEqual(
+                auth_env.rs_auth_type(env), auth_env.AuthType.MACHINE
+            )
+            self.assertEqual(
+                auth_env.rbe_auth_type(env), auth_env.AuthType.NONE
+            )
             self.assertEqual(env["USER"], "builder")
 
     @mock.patch.object(
@@ -942,8 +968,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             return_value=True,
         ), mock.patch.object(getpass, "getuser", side_effect=Exception()):
             env = context.auth_env
-            self.assertEqual(auth_env.rs_auth_type(env), "oauth")
-            self.assertEqual(auth_env.rbe_auth_type(env), "none")
+            self.assertEqual(
+                auth_env.rs_auth_type(env), auth_env.AuthType.OAUTH
+            )
+            self.assertEqual(
+                auth_env.rbe_auth_type(env), auth_env.AuthType.NONE
+            )
             self.assertEqual(env["USER"], "custom-bot")
             self.assertEqual(auth_env.credentials_file(env), expected_creds)
 
@@ -967,8 +997,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 ),
             ):
                 env = context.auth_env
-                self.assertEqual(auth_env.rs_auth_type(env), "oauth")
-                self.assertEqual(auth_env.rbe_auth_type(env), "none")
+                self.assertEqual(
+                    auth_env.rs_auth_type(env), auth_env.AuthType.OAUTH
+                )
+                self.assertEqual(
+                    auth_env.rbe_auth_type(env), auth_env.AuthType.NONE
+                )
                 self.assertEqual(env["USER"], "test-user")
                 self.assertIsNone(auth_env.credentials_file(env))
         finally:
@@ -1132,12 +1166,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
         self.assertEqual(context.resultstore_quota_project, "flag-rs-project")
 
     def test_auth_type_explicit_none(self) -> None:
-        """Verifies that auth_mode 'none' resolves to 'none' for _detected_auth_type."""
+        """Verifies that auth_mode 'none' resolves to AuthType.NONE for _detected_auth_type."""
         context = self.create_context(auth_mode="none")
-        self.assertEqual(context._detected_auth_type, "none")
+        self.assertEqual(context._detected_auth_type, auth_env.AuthType.NONE)
 
     def test_auth_type_needs_auth_false(self) -> None:
-        """Verifies that if needs_auth is False, _detected_auth_type is always 'none'."""
+        """Verifies that if needs_auth is False, _detected_auth_type is always AuthType.NONE."""
         context = self.create_context(auth_mode="machine", resultstore="none")
         with mock.patch.object(
             main_build.FuchsiaBuildContext,
@@ -1145,10 +1179,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=False,
         ):
-            self.assertEqual(context._detected_auth_type, "none")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.NONE
+            )
 
     def test_auth_type_explicit_machine(self) -> None:
-        """Verifies that explicit 'machine' auth_mode resolves to 'machine' for _detected_auth_type."""
+        """Verifies that explicit 'machine' auth_mode resolves to AuthType.MACHINE for _detected_auth_type."""
         context = self.create_context(auth_mode="machine", resultstore="all")
         with mock.patch.object(
             main_build.FuchsiaBuildContext,
@@ -1156,7 +1192,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ):
-            self.assertEqual(context._detected_auth_type, "machine")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.MACHINE
+            )
 
     def test_auth_type_explicit_user(self) -> None:
         """Verifies that explicit 'user' auth_mode resolves through host detection."""
@@ -1171,10 +1209,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             "select_auth_method",
             return_value=select_auth_method.AuthType.OAUTH,
         ):
-            self.assertEqual(context._detected_auth_type, "oauth")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.OAUTH
+            )
 
     def test_auth_type_auto_on_bot(self) -> None:
-        """Verifies that 'auto' auth_mode on a bot resolves to 'machine' for _detected_auth_type."""
+        """Verifies that 'auto' auth_mode on a bot resolves to AuthType.MACHINE for _detected_auth_type."""
         context = self.create_context(auth_mode="auto", resultstore="all")
         context.env = {"BUILDBUCKET_ID": "123"}
         with mock.patch.object(
@@ -1187,7 +1227,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             "select_auth_method",
             return_value=select_auth_method.AuthType.MACHINE,
         ):
-            self.assertEqual(context._detected_auth_type, "machine")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.MACHINE
+            )
 
     def test_auth_type_auto_on_workstation(self) -> None:
         """Verifies that 'auto' auth_mode on a workstation resolves through host detection."""
@@ -1203,7 +1245,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             "select_auth_method",
             return_value=select_auth_method.AuthType.LOAS,
         ):
-            self.assertEqual(context._detected_auth_type, "loas")
+            self.assertEqual(
+                context._detected_auth_type, auth_env.AuthType.LOAS
+            )
 
     def test_auth_type_uses_cached_build_auth_config(self) -> None:
         """Verifies that .fx/config/build-auth avoids host auth detection."""
@@ -1227,7 +1271,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 select_auth_method,
                 "select_auth_method",
             ) as mock_select:
-                self.assertEqual(context._detected_auth_type, "loas")
+                self.assertEqual(
+                    context._detected_auth_type, auth_env.AuthType.LOAS
+                )
                 mock_select.assert_not_called()
 
     def test_auth_type_invalid_cached_value_raises(self) -> None:
@@ -1574,7 +1620,7 @@ class BuildInvocationTest(MainBuildTestBase):
                 main_build.FuchsiaBuildContext,
                 "_detected_auth_type",
                 new_callable=mock.PropertyMock,
-                return_value="loas",
+                return_value=auth_env.AuthType.LOAS,
             ):
                 invocation = main_build.BuildInvocation(context)
                 env = invocation.get_build_env()
@@ -1658,7 +1704,7 @@ class BuildInvocationTest(MainBuildTestBase):
                     main_build.FuchsiaBuildContext,
                     "_detected_auth_type",
                     new_callable=mock.PropertyMock,
-                    return_value="loas",
+                    return_value=auth_env.AuthType.LOAS,
                 ):
                     with mock.patch.object(
                         getpass, "getuser", side_effect=Exception()
@@ -1679,8 +1725,12 @@ class BuildInvocationTest(MainBuildTestBase):
         configured = context.configured_env
         self.assertIn("NINJA_STATUS", configured)
         self.assertIn("PYTHONPATH", configured)
-        self.assertEqual(auth_env.rbe_auth_type(configured), "none")
-        self.assertEqual(auth_env.rs_auth_type(configured), "none")
+        self.assertEqual(
+            auth_env.rbe_auth_type(configured), auth_env.AuthType.NONE
+        )
+        self.assertEqual(
+            auth_env.rs_auth_type(configured), auth_env.AuthType.NONE
+        )
         self.assertNotIn("FX_BUILD_UUID", configured)
         self.assertNotIn("FX_BUILD_LOGDIR", configured)
         self.assertNotIn("HOME", configured)
@@ -2479,8 +2529,12 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
         context = self.create_context(resultstore="all")
         with mock.patch.multiple(
             main_build.FuchsiaBuildContext,
-            rbe_auth_type=mock.PropertyMock(return_value="machine"),
-            resultstore_auth_type=mock.PropertyMock(return_value="none"),
+            rbe_auth_type=mock.PropertyMock(
+                return_value=auth_env.AuthType.MACHINE
+            ),
+            resultstore_auth_type=mock.PropertyMock(
+                return_value=auth_env.AuthType.NONE
+            ),
         ):
             with self.mock_invocation_context():
                 invocation = main_build.BuildInvocation(context)
@@ -2494,8 +2548,12 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
         context = self.create_context(resultstore="all")
         with mock.patch.multiple(
             main_build.FuchsiaBuildContext,
-            rbe_auth_type=mock.PropertyMock(return_value="machine"),
-            resultstore_auth_type=mock.PropertyMock(return_value="machine"),
+            rbe_auth_type=mock.PropertyMock(
+                return_value=auth_env.AuthType.MACHINE
+            ),
+            resultstore_auth_type=mock.PropertyMock(
+                return_value=auth_env.AuthType.MACHINE
+            ),
         ):
             with self.mock_invocation_context():
                 invocation = main_build.BuildInvocation(context)

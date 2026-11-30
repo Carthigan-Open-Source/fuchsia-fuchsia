@@ -191,14 +191,14 @@ class JiriPrebuiltBazelrcTest(unittest.TestCase):
 
 class AuthBazelrcTest(unittest.TestCase):
     def test_loas_auth(self) -> None:
-        env = auth_env.make_auth_env(rbe_auth=auth_env.LOAS)
+        env = auth_env.make_auth_env(rbe_auth=auth_env.AuthType.LOAS)
         self.assertEqual(
             list(gen._auth_bazelrc(env)),
             [f"build:_remote_common --config={bazel_inv.CONFIG_GCERTAUTH}"],
         )
 
     def test_non_loas_auth(self) -> None:
-        env = auth_env.make_auth_env(rbe_auth=auth_env.OAUTH)
+        env = auth_env.make_auth_env(rbe_auth=auth_env.AuthType.OAUTH)
         self.assertEqual(list(gen._auth_bazelrc(env)), [])
         self.assertEqual(list(gen._auth_bazelrc({})), [])
 

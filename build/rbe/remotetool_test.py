@@ -258,7 +258,9 @@ class RemotetoolRunTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self._resolve_auth_patcher = mock.patch.object(
-            auth_env, "resolve_build_auth_type", return_value="oauth"
+            auth_env,
+            "resolve_build_auth_type",
+            return_value=auth_env.AuthType.OAUTH,
         )
         self.mock_resolve_auth = self._resolve_auth_patcher.start()
         self.addCleanup(self._resolve_auth_patcher.stop)
@@ -302,7 +304,7 @@ class RemotetoolRunTests(unittest.TestCase):
         self.assertIn("--fake_adc_flag", cmd)
 
     def test_run_loas_uses_credential_helper(self) -> None:
-        self.mock_resolve_auth.return_value = "loas"
+        self.mock_resolve_auth.return_value = auth_env.AuthType.LOAS
         with (
             mock.patch.object(
                 reclient,
@@ -322,7 +324,7 @@ class RemotetoolRunTests(unittest.TestCase):
         self.assertIn("--fake_gcert_flag_2", cmd)
 
     def test_run_machine_uses_gce_credentials(self) -> None:
-        self.mock_resolve_auth.return_value = "machine"
+        self.mock_resolve_auth.return_value = auth_env.AuthType.MACHINE
         with (
             mock.patch.object(
                 reclient,

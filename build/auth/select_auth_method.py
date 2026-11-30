@@ -23,15 +23,13 @@ from typing import TextIO
 from build.auth import gcloud, loas
 
 
-class AuthType(str, enum.Enum):
+@enum.unique
+class AuthType(enum.Enum):
     """The supported authentication types."""
 
     LOAS = "loas"
     OAUTH = "oauth"
     MACHINE = "machine"
-
-    def __str__(self) -> str:
-        return self.value
 
     @property
     def is_user_based(self) -> bool:
@@ -166,7 +164,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             env=env,
             verbose=args.verbose,
         )
-        print(auth_method)
+        print(auth_method.value)
         return 0
     except ValueError as e:
         _msg(str(e))

@@ -40,6 +40,7 @@ from typing import Any, Self, TextIO
 # Expects FUCHSIA_DIR to be present in sys.path (via PYTHONPATH).
 # LINT.IfChange(main_build_python_imports)
 from build.auth import auth_env
+from build.auth.auth_env import AuthType
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.profile import procfs
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
@@ -1041,7 +1042,7 @@ class FuchsiaBuildContext(object):
         env[bazel_inv.ENV_RESULTSTORE_BAZEL] = (
             bazel_inv.resultstore_bazel_config(
                 resultstore_mode=resultstore,
-                resultstore_auth_type=self.resultstore_auth_type,
+                resultstore_auth_type=self.resultstore_auth_type.value,
                 in_infra="BUILDBUCKET_ID" in self.env,
             )
             or "0"
@@ -1360,14 +1361,14 @@ class FuchsiaBuildContext(object):
         return min(factors)
 
     @functools.cached_property
-    def _detected_auth_type(self) -> str:
+    def _detected_auth_type(self) -> AuthType:
         """Automatically detect the host authentication type (loas, oauth, machine, or none)."""
         mode = self.config.auth_mode
         if mode == "none" or not self.needs_auth:
-            return "none"
+            return auth_env.AuthType.NONE
 
         if mode == "machine":
-            return "machine"
+            return auth_env.AuthType.MACHINE
 
         # Under 'user' or 'auto' mode: use the cached or detected auth type
         try:
@@ -1378,26 +1379,26 @@ class FuchsiaBuildContext(object):
             raise BuildConfigurationError(str(e)) from e
 
     @functools.cached_property
-    def rbe_auth_type(self) -> str:
+    def rbe_auth_type(self) -> AuthType:
         """Determines the authentication mechanism for RBE."""
         if self.config.auth_mode == "none":
-            return "none"
+            return auth_env.AuthType.NONE
         if not self.rbe_enabled or self.rbe_profile.auth_type == "none":
-            return "none"
+            return auth_env.AuthType.NONE
         if not self._rbe_settings.needs_auth:
-            return "none"
+            return auth_env.AuthType.NONE
         return self._detected_auth_type
 
     @functools.cached_property
-    def resultstore_auth_type(self) -> str:
+    def resultstore_auth_type(self) -> AuthType:
         """Determines the authentication mechanism for ResultStore."""
         if self.config.auth_mode == "none":
-            return "none"
+            return auth_env.AuthType.NONE
         if (
             self.config.resultstore == "none"
             or self.resultstore_profile.auth_type == "none"
         ):
-            return "none"
+            return auth_env.AuthType.NONE
         return self._detected_auth_type
 
 
@@ -1661,16 +1662,19 @@ class BuildInvocation(object):
                 ]
             )
 
-        use_machine_credentials = context.rbe_auth_type == "machine" and (
-            context.config.resultstore == "none"
-            or context.resultstore_auth_type == "machine"
+        use_machine_credentials = (
+            context.rbe_auth_type == auth_env.AuthType.MACHINE
+            and (
+                context.config.resultstore == "none"
+                or context.resultstore_auth_type == auth_env.AuthType.MACHINE
+            )
         )
 
         return top_build_wrap.Config(
             build_dir=context.build_dir,
             log_dir=self.log_dir,
-            rbe_auth_type=context.rbe_auth_type,
-            resultstore_auth_type=context.resultstore_auth_type,
+            rbe_auth_type=context.rbe_auth_type.value,
+            resultstore_auth_type=context.resultstore_auth_type.value,
             use_machine_credentials=use_machine_credentials,
             collect_system_profile=context.config.profile,
             needs_reproxy_rbe=context.rbe_enabled,
@@ -1874,8 +1878,8 @@ class BuildCommandExecution(object):
             auth_summary = (
                 f"\n[Auth Configuration Resolved]:\n"
                 f"  Config Auth Mode: {config.auth_mode}\n"
-                f"  RBE Auth:         {self.invocation.context.rbe_auth_type}\n"
-                f"  ResultStore Auth: {self.invocation.context.resultstore_auth_type}\n"
+                f"  RBE Auth:         {self.invocation.context.rbe_auth_type.value}\n"
+                f"  ResultStore Auth: {self.invocation.context.resultstore_auth_type.value}\n"
                 f"  Auth User:       {self.invocation.context.authenticated_user}\n"
                 f"  Metadata Host:   {self.env.get('GCE_METADATA_HOST', 'NOT_SET')}\n"
                 f"  Java Metadata:   {self.env.get('G_CLOUD_METADATA_HOST', 'NOT_SET')}\n"

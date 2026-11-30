@@ -219,7 +219,10 @@ class DiagnoseCredentialsTests(unittest.TestCase):
         return_value=True,
     )
     @mock.patch.object(
-        auth_env, "resolve_build_auth_type", autospec=True, return_value="loas"
+        auth_env,
+        "resolve_build_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.LOAS,
     )
     def test_loas_skips_gcloud_auth(
         self,
@@ -239,7 +242,10 @@ class DiagnoseCredentialsTests(unittest.TestCase):
         rbe_diagnose, "_check_loas_cert", autospec=True, return_value=False
     )
     @mock.patch.object(
-        auth_env, "resolve_build_auth_type", autospec=True, return_value="oauth"
+        auth_env,
+        "resolve_build_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(rbe_diagnose, "shutil", autospec=True)
     def test_oauth_runs_gcloud_auth_and_skips_cred_helper(

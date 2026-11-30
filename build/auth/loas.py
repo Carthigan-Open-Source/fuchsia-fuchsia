@@ -28,14 +28,11 @@ class LoasError(Exception):
 
 
 @enum.unique
-class RestrictionType(str, enum.Enum):
+class RestrictionType(enum.Enum):
     """LOAS certificate restriction classification."""
 
     UNRESTRICTED = "unrestricted"
     RESTRICTED = "restricted"
-
-    def __str__(self) -> str:
-        return self.value
 
 
 def _msg(text: str) -> None:

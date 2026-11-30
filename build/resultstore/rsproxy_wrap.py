@@ -98,11 +98,11 @@ class _WrappedCommand:
 
 
 def _resolve_auth_type(
-    auth_type: str,
+    auth_type: auth_env.AuthType,
     use_machine_credentials: bool,
     env: Mapping[str, str],
     fuchsia_dir: Path,
-) -> str:
+) -> auth_env.AuthType:
     """Resolves the effective auth type for rsproxy."""
     return auth_env.resolve_build_auth_type(
         auth_type=auth_type,
@@ -117,7 +117,7 @@ def generate_rsproxy_prefix(
     fuchsia_dir: Path,
     env: Mapping[str, str],
     log_dir: Path | None = None,
-    auth_type: str = auth_env.AUTO,
+    auth_type: auth_env.AuthType = auth_env.AuthType.AUTO,
     use_machine_credentials: bool = False,
     override_proxy_options: Sequence[str] = (),
     pre_build_uploads: Sequence[Path | str] = (),
@@ -148,7 +148,7 @@ def generate_rsproxy_prefix(
 
     rsproxy_options = ["--project_id=fuchsia"]
 
-    if resolved_auth == auth_env.LOAS:
+    if resolved_auth == auth_env.AuthType.LOAS:
         credshelper = auth_env.reclient_credshelper_path(fuchsia_dir, tag)
         rsproxy_options.extend(
             [
@@ -156,7 +156,7 @@ def generate_rsproxy_prefix(
                 f"--credentials_helper={credshelper}",
             ]
         )
-    elif resolved_auth == auth_env.OAUTH:
+    elif resolved_auth == auth_env.AuthType.OAUTH:
         rsproxy_options.append(f"--cfg={_DEFAULT_CFG}")
 
     # When service endpoints point to unix sockets, TLS assumes "localhost", which certs reject.
@@ -185,14 +185,14 @@ def generate_rsproxy_prefix(
 def _rsproxy_env(
     base_env: Mapping[str, str],
     log_dir: Path | None = None,
-    auth_type: str = auth_env.AUTO,
+    auth_type: auth_env.AuthType = auth_env.AuthType.AUTO,
     use_machine_credentials: bool = False,
     python_dir: Path | None = None,
 ) -> dict[str, str]:
     """Curates environment variables needed for rsproxy execution."""
     env = dict(base_env)
 
-    if use_machine_credentials or auth_type == auth_env.MACHINE:
+    if use_machine_credentials or auth_type == auth_env.AuthType.MACHINE:
         env[_ENV_USE_APPLICATION_DEFAULT_CREDENTIALS] = "false"
         env[_ENV_USE_GCE_CREDENTIALS] = "true"
         env[_ENV_EXPERIMENTAL_CREDENTIALS_HELPER] = ""
@@ -220,7 +220,7 @@ def _compose_rsproxy_command(
     fuchsia_dir: Path,
     env: Mapping[str, str],
     log_dir: Path | None = None,
-    auth_type: str = auth_env.AUTO,
+    auth_type: auth_env.AuthType = auth_env.AuthType.AUTO,
     use_machine_credentials: bool = False,
     override_proxy_options: Sequence[str] = (),
     pre_build_uploads: Sequence[Path | str] = (),
@@ -296,7 +296,7 @@ def _parse_args(
     parser.add_argument(
         "--auth-type",
         type=str,
-        default=auth_env.AUTO,
+        default=auth_env.AuthType.AUTO.value,
         help="Authentication method (loas, oauth, machine, none, auto).",
     )
     parser.add_argument(
@@ -350,7 +350,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         fuchsia_dir=args.fuchsia_dir,
         env=env,
         log_dir=args.log_dir,
-        auth_type=args.auth_type,
+        auth_type=auth_env.AuthType(args.auth_type),
         use_machine_credentials=args.use_machine_credentials,
         override_proxy_options=extra_proxy_opts,
         pre_build_uploads=args.pre_build_uploads,

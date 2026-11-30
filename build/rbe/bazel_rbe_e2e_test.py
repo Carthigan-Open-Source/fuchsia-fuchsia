@@ -41,7 +41,7 @@ class BazelRbeE2eTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="loas",
+        return_value=auth_env.AuthType.LOAS,
     )
     @mock.patch.object(subprocess, "run", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
@@ -93,7 +93,7 @@ class BazelRbeE2eTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="oauth",
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(subprocess, "run", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
@@ -131,7 +131,7 @@ class BazelRbeE2eTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="loas",
+        return_value=auth_env.AuthType.LOAS,
     )
     def test_cred_helper_slow_prints_warning(
         self,
@@ -153,7 +153,7 @@ class BazelRbeE2eTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="oauth",
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(subprocess, "run", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)

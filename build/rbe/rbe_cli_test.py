@@ -69,7 +69,7 @@ class RbeCliTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="oauth",
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(rbe_profile, "load", autospec=True)
     def test_auth_forwards_profile_force_no_rs_and_gcloud_flags(
@@ -109,7 +109,7 @@ class RbeCliTest(unittest.TestCase):
         self.assertEqual(loaded_env["FX_BUILD_RBE_PROFILE"], "custom")
         self.assertEqual(loaded_env["FX_BUILD_RS_PROFILE"], "custom")
         mock_ensure_creds.assert_called_once_with(
-            "oauth",
+            auth_env.AuthType.OAUTH,
             force=True,
             out_dir=self.fuchsia_dir / "out",
             quota_project="test-proj",
@@ -134,7 +134,7 @@ class RbeCliTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="loas",
+        return_value=auth_env.AuthType.LOAS,
     )
     def test_check_loas_and_check_loas_type(
         self, mock_resolve: mock.Mock
@@ -261,7 +261,7 @@ class RbeCliTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="oauth",
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(rbe_profile, "load", autospec=True)
     def test_preflight_noop_when_build_does_not_need_auth(
@@ -295,7 +295,7 @@ class RbeCliTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="oauth",
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(rbe_profile, "load", autospec=True)
     def test_preflight_runs_when_rbe_needs_auth_and_profile_is_google(
@@ -324,7 +324,7 @@ class RbeCliTest(unittest.TestCase):
         )
         self.assertEqual(exit_code, 0)
         mock_ensure_creds.assert_called_once_with(
-            "oauth",
+            auth_env.AuthType.OAUTH,
             out_dir=self.fuchsia_dir / "out",
             quota_project="test-proj",
             env=env,

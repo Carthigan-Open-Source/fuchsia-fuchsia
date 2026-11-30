@@ -357,10 +357,10 @@ def _diagnose_endpoints() -> bool:
 
 def _resolve_diagnose_auth_type(
     loas_valid: bool, env: Mapping[str, str]
-) -> Optional[str]:
+) -> Optional[auth_env.AuthType]:
     if not (
         loas_valid
-        or auth_env.rbe_auth_type(env) != auth_env.NONE.value
+        or auth_env.rbe_auth_type(env) != auth_env.AuthType.NONE
         or auth_env.cached_auth_type(_FUCHSIA_DIR) is not None
         or shutil.which("gcertstatus") is None
     ):
@@ -378,11 +378,11 @@ def _diagnose_credentials(env: Mapping[str, str]) -> None:
     loas_valid = _check_loas_cert()
     auth_type = _resolve_diagnose_auth_type(loas_valid, env=env)
 
-    if auth_type == auth_env.OAUTH.value or (
+    if auth_type == auth_env.AuthType.OAUTH or (
         auth_type is None and shutil.which("gcertstatus") is None
     ):
         _check_gcloud_auth()
-    if auth_type in (auth_env.LOAS.value, None):
+    if auth_type in (auth_env.AuthType.LOAS, None):
         _check_bazel_cred_helper()
 
 

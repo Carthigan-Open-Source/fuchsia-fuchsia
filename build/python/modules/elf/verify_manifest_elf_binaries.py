@@ -280,8 +280,9 @@ def find_debug_file_by_build_id(
     """
     build_id = info.build_id
     if not build_id:
-        return "%s has no build-id, so its debug file cannot be found" % (
-            info.filename
+        return (
+            f"{info.filename} has no build-id, so its debug file"
+            " cannot be found"
         )
     debugfile = debug_files_by_build_id.get(build_id)
     if debugfile:

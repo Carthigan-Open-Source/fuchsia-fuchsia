@@ -83,7 +83,7 @@ def _auth_bazelrc(env: Mapping[str, str]) -> Iterable[str]:
     """Generates bazelrc lines for authentication (e.g. gcertauth)."""
     rbe_auth = auth_env.rbe_auth_type(env)
     rs_auth = auth_env.rs_auth_type(env)
-    yield from bazel_inv.generate_auth_bazelrc(rbe_auth, rs_auth)
+    yield from bazel_inv.generate_auth_bazelrc(rbe_auth.value, rs_auth.value)
 
 
 def _resultstore_config_bazelrc(env: Mapping[str, str]) -> Iterable[str]:

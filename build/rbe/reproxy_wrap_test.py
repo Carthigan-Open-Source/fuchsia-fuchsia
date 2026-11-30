@@ -55,15 +55,20 @@ class ResolveAuthTypeTest(unittest.TestCase):
 
     def test_use_machine_credentials_overrides(self) -> None:
         auth = reproxy_wrap._resolve_auth_type(
-            auth_type="loas",
+            auth_type=auth_env.AuthType.LOAS,
             use_machine_credentials=True,
             env={},
             fuchsia_dir=self.fuchsia_dir,
         )
-        self.assertEqual(auth, "machine")
+        self.assertEqual(auth, auth_env.AuthType.MACHINE)
 
     def test_explicit_valid_auth(self) -> None:
-        for val in ("loas", "oauth", "machine", "none"):
+        for val in (
+            auth_env.AuthType.LOAS,
+            auth_env.AuthType.OAUTH,
+            auth_env.AuthType.MACHINE,
+            auth_env.AuthType.NONE,
+        ):
             auth = reproxy_wrap._resolve_auth_type(
                 auth_type=val,
                 use_machine_credentials=False,
@@ -75,12 +80,12 @@ class ResolveAuthTypeTest(unittest.TestCase):
     def test_auto_resolved_from_env(self) -> None:
         env = {auth_env.ENV_RBE_AUTH_TYPE: "oauth"}
         auth = reproxy_wrap._resolve_auth_type(
-            auth_type="auto",
+            auth_type=auth_env.AuthType.AUTO,
             use_machine_credentials=False,
             env=env,
             fuchsia_dir=self.fuchsia_dir,
         )
-        self.assertEqual(auth, "oauth")
+        self.assertEqual(auth, auth_env.AuthType.OAUTH)
 
     def test_auto_fallback_to_detect_system_auth_type(self) -> None:
         with mock.patch.object(
@@ -89,19 +94,19 @@ class ResolveAuthTypeTest(unittest.TestCase):
             return_value=select_auth_method.AuthType.LOAS,
         ):
             auth = reproxy_wrap._resolve_auth_type(
-                auth_type="auto",
+                auth_type=auth_env.AuthType.AUTO,
                 use_machine_credentials=False,
                 env={},
                 fuchsia_dir=self.fuchsia_dir,
             )
-            self.assertEqual(auth, "loas")
+            self.assertEqual(auth, auth_env.AuthType.LOAS)
 
     def test_invalid_auth_type_raises(self) -> None:
         with self.assertRaises(ValueError):
             reproxy_wrap._resolve_auth_type(
-                auth_type="invalid_type",
+                auth_type=auth_env.AuthType.AUTO,
                 use_machine_credentials=False,
-                env={},
+                env={auth_env.ENV_RBE_AUTH_TYPE: "invalid_type"},
                 fuchsia_dir=self.fuchsia_dir,
             )
 

@@ -26,7 +26,8 @@ _BUILD_AUTH_CONFIG = Path(".fx/config/build-auth")
 _LEGACY_BUILD_AUTH_CONFIG = Path(".fx/auth-config")
 
 
-class AuthType(str, enum.Enum):
+@enum.unique
+class AuthType(enum.Enum):
     """Supported authentication methods across Fuchsia build tools."""
 
     LOAS = "loas"
@@ -35,30 +36,20 @@ class AuthType(str, enum.Enum):
     NONE = "none"
     AUTO = "auto"
 
-    def __str__(self) -> str:
-        return self.value
-
-
-# Top-level aliases for convenient access.
-LOAS = AuthType.LOAS
-OAUTH = AuthType.OAUTH
-MACHINE = AuthType.MACHINE
-NONE = AuthType.NONE
-AUTO = AuthType.AUTO
 
 _EXPLICIT_AUTH_CHOICES = tuple(t.value for t in AuthType if t != AuthType.AUTO)
 
 
 def make_auth_env(
-    rbe_auth: str | AuthType = AuthType.NONE,
-    rs_auth: str | AuthType = AuthType.NONE,
+    rbe_auth: AuthType = AuthType.NONE,
+    rs_auth: AuthType = AuthType.NONE,
     user: str | None = None,
     credentials_file: Path | str | None = None,
 ) -> dict[str, str]:
     """Constructs a clean dictionary of build authentication environment variables."""
     env: dict[str, str] = {
-        ENV_RBE_AUTH_TYPE: str(rbe_auth),
-        ENV_RS_AUTH_TYPE: str(rs_auth),
+        ENV_RBE_AUTH_TYPE: rbe_auth.value,
+        ENV_RS_AUTH_TYPE: rs_auth.value,
     }
     if user is not None:
         env[ENV_USER] = user
@@ -67,19 +58,19 @@ def make_auth_env(
     return env
 
 
-def rbe_auth_type(env: Mapping[str, str]) -> str:
-    """Returns the RBE auth type, defaulting to 'none'."""
-    return env.get(ENV_RBE_AUTH_TYPE, AuthType.NONE.value)
+def rbe_auth_type(env: Mapping[str, str]) -> AuthType:
+    """Returns the RBE auth type, defaulting to AuthType.NONE."""
+    return AuthType(env.get(ENV_RBE_AUTH_TYPE) or AuthType.NONE.value)
 
 
-def rs_auth_type(env: Mapping[str, str]) -> str:
-    """Returns the ResultStore auth type, defaulting to 'none'."""
-    return env.get(ENV_RS_AUTH_TYPE, AuthType.NONE.value)
+def rs_auth_type(env: Mapping[str, str]) -> AuthType:
+    """Returns the ResultStore auth type, defaulting to AuthType.NONE."""
+    return AuthType(env.get(ENV_RS_AUTH_TYPE) or AuthType.NONE.value)
 
 
 def is_loas(env: Mapping[str, str]) -> bool:
     """True if either RBE or ResultStore is configured to use LOAS."""
-    return AuthType.LOAS.value in (rbe_auth_type(env), rs_auth_type(env))
+    return AuthType.LOAS in (rbe_auth_type(env), rs_auth_type(env))
 
 
 def requires_gcert(env: Mapping[str, str]) -> bool:
@@ -89,15 +80,15 @@ def requires_gcert(env: Mapping[str, str]) -> bool:
 
 def is_machine(env: Mapping[str, str]) -> bool:
     """True if either RBE or ResultStore is configured to use machine credentials."""
-    return AuthType.MACHINE.value in (rbe_auth_type(env), rs_auth_type(env))
+    return AuthType.MACHINE in (rbe_auth_type(env), rs_auth_type(env))
 
 
-def is_user_auth(auth_type: str | AuthType) -> bool:
+def is_user_auth(auth_type: AuthType) -> bool:
     """Returns True if auth_type represents interactive user credentials."""
     return auth_type in (AuthType.LOAS, AuthType.OAUTH)
 
 
-def _uses_adc(auth_type: str | AuthType) -> bool:
+def _uses_adc(auth_type: AuthType) -> bool:
     """Returns True if auth_type uses gcloud Application Default Credentials."""
     return auth_type == AuthType.OAUTH
 
@@ -109,8 +100,8 @@ def credentials_file(env: Mapping[str, str]) -> Path | None:
 
 
 def _select_quota_project(
-    rbe_auth: str | AuthType,
-    rs_auth: str | AuthType,
+    rbe_auth: AuthType,
+    rs_auth: AuthType,
     rbe_quota_project: str | None = None,
     rs_quota_project: str | None = None,
 ) -> str | None:
@@ -126,8 +117,8 @@ def _select_quota_project(
 
 
 def resolve_credentials_file(
-    rbe_auth: str | AuthType,
-    rs_auth: str | AuthType,
+    rbe_auth: AuthType,
+    rs_auth: AuthType,
     *,
     out_dir: Path,
     rbe_quota_project: str | None = None,
@@ -164,7 +155,7 @@ def resolve_credentials_file(
 
 
 def ensure_credentials(
-    auth_type: str | AuthType,
+    auth_type: AuthType,
     *,
     force: bool = False,
     out_dir: Path | None = None,
@@ -206,29 +197,31 @@ def reclient_credshelper_path(fuchsia_dir: Path, host_tag: str) -> Path:
     )
 
 
-def _parse_build_auth_config(text: str) -> tuple[str | None, str | None]:
+def _parse_build_auth_config(
+    text: str,
+) -> tuple[AuthType | None, AuthType | None]:
     """Parses explicit `auth_type` and legacy `loas_cert_type` from config text."""
-    explicit_auth: str | None = None
-    legacy_auth: str | None = None
+    explicit_auth: AuthType | None = None
+    legacy_auth: AuthType | None = None
     for line in text.splitlines():
         key, _, value = line.partition("#")[0].partition("=")
         key = key.strip()
         value = value.strip().strip("'\"")
         if key == "auth_type" and value:
-            explicit_auth = value
-            if explicit_auth != AuthType.AUTO.value:
+            explicit_auth = AuthType(value)
+            if explicit_auth != AuthType.AUTO:
                 return explicit_auth, legacy_auth
         elif key == "loas_cert_type":
             if value == "unrestricted":
-                legacy_auth = AuthType.LOAS.value
+                legacy_auth = AuthType.LOAS
             elif value == "restricted":
-                legacy_auth = AuthType.OAUTH.value
+                legacy_auth = AuthType.OAUTH
         if explicit_auth is not None and legacy_auth is not None:
             return explicit_auth, legacy_auth
     return explicit_auth, legacy_auth
 
 
-def cached_auth_type(fuchsia_dir: Path) -> str | None:
+def cached_auth_type(fuchsia_dir: Path) -> AuthType | None:
     """Returns the auth type cached in .fx/config/build-auth."""
     # TODO(https://fxbug.dev/573624782): Use //build/scripts:properties_lib
     # once it has a Bazel target.
@@ -237,7 +230,7 @@ def cached_auth_type(fuchsia_dir: Path) -> str | None:
     except OSError:
         return None
     explicit_auth, legacy_auth = _parse_build_auth_config(text)
-    if explicit_auth not in (None, AuthType.AUTO.value):
+    if explicit_auth not in (None, AuthType.AUTO):
         return explicit_auth
     return legacy_auth if legacy_auth is not None else explicit_auth
 
@@ -257,7 +250,7 @@ def resolve_and_cache_auth_type(
     *,
     force: bool = False,
     env: Mapping[str, str] | None = None,
-) -> str:
+) -> AuthType:
     """Resolves the host build auth type and caches it in .fx/config/build-auth.
 
     Also migrates legacy `.fx/auth-config` files and `loas_cert_type=` entries
@@ -282,14 +275,11 @@ def resolve_and_cache_auth_type(
             text = None
         if text is not None:
             explicit_auth, legacy_auth = _parse_build_auth_config(text)
-            if (
-                explicit_auth is not None
-                and explicit_auth != AuthType.AUTO.value
-            ):
+            if explicit_auth is not None and explicit_auth != AuthType.AUTO:
                 return explicit_auth
             if legacy_auth is not None:
                 config_path.write_text(
-                    f"auth_type={legacy_auth}\n", encoding="utf-8"
+                    f"auth_type={legacy_auth.value}\n", encoding="utf-8"
                 )
                 return legacy_auth
 
@@ -303,7 +293,7 @@ def resolve_and_cache_auth_type(
     detected = _probe_system_auth_type(active_env)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(f"auth_type={detected.value}\n", encoding="utf-8")
-    return detected.value
+    return detected
 
 
 @functools.cache
@@ -316,44 +306,43 @@ def detect_system_auth_type() -> AuthType:
 
 
 def resolve_build_auth_type(
-    auth_type: str | AuthType = AuthType.AUTO,
+    auth_type: AuthType = AuthType.AUTO,
     use_machine_credentials: bool = False,
     env: Mapping[str, str] | None = None,
     fuchsia_dir: Path | None = None,
     service_env_var: str = ENV_RBE_AUTH_TYPE,
-) -> str:
+) -> AuthType:
     """Resolves effective build authentication type (loas, oauth, machine, none).
 
     Precedence:
       1. use_machine_credentials -> machine
-      2. auth_type != 'auto' -> explicit auth_type
+      2. auth_type != AUTO -> explicit auth_type
       3. env.get(service_env_var) -> inherited parent wrapper environment
       4. cached_auth_type() -> auth type cached by `fx rbe`
       5. detect_system_auth_type() -> host system detection (cached when env is None)
     """
     if use_machine_credentials:
-        return AuthType.MACHINE.value
+        return AuthType.MACHINE
 
     active_env = os.environ if env is None else env
-    resolved = str(auth_type)
+    resolved = auth_type
 
-    if resolved == AuthType.AUTO.value:
+    if resolved == AuthType.AUTO:
         env_auth = active_env.get(service_env_var)
         if env_auth and env_auth != AuthType.AUTO.value:
-            resolved = env_auth
+            resolved = AuthType(env_auth)
 
-    if resolved == AuthType.AUTO.value and fuchsia_dir:
+    if resolved == AuthType.AUTO and fuchsia_dir:
         resolved = cached_auth_type(fuchsia_dir) or resolved
 
-    if resolved == AuthType.AUTO.value:
+    if resolved == AuthType.AUTO:
         if env is None:
-            detected = detect_system_auth_type()
+            resolved = detect_system_auth_type()
         else:
-            detected = _probe_system_auth_type(env)
-        resolved = str(detected)
+            resolved = _probe_system_auth_type(env)
 
-    if resolved not in _EXPLICIT_AUTH_CHOICES:
-        raise ValueError(f"Unhandled authentication type: {resolved!r}")
+    if resolved == AuthType.AUTO:
+        raise ValueError(f"Unhandled authentication type: {resolved.value!r}")
 
     return resolved
 
@@ -361,13 +350,13 @@ def resolve_build_auth_type(
 def resolve_rbe_auth_env(
     env: Mapping[str, str],
     fuchsia_dir: Path | None = None,
-    default: str | AuthType = AuthType.OAUTH,
+    default: AuthType = AuthType.OAUTH,
 ) -> dict[str, str]:
     """Resolves RBE authentication from env/cache/system into a canonical auth_env dict."""
     try:
         resolved = resolve_build_auth_type(env=env, fuchsia_dir=fuchsia_dir)
     except (RuntimeError, ValueError):
-        resolved = default.value if isinstance(default, AuthType) else default
+        resolved = default
     return make_auth_env(rbe_auth=resolved)
 
 
@@ -378,7 +367,7 @@ def _cmd_ensure(
 ) -> int:
     try:
         ensure_credentials(
-            parsed.auth_type,
+            AuthType(parsed.auth_type),
             force=parsed.force,
             out_dir=parsed.out_dir,
             quota_project=parsed.quota_project,
@@ -397,7 +386,7 @@ def _cmd_resolve_creds(
     env: Mapping[str, str],
 ) -> int:
     resolved_creds = resolve_credentials_file(
-        parsed.auth_type,
+        AuthType(parsed.auth_type),
         AuthType.NONE,
         out_dir=parsed.out_dir.resolve(),
         rbe_quota_project=parsed.quota_project,

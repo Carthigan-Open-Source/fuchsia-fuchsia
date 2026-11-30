@@ -74,7 +74,7 @@ def _generate_besproxy_prefix(
         env=env,
         service_env_var=auth_env.ENV_RS_AUTH_TYPE,
     )
-    if resolved_auth == auth_env.LOAS:
+    if resolved_auth == auth_env.AuthType.LOAS:
         tag = build_utils.get_host_tag()
         credshelper = auth_env.reclient_credshelper_path(fuchsia_dir, tag)
         if credshelper.is_file():
@@ -82,11 +82,11 @@ def _generate_besproxy_prefix(
             besproxy_opts.append(
                 "--credentials_helper_args=--auth_source=automaticAuth --gcert_refresh_timeout=10"
             )
-    elif resolved_auth == auth_env.OAUTH:
+    elif resolved_auth == auth_env.AuthType.OAUTH:
         besproxy_opts.append("--use_application_default_credentials")
-    elif resolved_auth == auth_env.MACHINE:
+    elif resolved_auth == auth_env.AuthType.MACHINE:
         besproxy_opts.append("--use_gce_credentials")
-    elif resolved_auth == auth_env.NONE:
+    elif resolved_auth == auth_env.AuthType.NONE:
         besproxy_opts.append("--service_no_auth")
 
     # 3. Upstream BES: If ResultStore is disabled, operate besproxy in sink mode.

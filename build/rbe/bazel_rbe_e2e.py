@@ -70,7 +70,7 @@ def _check_credential_helper_latency(
         )
     except (RuntimeError, ValueError):
         return
-    if resolved_auth != auth_env.LOAS.value:
+    if resolved_auth != auth_env.AuthType.LOAS:
         return
 
     start_time = time.perf_counter()
@@ -150,7 +150,7 @@ def _run_single_bazel_attempt(
         )
         creds_path = auth_env.resolve_credentials_file(
             resolved_auth,
-            auth_env.NONE,
+            auth_env.AuthType.NONE,
             out_dir=out_dir.resolve(),
             rbe_quota_project=profile.quota_project,
             env=active_env,
@@ -187,7 +187,9 @@ def _run_single_bazel_attempt(
         ("--bes_backend=",) if no_resultstore else ("--config=resultstore",)
     )
     auth_config_args: tuple[str, ...] = (
-        ("--config=gcertauth",) if resolved_auth == auth_env.LOAS.value else ()
+        ("--config=gcertauth",)
+        if resolved_auth == auth_env.AuthType.LOAS
+        else ()
     )
     test_cmd: tuple[str, ...] = (
         bazel_launcher,

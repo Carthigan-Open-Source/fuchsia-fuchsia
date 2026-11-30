@@ -23,22 +23,6 @@ from build.auth import (
 )
 
 
-class AuthTypeTest(unittest.TestCase):
-    def test_values_and_str(self) -> None:
-        self.assertEqual(str(auth_env.AuthType.LOAS), "loas")
-        self.assertEqual(str(auth_env.AuthType.OAUTH), "oauth")
-        self.assertEqual(str(auth_env.AuthType.MACHINE), "machine")
-        self.assertEqual(str(auth_env.AuthType.NONE), "none")
-        self.assertEqual(str(auth_env.AuthType.AUTO), "auto")
-
-    def test_top_level_aliases(self) -> None:
-        self.assertIs(auth_env.LOAS, auth_env.AuthType.LOAS)
-        self.assertIs(auth_env.OAUTH, auth_env.AuthType.OAUTH)
-        self.assertIs(auth_env.MACHINE, auth_env.AuthType.MACHINE)
-        self.assertIs(auth_env.NONE, auth_env.AuthType.NONE)
-        self.assertIs(auth_env.AUTO, auth_env.AuthType.AUTO)
-
-
 class MakeAuthEnvTest(unittest.TestCase):
     def test_defaults(self) -> None:
         env = auth_env.make_auth_env()
@@ -52,8 +36,8 @@ class MakeAuthEnvTest(unittest.TestCase):
 
     def test_populated(self) -> None:
         env = auth_env.make_auth_env(
-            rbe_auth=auth_env.LOAS,
-            rs_auth="oauth",
+            rbe_auth=auth_env.AuthType.LOAS,
+            rs_auth=auth_env.AuthType.OAUTH,
             user="test-user",
             credentials_file=Path("/tmp/creds.json"),
         )
@@ -70,23 +54,23 @@ class MakeAuthEnvTest(unittest.TestCase):
 
 class RbeAuthTypeTest(unittest.TestCase):
     def test_missing_returns_none(self) -> None:
-        self.assertEqual(auth_env.rbe_auth_type({}), "none")
+        self.assertEqual(auth_env.rbe_auth_type({}), auth_env.AuthType.NONE)
 
     def test_present_returns_value(self) -> None:
         self.assertEqual(
             auth_env.rbe_auth_type({auth_env.ENV_RBE_AUTH_TYPE: "loas"}),
-            "loas",
+            auth_env.AuthType.LOAS,
         )
 
 
 class RsAuthTypeTest(unittest.TestCase):
     def test_missing_returns_none(self) -> None:
-        self.assertEqual(auth_env.rs_auth_type({}), "none")
+        self.assertEqual(auth_env.rs_auth_type({}), auth_env.AuthType.NONE)
 
     def test_present_returns_value(self) -> None:
         self.assertEqual(
             auth_env.rs_auth_type({auth_env.ENV_RS_AUTH_TYPE: "oauth"}),
-            "oauth",
+            auth_env.AuthType.OAUTH,
         )
 
 
@@ -154,27 +138,24 @@ class IsMachineTest(unittest.TestCase):
 
 class AuthPredicatesTest(unittest.TestCase):
     def test_is_user_auth(self) -> None:
-        self.assertTrue(auth_env.is_user_auth(auth_env.LOAS))
-        self.assertTrue(auth_env.is_user_auth("loas"))
-        self.assertTrue(auth_env.is_user_auth(auth_env.OAUTH))
-        self.assertTrue(auth_env.is_user_auth("oauth"))
-        self.assertFalse(auth_env.is_user_auth(auth_env.MACHINE))
-        self.assertFalse(auth_env.is_user_auth(auth_env.NONE))
+        self.assertTrue(auth_env.is_user_auth(auth_env.AuthType.LOAS))
+        self.assertTrue(auth_env.is_user_auth(auth_env.AuthType.OAUTH))
+        self.assertFalse(auth_env.is_user_auth(auth_env.AuthType.MACHINE))
+        self.assertFalse(auth_env.is_user_auth(auth_env.AuthType.NONE))
 
     def test_uses_adc(self) -> None:
-        self.assertTrue(auth_env._uses_adc(auth_env.OAUTH))
-        self.assertTrue(auth_env._uses_adc("oauth"))
-        self.assertFalse(auth_env._uses_adc(auth_env.LOAS))
-        self.assertFalse(auth_env._uses_adc(auth_env.MACHINE))
-        self.assertFalse(auth_env._uses_adc(auth_env.NONE))
+        self.assertTrue(auth_env._uses_adc(auth_env.AuthType.OAUTH))
+        self.assertFalse(auth_env._uses_adc(auth_env.AuthType.LOAS))
+        self.assertFalse(auth_env._uses_adc(auth_env.AuthType.MACHINE))
+        self.assertFalse(auth_env._uses_adc(auth_env.AuthType.NONE))
 
 
 class SelectQuotaProjectTest(unittest.TestCase):
     def test_rbe_takes_precedence_over_resultstore(self) -> None:
         self.assertEqual(
             auth_env._select_quota_project(
-                auth_env.OAUTH,
-                auth_env.OAUTH,
+                auth_env.AuthType.OAUTH,
+                auth_env.AuthType.OAUTH,
                 rbe_quota_project="rbe-proj",
                 rs_quota_project="rs-proj",
             ),
@@ -182,12 +163,12 @@ class SelectQuotaProjectTest(unittest.TestCase):
         )
 
     def test_resultstore_selected_when_rbe_uses_loas_or_none(self) -> None:
-        for rbe_auth in (auth_env.LOAS, auth_env.NONE):
+        for rbe_auth in (auth_env.AuthType.LOAS, auth_env.AuthType.NONE):
             with self.subTest(rbe_auth=rbe_auth):
                 self.assertEqual(
                     auth_env._select_quota_project(
                         rbe_auth,
-                        auth_env.OAUTH,
+                        auth_env.AuthType.OAUTH,
                         rbe_quota_project="rbe-proj",
                         rs_quota_project="rs-proj",
                     ),
@@ -197,16 +178,16 @@ class SelectQuotaProjectTest(unittest.TestCase):
     def test_non_adc_auth_returns_none(self) -> None:
         self.assertIsNone(
             auth_env._select_quota_project(
-                auth_env.LOAS,
-                auth_env.LOAS,
+                auth_env.AuthType.LOAS,
+                auth_env.AuthType.LOAS,
                 rbe_quota_project="rbe-proj",
                 rs_quota_project="rs-proj",
             )
         )
         self.assertIsNone(
             auth_env._select_quota_project(
-                auth_env.MACHINE,
-                auth_env.NONE,
+                auth_env.AuthType.MACHINE,
+                auth_env.AuthType.NONE,
                 rbe_quota_project="rbe-proj",
                 rs_quota_project="rs-proj",
             )
@@ -217,7 +198,7 @@ class EnsureCredentialsTest(unittest.TestCase):
     @mock.patch.object(loas, "ensure_loas", autospec=True)
     def test_loas_delegates_to_ensure_loas(self, mock_loas: mock.Mock) -> None:
         self.assertIsNone(
-            auth_env.ensure_credentials(auth_env.LOAS, force=True)
+            auth_env.ensure_credentials(auth_env.AuthType.LOAS, force=True)
         )
         mock_loas.assert_called_once_with(force=True, env=None)
 
@@ -231,7 +212,7 @@ class EnsureCredentialsTest(unittest.TestCase):
         self, _mock_loas: mock.Mock
     ) -> None:
         with self.assertRaises(RuntimeError):
-            auth_env.ensure_credentials(auth_env.LOAS)
+            auth_env.ensure_credentials(auth_env.AuthType.LOAS)
 
     @mock.patch.object(
         gcloud_creds,
@@ -244,7 +225,7 @@ class EnsureCredentialsTest(unittest.TestCase):
     ) -> None:
         self.assertEqual(
             auth_env.ensure_credentials(
-                auth_env.OAUTH,
+                auth_env.AuthType.OAUTH,
                 out_dir=Path("/tmp/out"),
                 quota_project="rbe-proj",
                 gcloud_args=("--no-browser",),
@@ -259,12 +240,14 @@ class EnsureCredentialsTest(unittest.TestCase):
         )
 
     def test_machine_and_none_return_none(self) -> None:
-        self.assertIsNone(auth_env.ensure_credentials(auth_env.MACHINE))
-        self.assertIsNone(auth_env.ensure_credentials(auth_env.NONE))
+        self.assertIsNone(
+            auth_env.ensure_credentials(auth_env.AuthType.MACHINE)
+        )
+        self.assertIsNone(auth_env.ensure_credentials(auth_env.AuthType.NONE))
 
     def test_unhandled_type_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
-            auth_env.ensure_credentials("bogus")
+            auth_env.ensure_credentials(auth_env.AuthType.AUTO)
 
 
 class ResolveCredentialsFileTest(unittest.TestCase):
@@ -276,8 +259,8 @@ class ResolveCredentialsFileTest(unittest.TestCase):
             ):
                 self.assertIsNone(
                     auth_env.resolve_credentials_file(
-                        auth_env.OAUTH,
-                        auth_env.NONE,
+                        auth_env.AuthType.OAUTH,
+                        auth_env.AuthType.NONE,
                         out_dir=home_path / "out",
                         env={},
                     )
@@ -287,8 +270,8 @@ class ResolveCredentialsFileTest(unittest.TestCase):
                 default_adc.write_text("{}")
                 self.assertEqual(
                     auth_env.resolve_credentials_file(
-                        auth_env.OAUTH,
-                        auth_env.NONE,
+                        auth_env.AuthType.OAUTH,
+                        auth_env.AuthType.NONE,
                         out_dir=home_path / "out",
                         env={},
                     ),
@@ -303,8 +286,8 @@ class ResolveCredentialsFileTest(unittest.TestCase):
     )
     def test_isolates_with_quota_project(self, mock_isolate: mock.Mock) -> None:
         resolved_path = auth_env.resolve_credentials_file(
-            auth_env.OAUTH,
-            auth_env.NONE,
+            auth_env.AuthType.OAUTH,
+            auth_env.AuthType.NONE,
             out_dir=Path("/tmp/out"),
             rbe_quota_project="rbe-proj",
             env={},
@@ -319,8 +302,8 @@ class ResolveCredentialsFileTest(unittest.TestCase):
     def test_loas_returns_none_even_with_stale_adc(self) -> None:
         self.assertIsNone(
             auth_env.resolve_credentials_file(
-                auth_env.LOAS,
-                auth_env.LOAS,
+                auth_env.AuthType.LOAS,
+                auth_env.AuthType.LOAS,
                 out_dir=Path("/tmp/out"),
                 rbe_quota_project="rbe-proj",
                 env={
@@ -340,8 +323,8 @@ class ResolveCredentialsFileTest(unittest.TestCase):
     ) -> None:
         self.assertEqual(
             auth_env.resolve_credentials_file(
-                auth_env.LOAS,
-                auth_env.OAUTH,
+                auth_env.AuthType.LOAS,
+                auth_env.AuthType.OAUTH,
                 out_dir=Path("/tmp/out"),
                 rbe_quota_project="rbe-proj",
                 rs_quota_project="rs-proj",
@@ -358,8 +341,8 @@ class ResolveCredentialsFileTest(unittest.TestCase):
     def test_machine_returns_explicit_credentials(self) -> None:
         self.assertEqual(
             auth_env.resolve_credentials_file(
-                auth_env.MACHINE,
-                auth_env.NONE,
+                auth_env.AuthType.MACHINE,
+                auth_env.AuthType.NONE,
                 out_dir=Path("/tmp/out"),
                 env={auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/sa.json"},
             ),
@@ -391,7 +374,7 @@ class AuthEnvCliTest(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue(), "")
         mock_ensure.assert_called_once_with(
-            "oauth",
+            auth_env.AuthType.OAUTH,
             force=True,
             out_dir=None,
             quota_project="rbe-proj",
@@ -420,7 +403,7 @@ class AuthEnvCliTest(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue().strip(), "/tmp/out/adc.json")
         mock_resolve.assert_called_once_with(
-            "oauth",
+            auth_env.AuthType.OAUTH,
             auth_env.AuthType.NONE,
             out_dir=Path("/tmp/out").resolve(),
             rbe_quota_project="rbe-proj",
@@ -491,7 +474,10 @@ class CachedAuthTypeTest(unittest.TestCase):
 
     def test_returns_cached_value(self) -> None:
         self.config.write_text("# comment\nauth_type=oauth\n")
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.OAUTH,
+        )
 
     def test_missing_file_or_key(self) -> None:
         self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
@@ -500,24 +486,39 @@ class CachedAuthTypeTest(unittest.TestCase):
 
     def test_legacy_loas_cert_type_fallback(self) -> None:
         self.config.write_text("loas_cert_type=unrestricted\n")
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.LOAS,
+        )
 
         self.config.write_text("loas_cert_type=restricted\n")
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.OAUTH,
+        )
 
         self.config.write_text("loas_cert_type=unknown\n")
         self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
 
         self.config.write_text("loas_cert_type=unrestricted\nauth_type=oauth\n")
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.OAUTH,
+        )
 
         self.config.write_text("auth_type=oauth\nloas_cert_type=unrestricted\n")
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.OAUTH,
+        )
 
         self.config.write_text(
             "auth_type=auto\nloas_cert_type=unrestricted\n# trailing\n"
         )
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.LOAS,
+        )
 
     def test_strips_whitespace_comments_and_quotes(self) -> None:
         for content in (
@@ -528,12 +529,17 @@ class CachedAuthTypeTest(unittest.TestCase):
         ):
             self.config.write_text(content)
             self.assertEqual(
-                auth_env.cached_auth_type(self.fuchsia_dir), "oauth", content
+                auth_env.cached_auth_type(self.fuchsia_dir),
+                auth_env.AuthType.OAUTH,
+                content,
             )
 
     def test_invalid_utf8(self) -> None:
         self.config.write_bytes(b"# \xff\nauth_type=loas\n")
-        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+        self.assertEqual(
+            auth_env.cached_auth_type(self.fuchsia_dir),
+            auth_env.AuthType.LOAS,
+        )
 
 
 class ResolveAndCacheAuthTypeTest(unittest.TestCase):
@@ -552,7 +558,7 @@ class ResolveAndCacheAuthTypeTest(unittest.TestCase):
         resolved = auth_env.resolve_and_cache_auth_type(
             self.fuchsia_dir, env={}
         )
-        self.assertEqual(resolved, "loas")
+        self.assertEqual(resolved, auth_env.AuthType.LOAS)
         mock_select.assert_not_called()
 
     @mock.patch.object(select_auth_method, "select_auth_method", autospec=True)
@@ -569,7 +575,7 @@ class ResolveAndCacheAuthTypeTest(unittest.TestCase):
             resolved = auth_env.resolve_and_cache_auth_type(
                 self.fuchsia_dir, env={}
             )
-        self.assertEqual(resolved, "loas")
+        self.assertEqual(resolved, auth_env.AuthType.LOAS)
         self.assertFalse(legacy_file.exists())
         self.assertEqual(
             self.config.read_text(encoding="utf-8"), "auth_type=loas\n"
@@ -587,7 +593,7 @@ class ResolveAndCacheAuthTypeTest(unittest.TestCase):
         resolved = auth_env.resolve_and_cache_auth_type(
             self.fuchsia_dir, env={}
         )
-        self.assertEqual(resolved, "oauth")
+        self.assertEqual(resolved, auth_env.AuthType.OAUTH)
         self.assertEqual(
             self.config.read_text(encoding="utf-8"), "auth_type=oauth\n"
         )
@@ -605,7 +611,7 @@ class ResolveAndCacheAuthTypeTest(unittest.TestCase):
         resolved = auth_env.resolve_and_cache_auth_type(
             self.fuchsia_dir, env={"PATH": "/usr/bin"}
         )
-        self.assertEqual(resolved, "oauth")
+        self.assertEqual(resolved, auth_env.AuthType.OAUTH)
         self.assertEqual(
             self.config.read_text(encoding="utf-8"), "auth_type=oauth\n"
         )
@@ -634,7 +640,7 @@ class ResolveAndCacheAuthTypeTest(unittest.TestCase):
         resolved = auth_env.resolve_and_cache_auth_type(
             self.fuchsia_dir, force=True, env=custom_env
         )
-        self.assertEqual(resolved, "loas")
+        self.assertEqual(resolved, auth_env.AuthType.LOAS)
         self.assertEqual(
             self.config.read_text(encoding="utf-8"), "auth_type=loas\n"
         )
@@ -662,18 +668,20 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
                 select_auth_method, "select_auth_method"
             ) as mock_select:
                 res = auth_env.resolve_build_auth_type(
-                    auth_type="auto", env={}, fuchsia_dir=fuchsia_dir
+                    auth_type=auth_env.AuthType.AUTO,
+                    env={},
+                    fuchsia_dir=fuchsia_dir,
                 )
                 mock_select.assert_not_called()
-            self.assertEqual(res, "oauth")
+            self.assertEqual(res, auth_env.AuthType.OAUTH)
 
             # The inherited parent environment still takes precedence.
             res = auth_env.resolve_build_auth_type(
-                auth_type="auto",
+                auth_type=auth_env.AuthType.AUTO,
                 env={auth_env.ENV_RBE_AUTH_TYPE: "loas"},
                 fuchsia_dir=fuchsia_dir,
             )
-            self.assertEqual(res, "loas")
+            self.assertEqual(res, auth_env.AuthType.LOAS)
 
     def test_cached_auto_falls_back_to_detection(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -688,21 +696,28 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
                 return_value=select_auth_method.AuthType.LOAS,
             ) as mock_select:
                 res = auth_env.resolve_build_auth_type(
-                    auth_type="auto", env={}, fuchsia_dir=fuchsia_dir
+                    auth_type=auth_env.AuthType.AUTO,
+                    env={},
+                    fuchsia_dir=fuchsia_dir,
                 )
                 mock_select.assert_called_once()
-            self.assertEqual(res, "loas")
+            self.assertEqual(res, auth_env.AuthType.LOAS)
 
     def test_machine_credentials_precedence(self) -> None:
         res = auth_env.resolve_build_auth_type(
-            auth_type=auth_env.LOAS,
+            auth_type=auth_env.AuthType.LOAS,
             use_machine_credentials=True,
             env={auth_env.ENV_RBE_AUTH_TYPE: "oauth"},
         )
-        self.assertEqual(res, "machine")
+        self.assertEqual(res, auth_env.AuthType.MACHINE)
 
     def test_explicit_auth_type_used(self) -> None:
-        for val in ("loas", "oauth", "machine", "none"):
+        for val in (
+            auth_env.AuthType.LOAS,
+            auth_env.AuthType.OAUTH,
+            auth_env.AuthType.MACHINE,
+            auth_env.AuthType.NONE,
+        ):
             res = auth_env.resolve_build_auth_type(
                 auth_type=val,
                 use_machine_credentials=False,
@@ -712,12 +727,12 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
 
     def test_inherited_env_used_when_auto(self) -> None:
         res = auth_env.resolve_build_auth_type(
-            auth_type="auto",
+            auth_type=auth_env.AuthType.AUTO,
             use_machine_credentials=False,
             env={auth_env.ENV_RS_AUTH_TYPE: "oauth"},
             service_env_var=auth_env.ENV_RS_AUTH_TYPE,
         )
-        self.assertEqual(res, "oauth")
+        self.assertEqual(res, auth_env.AuthType.OAUTH)
 
     def test_system_detection_fallback(self) -> None:
         with (
@@ -729,11 +744,11 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
             mock.patch.dict(os.environ, {}, clear=True),
         ):
             res = auth_env.resolve_build_auth_type(
-                auth_type="auto",
+                auth_type=auth_env.AuthType.AUTO,
                 use_machine_credentials=False,
                 env=None,
             )
-            self.assertEqual(res, "loas")
+            self.assertEqual(res, auth_env.AuthType.LOAS)
 
     def test_system_detection_uses_explicit_env(self) -> None:
         custom_env = {"SWARMING_BOT_ID": "bot-123"}
@@ -743,26 +758,29 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
             return_value=select_auth_method.AuthType.MACHINE,
         ) as mock_select:
             res = auth_env.resolve_build_auth_type(
-                auth_type="auto",
+                auth_type=auth_env.AuthType.AUTO,
                 use_machine_credentials=False,
                 env=custom_env,
             )
-            self.assertEqual(res, "machine")
+            self.assertEqual(res, auth_env.AuthType.MACHINE)
             mock_select.assert_called_once()
             self.assertEqual(mock_select.call_args.kwargs["env"], custom_env)
 
     def test_invalid_type_raises(self) -> None:
         with self.assertRaises(ValueError):
             auth_env.resolve_build_auth_type(
-                auth_type="bogus_type",
+                auth_type=auth_env.AuthType.AUTO,
                 use_machine_credentials=False,
-                env={},
+                env={auth_env.ENV_RBE_AUTH_TYPE: "bogus_type"},
             )
 
 
 class ResolveRbeAuthEnvTest(unittest.TestCase):
     @mock.patch.object(
-        auth_env, "resolve_build_auth_type", autospec=True, return_value="loas"
+        auth_env,
+        "resolve_build_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.LOAS,
     )
     def test_returns_resolved_auth_env(self, mock_resolve: mock.Mock) -> None:
         res = auth_env.resolve_rbe_auth_env(

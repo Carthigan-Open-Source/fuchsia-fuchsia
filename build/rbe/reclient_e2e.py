@@ -97,7 +97,7 @@ def _refresh_auth(
         )
         creds_path = auth_env.resolve_credentials_file(
             resolved_auth,
-            auth_env.NONE,
+            auth_env.AuthType.NONE,
             out_dir=out_dir.resolve(),
             rbe_quota_project=quota_project,
             env=active_env,

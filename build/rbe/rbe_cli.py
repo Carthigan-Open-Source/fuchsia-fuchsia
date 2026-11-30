@@ -253,7 +253,7 @@ def _cmd_check_loas_type(
             f"Error trying to select build authentication method: {err}"
         )
         return 1
-    print(resolved_auth)
+    print(resolved_auth.value)
     return 0
 
 
@@ -275,7 +275,7 @@ def _cmd_check_loas(
             f"Error trying to select build authentication method: {err}"
         )
         return 1
-    print(_style_stdout(resolved_auth, _GREEN))
+    print(_style_stdout(resolved_auth.value, _GREEN))
     return 0
 
 
@@ -288,7 +288,7 @@ def _cmd_cleanlogs(fuchsia_dir: pathlib.Path) -> int:
 
 def _cmd_ensure_loas(env: Mapping[str, str]) -> int:
     try:
-        auth_env.ensure_credentials(auth_env.LOAS, env=env)
+        auth_env.ensure_credentials(auth_env.AuthType.LOAS, env=env)
     except (RuntimeError, ValueError) as err:
         print(str(err), file=sys.stderr)
         return 1
@@ -300,7 +300,9 @@ def _cmd_ensure_oauth(
     env: Mapping[str, str],
 ) -> int:
     try:
-        auth_env.ensure_credentials(auth_env.OAUTH, gcloud_args=args, env=env)
+        auth_env.ensure_credentials(
+            auth_env.AuthType.OAUTH, gcloud_args=args, env=env
+        )
     except (RuntimeError, ValueError) as err:
         print(str(err), file=sys.stderr)
         return 1

@@ -29,7 +29,7 @@ class SelectAuthMethodTest(unittest.TestCase):
             env=env,
             cred_helper=self.cred_helper,
         )
-        self.assertEqual(method, "machine")
+        self.assertEqual(method, select_auth_method.AuthType.MACHINE)
 
     def test_error_when_all_auth_methods_missing(self) -> None:
         env = {"PATH": ""}
@@ -59,7 +59,7 @@ class SelectAuthMethodTest(unittest.TestCase):
             env={"HOME": self.temp_dir.name},
             cred_helper=self.cred_helper,
         )
-        self.assertEqual(method, "loas")
+        self.assertEqual(method, select_auth_method.AuthType.LOAS)
 
     @mock.patch.object(
         loas,
@@ -82,7 +82,7 @@ class SelectAuthMethodTest(unittest.TestCase):
             env=env,
             cred_helper=self.cred_helper,
         )
-        self.assertEqual(method, "oauth")
+        self.assertEqual(method, select_auth_method.AuthType.OAUTH)
 
     @mock.patch.object(
         loas,
@@ -102,7 +102,7 @@ class SelectAuthMethodTest(unittest.TestCase):
             env=env,
             cred_helper=self.cred_helper,
         )
-        self.assertEqual(method, "oauth")
+        self.assertEqual(method, select_auth_method.AuthType.OAUTH)
 
     @mock.patch.object(
         loas,
@@ -127,7 +127,7 @@ class SelectAuthMethodTest(unittest.TestCase):
                 env={"HOME": self.temp_dir.name, "PATH": ""},
                 cred_helper=self.cred_helper,
             ),
-            "oauth",
+            select_auth_method.AuthType.OAUTH,
         )
 
     @mock.patch.object(
@@ -156,7 +156,7 @@ class SelectAuthMethodTest(unittest.TestCase):
                 env=env,
                 cred_helper=self.cred_helper,
             ),
-            "oauth",
+            select_auth_method.AuthType.OAUTH,
         )
 
     def test_is_user_based_property(self) -> None:

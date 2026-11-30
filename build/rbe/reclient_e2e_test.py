@@ -223,7 +223,7 @@ class ReclientE2eTest(unittest.TestCase):
         auth_env,
         "resolve_and_cache_auth_type",
         autospec=True,
-        return_value="oauth",
+        return_value=auth_env.AuthType.OAUTH,
     )
     @mock.patch.object(subprocess, "run", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
@@ -266,7 +266,7 @@ class ReclientE2eTest(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 2)
         mock_resolve_auth.assert_called_once()
         mock_ensure_creds.assert_called_once_with(
-            "oauth",
+            auth_env.AuthType.OAUTH,
             out_dir=self.fuchsia_dir / "out",
             quota_project="test-proj",
             gcloud_args=("--no-browser",),
