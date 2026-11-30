@@ -242,4 +242,67 @@ mod tests {
 
         Ok(())
     }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn connection_shutdown_completed_by_rst() -> Result<(), anyhow::Error> {
+        let (mut driver, service) = common_setup().await?;
+        let app_client = make_client(&service)?;
+
+        let (_data_socket, client_end, con) = make_con()?;
+        let request = app_client.connect(VMADDR_CID_LOCAL, 8000, con);
+        let (addr, _server_data_socket, responder) =
+            unwrap_msg!(DeviceRequest::SendRequest{addr, data, responder} from driver.client);
+        responder.send(Ok(()))?;
+        driver.callbacks.response(&addr)?;
+        let local_port = request.await?.map_err(zx::Status::err_from_raw)?;
+        assert_eq!(local_port, addr.local_port);
+
+        client_end.shutdown()?;
+        let (shutdown_addr, responder) =
+            unwrap_msg!(DeviceRequest::SendShutdown{addr, responder} from driver.client);
+        assert_eq!(shutdown_addr, addr);
+        responder.send(Ok(()))?;
+
+        driver.callbacks.rst(&addr)?;
+        client_end.on_closed().await?;
+        assert!(
+            driver.client.next().now_or_never().is_none(),
+            "Expected no SendRst after Callbacks::Rst"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn listen_survives_send_response_error() -> Result<(), anyhow::Error> {
+        let (mut driver, service) = common_setup().await?;
+        let app_client = make_client(&service)?;
+
+        let (acceptor_remote, acceptor_client) = endpoints::create_endpoints::<AcceptorMarker>();
+        assert_eq!(app_client.listen(8000, acceptor_remote).await?, Ok(()));
+        let mut acceptor_client = acceptor_client.into_stream();
+
+        // First incoming connection fails in Device::SendResponse with ADDRESS_UNREACHABLE.
+        driver.callbacks.request(&*addr::Vsock::new(8000, 80, VMADDR_CID_HOST))?;
+        let (_data_socket1, client_end1, con1) = make_con()?;
+        let (_, responder) =
+            unwrap_msg!(AcceptorRequest::Accept{addr, responder} from acceptor_client);
+        responder.send(Some(con1))?;
+        let (_, _server_data_socket1, responder) =
+            unwrap_msg!(DeviceRequest::SendResponse{addr, data, responder} from driver.client);
+        responder.send(Err(zx::sys::ZX_ERR_ADDRESS_UNREACHABLE))?;
+        client_end1.on_closed().await?;
+
+        // Second incoming connection must still be delivered to the same Acceptor.
+        driver.callbacks.request(&*addr::Vsock::new(8000, 81, VMADDR_CID_HOST))?;
+        let (_data_socket2, _client_end2, con2) = make_con()?;
+        let (addr2, responder) =
+            unwrap_msg!(AcceptorRequest::Accept{addr, responder} from acceptor_client);
+        assert_eq!(addr2, *addr::Vsock::new(8000, 81, VMADDR_CID_HOST));
+        responder.send(Some(con2))?;
+        let (_, _server_data_socket2, responder) =
+            unwrap_msg!(DeviceRequest::SendResponse{addr, data, responder} from driver.client);
+        responder.send(Ok(()))?;
+
+        Ok(())
+    }
 }

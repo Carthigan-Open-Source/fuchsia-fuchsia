@@ -70,6 +70,13 @@ enum EventType {
     Response,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventSignal {
+    Response,
+    Shutdown,
+    Rst,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Event {
     action: EventType,
@@ -221,7 +228,7 @@ struct State {
     guest_vsock_device: Option<DeviceProxy>,
     loopback_vsock_device: Option<DeviceProxy>,
     local_cid: Cid,
-    events: HashMap<Event, oneshot::Sender<()>>,
+    events: HashMap<Event, oneshot::Sender<EventSignal>>,
     used_ports: HashMap<Cid, port::Tracker>,
     listeners: HashMap<Addr, Listener>,
     tasks: fasync::Scope,
@@ -469,6 +476,32 @@ impl Vsock {
         })
     }
 
+    fn send_rst(
+        &self,
+        addr: &addr::Vsock,
+    ) -> impl Future<Output = Result<(), Error>> + 'static + use<> {
+        self.borrow_mut().send_rst(addr)
+    }
+
+    fn send_shutdown(
+        &self,
+        addr: &addr::Vsock,
+    ) -> impl Future<Output = Result<(), Error>> + 'static + use<> {
+        self.borrow_mut().send_shutdown(addr)
+    }
+
+    async fn handle_shutdown_signal(
+        &self,
+        addr: &addr::Vsock,
+        signal: Result<EventSignal, oneshot::Canceled>,
+    ) -> Result<(), Error> {
+        match signal {
+            Ok(EventSignal::Shutdown) => self.send_rst(addr).await,
+            Ok(EventSignal::Rst) => Ok(()),
+            Ok(EventSignal::Response) | Err(oneshot::Canceled) => Err(Error::ConnectionReset),
+        }
+    }
+
     // Runs a connected socket until completion. Processes any VMO sends and shutdown events.
     async fn run_connection<ShutdownFut>(
         self,
@@ -478,36 +511,28 @@ impl Vsock {
         _port: Option<AllocatedPort>,
     ) -> Result<(), Error>
     where
-        ShutdownFut:
-            Future<Output = Result<(), futures::channel::oneshot::Canceled>> + std::marker::Unpin,
+        ShutdownFut: Future<Output = Result<EventSignal, futures::channel::oneshot::Canceled>>
+            + std::marker::Unpin,
     {
         let mut shutdown_event = shutdown_event.fuse();
         select! {
             shutdown_event = shutdown_event => {
-                let fut = future::ready(shutdown_event)
-                    .err_into()
-                    .and_then(|()| self.borrow_mut().send_rst(&addr));
-                return fut.await;
+                self.handle_shutdown_signal(&addr, shutdown_event).await
             },
             request = requests.next() => {
                 match request {
                     Some(Ok(ConnectionRequest::Shutdown{control_handle: _control_handle})) => {
-                        let fut =
-                            self.borrow_mut().send_shutdown(&addr)
-                                // Wait to either receive the RST for the client or to be
-                                // shut down for some other reason
-                                .and_then(|()| shutdown_event.err_into());
-                        return fut.await;
+                        self.send_shutdown(&addr).await?;
+                        // Wait to receive the RST or SHUTDOWN from the driver.
+                        self.handle_shutdown_signal(&addr, shutdown_event.await).await
                     },
                     // Generate a RST for a non graceful client disconnect.
                     Some(Err(e)) => {
-                        let fut = self.borrow_mut().send_rst(&addr);
-                        fut.await?;
-                        return Err(Error::ClientCommunication(e.into()));
+                        self.send_rst(&addr).await?;
+                        Err(Error::ClientCommunication(e.into()))
                     },
                     None => {
-                        let fut = self.borrow_mut().send_rst(&addr);
-                        return fut.await;
+                        self.send_rst(&addr).await
                     },
                 }
             }
@@ -599,6 +624,27 @@ impl Vsock {
         Ok(())
     }
 
+    // Accepts or rejects a single incoming connection reported by an `Acceptor`.
+    async fn handle_incoming_connection(
+        &self,
+        addr: addr::Vsock,
+        maybe_con: Option<Box<ConnectionTransport>>,
+    ) -> Result<(), Error> {
+        let Some(con) = maybe_con else {
+            return self.send_rst(&addr).await;
+        };
+        let data = con.data;
+        let con = con.con.into_stream();
+        let shutdown_event = self.send_response(&addr, data)?.await?;
+        self.borrow_mut().tasks.spawn_local(
+            self.clone()
+                .run_connection(addr, shutdown_event, con, None)
+                .map_err(|err| log::warn!("Error {} whilst running connection", err))
+                .map(|_| ()),
+        );
+        Ok(())
+    }
+
     // Waits for incoming connections on the given `ListenStream`, checks with the
     // user via the `acceptor` if it should be accepted, and if so spawns a new
     // asynchronous task to run the connection.
@@ -610,27 +656,15 @@ impl Vsock {
         incoming
             .then(|addr| acceptor.accept(&*addr.clone()).map_ok(|maybe_con| (maybe_con, addr)))
             .map_err(|e| Error::ClientCommunication(e.into()))
-            .try_for_each(|(maybe_con, addr)| async {
-                match maybe_con {
-                    Some(con) => {
-                        let data = con.data;
-                        let con = con.con.into_stream();
-                        let shutdown_event = self.send_response(&addr, data)?.await?;
-                        self.borrow_mut().tasks.spawn_local(
-                            self.clone()
-                                .run_connection(addr, shutdown_event, con, None)
-                                .map_err(|err| {
-                                    log::warn!("Error {} whilst running connection", err)
-                                })
-                                .map(|_| ()),
-                        );
+            .try_for_each(|(maybe_con, addr)| {
+                self.handle_incoming_connection(addr, maybe_con).or_else(|e| {
+                    future::ready(if e.is_comm_failure() {
+                        Err(e)
+                    } else {
+                        log::debug!("Ignoring per-connection error {} in connection listener", e);
                         Ok(())
-                    }
-                    None => {
-                        let fut = self.borrow_mut().send_rst(&addr);
-                        fut.await
-                    }
-                }
+                    })
+                })
             })
             .await
     }
@@ -656,7 +690,9 @@ impl Vsock {
                 // not any underlying issues.
                 return Err(Error::ConnectionRefused);
             },
-            response_event = response_event.fuse() => response_event?,
+            response_event = response_event.fuse() => {
+                response_event?;
+            }
         }
 
         self.borrow_mut().tasks.spawn_local(
@@ -749,11 +785,12 @@ impl State {
             CallbacksRequest::Response { addr, control_handle: _control_handle } => {
                 self.events
                     .remove(&Event { action: EventType::Response, addr: addr::Vsock::from(addr) })
-                    .map(|channel| channel.send(()));
+                    .map(|channel| channel.send(EventSignal::Response));
             }
             CallbacksRequest::Rst { addr, control_handle: _control_handle } => {
                 self.events
-                    .remove(&Event { action: EventType::Shutdown, addr: addr::Vsock::from(addr) });
+                    .remove(&Event { action: EventType::Shutdown, addr: addr::Vsock::from(addr) })
+                    .map(|channel| channel.send(EventSignal::Rst));
             }
             CallbacksRequest::Request { addr, control_handle: _control_handle } => {
                 let addr = addr::Vsock::from(addr);
@@ -790,7 +827,7 @@ impl State {
             CallbacksRequest::Shutdown { addr, control_handle: _control_handle } => {
                 self.events
                     .remove(&Event { action: EventType::Shutdown, addr: addr::Vsock::from(addr) })
-                    .map(|channel| channel.send(()));
+                    .map(|channel| channel.send(EventSignal::Shutdown));
             }
             CallbacksRequest::TransportReset { new_cid: _new_cid, responder } => {
                 self.events.clear();
@@ -822,7 +859,7 @@ impl Drop for AllocatedPort {
 struct OneshotEvent {
     event: Option<Event>,
     service: Vsock,
-    oneshot: oneshot::Receiver<()>,
+    oneshot: oneshot::Receiver<EventSignal>,
 }
 
 impl Drop for OneshotEvent {
@@ -832,7 +869,7 @@ impl Drop for OneshotEvent {
 }
 
 impl Future for OneshotEvent {
-    type Output = <oneshot::Receiver<()> as Future>::Output;
+    type Output = <oneshot::Receiver<EventSignal> as Future>::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.oneshot.poll_unpin(cx) {
@@ -871,7 +908,366 @@ impl Stream for ListenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_hardware_vsock::{DeviceMarker, DeviceRequest};
+    use fidl::endpoints::Proxy as _;
+    use fidl_fuchsia_hardware_vsock::{
+        CallbacksProxy, DeviceMarker, DeviceRequest, DeviceRequestStream,
+    };
+    use fidl_fuchsia_vsock::{
+        AcceptorMarker, AcceptorRequest, ConnectionMarker, ConnectionProxy, ConnectionTransport,
+    };
+
+    async fn setup_service()
+    -> Result<(DeviceRequestStream, CallbacksProxy, Vsock, fasync::Scope), anyhow::Error> {
+        let (driver_client, driver_server) = endpoints::create_endpoints::<DeviceMarker>();
+        let mut driver_server = driver_server.into_stream();
+
+        let (tx, rx) = oneshot::channel();
+        let scope = fasync::Scope::new();
+        scope.spawn_local(async move {
+            let Some(Ok(DeviceRequest::Start { cb, responder })) = driver_server.next().await
+            else {
+                panic!("Expected DeviceRequest::Start");
+            };
+            let driver_callbacks = cb.into_proxy();
+            responder.send(Ok(())).expect("Failed to send Start response");
+            let _ = tx.send((driver_server, driver_callbacks));
+        });
+
+        let (service, event_loops) = Vsock::new(None, Some(driver_client.into_proxy())).await?;
+        let (driver_server, driver_callbacks) = rx.await?;
+        scope.spawn_local(async move {
+            event_loops.await.expect("Event loop failed");
+        });
+        Ok((driver_server, driver_callbacks, service, scope))
+    }
+
+    async fn establish_inbound_connection(
+        service: &Vsock,
+        driver_server: &mut DeviceRequestStream,
+        addr: &addr::Vsock,
+    ) -> Result<(OneshotEvent, ConnectionProxy, ConnectionRequestStream, zx::Socket), anyhow::Error>
+    {
+        let (client_socket, server_socket) = zx::Socket::create_stream();
+        let (client_end, server_end) = endpoints::create_endpoints::<ConnectionMarker>();
+        let client_end = client_end.into_proxy();
+
+        let send_fut = service.send_response(addr, server_socket)?;
+        let Some(Ok(DeviceRequest::SendResponse { addr: req_addr, data: _data, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendResponse");
+        };
+        assert_eq!(req_addr, **addr);
+        responder.send(Ok(()))?;
+        let shutdown_event = send_fut.await?;
+
+        Ok((shutdown_event, client_end, server_end.into_stream(), client_socket))
+    }
+
+    async fn spawn_active_connection(
+        addr: &addr::Vsock,
+    ) -> Result<
+        (
+            DeviceRequestStream,
+            CallbacksProxy,
+            Vsock,
+            fasync::Scope,
+            ConnectionProxy,
+            zx::Socket,
+            fasync::Task<Result<(), Error>>,
+        ),
+        anyhow::Error,
+    > {
+        let (mut driver_server, driver_callbacks, service, scope) = setup_service().await?;
+        let (shutdown_event, client_end, requests, client_socket) =
+            establish_inbound_connection(&service, &mut driver_server, addr).await?;
+        let run_handle = fasync::Task::local(service.clone().run_connection(
+            addr.clone(),
+            shutdown_event,
+            requests,
+            None,
+        ));
+        Ok((driver_server, driver_callbacks, service, scope, client_end, client_socket, run_handle))
+    }
+
+    fn make_transport() -> (zx::Socket, ConnectionProxy, ConnectionTransport) {
+        let (client_socket, server_socket) = zx::Socket::create_stream();
+        let (client_end, server_end) = endpoints::create_endpoints::<ConnectionMarker>();
+        (
+            client_socket,
+            client_end.into_proxy(),
+            ConnectionTransport { data: server_socket, con: server_end },
+        )
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn connection_shutdown_completed_by_rst_returns_ok() -> Result<(), anyhow::Error> {
+        let addr = addr::Vsock::new(8000, 80, VMADDR_CID_LOCAL);
+        let (
+            mut driver_server,
+            driver_callbacks,
+            _service,
+            _scope,
+            client_end,
+            _client_socket,
+            run_handle,
+        ) = spawn_active_connection(&addr).await?;
+
+        client_end.shutdown()?;
+        let Some(Ok(DeviceRequest::SendShutdown { addr: shutdown_addr, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendShutdown");
+        };
+        assert_eq!(shutdown_addr, *addr);
+        responder.send(Ok(()))?;
+
+        driver_callbacks.rst(&addr)?;
+        let res = run_handle.await;
+        assert!(res.is_ok(), "Expected Ok(()) on Callbacks::Rst after SendShutdown, got: {res:?}");
+        client_end.on_closed().await?;
+        assert!(
+            driver_server.next().now_or_never().is_none(),
+            "Expected no SendRst after Callbacks::Rst"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn connection_shutdown_rst_before_send_shutdown_reply_does_not_panic()
+    -> Result<(), anyhow::Error> {
+        let addr = addr::Vsock::new(8004, 84, VMADDR_CID_LOCAL);
+        let (
+            mut driver_server,
+            driver_callbacks,
+            _service,
+            _scope,
+            client_end,
+            _client_socket,
+            run_handle,
+        ) = spawn_active_connection(&addr).await?;
+
+        client_end.shutdown()?;
+        let Some(Ok(DeviceRequest::SendShutdown { addr: shutdown_addr, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendShutdown");
+        };
+        assert_eq!(shutdown_addr, *addr);
+
+        // Send Callbacks::Rst before replying to Device::SendShutdown to verify State is not
+        // borrowed across the SendShutdown .await.
+        driver_callbacks.rst(&addr)?;
+        fasync::yield_now().await;
+        responder.send(Ok(()))?;
+
+        let res = run_handle.await;
+        assert!(res.is_ok(), "Expected Ok(()) on concurrent Callbacks::Rst, got: {res:?}");
+        client_end.on_closed().await?;
+        assert!(
+            driver_server.next().now_or_never().is_none(),
+            "Expected no SendRst after Callbacks::Rst"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn active_connection_closed_by_rst_returns_ok_without_send_rst()
+    -> Result<(), anyhow::Error> {
+        let addr = addr::Vsock::new(8001, 81, VMADDR_CID_LOCAL);
+        let (
+            mut driver_server,
+            driver_callbacks,
+            _service,
+            _scope,
+            client_end,
+            _client_socket,
+            run_handle,
+        ) = spawn_active_connection(&addr).await?;
+
+        driver_callbacks.rst(&addr)?;
+        let res = run_handle.await;
+        assert!(res.is_ok(), "Expected Ok(()) on active connection Callbacks::Rst, got: {res:?}");
+        client_end.on_closed().await?;
+        assert!(
+            driver_server.next().now_or_never().is_none(),
+            "Expected no SendRst after Callbacks::Rst"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn active_connection_closed_by_shutdown_sends_rst_and_returns_ok()
+    -> Result<(), anyhow::Error> {
+        let addr = addr::Vsock::new(8002, 82, VMADDR_CID_LOCAL);
+        let (
+            mut driver_server,
+            driver_callbacks,
+            _service,
+            _scope,
+            client_end,
+            _client_socket,
+            run_handle,
+        ) = spawn_active_connection(&addr).await?;
+
+        driver_callbacks.shutdown(&addr)?;
+        let Some(Ok(DeviceRequest::SendRst { addr: rst_addr, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendRst after Callbacks::Shutdown");
+        };
+        assert_eq!(rst_addr, *addr);
+        responder.send(Ok(()))?;
+
+        let res = run_handle.await;
+        assert!(
+            res.is_ok(),
+            "Expected Ok(()) on active connection Callbacks::Shutdown, got: {res:?}"
+        );
+        client_end.on_closed().await?;
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn active_connection_transport_reset_returns_connection_reset()
+    -> Result<(), anyhow::Error> {
+        let addr = addr::Vsock::new(8003, 83, VMADDR_CID_LOCAL);
+        let (
+            mut driver_server,
+            driver_callbacks,
+            _service,
+            _scope,
+            client_end,
+            _client_socket,
+            run_handle,
+        ) = spawn_active_connection(&addr).await?;
+
+        driver_callbacks.transport_reset(7).await?;
+        let res = run_handle.await;
+        assert!(
+            matches!(res, Err(Error::ConnectionReset)),
+            "Expected Err(Error::ConnectionReset) on TransportReset, got: {res:?}"
+        );
+        client_end.on_closed().await?;
+        assert!(
+            driver_server.next().now_or_never().is_none(),
+            "Expected no SendRst after TransportReset"
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn run_connection_listener_survives_driver_errors_and_exits_on_acceptor_close()
+    -> Result<(), anyhow::Error> {
+        let (mut driver_server, driver_callbacks, service, _scope) = setup_service().await?;
+        let (acceptor_client, acceptor_server) = endpoints::create_endpoints::<AcceptorMarker>();
+        let mut acceptor_stream = acceptor_server.into_stream();
+        let listen_stream = service.listen_port(8000)?;
+
+        let listener_handle = fasync::Task::local(
+            service.clone().run_connection_listener(listen_stream, acceptor_client.into_proxy()),
+        );
+
+        // 1. Per-connection SendResponse error (ADDRESS_UNREACHABLE) should not kill the listener.
+        let addr1 = addr::Vsock::new(8000, 100, VMADDR_CID_HOST);
+        driver_callbacks.request(&addr1)?;
+        let Some(Ok(AcceptorRequest::Accept { addr: req_addr, responder })) =
+            acceptor_stream.next().await
+        else {
+            panic!("Expected AcceptorRequest::Accept for addr1");
+        };
+        assert_eq!(req_addr, *addr1);
+        let (_sock1, client_end1, con1) = make_transport();
+        responder.send(Some(con1))?;
+        let Some(Ok(DeviceRequest::SendResponse { addr: resp_addr, data: _, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendResponse for addr1");
+        };
+        assert_eq!(resp_addr, *addr1);
+        responder.send(Err(zx::Status::ADDRESS_UNREACHABLE.into_raw()))?;
+        client_end1.on_closed().await?;
+
+        // 2. Per-connection SendRst error after rejection should not kill the listener.
+        let addr2 = addr::Vsock::new(8000, 101, VMADDR_CID_HOST);
+        driver_callbacks.request(&addr2)?;
+        let Some(Ok(AcceptorRequest::Accept { addr: req_addr, responder })) =
+            acceptor_stream.next().await
+        else {
+            panic!("Expected AcceptorRequest::Accept for addr2");
+        };
+        assert_eq!(req_addr, *addr2);
+        responder.send(None)?;
+        let Some(Ok(DeviceRequest::SendRst { addr: rst_addr, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendRst for addr2");
+        };
+        assert_eq!(rst_addr, *addr2);
+        responder.send(Err(zx::Status::BAD_STATE.into_raw()))?;
+
+        // 3. Subsequent connection must still be accepted by the same listener.
+        let addr3 = addr::Vsock::new(8000, 102, VMADDR_CID_HOST);
+        driver_callbacks.request(&addr3)?;
+        let Some(Ok(AcceptorRequest::Accept { addr: req_addr, responder })) =
+            acceptor_stream.next().await
+        else {
+            panic!("Expected AcceptorRequest::Accept for addr3");
+        };
+        assert_eq!(req_addr, *addr3);
+        let (_sock3, _client_end3, con3) = make_transport();
+        responder.send(Some(con3))?;
+        let Some(Ok(DeviceRequest::SendResponse { addr: resp_addr, data: _, responder })) =
+            driver_server.next().await
+        else {
+            panic!("Expected DeviceRequest::SendResponse for addr3");
+        };
+        assert_eq!(resp_addr, *addr3);
+        responder.send(Ok(()))?;
+
+        // 4. Closing Acceptor still terminates the listener and frees the port.
+        drop(acceptor_stream);
+        let addr4 = addr::Vsock::new(8000, 103, VMADDR_CID_HOST);
+        driver_callbacks.request(&addr4)?;
+        let listener_res = listener_handle.await;
+        assert!(
+            matches!(listener_res, Err(Error::ClientCommunication(_))),
+            "Expected Error::ClientCommunication when Acceptor closes, got: {listener_res:?}"
+        );
+        assert!(service.listen_port(8000).is_ok(), "Expected port 8000 to be deregistered");
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn run_connection_listener_exits_on_driver_communication_failure()
+    -> Result<(), anyhow::Error> {
+        let (driver_server, driver_callbacks, service, _scope) = setup_service().await?;
+        let (acceptor_client, acceptor_server) = endpoints::create_endpoints::<AcceptorMarker>();
+        let mut acceptor_stream = acceptor_server.into_stream();
+        let listen_stream = service.listen_port(8000)?;
+
+        let listener_handle = fasync::Task::local(
+            service.clone().run_connection_listener(listen_stream, acceptor_client.into_proxy()),
+        );
+
+        let addr1 = addr::Vsock::new(8000, 100, VMADDR_CID_HOST);
+        driver_callbacks.request(&addr1)?;
+        let Some(Ok(AcceptorRequest::Accept { responder, .. })) = acceptor_stream.next().await
+        else {
+            panic!("Expected AcceptorRequest::Accept");
+        };
+        let (_sock1, _client_end1, con1) = make_transport();
+        drop(driver_server);
+        responder.send(Some(con1))?;
+
+        let listener_res = listener_handle.await;
+        assert!(
+            matches!(listener_res, Err(Error::DriverCommunication(_))),
+            "Expected Error::DriverCommunication when driver closes, got: {listener_res:?}"
+        );
+        assert!(service.listen_port(8000).is_ok(), "Expected port 8000 to be deregistered");
+        Ok(())
+    }
 
     #[fuchsia::test(allow_stalls = false)]
     async fn driver_disconnect_completes_event_loop_cleanly() -> Result<(), anyhow::Error> {
