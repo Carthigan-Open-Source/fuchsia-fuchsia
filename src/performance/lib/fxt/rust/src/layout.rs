@@ -66,6 +66,15 @@ pub enum TraceInfoType {
     MagicNumber = 0,
 }
 
+/// Pre-computed 64-bit FXT magic number record header word (`RecordType::Metadata`,
+/// `record_size = 1`, `MetadataType::TraceInfo`, `TraceInfoType::MagicNumber`, `MAGIC_VALUE`).
+pub const MAGIC_RECORD_HEADER: u64 = (RecordType::Metadata as u64)
+    | (1u64 << 4)
+    | ((MetadataType::TraceInfo as u64) << 16)
+    | ((TraceInfoType::MagicNumber as u64) << 20)
+    | ((MAGIC_VALUE as u64) << 24);
+const _: () = assert!(MAGIC_RECORD_HEADER == 0x0016_5478_4604_0010);
+
 /// Whether a String/Thread Ref is inline or referenced as an id.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum RefType {
@@ -336,6 +345,14 @@ layout!({
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_magic_record_header() {
+        assert_eq!(MAGIC_RECORD_HEADER, 0x0016_5478_4604_0010);
+        let rec = RecordHeader::from(MAGIC_RECORD_HEADER);
+        assert_eq!(rec.record_type(), RecordType::Metadata);
+        assert_eq!(rec.record_size(), 1);
+    }
 
     #[test]
     fn test_record_header() {

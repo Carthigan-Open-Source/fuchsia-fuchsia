@@ -154,11 +154,11 @@ pub enum ProviderEvent {
     Unknown { raw_type: u8 },
 }
 
-const MAGIC_NUMBER_TRACE_INFO_TYPE: u8 = 0;
-const MAGIC_NUMBER: u32 = 0x16547846;
+const MAGIC_NUMBER_TRACE_INFO_TYPE: u8 = fxt_layout::TraceInfoType::MagicNumber as u8;
+const MAGIC_NUMBER: u32 = fxt_layout::MAGIC_VALUE;
 
 /// The 8-byte FXT magic number record (`0x0016547846040010` in little-endian).
-pub const FXT_MAGIC_BYTES: [u8; 8] = [0x10, 0x00, 0x04, 0x46, 0x78, 0x54, 0x16, 0x00];
+pub const FXT_MAGIC_BYTES: [u8; 8] = fxt_layout::MAGIC_RECORD_HEADER.to_le_bytes();
 
 /// Returns `true` if `bytes` begins with the 8-byte FXT magic number record.
 pub fn is_magic(bytes: &[u8]) -> bool {
