@@ -29,7 +29,8 @@ struct CreatePhdr {
                 .offset = offset,
                 .vaddr = offset,
                 .filesz = FileSz,
-                .memsz = MemSz};
+                .memsz = MemSz,
+                .align = kPageSize};
       phdr.flags = Flags;
       offset += kPageSize;
       return phdr;

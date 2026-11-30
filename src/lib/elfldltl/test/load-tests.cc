@@ -434,7 +434,10 @@ TYPED_TEST(ElfldltlLoadTests, ApplyRelroBadStart) {
   elfldltl::LoadInfo<Elf, elfldltl::StdContainer<std::vector>::Container> load_info;
 
   Phdr phdrs[] = {
-      {.type = elfldltl::ElfPhdrType::kLoad, .filesz = 2 * kPageSize, .memsz = 2 * kPageSize},
+      {.type = elfldltl::ElfPhdrType::kLoad,
+       .filesz = 2 * kPageSize,
+       .memsz = 2 * kPageSize,
+       .align = kPageSize},
       {.type = elfldltl::ElfPhdrType::kRelro, .vaddr = kPageSize, .memsz = kPageSize},
   };
 
@@ -459,7 +462,10 @@ TYPED_TEST(ElfldltlLoadTests, ApplyRelroTooManyLoads) {
   elfldltl::LoadInfo<Elf, elfldltl::StaticVector<1>::Container> load_info;
 
   Phdr phdrs[] = {
-      {.type = elfldltl::ElfPhdrType::kLoad, .filesz = 2 * kPageSize, .memsz = 2 * kPageSize},
+      {.type = elfldltl::ElfPhdrType::kLoad,
+       .filesz = 2 * kPageSize,
+       .memsz = 2 * kPageSize,
+       .align = kPageSize},
       {.type = elfldltl::ElfPhdrType::kRelro, .memsz = kPageSize},
   };
   phdrs[0].flags = elfldltl::PhdrBase::kRead | elfldltl::PhdrBase::kWrite;
@@ -513,7 +519,12 @@ struct PhdrCreator {
   size_type relro_offset = 0;
 
   Phdr operator()(SegmentType type) {
-    Phdr phdr{.type = elfldltl::ElfPhdrType::kLoad, .offset = offset, .vaddr = offset};
+    Phdr phdr{
+        .type = elfldltl::ElfPhdrType::kLoad,
+        .offset = offset,
+        .vaddr = offset,
+        .align = kPageSize,
+    };
     auto w = {D, DWZF, ZF, RO};
     if (std::any_of(w.begin(), w.end(), [type](auto t) { return type == t; })) {
       phdr.flags = elfldltl::PhdrBase::kRead | elfldltl::PhdrBase::kWrite;
@@ -692,12 +703,16 @@ TYPED_TEST(ElfldltlLoadTests, ApplyRelroCantMerge) {
   auto diag = ExpectOkDiagnostics();
 
   Phdr phdrs[] = {
-      {.type = elfldltl::ElfPhdrType::kLoad, .filesz = kPageSize, .memsz = kPageSize},
+      {.type = elfldltl::ElfPhdrType::kLoad,
+       .filesz = kPageSize,
+       .memsz = kPageSize,
+       .align = kPageSize},
       {.type = elfldltl::ElfPhdrType::kLoad,
        .offset = kPageSize,
        .vaddr = kPageSize,
        .filesz = kPageSize,
-       .memsz = kPageSize},
+       .memsz = kPageSize,
+       .align = kPageSize},
   };
 
   phdrs[0].flags = elfldltl::PhdrBase::kRead | elfldltl::PhdrBase::kExecute;
@@ -734,12 +749,16 @@ TYPED_TEST(ElfldltlLoadTests, ApplyRelroCantReplaceSegmentWrapper) {
   using Phdr = typename Elf::Phdr;
 
   Phdr phdrs[] = {
-      {.type = elfldltl::ElfPhdrType::kLoad, .filesz = kPageSize, .memsz = kPageSize},
+      {.type = elfldltl::ElfPhdrType::kLoad,
+       .filesz = kPageSize,
+       .memsz = kPageSize,
+       .align = kPageSize},
       {.type = elfldltl::ElfPhdrType::kLoad,
        .offset = kPageSize,
        .vaddr = kPageSize,
        .filesz = kPageSize,
-       .memsz = kPageSize},
+       .memsz = kPageSize,
+       .align = kPageSize},
   };
 
   phdrs[0].flags = elfldltl::PhdrBase::kRead | elfldltl::PhdrBase::kExecute;

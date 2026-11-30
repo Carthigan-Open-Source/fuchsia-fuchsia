@@ -348,6 +348,7 @@ class PhdrMetadataObserver : public PhdrSingletonObserver<Elf, Type> {
  private:
   using Base = PhdrSingletonObserver<Elf, Type>;
   using Phdr = Elf::Phdr;
+  using size_type = Elf::size_type;
 
  public:
   using Base::Base;
@@ -361,26 +362,27 @@ class PhdrMetadataObserver : public PhdrSingletonObserver<Elf, Type> {
       return true;
     }
 
-    if (alignof(EntryType) > phdr->align() &&  //
-        !diagnostics.FormatError(PhdrError::kIncompatibleEntryAlignment)) {
+    const size_type align = std::max<size_type>(phdr->align(), 1);
+    if (alignof(EntryType) > align &&  //
+        !diagnostics.FormatError(PhdrError::kIncompatibleEntryAlignment)) [[unlikely]] {
       return false;
     }
 
     // Note that `p_vaddr % p_align == 0` implies that
     // `p_offset % p_align == 0` by virtue of the general equivalence check
     // made in DecodePhdrs().
-    if (phdr->vaddr() % phdr->align() != 0 &&  //
-        !diagnostics.FormatError(PhdrError::kUnalignedVaddr)) {
+    if (phdr->vaddr() % align != 0 &&  //
+        !diagnostics.FormatError(PhdrError::kUnalignedVaddr)) [[unlikely]] {
       return false;
     }
 
     if (phdr->memsz != phdr->filesz &&  //
-        !diagnostics.FormatError(PhdrError::kFileszNotEqMemsz)) {
+        !diagnostics.FormatError(PhdrError::kFileszNotEqMemsz)) [[unlikely]] {
       return false;
     }
 
     if (phdr->filesz() % sizeof(EntryType) != 0 &&  //
-        !diagnostics.FormatError(PhdrError::kIncompatibleEntrySize)) {
+        !diagnostics.FormatError(PhdrError::kIncompatibleEntrySize)) [[unlikely]] {
       return false;
     }
 
@@ -483,10 +485,13 @@ class PhdrLoadObserver
       return std::invoke(callback_, diag, phdr);
     };
 
-    // If `p_align` is not page-aligned, then this file cannot be loaded through
-    // normal memory mapping.
-    if (0 < phdr.align() && phdr.align() < page_size_ &&
-        !diag.FormatError("PT_LOAD's `p_align` is not page-aligned"sv, phdr.align())) {
+    // `p_align` must be a nonzero multiple of the runtime page size, or this
+    // file cannot be loaded through normal memory mapping.  DecodePhdr() has
+    // already verified that `p_align` is a power of two and that `p_offset`
+    // and `p_vaddr` are congruent modulo `p_align`, which guarantees
+    // congruence modulo the page size.
+    if ((phdr.align() == 0 || (phdr.align() & (page_size_ - 1)) != 0) &&
+        !diag.FormatError("PT_LOAD's `p_align` is not page-aligned"sv, phdr.align())) [[unlikely]] {
       return false;
     }
 
@@ -498,10 +503,9 @@ class PhdrLoadObserver
       return false;
     }
 
-    // A `p_align` of 0 signifies no alignment constraints. So that we can
-    // uniformally perform the usual alignment arithmetic below, we convert
-    // such a value to 1, which has the same intended effect.
-    auto align = std::max<size_type>(phdr.align(), 1);
+    // If diagnostics kept going after an invalid `p_align`, clamp to at least
+    // 1 so the alignment arithmetic below does not underflow `align - 1`.
+    const size_type align = std::max<size_type>(phdr.align(), 1);
 
     // Technically, having `p_vaddr + p_memsz` or `p_offset + p_filesz` be
     // exactly 2^64 is kosher per the ELF spec; however, such an ELF is not

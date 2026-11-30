@@ -712,6 +712,56 @@ TYPED_TEST(ElfldltlPhdrTests, MetadataObserverIncompatibleEntryAlignment) {
   EXPECT_EQ("PT_DYNAMIC segment alignment is not a multiple of entry alignment", errors.front());
 }
 
+TYPED_TEST(ElfldltlPhdrTests, MetadataObserverZeroAlign) {
+  using Elf = typename TestFixture::Elf;
+  using Phdr = typename Elf::Phdr;
+  using Dyn = typename Elf::Dyn;
+
+  // A zero p_align must not be used as a divisor.
+  constexpr Phdr kPhdrs[] = {
+      {
+          .type = ElfPhdrType::kDynamic,
+          .vaddr = 1,
+          .align = 0,
+      },
+  };
+
+  std::vector<std::string> errors;
+  auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+  std::optional<Phdr> phdr;
+  EXPECT_TRUE(
+      elfldltl::DecodePhdrs(diag, std::span(kPhdrs),
+                            elfldltl::PhdrMetadataObserver<Elf, ElfPhdrType::kDynamic, Dyn>(phdr)));
+
+  EXPECT_TRUE(phdr);
+  EXPECT_EQ(1u, diag.errors());
+  EXPECT_EQ(0u, diag.warnings());
+  ASSERT_EQ(1u, errors.size());
+  EXPECT_EQ("PT_DYNAMIC segment alignment is not a multiple of entry alignment", errors.front());
+
+  // For byte-aligned metadata (like PT_INTERP), p_align == 0 means alignment 1
+  // and must be accepted.
+  constexpr Phdr kInterpPhdrs[] = {
+      {
+          .type = ElfPhdrType::kInterp,
+          .vaddr = 1,
+          .filesz = 4,
+          .memsz = 4,
+          .align = 0,
+      },
+  };
+  errors.clear();
+  auto interp_diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+  std::optional<Phdr> interp_phdr;
+  EXPECT_TRUE(elfldltl::DecodePhdrs(interp_diag, std::span(kInterpPhdrs),
+                                    elfldltl::PhdrInterpObserver<Elf>(interp_phdr)));
+  EXPECT_TRUE(interp_phdr);
+  EXPECT_EQ(0u, interp_diag.errors());
+  EXPECT_EQ(0u, interp_diag.warnings());
+  EXPECT_TRUE(errors.empty());
+}
+
 TYPED_TEST(ElfldltlPhdrTests, LoadObserverNoPhdr) {
   using Elf = typename TestFixture::Elf;
   using Phdr = typename Elf::Phdr;
@@ -756,6 +806,33 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverSmallAlign) {
   EXPECT_EQ("PT_LOAD's `p_align` is not page-aligned", errors.front());
 }
 
+TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverZeroAlign) {
+  using Elf = typename TestFixture::Elf;
+  using Phdr = typename Elf::Phdr;
+  using size_type = typename Elf::size_type;
+  using LoadObserver = elfldltl::PhdrLoadObserver<Elf, elfldltl::PhdrLoadPolicy::kBasic>;
+
+  constexpr Phdr kPhdrs[] = {
+      {.type = ElfPhdrType::kLoad, .memsz = kPageSize, .align = 0},
+      {.type = ElfPhdrType::kLoad, .offset = 1, .memsz = kPageSize, .align = 0},
+  };
+
+  for (const Phdr& phdr : kPhdrs) {
+    std::vector<std::string> errors;
+    auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+    size_type vaddr_start = 0;
+    size_type vaddr_size = 0;
+    EXPECT_TRUE(elfldltl::DecodePhdrs(diag, std::span(&phdr, 1),
+                                      LoadObserver(kPageSize, vaddr_start, vaddr_size)));
+
+    EXPECT_EQ(1u, diag.errors());
+    EXPECT_EQ(0u, diag.warnings());
+    ASSERT_EQ(1u, errors.size());
+    EXPECT_EQ("PT_LOAD's `p_align` is not page-aligned", errors.front());
+  }
+}
+
 TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverZeroMemsz) {
   using Elf = typename TestFixture::Elf;
   using Phdr = typename Elf::Phdr;
@@ -763,7 +840,7 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverZeroMemsz) {
   using LoadObserver = elfldltl::PhdrLoadObserver<Elf, elfldltl::PhdrLoadPolicy::kBasic>;
 
   constexpr Phdr kPhdrs[] = {
-      {.type = ElfPhdrType::kLoad, .memsz = 0},
+      {.type = ElfPhdrType::kLoad, .memsz = 0, .align = kPageSize},
   };
 
   std::vector<std::string> warnings;
@@ -787,7 +864,7 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverMemszTooSmall) {
   using LoadObserver = elfldltl::PhdrLoadObserver<Elf, elfldltl::PhdrLoadPolicy::kBasic>;
 
   constexpr Phdr kPhdrs[] = {
-      {.type = ElfPhdrType::kLoad, .filesz = 0x100, .memsz = 0x100 - 1},
+      {.type = ElfPhdrType::kLoad, .filesz = 0x100, .memsz = 0x100 - 1, .align = kPageSize},
   };
 
   std::vector<std::string> errors;
@@ -813,7 +890,7 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverMemEndOverflow) {
   constexpr auto kMax = std::numeric_limits<size_type>::max();
 
   constexpr Phdr kPhdrs[] = {
-      {.type = ElfPhdrType::kLoad, .vaddr = kAlign, .memsz = kMax},
+      {.type = ElfPhdrType::kLoad, .vaddr = kAlign, .memsz = kMax, .align = kAlign},
   };
 
   std::vector<std::string> errors;
@@ -956,8 +1033,8 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverOverlappingMemoryRange) {
   using LoadObserver = elfldltl::PhdrLoadObserver<Elf, elfldltl::PhdrLoadPolicy::kBasic>;
 
   constexpr Phdr kPhdrs[] = {
-      {.type = ElfPhdrType::kLoad, .vaddr = kAlign, .memsz = 2 * kAlign},
-      {.type = ElfPhdrType::kLoad, .vaddr = 2 * kAlign, .memsz = 2 * kAlign},
+      {.type = ElfPhdrType::kLoad, .vaddr = kAlign, .memsz = 2 * kAlign, .align = kAlign},
+      {.type = ElfPhdrType::kLoad, .vaddr = 2 * kAlign, .memsz = 2 * kAlign, .align = kAlign},
   };
 
   std::vector<std::string> errors;
@@ -1039,6 +1116,7 @@ TYPED_TEST(ElfldltlPhdrTests, FileRangeMonotonicLoadObserverUnordered) {
           .vaddr = 0,
           .filesz = kPageSize,
           .memsz = kPageSize,
+          .align = kPageSize,
       },
       {
           .type = ElfPhdrType::kLoad,
@@ -1046,6 +1124,7 @@ TYPED_TEST(ElfldltlPhdrTests, FileRangeMonotonicLoadObserverUnordered) {
           .vaddr = kPageSize,
           .filesz = kPageSize,
           .memsz = kPageSize,
+          .align = kPageSize,
       },
       {
           .type = ElfPhdrType::kLoad,
@@ -1053,6 +1132,7 @@ TYPED_TEST(ElfldltlPhdrTests, FileRangeMonotonicLoadObserverUnordered) {
           .vaddr = 2 * kPageSize,
           .filesz = kPageSize,
           .memsz = kPageSize,
+          .align = kPageSize,
       },
   };
 
@@ -1224,6 +1304,7 @@ TYPED_TEST(ElfldltlPhdrTests, ContiguousLoadObserverNonContiguousFileRanges) {
           .vaddr = kPageSize,
           .filesz = kPageSize,
           .memsz = kPageSize,
+          .align = kPageSize,
       },
   };
 
