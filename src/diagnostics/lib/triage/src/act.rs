@@ -729,8 +729,9 @@ mod test {
         assert_eq!(vec!["[WARNING] 1234.".to_string()], results_1234.warnings);
         assert!(results_no_time
             .infos
-            .contains(&"[MISSING] In config \'file::time_1234\': (need boolean trigger) \"No valid time available\"".to_string()));
-        assert!(results_no_time.warnings.contains(&"[WARNING] missing.".to_string()));
+            .iter()
+            .any(|i| i == "[MISSING] In config \'file::time_1234\': (need boolean trigger) \"No valid time available\""));
+        assert!(results_no_time.warnings.iter().any(|w| w == "[WARNING] missing."));
     }
 
     #[fuchsia::test]
