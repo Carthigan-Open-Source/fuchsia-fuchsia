@@ -20,6 +20,8 @@ source_set("boot_info") {
 
 source_set("previous_boot_logs") {
   sources = [
+    "multi_previous_boot_logs.cc",
+    "multi_previous_boot_logs.h",
     "previous_boot_logs_factory.cc",
     "previous_boot_logs_factory.h",
     "single_previous_boot_logs.cc",
@@ -32,15 +34,18 @@ source_set("previous_boot_logs") {
     "//src/developer/forensics/feedback:config",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/attachments:file_backed_provider",
+    "//src/developer/forensics/utils:errors",
     "//src/lib/fxl",
     "//src/lib/timekeeper",
     "//zircon/system/ulib/zx",
   ]
 
   deps = [
+    ":boot_info",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback_data:constants",
+    "//src/developer/forensics/utils:numbered_entries",
     "//src/lib/files",
   ]
 }
