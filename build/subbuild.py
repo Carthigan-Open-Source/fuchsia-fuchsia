@@ -392,6 +392,11 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         args_gn_content += "build_should_trace_actions = true\n"
 
     logger.info(f"{build_dir}: args.gn content:\n{args_gn_content}")
+    # The outer build's Python forkserver only serves actions that run in
+    # the outer build directory, so nothing this build starts (including
+    # Python scripts run by GN's exec_script()) should connect to it.
+    clean_env = dict(env)
+    clean_env.pop("FX_PYTHON_FORKSERVER_SOCKET", None)
     if (
         _write_file_if_changed(build_dir / "args.gn", args_gn_content)
         or not (build_dir / "build.ninja").exists()
@@ -405,6 +410,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
                 str(build_dir),
             ],
             capture_output=not args.verbose,
+            env=clean_env,
         ):
             return 1
 
@@ -496,7 +502,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         if not _run_checked_command(
             full_cmd,
             capture_output=not args.verbose,
-            env=dict(env) | ninja_env,
+            env=clean_env | ninja_env,
         ):
             return 1
 

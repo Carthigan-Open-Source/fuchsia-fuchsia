@@ -24,7 +24,25 @@ if (path_exists(_config)) {
       filter_include(read_file(_config, "list lines"),
                      [ "FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1" ]) != []
 }
+
 # LINT.ThenChange(
 #   //build/scripts/python_forkserver/client.py:turn_off,
 #   //build/scripts/python_forkserver/setting.py:rule,
 # )
+
+# Put python_forkserver_client_args right after the interpreter flags of a
+# `python_exe_src -S` command to run its script on the build's Python
+# forkserver: python3 -S <client.py> SCRIPT ARGS. Both lists are empty when the
+# forkserver is off, so that it stays out of the build graph and toggling it
+# rebuilds the commands. python_forkserver_client is for `inputs`.
+#
+# Both are also empty in traced builds (build_should_trace_actions): fsatrace's
+# LD_PRELOAD only sees the processes it starts, not the forkserver's workers,
+# so traced builds run every Python command directly.
+import("//build/tracer/tracer.gni")
+python_forkserver_client = []
+if (_python_forkserver_enabled && !build_should_trace_actions) {
+  python_forkserver_client = [ "//build/scripts/python_forkserver/client.py" ]
+}
+python_forkserver_client_args =
+    rebase_path(python_forkserver_client, root_build_dir)

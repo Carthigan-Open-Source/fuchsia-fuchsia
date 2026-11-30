@@ -240,6 +240,31 @@ class SubbuildExecutionTest(unittest.TestCase):
 
     @mock.patch.object(
         subbuild,
+        "_run_command",
+        return_value=mock.Mock(
+            spec=subprocess.CompletedProcess, returncode=0, stdout="", stderr=""
+        ),
+    )
+    @mock.patch.object(subbuild, "_run_checked_command", return_value=True)
+    def test_build_drops_python_forkserver_socket(
+        self, mock_checked: mock.Mock, mock_run: mock.Mock
+    ) -> None:
+        exit_code = subbuild.main(
+            self.base_args,
+            {"FX_PYTHON_FORKSERVER_SOCKET": "outer", "HOME": "/h"},
+        )
+
+        self.assertEqual(exit_code, 0)
+        calls = mock_checked.call_args_list
+        gn_call = next(c for c in calls if "gen" in c.args[0])
+        ninja_call = next(c for c in calls if str(self.rsninja_sh) in c.args[0])
+        for call in (gn_call, ninja_call):
+            child_env = call.kwargs["env"]
+            self.assertNotIn("FX_PYTHON_FORKSERVER_SOCKET", child_env)
+            self.assertEqual(child_env["HOME"], "/h")
+
+    @mock.patch.object(
+        subbuild,
         "_run_checked_command",
         return_value=True,
         autospec=True,

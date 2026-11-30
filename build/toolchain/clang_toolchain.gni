@@ -386,16 +386,19 @@ template("clang_toolchain") {
       }
       if (use_strip) {
         if (rust_rbe_enable || _link_rbe_enable) {
-          _remote_strip_prefix_common = [
-            rebase_path(python_exe_src, root_build_dir),
-            "-S",
-            rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
-            "--inputs",
-            "\"$unstripped_outfile\"",
-            "--output_files",
-            "\"$outfile\"",
-            "--preserve_unchanged_output_mtime",
-          ]
+          _remote_strip_prefix_common =
+              [
+                rebase_path(python_exe_src, root_build_dir),
+                "-S",
+              ] + python_forkserver_client_args +
+              [
+                rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
+                "--inputs",
+                "\"$unstripped_outfile\"",
+                "--output_files",
+                "\"$outfile\"",
+                "--preserve_unchanged_output_mtime",
+              ]
           if (disable_xattr_for_rbe) {
             _remote_strip_prefix_common += [ "--disable-xattr" ]
           }
@@ -437,17 +440,22 @@ template("clang_toolchain") {
 
         rust_link_remote_dump_syms_prefix = ""
         if (rust_rbe_enable || _link_rbe_enable) {
-          _remote_dump_syms_prefix_list = [
-            rebase_path(python_exe_src, root_build_dir),
-            "-S",
-            rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
-            "--label_toolname=$breakpad_dump_syms",
-            "--inputs",  # need to specify the executable, due to wrapper script
-            "$breakpad_dump_syms,\"$unstripped_outfile\"",
-            "--output_files",
-            "\"$breakpad_outfile\"",
-            "--preserve_unchanged_output_mtime",
-          ]
+          _remote_dump_syms_prefix_list =
+              [
+                rebase_path(python_exe_src, root_build_dir),
+                "-S",
+              ] + python_forkserver_client_args +
+              [
+                rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
+                "--label_toolname=$breakpad_dump_syms",
+
+                # Need to specify the executable, due to wrapper script.
+                "--inputs",
+                "$breakpad_dump_syms,\"$unstripped_outfile\"",
+                "--output_files",
+                "\"$breakpad_outfile\"",
+                "--preserve_unchanged_output_mtime",
+              ]
           if (disable_xattr_for_rbe) {
             _remote_dump_syms_prefix_list += [ "--disable-xattr" ]
           }
@@ -862,11 +870,12 @@ template("clang_toolchain") {
       _link_concurrent_jobs = concurrent_jobs.local
       if (_link_rbe_enable) {  # Assume non-thin archives, the simplest case of
         # direct inclusion.
-        _linker_prefix_list = [
-          rebase_path(python_exe_src, root_build_dir),
-          "-S",
-          rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
-        ]
+        _linker_prefix_list =
+            [
+              rebase_path(python_exe_src, root_build_dir),
+              "-S",
+            ] + python_forkserver_client_args +
+            [ rebase_path(prebuilt_tool_remote_wrapper, root_build_dir) ]
         if (disable_xattr_for_rbe) {
           _linker_prefix_list += [ "--disable-xattr" ]
         }
@@ -950,11 +959,12 @@ template("clang_toolchain") {
       rspfile = "$outfile.rsp"
 
       if (_link_rbe_enable) {
-        _linker_prefix_list = [
-          rebase_path(python_exe_src, root_build_dir),
-          "-S",
-          rebase_path(cxx_link_remote_wrapper, root_build_dir),
-        ]
+        _linker_prefix_list =
+            [
+              rebase_path(python_exe_src, root_build_dir),
+              "-S",
+            ] + python_forkserver_client_args +
+            [ rebase_path(cxx_link_remote_wrapper, root_build_dir) ]
         if (disable_xattr_for_rbe) {
           _linker_prefix_list += [ "--disable-xattr" ]
         }
@@ -1139,6 +1149,8 @@ template("clang_toolchain") {
               [
                 rebase_path(python_exe_src, root_build_dir),
                 "-S",
+              ] + python_forkserver_client_args +
+              [
                 rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
                 "--inputs",
                 "\"$unstripped_output\"",

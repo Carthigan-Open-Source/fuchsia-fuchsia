@@ -44,6 +44,8 @@ the build's log directory as `python_forkserver.log` and
 `python_forkserver.stats.json`.
 
 To turn it off, write `FX_BUILD_INTERNAL_PYTHON_FORKSERVER=0` to the same file.
+Only builds with it on have `client.py` in their commands, so toggling it
+reruns the actions that use it.
 Write the file rather than deleting it: Ninja regenerates at the start of the
 next build when the file changes, but not when it appears or disappears. So
 creating it makes that one build start a server that no action uses

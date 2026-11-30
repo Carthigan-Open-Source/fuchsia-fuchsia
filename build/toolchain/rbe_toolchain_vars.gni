@@ -78,14 +78,16 @@ rbe_toolchain_vars = {
       [
         rebase_path(python_exe_src, root_build_dir),
         "-S",
-        rebase_path(prebuilt_tool_remote_wrapper, root_build_dir),
-      ] + _restat_switches + _link_check_switches
+      ] + python_forkserver_client_args +
+      [ rebase_path(prebuilt_tool_remote_wrapper, root_build_dir) ] +
+      _restat_switches + _link_check_switches
 
   cxx_link_launcher = [
                         rebase_path(python_exe_src, root_build_dir),
                         "-S",
-                        rebase_path(cxx_link_remote_wrapper, root_build_dir),
-                      ] + _link_check_switches
+                      ] + python_forkserver_client_args +
+                      [ rebase_path(cxx_link_remote_wrapper, root_build_dir) ] +
+                      _link_check_switches
 
   if (cxx_rbe_minimalist_wrapper) {
     _cxx_remote_wrapper_path =
@@ -97,24 +99,27 @@ rbe_toolchain_vars = {
     ]
   } else {
     _cxx_remote_wrapper_path = rebase_path(cxx_remote_wrapper, root_build_dir)
-    cxx_launcher = [
-      rebase_path(python_exe_src, root_build_dir),
-      "-S",
-      _cxx_remote_wrapper_path,
-    ]
+    cxx_launcher =
+        [
+          rebase_path(python_exe_src, root_build_dir),
+          "-S",
+        ] + python_forkserver_client_args + [ _cxx_remote_wrapper_path ]
   }
 
   rust_compilation_deps_path =
       "{{target_gen_dir}}/{{label_name}}.rust_compilation_deps"
   rust_sources_path = "{{target_gen_dir}}//{{label_name}}.rust_sources"
 
-  rust_command_prefix = [
-    rebase_path(python_exe_src, root_build_dir),
-    "-S",
-    rebase_path(rustc_remote_wrapper, root_build_dir),
-    "--rust-compilation-deps-path=$rust_compilation_deps_path",
-    "--rust-sources-path=$rust_sources_path",
-  ]
+  rust_command_prefix =
+      [
+        rebase_path(python_exe_src, root_build_dir),
+        "-S",
+      ] + python_forkserver_client_args +
+      [
+        rebase_path(rustc_remote_wrapper, root_build_dir),
+        "--rust-compilation-deps-path=$rust_compilation_deps_path",
+        "--rust-sources-path=$rust_sources_path",
+      ]
 
   if (disable_xattr_for_rbe) {
     cxx_launcher += [ "--disable-xattr" ]

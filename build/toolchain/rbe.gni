@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/scripts/python_forkserver/python_forkserver.gni")
 import("//build/toolchain/rbe_modes.gni")
 
 # Defines the configuration of RBE and related global variables.
@@ -57,6 +58,7 @@ rbe_common_py_scripts = [
   "//build/rbe/output_leak_scanner.py",
   "//build/scripts/lock_utils.py",
 ]
+rbe_common_py_scripts += python_forkserver_client
 
 # `log-it.sh LOGFILE -- command`
 # is the same as `command >& LOGFILE`
