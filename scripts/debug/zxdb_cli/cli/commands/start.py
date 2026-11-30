@@ -5,13 +5,15 @@
 import argparse
 import json
 import sys
-from typing import Any, Final
+from typing import Any
 
 from cli.commands.base import BaseCommand
-from daemon_manager.manager import UDS_PATH, DaemonManager, DaemonManagerError
+from daemon_manager.manager import (
+    UDS_PATH,
+    DaemonManager,
+    DaemonManagerError,
+)
 from shared.protocol.start import COMMAND_NAME
-
-DAEMON_STARTUP_TIMEOUT_SECS: Final[float] = 30.0
 
 
 class Command(BaseCommand):
@@ -44,7 +46,6 @@ async def start_daemon(
         socket_path=UDS_PATH,
         port=port,
         connect_to_existing=connect_to_existing,
-        startup_timeout=DAEMON_STARTUP_TIMEOUT_SECS,
     )
     try:
         proc = await manager.start()

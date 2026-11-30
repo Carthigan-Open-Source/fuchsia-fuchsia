@@ -3,22 +3,41 @@
 # found in the LICENSE file.
 
 import asyncio
+import enum
+import logging
 import os
 import signal
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
 from fx_cmd.lib import FxCmd
 from pydantic import ValidationError
+from shared import cleanup
 from shared.protocol import PROTOCOL_VERSION, Response, serialize
 from shared.protocol.hello import HelloRequest
 from shared.protocol.start import StartRequest
 from shared.protocol.stop import StopRequest
 
+_LOGGER = logging.getLogger(__name__)
+
 UDS_PATH: Final[Path] = Path("/tmp/fx-debug-daemon.sock")
+# Covers worst-case sequential daemon startup under one shared deadline
+# (spawn + ready pipe + 10s handshake + ~45s package_server probe/start +
+# 30s DAP server SIGUSR1 wait + ~25s DAP connect/init = ~110s+) with margin
+# so slow cold starts return diagnostics over UDS before timing out.
+_DEFAULT_STARTUP_TIMEOUT_SECS = 150.0
+# Aligned above worst-case daemon teardown (5.0s active_handlers + 6.0s
+# cleanup_foreground_server = 11.0s, plus headroom for DAP/writer close)
+# so cooperative shutdown finishes before SIGTERM/SIGKILL fallback or early
+# socket unlink.
+_STOP_GRACE_PERIOD_SECS = 15.0
+_SIGTERM_GRACE_PERIOD_SECS = _STOP_GRACE_PERIOD_SECS
+_SIGTERM_FALLBACK_GRACE_SECS = 3.0
+_HANDSHAKE_TIMEOUT_SECS = 10.0
 
 
 class DaemonManagerError(Exception):
@@ -45,37 +64,109 @@ class DaemonConnectionError(DaemonManagerError):
     """Raised when connecting to the daemon socket fails."""
 
 
+def _resolve_isolated_pgid(proc: subprocess.Popen[bytes]) -> int | None:
+    if getattr(proc, "returncode", None) is not None:
+        return None
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError):
+            return None
+        if pgid > 1 and pgid == pid and pgid != os.getpgrp():
+            return pgid
+    return None
+
+
 def _send_signal_and_wait(
     proc: subprocess.Popen[bytes],
     sig: int,
     fallback_fn: Callable[[], None],
     timeout: float,
-) -> None:
-    """Sends a terminating signal to the process group or calls a fallback function, then waits for exit.
-
-    Signals the entire process group if running in its own group (pgid != os.getpgrp()),
-    otherwise calls the direct fallback function to prevent terminating the caller. Assumes
-    immediate process exit; non-terminating signals cause unnecessary block-waiting.
-    """
-    pgid = os.getpgid(proc.pid)
-    if pgid != os.getpgrp():
-        os.killpg(pgid, sig)
-    else:
-        fallback_fn()
-    proc.wait(timeout=timeout)
-
-
-def _cleanup_process(proc: subprocess.Popen[bytes]) -> None:
-    """Cleans up the process by terminating it and killing it if it doesn't exit."""
-    if proc.poll() is not None:
-        return
-    try:
-        _send_signal_and_wait(proc, signal.SIGTERM, proc.terminate, 3.0)
-    except Exception:
+    pgid: int | None,
+) -> bool:
+    """Sends a terminating signal to an isolated PGID or falls back to proc, waiting for exit."""
+    if pgid is None:
         try:
-            _send_signal_and_wait(proc, signal.SIGKILL, proc.kill, 2.0)
+            fallback_fn()
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        try:
+            proc.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+    deadline = time.monotonic() + max(timeout, 0.0)
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return _send_signal_and_wait(proc, sig, fallback_fn, timeout, pgid=None)
+    try:
+        proc.wait(timeout=max(deadline - time.monotonic(), 0.0))
+    except subprocess.TimeoutExpired:
+        pass
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return proc.poll() is not None
+        if (rem := deadline - time.monotonic()) <= 0.0:
+            return False
+        time.sleep(min(0.02, rem))
+
+
+@enum.unique
+class _Unset(enum.Enum):
+    TOKEN = enum.auto()
+
+
+_UNSET = _Unset.TOKEN
+
+
+def _cleanup_process(
+    proc: subprocess.Popen[bytes],
+    sigterm_timeout: float = _SIGTERM_GRACE_PERIOD_SECS,
+    pgid: int | None | _Unset = _UNSET,
+) -> None:
+    """Cleans up the process by terminating it and killing it if it doesn't exit."""
+    resolved_pgid = _resolve_isolated_pgid(proc) if pgid is _UNSET else pgid
+    if proc.poll() is not None:
+        if resolved_pgid is None:
+            return
+        try:
+            os.killpg(resolved_pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+    try:
+        terminated = _send_signal_and_wait(
+            proc,
+            signal.SIGTERM,
+            proc.terminate,
+            sigterm_timeout,
+            pgid=resolved_pgid,
+        )
+    except Exception:
+        terminated = False
+    if not terminated:
+        try:
+            _send_signal_and_wait(
+                proc, signal.SIGKILL, proc.kill, 2.0, pgid=resolved_pgid
+            )
         except Exception:
             pass
+
+
+def _remaining_budget(deadline: float, cap: float | None = None) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise DaemonStartupTimeoutError("Timed out starting daemon.")
+    return min(remaining, cap) if cap is not None else remaining
 
 
 class DaemonManager:
@@ -84,7 +175,7 @@ class DaemonManager:
         socket_path: Path = UDS_PATH,
         port: int | None = None,
         connect_to_existing: bool = False,
-        startup_timeout: float = 10.0,
+        startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT_SECS,
         spawn_fn: Callable[[int], subprocess.Popen[bytes]] | None = None,
     ) -> None:
         self.socket_path = socket_path
@@ -94,8 +185,15 @@ class DaemonManager:
         self.spawn_fn = spawn_fn
         self._proc: subprocess.Popen[bytes] | None = None
 
-    async def do_handshake_and_connect(self) -> bool | None:
+    async def do_handshake_and_connect(
+        self, timeout: float | None = None
+    ) -> bool | None:
         """Attempts to connect to the UDS and perform handshake.
+
+        Args:
+            timeout: Optional timeout in seconds for the connection and
+                handshake. Defaults to `self.startup_timeout`, and is capped at
+                `_HANDSHAKE_TIMEOUT_SECS` (`10.0s`).
 
         Returns:
             True if handshake succeeded.
@@ -105,26 +203,30 @@ class DaemonManager:
             DaemonConnectionError: If connection to the socket fails unexpectedly.
             DaemonHandshakeError: If the handshake protocol or version check fails.
         """
+        handshake_timeout = min(
+            _HANDSHAKE_TIMEOUT_SECS,
+            self.startup_timeout if timeout is None else timeout,
+        )
+        writer: asyncio.StreamWriter | None = None
         try:
-            reader, writer = await asyncio.open_unix_connection(
-                self.socket_path
-            )
-        except (ConnectionRefusedError, FileNotFoundError):
-            return None
-        except Exception as e:
-            raise DaemonConnectionError(f"Error connecting to daemon: {e}")
+            async with asyncio.timeout(handshake_timeout):
+                try:
+                    reader, writer = await asyncio.open_unix_connection(
+                        self.socket_path
+                    )
+                except (ConnectionRefusedError, FileNotFoundError):
+                    return None
+                except TimeoutError:
+                    raise
+                except Exception as e:
+                    raise DaemonConnectionError(
+                        f"Error connecting to daemon: {e}"
+                    )
 
-        try:
-            req = HelloRequest(version=PROTOCOL_VERSION)
-            writer.write(serialize(req).encode("utf-8"))
-            await writer.drain()
-
-            try:
-                response_line = await asyncio.wait_for(
-                    reader.readline(), timeout=self.startup_timeout
-                )
-            except asyncio.TimeoutError:
-                raise DaemonHandshakeError("Handshake timeout")
+                req = HelloRequest(version=PROTOCOL_VERSION)
+                writer.write(serialize(req).encode("utf-8"))
+                await writer.drain()
+                response_line = await reader.readline()
 
             if not response_line:
                 raise DaemonHandshakeError(
@@ -151,16 +253,19 @@ class DaemonManager:
                 )
 
             return True
-        except Exception as e:
-            if not isinstance(e, DaemonHandshakeError):
-                raise DaemonHandshakeError(f"Error during handshake: {e}")
+        except TimeoutError:
+            raise DaemonHandshakeError("Handshake timeout")
+        except (DaemonConnectionError, DaemonHandshakeError):
             raise
+        except Exception as e:
+            raise DaemonHandshakeError(f"Error during handshake: {e}")
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
     async def is_running(self) -> bool:
         """Checks if the daemon is currently running and responding to handshakes."""
@@ -169,13 +274,15 @@ class DaemonManager:
         except Exception:
             return False
 
-    async def connect_to_running_daemon(self) -> None:
+    async def connect_to_running_daemon(
+        self, timeout: float | None = None
+    ) -> None:
         """Sends a StartRequest to the already running daemon to connect it to DAP."""
         if not self.socket_path.exists():
             raise DaemonConnectionError(
                 f"Daemon socket not found at {self.socket_path}. Is it running?"
             )
-        await self._send_start_request(connect=True)
+        await self._send_start_request(connect=True, timeout=timeout)
 
     def _spawn_daemon_process(self, write_fd: int) -> subprocess.Popen[bytes]:
         """Spawns the zxdb-daemon process in the background using FxCmd."""
@@ -197,7 +304,9 @@ class DaemonManager:
             pass_fds=[write_fd],
         )
 
-    async def _wait_for_ready_signal(self, read_fd: int) -> None:
+    async def _wait_for_ready_signal(
+        self, read_fd: int, timeout: float | None = None
+    ) -> None:
         """Waits for the ready signal byte on the non-blocking pipe read end."""
         loop = asyncio.get_running_loop()
         future = loop.create_future()
@@ -224,7 +333,10 @@ class DaemonManager:
 
         loop.add_reader(read_fd, on_read)
         try:
-            await asyncio.wait_for(future, timeout=self.startup_timeout)
+            effective_timeout = (
+                self.startup_timeout if timeout is None else timeout
+            )
+            await asyncio.wait_for(future, timeout=effective_timeout)
         except asyncio.TimeoutError:
             raise DaemonStartupTimeoutError(
                 "Timed out waiting for daemon to signal readiness."
@@ -235,6 +347,7 @@ class DaemonManager:
     async def _send_start_request(
         self,
         *,
+        timeout: float | None,
         connect: bool | None = None,
         socket_path: Path | None = None,
     ) -> Response[object]:
@@ -243,23 +356,26 @@ class DaemonManager:
         target_socket = (
             socket_path if socket_path is not None else self.socket_path
         )
+        request_timeout = self.startup_timeout if timeout is None else timeout
+        writer: asyncio.StreamWriter | None = None
         try:
-            reader, writer = await asyncio.open_unix_connection(target_socket)
-        except Exception as e:
-            raise DaemonConnectionError(f"Error connecting to daemon: {e}")
+            async with asyncio.timeout(request_timeout):
+                try:
+                    reader, writer = await asyncio.open_unix_connection(
+                        target_socket
+                    )
+                except TimeoutError:
+                    raise
+                except Exception as e:
+                    raise DaemonConnectionError(
+                        f"Error connecting to daemon: {e}"
+                    )
 
-        try:
-            start_req = StartRequest(port=self.port, connect=connect_flag)
-            writer.write(serialize(start_req).encode("utf-8"))
-            await writer.drain()
-            try:
-                response_line = await asyncio.wait_for(
-                    reader.readline(), timeout=self.startup_timeout
-                )
-            except asyncio.TimeoutError:
-                raise DaemonConnectionError(
-                    "Timed out waiting for response from daemon."
-                )
+                start_req = StartRequest(port=self.port, connect=connect_flag)
+                writer.write(serialize(start_req).encode("utf-8"))
+                await writer.drain()
+                response_line = await reader.readline()
+
             if not response_line:
                 raise DaemonConnectionError(
                     "No response received from daemon on start request."
@@ -279,16 +395,21 @@ class DaemonManager:
                 )
 
             return resp
+        except TimeoutError:
+            raise DaemonConnectionError(
+                "Timed out waiting for response from daemon."
+            )
         except DaemonConnectionError:
             raise
         except Exception as e:
             raise DaemonConnectionError(f"Error communicating with daemon: {e}")
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
     async def start(self) -> subprocess.Popen[bytes] | None:
         """Starts the daemon process or connects to an existing one.
@@ -297,6 +418,7 @@ class DaemonManager:
             The spawned subprocess.Popen object, or None if successfully connected
             to an already running daemon.
         """
+        deadline = time.monotonic() + max(self.startup_timeout, 0.0)
         read_fd = -1
         write_fd = -1
         proc = None
@@ -305,11 +427,15 @@ class DaemonManager:
         try:
             # 1. Handle existing socket
             if self.socket_path.exists():
-                handshake_result = await self.do_handshake_and_connect()
+                handshake_result = await self.do_handshake_and_connect(
+                    timeout=_remaining_budget(deadline, _HANDSHAKE_TIMEOUT_SECS)
+                )
 
                 if handshake_result is True:
                     if self.connect_to_existing:
-                        await self.connect_to_running_daemon()
+                        await self.connect_to_running_daemon(
+                            timeout=_remaining_budget(deadline)
+                        )
                         return None
                     raise DaemonAlreadyRunningError(
                         f"Daemon socket already exists at {self.socket_path}"
@@ -319,6 +445,7 @@ class DaemonManager:
                     self.socket_path.unlink(missing_ok=True)
 
             # 2. Start a new daemon process
+            _remaining_budget(deadline)
             read_fd, write_fd = os.pipe()
 
             if self.spawn_fn:
@@ -330,26 +457,27 @@ class DaemonManager:
             write_fd = -1
 
             # Wait for daemon to signal readiness
-            await self._wait_for_ready_signal(read_fd)
+            await self._wait_for_ready_signal(
+                read_fd, timeout=_remaining_budget(deadline)
+            )
 
             # Verify handshake
-            handshake_result = await self.do_handshake_and_connect()
+            handshake_result = await self.do_handshake_and_connect(
+                timeout=_remaining_budget(deadline, _HANDSHAKE_TIMEOUT_SECS)
+            )
             if handshake_result is not True:
                 raise DaemonHandshakeError(
                     "Daemon started but failed to respond to handshake in time."
                 )
 
             # Send StartRequest to establish the session
-            await self._send_start_request()
+            await self._send_start_request(timeout=_remaining_budget(deadline))
 
             startup_success = True
             self._proc = proc
             return proc
 
         finally:
-            if not startup_success and proc is not None:
-                _cleanup_process(proc)
-
             if write_fd != -1:
                 try:
                     os.close(write_fd)
@@ -361,50 +489,142 @@ class DaemonManager:
                 except OSError:
                     pass
 
-    def stop_sync(self, timeout: float = 5.0) -> None:
-        """Encapsulates daemon process lifecycle, polling, waiting, and process group termination fallback.
-
-        If the socket file does not exist or the daemon is already stopped, this method
-        handles it cleanly and returns immediately.
-        """
-        graceful_ipc_succeeded = False
-
-        # 1. First attempt the graceful socket-based IPC StopRequest shutdown
-        if self.socket_path.exists():
-            try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                    s.settimeout(timeout)
+            if not startup_success and proc is not None:
+                cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(_cleanup_process, proc)
+                )
+                try:
+                    await cleanup.await_shielded_cleanup(
+                        cleanup_task,
+                        _LOGGER,
+                        "Daemon startup process cleanup failed",
+                    )
+                finally:
                     try:
-                        s.connect(str(self.socket_path))
-                        stop_req = StopRequest()
-                        s.sendall(serialize(stop_req).encode("utf-8"))
-                        # Read until EOF.
-                        while True:
-                            data = s.recv(4096)
-                            if not data:
-                                break
-                        graceful_ipc_succeeded = True
-                    except (ConnectionRefusedError, FileNotFoundError):
-                        pass
-            except Exception:
-                pass
-            finally:
-                self.socket_path.unlink(missing_ok=True)
+                        self.socket_path.unlink(missing_ok=True)
+                    except OSError as e:
+                        _LOGGER.warning(
+                            "Failed to unlink daemon socket %s: %s",
+                            self.socket_path,
+                            e,
+                        )
 
-        # 2. If self._proc is not None, wait for it or fallback to killing it
+    def stop_sync(self, timeout: float = _STOP_GRACE_PERIOD_SECS) -> None:
+        """Stops the daemon cooperatively over UDS, escalating to SIGTERM/SIGKILL if needed.
+
+        `timeout` bounds the cooperative UDS `StopRequest` IPC drain and
+        post-IPC `proc.wait()` budget. If cooperative shutdown fails, times out,
+        or is skipped while a child process is tracked (or post-IPC `wait()`
+        times out), `_cleanup_process()` is guaranteed a bounded SIGTERM
+        fallback grace window of at least
+        `min(max(timeout, 0.0), _SIGTERM_FALLBACK_GRACE_SECS)` (3.0s when
+        `timeout >= 3.0`, bounded for tiny or zero timeouts, and capped at
+        `_SIGTERM_GRACE_PERIOD_SECS`) so the daemon can complete handler and
+        socket teardown before SIGKILL escalation.
+
+        If no child process is tracked and cooperative IPC raises an error
+        (other than `ConnectionRefusedError` or `FileNotFoundError`) while
+        `socket_path` still exists, the IPC exception is raised without
+        unlinking `socket_path`. If the socket file does not exist or the daemon
+        is already stopped, this method returns cleanly.
+        """
+        deadline = time.monotonic() + max(timeout, 0.0)
+        graceful_ipc_succeeded = False
+        socket_exists = self.socket_path.exists()
+        stale_socket = False
+
+        # Attempt the graceful socket-based IPC StopRequest shutdown first.
+        ipc_error: Exception | None = None
+        if socket_exists:
+            try:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                if remaining > 0.0:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(remaining)
+                        try:
+                            s.connect(str(self.socket_path))
+                            stop_req = StopRequest()
+                            s.sendall(serialize(stop_req).encode("utf-8"))
+                            # Read until EOF.
+                            while True:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0.0:
+                                    raise TimeoutError(
+                                        "Timed out waiting for daemon stop EOF"
+                                    )
+                                s.settimeout(remaining)
+                                data = s.recv(4096)
+                                if not data:
+                                    break
+                            graceful_ipc_succeeded = True
+                        except (ConnectionRefusedError, FileNotFoundError):
+                            stale_socket = True
+                else:
+                    ipc_error = TimeoutError("Timed out before daemon stop IPC")
+            except Exception as exc:
+                ipc_error = exc
+
+        # If self._proc is present, wait for it or fall back to killing it.
+        had_proc = self._proc is not None
         if self._proc is not None:
+            # Resolve the isolated PGID before wait() reaps self._proc.pid so
+            # lingering process-group children can still be probed/signaled and
+            # a recycled PID is never queried afterward.
+            pgid = _resolve_isolated_pgid(self._proc)
+            wait_timed_out = False
             if graceful_ipc_succeeded:
                 try:
-                    self._proc.wait(timeout=timeout)
-                except (subprocess.TimeoutExpired, Exception):
+                    self._proc.wait(
+                        timeout=max(deadline - time.monotonic(), 0.0)
+                    )
+                except subprocess.TimeoutExpired:
+                    wait_timed_out = True
+                except Exception:
                     pass
-            _cleanup_process(self._proc)
+            remaining = max(deadline - time.monotonic(), 0.0)
+            if not graceful_ipc_succeeded or wait_timed_out:
+                if ipc_error is not None:
+                    _LOGGER.debug(
+                        "Daemon stop IPC failed (%s); falling back to process cleanup",
+                        ipc_error,
+                    )
+                fallback_grace = min(
+                    max(timeout, 0.0), _SIGTERM_FALLBACK_GRACE_SECS
+                )
+                sigterm_timeout = min(
+                    max(remaining, fallback_grace),
+                    _SIGTERM_GRACE_PERIOD_SECS,
+                )
+            else:
+                sigterm_timeout = min(remaining, _SIGTERM_GRACE_PERIOD_SECS)
+            _cleanup_process(
+                self._proc,
+                sigterm_timeout=sigterm_timeout,
+                pgid=pgid,
+            )
             self._proc = None
 
-    async def stop(self, timeout: float = 5.0) -> None:
-        """Sends a StopRequest to the daemon, drains the connection, and waits for EOF.
+        if had_proc or graceful_ipc_succeeded or stale_socket:
+            try:
+                self.socket_path.unlink(missing_ok=True)
+            except OSError as exc:
+                _LOGGER.warning(
+                    "Failed to unlink daemon socket %s: %s",
+                    self.socket_path,
+                    exc,
+                )
+        elif ipc_error is not None and self.socket_path.exists():
+            raise ipc_error
 
-        If the socket file does not exist or the daemon is already stopped, this method
-        handles it cleanly and returns immediately.
+    async def stop(self, timeout: float = _STOP_GRACE_PERIOD_SECS) -> None:
+        """Asynchronously delegates daemon shutdown to `stop_sync(timeout)`.
+
+        Stops the daemon cooperatively via UDS `StopRequest` within `timeout`,
+        escalating to SIGTERM/SIGKILL if a child process is tracked. If no
+        child process is tracked and cooperative IPC times out or raises an
+        error other than `ConnectionRefusedError` or `FileNotFoundError` while
+        `socket_path` still exists, the IPC exception is raised without
+        unlinking `socket_path`. Returns cleanly if `socket_path` does not
+        exist or the daemon is already stopped.
         """
         await asyncio.to_thread(self.stop_sync, timeout)

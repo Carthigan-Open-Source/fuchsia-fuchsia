@@ -50,7 +50,10 @@ _protocol_tests = [
 
 group("tests") {
   testonly = true
-  deps = [ ":session_test($host_toolchain)" ]
+  deps = [
+    ":cleanup_test($host_toolchain)",
+    ":session_test($host_toolchain)",
+  ]
   foreach(test, _protocol_tests) {
     deps += [ ":${test.target_name}($host_toolchain)" ]
   }
@@ -82,6 +85,11 @@ if (is_host) {
   python_host_test("session_test") {
     main_source = "tests/test_session.py"
     libraries = [ ":session_lib" ]
+  }
+
+  python_host_test("cleanup_test") {
+    main_source = "tests/test_cleanup.py"
+    libraries = [ ":cleanup_lib" ]
   }
 }
 
@@ -153,6 +161,21 @@ if (is_host) {
       "//src/lib/debug/dap/python:lib",
       "//src/lib/debug/dap/python/zxdb:zxdb_dap",
       "//third_party/pylibs/pydantic",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("cleanup_lib") {
+    sources = [
+      "__init__.py",
+      "cleanup.py",
+    ]
+    imports = [ ".." ]
+    visibility = [
+      ":*",
+      "//scripts/debug/zxdb_cli/daemon:*",
+      "//scripts/debug/zxdb_cli/daemon_manager:*",
     ]
     enable_mypy = true
   }

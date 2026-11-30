@@ -14,6 +14,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        ":cleanup_test",
         ":protocol_test",
         ":schema_golden_check",
         ":session_test",
@@ -82,6 +83,21 @@ py_library(
 
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
+    name = "cleanup_lib",
+    srcs = [
+        "__init__.py",
+        "cleanup.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//scripts/debug/zxdb_cli/daemon:__pkg__",
+        "//scripts/debug/zxdb_cli/daemon_manager:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
     name = "session_lib",
     srcs = [
         "__init__.py",
@@ -130,6 +146,14 @@ host_py_test(
     srcs = ["tests/test_session.py"],
     main = "tests/test_session.py",
     deps = [":session_lib"],
+)
+
+host_py_test(
+    name = "cleanup_test",
+    testonly = True,
+    srcs = ["tests/test_cleanup.py"],
+    main = "tests/test_cleanup.py",
+    deps = [":cleanup_lib"],
 )
 
 host_py_test(

@@ -62,6 +62,7 @@ if (is_host) {
       "//scripts/fxtest/python:*",
     ]
     deps = [
+      "//scripts/debug/zxdb_cli/shared:cleanup_lib",
       "//scripts/debug/zxdb_cli/shared:protocol_lib",
       "//scripts/lib/fx_cmd",
     ]

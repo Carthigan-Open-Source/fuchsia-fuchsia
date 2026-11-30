@@ -2,11 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import asyncio
+import contextlib
 import json
+import pathlib
+import tempfile
 import unittest
 from io import StringIO
+from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
+import cli.commands.stop as stop_mod
+import daemon_manager.manager as manager_mod
 from cli.cli import main
 from cli.commands.stop import stop_daemon
 from cli.tests.helpers import CLITestCase
@@ -70,6 +77,53 @@ class TestLifecycleCommands(CLITestCase):
         mock_manager_cls.assert_called_once_with(socket_path=UDS_PATH)
         mock_manager.stop.assert_awaited_once()
         self.assertIn("Error stopping daemon: stop failed", stderr.getvalue())
+
+    async def test_stop_daemon_timeout_returns_error(self) -> None:
+        release_clients = asyncio.Event()
+        self.addCleanup(release_clients.set)
+
+        async def hold_open(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.readline()
+                await release_clients.wait()
+            finally:
+                writer.close()
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp_dir:
+            sock_path = pathlib.Path(temp_dir) / "daemon.sock"
+            server = await asyncio.start_unix_server(hold_open, path=sock_path)
+            orig_stop = manager_mod.DaemonManager.stop
+
+            async def stop_with_short_timeout(
+                self_mgr: manager_mod.DaemonManager,
+            ) -> None:
+                await orig_stop(self_mgr, timeout=0.05)
+
+            try:
+                stderr = StringIO()
+                with (
+                    mock.patch.object(stop_mod, "UDS_PATH", sock_path),
+                    mock.patch.object(
+                        manager_mod.DaemonManager,
+                        "stop",
+                        autospec=True,
+                        side_effect=stop_with_short_timeout,
+                    ),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    exit_code = await stop_daemon()
+                self.assertTrue(sock_path.exists())
+            finally:
+                release_clients.set()
+                server.close()
+                await server.wait_closed()
+
+        self.assertEqual(exit_code, 1)
+        payload = json.loads(stderr.getvalue().strip())
+        self.assertFalse(payload["success"])
+        self.assertIn("Error stopping daemon:", payload["message"])
 
     @patch("cli.cli.send_command")
     async def test_attach_command(self, mock_send: Mock) -> None:
@@ -229,12 +283,18 @@ class TestLifecycleCommands(CLITestCase):
         ]
 
         for exc in exceptions_to_test:
+            mock_manager_class.reset_mock()
             mock_manager.start = AsyncMock(side_effect=exc)
             stderr = StringIO()
             with patch("sys.stderr", stderr):
                 exit_code = await main(["start"])
 
             self.assertEqual(exit_code, 1)
+            mock_manager_class.assert_called_once_with(
+                socket_path=UDS_PATH,
+                port=None,
+                connect_to_existing=False,
+            )
             output = json.loads(stderr.getvalue())
             self.assertFalse(output["success"])
             self.assertEqual(output["message"], str(exc))

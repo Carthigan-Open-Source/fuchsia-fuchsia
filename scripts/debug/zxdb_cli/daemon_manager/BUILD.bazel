@@ -27,6 +27,7 @@ py_library(
         "//scripts/fxtest/python:__pkg__",
     ],
     deps = [
+        "//scripts/debug/zxdb_cli/shared:cleanup_lib",
         "//scripts/debug/zxdb_cli/shared:protocol_lib",
         "//scripts/lib/fx_cmd",
     ],
