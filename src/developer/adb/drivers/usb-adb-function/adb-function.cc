@@ -51,6 +51,15 @@ bool IsValidAdbHeader(const HeaderType& header) {
   return header.magic == (header.command ^ 0xffffffff) && header.data_length <= kMaxAdbPayload;
 }
 
+bool IsPeerClosed(const zx::unowned_channel& channel) {
+  if (!channel->is_valid()) {
+    return true;
+  }
+  zx_signals_t observed = 0;
+  return channel->wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed) == ZX_OK &&
+         (observed & ZX_CHANNEL_PEER_CLOSED) != 0;
+}
+
 }  // namespace
 
 void UsbAdbDevice::PurgeOfflineQueues() {
@@ -84,32 +93,84 @@ void UsbAdbDevice::PurgeOfflineQueues() {
   UpdateQueueStats();
 }
 
+void UsbAdbDevice::ResetAdbBinding() {
+  adb_channel_ = zx::unowned_channel{};
+  adb_binding_.reset();
+}
+
+void UsbAdbDevice::OnAdbClientUnbound() {
+  ResetAdbBinding();
+  if (state_ == State::kAwaitingUsbConnection) {
+    PurgeOfflineQueues();
+    return;
+  }
+  if (state_ == State::kOnline && !usb_disconnect_observed_) {
+    reset_usb_on_stop_ = true;
+    RecordEvent("reset_usb_on_stop");
+  }
+  ResetOrStopUsb(State::kStoppingForReconnect);
+}
+
 void UsbAdbDevice::StartAdb(StartAdbRequestView request, StartAdbCompleter::Sync& completer) {
-  if (adb_binding_.has_value()) {
-    zxlogf(WARNING, "ADB already connected");
-    completer.ReplyError(ZX_ERR_ALREADY_BOUND);
+  if (!request->interface.is_valid()) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
     return;
   }
 
-  switch (state_) {
-    case State::kStoppingForUnbind:
-      zxlogf(WARNING, "ADB connected while stopping for unbind");
-      completer.ReplyError(ZX_ERR_BAD_STATE);
+  if (state_ == State::kStoppingForUnbind) {
+    zxlogf(WARNING, "ADB connected while stopping for unbind");
+    completer.ReplyError(ZX_ERR_BAD_STATE);
+    return;
+  }
+
+  if (adb_binding_.has_value()) {
+    if (IsPeerClosed(adb_channel_->borrow())) {
+      zxlogf(INFO, "Retiring peer-closed UsbAdbImpl binding on StartAdb");
+      RecordEvent("adb_client_disconnected: unbind");
+      OnAdbClientUnbound();
+    } else {
+      zxlogf(WARNING, "ADB already connected");
+      completer.ReplyError(ZX_ERR_ALREADY_BOUND);
       return;
-    case State::kStoppingForReconnect:
-      adb_connected_during_stop_ = true;
-      RecordEvent("adb_client_connected_during_stop");
-      break;
-    case State::kOnline:
-      // We're already online, so send the status change immediately.
-      if (auto result =
-              fidl::WireSendEvent(request->interface)->OnStatusChanged(fadb::StatusFlags::kOnline);
-          !result.ok()) {
-        zxlogf(ERROR, "Could not call UsbAdbImpl.OnStatusChanged.");
-      }
-      break;
-    case State::kAwaitingUsbConnection:
-      break;
+    }
+  }
+
+  if (pending_start_adb_.has_value()) {
+    if (IsPeerClosed(pending_start_adb_->interface.channel().borrow())) {
+      pending_start_adb_->completer.ReplyError(ZX_ERR_CANCELED);
+      pending_start_adb_.reset();
+    } else {
+      zxlogf(WARNING, "ADB start already pending during stop");
+      completer.ReplyError(ZX_ERR_ALREADY_BOUND);
+      return;
+    }
+  }
+
+  PendingStartAdb pending{
+      .interface = std::move(request->interface),
+      .completer = completer.ToAsync(),
+  };
+  if (state_ == State::kStoppingForReconnect) {
+    RecordEvent("adb_client_connected_during_stop");
+    pending_start_adb_.emplace(std::move(pending));
+    return;
+  }
+
+  CompleteStartAdb(std::move(pending));
+}
+
+void UsbAdbDevice::CompleteStartAdb(PendingStartAdb pending) {
+  if (IsPeerClosed(pending.interface.channel().borrow())) {
+    pending.completer.ReplyError(ZX_ERR_CANCELED);
+    return;
+  }
+  if (state_ == State::kOnline) {
+    // We're already online, so send the status change immediately.
+    if (auto result =
+            fidl::WireSendEvent(pending.interface)->OnStatusChanged(fadb::StatusFlags::kOnline);
+        !result.ok()) {
+      zxlogf(ERROR, "Could not call UsbAdbImpl.OnStatusChanged.");
+    }
   }
   zxlogf(INFO, "ADB client connected");
   RecordEvent("adb_client_connected");
@@ -117,37 +178,31 @@ void UsbAdbDevice::StartAdb(StartAdbRequestView request, StartAdbCompleter::Sync
   // Note: adb_binding_ is a fidl::ServerBinding (owning handle). Destroying or replacing
   // adb_binding_ synchronously cancels any pending unbind tasks in the FIDL runtime, so connection
   // ID tracking is not required here.
+  adb_channel_ = pending.interface.channel().borrow();
   adb_binding_.emplace(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                       std::move(request->interface), this, [this](fidl::UnbindInfo info) {
+                       std::move(pending.interface), this, [this](fidl::UnbindInfo info) {
                          zxlogf(INFO, "Device closed with reason '%s'",
                                 info.FormatDescription().c_str());
                          RecordEvent("adb_client_disconnected: unbind");
-                         adb_binding_.reset();
-                         adb_connected_during_stop_ = false;
-                         if (state_ == State::kAwaitingUsbConnection) {
-                           PurgeOfflineQueues();
-                           return;
-                         }
-                         if (state_ == State::kOnline && !usb_disconnect_observed_) {
-                           reset_usb_on_stop_ = true;
-                           RecordEvent("reset_usb_on_stop");
-                         }
-                         ResetOrStopUsb(State::kStoppingForReconnect);
+                         OnAdbClientUnbound();
                        });
-  completer.ReplySuccess();
+  pending.completer.ReplySuccess();
 }
 
 void UsbAdbDevice::StopAdb(StopAdbCompleter::Sync& completer) {
   zxlogf(INFO, "ADB client requested disconnect.");
   RecordEvent("adb_client_disconnected: StopAdb");
+  if (pending_start_adb_.has_value()) {
+    pending_start_adb_->completer.ReplyError(ZX_ERR_CANCELED);
+    pending_start_adb_.reset();
+  }
   if (adb_binding_.has_value()) {
     auto result = fidl::WireSendEvent(*adb_binding_)->OnStatusChanged(fadb::StatusFlags(0));
     if (!result.ok()) {
       zxlogf(ERROR, "Could not call UsbAdbImpl.OnStatusChanged.");
     }
-    adb_binding_.reset();
+    ResetAdbBinding();
   }
-  adb_connected_during_stop_ = false;
 
   if (state_ == State::kAwaitingUsbConnection) {
     PurgeOfflineQueues();
@@ -182,7 +237,6 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
     case State::kStoppingForReconnect:
       if (stop_state == State::kStoppingForUnbind) {
         zxlogf(INFO, "Stop for unbind requested while already stopping for reconnect");
-        adb_connected_during_stop_ = false;
         PurgeOfflineQueues();
         // Update state to kStoppingForUnbind so CheckUsbStopComplete will perform unbind
         // teardown once in-flight requests complete, then return immediately to avoid
@@ -477,15 +531,10 @@ void UsbAdbDevice::QueueTx(QueueTxRequest& request, QueueTxCompleter::Sync& comp
 
   switch (state_) {
     case State::kStoppingForUnbind:
-      // Return early during shutdown.
+    case State::kStoppingForReconnect:
+      // Return early during shutdown or reconnect teardown.
       completer.Reply(fit::error(ZX_ERR_BAD_STATE));
       return;
-    case State::kStoppingForReconnect:
-      if (!adb_connected_during_stop_) {
-        completer.Reply(fit::error(ZX_ERR_BAD_STATE));
-        return;
-      }
-      [[fallthrough]];
     case State::kAwaitingUsbConnection:
       tx_pending_reqs_.push_back(
           txn_req_t{.request = std::move(request), .start = 0, .completer = completer.ToAsync()});
@@ -557,15 +606,10 @@ bool UsbAdbDevice::IsStaleTx(const std::vector<uint8_t>& data) {
 void UsbAdbDevice::Receive(ReceiveCompleter::Sync& completer) {
   switch (state_) {
     case State::kStoppingForUnbind:
-      // Return early during shutdown.
+    case State::kStoppingForReconnect:
+      // Return early during shutdown or reconnect teardown.
       completer.Reply(fit::error(ZX_ERR_BAD_STATE));
       return;
-    case State::kStoppingForReconnect:
-      if (!adb_connected_during_stop_) {
-        completer.Reply(fit::error(ZX_ERR_BAD_STATE));
-        return;
-      }
-      [[fallthrough]];
     case State::kAwaitingUsbConnection:
       rx_requests_.emplace(completer.ToAsync());
       UpdateQueueStats();
@@ -854,7 +898,6 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
   }
 
   usb_disconnect_observed_ = false;
-  adb_connected_during_stop_ = false;
   host_data_received_ = false;
   host_session_started_ = false;
   rx_remaining_payload_bytes_ = 0;
@@ -961,29 +1004,22 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   const bool should_deconfigure_usb = (state_ == State::kStoppingForUnbind) || reset_usb_on_stop_;
   reset_usb_on_stop_ = false;
 
-  if (adb_binding_.has_value() &&
-      (state_ == State::kStoppingForUnbind || !adb_connected_during_stop_)) {
+  if (adb_binding_.has_value()) {
     auto result = fidl::WireSendEvent(*adb_binding_)->OnStatusChanged(fadb::StatusFlags(0));
     if (!result.ok()) {
       zxlogf(ERROR, "Could not call UsbAdbImpl.OnStatusChanged.");
     }
     if (should_deconfigure_usb) {
-      adb_binding_.reset();
+      ResetAdbBinding();
     }
   }
-  adb_connected_during_stop_ = false;
 
-  // Reply to held `SetConfigured(false)` and `StopAdb()` completers BEFORE calling `Deconfigure()`
-  // and closing `usb_function_binding_` so `usb-peripheral` observes `ZX_OK` rather than
-  // `ZX_ERR_PEER_CLOSED` even during driver unbind.
+  // Reply to held `SetConfigured(false)` completers BEFORE calling `Deconfigure()` and closing
+  // `usb_function_binding_` so `usb-peripheral` observes `ZX_OK` even during driver unbind.
   // TODO(b/417808660): Replace logs with Inspect once the bug is fixed.
-  zxlogf(INFO, "Calling stop_completers_ and set_configured_completers_");
+  zxlogf(INFO, "Calling set_configured_completers_");
   const zx_status_t set_configured_status = disable_endpoints_status_;
   disable_endpoints_status_ = ZX_OK;
-  while (!stop_completers_.empty()) {
-    stop_completers_.back().Reply(zx::ok());
-    stop_completers_.pop_back();
-  }
   while (!set_configured_completers_.empty()) {
     set_configured_completers_.back().Reply(zx::make_result(set_configured_status));
     set_configured_completers_.pop_back();
@@ -1002,12 +1038,23 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   if (state_ == State::kStoppingForUnbind) {
     bulk_out_ep_.Close();
     bulk_in_ep_.Close();
+    while (!stop_completers_.empty()) {
+      stop_completers_.back().Reply(zx::ok());
+      stop_completers_.pop_back();
+    }
+    if (pending_start_adb_.has_value()) {
+      pending_start_adb_->completer.ReplyError(ZX_ERR_BAD_STATE);
+      pending_start_adb_.reset();
+    }
     zxlogf(INFO, "Shutting down driver.");
     if (shutdown_callback_.has_value()) {
       shutdown_callback_.value()(zx::ok());
       shutdown_callback_.reset();
     }
-  } else if (should_deconfigure_usb) {
+    return;
+  }
+
+  if (should_deconfigure_usb) {
     // Any pending_reconfigure_ from the old usb_function_binding_ is invalidated by
     // Deconfigure() and the subsequent USB bus reset; the host will issue a fresh
     // SetConfigured(true) once re-enumeration completes.
@@ -1025,6 +1072,18 @@ void UsbAdbDevice::CheckUsbStopComplete() {
       zxlogf(INFO, "Applying pending reconfiguration after stop complete");
       (void)EnableEndpoints();
     }
+  }
+
+  // Reply to `StopAdb()` and complete any queued `StartAdb()` only after `Deconfigure()` and
+  // `StartUsb()` have completed so the next session never connects while USB is resetting.
+  while (!stop_completers_.empty()) {
+    stop_completers_.back().Reply(zx::ok());
+    stop_completers_.pop_back();
+  }
+  if (pending_start_adb_.has_value()) {
+    PendingStartAdb pending = std::move(*pending_start_adb_);
+    pending_start_adb_.reset();
+    CompleteStartAdb(std::move(pending));
   }
 }
 

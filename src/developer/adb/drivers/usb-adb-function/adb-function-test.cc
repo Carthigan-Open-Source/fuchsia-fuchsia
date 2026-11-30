@@ -10,6 +10,7 @@
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fidl/cpp/wire/status.h>
+#include <lib/fit/defer.h>
 #include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/result.h>
@@ -38,6 +39,10 @@ class UsbAdbTestHelper {
   static bool has_adb_binding(const UsbAdbDevice& device) {
     return device.adb_binding_.has_value();
   }
+  static bool has_pending_start_adb(const UsbAdbDevice& device) {
+    return device.pending_start_adb_.has_value();
+  }
+  static async_dispatcher_t* dispatcher(UsbAdbDevice& device) { return device.dispatcher(); }
   static bool CancelAllCompleted(const UsbAdbDevice& device) { return device.CancelAllCompleted(); }
   static bool AllRequestsReturned(UsbAdbDevice& device) { return device.AllRequestsReturned(); }
   static bool InternalPoolsFull(UsbAdbDevice& device) {
@@ -621,6 +626,15 @@ class UsbAdbTest : public testing::Test {
       driver_test_.RunInDriverContext(
           [&](UsbAdbDevice& dev) { match = (UsbAdbTestHelper::state(dev) == target_state); });
       return match;
+    });
+  }
+
+  void WaitForPendingStartAdb() {
+    driver_test_.runtime().RunUntil([&] {
+      bool pending = false;
+      driver_test_.RunInDriverContext(
+          [&](UsbAdbDevice& dev) { pending = UsbAdbTestHelper::has_pending_start_adb(dev); });
+      return pending;
     });
   }
 
@@ -2025,11 +2039,21 @@ TEST_F(UsbAdbTest, InspectLifecycleEvents) {
       fidl::Endpoints<fadb::UsbAdbImpl>::Create();
   std::atomic<bool> start_during_stop_done = false;
   async_client->StartAdb(std::move(server_end_during_stop)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start_during_stop_done = true; });
     EXPECT_TRUE(result.ok());
-    start_during_stop_done = true;
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
   });
-  driver_test_.runtime().RunUntil([&]() { return start_during_stop_done.load(); });
+  driver_test_.runtime().RunUntil([&] {
+    inspect::Inspector inspector;
+    driver_test_.RunInDriverContext(
+        [&](UsbAdbDevice& dev) { inspector = UsbAdbTestHelper::GetInspector(dev); });
+    ReadInspect(inspector);
+    return has_function_event("adb_client_connected_during_stop");
+  });
   ASSERT_NO_FATAL_FAILURE(expect_lifecycle_event("adb_client_connected_during_stop"));
+  EXPECT_FALSE(start_during_stop_done.load());
 
   driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
     env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
@@ -2038,7 +2062,8 @@ TEST_F(UsbAdbTest, InspectLifecycleEvents) {
     env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
     env.CancelAllUsbRequests();
   });
-  driver_test_.runtime().RunUntil([&]() { return stop_done.load(); });
+  driver_test_.runtime().RunUntil(
+      [&] { return stop_done.load() && start_during_stop_done.load(); });
   WaitForState(State::kAwaitingUsbConnection);
   async_client = {};
   client_.Bind(*driver_test_.Connect<fadb::Service::Adb>());
@@ -2442,9 +2467,11 @@ TEST_F(UsbAdbTest, StartAdbAfterUsbAlreadyOnlineAndDuringStop) {
                                 fdf::Dispatcher::GetCurrent()->async_dispatcher());
   std::atomic<bool> stop_done = false;
   async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-    stop_done = true;
+    auto done = fit::defer([&] { stop_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
   });
 
   WaitForState(State::kStoppingForReconnect);
@@ -2452,17 +2479,20 @@ TEST_F(UsbAdbTest, StartAdbAfterUsbAlreadyOnlineAndDuringStop) {
   ExpectHandleOneEventSafe(usb_impl1, handler1);
   usb_impl1 = {};
 
-  // Connect new ADB session while State::kStoppingForReconnect is still draining!
+  // Connect new ADB session while State::kStoppingForReconnect is still draining.
   auto [client_end2, server_end2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
   std::atomic<bool> start2_done = false;
   async_client->StartAdb(std::move(server_end2)).ThenExactlyOnce([&](auto& result) {
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-    start2_done = true;
+    auto done = fit::defer([&] { start2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
   });
-  driver_test_.runtime().RunUntil([&]() { return start2_done.load(); });
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
 
-  // Queue an offline Receive() on the new session while still stopping.
+  // Pipelined Receive() on the new session channel before StartAdb completes.
   fidl::WireClient<fadb::UsbAdbImpl> usb_impl2(std::move(client_end2),
                                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
   std::atomic<bool> rx2_done = false;
@@ -2474,7 +2504,8 @@ TEST_F(UsbAdbTest, StartAdbAfterUsbAlreadyOnlineAndDuringStop) {
   });
   driver_test_.runtime().RunUntilIdle();
 
-  // Release CancelAll so the stop completes and restarts USB (Deconfigure -> Configure).
+  // Release CancelAll so the stop completes, restarts USB (Deconfigure -> Configure), and finishes
+  // the queued StartAdb() request.
   iface_client_ = {};
   driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
     env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
@@ -2484,7 +2515,7 @@ TEST_F(UsbAdbTest, StartAdbAfterUsbAlreadyOnlineAndDuringStop) {
     env.CancelAllUsbRequests();
   });
 
-  driver_test_.runtime().RunUntil([&]() { return stop_done.load(); });
+  driver_test_.runtime().RunUntil([&] { return stop_done.load() && start2_done.load(); });
   WaitForState(State::kAwaitingUsbConnection);
 
   // Re-enable USB and verify the new ADB session comes online and services its queued Receive().
@@ -2958,5 +2989,514 @@ TEST_F(UsbAdbScatterGatherTest, BulkInUses16KiBVmoWhenScatterGatherSupported) {
   async_usb_impl = {};
   SafeStopDriver();
 }
+
+namespace {
+
+TEST_F(UsbAdbTest, StopAdbCancelsPendingStartAdbDuringStop) {
+  auto usb_impl1 = NormalStartAdb();
+  EventHandler handler1;
+  handler1.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
+  });
+
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  std::atomic<bool> stop1_done = false;
+  async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { stop1_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+  });
+  WaitForState(State::kStoppingForReconnect);
+  handler1.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+  usb_impl1 = {};
+
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start2_status = ZX_OK;
+  std::atomic<bool> start2_done = false;
+  async_client->StartAdb(std::move(adb_server2)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_error());
+      if (result->is_error()) {
+        start2_status = result->error_value();
+      }
+    }
+  });
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
+
+  std::atomic<bool> stop2_done = false;
+  async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { stop2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+  });
+
+  driver_test_.runtime().RunUntil([&] { return start2_done.load(); });
+  EXPECT_EQ(start2_status.load(), ZX_ERR_CANCELED);
+  EXPECT_FALSE(stop1_done.load());
+  EXPECT_FALSE(stop2_done.load());
+
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
+    env.CancelAllUsbRequests();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop1_done.load() && stop2_done.load(); });
+  WaitForState(State::kAwaitingUsbConnection);
+
+  adb_client2.reset();
+  async_client = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, StartAdbRetiresPeerClosedBindingImmediately) {
+  auto [adb_client1, adb_server1] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  auto start1 = client_->StartAdb(std::move(adb_server1));
+  ASSERT_TRUE(start1.ok());
+  ASSERT_TRUE(start1->is_ok());
+
+  // Close the client channel without calling StopAdb() and immediately call StartAdb() with a new
+  // channel before any async unbind callback runs.
+  adb_client1.reset();
+
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  auto start2 = client_->StartAdb(std::move(adb_server2));
+  ASSERT_TRUE(start2.ok());
+  EXPECT_TRUE(start2->is_ok()) << (start2->is_error() ? zx_status_get_string(start2->error_value())
+                                                      : "");
+
+  adb_client2.reset();
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, DriverStopFailsPendingStartAdbWithBadState) {
+  auto usb_impl1 = NormalStartAdb();
+  EventHandler handler1;
+  handler1.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
+  });
+
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  std::atomic<bool> stop_done = false;
+  async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { stop_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+  });
+  WaitForState(State::kStoppingForReconnect);
+  handler1.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+  usb_impl1 = {};
+
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start2_status = ZX_OK;
+  std::atomic<bool> start2_done = false;
+  async_client->StartAdb(std::move(adb_server2)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_error());
+      if (result->is_error()) {
+        start2_status = result->error_value();
+      }
+    }
+  });
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
+
+  // Once StopDriver() transitions the driver to kStoppingForUnbind, release the held CancelAll
+  // calls so CheckUsbStopComplete() drains pending_start_adb_ with ZX_ERR_BAD_STATE.
+  iface_client_ = {};
+  fit::closure release_on_unbind;
+  release_on_unbind = [&] {
+    bool unbinding = false;
+    driver_test_.RunInDriverContext([&](UsbAdbDevice& dev) {
+      unbinding = (UsbAdbTestHelper::state(dev) == State::kStoppingForUnbind);
+    });
+    if (!unbinding) {
+      async::PostTask(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                      [&] { release_on_unbind(); });
+      return;
+    }
+    driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+      env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
+      env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
+      env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
+      env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
+      env.CancelAllUsbRequests();
+    });
+  };
+  async::PostTask(fdf::Dispatcher::GetCurrent()->async_dispatcher(), [&] { release_on_unbind(); });
+
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+  driver_stopped_ = true;
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load() && start2_done.load(); });
+  EXPECT_EQ(start2_status.load(), ZX_ERR_BAD_STATE);
+
+  adb_client2.reset();
+  async_client = {};
+}
+
+TEST_F(UsbAdbTest, PendingStartAdbPeerCloseRejectedOnStopComplete) {
+  auto usb_impl1 = NormalStartAdb();
+  EventHandler handler1;
+  handler1.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
+  });
+
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  std::atomic<bool> stop_done = false;
+  async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { stop_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+  });
+  WaitForState(State::kStoppingForReconnect);
+  handler1.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+  usb_impl1 = {};
+
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start2_status = ZX_OK;
+  std::atomic<bool> start2_done = false;
+  async_client->StartAdb(std::move(adb_server2)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_error());
+      if (result->is_error()) {
+        start2_status = result->error_value();
+      }
+    }
+  });
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
+
+  // Close the queued StartAdb client channel before reconnect teardown finishes.
+  adb_client2.reset();
+
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
+    env.CancelAllUsbRequests();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load() && start2_done.load(); });
+  EXPECT_EQ(start2_status.load(), ZX_ERR_CANCELED);
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInDriverContext([](UsbAdbDevice& dev) {
+    EXPECT_FALSE(UsbAdbTestHelper::has_adb_binding(dev));
+    EXPECT_FALSE(UsbAdbTestHelper::has_pending_start_adb(dev));
+  });
+
+  async_client = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, StartAdbRetiresPeerClosedPendingStartDuringStop) {
+  auto usb_impl1 = NormalStartAdb();
+  EventHandler handler1;
+  handler1.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
+  });
+
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  std::atomic<bool> stop_done = false;
+  async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { stop_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+  });
+  WaitForState(State::kStoppingForReconnect);
+  handler1.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+  usb_impl1 = {};
+
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start2_status = ZX_OK;
+  std::atomic<bool> start2_done = false;
+  async_client->StartAdb(std::move(adb_server2)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_error());
+      if (result->is_error()) {
+        start2_status = result->error_value();
+      }
+    }
+  });
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
+
+  // Close the queued StartAdb client channel and issue a successor StartAdb() while still stopping.
+  adb_client2.reset();
+
+  auto [adb_client3, adb_server3] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start3_status = ZX_ERR_INTERNAL;
+  std::atomic<bool> start3_done = false;
+  async_client->StartAdb(std::move(adb_server3)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start3_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      start3_status = result->is_error() ? result->error_value() : ZX_OK;
+    }
+  });
+
+  driver_test_.runtime().RunUntil([&] { return start2_done.load(); });
+  EXPECT_EQ(start2_status.load(), ZX_ERR_CANCELED);
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start3_done.load());
+
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
+    env.CancelAllUsbRequests();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load() && start3_done.load(); });
+  EXPECT_EQ(start3_status.load(), ZX_OK);
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInDriverContext([](UsbAdbDevice& dev) {
+    EXPECT_TRUE(UsbAdbTestHelper::has_adb_binding(dev));
+    EXPECT_FALSE(UsbAdbTestHelper::has_pending_start_adb(dev));
+  });
+
+  adb_client3.reset();
+  async_client = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, ConcurrentStartAdbDuringStopReturnsAlreadyBound) {
+  auto usb_impl1 = NormalStartAdb();
+  EventHandler handler1;
+  handler1.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
+  });
+
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  std::atomic<bool> stop_done = false;
+  async_client->StopAdb().ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { stop_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+  });
+  WaitForState(State::kStoppingForReconnect);
+  handler1.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+  usb_impl1 = {};
+
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start2_status = ZX_ERR_INTERNAL;
+  std::atomic<bool> start2_done = false;
+  async_client->StartAdb(std::move(adb_server2)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start2_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      start2_status = result->is_error() ? result->error_value() : ZX_OK;
+    }
+  });
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
+
+  // A second live StartAdb() while pending_start_adb_ is active fails with ZX_ERR_ALREADY_BOUND.
+  auto [adb_client3, adb_server3] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start3_status = ZX_OK;
+  std::atomic<bool> start3_done = false;
+  async_client->StartAdb(std::move(adb_server3)).ThenExactlyOnce([&](auto& result) {
+    auto done = fit::defer([&] { start3_done = true; });
+    EXPECT_TRUE(result.ok());
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_error());
+      if (result->is_error()) {
+        start3_status = result->error_value();
+      }
+    }
+  });
+  driver_test_.runtime().RunUntil([&] { return start3_done.load(); });
+  EXPECT_EQ(start3_status.load(), ZX_ERR_ALREADY_BOUND);
+  EXPECT_FALSE(start2_done.load());
+
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
+    env.CancelAllUsbRequests();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load() && start2_done.load(); });
+  EXPECT_EQ(start2_status.load(), ZX_OK);
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInDriverContext(
+      [](UsbAdbDevice& dev) { EXPECT_TRUE(UsbAdbTestHelper::has_adb_binding(dev)); });
+
+  adb_client2.reset();
+  adb_client3.reset();
+  async_client = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, StartAdbRetiresPeerClosedBindingWhileOnline) {
+  auto usb_impl1 = NormalStartAdb();
+  EventHandler handler1;
+  handler1.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl1, handler1);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
+  });
+
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  // Pause the driver dispatcher so StartAdb() is queued ahead of adb_binding_'s async unbind
+  // callback while usb_impl1 is already peer-closed and State::kOnline is still active.
+  auto [adb_client2, adb_server2] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  std::atomic<zx_status_t> start2_status = ZX_ERR_INTERNAL;
+  std::atomic<bool> start2_done = false;
+  {
+    libsync::Completion gate_entered;
+    libsync::Completion gate_release;
+    libsync::Completion gate_exited;
+    driver_test_.RunInDriverContext([&](UsbAdbDevice& dev) {
+      ASSERT_EQ(async::PostTask(UsbAdbTestHelper::dispatcher(dev),
+                                [&] {
+                                  gate_entered.Signal();
+                                  gate_release.Wait();
+                                  gate_exited.Signal();
+                                }),
+                ZX_OK);
+    });
+    auto unblock = fit::defer([&] {
+      gate_release.Signal();
+      gate_exited.Wait();
+    });
+    gate_entered.Wait();
+
+    async_client->StartAdb(std::move(adb_server2)).ThenExactlyOnce([&](auto& result) {
+      auto done = fit::defer([&] { start2_done = true; });
+      EXPECT_TRUE(result.ok());
+      if (result.ok()) {
+        start2_status = result->is_error() ? result->error_value() : ZX_OK;
+      }
+    });
+    usb_impl1 = {};
+  }
+
+  WaitForState(State::kStoppingForReconnect);
+  WaitForPendingStartAdb();
+  EXPECT_FALSE(start2_done.load());
+  EXPECT_TRUE(HasFunctionEvent("reset_usb_on_stop"));
+  EXPECT_TRUE(HasFunctionEvent("adb_client_connected_during_stop"));
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
+
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
+    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
+    env.CancelAllUsbRequests();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return start2_done.load(); });
+  EXPECT_EQ(start2_status.load(), ZX_OK);
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  driver_test_.RunInDriverContext([](UsbAdbDevice& dev) {
+    EXPECT_TRUE(UsbAdbTestHelper::has_adb_binding(dev));
+    EXPECT_FALSE(UsbAdbTestHelper::has_pending_start_adb(dev));
+  });
+
+  adb_client2.reset();
+  async_client = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, StartAdbWithPeerClosedChannelWhileOnlineReturnsCanceled) {
+  WaitConfigured();
+  EnableUsb();
+  WaitForState(State::kOnline);
+
+  auto [adb_client, adb_server] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  adb_client.reset();
+
+  auto start = client_->StartAdb(std::move(adb_server));
+  ASSERT_TRUE(start.ok());
+  ASSERT_TRUE(start->is_error());
+  EXPECT_EQ(start->error_value(), ZX_ERR_CANCELED);
+
+  driver_test_.RunInDriverContext([](UsbAdbDevice& dev) {
+    EXPECT_EQ(UsbAdbTestHelper::state(dev), State::kOnline);
+    EXPECT_FALSE(UsbAdbTestHelper::has_adb_binding(dev));
+  });
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
+
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+}  // namespace
 
 }  // namespace usb_adb_function

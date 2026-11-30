@@ -91,20 +91,21 @@ enum class State : uint8_t {
 
   // In kStoppingForUnbind, we wait for all outstanding USB requests to be completed.
   // Once they have been, we close any UsbAdbImpl connection, reply to any pending
-  // StopAdb()/SetConfigured(false) completers, deconfigure the USB function, and
-  // complete the driver Stop callback.
+  // StopAdb()/SetConfigured(false) completers, fail any queued StartAdb() call,
+  // deconfigure the USB function, and complete the driver Stop callback.
   kStoppingForUnbind,
 
   // In kStoppingForReconnect, we wait for all outstanding USB requests to be completed.
   // Once they have been:
   // - If the stop was initiated by ADB while online (reset_usb_on_stop_ is true),
   //   we call function_.Deconfigure() and StartUsb() (function_.Configure()) to
-  //   bounce the USB connection for adbd re-enumeration, then move to
-  //   kAwaitingUsbConnection.
+  //   bounce the USB connection for adbd re-enumeration, move to
+  //   kAwaitingUsbConnection, and then reply to StopAdb() and complete any
+  //   queued StartAdb() call.
   // - If the stop was initiated by SetConfigured(false) (host reset or physical unplug),
   //   we keep usb_function_binding_ and adb_binding_ bound, notify adb_binding_
-  //   that the device is offline, reply to set_configured_completers_, and move
-  //   back to kAwaitingUsbConnection.
+  //   that the device is offline, reply to set_configured_completers_, move back
+  //   to kAwaitingUsbConnection, and complete any queued StartAdb() call.
   kStoppingForReconnect,
 };
 
@@ -149,9 +150,17 @@ class UsbAdbDevice : public fdf::DriverBase2,
   usb_inspect::ThroughputTracker& GetThroughputTrackerForTesting() { return *throughput_tracker_; }
 
  private:
+  struct PendingStartAdb {
+    fidl::ServerEnd<fadb::UsbAdbImpl> interface;
+    StartAdbCompleter::Async completer;
+  };
+
   State state_ = State::kAwaitingUsbConnection;
 
   // State transition helpers.
+  void CompleteStartAdb(PendingStartAdb pending);
+  void ResetAdbBinding();
+  void OnAdbClientUnbound();
   void SetState(State new_state);
   zx::result<> StartUsb();
   zx::result<> EnableEndpoints();
@@ -240,9 +249,12 @@ class UsbAdbDevice : public fdf::DriverBase2,
 
   // UsbAdbImpl service binding. ServerEnds passed into StartAdb() end up here.
   std::optional<fidl::ServerBinding<fadb::UsbAdbImpl>> adb_binding_;
+  zx::unowned_channel adb_channel_;
+  // StartAdb() call queued while kStoppingForReconnect drains in-flight USB state.
+  std::optional<PendingStartAdb> pending_start_adb_;
 
   // Callbacks to call when the USB stack has been brought down and it's safe to
-  // call AdbStart().
+  // call StartAdb().
   std::vector<StopAdbCompleter::Async> stop_completers_;
   // Completers for SetConfigured(false) held until CancelAll and in-flight requests finish.
   std::vector<SetConfiguredCompleter::Async> set_configured_completers_;
@@ -313,7 +325,6 @@ class UsbAdbDevice : public fdf::DriverBase2,
   bool pending_reconfigure_ = false;
   bool reset_usb_on_stop_ = false;
   bool usb_disconnect_observed_ = false;
-  bool adb_connected_during_stop_ = false;
 
   // Whether the host has sent anything since the endpoints were last enabled.
   bool host_data_received_ = false;
