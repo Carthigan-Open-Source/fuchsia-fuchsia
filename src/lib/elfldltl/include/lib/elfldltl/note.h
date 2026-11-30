@@ -407,14 +407,8 @@ class PhdrMemoryNoteObserver
     return this->DoCallbacks(*bytes);
   }
 
-  template <class Diag>
-  bool Finish(Diag& diag) {
-    return true;
-  }
-
  private:
   Memory* memory_;
-  std::tuple<std::optional<Callback>...> callback_;
 };
 
 // Deduction guide, as for PhdrFileNoteObserver but with no allocator argument.
