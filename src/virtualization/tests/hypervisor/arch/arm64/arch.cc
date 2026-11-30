@@ -21,7 +21,8 @@
 
 namespace {
 
-using PagingTraits = arch::ArmPagingTraits<arch::ArmPagingConfiguration::k4k39Bit, arch::ArmVirtualAddressRange::kLower>;
+using PagingTraits = arch::ArmPagingTraits<arch::ArmPagingConfiguration::k4k39Bit,
+                                           arch::ArmVirtualAddressRange::kLower>;
 using Paging = arch::Paging<PagingTraits>;
 
 }  // namespace
@@ -37,7 +38,7 @@ void SetUpGuestPageTable(cpp20::span<uint8_t> guest_memory) {
   const auto state = arch::ArmSystemPagingState{
       .mair = mair,
       .shareability = arch::ArmShareabilityAttribute::kInner,
-      .el1 = true,
+      .regime = arch::ArmTranslationRegime::kDualEl,
   };
 
   constexpr Paging::MapSettings kMapSettings{
