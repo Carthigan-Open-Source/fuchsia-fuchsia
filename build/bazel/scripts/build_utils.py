@@ -1179,7 +1179,12 @@ class BazelLauncher(object):
         return ret
 
     def run_query(
-        self, query_type: str, query_args: list[str], ignore_errors: bool
+        self,
+        query_type: str,
+        query_args: list[str],
+        ignore_errors: bool,
+        timeout: float | None = None,
+        startup_args: Sequence[FilePath] = (),
     ) -> CommandResult:
         """Run a Bazel query, potentially ignoring errors.
 
@@ -1188,18 +1193,19 @@ class BazelLauncher(object):
             query_args: Other query arguments.
             ignore_errors: Set to True to allow queries that ignore errors.
                This adds "--keep_going" to the launched command.
+            timeout: Optional timeout in seconds passed to subprocess.run().
+            startup_args: Optional Bazel startup/client arguments (such as
+                "--bazelrc=...") placed before query_type.
         Returns:
             A CommandResult value.
         """
-        query_cmd: list[FilePath] = []
-        query_cmd.append(query_type)
-        query_cmd.extend(query_args)
+        query_cmd: list[FilePath] = [*startup_args, query_type, *query_args]
         stderr = subprocess.PIPE
         if ignore_errors:
             query_cmd += ["--keep_going"]
             stderr = subprocess.DEVNULL
 
-        return self.run_bazel_command(query_cmd, stderr=stderr)
+        return self.run_bazel_command(query_cmd, stderr=stderr, timeout=timeout)
 
 
 class MockBazelLauncher(BazelLauncher):

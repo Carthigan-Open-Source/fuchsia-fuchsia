@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.bazel.scripts import build_utils
@@ -1089,6 +1090,35 @@ class BazelCommandPrintTest(BazelCommandWithBazelWrapperTest):
         )
         self.assertEqual(stderr, "")
         self.assertNotEqual(stdout, "")
+
+
+class BazelLauncherRunQueryTest(unittest.TestCase):
+    def test_startup_args_and_timeout(self) -> None:
+        runner = MockCommandRunner()
+        runner.push_result(0, "", "")
+        launcher = BazelLauncher("bazel", runner=runner)
+        with mock.patch.object(
+            runner, "run_command", wraps=runner.run_command
+        ) as mock_run:
+            launcher.run_query(
+                "query",
+                ["//foo"],
+                ignore_errors=True,
+                timeout=42,
+                startup_args=["--bazelrc=/tmp/x.bazelrc"],
+            )
+        args, kwargs = mock_run.call_args
+        self.assertSequenceEqual(
+            [str(a) for a in args[0]],
+            [
+                "bazel",
+                "--bazelrc=/tmp/x.bazelrc",
+                "query",
+                "//foo",
+                "--keep_going",
+            ],
+        )
+        self.assertEqual(kwargs["timeout"], 42)
 
 
 if __name__ == "__main__":

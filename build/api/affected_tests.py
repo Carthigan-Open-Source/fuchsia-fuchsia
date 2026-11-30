@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import typing as T
@@ -29,16 +30,16 @@ _JIRI_MANIFEST_PREFIXES = (
     "vendor/google/manifests/",
 )
 
-# Linux caps any single command-line argument at 128 KiB (MAX_ARG_STRLEN,
-# hard-coded as PAGE_SIZE * 32) and the whole argv plus environment at
-# ARG_MAX (2 MiB under the default 8 MiB stack rlimit).
-#
-# Both budgets stay well under their cap: ARG_MAX scales with the stack rlimit
-# and is shared with the environment, these counts are characters rather than
-# bytes, and overshooting means an E2BIG crash with no affected-test signal
-# while undershooting only costs extra subprocesses.
-_MAX_SINGLE_ARG_CHARS = 64 * 1024
+# Linux caps the whole argv plus environment at ARG_MAX (2 MiB under the
+# default 8 MiB stack rlimit). Stay well under that cap since ARG_MAX scales
+# with the stack rlimit and is shared with the environment, and these counts
+# are characters rather than bytes.
 _MAX_AGGREGATE_ARGS_CHARS = 512 * 1024
+
+# Normal Bazel affected-test queries finish in a few seconds (even broad .bzl
+# changes take ~15s). Cap each invocation so a Bazel server deadlock fails fast
+# instead of stalling the build until the top-level timeout.
+_BAZEL_QUERY_TIMEOUT_SECS = 300
 
 
 def _chunk_by_char_limit(
@@ -443,11 +444,26 @@ def find_bazel_tests_affected_by_changed_files(
     if not changed_input_labels and not changed_bzl_files:
         return []
 
-    def run_query(query_args: list[str], query_expr: str) -> list[str]:
+    def run_query(
+        query_args: list[str],
+        query_expr: str,
+        startup_args: T.Sequence[str] = (),
+    ) -> list[str]:
         query_args = ["--config=quiet", "--consistent_labels"] + query_args
         if _DEBUG:
-            debug_log(f"BAZEL QUERY: {query_args}\n")
-        ret = bazel_launcher.run_query("query", query_args, ignore_errors=True)
+            debug_log(f"BAZEL QUERY: {[*startup_args, *query_args]}\n")
+        try:
+            ret = bazel_launcher.run_query(
+                "query",
+                query_args,
+                ignore_errors=True,
+                timeout=_BAZEL_QUERY_TIMEOUT_SECS,
+                startup_args=startup_args,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(
+                f"bazel query timed out after {_BAZEL_QUERY_TIMEOUT_SECS}s"
+            ) from e
         # With --keep_going (set by ignore_errors=True), Bazel returns 0 when all
         # targets in the query exist or 3 (PARTIAL_ANALYSIS_FAILURE) when some
         # changed files are not Bazel targets. The latter happens on nearly every
@@ -485,37 +501,43 @@ def find_bazel_tests_affected_by_changed_files(
 
     query_expr = f"allrdeps({' + '.join(query_terms)})"
 
-    affected_test_labels: set[str] = set()
-    universe_chunks = _chunk_by_char_limit(
-        sorted(all_test_labels),
-        separator=",",
-        max_chars=_MAX_SINGLE_ARG_CHARS,
-    )
-
-    with tempfile.NamedTemporaryFile(
-        mode="wt", suffix=".bazel_query"
-    ) as query_file:
+    # Pass --universe_scope via a temporary --bazelrc file rather than argv:
+    # the full label list can exceed Linux's 128 KiB MAX_ARG_STRLEN, and the
+    # flag is last-wins so it can't be split across repeated flags. Bazel
+    # parses --bazelrc on the client, so this doesn't restart the server.
+    # --infer_universe_scope would avoid the file but also loads packages of
+    # changed files that no test depends on, which may not be loadable.
+    universe_scope = ",".join(sorted(all_test_labels))
+    with (
+        tempfile.NamedTemporaryFile(
+            mode="wt", suffix=".bazel_query"
+        ) as query_file,
+        tempfile.NamedTemporaryFile(mode="wt", suffix=".bazelrc") as rc_file,
+    ):
         query_file.write(query_expr)
         query_file.flush()
-        for universe_chunk in universe_chunks:
-            reverse_deps = set(
-                run_query(
-                    [
-                        # allrdeps() and rbuildfiles() only exist in Bazel's
-                        # SkyQuery environment, which is entered by passing
-                        # --universe_scope together with --order_output=no.
-                        # Without both, the query fails to parse. Unlike
-                        # rdeps(), allrdeps() takes no universe argument of its
-                        # own; --universe_scope is where it gets its scope, and
-                        # results are limited to that preloaded closure.
-                        f"--universe_scope={','.join(universe_chunk)}",
-                        "--order_output=no",
-                        f"--query_file={query_file.name}",
-                    ],
-                    query_expr,
-                )
+        rc_file.write(
+            f"query --universe_scope={_quote_bazel_query_word(universe_scope)}\n"
+        )
+        rc_file.flush()
+        reverse_deps = set(
+            run_query(
+                [
+                    # allrdeps() and rbuildfiles() only exist in Bazel's
+                    # SkyQuery environment, which is entered by passing
+                    # --universe_scope together with --order_output=no.
+                    # Without both, the query fails to parse. Unlike rdeps(),
+                    # allrdeps() takes no universe argument of its own;
+                    # --universe_scope is where it gets its scope, and results
+                    # are limited to that preloaded closure.
+                    "--order_output=no",
+                    f"--query_file={query_file.name}",
+                ],
+                query_expr,
+                startup_args=[f"--bazelrc={rc_file.name}"],
             )
-            affected_test_labels.update(reverse_deps & all_test_labels)
+        )
+    affected_test_labels = reverse_deps & all_test_labels
 
     if _DEBUG:
         debug_log(

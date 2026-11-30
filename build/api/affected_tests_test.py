@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import subprocess
 import tempfile
 import typing as T
 import unittest
@@ -35,9 +36,15 @@ class QueryRecordingMockBazelLauncher(MockBazelLauncher):
         self.returncode = returncode
         self.queries: list[list[str]] = []
         self.query_expressions: list[str] = []
+        self.universe_scopes: list[str | None] = []
 
     def run_query(
-        self, query_type: str, query_args: list[str], ignore_errors: bool
+        self,
+        query_type: str,
+        query_args: list[str],
+        ignore_errors: bool,
+        timeout: float | None = None,
+        startup_args: T.Sequence[T.Any] = (),
     ) -> CommandResult:
         self.queries.append(query_args)
         query_str = query_args[-1]
@@ -47,13 +54,26 @@ class QueryRecordingMockBazelLauncher(MockBazelLauncher):
                 break
         self.query_expressions.append(query_str)
 
-        universe_targets: set[str] | None = None
+        universe_scope_raw: str | None = None
+        for arg in startup_args:
+            arg_str = str(arg)
+            if arg_str.startswith("--bazelrc="):
+                rc_text = Path(arg_str.removeprefix("--bazelrc=")).read_text()
+                rc_match = re.search(
+                    r'^query --universe_scope="([^"]*)"$', rc_text, re.M
+                )
+                if rc_match:
+                    universe_scope_raw = rc_match.group(1)
         for arg in query_args:
             if arg.startswith("--universe_scope="):
-                universe_targets = set(
-                    arg.removeprefix("--universe_scope=").split(",")
-                )
-                break
+                # Bazel's --universe_scope is last-wins (not repeatable).
+                universe_scope_raw = arg.removeprefix("--universe_scope=")
+        self.universe_scopes.append(universe_scope_raw)
+        universe_targets = (
+            set(universe_scope_raw.split(","))
+            if universe_scope_raw is not None
+            else None
+        )
 
         affected: set[str] = set()
         rbuildfiles_match = re.search(r"rbuildfiles\((.*?)\)", query_str)
@@ -564,9 +584,9 @@ class FindTestsAffectedByChangedFilesTest(unittest.TestCase):
             },
         )
         self.assertEqual(len(bazel_launcher.queries), 1)
-        self.assertIn(
-            "--universe_scope=@@//src/bazel:target3",
-            bazel_launcher.queries[0],
+        self.assertEqual(
+            bazel_launcher.universe_scopes[0],
+            "@@//src/bazel:target3",
         )
         self.assertEqual(
             bazel_launcher.query_expressions[0],
@@ -743,9 +763,9 @@ class FindTestsAffectedByChangedFilesTest(unittest.TestCase):
         )
 
         self.assertEqual(len(mock_bazel_launcher.queries), 1)
-        self.assertIn(
-            "--universe_scope=@@//src/bazel:test1,@@//src/bazel:test2,@@//src/bazel:test3,@@//src/bazel:test4",
-            mock_bazel_launcher.queries[0],
+        self.assertEqual(
+            mock_bazel_launcher.universe_scopes[0],
+            "@@//src/bazel:test1,@@//src/bazel:test2,@@//src/bazel:test3,@@//src/bazel:test4",
         )
         self.assertEqual(
             mock_bazel_launcher.query_expressions[0],
@@ -793,7 +813,59 @@ class FindTestsAffectedByChangedFilesTest(unittest.TestCase):
                 mock_bazel_launcher,
             )
 
-    def test_large_inputs_query_file_and_chunking(self) -> None:
+    def test_large_inputs_query_file_and_bazelrc(self) -> None:
+        # 2,000 test labels (~50 KiB) and 2,000 changed files (> 50 KiB) must
+        # be passed via --bazelrc and --query_file in a single bazel query
+        # invocation with short CLI arguments.
+        tests_json = [
+            {
+                "test": {
+                    "label": f"@@//src/bazel:test_{i}",
+                    "os": "linux",
+                },
+            }
+            for i in range(2000)
+        ]
+        with self.tests_json_path.open("wt") as f:
+            json.dump(tests_json, f)
+
+        mock_bazel_launcher = QueryRecordingMockBazelLauncher(
+            target_to_bzl_map={
+                "@@//src/bazel:test_1999": ["src/bazel/foo.bzl"],
+            },
+            target_to_sources_map={
+                "@@//src/bazel:test_0": ["@@//src/bazel:file_1999.cc"],
+            },
+        )
+
+        changed_files = [f"src/bazel/file_{i}.cc" for i in range(2000)] + [
+            "src/bazel/foo.bzl"
+        ]
+        targets = affected_tests.find_tests_affected_by_changed_files(
+            changed_files,
+            self.root,
+            MockNinjaRunner(self.build_dir, ""),
+            mock_bazel_launcher,
+        ).affected_tests
+
+        self.assertEqual(len(mock_bazel_launcher.queries), 1)
+        self.assertTrue(
+            all(len(arg) < 200 for arg in mock_bazel_launcher.queries[0]),
+            f"Expected short CLI arguments using --query_file and --bazelrc, got {[len(a) for a in mock_bazel_launcher.queries[0]]}",
+        )
+        self.assertSetEqual(
+            targets,
+            {
+                affected_tests.AffectedTestTarget(
+                    "@@//src/bazel:test_0", "linux"
+                ),
+                affected_tests.AffectedTestTarget(
+                    "@@//src/bazel:test_1999", "linux"
+                ),
+            },
+        )
+
+    def test_bazel_query_timeout_fails_without_retry(self) -> None:
         tests_json = [
             {
                 "test": {
@@ -801,61 +873,37 @@ class FindTestsAffectedByChangedFilesTest(unittest.TestCase):
                     "os": "linux",
                 },
             },
-            {
-                "test": {
-                    "label": "@@//src/bazel:test2",
-                    "os": "linux",
-                },
-            },
         ]
         with self.tests_json_path.open("wt") as f:
             json.dump(tests_json, f)
 
-        mock_bazel_launcher = QueryRecordingMockBazelLauncher(
-            target_to_bzl_map={
-                "@@//src/bazel:test2": ["src/bazel/foo.bzl"],
-            },
-            target_to_sources_map={
-                "@@//src/bazel:test1": ["@@//src/bazel:file_1999.cc"],
-            },
-        )
+        class TimeoutMockBazelLauncher(MockBazelLauncher):
+            def __init__(self) -> None:
+                super().__init__()
+                self.timeouts: list[float | None] = []
 
-        # 2,000 changed files (> 50 KB of labels) must be written to --query_file
-        # rather than passed as a raw command-line argument, and chunking
-        # --universe_scope when _MAX_UNIVERSE_SCOPE_CHARS is small must union
-        # results across all universe chunks.
-        changed_files = [f"src/bazel/file_{i}.cc" for i in range(2000)] + [
-            "src/bazel/foo.bzl"
-        ]
-        orig_limit = affected_tests._MAX_SINGLE_ARG_CHARS
-        try:
-            affected_tests._MAX_SINGLE_ARG_CHARS = 25
-            targets = affected_tests.find_tests_affected_by_changed_files(
-                changed_files,
+            def run_query(
+                self,
+                query_type: str,
+                query_args: list[str],
+                ignore_errors: bool,
+                timeout: float | None = None,
+                startup_args: T.Sequence[T.Any] = (),
+            ) -> CommandResult:
+                self.timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(
+                    cmd=["bazel", query_type], timeout=timeout or 0
+                )
+
+        launcher = TimeoutMockBazelLauncher()
+        with self.assertRaisesRegex(RuntimeError, "timed out after 300s"):
+            affected_tests.find_tests_affected_by_changed_files(
+                ["src/bazel/foo.bzl"],
                 self.root,
                 MockNinjaRunner(self.build_dir, ""),
-                mock_bazel_launcher,
-            ).affected_tests
-        finally:
-            affected_tests._MAX_SINGLE_ARG_CHARS = orig_limit
-
-        self.assertEqual(len(mock_bazel_launcher.queries), 2)
-        for query_args in mock_bazel_launcher.queries:
-            self.assertTrue(
-                all(len(arg) < 200 for arg in query_args),
-                f"Expected short CLI arguments using --query_file, got {[len(a) for a in query_args]}",
+                launcher,
             )
-        self.assertSetEqual(
-            targets,
-            {
-                affected_tests.AffectedTestTarget(
-                    "@@//src/bazel:test1", "linux"
-                ),
-                affected_tests.AffectedTestTarget(
-                    "@@//src/bazel:test2", "linux"
-                ),
-            },
-        )
+        self.assertSequenceEqual(launcher.timeouts, [300])
 
     def test_gn_label_to_build_gn_path(self) -> None:
         self.assertEqual(
