@@ -7,12 +7,13 @@
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::fxblob::BlobDirectory;
+use crate::fuchsia::fxblob::recompressor::Recompressor;
 use crate::fuchsia::node::FxNode;
 use crate::fuchsia::volume::FxVolume;
 use anyhow::{Context as _, Error};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use delivery_blob::compression::{
-    ChunkInfo, ChunkedArchiveOptions, ChunkedDecompressor, CompressionAlgorithm, Compressor,
+    ChunkInfo, ChunkedArchiveOptions, ChunkedDecompressor, CompressionAlgorithm,
     RAW_CHUNK_ALIGNMENT, decode_archive,
 };
 use delivery_blob::{DeliveryBlob, MINIMUM_HEADER_SIZE};
@@ -253,58 +254,74 @@ impl DeliveryBlobWriter {
             return Ok(());
         }
         let aligned_len = block_size.align_up(len as u64).ok_or(FxfsError::OutOfRange)? as usize;
-        let mut transfer_buf = handle.allocate_buffer(aligned_len).await;
-        transfer_buf.as_mut().subslice_mut(..len).copy_from_slice(&self.write_buffer[..len]);
-        transfer_buf.as_mut().subslice_mut(len..).fill(0);
-
-        let new_persisted =
-            self.payload_persisted.checked_add(len as u64).ok_or(FxfsError::OutOfRange)?;
-        let offset = self.payload_persisted;
-        let range = offset..offset + aligned_len as u64;
-
-        if !is_final && self.preallocation.as_ref().is_none_or(Preallocation::is_empty) {
-            if let Some(prealloc_len) = block_size
-                .align_up(self.prealloc_remaining)
-                .filter(|&prealloc_len| prealloc_len > aligned_len as u64)
+        async {
+            let mut transfer_buf = handle.allocate_buffer(aligned_len).await;
             {
-                let store = handle.store();
-                if let Ok(prealloc) = store
-                    .filesystem()
-                    .ensure_local()
-                    .allocator()
-                    .preallocate(store.store_object_id(), prealloc_len)
-                    .await
+                fxfs_trace::duration!("BlobWriter::flush_copy", "len" => len);
+                transfer_buf
+                    .as_mut()
+                    .subslice_mut(..len)
+                    .copy_from_slice(&self.write_buffer[..len]);
+                transfer_buf.as_mut().subslice_mut(len..).fill(0);
+            }
+
+            let new_persisted =
+                self.payload_persisted.checked_add(len as u64).ok_or(FxfsError::OutOfRange)?;
+            let offset = self.payload_persisted;
+            let range = offset..offset + aligned_len as u64;
+
+            if !is_final && self.preallocation.as_ref().is_none_or(Preallocation::is_empty) {
+                if let Some(prealloc_len) = block_size
+                    .align_up(self.prealloc_remaining)
+                    .filter(|&prealloc_len| prealloc_len > aligned_len as u64)
                 {
-                    if !prealloc.is_empty() {
-                        self.preallocation = Some(prealloc);
+                    let store = handle.store();
+                    if let Ok(prealloc) = store
+                        .filesystem()
+                        .ensure_local()
+                        .allocator()
+                        .preallocate(store.store_object_id(), prealloc_len)
+                        .trace(trace_future_args!("BlobWriter::preallocate", "len" => prealloc_len))
+                        .await
+                    {
+                        if !prealloc.is_empty() {
+                            self.preallocation = Some(prealloc);
+                        }
                     }
                 }
             }
-        }
 
-        let mut transaction =
-            handle.new_transaction().await.context("Failed to create transaction.")?;
-        handle
-            .multi_write_with_preallocation(
-                &mut transaction,
-                handle.attribute_id(),
-                self.preallocation.as_mut(),
-                std::slice::from_ref(&range),
-                transfer_buf.as_mut(),
-            )
-            .await
-            .context("Failed to write data to object handle.")?;
-        handle.txn_update_size(&mut transaction, new_persisted).await?;
-        transaction.commit().await.context("Failed to commit transaction.")?;
+            let mut transaction =
+                handle.new_transaction().await.context("Failed to create transaction.")?;
+            handle
+                .multi_write_with_preallocation(
+                    &mut transaction,
+                    handle.attribute_id(),
+                    self.preallocation.as_mut(),
+                    std::slice::from_ref(&range),
+                    transfer_buf.as_mut(),
+                )
+                .trace(trace_future_args!("BlobWriter::multi_write", "len" => aligned_len))
+                .await
+                .context("Failed to write data to object handle.")?;
+            handle.txn_update_size(&mut transaction, new_persisted).await?;
+            transaction
+                .commit()
+                .trace(trace_future_args!("BlobWriter::flush_commit"))
+                .await
+                .context("Failed to commit transaction.")?;
 
-        self.prealloc_remaining = self.prealloc_remaining.saturating_sub(aligned_len as u64);
-        if is_final {
-            self.preallocation = None;
-            self.prealloc_remaining = 0;
+            self.prealloc_remaining = self.prealloc_remaining.saturating_sub(aligned_len as u64);
+            if is_final {
+                self.preallocation = None;
+                self.prealloc_remaining = 0;
+            }
+            self.write_buffer.drain(..len);
+            self.payload_persisted = new_persisted;
+            Ok(())
         }
-        self.write_buffer.drain(..len);
-        self.payload_persisted = new_persisted;
-        Ok(())
+        .trace(trace_future_args!("BlobWriter::flush", "len" => len, "is_final" => is_final))
+        .await
     }
 
     fn headers_decoded(&self) -> bool {
@@ -320,37 +337,54 @@ impl DeliveryBlobWriter {
         !self.header().is_compressed || self.storage_format == BlobStorageFormat::DeliveryBlob
     }
 
-    /// Updates the Merkle tree and stages output bytes for a single decompressed chunk.
-    fn process_decompressed_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
-        self.tree_builder.write(chunk);
+    /// Updates the Merkle tree and stages output bytes (or queues chunks for recompression) for a
+    /// single decompressed chunk.
+    fn process_decompressed_chunk(&mut self, chunk: &[u8]) {
+        {
+            fxfs_trace::duration!("BlobWriter::merkle", "len" => chunk.len());
+            self.tree_builder.write(chunk);
+        }
         match self.storage_format {
             BlobStorageFormat::DeliveryBlob => unreachable!(),
             BlobStorageFormat::Uncompressed => {
                 self.write_buffer.extend_from_slice(chunk);
             }
             BlobStorageFormat::Zstd | BlobStorageFormat::Lz4 => {
-                self.recompressor.as_mut().unwrap().write(chunk, &mut self.write_buffer)?;
+                self.recompressor.as_mut().unwrap().write(chunk);
             }
         }
-        Ok(())
     }
 
     /// Feeds `input_slice` into `self.decompressor` and processes any resulting decompressed
     /// chunks.
     fn decompress_slice(&mut self, input_slice: &[u8]) -> Result<(), Error> {
         let mut decompressor = self.decompressor.take().unwrap();
-        let mut callback_error = None;
-        let res = decompressor.update(input_slice, &mut |chunk| {
-            if callback_error.is_none() {
-                if let Err(e) = self.process_decompressed_chunk(chunk) {
-                    callback_error = Some(e);
-                }
-            }
-        });
+        let res = {
+            fxfs_trace::duration!("BlobWriter::decompress", "in_len" => input_slice.len());
+            decompressor.update(input_slice, &mut |chunk| {
+                self.process_decompressed_chunk(chunk);
+            })
+        };
         self.decompressor = Some(decompressor);
         res.context("Failed to decompress archive")?;
-        if let Some(err) = callback_error {
-            return Err(err);
+        Ok(())
+    }
+
+    /// Drains completed chunks from `self.recompressor` in strict chunk order, appending them to
+    /// `self.write_buffer` and flushing to storage once the flush threshold is reached.
+    ///
+    /// When `drain_all` is false, this drains any already-completed chunks at the head of the
+    /// queue and blocks only while the number of in-flight chunks is at or above the bounded
+    /// per-writer limit, allowing background workers to keep running across `BytesReady` calls.
+    async fn drain_recompressor(&mut self, drain_all: bool) -> Result<(), Error> {
+        while let Some(recompressor) = self.recompressor.as_mut() {
+            if !recompressor.drain_next(&mut self.write_buffer, drain_all).await? {
+                break;
+            }
+            if drain_all && !recompressor.has_in_flight() {
+                break;
+            }
+            self.flush_write_buffer(/*is_final=*/ false).await?;
         }
         Ok(())
     }
@@ -361,14 +395,17 @@ impl DeliveryBlobWriter {
         let new_bytes = &self.write_buffer[self.write_buffer.len() - new_bytes_len..];
         if !new_bytes.is_empty() {
             if self.header().is_compressed {
+                fxfs_trace::duration!("BlobWriter::decompress", "in_len" => new_bytes.len());
                 self.decompressor
                     .as_mut()
                     .unwrap()
                     .update(new_bytes, &mut |chunk| {
+                        fxfs_trace::duration!("BlobWriter::merkle", "len" => chunk.len());
                         self.tree_builder.write(chunk);
                     })
                     .context("Failed to decompress archive")?;
             } else {
+                fxfs_trace::duration!("BlobWriter::merkle", "len" => new_bytes.len());
                 self.tree_builder.write(new_bytes);
             }
             self.flush_write_buffer(/*is_final=*/ false).await?;
@@ -391,7 +428,11 @@ impl DeliveryBlobWriter {
                 buf_offset += step;
 
                 self.decompress_slice(input_slice)?;
-                self.flush_write_buffer(/*is_final=*/ false).await?;
+                if self.recompressor.is_some() {
+                    self.drain_recompressor(/*drain_all=*/ false).await?;
+                } else {
+                    self.flush_write_buffer(/*is_final=*/ false).await?;
+                }
             }
             Ok::<(), Error>(())
         }
@@ -462,11 +503,14 @@ impl DeliveryBlobWriter {
         }
 
         // Finish building Merkle tree and verify the hash matches the filename.
-        let (root, hashes) = std::mem::replace(
-            &mut self.tree_builder,
-            BufferedMerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()),
-        )
-        .complete();
+        let (root, hashes) = {
+            fxfs_trace::duration!("BlobWriter::merkle_complete");
+            std::mem::replace(
+                &mut self.tree_builder,
+                BufferedMerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()),
+            )
+            .complete()
+        };
         if root != self.hash {
             return Err(FxfsError::IntegrityError).with_context(|| {
                 format!(
@@ -476,10 +520,11 @@ impl DeliveryBlobWriter {
             });
         }
 
-        // Compress any trailing uncompressed bytes.
+        // Compress any trailing uncompressed bytes and drain all in-flight recompression work.
         if let Some(recompressor) = &mut self.recompressor {
-            recompressor.flush(&mut self.write_buffer)?;
+            recompressor.submit_trailing();
         }
+        self.drain_recompressor(/*drain_all=*/ true).await?;
         self.flush_write_buffer(/*is_final=*/ true).await?;
 
         // Free temporary buffers and compression state before metadata generation and directory
@@ -493,7 +538,11 @@ impl DeliveryBlobWriter {
             self.generate_metadata(hashes).context("Failed to generate metadata for blob.")?;
         self.decompressor = None;
         self.recompressor = None;
-        metadata.write_to(self.stage.handle()).await.context("Failed to write blob metadata")?;
+        metadata
+            .write_to(self.stage.handle())
+            .trace(trace_future_args!("BlobWriter::write_metadata"))
+            .await
+            .context("Failed to write blob metadata")?;
 
         let name = format!("{}", self.hash);
         let (volume, store, object_id) = {
@@ -753,7 +802,10 @@ impl DeliveryBlobWriter {
         } else {
             &mut self.buffer
         };
-        let write_offset = self.ring_buffer.as_mut().unwrap().read(bytes_written, target_buffer)?;
+        let write_offset = {
+            fxfs_trace::duration!("BlobWriter::ring_buffer_read", "bytes" => bytes_written);
+            self.ring_buffer.as_mut().unwrap().read(bytes_written, target_buffer)?
+        };
         let res = async {
             if self.decode_headers()? {
                 if self.is_passthrough() {
@@ -777,7 +829,7 @@ impl DeliveryBlobWriter {
         // If all bytes for this delivery blob were written successfully, attempt to verify the blob
         // and add it to the parent directory.
         if self.ring_buffer().is_complete() {
-            self.complete().await?;
+            self.complete().trace(trace_future_args!("BlobWriter::complete")).await?;
         }
         Ok(())
     }
@@ -995,113 +1047,6 @@ impl RingBuffer {
             self.vmo.read(new_section, vmo_offset).context("failed to read from VMO")?;
         }
         Ok(write_offset)
-    }
-}
-
-/// Manages state for re-compressing a blob into a different compressed format.
-struct Recompressor {
-    /// Algorithm used to compress chunks.
-    compression_algorithm: CompressionAlgorithm,
-    /// Compressor used for writing compressed chunks.
-    compressor: Compressor,
-    /// Buffer holding uncompressed bytes waiting to be compressed into V3 chunks.
-    uncompressed_buffer: Vec<u8>,
-    /// Total uncompressed size of the blob.
-    uncompressed_size: u64,
-    /// Where each chunk's predecessor ends (before any padding) for the metadata. See
-    /// `BlobFormat::ChunkedLz4WithRawChunks`.
-    compressed_offsets: Vec<u64>,
-    /// Current compressed offset on disk (sum of lengths of all compressed chunks and padding).
-    compressed_data_size: u64,
-}
-
-impl Recompressor {
-    fn new(
-        compression_algorithm: CompressionAlgorithm,
-        decompressed_size: usize,
-    ) -> Result<Self, Error> {
-        let compressor = ChunkedArchiveOptions::V3 { compression_algorithm }.compressor();
-        let uncompressed_buffer = Vec::with_capacity(ChunkedArchiveOptions::V3_CHUNK_SIZE);
-        let num_chunks = decompressed_size.div_ceil(ChunkedArchiveOptions::V3_CHUNK_SIZE);
-        let mut compressed_offsets = Vec::new();
-        compressed_offsets
-            .try_reserve(num_chunks)
-            .context("Failed to reserve compressed offsets")?;
-        Ok(Self {
-            compression_algorithm,
-            compressor,
-            uncompressed_buffer,
-            uncompressed_size: 0,
-            compressed_offsets,
-            compressed_data_size: 0,
-        })
-    }
-
-    /// Compresses a single chunk into `write_buffer` and updates `self.compressed_offsets`.
-    fn compress_single_chunk(
-        &mut self,
-        chunk: &[u8],
-        write_buffer: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        let prev_len = write_buffer.len();
-        let written = self
-            .compressor
-            .compress_into(chunk, write_buffer, self.compressed_offsets.len())
-            .context("Failed to compress chunk")?;
-        self.compressed_offsets.push(self.compressed_data_size);
-        if self.compression_algorithm == CompressionAlgorithm::Lz4 && written >= chunk.len() {
-            // Store LZ4 chunks that don't compress raw, which requires alignment.
-            let aligned = self
-                .compressed_data_size
-                .checked_next_multiple_of(RAW_CHUNK_ALIGNMENT as u64)
-                .ok_or(Status::OUT_OF_RANGE)?;
-            let padding = (aligned - self.compressed_data_size) as usize;
-            write_buffer.truncate(prev_len);
-            write_buffer.resize(prev_len + padding, 0);
-            write_buffer.extend_from_slice(chunk);
-            self.compressed_data_size = aligned + chunk.len() as u64;
-        } else {
-            self.compressed_data_size += written as u64;
-        }
-        Ok(())
-    }
-
-    /// Buffers decompressed data into V3-sized chunks and compresses full chunks into
-    /// `write_buffer`.
-    fn write(&mut self, mut slice: &[u8], write_buffer: &mut Vec<u8>) -> Result<(), Error> {
-        self.uncompressed_size += slice.len() as u64;
-        if !self.uncompressed_buffer.is_empty() {
-            let needed = ChunkedArchiveOptions::V3_CHUNK_SIZE - self.uncompressed_buffer.len();
-            if slice.len() < needed {
-                self.uncompressed_buffer.extend_from_slice(slice);
-                return Ok(());
-            }
-            self.uncompressed_buffer.extend_from_slice(&slice[..needed]);
-            slice = &slice[needed..];
-            let full_chunk = std::mem::take(&mut self.uncompressed_buffer);
-            let res = self.compress_single_chunk(&full_chunk, write_buffer);
-            self.uncompressed_buffer = full_chunk;
-            self.uncompressed_buffer.clear();
-            res?;
-        }
-        while slice.len() >= ChunkedArchiveOptions::V3_CHUNK_SIZE {
-            let (chunk_slice, rest) = slice.split_at(ChunkedArchiveOptions::V3_CHUNK_SIZE);
-            slice = rest;
-            self.compress_single_chunk(chunk_slice, write_buffer)?;
-        }
-        if !slice.is_empty() {
-            self.uncompressed_buffer.extend_from_slice(slice);
-        }
-        Ok(())
-    }
-
-    /// Compresses any remaining buffered uncompressed bytes into `write_buffer`.
-    fn flush(&mut self, write_buffer: &mut Vec<u8>) -> Result<(), Error> {
-        if !self.uncompressed_buffer.is_empty() {
-            let trailing = std::mem::take(&mut self.uncompressed_buffer);
-            self.compress_single_chunk(&trailing, write_buffer)?;
-        }
-        Ok(())
     }
 }
 
@@ -2893,6 +2838,112 @@ mod tests {
         let stored_size = fxfs::object_handle::ReadObjectHandle::get_size(&handle);
         assert!(stored_size > estimate_bound, "{stored_size} <= {estimate_bound}");
         std::mem::drop(handle);
+
+        assert_eq!(fixture.read_blob(hash).await, data);
+        fixture.close().await;
+    }
+
+    async fn write_delivery_blob_ranges(
+        fixture: &TestFixture,
+        hash: Hash,
+        delivery: &[u8],
+        ranges: &[Range<u64>],
+        storage_format: BlobStorageFormat,
+    ) {
+        let blob_dir =
+            fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+        let mut writer = DeliveryBlobWriter::new(&blob_dir, hash, storage_format).await.unwrap();
+        let vmo = writer.get_vmo(delivery.len() as u64).unwrap();
+        let vmo_size = vmo.get_size().unwrap();
+        for r in ranges {
+            vmo.write(&delivery[r.start as usize..r.end as usize], r.start % vmo_size).unwrap();
+            writer.bytes_ready(r.end - r.start).await.unwrap();
+        }
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_parallel_recompress_mixed_raw_and_compressed_chunks_concurrent() {
+        let fixture = new_blob_fixture().await;
+        // 64 chunks (2 MiB) + unaligned tail exceeds the per-writer in-flight window across any
+        // supported worker count, exercising backpressure, strict ordered reassembly, mixed
+        // compressed/raw-aligned chunks, and concurrent writers sharing `COMPRESSION_POOL`.
+        let make_blob = |seed_byte: u8| {
+            let chunk_size = ChunkedArchiveOptions::V3_CHUNK_SIZE;
+            let mut data = vec![0u8; 64 * chunk_size + 137];
+            for (idx, chunk) in data.chunks_mut(chunk_size).enumerate() {
+                if idx % 3 == 0 {
+                    // Incompressible chunk: triggers raw-chunk fallback & alignment.
+                    rand::fill(chunk);
+                } else {
+                    // Compressible chunk with unique pattern per chunk to detect any reordering.
+                    for (i, b) in chunk.iter_mut().enumerate() {
+                        *b = seed_byte
+                            .wrapping_add((idx as u8).wrapping_mul(7))
+                            .wrapping_add(if i % 16 < 12 { 0 } else { (i & 0xff) as u8 });
+                    }
+                }
+            }
+            let hash = fuchsia_merkle::root_from_slice(&data);
+            let delivery = Type1Blob::generate(&data, CompressionMode::Always);
+            (data, hash, delivery)
+        };
+
+        let (data_a, hash_a, delivery_a) = make_blob(0x11);
+        let (data_b, hash_b, delivery_b) = make_blob(0x73);
+        let writes_a = generate_list_of_writes(delivery_a.len() as u64);
+        let writes_b = generate_list_of_writes(delivery_b.len() as u64);
+
+        futures::future::join(
+            write_delivery_blob_ranges(
+                &fixture,
+                hash_a,
+                &delivery_a,
+                &writes_a,
+                BlobStorageFormat::Lz4,
+            ),
+            write_delivery_blob_ranges(
+                &fixture,
+                hash_b,
+                &delivery_b,
+                &writes_b,
+                BlobStorageFormat::Lz4,
+            ),
+        )
+        .await;
+
+        assert_eq!(fixture.read_blob(hash_a).await, data_a);
+        assert_eq!(fixture.read_blob(hash_b).await, data_b);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_parallel_recompress_drop_mid_write_cancels_cleanly() {
+        let fixture = new_blob_fixture().await;
+        // Semi-compressible 2 MiB payload so the ZSTD delivery blob spans many `BytesReady` calls
+        // (~1.25 MiB compressed) and has chunks actively queued in `COMPRESSION_POOL` when dropped.
+        let mut data = vec![0u8; 64 * ChunkedArchiveOptions::V3_CHUNK_SIZE];
+        rand::fill(&mut data[..]);
+        for block in data.chunks_exact_mut(256) {
+            block[160..].fill(0);
+        }
+        let hash = fuchsia_merkle::root_from_slice(&data);
+        let delivery = Type1Blob::generate(&data, CompressionMode::Always);
+        let writes = generate_list_of_writes(delivery.len() as u64);
+        assert!(writes.len() >= 4, "expected multiple BytesReady writes, got {}", writes.len());
+
+        // Feed half of the blob so chunks are queued/in-flight in `COMPRESSION_POOL`, then drop.
+        write_delivery_blob_ranges(
+            &fixture,
+            hash,
+            &delivery,
+            &writes[..writes.len() / 2],
+            BlobStorageFormat::Lz4,
+        )
+        .await;
+
+        // Now write the same blob to completion and verify it reads back intact.
+        write_delivery_blob_ranges(&fixture, hash, &delivery, &writes, BlobStorageFormat::Lz4)
+            .await;
 
         assert_eq!(fixture.read_blob(hash).await, data);
         fixture.close().await;

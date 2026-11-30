@@ -32,6 +32,7 @@ _PLATFORM_SRCS = [
     "src/fuchsia/fxblob/blob.rs",
     "src/fuchsia/fxblob/directory.rs",
     "src/fuchsia/fxblob/mapping_provider.rs",
+    "src/fuchsia/fxblob/recompressor.rs",
     "src/fuchsia/fxblob/testing.rs",
     "src/fuchsia/fxblob/writer.rs",
     "src/fuchsia/inline_encryption.rs",

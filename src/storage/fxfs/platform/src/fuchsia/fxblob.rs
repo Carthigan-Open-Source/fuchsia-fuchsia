@@ -7,6 +7,7 @@
 pub mod blob;
 mod directory;
 pub mod mapping_provider;
+mod recompressor;
 mod writer;
 
 #[cfg(test)]
