@@ -435,6 +435,7 @@ rustc_library("core") {
     "//third_party/rust_crates:hex",
     "//third_party/rust_crates:indexmap",
     "//third_party/rust_crates:itertools",
+    "//third_party/rust_crates:itoa",
     "//third_party/rust_crates:linked-hash-map",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:macro_rules_attribute",

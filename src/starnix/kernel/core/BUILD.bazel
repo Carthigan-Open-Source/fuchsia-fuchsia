@@ -420,6 +420,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:indexmap",
         "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:itoa",
         "//third_party/rust_crates/vendor:linked-hash-map",
         "//third_party/rust_crates/vendor:lock_api",
         "//third_party/rust_crates/vendor:macro_rules_attribute",

@@ -72,6 +72,24 @@ impl FilePathCache {
     }
 }
 
+const MAPS_NAME_COLUMN: usize = 73;
+
+#[inline]
+fn write_hex_min8(buf: &mut [u8], val: u64) -> usize {
+    if val == 0 {
+        buf[..8].copy_from_slice(b"00000000");
+        return 8;
+    }
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let start = (val.leading_zeros() as usize / 4).min(8);
+    let len = 16 - start;
+    for (i, byte) in buf[..len].iter_mut().enumerate() {
+        let shift = (len - 1 - i) * 4;
+        *byte = HEX_DIGITS[((val >> shift) & 0xf) as usize];
+    }
+    len
+}
+
 /// Write one line of the memory map intended for adding to `/proc/self/maps`.
 fn write_map(
     task: &Task,
@@ -82,61 +100,62 @@ fn write_map(
     map: &Mapping,
     file_path_cache: &mut FilePathCache,
 ) -> Result<(), Errno> {
-    let line_length = write!(
-        sink,
-        "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 {} ",
-        range.start.ptr(),
-        range.end.ptr(),
-        if map.can_read() { 'r' } else { '-' },
-        if map.can_write() { 'w' } else { '-' },
-        if map.can_exec() { 'x' } else { '-' },
-        if map.flags().contains(MappingFlags::SHARED) { 's' } else { 'p' },
-        match state.get_mapping_backing(map) {
-            MappingBacking::Memory(backing) => backing.address_to_offset(range.start),
-            MappingBacking::PrivateAnonymous => 0,
-        },
-        if let MappingNameRef::File(file) = &map.name() { file.node().ino } else { 0 }
-    )?;
-    let fill_to_name = |sink: &mut DynamicFileBuf| {
-        // The filename goes at >= the 74th column (73rd when zero indexed)
-        const SPACES: [u8; 73] = [b' '; 73];
-        if line_length < SPACES.len() {
-            sink.write(&SPACES[line_length..]);
-        }
+    let flags = map.flags();
+    let is_shared = flags.contains(MappingFlags::SHARED);
+    let mapping_name = map.name();
+    let offset = match state.get_mapping_backing(map) {
+        MappingBacking::Memory(backing) => backing.address_to_offset(range.start),
+        MappingBacking::PrivateAnonymous => 0,
     };
-    match &map.name() {
+    let ino = if let MappingNameRef::File(file) = &mapping_name { file.node().ino } else { 0 };
+
+    // Worst-case header is 83 bytes: three 16-digit hex values, 4 perm chars, " 00:00 ",
+    // a 20-digit u64 inode, and spaces, plus '\n' or space-padding to MAPS_NAME_COLUMN (73).
+    let mut buf = [b' '; 96];
+    let mut pos = 0;
+    pos += write_hex_min8(&mut buf[pos..], range.start.ptr() as u64);
+    buf[pos] = b'-';
+    pos += 1;
+    pos += write_hex_min8(&mut buf[pos..], range.end.ptr() as u64);
+    pos += 1; // Advance past pre-filled ' '.
+    buf[pos] = if map.can_read() { b'r' } else { b'-' };
+    buf[pos + 1] = if map.can_write() { b'w' } else { b'-' };
+    buf[pos + 2] = if map.can_exec() { b'x' } else { b'-' };
+    buf[pos + 3] = if is_shared { b's' } else { b'p' };
+    pos += 5; // 4 permission bytes + pre-filled ' '.
+    pos += write_hex_min8(&mut buf[pos..], offset);
+    buf[pos..pos + 7].copy_from_slice(b" 00:00 ");
+    pos += 7;
+    let mut itoa_buf = itoa::Buffer::new();
+    let ino_bytes = itoa_buf.format(ino).as_bytes();
+    buf[pos..pos + ino_bytes.len()].copy_from_slice(ino_bytes);
+    pos += ino_bytes.len() + 1; // Advance past inode and pre-filled ' '.
+
+    if matches!(mapping_name, MappingNameRef::None | MappingNameRef::AioContext(_))
+        && !(is_shared && flags.contains(MappingFlags::ANONYMOUS))
+    {
+        buf[pos] = b'\n';
+        sink.write(&buf[..pos + 1]);
+        return Ok(());
+    }
+
+    sink.write(&buf[..pos.max(MAPS_NAME_COLUMN)]);
+    match &mapping_name {
         MappingNameRef::None | MappingNameRef::AioContext(_) => {
-            if map.flags().contains(MappingFlags::SHARED)
-                && map.flags().contains(MappingFlags::ANONYMOUS)
-            {
-                // See proc(5), "/proc/[pid]/map_files/"
-                fill_to_name(sink);
-                sink.write(b"/dev/zero (deleted)");
-            }
+            // Only shared anonymous mappings reach this point; see the early return above.
+            // See proc(5), "/proc/[pid]/map_files/"
+            sink.write(b"/dev/zero (deleted)\n");
         }
-        MappingNameRef::Stack => {
-            fill_to_name(sink);
-            sink.write(b"[stack]");
-        }
-        MappingNameRef::Heap => {
-            fill_to_name(sink);
-            sink.write(b"[heap]");
-        }
-        MappingNameRef::Vdso => {
-            fill_to_name(sink);
-            sink.write(b"[vdso]");
-        }
-        MappingNameRef::Vvar => {
-            fill_to_name(sink);
-            sink.write(b"[vvar]");
-        }
+        MappingNameRef::Stack => sink.write(b"[stack]\n"),
+        MappingNameRef::Heap => sink.write(b"[heap]\n"),
+        MappingNameRef::Vdso => sink.write(b"[vdso]\n"),
+        MappingNameRef::Vvar => sink.write(b"[vvar]\n"),
         MappingNameRef::File(file) => {
-            fill_to_name(sink);
             // File names can have newlines that need to be escaped before printing.
             // According to https://man7.org/linux/man-pages/man5/proc.5.html the only
             // escaping applied to paths is replacing newlines with an octal sequence.
             let path = file_path_cache.get_or_resolve(file, task, fs_context)?;
-            if !path.contains(&b'\n') {
+            if memchr::memchr(b'\n', path).is_none() {
                 sink.write(path);
             } else {
                 sink.write_iter(
@@ -145,24 +164,19 @@ fn write_map(
                         .copied(),
                 );
             }
+            sink.write(b"\n");
         }
         MappingNameRef::Vma(name) => {
-            fill_to_name(sink);
-            if map.flags().contains(MappingFlags::SHARED) {
-                sink.write(b"[anon_shmem:");
-            } else {
-                sink.write(b"[anon:");
-            }
+            sink.write(if is_shared { b"[anon_shmem:" } else { b"[anon:" });
             sink.write(name.as_bytes());
-            sink.write(b"]");
+            sink.write(b"]\n");
         }
         MappingNameRef::Ashmem(name) => {
-            fill_to_name(sink);
             sink.write(b"/dev/ashmem/");
             sink.write(name.as_bytes());
+            sink.write(b"\n");
         }
     }
-    sink.write(b"\n");
     Ok(())
 }
 
@@ -296,6 +310,164 @@ impl ProcSmapsFile {
 }
 
 const ESTIMATED_SMAPS_ENTRY_BYTES: usize = 512;
+const INITIAL_SHARE_COUNT_CACHE_CAPACITY: usize = 128;
+const SMAPS_METRIC_LINE_LEN: usize = 28;
+const SMAPS_VALUE_COL: usize = 16;
+const SMAPS_VALUE_WIDTH: usize = 8;
+// The largest value that fits in the `SMAPS_VALUE_WIDTH` digits of a template value slot.
+const SMAPS_MAX_INLINE_KB: u64 = 10u64.pow(SMAPS_VALUE_WIDTH as u32) - 1;
+const SMAPS_BUF_LEN: usize = 384;
+
+const SMAPS_LINE_SIZE: usize = 0;
+const SMAPS_LINE_RSS: usize = 1;
+const SMAPS_LINE_PSS: usize = 2;
+const SMAPS_LINE_SHARED_CLEAN: usize = 3;
+const SMAPS_LINE_SHARED_DIRTY: usize = 4;
+const SMAPS_LINE_PRIVATE_CLEAN: usize = 5;
+const SMAPS_LINE_PRIVATE_DIRTY: usize = 6;
+const SMAPS_LINE_ANONYMOUS: usize = 7;
+const SMAPS_LINE_KERNEL_PAGE_SIZE: usize = 8;
+const SMAPS_LINE_MMU_PAGE_SIZE: usize = 9;
+const SMAPS_LINE_LOCKED: usize = 10;
+
+// Each of the 11 metric lines is 28 bytes (16-byte label, 8-byte right-aligned value, " kB\n"),
+// followed by "VmFlags: " (9 bytes).
+const SMAPS_ZERO_TEMPLATE: &[u8; 317] = b"\
+Size:                  0 kB\n\
+Rss:                   0 kB\n\
+Pss:                   0 kB\n\
+Shared_Clean:          0 kB\n\
+Shared_Dirty:          0 kB\n\
+Private_Clean:         0 kB\n\
+Private_Dirty:         0 kB\n\
+Anonymous:             0 kB\n\
+KernelPageSize:        4 kB\n\
+MMUPageSize:           4 kB\n\
+Locked:                0 kB\n\
+VmFlags: ";
+
+const _: () = assert!(SMAPS_ZERO_TEMPLATE.len() + Mapping::MAX_VM_FLAGS_LEN + 1 <= SMAPS_BUF_LEN);
+
+#[derive(Clone, Copy, Default)]
+struct SmapsEntryStats {
+    size_kb: u64,
+    rss_kb: u64,
+    pss_kb: u64,
+    shared_clean_kb: u64,
+    shared_dirty_kb: u64,
+    private_clean_kb: u64,
+    private_dirty_kb: u64,
+    anonymous_kb: u64,
+    locked_kb: u64,
+}
+
+/// Writes `val` in decimal, right-aligned and space-padded, over all of `slot`.
+///
+/// # Panics
+///
+/// Panics if `val` has more decimal digits than `slot.len()`.
+#[inline]
+fn write_right_aligned_u64(slot: &mut [u8], mut val: u64) {
+    slot.fill(b' ');
+    if val == 0 {
+        slot[slot.len() - 1] = b'0';
+        return;
+    }
+    let mut idx = slot.len();
+    while val != 0 {
+        idx -= 1;
+        slot[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+}
+
+#[inline]
+fn patch_smaps_kb(buf: &mut [u8], line_idx: usize, val: u64) {
+    let offset = line_idx * SMAPS_METRIC_LINE_LEN + SMAPS_VALUE_COL;
+    write_right_aligned_u64(&mut buf[offset..offset + SMAPS_VALUE_WIDTH], val);
+}
+
+fn write_smaps_stats(
+    sink: &mut DynamicFileBuf,
+    page_size_kb: u64,
+    stats: &SmapsEntryStats,
+    mapping: &Mapping,
+) -> Result<(), Errno> {
+    let rss_fields = [
+        (SMAPS_LINE_RSS, stats.rss_kb),
+        (SMAPS_LINE_PSS, stats.pss_kb),
+        (SMAPS_LINE_SHARED_CLEAN, stats.shared_clean_kb),
+        (SMAPS_LINE_SHARED_DIRTY, stats.shared_dirty_kb),
+        (SMAPS_LINE_PRIVATE_CLEAN, stats.private_clean_kb),
+        (SMAPS_LINE_PRIVATE_DIRTY, stats.private_dirty_kb),
+        (SMAPS_LINE_ANONYMOUS, stats.anonymous_kb),
+        (SMAPS_LINE_LOCKED, stats.locked_kb),
+    ];
+    let mut max_val = stats.size_kb.max(page_size_kb);
+    for &(_, val) in &rss_fields {
+        max_val = max_val.max(val);
+    }
+    // Fast path: when every field fits in the fixed 8-digit column, copy the pre-formatted
+    // zero/4-kB template onto the stack, patch only non-zero (and non-4-kB) slots in place,
+    // append `VmFlags`, and flush the whole block in a single `sink.write`.
+    //
+    // Standard `write!` formatting is much slower here because it emits repeated 1-byte
+    // padding writes.
+    if max_val <= SMAPS_MAX_INLINE_KB {
+        let mut buf = [0u8; SMAPS_BUF_LEN];
+        buf[..SMAPS_ZERO_TEMPLATE.len()].copy_from_slice(SMAPS_ZERO_TEMPLATE);
+        if stats.size_kb != 0 {
+            patch_smaps_kb(&mut buf, SMAPS_LINE_SIZE, stats.size_kb);
+        }
+        for (line_idx, val) in rss_fields {
+            if val != 0 {
+                patch_smaps_kb(&mut buf, line_idx, val);
+            }
+        }
+        if page_size_kb != 4 {
+            patch_smaps_kb(&mut buf, SMAPS_LINE_KERNEL_PAGE_SIZE, page_size_kb);
+            patch_smaps_kb(&mut buf, SMAPS_LINE_MMU_PAGE_SIZE, page_size_kb);
+        }
+        let vm_flags_buf = buf[SMAPS_ZERO_TEMPLATE.len()..]
+            .first_chunk_mut()
+            .expect("SMAPS_BUF_LEN leaves room for MAX_VM_FLAGS_LEN bytes after the template");
+        let vm_flags_len = mapping.format_vm_flags(vm_flags_buf);
+        let total_len = SMAPS_ZERO_TEMPLATE.len() + vm_flags_len + 1;
+        buf[total_len - 1] = b'\n';
+        sink.write(&buf[..total_len]);
+        return Ok(());
+    }
+
+    write!(
+        sink,
+        "Size:           {:>8} kB\n\
+         Rss:            {:>8} kB\n\
+         Pss:            {:>8} kB\n\
+         Shared_Clean:   {:>8} kB\n\
+         Shared_Dirty:   {:>8} kB\n\
+         Private_Clean:  {:>8} kB\n\
+         Private_Dirty:  {:>8} kB\n\
+         Anonymous:      {:>8} kB\n\
+         KernelPageSize: {:>8} kB\n\
+         MMUPageSize:    {:>8} kB\n\
+         Locked:         {:>8} kB\n\
+         VmFlags: ",
+        stats.size_kb,
+        stats.rss_kb,
+        stats.pss_kb,
+        stats.shared_clean_kb,
+        stats.shared_dirty_kb,
+        stats.private_clean_kb,
+        stats.private_dirty_kb,
+        stats.anonymous_kb,
+        page_size_kb,
+        page_size_kb,
+        stats.locked_kb,
+    )?;
+    mapping.write_vm_flags(sink);
+    sink.write(b"\n");
+    Ok(())
+}
 
 impl DynamicFileSource for ProcSmapsFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
@@ -340,7 +512,10 @@ impl DynamicFileSource for ProcSmapsFile {
         });
         sink.reserve(committed_bytes_vec.len() * ESTIMATED_SMAPS_ENTRY_BYTES);
 
-        let mut share_count_cache: FxHashMap<zx::Koid, u64> = FxHashMap::default();
+        let mut share_count_cache: FxHashMap<zx::Koid, u64> = FxHashMap::with_capacity_and_hasher(
+            INITIAL_SHARE_COUNT_CACHE_CAPACITY,
+            Default::default(),
+        );
         let mut file_path_cache = FilePathCache::default();
 
         for ((mm_range, mm_mapping), committed_bytes) in
@@ -356,28 +531,11 @@ impl DynamicFileSource for ProcSmapsFile {
                 &mut file_path_cache,
             )?;
 
-            let size_kb = (mm_range.end.ptr() - mm_range.start.ptr()) / 1024;
+            let size_kb = ((mm_range.end.ptr() - mm_range.start.ptr()) / 1024) as u64;
             let rss_kb = committed_bytes / 1024;
 
-            if rss_kb == 0 {
-                // Keep the zeroed fields in the format string literal so `write!` copies them as
-                // static slices instead of formatting and padding 8 separate zero integers at
-                // runtime.
-                write!(
-                    sink,
-                    "Size:           {size_kb:>8} kB\n\
-                     Rss:                   0 kB\n\
-                     Pss:                   0 kB\n\
-                     Shared_Clean:          0 kB\n\
-                     Shared_Dirty:          0 kB\n\
-                     Private_Clean:         0 kB\n\
-                     Private_Dirty:         0 kB\n\
-                     Anonymous:             0 kB\n\
-                     KernelPageSize: {page_size_kb:>8} kB\n\
-                     MMUPageSize:    {page_size_kb:>8} kB\n\
-                     Locked:                0 kB\n\
-                     VmFlags: "
-                )?;
+            let stats = if rss_kb == 0 {
+                SmapsEntryStats { size_kb, ..Default::default() }
             } else {
                 // TODO(https://fxbug.dev/419882465): With the shadow process pin flavor, the mlock
                 // shadow process maps the VMOs it pins, which adds one to their share count, and
@@ -406,7 +564,6 @@ impl DynamicFileSource for ProcSmapsFile {
                 };
 
                 let is_shared = share_count > 1;
-
                 let pss_kb = if is_shared { rss_kb / share_count } else { rss_kb };
 
                 track_stub!(TODO("https://fxbug.dev/322874967"), "smaps dirty pages");
@@ -417,25 +574,21 @@ impl DynamicFileSource for ProcSmapsFile {
                 let anonymous_kb = if mm_mapping.private_anonymous() { rss_kb } else { 0 };
                 let locked_kb =
                     if mm_mapping.flags().contains(MappingFlags::LOCKED) { pss_kb } else { 0 };
-                write!(
-                    sink,
-                    "Size:           {size_kb:>8} kB\n\
-                     Rss:            {rss_kb:>8} kB\n\
-                     Pss:            {pss_kb:>8} kB\n\
-                     Shared_Clean:   {shared_clean_kb:>8} kB\n\
-                     Shared_Dirty:   {shared_dirty_kb:>8} kB\n\
-                     Private_Clean:  {private_clean_kb:>8} kB\n\
-                     Private_Dirty:  {private_dirty_kb:>8} kB\n\
-                     Anonymous:      {anonymous_kb:>8} kB\n\
-                     KernelPageSize: {page_size_kb:>8} kB\n\
-                     MMUPageSize:    {page_size_kb:>8} kB\n\
-                     Locked:         {locked_kb:>8} kB\n\
-                     VmFlags: "
-                )?;
-            }
 
-            mm_mapping.write_vm_flags(sink);
-            sink.write(b"\n");
+                SmapsEntryStats {
+                    size_kb,
+                    rss_kb,
+                    pss_kb,
+                    shared_clean_kb,
+                    shared_dirty_kb,
+                    private_clean_kb,
+                    private_dirty_kb,
+                    anonymous_kb,
+                    locked_kb,
+                }
+            };
+
+            write_smaps_stats(sink, page_size_kb, &stats, mm_mapping)?;
 
             track_stub!(TODO("https://fxbug.dev/297444691"), "optional smaps fields");
         }
@@ -817,14 +970,411 @@ impl FileOps for ProcPagemapFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::mapping::MappingBackingMemory;
+    use crate::mm::memory::MemoryObject;
     use crate::mm::memory_accessor::MemoryAccessor;
     use crate::mm::{MappingName, MappingOptions, ProtectionFlags};
     use crate::task::KernelFeatures;
     use crate::testing::*;
-    use crate::vfs::{FileMapping, SeekTarget, VecOutputBuffer};
+    use crate::vfs::{
+        Anon, DirEntry, FileMapping, FsNodeInfo, NamespaceNode, SeekTarget, VecOutputBuffer,
+        anon_fs,
+    };
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
+
+    #[::fuchsia::test]
+    async fn test_write_map_formatting() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs_context = current_task.fs();
+            let root = fs_context.root();
+
+            let open_root_mapping = |filename: &str| {
+                let _ = root
+                    .create_node(
+                        &current_task,
+                        filename.into(),
+                        FileMode::from_bits(0o777 | FileMode::IFREG.bits()),
+                        DeviceId::NONE,
+                    )
+                    .expect("create_node");
+                let file =
+                    current_task.open_file(filename.into(), OpenFlags::RDWR).expect("open_file");
+                FileMapping::new(file, None).expect("FileMapping::new")
+            };
+            let make_custom_ino_mapping = |ino: u64, label: &'static str| {
+                let node = anon_fs(current_task.kernel()).create_node(
+                    ino,
+                    Anon {},
+                    FsNodeInfo::new(FileMode::from_bits(0o600), current_task.current_fscred()),
+                );
+                let _ = security::fs_node_init_anon(&current_task, &node, label);
+                let name = NamespaceNode::new_anonymous(DirEntry::new(node, None, label.into()));
+                let file = FileObject::new(
+                    &current_task,
+                    Box::new(PanickingFile),
+                    name,
+                    OpenFlags::RDONLY,
+                )
+                .expect("FileObject::new");
+                FileMapping::new(file, None).expect("FileMapping::new")
+            };
+
+            let normal_file = open_root_mapping("maps_fmt_normal.so");
+            let normal_ino = normal_file.node().ino;
+            let newline_file = open_root_mapping("maps_fmt_a\nb.so");
+            let newline_ino = newline_file.node().ino;
+            // Pre-padding header lengths of 72, 73, 74, and 83 bytes around MAPS_NAME_COLUMN (73).
+            let ino_col72 = make_custom_ino_mapping(10_000_000_000_000_000, "[col72]");
+            let ino_col73 = make_custom_ino_mapping(100_000_000_000_000_000, "[col73]");
+            let ino_col74 = make_custom_ino_mapping(1_000_000_000_000_000_000, "[col74]");
+            let ino_max = make_custom_ino_mapping(u64::MAX, "[ino_max]");
+
+            let vmo = Arc::new(MemoryObject::from(zx::Vmo::create(*PAGE_SIZE).expect("vmo")));
+            let backing_at = |base: u64, offset: u64| {
+                MappingBacking::Memory(MappingBackingMemory::new(
+                    UserAddress::from(base),
+                    Arc::clone(&vmo),
+                    offset,
+                ))
+            };
+
+            let flags_priv_anon = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS,
+            );
+            let flags_shared_anon = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS | MappingOptions::SHARED,
+            );
+            let flags_rx = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+                MappingOptions::empty(),
+            );
+            let flags_ro = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::empty(),
+            );
+            let flags_rwx = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                MappingOptions::empty(),
+            );
+            let flags_none_shared = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::empty(),
+                MappingOptions::SHARED,
+            );
+            let high_range =
+                UserAddress::from(0x1000_0000_0000_0000)..UserAddress::from(0x1000_0000_0000_1000);
+
+            let cases: Vec<(Range<UserAddress>, Mapping, String)> = vec![
+                (
+                    UserAddress::from(0u64)..UserAddress::from(0x1000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_priv_anon,
+                        MappingName::None,
+                        MappingMode::Eager,
+                    ),
+                    "00000000-00001000 rw-p 00000000 00:00 0 \n".to_string(),
+                ),
+                (
+                    UserAddress::from(0x0fff_f000u64)..UserAddress::from(0x1000_0000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_shared_anon,
+                        MappingName::None,
+                        MappingMode::Eager,
+                    ),
+                    "0ffff000-10000000 rw-s 00000000 00:00 0                                  /dev/zero (deleted)\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0xffff_0000u64)..UserAddress::from(0x1_0000_0000u64),
+                    Mapping::with_name(
+                        backing_at(0xffff_0000, 0xffff_0000),
+                        flags_rwx,
+                        MappingName::Stack,
+                        MappingMode::Eager,
+                    ),
+                    "ffff0000-100000000 rwxp ffff0000 00:00 0                                 [stack]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_1000u64)..UserAddress::from(0x7fab_cdef_2000u64),
+                    Mapping::with_name(
+                        backing_at(0x7fab_cdef_1000, 0x1_0000_0000),
+                        flags_none_shared,
+                        MappingName::Heap,
+                        MappingMode::Eager,
+                    ),
+                    "7fabcdef1000-7fabcdef2000 ---s 100000000 00:00 0                         [heap]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_2000u64)..UserAddress::from(0x7fab_cdef_3000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_rx,
+                        MappingName::Vdso,
+                        MappingMode::Eager,
+                    ),
+                    "7fabcdef2000-7fabcdef3000 r-xp 00000000 00:00 0                          [vdso]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_3000u64)..UserAddress::from(0x7fab_cdef_4000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_ro,
+                        MappingName::Vvar,
+                        MappingMode::Eager,
+                    ),
+                    "7fabcdef3000-7fabcdef4000 r--p 00000000 00:00 0                          [vvar]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_4000u64)..UserAddress::from(0x7fab_cdef_5000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_priv_anon,
+                        MappingName::Vma("dalvik".into()),
+                        MappingMode::Eager,
+                    ),
+                    "7fabcdef4000-7fabcdef5000 rw-p 00000000 00:00 0                          [anon:dalvik]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_5000u64)..UserAddress::from(0x7fab_cdef_6000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_shared_anon,
+                        MappingName::Vma("shmem".into()),
+                        MappingMode::Eager,
+                    ),
+                    "7fabcdef5000-7fabcdef6000 rw-s 00000000 00:00 0                          [anon_shmem:shmem]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_6000u64)..UserAddress::from(0x7fab_cdef_7000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_shared_anon,
+                        MappingName::Ashmem("region".into()),
+                        MappingMode::Eager,
+                    ),
+                    "7fabcdef6000-7fabcdef7000 rw-s 00000000 00:00 0                          /dev/ashmem/region\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_7000u64)..UserAddress::from(0x7fab_cdef_8000u64),
+                    Mapping::with_name(
+                        backing_at(0x7fab_cdef_7000, 0x2000),
+                        flags_rwx,
+                        MappingName::File(normal_file),
+                        MappingMode::Eager,
+                    ),
+                    format!(
+                        "{:<73}/maps_fmt_normal.so\n",
+                        format!("7fabcdef7000-7fabcdef8000 rwxp 00002000 00:00 {normal_ino} "),
+                    ),
+                ),
+                (
+                    UserAddress::from(0x7fab_cdef_8000u64)..UserAddress::from(0x7fab_cdef_9000u64),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_rwx,
+                        MappingName::File(newline_file),
+                        MappingMode::Eager,
+                    ),
+                    format!(
+                        "{:<73}/maps_fmt_a\\012b.so\n",
+                        format!("7fabcdef8000-7fabcdef9000 rwxp 00000000 00:00 {newline_ino} "),
+                    ),
+                ),
+                (
+                    high_range.clone(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_rwx,
+                        MappingName::File(ino_col72),
+                        MappingMode::Eager,
+                    ),
+                    // 72-byte header padded with 1 extra space so name starts at byte 73.
+                    "1000000000000000-1000000000001000 rwxp 00000000 00:00 10000000000000000  anon_inode:[col72]\n"
+                        .to_string(),
+                ),
+                (
+                    high_range.clone(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_rwx,
+                        MappingName::File(ino_col73),
+                        MappingMode::Eager,
+                    ),
+                    // Exact 73-byte header: 0 extra padding spaces, name starts at byte 73.
+                    "1000000000000000-1000000000001000 rwxp 00000000 00:00 100000000000000000 anon_inode:[col73]\n"
+                        .to_string(),
+                ),
+                (
+                    high_range,
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_rwx,
+                        MappingName::File(ino_col74),
+                        MappingMode::Eager,
+                    ),
+                    // 74-byte header exceeding MAPS_NAME_COLUMN: name starts immediately at byte 74.
+                    "1000000000000000-1000000000001000 rwxp 00000000 00:00 1000000000000000000 anon_inode:[col74]\n"
+                        .to_string(),
+                ),
+                (
+                    UserAddress::from(u64::MAX - 0x1_ffff)..UserAddress::from(u64::MAX - 0xffff),
+                    Mapping::with_name(
+                        backing_at(u64::MAX - 0x1_ffff, u64::MAX - 0xffff),
+                        flags_none_shared,
+                        MappingName::File(ino_max),
+                        MappingMode::Eager,
+                    ),
+                    // Worst-case 83-byte header: three 16-hex-digit fields and a 20-digit inode.
+                    "fffffffffffe0000-ffffffffffff0000 ---s ffffffffffff0000 00:00 18446744073709551615 anon_inode:[ino_max]\n"
+                        .to_string(),
+                ),
+            ];
+
+            let mm = current_task.mm().unwrap();
+            let state = mm.state.read();
+            let mut cache = FilePathCache::default();
+            for (idx, (range, map, expected)) in cases.iter().enumerate() {
+                let mut sink = DynamicFileBuf::default();
+                write_map(
+                    &current_task.task,
+                    Some(&fs_context),
+                    &mut sink,
+                    &state,
+                    range,
+                    map,
+                    &mut cache,
+                )
+                .expect("write_map");
+                let actual: Vec<u8> = sink.into();
+                assert_eq!(std::str::from_utf8(&actual).unwrap(), expected, "write_map case {idx}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_write_smaps_stats_formatting() {
+        let minimal_flags = MappingFlags::from_access_flags_and_options(
+            ProtectionFlags::empty(),
+            MappingOptions::ANONYMOUS,
+        );
+        let all_flags = MappingFlags::from_access_flags_and_options(
+            ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+            MappingOptions::SHARED
+                | MappingOptions::GROWSDOWN
+                | MappingOptions::DONTFORK
+                | MappingOptions::WIPEONFORK
+                | MappingOptions::DONT_EXPAND,
+        ) | MappingFlags::LOCKED
+            | MappingFlags::UFFD_MISSING;
+
+        let distinct_nonzero = SmapsEntryStats {
+            size_kb: 4096,
+            rss_kb: 2048,
+            pss_kb: 1024,
+            shared_clean_kb: 512,
+            shared_dirty_kb: 256,
+            private_clean_kb: 128,
+            private_dirty_kb: 96,
+            anonymous_kb: 48,
+            locked_kb: 24,
+        };
+
+        let cases = [
+            (4, SmapsEntryStats { size_kb: 0, ..Default::default() }, minimal_flags),
+            (4, SmapsEntryStats { size_kb: 8, ..Default::default() }, all_flags),
+            (16, SmapsEntryStats { size_kb: 64, ..Default::default() }, minimal_flags),
+            (64, SmapsEntryStats { size_kb: 99_999_999, ..Default::default() }, all_flags),
+            (4, distinct_nonzero, minimal_flags),
+            (16, distinct_nonzero, all_flags),
+            (64, distinct_nonzero, all_flags),
+            (
+                4,
+                SmapsEntryStats { size_kb: 4096, rss_kb: SMAPS_MAX_INLINE_KB, ..distinct_nonzero },
+                all_flags,
+            ),
+            (
+                4,
+                SmapsEntryStats {
+                    size_kb: 4096,
+                    locked_kb: SMAPS_MAX_INLINE_KB + 1,
+                    ..distinct_nonzero
+                },
+                all_flags,
+            ),
+            (
+                4,
+                SmapsEntryStats { size_kb: 100_000_000, rss_kb: 12, ..distinct_nonzero },
+                all_flags,
+            ),
+            (
+                16,
+                SmapsEntryStats { size_kb: u64::MAX, rss_kb: 100_000_000, ..distinct_nonzero },
+                minimal_flags,
+            ),
+        ];
+
+        for (idx, (page_size_kb, stats, flags)) in cases.iter().enumerate() {
+            let mapping = Mapping::with_name(
+                MappingBacking::PrivateAnonymous,
+                *flags,
+                MappingName::None,
+                MappingMode::Eager,
+            );
+            let mut flags_sink = DynamicFileBuf::default();
+            mapping.write_vm_flags(&mut flags_sink);
+            let vm_flags_bytes: Vec<u8> = flags_sink.into();
+            let vm_flags_str = std::str::from_utf8(&vm_flags_bytes).unwrap();
+
+            let expected = format!(
+                "Size:           {:>8} kB\n\
+                 Rss:            {:>8} kB\n\
+                 Pss:            {:>8} kB\n\
+                 Shared_Clean:   {:>8} kB\n\
+                 Shared_Dirty:   {:>8} kB\n\
+                 Private_Clean:  {:>8} kB\n\
+                 Private_Dirty:  {:>8} kB\n\
+                 Anonymous:      {:>8} kB\n\
+                 KernelPageSize: {:>8} kB\n\
+                 MMUPageSize:    {:>8} kB\n\
+                 Locked:         {:>8} kB\n\
+                 VmFlags: {vm_flags_str}\n",
+                stats.size_kb,
+                stats.rss_kb,
+                stats.pss_kb,
+                stats.shared_clean_kb,
+                stats.shared_dirty_kb,
+                stats.private_clean_kb,
+                stats.private_dirty_kb,
+                stats.anonymous_kb,
+                page_size_kb,
+                page_size_kb,
+                stats.locked_kb,
+            );
+
+            let mut sink = DynamicFileBuf::default();
+            write_smaps_stats(&mut sink, *page_size_kb, stats, &mapping)
+                .expect("write_smaps_stats");
+            let actual: Vec<u8> = sink.into();
+            assert_eq!(
+                std::str::from_utf8(&actual).unwrap(),
+                expected,
+                "write_smaps_stats case {idx}"
+            );
+        }
+    }
 
     #[::fuchsia::test]
     async fn test_pad_to_column_boundaries() {

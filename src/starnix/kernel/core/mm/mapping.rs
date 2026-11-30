@@ -304,10 +304,13 @@ impl Mapping {
         !self.flags.contains(MappingFlags::SHARED) && self.flags.contains(MappingFlags::ANONYMOUS)
     }
 
-    pub fn write_vm_flags(&self, sink: &mut DynamicFileBuf) {
-        // Linux defines ~38 three-byte VmFlags mnemonics ("xx ", <= 114 bytes), of which Starnix
-        // currently emits at most 15 (45 bytes).
-        let mut buf = [0u8; 128];
+    // Linux defines ~38 three-byte VmFlags mnemonics ("xx ", <= 114 bytes), of which Starnix
+    // currently emits at most 15 (45 bytes).
+    pub(super) const MAX_VM_FLAGS_LEN: usize = 64;
+
+    /// Formats this mapping's `/proc/[pid]/smaps` `VmFlags` mnemonics into `buf` and returns the
+    /// number of bytes written.
+    pub(super) fn format_vm_flags(&self, buf: &mut [u8; Self::MAX_VM_FLAGS_LEN]) -> usize {
         let mut len = 0;
         let mut push = |flag: &[u8]| {
             buf[len..len + flag.len()].copy_from_slice(flag);
@@ -406,6 +409,12 @@ impl Mapping {
         }
         // uw   -   userfaultfd wprotect pages tracking (since Linux 4.3)
         // ui   -   userfaultfd minor fault pages tracking (since Linux 5.13)
+        len
+    }
+
+    pub fn write_vm_flags(&self, sink: &mut DynamicFileBuf) {
+        let mut buf = [0u8; Self::MAX_VM_FLAGS_LEN];
+        let len = self.format_vm_flags(&mut buf);
         sink.write(&buf[..len]);
     }
 }
