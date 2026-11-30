@@ -3,11 +3,19 @@
 // found in the LICENSE file.
 
 #include <lib/elfldltl/layout.h>
+#include <lib/elfldltl/link.h>
 #include <lib/elfldltl/machine.h>
+#include <lib/elfldltl/memory.h>
 #include <lib/elfldltl/relocation.h>
+#include <lib/elfldltl/symbol.h>
+#include <lib/elfldltl/testing/diagnostics.h>
 #include <lib/elfldltl/testing/typed-test.h>
+#include <lib/fit/result.h>
 
+#include <algorithm>
+#include <array>
 #include <limits>
+#include <span>
 
 #include <gtest/gtest.h>
 
@@ -462,6 +470,135 @@ TYPED_TEST(ElfldltlRelocationTests, VisitSymbolicJmprelRela) {
     return false;
   }));
   EXPECT_EQ(1u, count);
+}
+
+template <class Image>
+bool AllZero(const Image& image) {
+  return std::ranges::all_of(std::as_bytes(std::span(image)),
+                             [](std::byte b) { return b == std::byte{0}; });
+}
+
+TYPED_TEST(ElfldltlRelocationTests, RelocateRelativeMisaligned) {
+  using Elf = typename TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Addr = typename RelocInfo::Addr;
+  using Rel = typename RelocInfo::Rel;
+  using Rela = typename RelocInfo::Rela;
+  using size_type = typename RelocInfo::size_type;
+
+  constexpr size_type kMisalignedOdd = sizeof(Addr) + 1;
+  // Half-word aligned (2 for 32-bit, 4 for 64-bit) checks natural alignment
+  // (sizeof(Addr)) even on hosts where alignof(Addr) < sizeof(Addr), and is
+  // also even so it is a valid RELR address entry.
+  constexpr size_type kMisalignedHalf = sizeof(Addr) + sizeof(Addr) / 2;
+
+  std::array<Addr, 4> image{};
+  elfldltl::DirectMemory memory{std::as_writable_bytes(std::span(image)), 0};
+
+  for (size_type offset : {kMisalignedOdd, kMisalignedHalf}) {
+    const Rela relocs[] = {
+        {offset, Rela::MakeInfo(0, kRelativeType), 0x1234},
+    };
+    RelocInfo info;
+    info.set_rela(relocs, 1);
+    elfldltl::testing::ExpectedSingleError diag{"misaligned address in RELATIVE relocation",
+                                                elfldltl::FileAddress{offset}};
+    elfldltl::RelocateRelative(diag, memory, info, 0x1000);
+  }
+
+  for (size_type offset : {kMisalignedOdd, kMisalignedHalf}) {
+    const Rel relocs[] = {
+        {offset, Rel::MakeInfo(0, kRelativeType)},
+    };
+    RelocInfo info;
+    info.set_rel(relocs, 1);
+    elfldltl::testing::ExpectedSingleError diag{"misaligned address in RELATIVE relocation",
+                                                elfldltl::FileAddress{offset}};
+    elfldltl::RelocateRelative(diag, memory, info, 0x1000);
+  }
+
+  {
+    constexpr Addr relocs[] = {
+        kMisalignedHalf,
+    };
+    RelocInfo info;
+    info.set_relr(relocs);
+    elfldltl::testing::ExpectedSingleError diag{"misaligned address in RELATIVE relocation",
+                                                elfldltl::FileAddress{kMisalignedHalf}};
+    elfldltl::RelocateRelative(diag, memory, info, 0x1000);
+  }
+
+  EXPECT_TRUE(AllZero(image));
+}
+
+// This satisfies the RelocateSymbolic Definition API, but nothing should use
+// it in the test below.
+template <class Elf, elfldltl::ElfMachine Machine>
+struct UnusedDefinition {
+  constexpr bool undefined_weak() const { return false; }
+  constexpr const Elf::Sym& symbol() const { return *symbol_; }
+  constexpr Elf::size_type bias() const { return 0; }
+  constexpr Elf::size_type tls_module_id() const { return 0; }
+  constexpr Elf::size_type static_tls_bias() const { return 0; }
+
+  template <class Diagnostics>
+  constexpr fit::result<bool, typename Elf::template TlsDescGot<Machine>> tls_desc(
+      Diagnostics& diag) const {
+    return fit::error{false};
+  }
+
+  constexpr Elf::template TlsDescGot<Machine> tls_desc_undefined_weak() const { return {}; }
+
+  const Elf::Sym* symbol_ = nullptr;
+};
+
+TYPED_TEST(ElfldltlRelocationTests, RelocateSymbolicMisaligned) {
+  using Elf = typename TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Addr = typename RelocInfo::Addr;
+  using Rela = typename RelocInfo::Rela;
+  using size_type = typename RelocInfo::size_type;
+  using Sym = typename Elf::Sym;
+  using Definition = UnusedDefinition<Elf, kTestMachine>;
+
+  constexpr size_type kMisalignedOdd = sizeof(Addr) + 1;
+  constexpr size_type kMisalignedHalf = sizeof(Addr) + sizeof(Addr) / 2;
+  constexpr uint32_t kAbsoluteType = static_cast<uint32_t>(TestType::kAbsolute);
+
+  std::array<Addr, 4> image{};
+  elfldltl::DirectMemory memory{std::as_writable_bytes(std::span(image)), 0};
+
+  elfldltl::SymbolInfo<Elf> symbol_info;
+  auto resolve = [](const Sym& sym, elfldltl::RelocateTls tls) -> fit::result<bool, Definition> {
+    ADD_FAILURE() << "misaligned relocation should not be resolved";
+    return fit::error{false};
+  };
+
+  for (size_type offset : {kMisalignedOdd, kMisalignedHalf}) {
+    const Rela relocs[] = {
+        {offset, Rela::MakeInfo(0, kAbsoluteType), 0x1234},
+    };
+    RelocInfo info;
+    info.set_rela(relocs, 0);
+
+    elfldltl::testing::ExpectedSingleError diag{"misaligned address in relocation",
+                                                elfldltl::FileAddress{offset}};
+    elfldltl::RelocateSymbolic<kTestMachine>(memory, diag, info, symbol_info, 0x1000, resolve);
+  }
+
+  {
+    constexpr uint32_t kNoneType = static_cast<uint32_t>(TestType::kNone);
+    const Rela relocs[] = {
+        {kMisalignedOdd, Rela::MakeInfo(0, kNoneType), 0},
+    };
+    RelocInfo info;
+    info.set_rela(relocs, 0);
+
+    elfldltl::testing::ExpectedSingleError diag{"R_*_NONE relocation record encountered"};
+    elfldltl::RelocateSymbolic<kTestMachine>(memory, diag, info, symbol_info, 0x1000, resolve);
+  }
+
+  EXPECT_TRUE(AllZero(image));
 }
 
 template <elfldltl::ElfMachine Machine>

@@ -23,7 +23,11 @@ namespace elfldltl {
 // the difference between runtime addresses and addresses that appear in the
 // relocation records.  This calls memory.Store(reloc_address, runtime_address)
 // or memory.StoreAdd(reloc_address, bias) to store the adjusted values.
-// Returns false iff any calls into the Memory object returned false.
+// Dynamic relocation records must target addresses naturally aligned for Addr
+// (sizeof(Addr)); any that don't are diagnosed as errors without touching
+// memory.
+// Returns false iff a Diagnostics call returned false, including for any
+// calls into the Memory object that returned false.
 template <class Diagnostics, class RelocInfo>
 constexpr bool RelocateRelative(
     Diagnostics& diag,
@@ -40,14 +44,25 @@ constexpr bool RelocateRelative(
       return true;
     }
 
+    constexpr bool Misaligned(size_type addr) {
+      return diag_.FormatError("misaligned address in RELATIVE relocation", FileAddress{addr});
+    }
+
     // RELA entry with separate addend.
     constexpr bool operator()(const RelocInfo::Rela& reloc) {
+      const size_type offset = reloc.offset;
+      if (offset % sizeof(Addr) != 0) [[unlikely]] {
+        return Misaligned(offset);
+      }
       auto addr = bias_ + reloc.addend();
-      return CheckStore(memory_.template Store<Addr>(reloc.offset, addr), reloc.offset);
+      return CheckStore(memory_.template Store<Addr>(offset, addr), offset);
     }
 
     // REL or RELR entry with addend in place.
     constexpr bool operator()(size_type addr) {
+      if (addr % sizeof(Addr) != 0) [[unlikely]] {
+        return Misaligned(addr);
+      }
       return CheckStore(memory_.template StoreAdd<Addr>(addr, bias_), addr);
     }
 
@@ -373,6 +388,16 @@ constexpr bool RelocateSymbolic(
   // Apply a single relocation record by dispatching on its type.
   auto relocate = [&](const auto& reloc) -> bool {
     const uint32_t type = reloc.type();
+
+    // Every relocation type applied here accesses at least one Addr-sized
+    // word at the record's offset, so dynamic relocation records must be
+    // naturally aligned to sizeof(Addr).
+    if (static_cast<Type>(type) != Type::kNone) {
+      const size_type offset = reloc.offset;
+      if (offset % sizeof(Addr) != 0) [[unlikely]] {
+        return diagnostics.FormatError("misaligned address in relocation"sv, FileAddress{offset});
+      }
+    }
 
     switch (static_cast<Type>(type)) {
       case Type::kNone:
