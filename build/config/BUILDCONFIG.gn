@@ -2032,12 +2032,12 @@ foreach(_target_type,
 
       _ext = get_path_info(script, "extension")
       if (_ext == "py" || _ext == "pyz") {
-        _new_args =
-            common_python_args + [ rebase_path(script, root_build_dir) ] + args
+        _new_args = common_python_args + python_forkserver_client_args +
+                    [ rebase_path(script, root_build_dir) ] + args
         if (!defined(inputs)) {
           inputs = []
         }
-        inputs += [ script ]
+        inputs += python_forkserver_client + [ script ]
         script = python_exe_src
         args = []
         args = _new_args
@@ -2373,11 +2373,11 @@ foreach(_target_type,
       ext = get_path_info(invoker.script, "extension")
       if (ext == "py" || ext == "pyz") {
         _invoker_script = python_exe_src
-        inputs += [ python_exe_src ]
+        inputs += [ python_exe_src ] + python_forkserver_client
 
         # Prepend _args with Python interpreter args.
         _new_python_args =
-            common_python_args +
+            common_python_args + python_forkserver_client_args +
             [ rebase_path(invoker.script, root_build_dir) ] + _args
         _args = []
         _args = _new_python_args
@@ -2406,8 +2406,9 @@ foreach(_target_type,
           python_exe_src,
           "//build/tracer/output_cacher.py",
         ]
+        inputs += python_forkserver_client
         _new_repro_check_args =
-            common_python_args + [
+            common_python_args + python_forkserver_client_args + [
               rebase_path("//build/tracer/output_cacher.py", root_build_dir),
               "--check-repeatability",
 
@@ -2509,8 +2510,9 @@ foreach(_target_type,
             _wrapper_script,
             _hermetic_inputs_file,
           ]
+          inputs += python_forkserver_client
           depfile = "${target_out_dir}/${target_name}.depfile"
-          args = common_python_args + [
+          args = common_python_args + python_forkserver_client_args + [
                    rebase_path(_wrapper_script, root_build_dir),
                    "--hermetic-inputs-file",
                    rebase_path(_hermetic_inputs_file, root_build_dir),
@@ -2639,8 +2641,9 @@ foreach(_target_type,
             scripts_safe_to_not_check !=
             scripts_safe_to_not_check + [ invoker.script ] - [ invoker.script ]
         if (!script_safe_to_not_check) {
+          inputs += python_forkserver_client
           _args = []
-          _args = common_python_args + [
+          _args = common_python_args + python_forkserver_client_args + [
                     rebase_path("//build/rbe/output_leak_scanner.py",
                                 root_build_dir),
                     "--label",
@@ -2681,6 +2684,7 @@ restat_wrapper_inputs = [
   python_exe_src,
   restat_wrapper,
 ]
+restat_wrapper_inputs += python_forkserver_client
 
 restat_rust_wrapper_inputs = []
 if (restat_rust) {

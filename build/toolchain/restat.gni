@@ -33,14 +33,16 @@ declare_args() {
 restat_command_launcher = {
   # Local-only execution may use this wrapper script directly.
   local = [
-    rebase_path(python_exe_src, root_build_dir),
-    "-S",
-    rebase_path(restat_wrapper, root_build_dir),
-    "--outputs",
-    "{{output}}",
-    "{{DEPFILE}}",
-    "--",
-  ]
+            rebase_path(python_exe_src, root_build_dir),
+            "-S",
+          ] + python_forkserver_client_args +
+          [
+            rebase_path(restat_wrapper, root_build_dir),
+            "--outputs",
+            "{{output}}",
+            "{{DEPFILE}}",
+            "--",
+          ]
 
   # For remote-building, --preserve_unchanged_output_mtime is sufficient to
   # preserve timestamps of unchanged outputs, and provide restat benefit.

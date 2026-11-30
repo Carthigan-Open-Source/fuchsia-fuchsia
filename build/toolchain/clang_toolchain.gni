@@ -177,16 +177,17 @@ template("clang_toolchain") {
       depfile_verifier = string_join(
               " ",
               [
-                rebase_path(python_exe_src, root_build_dir),
+                    rebase_path(python_exe_src, root_build_dir),
 
-                # Speed up startup time by not searching for
-                # site packages.
-                "-S",
-                rebase_path("//build/toolchain/verify_depfile.py",
-                            root_build_dir),
-                "--ignore-prefix=$rebased_rustc_prefix",
-                "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
-              ])
+                    # Speed up startup time by not searching for
+                    # site packages.
+                    "-S",
+                  ] + python_forkserver_client_args + [
+                    rebase_path("//build/toolchain/verify_depfile.py",
+                                root_build_dir),
+                    "--ignore-prefix=$rebased_rustc_prefix",
+                    "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
+                  ])
     }
 
     forward_variables_from(invoker, [ "use_strip" ])
