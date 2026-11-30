@@ -15,7 +15,7 @@ use fidl_fuchsia_time_alarms as fta;
 use fidl_fuchsia_ui_display_singleton as display_info;
 use fidl_fuchsia_ui_input::KeyboardReport;
 use fidl_fuchsia_ui_test_input::{
-    CoordinateUnit, KeyboardMarker, KeyboardRequest, KeyboardRequestStream,
+    CoordinateUnit, DisplayDimensions, KeyboardMarker, KeyboardRequest, KeyboardRequestStream,
     MediaButtonsDeviceMarker, MediaButtonsDeviceRequest, MediaButtonsDeviceRequestStream,
     MouseMarker, MouseRequest, MouseRequestStream,
     RegistryRegisterKeyboardAndGetDeviceInfoResponse,
@@ -150,9 +150,10 @@ async fn register_touch_screen(
     max_x: i64,
     min_y: i64,
     max_y: i64,
+    metadata: input_device_registry::SyntheticDeviceMetadata,
 ) -> input_device::DeviceId {
     let device = registry
-        .add_touchscreen_device(min_x, max_x, min_y, max_y)
+        .add_touchscreen_device(min_x, max_x, min_y, max_y, metadata)
         .await
         .expect("failed to create fake touchscreen device");
     let device_id = device.device_id;
@@ -168,14 +169,42 @@ async fn register_touch_screen(
     device_id
 }
 
+async fn resolve_touchscreen_dimensions(
+    coordinate_unit: Option<CoordinateUnit>,
+    display_dimensions: Option<DisplayDimensions>,
+) -> (i64, i64, i64, i64) {
+    match coordinate_unit {
+        Some(CoordinateUnit::PhysicalPixels) => {
+            let display_info_proxy = connect_to_protocol::<display_info::InfoMarker>()
+                .expect("failed to connect to display info service");
+            let display_dimensions = display_info_proxy
+                .get_metrics()
+                .await
+                .expect("failed to get display metrics")
+                .extent_in_px
+                .expect("display metrics missing extent in px");
+            (0, display_dimensions.width as i64, 0, display_dimensions.height as i64)
+        }
+        Some(CoordinateUnit::RegisteredDimensions) => {
+            let dimensions = display_dimensions.expect("missing dimensions");
+            if dimensions.min_x >= dimensions.max_x || dimensions.min_y >= dimensions.max_y {
+                panic!("invalid dimensions");
+            }
+            (dimensions.min_x, dimensions.max_x, dimensions.min_y, dimensions.max_y)
+        }
+        _ => (-1000, 1000, -1000, 1000),
+    }
+}
+
 async fn register_media_button(
     mut registry: input_device_registry::InputDeviceRegistry,
     scope: &fasync::Scope,
     device_server_end: fidl::endpoints::ServerEnd<MediaButtonsDeviceMarker>,
     got_input_reports_reader: AsyncEvent,
+    metadata: input_device_registry::SyntheticDeviceMetadata,
 ) -> input_device::DeviceId {
     let device = registry
-        .add_media_buttons_device()
+        .add_media_buttons_device(metadata)
         .await
         .expect("failed to create fake media buttons device");
     let device_id = device.device_id;
@@ -204,8 +233,10 @@ async fn register_keyboard(
     scope: &fasync::Scope,
     device_server_end: fidl::endpoints::ServerEnd<KeyboardMarker>,
     got_input_reports_reader: AsyncEvent,
+    metadata: input_device_registry::SyntheticDeviceMetadata,
 ) -> input_device::DeviceId {
-    let device = registry.add_keyboard_device().await.expect("failed to create fake keyboard");
+    let device =
+        registry.add_keyboard_device(metadata).await.expect("failed to create fake keyboard");
     let device_id = device.device_id;
 
     scope.spawn(async move {
@@ -224,8 +255,9 @@ async fn register_mouse(
     scope: &fasync::Scope,
     device_server_end: fidl::endpoints::ServerEnd<MouseMarker>,
     got_input_reports_reader: AsyncEvent,
+    metadata: input_device_registry::SyntheticDeviceMetadata,
 ) -> input_device::DeviceId {
-    let device = registry.add_mouse_device().await.expect("failed to create fake mouse");
+    let device = registry.add_mouse_device(metadata).await.expect("failed to create fake mouse");
     let device_id = device.device_id;
 
     scope.spawn(async move {
@@ -241,231 +273,263 @@ async fn register_mouse(
 
 /// Serves `fuchsia.ui.test.input.Registry`.
 pub async fn handle_registry_request_stream(request_stream: RegistryRequestStream) {
+    handle_registry_request_stream_with_factory(request_stream, |got_input_reports_reader| {
+        let input_device_registry = connect_to_protocol::<InputDeviceRegistryMarker>()
+            .expect("connect to input_device_registry");
+        let starnix_routed = std::path::Path::new(STARNIX_INPUT_DEVICE_REGISTRY_PATH).exists();
+        let starnix_registry = if starnix_routed {
+            connect_to_protocol_at_path::<InputDeviceRegistryMarker>(
+                STARNIX_INPUT_DEVICE_REGISTRY_PATH,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let starnix_connector = if starnix_routed {
+            Some(input_device::StarnixConnector::Path(
+                STARNIX_INPUT_DEVICE_REGISTRY_PATH.to_string(),
+            ))
+        } else {
+            None
+        };
+
+        input_device_registry::InputDeviceRegistry::new_with_starnix_connector(
+            input_device_registry,
+            starnix_registry,
+            starnix_connector,
+            got_input_reports_reader,
+        )
+    })
+    .await;
+}
+
+async fn handle_registry_request_stream_with_factory<F>(
+    request_stream: RegistryRequestStream,
+    registry_factory: F,
+) where
+    F: Fn(AsyncEvent) -> input_device_registry::InputDeviceRegistry,
+{
     request_stream
-        .try_for_each_concurrent(None, |request| async {
-            let input_device_registry = connect_to_protocol::<InputDeviceRegistryMarker>()
-                .expect("connect to input_device_registry");
-            let starnix_routed = std::path::Path::new(STARNIX_INPUT_DEVICE_REGISTRY_PATH).exists();
-            let starnix_registry = if starnix_routed {
-                connect_to_protocol_at_path::<InputDeviceRegistryMarker>(
-                    STARNIX_INPUT_DEVICE_REGISTRY_PATH,
-                )
-                .ok()
-            } else {
-                None
-            };
-            let starnix_connector = if starnix_routed {
-                Some(input_device::StarnixConnector::Path(
-                    STARNIX_INPUT_DEVICE_REGISTRY_PATH.to_string(),
-                ))
-            } else {
-                None
-            };
+        .try_for_each_concurrent(None, |request| {
             let got_input_reports_reader = AsyncEvent::new();
+            let registry = registry_factory(got_input_reports_reader.clone());
+            async move {
+                let scope = fasync::Scope::new();
 
-            let registry = input_device_registry::InputDeviceRegistry::new_with_starnix_connector(
-                input_device_registry,
-                starnix_registry,
-                starnix_connector,
-                got_input_reports_reader.clone(),
-            );
-            let scope = fasync::Scope::new();
+                match request {
+                    RegistryRequest::RegisterTouchScreen { payload, responder, .. } => {
+                        info!("register touchscreen");
+                        let device = payload
+                            .device
+                            .expect("no touchscreen device provided in registration request");
+                        let (min_x, max_x, min_y, max_y) = resolve_touchscreen_dimensions(
+                            payload.coordinate_unit,
+                            payload.display_dimensions,
+                        )
+                        .await;
 
-            match request {
-                RegistryRequest::RegisterTouchScreen { payload, responder, .. } => {
-                    info!("register touchscreen");
-                    let device = payload
-                        .device
-                        .expect("no touchscreen device provided in registration request");
-                    let (min_x, max_x, min_y, max_y) = match payload.coordinate_unit {
-                        Some(CoordinateUnit::PhysicalPixels) => {
-                            let display_info_proxy =
-                                connect_to_protocol::<display_info::InfoMarker>()
-                                    .expect("failed to connect to display info service");
-                            let display_dimensions = display_info_proxy
-                                .get_metrics()
-                                .await
-                                .expect("failed to get display metrics")
-                                .extent_in_px
-                                .expect("display metrics missing extent in px");
-                            (
-                                0,
-                                display_dimensions.width as i64,
-                                0,
-                                display_dimensions.height as i64,
-                            )
-                        }
-                        Some(CoordinateUnit::RegisteredDimensions) => {
-                            let dimensions =
-                                payload.display_dimensions.expect("missing dimensions");
-                            if dimensions.min_x >= dimensions.max_x
-                                || dimensions.min_y >= dimensions.max_y
-                            {
-                                panic!("invalid dimensions");
-                            }
-                            (dimensions.min_x, dimensions.max_x, dimensions.min_y, dimensions.max_y)
-                        }
-                        _ => (-1000, 1000, -1000, 1000),
-                    };
+                        register_touch_screen(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            Default::default(),
+                        )
+                        .await;
 
-                    register_touch_screen(
-                        registry,
-                        &scope,
-                        device,
-                        got_input_reports_reader,
-                        min_x,
-                        max_x,
-                        min_y,
-                        max_y,
-                    )
-                    .await;
+                        responder.send().expect("Failed to respond to RegisterTouchScreen request");
+                    }
+                    RegistryRequest::RegisterTouchScreenAndGetDeviceInfo {
+                        payload,
+                        responder,
+                        ..
+                    } => {
+                        info!("register touchscreen");
+                        let device = payload
+                            .device
+                            .expect("no touchscreen device provided in registration request");
+                        let (min_x, max_x, min_y, max_y) = resolve_touchscreen_dimensions(
+                            payload.coordinate_unit,
+                            payload.display_dimensions,
+                        )
+                        .await;
 
-                    responder.send().expect("Failed to respond to RegisterTouchScreen request");
+                        let device_id = register_touch_screen(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            input_device_registry::SyntheticDeviceMetadata {
+                                device_information: payload.device_information,
+                                physical_location: payload.physical_location,
+                                bus_type: payload.bus_type,
+                            },
+                        )
+                        .await;
+
+                        responder
+                            .send(RegistryRegisterTouchScreenAndGetDeviceInfoResponse {
+                                device_id: Some(device_id),
+                                ..Default::default()
+                            })
+                            .expect(
+                                "Failed to respond to RegisterTouchScreenAndGetDeviceInfo request",
+                            );
+                    }
+                    RegistryRequest::RegisterMediaButtonsDevice { payload, responder, .. } => {
+                        info!("register media buttons device");
+                        let device = payload
+                            .device
+                            .expect("no media buttons device provided in registration request");
+
+                        register_media_button(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            Default::default(),
+                        )
+                        .await;
+
+                        responder
+                            .send()
+                            .expect("Failed to respond to RegisterMediaButtonsDevice request");
+                    }
+                    RegistryRequest::RegisterMediaButtonsDeviceAndGetDeviceInfo {
+                        payload,
+                        responder,
+                        ..
+                    } => {
+                        info!("register media buttons device");
+                        let device = payload
+                            .device
+                            .expect("no media buttons device provided in registration request");
+
+                        let device_id = register_media_button(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            input_device_registry::SyntheticDeviceMetadata {
+                                device_information: payload.device_information,
+                                physical_location: payload.physical_location,
+                                bus_type: payload.bus_type,
+                            },
+                        )
+                        .await;
+
+                        responder
+                            .send(RegistryRegisterMediaButtonsDeviceAndGetDeviceInfoResponse {
+                                device_id: Some(device_id),
+                                ..Default::default()
+                            })
+                            .expect(
+                                "Failed to respond to RegisterMediaButtonsDeviceAndGetDeviceInfo request",
+                            );
+                    }
+                    RegistryRequest::RegisterKeyboard { payload, responder, .. } => {
+                        info!("register keyboard device");
+                        let device = payload
+                            .device
+                            .expect("no keyboard device provided in registration request");
+
+                        register_keyboard(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            Default::default(),
+                        )
+                        .await;
+
+                        responder.send().expect("Failed to respond to RegisterKeyboard request");
+                    }
+                    RegistryRequest::RegisterKeyboardAndGetDeviceInfo {
+                        payload,
+                        responder,
+                        ..
+                    } => {
+                        info!("register keyboard device");
+                        let device = payload
+                            .device
+                            .expect("no keyboard device provided in registration request");
+
+                        let device_id = register_keyboard(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            input_device_registry::SyntheticDeviceMetadata {
+                                device_information: payload.device_information,
+                                physical_location: payload.physical_location,
+                                bus_type: payload.bus_type,
+                            },
+                        )
+                        .await;
+
+                        responder
+                            .send(RegistryRegisterKeyboardAndGetDeviceInfoResponse {
+                                device_id: Some(device_id),
+                                ..Default::default()
+                            })
+                            .expect(
+                                "Failed to respond to RegisterKeyboardAndGetDeviceInfo request",
+                            );
+                    }
+                    RegistryRequest::RegisterMouse { payload, responder } => {
+                        info!("register mouse device");
+                        let device =
+                            payload.device.expect("no mouse provided in registration request");
+
+                        register_mouse(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            Default::default(),
+                        )
+                        .await;
+
+                        responder.send().expect("Failed to respond to RegisterMouse request");
+                    }
+                    RegistryRequest::RegisterMouseAndGetDeviceInfo { payload, responder } => {
+                        info!("register mouse device");
+                        let device =
+                            payload.device.expect("no mouse provided in registration request");
+
+                        let device_id = register_mouse(
+                            registry,
+                            &scope,
+                            device,
+                            got_input_reports_reader,
+                            input_device_registry::SyntheticDeviceMetadata {
+                                device_information: payload.device_information,
+                                physical_location: payload.physical_location,
+                                bus_type: payload.bus_type,
+                            },
+                        )
+                        .await;
+
+                        responder
+                            .send(RegistryRegisterMouseAndGetDeviceInfoResponse {
+                                device_id: Some(device_id),
+                                ..Default::default()
+                            })
+                            .expect("Failed to respond to RegisterMouse request");
+                    }
                 }
-                RegistryRequest::RegisterTouchScreenAndGetDeviceInfo {
-                    payload, responder, ..
-                } => {
-                    info!("register touchscreen");
-                    let device = payload
-                        .device
-                        .expect("no touchscreen device provided in registration request");
-                    let (min_x, max_x, min_y, max_y) = match payload.coordinate_unit {
-                        Some(CoordinateUnit::PhysicalPixels) => {
-                            let display_info_proxy =
-                                connect_to_protocol::<display_info::InfoMarker>()
-                                    .expect("failed to connect to display info service");
-                            let display_dimensions = display_info_proxy
-                                .get_metrics()
-                                .await
-                                .expect("failed to get display metrics")
-                                .extent_in_px
-                                .expect("display metrics missing extent in px");
-                            (
-                                0,
-                                display_dimensions.width as i64,
-                                0,
-                                display_dimensions.height as i64,
-                            )
-                        }
-                        Some(CoordinateUnit::RegisteredDimensions) => {
-                            let dimensions =
-                                payload.display_dimensions.expect("missing dimensions");
-                            if dimensions.min_x >= dimensions.max_x
-                                || dimensions.min_y >= dimensions.max_y
-                            {
-                                panic!("invalid dimensions");
-                            }
-                            (dimensions.min_x, dimensions.max_x, dimensions.min_y, dimensions.max_y)
-                        }
-                        _ => (-1000, 1000, -1000, 1000),
-                    };
 
-                    let device_id = register_touch_screen(
-                        registry,
-                        &scope,
-                        device,
-                        got_input_reports_reader,
-                        min_x,
-                        max_x,
-                        min_y,
-                        max_y,
-                    )
-                    .await;
-
-                    responder
-                        .send(RegistryRegisterTouchScreenAndGetDeviceInfoResponse {
-                            device_id: Some(device_id),
-                            ..Default::default()
-                        })
-                        .expect("Failed to respond to RegisterTouchScreenAndGetDeviceInfo request");
-                }
-                RegistryRequest::RegisterMediaButtonsDevice { payload, responder, .. } => {
-                    info!("register media buttons device");
-                    let device = payload
-                        .device
-                        .expect("no media buttons device provided in registration request");
-
-                    register_media_button(registry, &scope, device, got_input_reports_reader).await;
-
-                    responder
-                        .send()
-                        .expect("Failed to respond to RegisterMediaButtonsDevice request");
-                }
-                RegistryRequest::RegisterMediaButtonsDeviceAndGetDeviceInfo {
-                    payload,
-                    responder,
-                    ..
-                } => {
-                    info!("register media buttons device");
-                    let device = payload
-                        .device
-                        .expect("no media buttons device provided in registration request");
-
-                    let device_id =
-                        register_media_button(registry, &scope, device, got_input_reports_reader)
-                            .await;
-
-                    responder.send(RegistryRegisterMediaButtonsDeviceAndGetDeviceInfoResponse {
-                        device_id: Some(device_id),
-                        ..Default::default()
-                    }).expect(
-                        "Failed to respond to RegisterMediaButtonsDeviceAndGetDeviceInfo request",
-                    );
-                }
-                RegistryRequest::RegisterKeyboard { payload, responder, .. } => {
-                    info!("register keyboard device");
-                    let device = payload
-                        .device
-                        .expect("no keyboard device provided in registration request");
-
-                    register_keyboard(registry, &scope, device, got_input_reports_reader).await;
-
-                    responder.send().expect("Failed to respond to RegisterKeyboard request");
-                }
-                RegistryRequest::RegisterKeyboardAndGetDeviceInfo {
-                    payload, responder, ..
-                } => {
-                    info!("register keyboard device");
-                    let device = payload
-                        .device
-                        .expect("no keyboard device provided in registration request");
-
-                    let device_id =
-                        register_keyboard(registry, &scope, device, got_input_reports_reader).await;
-
-                    responder
-                        .send(RegistryRegisterKeyboardAndGetDeviceInfoResponse {
-                            device_id: Some(device_id),
-                            ..Default::default()
-                        })
-                        .expect("Failed to respond to RegisterKeyboardAndGetDeviceInfo request");
-                }
-                RegistryRequest::RegisterMouse { payload, responder } => {
-                    info!("register mouse device");
-                    let device = payload.device.expect("no mouse provided in registration request");
-
-                    register_mouse(registry, &scope, device, got_input_reports_reader).await;
-
-                    responder.send().expect("Failed to respond to RegisterMouse request");
-                }
-                RegistryRequest::RegisterMouseAndGetDeviceInfo { payload, responder } => {
-                    info!("register mouse device");
-                    let device = payload.device.expect("no mouse provided in registration request");
-
-                    let device_id =
-                        register_mouse(registry, &scope, device, got_input_reports_reader).await;
-
-                    responder
-                        .send(RegistryRegisterMouseAndGetDeviceInfoResponse {
-                            device_id: Some(device_id),
-                            ..Default::default()
-                        })
-                        .expect("Failed to respond to RegisterMouse request");
-                }
+                scope.join().await;
+                Ok(())
             }
-
-            scope.join().await;
-            Ok(())
         })
         .await
         .expect("failed to serve test realm factory request stream");
@@ -1064,11 +1128,12 @@ async fn handle_mouse_request_stream(
 
 #[cfg(test)]
 mod tests {
-    // Most of the functions in this file need to bind to FIDL services in
-    // this component's environment to do their work, but a component can't
-    // modify its own environment. Hence, we can't validate those functions.
-    //
-    // However, we can (and do) validate derive_key_sequence().
+    // Functions that connect to ambient protocols in this component's environment (such as
+    // `handle_registry_request_stream` and `CoordinateUnit::PhysicalPixels` in
+    // `resolve_touchscreen_dimensions`) cannot be exercised directly in hermetic unit tests.
+    // However, we test `derive_key_sequence`, `resolve_touchscreen_dimensions` (non-ambient arms),
+    // `handle_media_buttons_device_request_stream`, and
+    // `handle_registry_request_stream_with_factory` using fake FIDL proxies.
 
     use super::{
         KeyboardReport, Usages, derive_key_sequence, handle_media_buttons_device_request_stream,
@@ -1306,5 +1371,612 @@ mod tests {
             _ = handler_fut.fuse() => panic!("handler exited early"),
             _ = test_fut.fuse() => (),
         }
+    }
+
+    fn start_test_registry_server(
+        sm_proxy: fidl_fuchsia_input_injection::InputDeviceRegistryProxy,
+        starnix_proxy: Option<fidl_fuchsia_input_injection::InputDeviceRegistryProxy>,
+    ) -> (fidl_fuchsia_ui_test_input::RegistryProxy, impl futures::Future<Output = ()>) {
+        let (registry_proxy, registry_stream) = fidl::endpoints::create_proxy_and_stream::<
+            fidl_fuchsia_ui_test_input::RegistryMarker,
+        >();
+        let server_fut = super::handle_registry_request_stream_with_factory(
+            registry_stream,
+            move |got_input_reports_reader| {
+                super::input_device_registry::InputDeviceRegistry::new(
+                    sm_proxy.clone(),
+                    starnix_proxy.clone(),
+                    got_input_reports_reader,
+                )
+            },
+        );
+        (registry_proxy, server_fut)
+    }
+
+    async fn accept_synthetic_device_registration(
+        stream: &mut fidl_fuchsia_input_injection::InputDeviceRegistryRequestStream,
+        assigned_device_id: u32,
+        open_reader: bool,
+    ) -> (
+        fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest,
+        fidl_fuchsia_input_report::DeviceDescriptor,
+        fidl_fuchsia_input_report::InputDeviceProxy,
+        Option<fidl_fuchsia_input_report::InputReportsReaderV2Proxy>,
+    ) {
+        use futures::StreamExt;
+        let req = stream.next().await.unwrap().unwrap();
+        match req {
+            fidl_fuchsia_input_injection::InputDeviceRegistryRequest::RegisterSyntheticDevice {
+                mut payload,
+                responder,
+            } => {
+                let device_proxy = payload.device.take().unwrap().into_proxy();
+                let descriptor = device_proxy.get_descriptor().await.unwrap();
+                let reader_proxy = if open_reader {
+                    let (reader_proxy, reader_server_end) = fidl::endpoints::create_proxy::<
+                        fidl_fuchsia_input_report::InputReportsReaderV2Marker,
+                    >();
+                    device_proxy.get_input_reports_reader_v2(reader_server_end, 10).await.unwrap();
+                    Some(reader_proxy)
+                } else {
+                    None
+                };
+                responder
+                    .send(Ok(
+                        &fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(assigned_device_id),
+                            ..Default::default()
+                        },
+                    ))
+                    .unwrap();
+                (payload, descriptor, device_proxy, reader_proxy)
+            }
+            _ => panic!("unexpected InputDeviceRegistryRequest"),
+        }
+    }
+
+    fn assert_touch_contact_ranges(
+        descriptor: &fidl_fuchsia_input_report::DeviceDescriptor,
+        expected_x: (i64, i64),
+        expected_y: (i64, i64),
+    ) {
+        let contacts = descriptor
+            .touch
+            .as_ref()
+            .and_then(|t| t.input.as_ref())
+            .and_then(|i| i.contacts.as_ref())
+            .expect("missing touchscreen contacts");
+        assert!(!contacts.is_empty());
+        for contact in contacts {
+            assert_eq!(
+                contact.position_x.as_ref().unwrap().range,
+                fidl_fuchsia_input_report::Range { min: expected_x.0, max: expected_x.1 }
+            );
+            assert_eq!(
+                contact.position_y.as_ref().unwrap().range,
+                fidl_fuchsia_input_report::Range { min: expected_y.0, max: expected_y.1 }
+            );
+            assert_eq!(
+                contact.contact_width.as_ref().unwrap().range,
+                fidl_fuchsia_input_report::Range { min: expected_x.0, max: expected_x.1 }
+            );
+            assert_eq!(
+                contact.contact_height.as_ref().unwrap().range,
+                fidl_fuchsia_input_report::Range { min: expected_y.0, max: expected_y.1 }
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn resolve_touchscreen_dimensions_defaults_and_registered() {
+        use fidl_fuchsia_ui_test_input::{CoordinateUnit, DisplayDimensions};
+
+        assert_eq!(
+            super::resolve_touchscreen_dimensions(None, None).await,
+            (-1000, 1000, -1000, 1000)
+        );
+        assert_eq!(
+            super::resolve_touchscreen_dimensions(Some(CoordinateUnit::Default), None).await,
+            (-1000, 1000, -1000, 1000)
+        );
+        assert_eq!(
+            super::resolve_touchscreen_dimensions(
+                Some(CoordinateUnit::from_primitive_allow_unknown(99)),
+                None,
+            )
+            .await,
+            (-1000, 1000, -1000, 1000)
+        );
+        assert_eq!(
+            super::resolve_touchscreen_dimensions(
+                Some(CoordinateUnit::RegisteredDimensions),
+                Some(DisplayDimensions { min_x: 10, max_x: 1090, min_y: 20, max_y: 2420 }),
+            )
+            .await,
+            (10, 1090, 20, 2420)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "missing dimensions")]
+    fn resolve_touchscreen_dimensions_panics_when_missing_dimensions() {
+        use fidl_fuchsia_ui_test_input::CoordinateUnit;
+        let mut executor = fuchsia_async::TestExecutor::new();
+        executor.run_singlethreaded(super::resolve_touchscreen_dimensions(
+            Some(CoordinateUnit::RegisteredDimensions),
+            None,
+        ));
+    }
+
+    #[test_case::test_case(100, 100, 0, 100 ; "min_x_eq_max_x")]
+    #[test_case::test_case(101, 100, 0, 100 ; "min_x_gt_max_x")]
+    #[test_case::test_case(0, 100, 200, 200 ; "min_y_eq_max_y")]
+    #[test_case::test_case(0, 100, 201, 200 ; "min_y_gt_max_y")]
+    #[should_panic(expected = "invalid dimensions")]
+    fn resolve_touchscreen_dimensions_panics_on_invalid_bounds(
+        min_x: i64,
+        max_x: i64,
+        min_y: i64,
+        max_y: i64,
+    ) {
+        use fidl_fuchsia_ui_test_input::{CoordinateUnit, DisplayDimensions};
+        let mut executor = fuchsia_async::TestExecutor::new();
+        executor.run_singlethreaded(super::resolve_touchscreen_dimensions(
+            Some(CoordinateUnit::RegisteredDimensions),
+            Some(DisplayDimensions { min_x, max_x, min_y, max_y }),
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn register_keyboard_and_get_device_info_propagates_metadata() {
+        use fidl_fuchsia_input::BusType;
+        use fidl_fuchsia_input_injection::InputDeviceRegistryMarker;
+        use fidl_fuchsia_input_report::DeviceInformation;
+        use fidl_fuchsia_ui_test_input::{
+            KeyboardMarker, RegistryRegisterKeyboardAndGetDeviceInfoRequest,
+        };
+        use futures::FutureExt;
+
+        let (sm_proxy, mut sm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (registry_proxy, server_fut) =
+            start_test_registry_server(sm_proxy, Some(starnix_proxy));
+
+        let custom_info = DeviceInformation {
+            vendor_id: Some(0x18d1),
+            product_id: Some(0x4ee7),
+            version: Some(2),
+            polling_rate: Some(125),
+            manufacturer_name: Some("Acme".to_string()),
+            product_name: Some("Test Keyboard".to_string()),
+            serial_number: Some("kb-123".to_string()),
+            ..Default::default()
+        };
+
+        let sm_fut = async {
+            let (payload, descriptor, _dev_proxy, _reader_proxy) =
+                accept_synthetic_device_registration(&mut sm_stream, 101, true).await;
+            assert_eq!(payload.source_device_id, None);
+            assert_eq!(payload.physical_location.as_deref(), Some("usb-1-1/input0"));
+            assert_eq!(payload.bus_type, Some(BusType::Usb));
+            assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+            (_dev_proxy, _reader_proxy)
+        };
+
+        let starnix_fut = async {
+            let (payload, descriptor, dev_proxy, _) =
+                accept_synthetic_device_registration(&mut starnix_stream, 202, false).await;
+            assert_eq!(payload.source_device_id, Some(101));
+            assert_eq!(payload.physical_location.as_deref(), Some("usb-1-1/input0"));
+            assert_eq!(payload.bus_type, Some(BusType::Usb));
+            assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+            dev_proxy
+        };
+
+        let client_fut = async {
+            let (kb_proxy, kb_server_end) = fidl::endpoints::create_proxy::<KeyboardMarker>();
+            let res = registry_proxy
+                .register_keyboard_and_get_device_info(
+                    RegistryRegisterKeyboardAndGetDeviceInfoRequest {
+                        device: Some(kb_server_end),
+                        device_information: Some(custom_info.clone()),
+                        physical_location: Some("usb-1-1/input0".to_string()),
+                        bus_type: Some(BusType::Usb),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.device_id, Some(101));
+            std::mem::drop(kb_proxy);
+            std::mem::drop(registry_proxy);
+        };
+
+        let (_, _, _, _) =
+            futures::join!(server_fut.fuse(), sm_fut.fuse(), starnix_fut.fuse(), client_fut.fuse());
+    }
+
+    #[fuchsia::test]
+    async fn register_touchscreen_and_get_device_info_propagates_metadata() {
+        use fidl_fuchsia_input::BusType;
+        use fidl_fuchsia_input_injection::InputDeviceRegistryMarker;
+        use fidl_fuchsia_input_report::DeviceInformation;
+        use fidl_fuchsia_ui_test_input::{
+            CoordinateUnit, DisplayDimensions, RegistryRegisterTouchScreenAndGetDeviceInfoRequest,
+            TouchScreenMarker,
+        };
+        use futures::FutureExt;
+
+        let (sm_proxy, mut sm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (registry_proxy, server_fut) =
+            start_test_registry_server(sm_proxy, Some(starnix_proxy));
+
+        let custom_info = DeviceInformation {
+            vendor_id: Some(0x18d1),
+            product_id: Some(0x5040),
+            version: Some(3),
+            polling_rate: Some(240),
+            manufacturer_name: Some("Google".to_string()),
+            product_name: Some("Test Touch".to_string()),
+            serial_number: Some("ts-456".to_string()),
+            ..Default::default()
+        };
+
+        let sm_fut = async {
+            let (payload, descriptor, dev_proxy, reader_proxy) =
+                accept_synthetic_device_registration(&mut sm_stream, 303, true).await;
+            assert_eq!(payload.source_device_id, None);
+            assert_eq!(payload.physical_location.as_deref(), Some("virt-touch/0"));
+            assert_eq!(payload.bus_type, Some(BusType::Virtual));
+            assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+            assert_touch_contact_ranges(&descriptor, (10, 1090), (20, 2420));
+            (dev_proxy, reader_proxy)
+        };
+
+        let starnix_fut = async {
+            let (payload, descriptor, dev_proxy, _) =
+                accept_synthetic_device_registration(&mut starnix_stream, 404, false).await;
+            assert_eq!(payload.source_device_id, Some(303));
+            assert_eq!(payload.physical_location.as_deref(), Some("virt-touch/0"));
+            assert_eq!(payload.bus_type, Some(BusType::Virtual));
+            assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+            assert_touch_contact_ranges(&descriptor, (10, 1090), (20, 2420));
+            dev_proxy
+        };
+
+        let client_fut = async {
+            let (ts_proxy, ts_server_end) = fidl::endpoints::create_proxy::<TouchScreenMarker>();
+            let res = registry_proxy
+                .register_touch_screen_and_get_device_info(
+                    RegistryRegisterTouchScreenAndGetDeviceInfoRequest {
+                        device: Some(ts_server_end),
+                        coordinate_unit: Some(CoordinateUnit::RegisteredDimensions),
+                        display_dimensions: Some(DisplayDimensions {
+                            min_x: 10,
+                            max_x: 1090,
+                            min_y: 20,
+                            max_y: 2420,
+                        }),
+                        device_information: Some(custom_info.clone()),
+                        physical_location: Some("virt-touch/0".to_string()),
+                        bus_type: Some(BusType::Virtual),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.device_id, Some(303));
+            std::mem::drop(ts_proxy);
+            std::mem::drop(registry_proxy);
+        };
+
+        let (_, _, _, _) =
+            futures::join!(server_fut.fuse(), sm_fut.fuse(), starnix_fut.fuse(), client_fut.fuse());
+    }
+
+    #[fuchsia::test]
+    async fn register_media_buttons_and_mouse_and_get_device_info_propagates_metadata() {
+        use fidl_fuchsia_input::BusType;
+        use fidl_fuchsia_input_injection::InputDeviceRegistryMarker;
+        use fidl_fuchsia_input_report::DeviceInformation;
+        use fidl_fuchsia_ui_test_input::{
+            MediaButtonsDeviceMarker, MouseMarker,
+            RegistryRegisterMediaButtonsDeviceAndGetDeviceInfoRequest,
+            RegistryRegisterMouseAndGetDeviceInfoRequest,
+        };
+        use futures::FutureExt;
+
+        let (sm_proxy, mut sm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (registry_proxy, server_fut) =
+            start_test_registry_server(sm_proxy, Some(starnix_proxy));
+
+        let mb_info = DeviceInformation {
+            vendor_id: Some(0x18d1),
+            product_id: Some(0x5010),
+            product_name: Some("Test Media Buttons".to_string()),
+            ..Default::default()
+        };
+        let mouse_info = DeviceInformation {
+            vendor_id: Some(0x046d),
+            product_id: Some(0xc077),
+            product_name: Some("Test Mouse".to_string()),
+            ..Default::default()
+        };
+
+        let sm_fut = async {
+            let (mb_payload, mb_desc, mb_dev, mb_reader) =
+                accept_synthetic_device_registration(&mut sm_stream, 501, true).await;
+            assert_eq!(mb_payload.source_device_id, None);
+            assert_eq!(mb_payload.physical_location.as_deref(), Some("gpio-keys/0"));
+            assert_eq!(mb_payload.bus_type, Some(BusType::Host));
+            assert_eq!(mb_desc.device_information, Some(mb_info.clone()));
+
+            let (mouse_payload, mouse_desc, mouse_dev, mouse_reader) =
+                accept_synthetic_device_registration(&mut sm_stream, 502, true).await;
+            assert_eq!(mouse_payload.source_device_id, None);
+            assert_eq!(mouse_payload.physical_location.as_deref(), Some("usb-mouse/0"));
+            assert_eq!(mouse_payload.bus_type, Some(BusType::Usb));
+            assert_eq!(mouse_desc.device_information, Some(mouse_info.clone()));
+
+            (mb_dev, mb_reader, mouse_dev, mouse_reader)
+        };
+
+        let starnix_fut = async {
+            let (mb_payload, mb_desc, mb_dev, _) =
+                accept_synthetic_device_registration(&mut starnix_stream, 601, false).await;
+            assert_eq!(mb_payload.source_device_id, Some(501));
+            assert_eq!(mb_payload.physical_location.as_deref(), Some("gpio-keys/0"));
+            assert_eq!(mb_payload.bus_type, Some(BusType::Host));
+            assert_eq!(mb_desc.device_information, Some(mb_info.clone()));
+
+            let (mouse_payload, mouse_desc, mouse_dev, _) =
+                accept_synthetic_device_registration(&mut starnix_stream, 602, false).await;
+            assert_eq!(mouse_payload.source_device_id, Some(502));
+            assert_eq!(mouse_payload.physical_location.as_deref(), Some("usb-mouse/0"));
+            assert_eq!(mouse_payload.bus_type, Some(BusType::Usb));
+            assert_eq!(mouse_desc.device_information, Some(mouse_info.clone()));
+
+            (mb_dev, mouse_dev)
+        };
+
+        let client_fut = async {
+            let (mb_proxy, mb_server_end) =
+                fidl::endpoints::create_proxy::<MediaButtonsDeviceMarker>();
+            let mb_res = registry_proxy
+                .register_media_buttons_device_and_get_device_info(
+                    RegistryRegisterMediaButtonsDeviceAndGetDeviceInfoRequest {
+                        device: Some(mb_server_end),
+                        device_information: Some(mb_info.clone()),
+                        physical_location: Some("gpio-keys/0".to_string()),
+                        bus_type: Some(BusType::Host),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(mb_res.device_id, Some(501));
+
+            let (mouse_proxy, mouse_server_end) = fidl::endpoints::create_proxy::<MouseMarker>();
+            let mouse_res = registry_proxy
+                .register_mouse_and_get_device_info(RegistryRegisterMouseAndGetDeviceInfoRequest {
+                    device: Some(mouse_server_end),
+                    device_information: Some(mouse_info.clone()),
+                    physical_location: Some("usb-mouse/0".to_string()),
+                    bus_type: Some(BusType::Usb),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(mouse_res.device_id, Some(502));
+
+            std::mem::drop(mb_proxy);
+            std::mem::drop(mouse_proxy);
+            std::mem::drop(registry_proxy);
+        };
+
+        let (_, _, _, _) =
+            futures::join!(server_fut.fuse(), sm_fut.fuse(), starnix_fut.fuse(), client_fut.fuse());
+    }
+
+    #[fuchsia::test]
+    async fn register_and_get_device_info_defaults_when_device_info_omitted() {
+        use fidl_fuchsia_input_injection::InputDeviceRegistryMarker;
+        use fidl_fuchsia_ui_test_input::{
+            KeyboardMarker, MediaButtonsDeviceMarker, MouseMarker,
+            RegistryRegisterKeyboardAndGetDeviceInfoRequest,
+            RegistryRegisterMediaButtonsDeviceAndGetDeviceInfoRequest,
+            RegistryRegisterMouseAndGetDeviceInfoRequest,
+            RegistryRegisterTouchScreenAndGetDeviceInfoRequest, TouchScreenMarker,
+        };
+        use futures::FutureExt;
+
+        let (sm_proxy, mut sm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (registry_proxy, server_fut) = start_test_registry_server(sm_proxy, None);
+
+        let sm_fut = async {
+            let (kb_p, kb_d, kb_dev, kb_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 11, true).await;
+            assert_eq!(kb_p.physical_location, None);
+            assert_eq!(kb_p.bus_type, None);
+            assert_eq!(kb_d.device_information, Some(super::new_fake_device_info()));
+
+            let (ts_p, ts_d, ts_dev, ts_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 12, true).await;
+            assert_eq!(ts_p.physical_location, None);
+            assert_eq!(ts_p.bus_type, None);
+            assert_eq!(ts_d.device_information, None);
+            assert_touch_contact_ranges(&ts_d, (-1000, 1000), (-1000, 1000));
+
+            let (mb_p, mb_d, mb_dev, mb_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 13, true).await;
+            assert_eq!(mb_p.physical_location, None);
+            assert_eq!(mb_p.bus_type, None);
+            assert_eq!(mb_d.device_information, None);
+
+            let (mouse_p, mouse_d, mouse_dev, mouse_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 14, true).await;
+            assert_eq!(mouse_p.physical_location, None);
+            assert_eq!(mouse_p.bus_type, None);
+            assert_eq!(mouse_d.device_information, Some(super::new_fake_device_info()));
+
+            (kb_dev, kb_r, ts_dev, ts_r, mb_dev, mb_r, mouse_dev, mouse_r)
+        };
+
+        let client_fut = async {
+            let (kb_proxy, kb_server_end) = fidl::endpoints::create_proxy::<KeyboardMarker>();
+            let kb_res = registry_proxy
+                .register_keyboard_and_get_device_info(
+                    RegistryRegisterKeyboardAndGetDeviceInfoRequest {
+                        device: Some(kb_server_end),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(kb_res.device_id, Some(11));
+
+            let (ts_proxy, ts_server_end) = fidl::endpoints::create_proxy::<TouchScreenMarker>();
+            let ts_res = registry_proxy
+                .register_touch_screen_and_get_device_info(
+                    RegistryRegisterTouchScreenAndGetDeviceInfoRequest {
+                        device: Some(ts_server_end),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(ts_res.device_id, Some(12));
+
+            let (mb_proxy, mb_server_end) =
+                fidl::endpoints::create_proxy::<MediaButtonsDeviceMarker>();
+            let mb_res = registry_proxy
+                .register_media_buttons_device_and_get_device_info(
+                    RegistryRegisterMediaButtonsDeviceAndGetDeviceInfoRequest {
+                        device: Some(mb_server_end),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(mb_res.device_id, Some(13));
+
+            let (mouse_proxy, mouse_server_end) = fidl::endpoints::create_proxy::<MouseMarker>();
+            let mouse_res = registry_proxy
+                .register_mouse_and_get_device_info(RegistryRegisterMouseAndGetDeviceInfoRequest {
+                    device: Some(mouse_server_end),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(mouse_res.device_id, Some(14));
+
+            std::mem::drop(kb_proxy);
+            std::mem::drop(ts_proxy);
+            std::mem::drop(mb_proxy);
+            std::mem::drop(mouse_proxy);
+            std::mem::drop(registry_proxy);
+        };
+
+        let (_, _, _) = futures::join!(server_fut.fuse(), sm_fut.fuse(), client_fut.fuse());
+    }
+
+    #[fuchsia::test]
+    async fn legacy_register_requests_forward_default_metadata() {
+        use fidl_fuchsia_input_injection::InputDeviceRegistryMarker;
+        use fidl_fuchsia_ui_test_input::{
+            KeyboardMarker, MediaButtonsDeviceMarker, MouseMarker, RegistryRegisterKeyboardRequest,
+            RegistryRegisterMediaButtonsDeviceRequest, RegistryRegisterMouseRequest,
+            RegistryRegisterTouchScreenRequest, TouchScreenMarker,
+        };
+        use futures::FutureExt;
+
+        let (sm_proxy, mut sm_stream) =
+            fidl::endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (registry_proxy, server_fut) = start_test_registry_server(sm_proxy, None);
+
+        let sm_fut = async {
+            let (kb_p, kb_d, kb_dev, kb_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 21, true).await;
+            assert_eq!(kb_p.physical_location, None);
+            assert_eq!(kb_p.bus_type, None);
+            assert_eq!(kb_d.device_information, Some(super::new_fake_device_info()));
+
+            let (ts_p, ts_d, ts_dev, ts_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 22, true).await;
+            assert_eq!(ts_p.physical_location, None);
+            assert_eq!(ts_p.bus_type, None);
+            assert_eq!(ts_d.device_information, None);
+            assert_touch_contact_ranges(&ts_d, (-1000, 1000), (-1000, 1000));
+
+            let (mb_p, mb_d, mb_dev, mb_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 23, true).await;
+            assert_eq!(mb_p.physical_location, None);
+            assert_eq!(mb_p.bus_type, None);
+            assert_eq!(mb_d.device_information, None);
+
+            let (mouse_p, mouse_d, mouse_dev, mouse_r) =
+                accept_synthetic_device_registration(&mut sm_stream, 24, true).await;
+            assert_eq!(mouse_p.physical_location, None);
+            assert_eq!(mouse_p.bus_type, None);
+            assert_eq!(mouse_d.device_information, Some(super::new_fake_device_info()));
+
+            (kb_dev, kb_r, ts_dev, ts_r, mb_dev, mb_r, mouse_dev, mouse_r)
+        };
+
+        let client_fut = async {
+            let (kb_proxy, kb_server_end) = fidl::endpoints::create_proxy::<KeyboardMarker>();
+            registry_proxy
+                .register_keyboard(RegistryRegisterKeyboardRequest {
+                    device: Some(kb_server_end),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (ts_proxy, ts_server_end) = fidl::endpoints::create_proxy::<TouchScreenMarker>();
+            registry_proxy
+                .register_touch_screen(RegistryRegisterTouchScreenRequest {
+                    device: Some(ts_server_end),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (mb_proxy, mb_server_end) =
+                fidl::endpoints::create_proxy::<MediaButtonsDeviceMarker>();
+            registry_proxy
+                .register_media_buttons_device(RegistryRegisterMediaButtonsDeviceRequest {
+                    device: Some(mb_server_end),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (mouse_proxy, mouse_server_end) = fidl::endpoints::create_proxy::<MouseMarker>();
+            registry_proxy
+                .register_mouse(RegistryRegisterMouseRequest {
+                    device: Some(mouse_server_end),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            std::mem::drop(kb_proxy);
+            std::mem::drop(ts_proxy);
+            std::mem::drop(mb_proxy);
+            std::mem::drop(mouse_proxy);
+            std::mem::drop(registry_proxy);
+        };
+
+        let (_, _, _) = futures::join!(server_fut.fuse(), sm_fut.fuse(), client_fut.fuse());
     }
 }
