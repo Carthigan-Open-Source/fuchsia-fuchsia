@@ -2427,6 +2427,19 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
             self.assertFalse(config.tui)
             self.assertEqual(invocation.top_build_command_prefix(), [])
 
+    def test_non_rbe_does_not_read_reproxy_configs(self) -> None:
+        context = self.create_context(rbe=False, resultstore="none")
+        with mock.patch.object(
+            main_build.FuchsiaBuildContext,
+            "get_reproxy_configs",
+            side_effect=AssertionError("should not read reproxy configs"),
+        ):
+            with self.mock_invocation_context():
+                invocation = main_build.BuildInvocation(context)
+                config = invocation.top_build_wrap_config()
+                self.assertFalse(config.needs_reproxy_rbe)
+                self.assertEqual(config.reproxy_cfgs, [])
+
     def test_dry_run_forwarding(self) -> None:
         context = self.create_context(dry_run=True)
         with self.mock_invocation_context():

@@ -1670,6 +1670,10 @@ class BuildInvocation(object):
             )
         )
 
+        reproxy_cfgs: list[pathlib.Path] = (
+            list(context.get_reproxy_configs()) if context.rbe_enabled else []
+        )
+
         return top_build_wrap.Config(
             build_dir=context.build_dir,
             log_dir=self.log_dir,
@@ -1679,7 +1683,7 @@ class BuildInvocation(object):
             collect_system_profile=context.config.profile,
             needs_reproxy_rbe=context.rbe_enabled,
             python_forkserver=context.config.python_forkserver,
-            reproxy_cfgs=context.get_reproxy_configs(),
+            reproxy_cfgs=reproxy_cfgs,
             enable_resultstore=context.config.resultstore in ("all", "ninja"),
             pre_build_uploads=pre_build_uploads,
             post_build_uploads=post_build_uploads,

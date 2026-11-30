@@ -219,7 +219,9 @@ class SignalManagedProcess:
                 # We determine the final return code here for the exception.
                 # If the process exited via our signal, its rc will reflect that.
                 final_rc = process.returncode
-                if final_rc < 0:
+                if final_rc is None:
+                    final_rc = 128 + received_signum
+                elif final_rc < 0:
                     final_rc = 128 - final_rc
                 raise BuildInterruptedError(final_rc, received_signum)
 

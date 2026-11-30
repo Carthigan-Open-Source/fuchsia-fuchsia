@@ -145,6 +145,29 @@ class SignalUtilsTest(unittest.TestCase):
         self.assertEqual(cm.exception.signum, signal.SIGTERM)
 
     @mock.patch.object(signal, "signal")
+    def test_wait_and_forward_signals_none_rc_fallback(
+        self,
+        mock_signal: mock.Mock,
+    ) -> None:
+        """Verify None returncode falls back to 128 + signum when interrupted."""
+        mock_managed = make_mock_managed_process(returncode=None)
+
+        def side_effect() -> int:
+            for call in mock_signal.call_args_list:
+                if call.args[0] == signal.SIGTERM:
+                    handler = call.args[1]
+                    handler(signal.SIGTERM, None)
+            raise RuntimeError("interrupted before wait completed")
+
+        mock_managed.wait.side_effect = side_effect
+
+        with self.assertRaises(signal_utils.BuildInterruptedError) as cm:
+            self._wait_and_forward_signals(mock_managed)
+
+        self.assertEqual(cm.exception.return_code, 128 + signal.SIGTERM)
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)
+
+    @mock.patch.object(signal, "signal")
     def test_wait_and_forward_signals_multiple_succession(
         self,
         mock_signal: mock.Mock,
