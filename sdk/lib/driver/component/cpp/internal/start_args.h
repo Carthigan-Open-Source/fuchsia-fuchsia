@@ -19,7 +19,7 @@ inline zx::result<std::string> ProgramValue(const fuchsia_data::wire::Dictionary
                                             std::string_view key) {
   if (program.has_entries()) {
     for (auto& entry : program.entries()) {
-      if (!std::equal(key.begin(), key.end(), entry.key.begin())) {
+      if (entry.key.get() != key) {
         continue;
       }
       if (!entry.value.has_value() || !entry.value->is_str()) {
@@ -39,11 +39,10 @@ inline zx::result<std::string> ProgramValue(const std::optional<fuchsia_data::Di
       if (key != entry.key()) {
         continue;
       }
-      auto value = entry.value()->str();
-      if (!value.has_value()) {
+      if (!entry.value() || !entry.value()->str().has_value()) {
         return zx::error(ZX_ERR_WRONG_TYPE);
       }
-      return zx::ok(value.value());
+      return zx::ok(entry.value()->str().value());
     }
   }
   return zx::error(ZX_ERR_NOT_FOUND);
@@ -54,7 +53,7 @@ inline zx::result<std::vector<std::string>> ProgramValueAsVector(
     const fuchsia_data::wire::Dictionary& program, std::string_view key) {
   if (program.has_entries()) {
     for (auto& entry : program.entries()) {
-      if (!std::equal(key.begin(), key.end(), entry.key.begin())) {
+      if (entry.key.get() != key) {
         continue;
       }
       if (!entry.value.has_value() || !entry.value->is_str_vec()) {
@@ -85,7 +84,7 @@ inline zx::result<std::vector<std::string>> ProgramValueAsVector(
         continue;
       }
 
-      if (entry_value->Which() != fuchsia_data::DictionaryValue::Tag::kStrVec) {
+      if (!entry_value || entry_value->Which() != fuchsia_data::DictionaryValue::Tag::kStrVec) {
         return zx::error(ZX_ERR_WRONG_TYPE);
       }
 
@@ -101,7 +100,7 @@ inline zx::result<std::vector<fuchsia_data::wire::Dictionary>> ProgramValueAsObj
     return zx::error(ZX_ERR_NOT_FOUND);
   }
   for (auto& entry : program.entries()) {
-    if (!std::equal(key.begin(), key.end(), entry.key.begin())) {
+    if (entry.key.get() != key) {
       continue;
     }
     if (!entry.value.has_value() || !entry.value->is_obj_vec()) {
@@ -132,7 +131,7 @@ inline zx::result<std::vector<fuchsia_data::Dictionary>> ProgramValueAsObjVector
       continue;
     }
 
-    if (entry_value->Which() != fuchsia_data::DictionaryValue::Tag::kObjVec) {
+    if (!entry_value || entry_value->Which() != fuchsia_data::DictionaryValue::Tag::kObjVec) {
       return zx::error(ZX_ERR_WRONG_TYPE);
     }
 
@@ -145,7 +144,7 @@ inline zx::result<fidl::UnownedClientEnd<fuchsia_io::Directory>> NsValue(
     const fidl::VectorView<fuchsia_component_runner::wire::ComponentNamespaceEntry>& entries,
     std::string_view path) {
   for (auto& entry : entries) {
-    if (std::equal(path.begin(), path.end(), entry.path().begin())) {
+    if (entry.path().get() == path) {
       return zx::ok<fidl::UnownedClientEnd<fuchsia_io::Directory>>(entry.directory());
     }
   }
