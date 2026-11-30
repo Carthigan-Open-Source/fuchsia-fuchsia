@@ -7,10 +7,13 @@
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -426,6 +429,65 @@ TEST(NetlinkAuditTest, AuditRequestWithoutAckDoesNotNotifyEpoll) {
   struct nlmsgerr err{};
   memcpy(&err, buf + NLMSG_HDRLEN, sizeof(err));
   EXPECT_EQ(err.error, -EINVAL);
+}
+
+TEST(NetlinkAuditTest, AuditUnderHeldKernelLocks) {
+  fbl::unique_fd audit_fd = OpenNetlinkAuditSocket();
+  ASSERT_TRUE(audit_fd.is_valid());
+  ASSERT_THAT(RegisterAsAuditDaemon(audit_fd.get()), SyscallResultIsOk());
+  auto unregister =
+      fit::defer([&] { EXPECT_THAT(UnregisterAuditDaemon(audit_fd.get()), SyscallResultIsOk()); });
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Drain any queued messages so `epoll_ctl` registers an active wait entry on `audit_fd`.
+  char buf[NETLINK_BUF_SIZE]{};
+  while (ReceiveNetlinkMessage(audit_fd.get(), buf, sizeof(buf), /*wait=*/false).is_ok()) {
+  }
+
+  fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+  struct epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = audit_fd.get();
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, audit_fd.get(), &ev), SyscallSucceeds());
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_restricted_test_t:s0", [&] {
+    // Triggers an SELinux AVC audit while holding memory-manager locks.
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    void* addr = mmap(/*addr=*/nullptr, page_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, /*fd=*/-1, /*offset=*/0);
+    ASSERT_NE(addr, MAP_FAILED) << strerror(errno);
+    auto unmap = fit::defer([&] { munmap(addr, page_size); });
+    EXPECT_THAT(mprotect(addr, page_size, PROT_READ | PROT_EXEC), SyscallFailsWithErrno(EACCES));
+
+    // Triggers an SELinux AVC audit while holding thread-group rlimit locks.
+    struct rlimit lim{};
+    ASSERT_THAT(getrlimit(RLIMIT_NOFILE, &lim), SyscallSucceeds());
+    ASSERT_GT(lim.rlim_max, 0u);
+    struct rlimit reduced{};
+    reduced.rlim_max = lim.rlim_max - 1;
+    reduced.rlim_cur = std::min(lim.rlim_cur, reduced.rlim_max);
+    EXPECT_THAT(setrlimit(RLIMIT_NOFILE, &reduced), SyscallFailsWithErrno(EACCES));
+  }));
+
+  constexpr int kEpollTimeoutMs = 5000;
+  struct epoll_event ready{};
+  ASSERT_THAT(epoll_wait(epfd.get(), &ready, /*maxevents=*/1, /*timeout=*/kEpollTimeoutMs),
+              SyscallSucceedsWithValue(1));
+  EXPECT_NE(ready.events & EPOLLIN, 0u);
+
+  bool saw_execmem = false;
+  bool saw_setrlimit = false;
+  while (!saw_execmem || !saw_setrlimit) {
+    std::string avc = ReadNextAvcMessage(audit_fd.get());
+    ASSERT_FALSE(avc.empty());
+    if (avc.find("{ execmem }") != std::string::npos) {
+      saw_execmem = true;
+    }
+    if (avc.find("{ setrlimit }") != std::string::npos) {
+      saw_setrlimit = true;
+    }
+  }
 }
 
 TEST(NetlinkAuditTest, AvcHexEscapesComm) {

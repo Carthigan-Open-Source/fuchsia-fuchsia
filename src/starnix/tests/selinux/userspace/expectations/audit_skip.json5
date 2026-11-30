@@ -6,6 +6,7 @@
         // These tests do not produce any useful audit logs.
         "NetlinkAuditTest.AuditRequestWithoutAckDoesNotNotifyEpoll",
         "NetlinkAuditTest.AuditResponseNotifiesEpoll",
+        "NetlinkAuditTest.AuditUnderHeldKernelLocks",
         "NetlinkAuditTest.AvcHexEscapesComm",
         "NetlinkAuditTest.ChildDaemonReadsParentsMessageFromNewSocket",
         "NetlinkAuditTest.DeregisterInexistentAuditDaemon",

@@ -4,6 +4,8 @@
 
 use crate::task::{ArgNameAndValue, Kernel};
 use crate::vfs::socket::AuditNetlinkClient;
+use futures::future::poll_fn;
+use futures::task::AtomicWaker;
 use linux_uapi::{
     AUDIT_CONFIG_CHANGE, AUDIT_FAIL_PANIC, AUDIT_FAIL_PRINTK, AUDIT_FAIL_SILENT,
     AUDIT_FIRST_USER_MSG, AUDIT_FIRST_USER_MSG2, AUDIT_GET, AUDIT_LAST_USER_MSG,
@@ -17,7 +19,9 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::{audit_status, error, pid_t};
 use std::collections::VecDeque;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::Poll;
 use std::time::SystemTime;
 
 /// Default maximum number of queued audit messages when `audit_backlog_limit` is not specified.
@@ -57,10 +61,12 @@ enum AuditMode {
     Enabled,
 }
 
-/// Registered audit daemon client and its PID.
+/// Registered audit daemon client, its PID, and pending wakeup state.
 struct AttachedClient {
     client: Arc<AuditNetlinkClient>,
     pid: pid_t,
+    /// Whether the background notifier task should deliver a `POLLIN` wakeup to `client`.
+    notify_pending: bool,
 }
 
 /// Mutable audit sink, queue, and configuration state guarded by `AuditSinkLock`.
@@ -170,19 +176,64 @@ impl AuditSinkState {
     }
 }
 
+/// Shared state between `AuditLogger` and its background wakeup task.
+struct AuditSink {
+    state: LockDepMutex<AuditSinkState, AuditSinkLock>,
+    waker: AtomicWaker,
+    /// Set by `AuditLogger::drop` without locking `state` so teardown is safe while holding
+    /// another terminal lock (such as `ExpandoLock`).
+    closed: AtomicBool,
+}
+
 /// Audit logging subsystem managing audit records and daemon registration.
 pub struct AuditLogger {
     /// Audit mode configured by the kernel command line.
     audit_mode: AuditMode,
-    /// Mutable sink, queue, and configuration state.
-    state: LockDepMutex<AuditSinkState, AuditSinkLock>,
+    /// Shared sink state and notifier waker.
+    sink: Arc<AuditSink>,
     /// Monotonic counter for audit serial numbers.
     serial_counter: AtomicCounter<u64>,
 }
 
+impl Drop for AuditLogger {
+    fn drop(&mut self) {
+        self.sink.closed.store(true, Ordering::Release);
+        self.sink.waker.wake();
+    }
+}
+
 impl AuditLogger {
     pub fn new(kernel: &Kernel) -> Self {
-        Self::from_cmdline(kernel.cmdline_args_iter())
+        let logger = Self::from_cmdline(kernel.cmdline_args_iter());
+        if !logger.is_disabled() {
+            let sink = Arc::downgrade(&logger.sink);
+            kernel.kthreads.spawn_future(move || Self::run_notifier(sink), "audit_notifier");
+        }
+        logger
+    }
+
+    /// Delivers `POLLIN` notifications to the attached `AuditNetlinkClient` on a dedicated task so
+    /// `audit_log()` callers never acquire wait-queue or epoll locks while holding kernel locks.
+    async fn run_notifier(sink: Weak<AuditSink>) {
+        poll_fn(|cx| {
+            let Some(sink) = sink.upgrade() else {
+                return Poll::Ready(());
+            };
+            // Register before checking `notify_pending` and `closed` so concurrent wakeups and
+            // teardown are never missed.
+            sink.waker.register(cx.waker());
+            let client = {
+                let mut state = sink.state.lock();
+                state.attached.as_mut().and_then(|attached| {
+                    std::mem::take(&mut attached.notify_pending).then(|| attached.client.clone())
+                })
+            };
+            if let Some(client) = client {
+                client.notify();
+            }
+            if sink.closed.load(Ordering::Acquire) { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
     }
 
     fn from_cmdline<'a>(cmdline_iter: impl Iterator<Item = ArgNameAndValue<'a>>) -> Self {
@@ -203,7 +254,11 @@ impl AuditLogger {
         }
         Self {
             audit_mode,
-            state: LockDepMutex::new(state),
+            sink: Arc::new(AuditSink {
+                state: LockDepMutex::new(state),
+                waker: AtomicWaker::new(),
+                closed: AtomicBool::new(false),
+            }),
             // Audit event serial numbers start at 1 (0 is reserved to indicate an error in
             // `auparse_get_serial(3)`).
             serial_counter: AtomicCounter::new(1),
@@ -241,12 +296,12 @@ impl AuditLogger {
         // locks.
         let audit_message = self.prepend_audit_metadata(audit_formatter);
 
-        let mut notify_client = None;
+        let mut should_wake = false;
         let mut loss_reason = None;
         {
-            let mut state = self.state.lock();
+            let mut state = self.sink.state.lock();
             let now = now();
-            if let Some(client) = state.attached.as_ref().map(|attached| attached.client.clone()) {
+            if state.attached.is_some() {
                 // Check backlog capacity before rate limit so backlog drops do not consume rate
                 // quota.
                 // TODO: https://fxbug.dev/440090442 - implement backlog waiting while attached.
@@ -259,7 +314,10 @@ impl AuditLogger {
                         audit_type,
                         message: audit_message.into_bytes(),
                     });
-                    notify_client = Some(client);
+                    if let Some(attached) = state.attached.as_mut() {
+                        attached.notify_pending = true;
+                    }
+                    should_wake = true;
                 }
             } else if !state.check_rate_limit(now) {
                 // Enforce rate limiting before echoing to klog so bursts cannot flood klog.
@@ -279,25 +337,31 @@ impl AuditLogger {
             }
         }
 
-        if let Some(client) = notify_client {
-            client.notify();
+        if should_wake {
+            self.sink.waker.wake();
         }
         loss_reason
     }
 
     /// Pulls the next audit log from the backlog if `client` is the registered audit daemon.
     pub fn read_audit_log(&self, client: &Arc<AuditNetlinkClient>) -> Option<AuditMessage> {
-        let mut state = self.state.lock();
+        let mut state = self.sink.state.lock();
         if !state.is_attached(client) {
             return None;
         }
-        state.messages.pop_front()
+        let msg = state.messages.pop_front();
+        if state.messages.is_empty() {
+            if let Some(attached) = state.attached.as_mut() {
+                attached.notify_pending = false;
+            }
+        }
+        msg
     }
 
     /// Detaches `client` from the `AuditLogger` if it matches the currently registered client.
     pub fn detach_client(&self, client: &Arc<AuditNetlinkClient>) {
         let detached = {
-            let mut state = self.state.lock();
+            let mut state = self.sink.state.lock();
             if state.is_attached(client) {
                 state.detach(self.audit_mode == AuditMode::Enabled)
             } else {
@@ -338,10 +402,11 @@ impl AuditLogger {
             return error!(EINVAL);
         }
 
-        let (config_change, _detached) = {
-            let mut state = self.state.lock();
+        let (config_change, should_wake, _detached) = {
+            let mut state = self.sink.state.lock();
 
             let mut config_change = None;
+            let mut should_wake = false;
             let mut detached = None;
             if status.mask & AUDIT_STATUS_PID != 0 {
                 if status.pid == 0 {
@@ -358,8 +423,13 @@ impl AuditLogger {
                 } else if state.attached.is_some() {
                     return error!(EEXIST);
                 } else {
-                    state.attached =
-                        Some(AttachedClient { client: client.clone(), pid: caller_pid });
+                    let notify_pending = !state.messages.is_empty();
+                    state.attached = Some(AttachedClient {
+                        client: client.clone(),
+                        pid: caller_pid,
+                        notify_pending,
+                    });
+                    should_wake = notify_pending;
                     config_change = Some(format!("new audit sink attached pid={caller_pid}"));
                 }
             }
@@ -381,9 +451,12 @@ impl AuditLogger {
                 state.lost = 0;
             }
 
-            (config_change, detached)
+            (config_change, should_wake, detached)
         };
 
+        if should_wake {
+            self.sink.waker.wake();
+        }
         if let Some(message) = config_change {
             self.audit_log(AUDIT_CONFIG_CHANGE as u16, || message);
         }
@@ -392,7 +465,7 @@ impl AuditLogger {
 
     /// Returns the current audit logger configuration and counters as an `audit_status`.
     pub fn get_status(&self) -> audit_status {
-        let state = self.state.lock();
+        let state = self.sink.state.lock();
         audit_status {
             mask: Default::default(),
             enabled: u32::from(!self.is_disabled()),
@@ -410,7 +483,7 @@ impl AuditLogger {
 
     /// Returns the number of queued audit messages visible to `client`.
     pub fn get_backlog_count(&self, client: &Arc<AuditNetlinkClient>) -> usize {
-        let state = self.state.lock();
+        let state = self.sink.state.lock();
         if state.is_attached(client) {
             return state.messages.len();
         }
@@ -443,6 +516,7 @@ pub struct AuditMessage {
 mod tests {
     use super::*;
     use regex_lite::Regex;
+    use starnix_sync::ExpandoLock;
     use starnix_uapi::errno;
 
     fn logger_from_args(args: &[&str]) -> AuditLogger {
@@ -491,7 +565,7 @@ mod tests {
     #[::fuchsia::test]
     fn rate_limit_window_and_loss_log_throttling() {
         let logger = logger_from_args(&["audit=1"]);
-        logger.state.lock().rate_limit = 2;
+        logger.sink.state.lock().rate_limit = 2;
 
         let t0 = zx::MonotonicInstant::from_nanos(10_000_000_000);
         assert_eq!(logger.audit_log_at(AUDIT_USER as u16, || "msg1", || t0), None);
@@ -556,7 +630,7 @@ mod tests {
         let client = Arc::new(AuditNetlinkClient::new(logger.clone()));
         attach_client(&logger, 100, &client);
         assert!(logger.read_audit_log(&client).is_some());
-        logger.state.lock().rate_limit = 2;
+        logger.sink.state.lock().rate_limit = 2;
 
         let t0 = zx::MonotonicInstant::from_nanos(20_000_000_000);
         // Consumes slot 1/2 and fills the 1-entry backlog.
@@ -581,7 +655,7 @@ mod tests {
     #[::fuchsia::test]
     fn fail_silent_suppresses_loss_warnings() {
         let logger = logger_from_args(&["audit=1", "audit_backlog_limit=1"]);
-        logger.state.lock().fail_action = AUDIT_FAIL_SILENT;
+        logger.sink.state.lock().fail_action = AUDIT_FAIL_SILENT;
 
         let t0 = zx::MonotonicInstant::from_nanos(30_000_000_000);
         assert_eq!(logger.audit_log_at(AUDIT_USER as u16, || "first", || t0), None);
@@ -593,7 +667,7 @@ mod tests {
     #[should_panic(expected = "audit: backlog limit exceeded")]
     fn fail_panic_on_overflow() {
         let logger = logger_from_args(&["audit=1", "audit_backlog_limit=1"]);
-        logger.state.lock().fail_action = AUDIT_FAIL_PANIC;
+        logger.sink.state.lock().fail_action = AUDIT_FAIL_PANIC;
 
         let t0 = zx::MonotonicInstant::from_nanos(40_000_000_000);
         logger.audit_log_at(AUDIT_USER as u16, || "first", || t0);
@@ -729,5 +803,15 @@ mod tests {
         unspecified.detach_client(&client);
         assert_eq!(unspecified.get_status().backlog, 0);
         assert_eq!(unspecified.get_status().lost, 0);
+    }
+
+    #[::fuchsia::test]
+    fn dropping_logger_under_terminal_lock_does_not_panic() {
+        let logger = logger_from_args(&[]);
+        // Simulates losing a concurrent `Expando::get_or_init()` race, which drops the unused
+        // `AuditLogger` while `ExpandoLock` (a terminal lock) is held.
+        let expando_lock: LockDepMutex<(), ExpandoLock> = LockDepMutex::new(());
+        let _guard = expando_lock.lock();
+        drop(logger);
     }
 }
