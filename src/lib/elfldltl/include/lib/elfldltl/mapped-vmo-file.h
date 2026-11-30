@@ -9,6 +9,8 @@
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
 
+#include <utility>
+
 #include "memory.h"
 
 namespace elfldltl {
@@ -28,18 +30,21 @@ class MappedVmoFile : public DirectMemory {
 
   MappedVmoFile(MappedVmoFile&& other) noexcept
       : DirectMemory(other.image(), other.base()),
-        mapped_size_(other.mapped_size_),
-        vmar_(other.vmar_->get()) {
+        mapped_size_(std::exchange(other.mapped_size_, 0)),
+        vmar_(std::exchange(other.vmar_, {})) {
     other.set_image({});
-    other.mapped_size_ = 0;
+    other.set_base(0);
   }
 
   MappedVmoFile& operator=(MappedVmoFile&& other) noexcept {
     auto old_image = image();
     set_image(other.image());
     other.set_image(old_image);
+    auto old_base = base();
     set_base(other.base());
+    other.set_base(old_base);
     std::swap(mapped_size_, other.mapped_size_);
+    std::swap(vmar_, other.vmar_);
     return *this;
   }
 

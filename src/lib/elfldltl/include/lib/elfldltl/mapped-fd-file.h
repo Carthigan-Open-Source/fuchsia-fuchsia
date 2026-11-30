@@ -26,13 +26,16 @@ class MappedFdFile : public DirectMemory {
 
   MappedFdFile(MappedFdFile&& other) noexcept : DirectMemory(other.image(), other.base()) {
     other.set_image({});
+    other.set_base(0);
   }
 
   MappedFdFile& operator=(MappedFdFile&& other) noexcept {
     auto old_image = image();
     set_image(other.image());
     other.set_image(old_image);
+    auto old_base = base();
     set_base(other.base());
+    other.set_base(old_base);
     return *this;
   }
 
