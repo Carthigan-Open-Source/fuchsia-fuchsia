@@ -7,6 +7,6 @@
      <!-- Firmware prebuilts for vim3 -->
     <package name="fuchsia/prebuilt/third_party/firmware/vim3"
              path="prebuilt/third_party/firmware/vim3"
-             version="u-boot:4e6cc1558377579a3fc519f5c1bccf75ec340ea3"/>
+             version="u-boot:348f57507b9da9e38f426978e800624b0182dc06"/>
   </packages>
 </manifest>

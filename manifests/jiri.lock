@@ -161,8 +161,8 @@
     },
     {
         "package": "fuchsia/prebuilt/third_party/firmware/vim3",
-        "version": "u-boot:4e6cc1558377579a3fc519f5c1bccf75ec340ea3",
-        "instance_id": "Kg_Vh3Sk4pMeAhzu0j3KvkFZSVFbQOv-8PdblZMPiCcC"
+        "version": "u-boot:348f57507b9da9e38f426978e800624b0182dc06",
+        "instance_id": "L7rOlyg-tDoP7mjYKquTS0SFQ1TiHHwfLKzLN5NX5YAC"
     },
     {
         "package": "fuchsia/shac/linux-amd64",
