@@ -129,6 +129,16 @@ fx_cc_test_binary(
     srcs = ["watchpoint_test_exe.cc"],
 )
 
+# Inferior used by zxdump_collector_unittest.cc.
+# Don't sanitize the test program in ways that give it too much accessible
+# memory (e.g. multi-terabyte ASan shadow VMOs) to fit into a dump.
+# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "uses-shadow" ]
+fx_cc_test_binary(
+    name = "zxdump_test_child",
+    srcs = ["zxdump_test_child.cc"],
+    visibility = ["//src/developer/debug/debug_agent:__pkg__"],
+)
+
 # Preserve GN dependency on shared_library(":debug_agent_test_so"), which
 # propagates headers via public_deps in GN while Bazel uses dynamic_deps + deps.
 # @bazel2gn:raw_attribute:deps = [ ":debug_agent_test_so" ]
