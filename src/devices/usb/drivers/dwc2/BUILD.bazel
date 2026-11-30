@@ -52,7 +52,7 @@ cc_library(
         "//src/devices/lib/dma-buffer",
         "//src/devices/usb/lib/fuchsia.hardware.usb.dwc2:fuchsia.hardware.usb.dwc2_cpp",
         "//src/devices/usb/lib/usb:descriptors",
-        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server-sdk",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
         "@fuchsia_sdk//fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
         "@fuchsia_sdk//fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",

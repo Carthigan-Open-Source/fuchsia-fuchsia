@@ -55,7 +55,7 @@ inline std::string FormatSyslogPrintf(const char* fmt, ...) {
 
 #define FDF_LOG(severity, ...) FX_LOGS(severity) << ::usb::internal::FormatSyslogPrintf(__VA_ARGS__)
 #else
-#include "sdk/lib/driver/logging/cpp/logger.h"  // nogncheck
+#include <lib/driver/logging/cpp/logger.h>  // nogncheck
 #endif
 
 #include <lib/fit/defer.h>
