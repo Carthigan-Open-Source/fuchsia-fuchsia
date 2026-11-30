@@ -12,7 +12,6 @@ driver_bind_rules("ot_radio_bind") {
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.nordic.platform",
-    "//src/devices/bind/fuchsia.platform",
   ]
 }
 

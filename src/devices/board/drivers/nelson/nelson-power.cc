@@ -71,6 +71,10 @@ zx_status_t AddMlbComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
                   .data = std::move(persisted_metadata.value()),
               }},
           },
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,ina231"),
+          },
   });
 
   const auto kI2cRules = std::vector{
@@ -133,6 +137,10 @@ zx_status_t AddSpeakerComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
                   .id = fuchsia_hardware_ti_metadata::Ina231Metadata::kSerializableName,
                   .data = std::move(persisted_metadata.value()),
               }},
+          },
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,ina231"),
           },
   });
 

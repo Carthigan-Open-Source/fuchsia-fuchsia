@@ -40,11 +40,7 @@ driver_bind_rules("bind") {
   dml_label = ":ti-ina231-dml"
   bind_output = "ti-ina231.bindbc"
   tests = "meta/ti-ina231-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.ti.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("ti-ina231-driver") {

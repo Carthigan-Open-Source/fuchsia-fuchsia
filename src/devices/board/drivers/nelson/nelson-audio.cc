@@ -252,6 +252,9 @@ zx_status_t Nelson::AudioInit() {
   controller_out.bti() = btis_out;
   controller_out.irq() = frddr_b_irqs;
   controller_out.metadata() = tdm_metadata;
+  controller_out.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12-audio-tdm"),
+  };
 
   // CODEC pin assignments.
   gpio_init_steps_.push_back(GpioFunction(GPIO_INRUSH_EN_SOC, 0));   // BOOST_EN_SOC as GPIO.
@@ -299,6 +302,9 @@ zx_status_t Nelson::AudioInit() {
   dev.name() = "tas58xx";
   dev.vid() = PDEV_VID_TI;
   dev.did() = PDEV_DID_TI_TAS58xx;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas58xx"),
+  };
   dev.metadata() = std::vector<fpbus::Metadata>{
       {{
           .id = std::to_string(DEVICE_METADATA_PRIVATE),
@@ -509,6 +515,9 @@ zx_status_t Nelson::AudioInit() {
     dev_in.bti() = btis_in;
     dev_in.irq() = toddr_b_irqs;
     dev_in.metadata() = pdm_metadata;
+    dev_in.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12-audio-pdm"),
+    };
 
     auto pdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "nelson-audio-pdm-in",

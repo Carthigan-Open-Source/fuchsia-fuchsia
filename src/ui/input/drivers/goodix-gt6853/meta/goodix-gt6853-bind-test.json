@@ -1,5 +1,24 @@
 [
     {
+        "parent": "pdev",
+        "tests": [
+            {
+                "name": "Match",
+                "expected": "match",
+                "device": {
+                    "fuchsia.COMPATIBLE": "\"goodix,gt6853\""
+                }
+            },
+            {
+                "name": "WrongCompatible",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.COMPATIBLE": "\"goodix,gt92xx\""
+                }
+            }
+        ]
+    },
+    {
         "parent": "i2c",
         "tests": [
             {

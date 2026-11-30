@@ -37,11 +37,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-                did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TAS58xx",
-            },
+            bind: { compat: "ti,tas58xx" },
         },
     ],
     expose: [

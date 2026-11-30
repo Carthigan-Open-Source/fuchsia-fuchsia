@@ -107,6 +107,9 @@ zx::result<> PostInit::InitTouch(const fdf::Namespace& incoming) {
   touch_dev.vid() = PDEV_VID_GOODIX;
   touch_dev.did() = PDEV_DID_GOODIX_GT6853;
   touch_dev.metadata() = display_panel_metadata;
+  touch_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "goodix,gt6853"),
+  };
 
   auto parents = std::vector{
       fuchsia_driver_framework::ParentSpec2{{

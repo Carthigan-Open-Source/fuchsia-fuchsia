@@ -28,10 +28,7 @@ driver_bind_rules("aml-spinand-bind") {
   dml_label = ":aml-spinand-dml"
   bind_output = "aml-spinand.bindbc"
   tests = "bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

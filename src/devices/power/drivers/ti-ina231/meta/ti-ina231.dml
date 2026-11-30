@@ -21,15 +21,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-                did: [
-                    "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.INA231_MLB",
-                    "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.INA231_SPEAKERS",
-                ],
-                rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 0 },
-            },
+            bind: { compat: "ti,ina231" },
         },
     ],
     expose: [

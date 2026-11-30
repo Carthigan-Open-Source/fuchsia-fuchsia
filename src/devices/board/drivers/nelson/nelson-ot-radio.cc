@@ -94,6 +94,9 @@ zx_status_t Nelson::OtRadioInit() {
   dev.pid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_NELSON;
   dev.did() = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_OT_RADIO;
   dev.metadata() = kNrf52811RadioMetadata;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "nordic,nrf52811"),
+  };
 
   std::vector<fuchsia_driver_framework::ParentSpec2> parents = {
       fuchsia_driver_framework::ParentSpec2{{kSpiRules, kSpiProperties}},

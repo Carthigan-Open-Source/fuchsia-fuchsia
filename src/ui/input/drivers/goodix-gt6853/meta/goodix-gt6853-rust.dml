@@ -16,11 +16,7 @@
         {
             name: "pdev",
             primary: true,
-            bind: {
-                protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                vid: "fuchsia.goodix.platform.BIND_PLATFORM_DEV_VID.GOODIX",
-                did: "fuchsia.goodix.platform.BIND_PLATFORM_DEV_DID.GT6853",
-            },
+            bind: { compat: "goodix,gt6853" },
         },
         {
             name: "gpio-int",

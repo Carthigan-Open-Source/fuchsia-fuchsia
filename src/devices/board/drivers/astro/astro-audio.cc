@@ -357,6 +357,9 @@ zx_status_t Astro::AudioInit() {
     tdm_dev.bti() = tdm_btis;
     tdm_dev.irq() = frddr_b_irqs;
     tdm_dev.metadata() = tdm_metadata;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12-audio-tdm"),
+    };
     auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "aml_tdm",
         .parents2 = kTdmI2sSpec,
@@ -485,6 +488,9 @@ zx_status_t Astro::AudioInit() {
     dev_in.bti() = pdm_btis;
     dev_in.irq() = toddr_b_irqs;
     dev_in.metadata() = pdm_metadata;
+    dev_in.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12-audio-pdm"),
+    };
 
     auto pdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "aml_pdm",

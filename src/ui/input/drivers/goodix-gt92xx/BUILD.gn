@@ -35,7 +35,6 @@ driver_bind_rules("goodix_gt92xx_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.gpio",
-    "//src/devices/bind/fuchsia.platform",
   ]
 }
 
