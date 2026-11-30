@@ -59,7 +59,7 @@ class GicDistributor : public IoHandler, public PlatformDevice {
   zx_status_t ConfigureDtb(void* dtb) const override;
 
  private:
-  // NOTE: This must match the same constant in arch/hypervisor.h within Zircon.
+  // NOTE: This must match NUM_INTERRUPTS in zircon/kernel/arch/arm64/hypervisor/mod.rs.
   static constexpr size_t kNumInterrupts = 256;
   static constexpr uint8_t kSpiBase = 32;
 
