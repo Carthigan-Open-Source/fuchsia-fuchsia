@@ -90,15 +90,16 @@ void ThermalWatcher::SetThermalState(uint64_t state) {
       for (auto& effect_config : state_entry.effect_configs()) {
         async::PostTask(
             context_.threading_model().FidlDomain().dispatcher(),
-            [this, name = effect_config.name(), target_config = effect_config.config_string(),
-             state]() {
-              this->context_.effects_controller()->UpdateEffect(
-                  name, target_config,
-                  [instance = name, config = target_config,
-                   state](fuchsia::media::audio::EffectsController_UpdateEffect_Result result) {
-                    if (result.is_err()) {
+            [context = &context_, name = effect_config.name(),
+             target_config = effect_config.config_string(), state]() {
+              auto promise =
+                  context->device_manager().UpdateEffect(name, target_config, /*persist=*/true);
+              context->threading_model().FidlDomain().executor()->schedule_task(promise.then(
+                  [instance = name, config = target_config, state](
+                      fpromise::result<void, fuchsia::media::audio::UpdateEffectError>& result) {
+                    if (result.is_error()) {
                       std::ostringstream err;
-                      if (result.err() == fuchsia::media::audio::UpdateEffectError::NOT_FOUND) {
+                      if (result.error() == fuchsia::media::audio::UpdateEffectError::NOT_FOUND) {
                         err << "effect with name '" << instance << "' was not found";
                       } else {
                         err << "message '" << config << "' was rejected";
@@ -119,7 +120,7 @@ void ThermalWatcher::SetThermalState(uint64_t state) {
                         FX_LOGS(DEBUG) << out.str();
                       }
                     }
-                  });
+                  }));
             });
       }
       break;

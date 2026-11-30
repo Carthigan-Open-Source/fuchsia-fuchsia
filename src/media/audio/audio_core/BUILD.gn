@@ -90,6 +90,7 @@ cc_test_executable("unittest_bin") {
     "device_config_unittest.cc",
     "device_id_unittest.cc",
     "driver_output_unittest.cc",
+    "effects_controller_impl_unittest.cc",
     "effects_stage_v1_unittest.cc",
     "effects_stage_v2_unittest.cc",
     "link_matrix_unittest.cc",

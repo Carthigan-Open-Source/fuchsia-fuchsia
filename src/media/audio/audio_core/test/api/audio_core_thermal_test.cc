@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be found
 // in the LICENSE file.
 
+#include <functional>
 #include <string>
 
 #include "src/media/audio/audio_core/device_id.h"
@@ -106,7 +107,8 @@ class AudioCoreThermalTest : public HermeticPipelineTest {
   //  .thermal_state = thermal_state,
   //  .output_format = Format::Create<ASF::FLOAT>(1, 48000).take_value(),
   //  .expected_output_magnitude = 0.5f * gain_factor,
-  void RunTestCase(uint32_t thermal_state, float gain_factor) {
+  void RunTestCase(uint32_t thermal_state, float gain_factor,
+                   std::function<void()> after_thermal_config = nullptr) {
     constexpr auto kStepWidth = 1;
     constexpr auto kFrameRate = 48000;
     const auto kFormat = Format::Create<ASF::FLOAT>(1, kFrameRate).take_value();
@@ -118,6 +120,9 @@ class AudioCoreThermalTest : public HermeticPipelineTest {
 
     auto device = CreateOutput(AUDIO_STREAM_UNIQUE_ID_BUILTIN_SPEAKERS, kFormat, num_output_frames);
     ASSERT_EQ(ConfigurePipelineForThermal(thermal_state), ZX_OK);
+    if (after_thermal_config) {
+      ASSERT_NO_FATAL_FAILURE(after_thermal_config());
+    }
     auto renderer = CreateAudioRenderer(kFormat, num_input_frames);
 
     auto input_buffer = GenerateSilentAudio(kFormat, kStepPrePadding);
@@ -169,5 +174,22 @@ TEST_F(AudioCoreThermalTest, Thermal2) { RunTestCase(2, -1.0f); }
 
 // At thermal state 3, "doubler" and "inverter" are enabled. We expect doubled inverted magnitude.
 TEST_F(AudioCoreThermalTest, Thermal3) { RunTestCase(3, -2.0f); }
+
+// External EffectsController clients must not be able to override thermal-controlled effects.
+TEST_F(AudioCoreThermalTest, EffectsControllerCannotModifyThermalEffects) {
+  RunTestCase(2, -1.0f, [this]() {
+    fuchsia::media::audio::EffectsController_UpdateEffect_Result result;
+    ASSERT_EQ(effects_controller()->UpdateEffect("doubler", R"({"enabled": true})", &result),
+              ZX_OK);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.err(), fuchsia::media::audio::UpdateEffectError::NOT_FOUND);
+
+    result = {};
+    ASSERT_EQ(effects_controller()->UpdateEffect("inverter", R"({"enabled": false})", &result),
+              ZX_OK);
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.err(), fuchsia::media::audio::UpdateEffectError::NOT_FOUND);
+  });
+}
 
 }  // namespace media::audio::test

@@ -29,7 +29,8 @@ closed protocol EffectsController {
     /// `effect_name` was found, but the `config` message was rejected.
     ///
     /// Returns `UpdateEffectError.NOT_FOUND` if no effect with name `effect_name`
-    /// could be located.
+    /// could be located, or if that effect is reserved for system policy (for
+    /// example, thermal throttling) and cannot be updated through this protocol.
     strict UpdateEffect(struct {
         effect_name string:MAX_EFFECT_NAME_LENGTH;
         config string:MAX;
