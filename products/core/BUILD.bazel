@@ -245,6 +245,51 @@ fuchsia_product_bundle(
     update_epoch = "1",
 )
 
+# vim3-reduced-perf-variation
+fuchsia_product_configuration(
+    name = "product_config_reduced_perf_variation",
+    base_packages = BASE_PACKAGES,
+    cache_packages = CACHE_PACKAGES,
+    product_config_json = {
+        "platform": PLATFORM_BASE | {
+            "kernel": PLATFORM_BASE["kernel"] | {
+                "page_scanner": {
+                    "disable_at_boot": True,
+                    "zero_page_scans_per_second": "no_scans",
+                    "disable_eviction": True,
+                },
+            },
+        },
+        "product": {
+            "build_info": DEFAULT_PRODUCT_BUILD_INFO | {
+                "name": "core",
+            },
+        },
+    },
+    version = build_info_version,
+)
+
+fuchsia_product(
+    name = "image.vim3_reduced_perf_variation",
+    board_config = "//boards:vim3_reduced_perf_variation",
+    platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_eng",
+    product_config = ":product_config_reduced_perf_variation",
+)
+
+fuchsia_elf_sizes(
+    name = "elf_sizes.vim3_reduced_perf_variation",
+    product = ":image.vim3_reduced_perf_variation",
+)
+
+fuchsia_product_bundle(
+    name = "product_bundle.vim3_reduced_perf_variation",
+    main = ":image.vim3_reduced_perf_variation",
+    product_bundle_name = "core.vim3-reduced-perf-variation",
+    recovery = "//products/zedboot:vim3_recovery",
+    repository_keys = "//src/sys/pkg/repositories/devhost/keys",
+    update_epoch = "1",
+)
+
 ## core_with_f2fs targets
 
 fuchsia_product_configuration(

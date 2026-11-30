@@ -134,6 +134,17 @@ if (current_cpu == "arm64") {
     bazel_inputs_from_gn = _bazel_inputs + [ "//boards/vim3:bazel_inputs" ]
   }
 
+  bazel_product_bundle("product_bundle.vim3_reduced_perf_variation") {
+    testonly = true
+    product_bundle_name = "core.vim3-reduced-perf-variation"
+
+    bazel_product_bundle_target = ":product_bundle.vim3_reduced_perf_variation"
+    bazel_product_image_target = ":image.vim3_reduced_perf_variation"
+    bazel_recovery_image_target = "//products/zedboot:vim3_recovery"
+    bazel_elf_sizes_target = ":elf_sizes.vim3_reduced_perf_variation"
+    bazel_inputs_from_gn = _bazel_inputs + [ "//boards/vim3:bazel_inputs" ]
+  }
+
   bazel_product_bundle("product_bundle_f2fs.arm64") {
     testonly = true
     product_bundle_name = "core_with_f2fs.arm64"
