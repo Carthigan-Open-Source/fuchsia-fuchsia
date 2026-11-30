@@ -1034,26 +1034,29 @@ class BazelTestsUtilsTest(unittest.TestCase):
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
             command_runner=mock_runner,
-            extra_device_suite_files=[
-                group1_file,
-                group2_file,
-                empty_group_file,
-            ],
+            product_bundle_groups=tuple(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(suite_file=f)
+                for f in (group1_file, group2_file, empty_group_file)
+            ),
         )
         tests_json = result.tests
-        grouped_tests = result.grouped_tests
+        (
+            group1_tests,
+            group2_tests,
+            empty_group_tests,
+        ) = result.product_bundle_tests
 
         self.assertEqual(tests_json, [])
         # Duplicate suite tuples across groups only run a single cquery.
         self.assertEqual(len(mock_runner.commands), 1)
-        self.assertEqual(grouped_tests[empty_group_file], [])
-        self.assertEqual(len(grouped_tests[group1_file]), 1)
-        self.assertEqual(grouped_tests[group1_file], grouped_tests[group2_file])
+        self.assertSequenceEqual(empty_group_tests, ())
+        self.assertEqual(len(group1_tests), 1)
+        self.assertEqual(group1_tests, group2_tests)
 
         # Mutating one group's test entry must not affect the other group.
-        grouped_tests[group1_file][0]["test"]["name"] = "mutated"
+        group1_tests[0]["test"]["name"] = "mutated"
         self.assertEqual(
-            grouped_tests[group2_file][0]["test"]["name"],
+            group2_tests[0]["test"]["name"],
             "fuchsia-pkg://fuchsia.com/my-test-package#meta/my_test.cm",
         )
 
@@ -1153,31 +1156,35 @@ class BazelTestsUtilsTest(unittest.TestCase):
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
             command_runner=mock_runner,
-            extra_device_suite_files=[group1_file],
+            product_bundle_groups=(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    suite_file=group1_file
+                ),
+            ),
         )
         tests_json = result.tests
-        grouped_tests = result.grouped_tests
+        (group1_tests,) = result.product_bundle_tests
         inputs = result.inputs
 
         # Exactly 1 cquery + 1 loading-phase query for the group.
         self.assertEqual(len(mock_runner.commands), 2)
         self.assertIn("cquery", mock_runner.commands[0])
         self.assertIn(" query ", mock_runner.commands[1])
-        self.assertEqual(
+        self.assertSequenceEqual(
             query_expressions,
             ["tests(set(//src/group:suite //src/top:top_test))"],
         )
 
-        self.assertEqual(
+        self.assertSequenceEqual(
             [t["test"]["source_label"] for t in tests_json],
             ["//src/top:top_test"],
         )
-        self.assertEqual(
-            [t["test"]["source_label"] for t in grouped_tests[group1_file]],
+        self.assertSequenceEqual(
+            [t["test"]["source_label"] for t in group1_tests],
             ["//src/top:top_test", "//src/group:suite_test"],
         )
 
-        # The barriered test is excluded from tests_json and grouped_tests, but
+        # The barriered test is excluded from tests_json and group1_tests, but
         # its package manifest is included in bazel_test_packages.list and its
         # BUILD.bazel is tracked in inputs.
         packages_list = (
@@ -1227,7 +1234,11 @@ class BazelTestsUtilsTest(unittest.TestCase):
             bazel_tests_utils.generate_tests_json(
                 self.bazel_paths,
                 command_runner=mock_runner,
-                extra_device_suite_files=[group1_file],
+                product_bundle_groups=(
+                    bazel_tests_utils.ProductBundleGroupBazelInputs(
+                        suite_file=group1_file
+                    ),
+                ),
             )
 
     def test_generate_device_tests_json_log_settings(self) -> None:
@@ -1775,13 +1786,17 @@ class BazelTestsUtilsTest(unittest.TestCase):
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
             command_runner=mock_runner,
-            extra_device_suite_files=(pb_suite_file,),
+            product_bundle_groups=(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    suite_file=pb_suite_file
+                ),
+            ),
         )
         self.assertSequenceEqual(
             [t["test"]["source_label"] for t in result.tests],
             ("//src/my_test:other_test",),
         )
-        self.assertSequenceEqual(result.grouped_tests[pb_suite_file], ())
+        self.assertSequenceEqual(result.product_bundle_tests[0], ())
         self.assertEqual(len(mock_runner.commands), 2)
 
     def test_writes_test_targets_files(self) -> None:
@@ -2025,7 +2040,11 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 bazel_tests_utils.generate_tests_json(
                     self.bazel_paths,
                     command_runner=mock_runner,
-                    extra_device_suite_files=(group_file,),
+                    product_bundle_groups=(
+                        bazel_tests_utils.ProductBundleGroupBazelInputs(
+                            suite_file=group_file
+                        ),
+                    ),
                 )
 
                 cquery_cmds = tuple(
@@ -2407,21 +2426,122 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
             command_runner=runner,
-            extra_device_suite_files=[self.build_dir / "group_suites.txt"],
+            product_bundle_groups=(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    suite_file=self.build_dir / "group_suites.txt"
+                ),
+            ),
         )
 
-        self.assertEqual(
+        self.assertSequenceEqual(
             [t["test"]["label"] for t in result.tests],
             ["//legacy:device", "//new:device"],
         )
-        self.assertEqual(
-            [
-                t["test"]["label"]
-                for t in result.grouped_tests[
-                    self.build_dir / "group_suites.txt"
-                ]
-            ],
+        self.assertSequenceEqual(
+            [t["test"]["label"] for t in result.product_bundle_tests[0]],
             ["//legacy:device"],
+        )
+
+    def test_product_bundle_groups(self) -> None:
+        area = ("//area:bazel_tests", ["//area/..."])
+        # GN finds `area` by walking each group's `target_tests` or
+        # `host_tests`, and also in `bazel_tests_to_build.json`, which doesn't
+        # stop at the groups' `tests_barrier`.
+        self._write_suites(ungrouped=[], built=[area])
+        (self.build_dir / "area.json").write_text(
+            json.dumps([{"gn_label": area[0], "tests": area[1]}])
+        )
+        (self.build_dir / "legacy_suites.txt").write_text("//legacy:tests\n")
+        runner = MockCommandRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test //area:host",
+                "fx_test //area:device",
+            )
+        )
+        runner.push_result(
+            stdout="\n".join(
+                _host_cquery_line(label) for label in ("//area:host",)
+            )
+        )
+        runner.push_result(
+            stdout="\n".join(
+                _device_cquery_line(label)
+                for label in ("//legacy:device", "//area:device")
+            )
+        )
+        runner.push_result(stdout="//legacy:device\n")  # tests(//legacy:tests)
+
+        result = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths,
+            command_runner=runner,
+            product_bundle_groups=(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    target_tests_file=self.build_dir / "area.json"
+                ),
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    host_tests_file=self.build_dir / "area.json"
+                ),
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    suite_file=self.build_dir / "legacy_suites.txt"
+                ),
+            ),
+        )
+
+        self.assertSequenceEqual(
+            [
+                [t["test"]["label"] for t in tests]
+                for tests in result.product_bundle_tests
+            ],
+            [
+                ["//area:device"],
+                ["//area:host"],
+                ["//legacy:device"],
+            ],
+        )
+        # Host tests that a group claims only run through that group. Device
+        # tests in groups never run outside them.
+        self.assertSequenceEqual(result.tests, [])
+        self.assertEqual(
+            (self.build_dir / "bazel_host_test_targets.txt").read_text(),
+            "//area:host\n",
+        )
+
+    def test_claimed_host_test_also_found_outside_groups_runs(self) -> None:
+        suite = ("//area:bazel_tests", ["//area/..."])
+        self._write_suites(ungrouped=[suite], built=[suite])
+        (self.build_dir / "area.json").write_text(
+            json.dumps([{"gn_label": suite[0], "tests": suite[1]}])
+        )
+        runner = MockCommandRunner()
+        runner.push_result(stdout=_query_output("host_test //area:host"))
+        runner.push_result(
+            stdout=json.dumps(
+                {
+                    **json.loads(_host_cquery_line("//area:host")),
+                    # e.g. a select()ed alias.
+                    "label": "//area:alias",
+                    "target_label": "//area:host",
+                }
+            )
+        )
+
+        result = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths,
+            command_runner=runner,
+            product_bundle_groups=(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    host_tests_file=self.build_dir / "area.json"
+                ),
+            ),
+        )
+
+        self.assertSequenceEqual(
+            [t["test"]["label"] for t in result.tests], ["//area:alias"]
+        )
+        self.assertSequenceEqual(
+            [t["test"]["label"] for t in result.product_bundle_tests[0]],
+            ["//area:alias"],
         )
 
     def test_patterns_skip_manual_tests(self) -> None:

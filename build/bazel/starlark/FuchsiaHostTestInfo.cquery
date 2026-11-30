@@ -33,6 +33,7 @@ def format(target):
     result = {
         # LINT.IfChange(cquery_output_schema)
         "label": str(host_test_info.test_label),
+        "target_label": str(target.label),
         # The two paths below are relative to the Bazel execroot, and must be converted
         # by the caller into paths relative to the Ninja build directory.
         "launcher_execroot_path": host_test_info.test_launcher.path,

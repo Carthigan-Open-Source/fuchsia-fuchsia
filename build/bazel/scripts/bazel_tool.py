@@ -322,7 +322,25 @@ class ListBazelTestsCommand(ScriptCommandBase):
         import build_utils
 
         bazel_paths = build_utils.BazelPaths(args.fuchsia_dir, args.build_dir)
-        tests_json = bazel_tests_utils.generate_tests_json(bazel_paths).tests
+        # Pass the product bundle groups, because this also rewrites the
+        # lists of tests that //build/bazel/{host,target}_tests build.
+        test_groups_path = (
+            bazel_paths.ninja_build_dir
+            / "obj/tests/product_bundle_test_groups.json"
+        )
+        test_groups = (
+            json.loads(test_groups_path.read_text())
+            if test_groups_path.exists()
+            else ()
+        )
+        tests_json = bazel_tests_utils.generate_tests_json(
+            bazel_paths,
+            product_bundle_groups=(
+                bazel_tests_utils.product_bundle_groups_from_metadata(
+                    bazel_paths.ninja_build_dir, test_groups
+                )
+            ),
+        ).tests
 
         print(json.dumps(tests_json, indent=2))
         return 0

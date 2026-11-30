@@ -90,6 +90,42 @@ class _GNBazelTestSuite:
 
 
 @dataclasses.dataclass(frozen=True)
+class ProductBundleGroupBazelInputs:
+    """The Bazel tests of one `product_bundle_test_group()`."""
+
+    # A file listing the group's legacy `target_tests` suites.
+    suite_file: Path | None = None
+
+    # JSON files of `bazel_test_suite(tests = ...)` metadata, from the group's
+    # `target_tests` and its `host_tests`, respectively.
+    target_tests_file: Path | None = None
+    host_tests_file: Path | None = None
+
+
+def product_bundle_groups_from_metadata(
+    build_dir: Path, test_groups: Sequence[Mapping[str, T.Any]]
+) -> Sequence[ProductBundleGroupBazelInputs]:
+    """Return the Bazel tests of each `product_bundle_test_group()`.
+
+    Args:
+        build_dir: The Ninja build directory.
+        test_groups: The contents of `obj/tests/product_bundle_test_groups.json`.
+    """
+
+    def group_file(test_group: Mapping[str, T.Any], key: str) -> Path | None:
+        return build_dir / test_group[key] if key in test_group else None
+
+    return tuple(
+        ProductBundleGroupBazelInputs(
+            suite_file=group_file(test_group, "bazel_target_test_suites"),
+            target_tests_file=group_file(test_group, "bazel_target_tests"),
+            host_tests_file=group_file(test_group, "bazel_host_tests"),
+        )
+        for test_group in test_groups
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class _DiscoveredTests:
     # The leaf tests that each suite matched.
     tests_by_suite: Mapping[_GNBazelTestSuite, Sequence[str]]
@@ -130,9 +166,8 @@ class BazelTestsJson:
     # Tests that aren't in any `product_bundle_test_group()`.
     tests: list[TestSpec]
 
-    # Maps each extra suite file (e.g. one per `product_bundle_test_group()`)
-    # to the device tests reachable from the suites it lists.
-    grouped_tests: dict[Path, list[TestSpec]]
+    # The tests of each `ProductBundleGroupBazelInputs`, in the same order.
+    product_bundle_tests: list[list[TestSpec]]
 
     # Paths whose changes require regenerating tests.json.
     inputs: set[Path]
@@ -335,7 +370,7 @@ def generate_tests_json(
     bazel_paths: BazelPaths,
     command_runner: build_utils.CommandRunner | None = None,
     quiet: bool = True,
-    extra_device_suite_files: T.Sequence[Path] = (),
+    product_bundle_groups: Sequence[ProductBundleGroupBazelInputs] = (),
 ) -> BazelTestsJson:
     """Generate tests.json entries corresponding to all Bazel test targets.
 
@@ -343,12 +378,11 @@ def generate_tests_json(
         bazel_paths: The BazelPaths object to use for path resolution.
         command_runner: An optional CommandRunner instance.
         quiet: Whether to print status updates.
-        extra_device_suite_files: Additional files listing `bazel_test_suite()`
-            `target_tests` labels (e.g. one per `product_bundle_test_group()`).
+        product_bundle_groups: The Bazel tests of each
+            `product_bundle_test_group()`.
 
     Returns:
-        The host and device tests.json entries, with `grouped_tests` keyed by
-        the paths in `extra_device_suite_files`.
+        The host and device tests.json entries.
     """
     if not command_runner:
         command_runner = build_utils.CommandRunner()
@@ -375,9 +409,24 @@ def generate_tests_json(
     built_suites = _load_gn_bazel_test_suites(
         bazel_paths.ninja_build_dir / "bazel_tests_to_build.json"
     )
+    # For each product bundle group, the suites found by walking its
+    # `target_tests` and by walking its `host_tests`.
+    pb_suites = tuple(
+        (
+            _load_gn_bazel_test_suites(pb.target_tests_file)
+            if pb.target_tests_file is not None
+            else (),
+            _load_gn_bazel_test_suites(pb.host_tests_file)
+            if pb.host_tests_file is not None
+            else (),
+        )
+        for pb in product_bundle_groups
+    )
+    all_suites = [*ungrouped_suites, *built_suites]
+    for target_suites, host_suites in pb_suites:
+        all_suites += [*target_suites, *host_suites]
     discovered = _discover_tests(
-        BazelLauncher(bazel_paths.launcher, runner=command_runner),
-        (*ungrouped_suites, *built_suites),
+        BazelLauncher(bazel_paths.launcher, runner=command_runner), all_suites
     )
 
     def tests_of_kind(
@@ -394,25 +443,73 @@ def generate_tests_json(
             )
         )
 
-    host_tests_json, host_inputs = _generate_host_tests_json(
+    # Walking a group's `target_tests` only finds its device tests, and
+    # walking its `host_tests` only finds its host tests, so that a
+    # `bazel_test_suite()` with both doesn't add host tests to every product
+    # bundle group that runs its device tests.
+    pb_host_tests = tuple(
+        tests_of_kind(host_suites, _RuleKind.HOST_TEST)
+        for _, host_suites in pb_suites
+    )
+    pb_device_tests = tuple(
+        tests_of_kind(target_suites, _RuleKind.DEVICE_TEST)
+        for target_suites, _ in pb_suites
+    )
+
+    # Host tests don't run against a product bundle, so like legacy
+    # `host_tests`, every one that's built is ungrouped, unless a product
+    # bundle group's `host_tests` claims it. Then it only runs through that
+    # group, e.g. not at all if the group is `build_only`, unless it's also
+    # found outside every group.
+    # TODO(https://fxbug.dev/585649932): A claimed test that's also in a
+    # legacy `host_tests` suite only runs through the group too.
+    grouped_host_tests = {
+        test for tests in pb_host_tests for test in tests
+    } - set(tests_of_kind(ungrouped_suites, _RuleKind.HOST_TEST))
+    host_tests_by_label, host_inputs = _generate_host_tests_json(
         bazel_paths,
         command_runner,
         quiet,
-        # Host tests don't run against a product bundle, so like legacy
-        # `host_tests`, every one that's built is ungrouped.
-        discovered_tests=tests_of_kind(built_suites, _RuleKind.HOST_TEST),
+        discovered_tests=sorted(
+            {
+                *tests_of_kind(built_suites, _RuleKind.HOST_TEST),
+                *(test for tests in pb_host_tests for test in tests),
+            }
+        ),
     )
+    host_tests_json = [
+        test
+        for label, test in host_tests_by_label.items()
+        if label not in grouped_host_tests
+    ]
     device_tests = _generate_device_tests_json(
         bazel_paths,
         command_runner,
         quiet,
-        extra_device_suite_files,
+        group_suite_files=tuple(pb.suite_file for pb in product_bundle_groups),
         ungrouped_tests=tests_of_kind(ungrouped_suites, _RuleKind.DEVICE_TEST),
-        built_tests=tests_of_kind(built_suites, _RuleKind.DEVICE_TEST),
+        built_tests=sorted(
+            {
+                *tests_of_kind(built_suites, _RuleKind.DEVICE_TEST),
+                *(test for tests in pb_device_tests for test in tests),
+            }
+        ),
+        group_tests=pb_device_tests,
     )
     return BazelTestsJson(
         tests=host_tests_json + device_tests.tests,
-        grouped_tests=device_tests.grouped_tests,
+        product_bundle_tests=[
+            device_group_tests
+            + [
+                copy.deepcopy(host_tests_by_label[test])
+                for test in host_tests
+                # Incompatible host tests are skipped, like device tests.
+                if test in host_tests_by_label
+            ]
+            for device_group_tests, host_tests in zip(
+                device_tests.product_bundle_tests, pb_host_tests, strict=True
+            )
+        ],
         inputs=host_inputs | device_tests.inputs,
     )
 
@@ -653,8 +750,8 @@ def _generate_host_tests_json(
     quiet: bool = True,
     *,
     discovered_tests: Sequence[str],
-) -> tuple[list[TestSpec], set[Path]]:
-    """Generate a tests.json file corresponding to all Bazel host test targets
+) -> tuple[Mapping[str, TestSpec], set[Path]]:
+    """Generate tests.json entries for all Bazel host test targets.
 
     Args:
         bazel_paths: The BazelPaths object to use for path resolution.
@@ -665,8 +762,8 @@ def _generate_host_tests_json(
     Returns:
         A pair of two values which are:
 
-        - A list of dictionaries, describing each Bazel host_test() reachable
-          from the root_host_targets, according to the tests.json schema.
+        - The tests.json entry of each Bazel host test in the legacy
+          `host_tests` suites or `discovered_tests`, keyed by normalized label.
 
         - A set of input paths, whose changes would require a regeneration of
           the tests.json file.
@@ -701,7 +798,7 @@ def _generate_host_tests_json(
         _write_bazel_targets_file(host_targets_file, ())
         # Skip running `bazel cquery` to get the full list of tests if no Bazel
         # test suites are included in the build graph, to save time on regen.
-        return [], {starlark_input}
+        return {}, {starlark_input}
 
     if not quiet:
         print(
@@ -726,7 +823,7 @@ def _generate_host_tests_json(
     )
 
     (
-        tests_json,
+        tests_by_label,
         host_test_debug_manifests,
         targets_missing_test_info,
         incompatible_targets,
@@ -771,16 +868,17 @@ def _generate_host_tests_json(
                 f"Wrap them with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
             )
 
-    return tests_json, {starlark_input}
+    return tests_by_label, {starlark_input}
 
 
 def _parse_host_cquery_output(
     bazel_paths: BazelPaths, stdout: str
-) -> tuple[list[TestSpec], list[dict[str, str]], set[str], set[str]]:
+) -> tuple[Mapping[str, TestSpec], list[dict[str, str]], set[str], set[str]]:
     """Parse the output of a host `cquery` using FuchsiaHostTestInfo.cquery.
 
     Returns:
-        The tests.json entries, the debug symbol manifest entries, the labels
+        The tests.json entries keyed by the normalized label of the target
+        that the cquery ran on, the debug symbol manifest entries, the labels
         of test targets that don't provide FuchsiaHostTestInfo, and the labels
         of targets marked incompatible with the host platform.
     """
@@ -791,7 +889,7 @@ def _parse_host_cquery_output(
         if "target_cpu" in args_json:
             target_cpu = args_json["target_cpu"]
 
-    tests_json: list[TestSpec] = []
+    tests_by_label: dict[str, TestSpec] = {}
     host_test_debug_manifests: list[dict[str, str]] = []
     targets_missing_test_info: set[str] = set()
     incompatible_targets: set[str] = set()
@@ -885,11 +983,15 @@ def _parse_host_cquery_output(
                 )
             )
 
-        tests_json.append(test_spec)
+        # Key by the target's own label, which the caller knows, rather than
+        # `test_label`, which can differ (e.g. for select()ed aliases).
+        tests_by_label[
+            normalize_label(cquery_test.get("target_label", label))
+        ] = test_spec
         # LINT.ThenChange(//build/bazel/starlark/FuchsiaHostTestInfo.cquery:cquery_output_schema)
 
     return (
-        tests_json,
+        tests_by_label,
         host_test_debug_manifests,
         targets_missing_test_info,
         incompatible_targets,
@@ -900,10 +1002,11 @@ def _generate_device_tests_json(
     bazel_paths: BazelPaths,
     command_runner: build_utils.CommandRunner,
     quiet: bool = True,
-    extra_suite_files: T.Sequence[Path] = (),
     *,
+    group_suite_files: Sequence[Path | None],
     ungrouped_tests: Sequence[str],
     built_tests: Sequence[str],
+    group_tests: Sequence[Sequence[str]],
 ) -> BazelTestsJson:
     """Generate tests.json entries for all Bazel fx_test() targets.
 
@@ -914,16 +1017,17 @@ def _generate_device_tests_json(
         bazel_paths: The BazelPaths object to use for path resolution.
         command_runner: The CommandRunner instance to run `bazel` with.
         quiet: Whether to print status updates.
-        extra_suite_files: Additional files listing `bazel_test_suite()`
-            `target_tests` labels (e.g. one per `product_bundle_test_group()`).
+        group_suite_files: For each `product_bundle_test_group()`, the file
+            listing its `bazel_test_suite()` `target_tests` labels, if any.
         ungrouped_tests: `fx_test()` labels found by `_discover_tests()` that
             aren't behind a `tests_barrier`.
         built_tests: All `fx_test()` labels found by `_discover_tests()`,
             including those behind a `tests_barrier`.
+        group_tests: For each `product_bundle_test_group()`, the `fx_test()`
+            labels that `_discover_tests()` found for it.
 
     Returns:
-        The device tests.json entries, one per test component, with
-        `grouped_tests` keyed by the paths in `extra_suite_files`.
+        The device tests.json entries, one per test component.
     """
     bazel_launcher = BazelLauncher(bazel_paths.launcher, runner=command_runner)
     starlark_input = _SCRIPT_DIR / "../starlark/FuchsiaTestInfo.cquery"
@@ -946,15 +1050,15 @@ def _generate_device_tests_json(
         if all_bazel_test_suites_file.exists()
         else ()
     )
-    extra_suites_by_file = {
-        suite_file: tuple(suite_file.read_text().splitlines())
-        for suite_file in extra_suite_files
-    }
+    group_suites = tuple(
+        tuple(suite_file.read_text().splitlines())
+        if suite_file is not None
+        else ()
+        for suite_file in group_suite_files
+    )
     unique_suite_tuples = list(
         dict.fromkeys(
-            suites
-            for suites in [top_level_suites, *extra_suites_by_file.values()]
-            if suites
+            suites for suites in [top_level_suites, *group_suites] if suites
         )
     )
     all_suites = list(
@@ -983,7 +1087,7 @@ def _generate_device_tests_json(
         write_bazel_test_packages_list(bazel_paths.ninja_build_dir, [])
         return BazelTestsJson(
             tests=[],
-            grouped_tests={suite_file: [] for suite_file in extra_suite_files},
+            product_bundle_tests=[[] for _ in group_suite_files],
             inputs={starlark_input},
         )
 
@@ -1116,14 +1220,14 @@ def _generate_device_tests_json(
             ungrouped_tests
         )
     top_level_tests = select_tests(top_level_labels)
-    extra_tests_by_file = {
-        suite_file: select_tests(tests_in_suites(suites))
-        for suite_file, suites in extra_suites_by_file.items()
-    }
+    tests_by_group = [
+        select_tests(tests_in_suites(suites) | set(tests))
+        for suites, tests in zip(group_suites, group_tests, strict=True)
+    ]
 
     return BazelTestsJson(
         tests=top_level_tests,
-        grouped_tests=extra_tests_by_file,
+        product_bundle_tests=tests_by_group,
         inputs={starlark_input} | build_files,
     )
 
@@ -1421,7 +1525,7 @@ def discover_tests(
         host_tests, _, missing, incompatible = _parse_host_cquery_output(
             bazel_paths, ret.stdout
         )
-        tests.extend(host_tests)
+        tests.extend(host_tests.values())
         targets_missing_test_info |= missing
         incompatible_targets |= incompatible
 

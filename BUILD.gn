@@ -1552,7 +1552,13 @@ generated_file("ungrouped_bazel_tests") {
   ]
   outputs = [ "${root_build_dir}/ungrouped_bazel_tests.json" ]
   output_conversion = "json"
-  deps = _bazel_test_suite_roots
+
+  # Include host test roots, so that regenerator.py can tell whether a host
+  # test that a product_bundle_test_group() claims is also ungrouped.
+  deps = _bazel_test_suite_roots + [
+           "//:host",
+           "//:host_tests",
+         ]
 }
 
 # Like //:ungrouped_bazel_tests, but including groups behind a

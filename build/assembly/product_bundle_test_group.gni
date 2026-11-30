@@ -30,6 +30,14 @@ import("//build/python/python_action.gni")
 #     [list] List of host targets to walk to find test specs.
 #     Either this or target_tests must be defined.
 #
+#     Bazel tests are also found by walking `target_tests` and `host_tests`
+#     for bazel_test_suite() targets. Walking `target_tests` only finds
+#     device tests, and walking `host_tests` only finds host tests.
+#
+#     Host tests that this group finds still run on the host, but only
+#     through this group (so not at all if it's `build_only`), unless
+#     they're also found outside of every product_bundle_test_group().
+#
 #   product_bundle (optional)
 #     [label] The product_bundle target to run the tests against.
 #     This is preferred over `product_bundle_name`. The product bundle name
@@ -144,18 +152,23 @@ template("product_bundle_test_group") {
     _tests_json = "${target_out_dir}/${target_name}/tests.json"
     _bazel_target_test_suites =
         "${target_out_dir}/${target_name}/bazel_target_test_suites.txt"
+    _bazel_target_tests =
+        "${target_out_dir}/${target_name}/bazel_target_tests.json"
+    _bazel_host_tests = "${target_out_dir}/${target_name}/bazel_host_tests.json"
 
-    _deps = _product_bundle_deps
+    _target_deps = _product_bundle_deps
     if (defined(invoker.target_tests)) {
-      _deps += invoker.target_tests
+      _target_deps += invoker.target_tests
     }
+    _host_deps = []
     if (defined(invoker.host_tests)) {
       foreach(host_test, invoker.host_tests) {
         host_test_label = get_label_info(host_test, "label_no_toolchain") +
                           "($host_toolchain)"
-        _deps += [ host_test_label ]
+        _host_deps += [ host_test_label ]
       }
     }
+    _deps = _target_deps + _host_deps
 
     generated_file("${target_name}.bazel_target_test_suites") {
       visibility = [ ":*" ]
@@ -167,12 +180,48 @@ template("product_bundle_test_group") {
       ]
       outputs = [ _bazel_target_test_suites ]
       output_conversion = "list lines"
-      deps = _deps
+      deps = _target_deps
 
       metadata = {
-        # Avoid walking `_deps` a second time through this helper target.
+        # Avoid walking `_target_deps` a second time through this helper target.
         tests_barrier = []
         bazel_target_test_suite_barrier = []
+      }
+    }
+
+    generated_file("${target_name}.bazel_target_tests") {
+      visibility = [ ":*" ]
+      testonly = true
+      data_keys = [ "bazel_tests" ]
+      walk_keys = [
+        "bazel_tests_barrier",
+        "tests_barrier",
+      ]
+      outputs = [ _bazel_target_tests ]
+      output_conversion = "json"
+      deps = _target_deps
+
+      metadata = {
+        tests_barrier = []
+        bazel_tests_barrier = []
+      }
+    }
+
+    generated_file("${target_name}.bazel_host_tests") {
+      visibility = [ ":*" ]
+      testonly = true
+      data_keys = [ "bazel_tests" ]
+      walk_keys = [
+        "bazel_tests_barrier",
+        "tests_barrier",
+      ]
+      outputs = [ _bazel_host_tests ]
+      output_conversion = "json"
+      deps = _host_deps
+
+      metadata = {
+        tests_barrier = []
+        bazel_tests_barrier = []
       }
     }
 
@@ -183,7 +232,11 @@ template("product_bundle_test_group") {
       outputs = [ _tests_json ]
       output_conversion = "json"
 
-      deps = _deps + [ ":${target_name}.bazel_target_test_suites" ]
+      deps = _deps + [
+               ":${target_name}.bazel_host_tests",
+               ":${target_name}.bazel_target_test_suites",
+               ":${target_name}.bazel_target_tests",
+             ]
 
       metadata = {
         tests_barrier = []
@@ -199,6 +252,9 @@ template("product_bundle_test_group") {
             tests_json = rebase_path(_tests_json, root_build_dir)
             bazel_target_test_suites =
                 rebase_path(_bazel_target_test_suites, root_build_dir)
+            bazel_target_tests =
+                rebase_path(_bazel_target_tests, root_build_dir)
+            bazel_host_tests = rebase_path(_bazel_host_tests, root_build_dir)
           },
         ]
       }

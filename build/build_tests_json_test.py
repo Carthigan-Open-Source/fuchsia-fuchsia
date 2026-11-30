@@ -609,6 +609,84 @@ class BuildTestsJsonTest(unittest.TestCase):
         self.assertEqual(tests[0]["environments"], [vim3_env])
         self.assertNotIn("build_only", tests[0])
 
+    def test_bazel_test_suites_of_product_bundle_test_group(self) -> None:
+        (self.build_dir / "pb_tests.json").write_text("[]")
+        # GN found this suite by walking the group's `target_tests`.
+        (self.build_dir / "pb_bazel_target_tests.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "gn_label": "//src/my_test:bazel_tests",
+                        "tests": ["//src/my_test/..."],
+                        "exclude_tests": ["//src/my_test:flaky"],
+                    }
+                ]
+            )
+        )
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout="\n".join(
+                json.dumps(
+                    {
+                        "type": "RULE",
+                        "rule": {"name": name, "ruleClass": "fx_test"},
+                    }
+                )
+                for name in ("//src/my_test:my_test", "//src/my_test:flaky")
+            )
+        )
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "label": "@@//src/my_test:my_test",
+                    "package_manifest_execroot_path": "bazel-out/my_test/package_manifest.json",
+                    "os": "fuchsia",
+                    "cpu": "arm64",
+                    "test_components": [
+                        {
+                            "component_name": "my_test",
+                            "package_url": "fuchsia-pkg://fuchsia.com/my-test#meta/my_test.cm",
+                        },
+                    ],
+                }
+            )
+        )
+
+        _, tests = self._test(
+            [],
+            [
+                {
+                    "label": "//bundles:my_pb_tests",
+                    "product_bundle_name": "my_pb",
+                    "environments": [{"dimensions": {"device_type": "Vim3"}}],
+                    "tests_json": "pb_tests.json",
+                    "bazel_target_tests": "pb_bazel_target_tests.json",
+                },
+            ],
+            [{"name": "my_pb"}],
+            command_runner=mock_runner,
+            default_test_environments={
+                "target_cpu": "arm64",
+                "default_environments": [],
+                "allowed_device_types": [],
+                "allowed_host_device_types": [],
+            },
+        )
+
+        self.assertSequenceEqual(
+            [(t["test"]["name"], t["product_bundle"]) for t in tests],
+            [
+                (
+                    "fuchsia-pkg://fuchsia.com/my-test#meta/my_test.cm-my_pb",
+                    "my_pb",
+                )
+            ],
+        )
+        self.assertEqual(
+            (self.build_dir / "bazel_target_test_targets.txt").read_text(),
+            "//src/my_test:my_test\n",
+        )
+
     def test_full(self) -> None:
         (self.build_dir / "bazel_host_test_suites.txt").write_text(
             "//fake/test1\n//fake/test2"

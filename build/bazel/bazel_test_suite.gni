@@ -31,10 +31,7 @@
 #       - Test labels, like "//src/foo:bar_test". These must not be
 #         `test_suite()`s.
 #       `fx gen` fails if any entry matches no tests.
-#       Prefer this over `host_tests` and `target_tests`, except in suites
-#       under a `product_bundle_test_group()`: device tests behind a
-#       `tests_barrier` are built but not added to `tests.json` yet, so keep
-#       using `target_tests` there.
+#       Prefer this over `host_tests` and `target_tests`.
 #
 #   exclude_tests: A string list of recursive patterns and test labels, like
 #       in `tests`, for tests that `tests` matches but that shouldn't run.

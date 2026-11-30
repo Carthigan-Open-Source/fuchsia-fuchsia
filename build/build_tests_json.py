@@ -670,20 +670,18 @@ def build_tests_json(
     validation_errors: list[str] = []
 
     bazel_paths = build_utils.BazelPaths.new(build_dir=build_dir)
-    # Collect the files listing Bazel device test suites for each
-    # product_bundle_test_group so `generate_tests_json` can query them in a
-    # single pass and return their test specs in `bazel_tests.grouped_tests`
-    # keyed by suite file path.
-    group_suite_files = [
-        build_dir / test_group["bazel_target_test_suites"]
-        for test_group in test_groups
-        if "bazel_target_test_suites" in test_group
-    ]
+    # Collect the Bazel tests of every product_bundle_test_group so that
+    # `generate_tests_json` can query them in a single pass and return their
+    # test specs in `bazel_tests.product_bundle_tests`, in the same order.
     bazel_tests = bazel_tests_utils.generate_tests_json(
         bazel_paths,
         command_runner,
         quiet=quiet,
-        extra_device_suite_files=group_suite_files,
+        product_bundle_groups=(
+            bazel_tests_utils.product_bundle_groups_from_metadata(
+                build_dir, test_groups
+            )
+        ),
     )
 
     # Add the non-product-bundle-specific tests to the overall set
@@ -745,7 +743,9 @@ def build_tests_json(
     # their `dedupe_against`; and finally, the tests are renamed and merged
     # into `test_entries_by_key`.
     resolved_groups: list[ResolvedTestGroup] = []
-    for test_group in test_groups:
+    for test_group, group_bazel_tests in zip(
+        test_groups, bazel_tests.product_bundle_tests, strict=True
+    ):
         product_bundle_name = test_group["product_bundle_name"]
         if product_bundle_name not in product_bundle_names:
             print(
@@ -807,12 +807,7 @@ def build_tests_json(
         product_bundle_tests = json.loads(product_bundle_tests_file.read_text())
 
         # Add any tests from Bazel that were found in this test group.
-        if (
-            bazel_tests.grouped_tests
-            and "bazel_target_test_suites" in test_group
-        ):
-            suite_file = build_dir / test_group["bazel_target_test_suites"]
-            product_bundle_tests.extend(bazel_tests.grouped_tests[suite_file])
+        product_bundle_tests.extend(group_bazel_tests)
 
         # Resolve the environments for each test in the group.  The tests
         # are renamed and merged into `test_entries_by_key` below, after
