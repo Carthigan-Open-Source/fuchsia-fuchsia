@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mocks",
+    testonly = True,
+    srcs = [
+        "mock_semantic_listener.cc",
+        "mock_semantic_provider.cc",
+        "mock_semantic_tree.cc",
+        "mock_semantic_tree_service_factory.cc",
+        "mock_semantics_source.cc",
+    ],
+    hdrs = [
+        "mock_semantic_listener.h",
+        "mock_semantic_provider.h",
+        "mock_semantic_tree.h",
+        "mock_semantic_tree_service_factory.h",
+        "mock_semantics_event_listener.h",
+        "mock_semantics_event_manager.h",
+        "mock_semantics_source.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    implementation_deps = [
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/a11y/lib/semantics",
+        "//src/ui/a11y/lib/util",
+    ],
+    visibility = ["//src/ui/a11y:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.accessibility.semantics:fuchsia.accessibility.semantics_hlcpp",
+        "//sdk/fidl/fuchsia.accessibility.virtualkeyboard:fuchsia.accessibility.virtualkeyboard_hlcpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/lib/fxl",
+        "//src/ui/a11y/lib/util",
+    ],
+    alwayslink = True,
+)
