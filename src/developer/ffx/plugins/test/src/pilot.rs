@@ -6,14 +6,16 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
-use std::path::Path;
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use test_pilot_lib::test_output::{
-    OutputDirectory, TestCaseResult, TestResult, TestStatus, TestTag,
+    DataSink, OutputDirectory, TestCaseResult, TestResult, TestStatus, TestTag,
 };
 
 const OLD_RUN_SUMMARY_FILE_NAME: &str = "run_summary.json";
+const DEBUG_ARTIFACT_TYPE: &str = "DEBUG";
+const DEBUG_SUMMARY_FILE_NAME: &str = "summary.json";
 const TEST_OUTCOME_TAG_KEY: &str = "test_outcome";
 
 const FORMAT_FTF: &str = "FTF";
@@ -86,14 +88,7 @@ pub fn convert_output_for_test_pilot(
     let output_directory = OutputDirectory::new(output_directory);
 
     let run_summary_path = output_directory.join(OLD_RUN_SUMMARY_FILE_NAME);
-
-    let file = fs::File::open(&run_summary_path)
-        .with_context(|| format!("opening run summary file {run_summary_path:?}"))?;
-    let mut reader = BufReader::new(file);
-    let run_summary_envelope: RunSummaryEnvelope = serde_json::from_reader(&mut reader)
-        .with_context(|| format!("reading run summary file {run_summary_path:?}"))?;
-
-    let run_summary = &run_summary_envelope.data;
+    let run_summary = read_run_summary(&run_summary_path)?;
 
     // We only support one suite per test run.
     if run_summary.suites.len() != 1 {
@@ -105,7 +100,6 @@ pub fn convert_output_for_test_pilot(
     }
 
     let suite = &run_summary.suites[0];
-
     let mut new_summary = TestResult {
         output_dir: output_dir_str.clone(),
         setup_succeeded,
@@ -114,138 +108,36 @@ pub fn convert_output_for_test_pilot(
         ..Default::default()
     };
 
-    let case_names: Vec<&str> = suite.cases.iter().map(|case| case.name.as_str()).collect();
-    let (case_format, split_case_names) =
-        case_names_for_runner(suite.runner.as_deref(), &case_names);
-
-    // Create the test directory.
     let new_test_dir_path = output_directory.test_subdir();
-    fs::create_dir_all(new_test_dir_path.clone())
+    fs::create_dir_all(&new_test_dir_path)
         .with_context(|| format!("creating test output subdirectory {new_test_dir_path:?}"))?;
-
-    // Handle suite artifacts.
     let new_test_dir_rel_path = output_directory
         .make_relative(&new_test_dir_path)
         .expect("test dir path is in output_directory");
 
-    if suite.entity_common.artifact_dir.is_empty() {
-        if !suite.entity_common.artifacts.is_empty() {
-            return Err(anyhow!("suite has artifacts but no artifact directory"));
-        }
-    } else {
-        let old_artifact_dir_path =
-            output_directory.join(suite.entity_common.artifact_dir.as_str());
+    move_suite_artifacts(
+        &output_directory,
+        &suite.entity_common,
+        &new_test_dir_path,
+        &new_test_dir_rel_path,
+        &mut new_summary,
+    )?;
 
-        for name in suite.entity_common.artifacts.keys() {
-            let mut new_file_rel_path = new_test_dir_rel_path.to_path_buf();
-            new_file_rel_path.push(name);
+    move_run_debug_artifacts(
+        &output_directory,
+        &run_summary.entity_common,
+        &new_test_dir_path,
+        &new_test_dir_rel_path,
+        &mut new_summary,
+    )?;
 
-            new_summary.output_files.push(new_file_rel_path.to_string_lossy().to_string());
-
-            // Move the artifact to <root>/test.
-            let mut old_file_path = old_artifact_dir_path.clone();
-            old_file_path.push(name);
-
-            let mut new_file_path = new_test_dir_path.clone();
-            new_file_path.push(name);
-
-            fs::rename(&old_file_path, &new_file_path).with_context(|| {
-                format!("renaming artifact file {old_file_path:?} to {new_file_path:?}")
-            })?;
-        }
-
-        if old_artifact_dir_path.exists() {
-            fs::remove_dir_all(&old_artifact_dir_path)
-                .with_context(|| format!("removing directory {old_artifact_dir_path:?}"))?;
-        }
-    }
-
-    // Handle the cases.
-    for (old_case, (suite_name, case_name)) in suite.cases.iter().zip(split_case_names) {
-        let mut case = TestCaseResult {
-            display_name: old_case.name.clone(),
-            suite_name: suite_name.to_string(),
-            case_name: case_name.to_string(),
-            status: test_status_from(&old_case.entity_common.outcome),
-            duration: Duration::from_millis(
-                old_case.entity_common.duration_milliseconds.max(0) as u64
-            ),
-            format: String::from(case_format),
-            failure_reason: None,
-            output_files: Vec::new(),
-            output_dir: output_dir_str.clone(),
-            tags: vec![TestTag {
-                key: String::from(TEST_OUTCOME_TAG_KEY),
-                value: old_case.entity_common.outcome.clone(),
-            }],
-        };
-
-        if old_case.entity_common.artifact_dir.is_empty() {
-            if !old_case.entity_common.artifacts.is_empty() {
-                return Err(anyhow!(
-                    "case {} has artifacts but no artifact directory",
-                    old_case.name.as_str()
-                ));
-            }
-        } else {
-            let old_artifact_dir_path =
-                output_directory.join(old_case.entity_common.artifact_dir.as_str());
-
-            let mut escaped_case_name = old_case.name.as_str().replace(['/', '*'], "_");
-
-            let mut new_artifact_dir_path = new_test_dir_path.clone();
-            new_artifact_dir_path.push(escaped_case_name.as_str());
-
-            if !old_case.entity_common.artifacts.is_empty() {
-                if new_artifact_dir_path.exists() {
-                    // The case name is a duplicate in the same test. Add a suffix
-                    // (e.g. "_2") to avoid using a duplicate directory name.
-                    let mut counter = 1;
-                    loop {
-                        counter += 1;
-                        let new_name = format!("{escaped_case_name}_{counter}");
-                        new_artifact_dir_path = new_test_dir_path.clone();
-                        new_artifact_dir_path.push(new_name.as_str());
-                        if !new_artifact_dir_path.exists() {
-                            escaped_case_name = new_name;
-                            break;
-                        }
-                    }
-                }
-                // Create the new artifact dir at <root>/test/<case name>.
-                fs::create_dir(new_artifact_dir_path.clone()).with_context(|| {
-                    format!("creating case directory {new_artifact_dir_path:?}")
-                })?;
-            }
-
-            for name in old_case.entity_common.artifacts.keys() {
-                let mut new_file_rel_path = new_test_dir_rel_path.clone();
-                new_file_rel_path.push(escaped_case_name.as_str());
-                new_file_rel_path.push(name);
-
-                case.output_files.push(new_file_rel_path.to_string_lossy().to_string());
-
-                // Move the artifact to <root>/test/<case name>.
-                let mut old_file_path = old_artifact_dir_path.clone();
-                old_file_path.push(name);
-
-                let mut new_file_path = new_artifact_dir_path.clone();
-                new_file_path.push(name);
-
-                fs::rename(&old_file_path, &new_file_path).with_context(|| {
-                    format!("renaming artifact file {old_file_path:?} to {new_file_path:?}")
-                })?;
-            }
-
-            if old_artifact_dir_path.exists() {
-                fs::remove_dir_all(&old_artifact_dir_path).with_context(|| {
-                    format!("removing old artifact directory {old_artifact_dir_path:?}")
-                })?;
-            }
-        }
-
-        new_summary.cases.push(case);
-    }
+    new_summary.cases = convert_cases(
+        &output_directory,
+        suite,
+        &output_dir_str,
+        &new_test_dir_path,
+        &new_test_dir_rel_path,
+    )?;
 
     let test_summary_path = output_directory.test_summary();
     fs::write(
@@ -258,6 +150,267 @@ pub fn convert_output_for_test_pilot(
 
     fs::remove_file(&run_summary_path)
         .with_context(|| format!("removing old summmary file {run_summary_path:?}"))?;
+
+    Ok(())
+}
+
+fn read_run_summary(run_summary_path: &Path) -> Result<RunSummary> {
+    let file = fs::File::open(run_summary_path)
+        .with_context(|| format!("opening run summary file {run_summary_path:?}"))?;
+    let mut reader = BufReader::new(file);
+    let envelope: RunSummaryEnvelope = serde_json::from_reader(&mut reader)
+        .with_context(|| format!("reading run summary file {run_summary_path:?}"))?;
+    Ok(envelope.data)
+}
+
+fn move_suite_artifacts(
+    output_directory: &OutputDirectory<'_>,
+    suite_common: &RunSummaryEntityCommon,
+    new_test_dir_path: &Path,
+    new_test_dir_rel_path: &Path,
+    new_summary: &mut TestResult,
+) -> Result<()> {
+    if suite_common.artifact_dir.is_empty() {
+        if !suite_common.artifacts.is_empty() {
+            return Err(anyhow!("suite has artifacts but no artifact directory"));
+        }
+        return Ok(());
+    }
+
+    let old_artifact_dir_path = output_directory.join(suite_common.artifact_dir.as_str());
+    let mut artifact_names: Vec<&String> = suite_common.artifacts.keys().collect();
+    artifact_names.sort();
+
+    for name in artifact_names {
+        let metadata = &suite_common.artifacts[name];
+        if metadata.artifact_type == DEBUG_ARTIFACT_TYPE {
+            move_debug_artifact_dir(
+                &old_artifact_dir_path,
+                name,
+                new_test_dir_path,
+                new_test_dir_rel_path,
+                new_summary,
+            )?;
+            continue;
+        }
+
+        let new_file_rel_path = new_test_dir_rel_path.join(name);
+        new_summary.output_files.push(new_file_rel_path.to_string_lossy().to_string());
+
+        let old_file_path = old_artifact_dir_path.join(name);
+        let new_file_path = new_test_dir_path.join(name);
+        fs::rename(&old_file_path, &new_file_path).with_context(|| {
+            format!("renaming artifact file {old_file_path:?} to {new_file_path:?}")
+        })?;
+    }
+
+    if old_artifact_dir_path.exists() {
+        fs::remove_dir_all(&old_artifact_dir_path)
+            .with_context(|| format!("removing directory {old_artifact_dir_path:?}"))?;
+    }
+    Ok(())
+}
+
+fn move_run_debug_artifacts(
+    output_directory: &OutputDirectory<'_>,
+    run_common: &RunSummaryEntityCommon,
+    new_test_dir_path: &Path,
+    new_test_dir_rel_path: &Path,
+    new_summary: &mut TestResult,
+) -> Result<()> {
+    if run_common.artifact_dir.is_empty() {
+        if run_common
+            .artifacts
+            .values()
+            .any(|metadata| metadata.artifact_type == DEBUG_ARTIFACT_TYPE)
+        {
+            return Err(anyhow!("run has DEBUG artifacts but no artifact directory"));
+        }
+        return Ok(());
+    }
+
+    let old_artifact_dir_path = output_directory.join(run_common.artifact_dir.as_str());
+    let mut artifact_names: Vec<&String> = run_common.artifacts.keys().collect();
+    artifact_names.sort();
+
+    for name in artifact_names {
+        let metadata = &run_common.artifacts[name];
+        if metadata.artifact_type == DEBUG_ARTIFACT_TYPE {
+            move_debug_artifact_dir(
+                &old_artifact_dir_path,
+                name,
+                new_test_dir_path,
+                new_test_dir_rel_path,
+                new_summary,
+            )?;
+        }
+    }
+
+    if old_artifact_dir_path.exists()
+        && fs::read_dir(&old_artifact_dir_path)
+            .with_context(|| format!("reading directory {old_artifact_dir_path:?}"))?
+            .next()
+            .is_none()
+    {
+        fs::remove_dir(&old_artifact_dir_path)
+            .with_context(|| format!("removing directory {old_artifact_dir_path:?}"))?;
+    }
+    Ok(())
+}
+
+fn convert_cases(
+    output_directory: &OutputDirectory<'_>,
+    suite: &RunSummarySuiteEntry,
+    output_dir_str: &str,
+    new_test_dir_path: &Path,
+    new_test_dir_rel_path: &Path,
+) -> Result<Vec<TestCaseResult>> {
+    let case_names: Vec<&str> = suite.cases.iter().map(|case| case.name.as_str()).collect();
+    let (case_format, split_case_names) =
+        case_names_for_runner(suite.runner.as_deref(), &case_names);
+
+    let mut cases = Vec::with_capacity(suite.cases.len());
+    for (old_case, (suite_name, case_name)) in suite.cases.iter().zip(split_case_names) {
+        let output_files = move_case_artifacts(
+            output_directory,
+            old_case,
+            new_test_dir_path,
+            new_test_dir_rel_path,
+        )?;
+        cases.push(TestCaseResult {
+            display_name: old_case.name.clone(),
+            suite_name: suite_name.to_string(),
+            case_name: case_name.to_string(),
+            status: test_status_from(&old_case.entity_common.outcome),
+            duration: Duration::from_millis(
+                old_case.entity_common.duration_milliseconds.max(0) as u64
+            ),
+            format: String::from(case_format),
+            failure_reason: None,
+            output_files,
+            output_dir: output_dir_str.to_string(),
+            tags: vec![TestTag {
+                key: String::from(TEST_OUTCOME_TAG_KEY),
+                value: old_case.entity_common.outcome.clone(),
+            }],
+        });
+    }
+    Ok(cases)
+}
+
+fn move_case_artifacts(
+    output_directory: &OutputDirectory<'_>,
+    old_case: &RunSummaryCaseEntry,
+    new_test_dir_path: &Path,
+    new_test_dir_rel_path: &Path,
+) -> Result<Vec<String>> {
+    if old_case.entity_common.artifact_dir.is_empty() {
+        if !old_case.entity_common.artifacts.is_empty() {
+            return Err(anyhow!(
+                "case {} has artifacts but no artifact directory",
+                old_case.name.as_str()
+            ));
+        }
+        return Ok(Vec::new());
+    }
+
+    let old_artifact_dir_path = output_directory.join(old_case.entity_common.artifact_dir.as_str());
+    let mut output_files = Vec::new();
+
+    if !old_case.entity_common.artifacts.is_empty() {
+        let base_case_name = old_case.name.as_str().replace(['/', '*'], "_");
+        let (escaped_case_name, new_artifact_dir_path) =
+            unique_dest_path(new_test_dir_path, &base_case_name);
+        fs::create_dir(&new_artifact_dir_path)
+            .with_context(|| format!("creating case directory {new_artifact_dir_path:?}"))?;
+
+        for name in old_case.entity_common.artifacts.keys() {
+            let new_file_rel_path = new_test_dir_rel_path.join(&escaped_case_name).join(name);
+            output_files.push(new_file_rel_path.to_string_lossy().to_string());
+
+            let old_file_path = old_artifact_dir_path.join(name);
+            let new_file_path = new_artifact_dir_path.join(name);
+            fs::rename(&old_file_path, &new_file_path).with_context(|| {
+                format!("renaming artifact file {old_file_path:?} to {new_file_path:?}")
+            })?;
+        }
+    }
+
+    if old_artifact_dir_path.exists() {
+        fs::remove_dir_all(&old_artifact_dir_path).with_context(|| {
+            format!("removing old artifact directory {old_artifact_dir_path:?}")
+        })?;
+    }
+    Ok(output_files)
+}
+
+/// Returns a unique `(name, parent_dir.join(name))` by appending `_2`, `_3`, etc. if needed.
+fn unique_dest_path(parent_dir: &Path, base_name: &str) -> (String, PathBuf) {
+    let dest_path = parent_dir.join(base_name);
+    if !dest_path.exists() {
+        return (base_name.to_string(), dest_path);
+    }
+    let mut counter = 1;
+    loop {
+        counter += 1;
+        let candidate = format!("{base_name}_{counter}");
+        let candidate_path = parent_dir.join(&candidate);
+        if !candidate_path.exists() {
+            return (candidate, candidate_path);
+        }
+    }
+}
+
+/// Moves a `DEBUG` artifact directory from `old_artifact_dir_path/<name>` into
+/// `new_test_dir_path/<dest_name>`, parses its `summary.json` if present (ignoring
+/// directories without `summary.json`, such as early-boot debug directories), and
+/// populates `new_summary.data_sinks` with file paths prefixed by `test/<dest_name>/`.
+fn move_debug_artifact_dir(
+    old_artifact_dir_path: &Path,
+    name: &str,
+    new_test_dir_path: &Path,
+    new_test_dir_rel_path: &Path,
+    new_summary: &mut TestResult,
+) -> Result<()> {
+    let old_debug_dir_path = old_artifact_dir_path.join(name);
+    let (dest_name, new_debug_dir_path) = unique_dest_path(new_test_dir_path, name);
+
+    fs::rename(&old_debug_dir_path, &new_debug_dir_path).with_context(|| {
+        format!(
+            "renaming debug artifact directory {old_debug_dir_path:?} to {new_debug_dir_path:?}"
+        )
+    })?;
+
+    let debug_summary_path = new_debug_dir_path.join(DEBUG_SUMMARY_FILE_NAME);
+    let file = match fs::File::open(&debug_summary_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("opening debug summary file {debug_summary_path:?}"));
+        }
+    };
+
+    let mut reader = BufReader::new(file);
+    let debug_summary: DebugDataSummary = serde_json::from_reader(&mut reader)
+        .with_context(|| format!("reading debug summary file {debug_summary_path:?}"))?;
+
+    let new_debug_dir_rel_path = new_test_dir_rel_path.join(&dest_name);
+    for test_entry in debug_summary.tests {
+        for (sink_type, sinks) in test_entry.data_sinks {
+            if sinks.is_empty() {
+                continue;
+            }
+            let entry = new_summary.data_sinks.entry(sink_type).or_default();
+            for sink in sinks {
+                let file = new_debug_dir_rel_path.join(&sink.file).to_string_lossy().to_string();
+                let data_sink = DataSink { name: sink.name, file };
+                if !entry.contains(&data_sink) {
+                    entry.push(data_sink);
+                }
+            }
+        }
+    }
 
     Ok(())
 }
@@ -281,6 +434,20 @@ fn test_status_from(old_result: &str) -> TestStatus {
     }
 }
 
+/// Top-level `summary.json` inside a `DEBUG` artifact directory.
+#[derive(Deserialize, Debug, Default)]
+struct DebugDataSummary {
+    #[serde(default)]
+    tests: Vec<DebugDataTestEntry>,
+}
+
+/// Per-test entry inside a `DEBUG` artifact directory's `summary.json`.
+#[derive(Deserialize, Debug, Default)]
+struct DebugDataTestEntry {
+    #[serde(default)]
+    data_sinks: HashMap<String, Vec<DataSink>>,
+}
+
 /// Top level of the legacy run_summary.json. Identifies the schema.
 #[derive(Deserialize, Debug, Default)]
 struct RunSummaryEnvelope {
@@ -294,8 +461,7 @@ struct RunSummaryEnvelope {
 #[derive(Deserialize, Debug, Default)]
 struct RunSummary {
     #[serde(flatten)]
-    #[serde(rename = "entity_common")]
-    _entity_common: RunSummaryEntityCommon,
+    entity_common: RunSummaryEntityCommon,
 
     suites: Vec<RunSummarySuiteEntry>,
 }
@@ -324,8 +490,7 @@ struct RunSummaryEntityCommon {
 /// Describes an artifact.
 #[derive(Deserialize, Debug, Default)]
 struct RunSummaryArtifactMetadata {
-    #[serde(rename = "artifact_type")]
-    _artifact_type: String,
+    artifact_type: String,
 
     #[serde(default)]
     #[serde(rename = "component_moniker")]
@@ -704,6 +869,577 @@ mod tests {
         ];
         for (legacy_result, expected) in cases {
             assert_eq!(test_status_from(legacy_result), expected, "legacy result {legacy_result}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_convert_output_with_debug_artifacts() {
+        let tmp_dir = tempdir().unwrap();
+        let output_dir = tmp_dir.path();
+
+        let run_summary_content = json!({
+            "schema_id": "schema_id_string",
+            "data": {
+                "outcome": "PASSED",
+                "artifact_dir": "run_artifacts",
+                "artifacts": {
+                    "debug-run": {
+                        "artifact_type": "DEBUG"
+                    },
+                    "early-boot": {
+                        "artifact_type": "DEBUG"
+                    }
+                },
+                "suites": [
+                    {
+                        "name": "fuchsia-pkg://fuchsia.com/pkg#meta/test.cm",
+                        "outcome": "PASSED",
+                        "duration_milliseconds": 50,
+                        "artifact_dir": "suite_artifacts",
+                        "artifacts": {
+                            "stdout.txt": {
+                                "artifact_type": "STDOUT"
+                            },
+                            "debug": {
+                                "artifact_type": "DEBUG"
+                            }
+                        },
+                        "cases": []
+                    }
+                ]
+            }
+        });
+
+        let run_summary_path = output_dir.join(OLD_RUN_SUMMARY_FILE_NAME);
+        fs::write(&run_summary_path, serde_json::to_string(&run_summary_content).unwrap()).unwrap();
+
+        // Suite-level artifacts: stdout.txt + DEBUG dir with summary.json (llvm-profile + custom).
+        let suite_artifact_dir = output_dir.join("suite_artifacts");
+        let suite_debug_dir = suite_artifact_dir.join("debug");
+        fs::create_dir_all(suite_debug_dir.join("llvm-profile")).unwrap();
+        fs::create_dir_all(suite_debug_dir.join("custom-sink")).unwrap();
+        fs::write(suite_artifact_dir.join("stdout.txt"), "suite stdout").unwrap();
+        fs::write(suite_debug_dir.join("llvm-profile/suite.profraw"), "suite profraw").unwrap();
+        fs::write(suite_debug_dir.join("custom-sink/suite.trace"), "suite trace").unwrap();
+        fs::write(
+            suite_debug_dir.join("summary.json"),
+            serde_json::to_string(&json!({
+                "tests": [
+                    {
+                        "name": "fuchsia-pkg://fuchsia.com/pkg#meta/test.cm",
+                        "data_sinks": {
+                            "llvm-profile": [
+                                {
+                                    "name": "suite.profraw",
+                                    "file": "llvm-profile/suite.profraw"
+                                }
+                            ],
+                            "custom-sink": [
+                                {
+                                    "name": "suite.trace",
+                                    "file": "custom-sink/suite.trace"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Run-level artifacts: DEBUG dir with summary.json + early-boot DEBUG dir without summary.json.
+        let run_artifact_dir = output_dir.join("run_artifacts");
+        let run_debug_dir = run_artifact_dir.join("debug-run");
+        fs::create_dir_all(run_debug_dir.join("llvm-profile")).unwrap();
+        fs::create_dir_all(run_debug_dir.join("other-sink")).unwrap();
+        fs::write(run_debug_dir.join("llvm-profile/run.profraw"), "run profraw").unwrap();
+        fs::write(run_debug_dir.join("other-sink/data.bin"), "other data").unwrap();
+        fs::write(
+            run_debug_dir.join("summary.json"),
+            serde_json::to_string(&json!({
+                "tests": [
+                    {
+                        "name": "fuchsia-pkg://fuchsia.com/pkg#meta/test.cm",
+                        "data_sinks": {
+                            "llvm-profile": [
+                                {
+                                    "name": "run.profraw",
+                                    "file": "llvm-profile/run.profraw"
+                                }
+                            ],
+                            "other-sink": [
+                                {
+                                    "name": "data.bin",
+                                    "file": "other-sink/data.bin"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let early_boot_dir = run_artifact_dir.join("early-boot");
+        fs::create_dir_all(early_boot_dir.join("llvm-profile")).unwrap();
+        fs::write(early_boot_dir.join("llvm-profile/early.profraw"), "early boot").unwrap();
+
+        convert_output_for_test_pilot(output_dir, Some(true), Some(true))
+            .expect("convert output with debug artifacts");
+
+        assert!(!run_summary_path.exists());
+        assert!(!suite_artifact_dir.exists());
+        assert!(!run_artifact_dir.exists());
+
+        let new_summary_path = output_dir.join("test/output_summary.json");
+        let new_summary: TestResult =
+            serde_json::from_str(&fs::read_to_string(&new_summary_path).unwrap()).unwrap();
+
+        // DEBUG directories must be excluded from output_files.
+        assert_eq!(new_summary.output_files, vec![String::from("test/stdout.txt")]);
+
+        // Debug files must be moved under test/<name>/.
+        assert_eq!(
+            fs::read_to_string(output_dir.join("test/debug/llvm-profile/suite.profraw")).unwrap(),
+            "suite profraw"
+        );
+        assert_eq!(
+            fs::read_to_string(output_dir.join("test/debug/custom-sink/suite.trace")).unwrap(),
+            "suite trace"
+        );
+        assert_eq!(
+            fs::read_to_string(output_dir.join("test/debug-run/llvm-profile/run.profraw")).unwrap(),
+            "run profraw"
+        );
+        assert_eq!(
+            fs::read_to_string(output_dir.join("test/debug-run/other-sink/data.bin")).unwrap(),
+            "other data"
+        );
+        assert_eq!(
+            fs::read_to_string(output_dir.join("test/early-boot/llvm-profile/early.profraw"))
+                .unwrap(),
+            "early boot"
+        );
+
+        // data_sinks must surface all sink types from DEBUG dirs that have summary.json,
+        // ignoring early-boot directories without summary.json.
+        let expected_data_sinks = HashMap::from([
+            (
+                String::from("llvm-profile"),
+                vec![
+                    DataSink {
+                        name: String::from("suite.profraw"),
+                        file: String::from("test/debug/llvm-profile/suite.profraw"),
+                    },
+                    DataSink {
+                        name: String::from("run.profraw"),
+                        file: String::from("test/debug-run/llvm-profile/run.profraw"),
+                    },
+                ],
+            ),
+            (
+                String::from("custom-sink"),
+                vec![DataSink {
+                    name: String::from("suite.trace"),
+                    file: String::from("test/debug/custom-sink/suite.trace"),
+                }],
+            ),
+            (
+                String::from("other-sink"),
+                vec![DataSink {
+                    name: String::from("data.bin"),
+                    file: String::from("test/debug-run/other-sink/data.bin"),
+                }],
+            ),
+        ]);
+        assert_eq!(new_summary.data_sinks, expected_data_sinks);
+    }
+
+    #[fuchsia::test]
+    fn test_convert_output_with_colliding_debug_dir_names_and_non_empty_run_dir() {
+        let tmp_dir = tempdir().unwrap();
+        let output_dir = tmp_dir.path();
+
+        let run_summary_content = json!({
+            "schema_id": "schema_id_string",
+            "data": {
+                "outcome": "PASSED",
+                "artifact_dir": "run_artifacts",
+                "artifacts": {
+                    "debug": {
+                        "artifact_type": "DEBUG"
+                    },
+                    "run_log.txt": {
+                        "artifact_type": "CUSTOM"
+                    }
+                },
+                "suites": [
+                    {
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "artifact_dir": "suite_artifacts",
+                        "artifacts": {
+                            "debug": {
+                                "artifact_type": "DEBUG"
+                            }
+                        },
+                        "cases": []
+                    }
+                ]
+            }
+        });
+        fs::write(
+            output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+            serde_json::to_string(&run_summary_content).unwrap(),
+        )
+        .unwrap();
+
+        let suite_debug_dir = output_dir.join("suite_artifacts/debug");
+        fs::create_dir_all(suite_debug_dir.join("llvm-profile")).unwrap();
+        fs::write(suite_debug_dir.join("llvm-profile/a.profraw"), "a").unwrap();
+        fs::write(
+            suite_debug_dir.join("summary.json"),
+            serde_json::to_string(&json!({
+                "tests": [{
+                    "name": "suite",
+                    "data_sinks": {
+                        "llvm-profile": [{"name": "a.profraw", "file": "llvm-profile/a.profraw"}]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let run_artifact_dir = output_dir.join("run_artifacts");
+        let run_debug_dir = run_artifact_dir.join("debug");
+        fs::create_dir_all(run_debug_dir.join("llvm-profile")).unwrap();
+        fs::write(run_debug_dir.join("llvm-profile/b.profraw"), "b").unwrap();
+        fs::write(
+            run_debug_dir.join("summary.json"),
+            serde_json::to_string(&json!({
+                "tests": [{
+                    "name": "suite",
+                    "data_sinks": {
+                        "llvm-profile": [{"name": "b.profraw", "file": "llvm-profile/b.profraw"}]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(run_artifact_dir.join("run_log.txt"), "keep me").unwrap();
+
+        convert_output_for_test_pilot(output_dir, None, None)
+            .expect("convert colliding debug dir names");
+
+        // Non-empty run artifact dir must be preserved.
+        assert!(run_artifact_dir.join("run_log.txt").exists());
+
+        let new_summary: TestResult = serde_json::from_str(
+            &fs::read_to_string(output_dir.join("test/output_summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(new_summary.output_files.is_empty());
+        assert_eq!(
+            new_summary.data_sinks,
+            HashMap::from([(
+                String::from("llvm-profile"),
+                vec![
+                    DataSink {
+                        name: String::from("a.profraw"),
+                        file: String::from("test/debug/llvm-profile/a.profraw"),
+                    },
+                    DataSink {
+                        name: String::from("b.profraw"),
+                        file: String::from("test/debug_2/llvm-profile/b.profraw"),
+                    },
+                ],
+            )])
+        );
+        assert!(output_dir.join("test/debug/llvm-profile/a.profraw").exists());
+        assert!(output_dir.join("test/debug_2/llvm-profile/b.profraw").exists());
+    }
+
+    #[test]
+    fn test_unique_dest_path() {
+        let tmp_dir = tempdir().unwrap();
+        let parent = tmp_dir.path();
+
+        let (name, path) = unique_dest_path(parent, "debug");
+        assert_eq!(name, "debug");
+        assert_eq!(path, parent.join("debug"));
+
+        fs::create_dir(&path).unwrap();
+        let (name2, path2) = unique_dest_path(parent, "debug");
+        assert_eq!(name2, "debug_2");
+        assert_eq!(path2, parent.join("debug_2"));
+
+        fs::create_dir(&path2).unwrap();
+        let (name3, path3) = unique_dest_path(parent, "debug");
+        assert_eq!(name3, "debug_3");
+        assert_eq!(path3, parent.join("debug_3"));
+    }
+
+    #[test]
+    fn test_convert_output_duplicate_and_escaped_case_names() {
+        let tmp_dir = tempdir().unwrap();
+        let output_dir = tmp_dir.path();
+
+        let run_summary_content = json!({
+            "schema_id": "schema_id_string",
+            "data": {
+                "outcome": "PASSED",
+                "suites": [
+                    {
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "cases": [
+                            {
+                                "name": "a/b*c",
+                                "outcome": "PASSED",
+                                "artifact_dir": "case_dir_1",
+                                "artifacts": {
+                                    "stdout.txt": { "artifact_type": "STDOUT" }
+                                }
+                            },
+                            {
+                                "name": "a/b*c",
+                                "outcome": "PASSED",
+                                "artifact_dir": "case_dir_2",
+                                "artifacts": {
+                                    "stdout.txt": { "artifact_type": "STDOUT" }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        fs::write(
+            output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+            serde_json::to_string(&run_summary_content).unwrap(),
+        )
+        .unwrap();
+
+        let case_dir_1 = output_dir.join("case_dir_1");
+        fs::create_dir(&case_dir_1).unwrap();
+        fs::write(case_dir_1.join("stdout.txt"), "first").unwrap();
+
+        let case_dir_2 = output_dir.join("case_dir_2");
+        fs::create_dir(&case_dir_2).unwrap();
+        fs::write(case_dir_2.join("stdout.txt"), "second").unwrap();
+
+        convert_output_for_test_pilot(output_dir, None, None)
+            .expect("convert duplicate escaped case names");
+
+        assert!(!case_dir_1.exists());
+        assert!(!case_dir_2.exists());
+
+        let new_summary: TestResult = serde_json::from_str(
+            &fs::read_to_string(output_dir.join("test/output_summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(new_summary.cases.len(), 2);
+        assert_eq!(new_summary.cases[0].output_files, vec![String::from("test/a_b_c/stdout.txt")]);
+        assert_eq!(
+            new_summary.cases[1].output_files,
+            vec![String::from("test/a_b_c_2/stdout.txt")]
+        );
+        assert_eq!(fs::read_to_string(output_dir.join("test/a_b_c/stdout.txt")).unwrap(), "first");
+        assert_eq!(
+            fs::read_to_string(output_dir.join("test/a_b_c_2/stdout.txt")).unwrap(),
+            "second"
+        );
+    }
+
+    #[test]
+    fn test_convert_output_missing_artifact_dir_errors() {
+        // Suite has artifacts but no artifact_dir.
+        {
+            let tmp_dir = tempdir().unwrap();
+            let output_dir = tmp_dir.path();
+            let content = json!({
+                "schema_id": "schema_id_string",
+                "data": {
+                    "outcome": "PASSED",
+                    "suites": [{
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "artifacts": { "stdout.txt": { "artifact_type": "STDOUT" } },
+                        "cases": []
+                    }]
+                }
+            });
+            fs::write(
+                output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .unwrap();
+            let err = convert_output_for_test_pilot(output_dir, None, None).unwrap_err();
+            assert_eq!(err.to_string(), "suite has artifacts but no artifact directory");
+        }
+
+        // Run has DEBUG artifact but no artifact_dir.
+        {
+            let tmp_dir = tempdir().unwrap();
+            let output_dir = tmp_dir.path();
+            let content = json!({
+                "schema_id": "schema_id_string",
+                "data": {
+                    "outcome": "PASSED",
+                    "artifacts": { "debug": { "artifact_type": "DEBUG" } },
+                    "suites": [{
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "cases": []
+                    }]
+                }
+            });
+            fs::write(
+                output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .unwrap();
+            let err = convert_output_for_test_pilot(output_dir, None, None).unwrap_err();
+            assert_eq!(err.to_string(), "run has DEBUG artifacts but no artifact directory");
+        }
+
+        // Case has artifacts but no artifact_dir.
+        {
+            let tmp_dir = tempdir().unwrap();
+            let output_dir = tmp_dir.path();
+            let content = json!({
+                "schema_id": "schema_id_string",
+                "data": {
+                    "outcome": "PASSED",
+                    "suites": [{
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "cases": [{
+                            "name": "broken_case",
+                            "outcome": "PASSED",
+                            "artifacts": { "stdout.txt": { "artifact_type": "STDOUT" } }
+                        }]
+                    }]
+                }
+            });
+            fs::write(
+                output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .unwrap();
+            let err = convert_output_for_test_pilot(output_dir, None, None).unwrap_err();
+            assert_eq!(err.to_string(), "case broken_case has artifacts but no artifact directory");
+        }
+    }
+
+    #[test]
+    fn test_convert_output_debug_summary_dedup_empty_and_malformed() {
+        // Deduplicates repeated sinks and omits empty sink vectors.
+        {
+            let tmp_dir = tempdir().unwrap();
+            let output_dir = tmp_dir.path();
+            let content = json!({
+                "schema_id": "schema_id_string",
+                "data": {
+                    "outcome": "PASSED",
+                    "suites": [{
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "artifact_dir": "suite_artifacts",
+                        "artifacts": { "debug": { "artifact_type": "DEBUG" } },
+                        "cases": []
+                    }]
+                }
+            });
+            fs::write(
+                output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .unwrap();
+            let debug_dir = output_dir.join("suite_artifacts/debug");
+            fs::create_dir_all(&debug_dir).unwrap();
+            fs::write(
+                debug_dir.join("summary.json"),
+                serde_json::to_string(&json!({
+                    "tests": [
+                        {
+                            "name": "suite",
+                            "data_sinks": {
+                                "llvm-profile": [
+                                    {"name": "dup.profraw", "file": "llvm-profile/dup.profraw"},
+                                    {"name": "dup.profraw", "file": "llvm-profile/dup.profraw"}
+                                ],
+                                "empty-sink": []
+                            }
+                        },
+                        {
+                            "name": "suite",
+                            "data_sinks": {
+                                "llvm-profile": [
+                                    {"name": "dup.profraw", "file": "llvm-profile/dup.profraw"}
+                                ]
+                            }
+                        }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            convert_output_for_test_pilot(output_dir, None, None)
+                .expect("convert deduplicated debug summary");
+
+            let new_summary: TestResult = serde_json::from_str(
+                &fs::read_to_string(output_dir.join("test/output_summary.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                new_summary.data_sinks,
+                HashMap::from([(
+                    String::from("llvm-profile"),
+                    vec![DataSink {
+                        name: String::from("dup.profraw"),
+                        file: String::from("test/debug/llvm-profile/dup.profraw"),
+                    }],
+                )])
+            );
+        }
+
+        // Returns an error when debug/summary.json is malformed JSON.
+        {
+            let tmp_dir = tempdir().unwrap();
+            let output_dir = tmp_dir.path();
+            let content = json!({
+                "schema_id": "schema_id_string",
+                "data": {
+                    "outcome": "PASSED",
+                    "suites": [{
+                        "name": "suite",
+                        "outcome": "PASSED",
+                        "artifact_dir": "suite_artifacts",
+                        "artifacts": { "debug": { "artifact_type": "DEBUG" } },
+                        "cases": []
+                    }]
+                }
+            });
+            fs::write(
+                output_dir.join(OLD_RUN_SUMMARY_FILE_NAME),
+                serde_json::to_string(&content).unwrap(),
+            )
+            .unwrap();
+            let debug_dir = output_dir.join("suite_artifacts/debug");
+            fs::create_dir_all(&debug_dir).unwrap();
+            fs::write(debug_dir.join("summary.json"), "{not valid json").unwrap();
+
+            let err = convert_output_for_test_pilot(output_dir, None, None).unwrap_err();
+            assert!(
+                err.to_string().contains("reading debug summary file"),
+                "unexpected error: {err:?}"
+            );
         }
     }
 }
