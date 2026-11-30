@@ -12,7 +12,7 @@ import os
 import re
 import tempfile
 import typing as T
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Collection, Mapping, Sequence, Set
 from pathlib import Path
 
 from build.bazel.scripts import (
@@ -238,31 +238,55 @@ def _set_expr(words: Sequence[str]) -> str:
     return "set(" + " ".join(_quote_query_word(w) for w in words) + ")"
 
 
-def _discover_tests(
-    bazel_launcher: BazelLauncher, suites: Sequence[_GNBazelTestSuite]
-) -> _DiscoveredTests:
-    """Find the leaf tests that each suite's patterns match.
+def _package_of(label: str) -> str:
+    return label.split(":", 1)[0]
 
-    This runs one unconfigured `bazel query` for all suites, rather than a
-    `cquery`, because configuring every target under a pattern fails on
-    packages whose `@gn_targets` inputs aren't part of this build. The
-    `host_test` and `fx_test` results are configured later, as leaf labels.
+
+def _index_by_pattern(labels: Collection[str]) -> Mapping[str, Set[str]]:
+    """Map each `tests` entry that can match one of `labels` to its matches.
+
+    A label is matched by itself, and by the recursive patterns of its
+    package and the package's ancestors.
     """
-    if not suites:
-        return _DiscoveredTests(tests_by_suite={}, kind_by_label={})
+    index: dict[str, set[str]] = {}
+    for label in labels:
+        for pattern in (
+            label,
+            *_recursive_patterns_covering(_package_of(label)),
+        ):
+            index.setdefault(pattern, set()).add(label)
+    return index
 
-    # The same `bazel_test_suite()` can appear several times, e.g. once per
-    # product bundle group that includes it. Sorting keeps errors about the
-    # first bad suite deterministic.
-    unique_suites = sorted(set(suites))
-    all_patterns: set[str] = set()
-    for suite in unique_suites:
-        for pattern in [*suite.tests, *suite.exclude_tests]:
-            _validate_test_pattern(pattern, suite.gn_label)
-            all_patterns.add(pattern)
-    kinds = f'"^({"|".join(_RuleKind)}) rule$"'
+
+@dataclasses.dataclass(frozen=True)
+class _DiscoveryQueryResult:
+    """The parsed output of the test discovery `bazel query`."""
+
+    # Maps each matched test and `test_suite()` label to its rule kind.
+    kind_by_label: Mapping[str, str]
+
+    # The labels in `kind_by_label` that are tagged "manual".
+    manual_tests: Set[str]
+
+
+def _run_discovery_query(
+    bazel_launcher: BazelLauncher, suites: Collection[_GNBazelTestSuite]
+) -> _DiscoveryQueryResult:
+    """Run the `bazel query` for the tests under `suites`.
+
+    The query finds every test and `test_suite()` that a `tests` or
+    `exclude_tests` entry matches.
+    """
+    patterns = sorted(
+        {
+            pattern
+            for suite in suites
+            for pattern in (*suite.tests, *suite.exclude_tests)
+        }
+    )
+    kinds = "|".join(_RuleKind)
     with tempfile.NamedTemporaryFile(mode="w") as query_file:
-        query_file.write(f"kind({kinds}, {_set_expr(sorted(all_patterns))})")
+        query_file.write(f'kind("^({kinds}) rule$", {_set_expr(patterns)})')
         query_file.flush()
         # IMPORTANT: Do not use --keep_going, because a broken BUILD file or a
         # pattern that matches no package must fail `fx gen`, rather than
@@ -293,76 +317,102 @@ def _discover_tests(
                 "stringListValue", []
             ):
                 manual_tests.add(label)
+    return _DiscoveryQueryResult(kind_by_label, manual_tests)
+
+
+def _check_not_test_suite(
+    pattern: str, gn_label: str, kind_by_label: Mapping[str, str]
+) -> None:
+    if kind_by_label.get(pattern) == _RuleKind.TEST_SUITE:
+        package = _package_of(pattern)
+        recursive = "//..." if package == "//" else f"{package}/..."
+        raise RuntimeError(
+            f"{pattern} (listed by {gn_label}) is a test_suite(); list "
+            f"{recursive} or the individual tests instead."
+        )
+
+
+def _resolve_suite_tests(
+    suite: _GNBazelTestSuite,
+    tests_by_pattern: Mapping[str, Set[str]],
+    query: _DiscoveryQueryResult,
+) -> Sequence[str]:
+    """Return the tests that `suite.tests` match, minus `suite.exclude_tests`.
+
+    Raises:
+        RuntimeError: An entry is a `test_suite()` label or matches no tests.
+    """
+    matches_by_pattern: dict[str, set[str]] = {}
+    for pattern in suite.tests:
+        _check_not_test_suite(pattern, suite.gn_label, query.kind_by_label)
+        # Like `bazel test`, a recursive pattern skips "manual" tests, but
+        # listing one explicitly includes it.
+        skip_manual = pattern.endswith("/...")
+        matches_by_pattern[pattern] = {
+            label
+            for label in tests_by_pattern.get(pattern, ())
+            if label not in query.manual_tests or not skip_manual
+        }
+    candidates = set().union(*matches_by_pattern.values())
+    excluded: set[str] = set()
+    for pattern in suite.exclude_tests:
+        _check_not_test_suite(pattern, suite.gn_label, query.kind_by_label)
+        # Only tests that `tests` matched count, so that a stale exclusion
+        # fails like a stale `tests` entry.
+        excluded_matches = tests_by_pattern.get(pattern, set()) & candidates
+        if not excluded_matches:
+            raise RuntimeError(
+                f"Excluded Bazel test pattern '{pattern}' in "
+                f"{suite.gn_label} matched none of the suite's tests."
+            )
+        excluded |= excluded_matches
+    for pattern, matches in matches_by_pattern.items():
+        if not matches - excluded:
+            raise RuntimeError(
+                f"Bazel test pattern '{pattern}' in {suite.gn_label} "
+                "matched no tests."
+            )
+    return tuple(sorted(candidates - excluded))
+
+
+def _discover_tests(
+    bazel_launcher: BazelLauncher, suites: Collection[_GNBazelTestSuite]
+) -> _DiscoveredTests:
+    """Find the leaf tests that each suite's patterns match.
+
+    This runs one unconfigured `bazel query` for all suites, rather than a
+    `cquery`, because configuring every target under a pattern fails on
+    packages whose `@gn_targets` inputs aren't part of this build. The
+    `host_test` and `fx_test` results are configured later, as leaf labels.
+    """
+    if not suites:
+        return _DiscoveredTests(tests_by_suite={}, kind_by_label={})
+
+    # The same `bazel_test_suite()` can appear several times, e.g. once per
+    # product bundle group that includes it. Sorting keeps errors about the
+    # first bad suite deterministic.
+    unique_suites = sorted(set(suites))
+    for suite in unique_suites:
+        for pattern in (*suite.tests, *suite.exclude_tests):
+            _validate_test_pattern(pattern, suite.gn_label)
+    query = _run_discovery_query(bazel_launcher, unique_suites)
 
     # The query also returns the `test_suite()`s under each pattern, so that
-    # listing one can be rejected below. Patterns don't expand them, so a
-    # pattern only covers the tests under its own directory, even if a suite
-    # there lists tests from elsewhere.
-    tests = [
-        label
-        for label, kind in kind_by_label.items()
+    # listing one can be rejected. Patterns don't expand them, so a pattern
+    # only covers the tests under its own directory, even if a suite there
+    # lists tests from elsewhere.
+    kind_by_label = {
+        label: kind
+        for label, kind in query.kind_by_label.items()
         if kind != _RuleKind.TEST_SUITE
-    ]
-
-    # Index the tests by every entry that matches them: their own label and
-    # the recursive patterns of their package and its ancestors.
-    tests_by_pattern: dict[str, set[str]] = {}
-    for label in tests:
-        package = label.split(":", 1)[0]
-        for pattern in [label, *_recursive_patterns_covering(package)]:
-            tests_by_pattern.setdefault(pattern, set()).add(label)
-
-    def matching_tests(pattern: str) -> set[str]:
-        return tests_by_pattern.get(pattern, set())
-
-    tests_by_suite: dict[_GNBazelTestSuite, Sequence[str]] = {}
-
-    def check_not_test_suite(pattern: str, suite: _GNBazelTestSuite) -> None:
-        if kind_by_label.get(pattern) == _RuleKind.TEST_SUITE:
-            package = pattern.split(":")[0]
-            recursive = "//..." if package == "//" else f"{package}/..."
-            raise RuntimeError(
-                f"{pattern} (listed by {suite.gn_label}) is a "
-                f"test_suite(); list {recursive} or the individual tests "
-                "instead."
-            )
-
-    for suite in unique_suites:
-        matches_by_pattern: dict[str, set[str]] = {}
-        for pattern in suite.tests:
-            check_not_test_suite(pattern, suite)
-            # Like `bazel test`, a recursive pattern skips "manual" tests, but
-            # listing one explicitly includes it.
-            skip_manual = pattern.endswith("/...")
-            matches_by_pattern[pattern] = {
-                label
-                for label in matching_tests(pattern)
-                if label not in manual_tests or not skip_manual
-            }
-        candidates = set().union(*matches_by_pattern.values())
-        excluded: set[str] = set()
-        for pattern in suite.exclude_tests:
-            check_not_test_suite(pattern, suite)
-            # Only tests that `tests` matched count, so that a stale exclusion
-            # fails like a stale `tests` entry.
-            excluded_matches = matching_tests(pattern) & candidates
-            if not excluded_matches:
-                raise RuntimeError(
-                    f"Excluded Bazel test pattern '{pattern}' in "
-                    f"{suite.gn_label} matched none of the suite's tests."
-                )
-            excluded |= excluded_matches
-        for pattern, matches in matches_by_pattern.items():
-            if not matches - excluded:
-                raise RuntimeError(
-                    f"Bazel test pattern '{pattern}' in {suite.gn_label} "
-                    "matched no tests."
-                )
-        tests_by_suite[suite] = tuple(sorted(candidates - excluded))
-
+    }
+    tests_by_pattern = _index_by_pattern(kind_by_label.keys())
     return _DiscoveredTests(
-        tests_by_suite=tests_by_suite,
-        kind_by_label={label: kind_by_label[label] for label in tests},
+        tests_by_suite={
+            suite: _resolve_suite_tests(suite, tests_by_pattern, query)
+            for suite in unique_suites
+        },
+        kind_by_label=kind_by_label,
     )
 
 
