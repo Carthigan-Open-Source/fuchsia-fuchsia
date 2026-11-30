@@ -76,7 +76,6 @@ rust_driver(
 driver_component(
     name = "aml-saradc-component",
     dml = ":aml-saradc-dml",
-    includes = ["//sdk/lib/driver:platform-device.shard"],
     deps = [
         ":aml-saradc-driver",
         ":aml_saradc_bind",
