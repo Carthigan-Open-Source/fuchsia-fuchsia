@@ -10,6 +10,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/zircon/tests/exception:tests",
+        "//src/zircon/tests/fair-starvation:tests",
         "//src/zircon/tests/stress-tests:tests",
         "//src/zircon/tests/vmo:tests",
     ],

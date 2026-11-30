@@ -9,9 +9,6 @@ group("tests") {
   deps = [
     "events:tests",
     "exception:tests",
-
-    # Manual tests; this only builds their binaries.
-    "fair-starvation:build_only",
     "futex-ownership:tests",
     "handle-alias:tests",
     "kernel-clocks:tests",
