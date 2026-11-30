@@ -336,3 +336,91 @@ async fn test_remote_client_connected_open() {
     assert_eq!(assoc_resp.result_code, Some(fidl_fullmac::WlanAssocResult::Success));
     // Note: association id is not checked since SME can pick any value.
 }
+
+#[fuchsia::test]
+async fn test_remote_client_deauth_does_not_change_link_state() {
+    let (ap_sme_proxy, mut fullmac_driver) =
+        setup_test_bss_started(FullmacDriverConfig::default_ap(), &DEFAULT_OPEN_AP_CONFIG).await;
+
+    let remote_sta_address: [u8; 6] = rand::random();
+    fullmac_driver
+        .ifc_proxy
+        .auth_ind(&fidl_fullmac::WlanFullmacImplIfcAuthIndRequest {
+            peer_sta_address: Some(remote_sta_address),
+            auth_type: Some(fidl_fullmac::WlanAuthType::OpenSystem),
+            ..Default::default()
+        })
+        .await
+        .expect("Could not send AuthInd");
+
+    assert_matches!(fullmac_driver.request_stream.next().await,
+        fidl_fullmac::WlanFullmacImpl_Request::AuthResp { payload: _, responder } => {
+            responder.send().expect("Could not respond to AuthResp");
+    });
+
+    // Send an AssocInd with an unexpected RSNE to an open AP so AP SME rejects association and
+    // issues a per-client Deauthenticate request.
+    fullmac_driver
+        .ifc_proxy
+        .assoc_ind(&fidl_fullmac::WlanFullmacImplIfcAssocIndRequest {
+            peer_sta_address: Some(remote_sta_address),
+            listen_interval: Some(100),
+            ssid: Some(DEFAULT_OPEN_AP_CONFIG.ssid.clone()),
+            rsne: Some(rsne::Rsne::wpa2_rsne_with_caps(rsne::RsnCapabilities(0)).into_bytes()),
+            vendor_ie: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .expect("Could not send AssocInd");
+
+    assert_matches!(fullmac_driver.request_stream.next().await,
+        fidl_fullmac::WlanFullmacImpl_Request::AssocResp { payload: _, responder } => {
+            responder.send().expect("Could not respond to AssocResp");
+    });
+
+    assert_matches!(fullmac_driver.request_stream.next().await,
+        fidl_fullmac::WlanFullmacImpl_Request::Deauth { payload, responder } => {
+            assert_eq!(payload.peer_sta_address, Some(remote_sta_address));
+            responder.send().expect("Could not respond to Deauth");
+    });
+
+    // Ensure no OnLinkStateChanged(online: false) was sent for the per-client deauth.
+    let fullmac_request_history = fullmac_driver.request_stream.history();
+    assert_eq!(fullmac_request_history.len(), 3);
+    assert!(
+        !fullmac_request_history
+            .iter()
+            .any(|req| matches!(req, FullmacRequest::OnLinkStateChanged(_)))
+    );
+
+    // Stopping the AP afterwards should still transition link state to offline.
+    fullmac_driver.request_stream.clear_history();
+    let ap_fut = ap_sme_proxy.stop();
+    let driver_fut = async {
+        assert_matches!(fullmac_driver.request_stream.next().await,
+            fidl_fullmac::WlanFullmacImpl_Request::StopBss { payload: _, responder } => {
+                responder.send().expect("Could not respond to StopBss");
+        });
+
+        fullmac_driver
+            .ifc_proxy
+            .stop_conf(&fidl_fullmac::WlanFullmacImplIfcStopConfRequest {
+                result_code: Some(fidl_fullmac::StopResult::Success),
+                ..Default::default()
+            })
+            .await
+            .expect("Could not send StopConf");
+
+        assert_matches!(fullmac_driver.request_stream.next().await,
+            fidl_fullmac::WlanFullmacImpl_Request::OnLinkStateChanged { payload, responder } => {
+                assert_eq!(payload.online, Some(false));
+                responder.send().expect("Could not respond to OnLinkStateChanged");
+        });
+    };
+
+    let (ap_stop_result, _) = futures::join!(ap_fut, driver_fut);
+    assert_eq!(
+        ap_stop_result.expect("SME error when calling stop"),
+        fidl_sme::StopApResultCode::Success
+    );
+}

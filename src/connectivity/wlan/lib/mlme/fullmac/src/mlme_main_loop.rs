@@ -98,7 +98,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             select! {
                 mlme_request = self.mlme_request_stream.next() => match mlme_request {
                     Some(req) => {
-                        if let Err(e) = self.handle_mlme_request(req) {
+                        if let Err(e) = self.handle_mlme_request(req, &mac_role) {
                             error!("Failed to handle MLME req: {}", e);
                         }
                     },
@@ -122,7 +122,11 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
         }
     }
 
-    fn handle_mlme_request(&mut self, req: wlan_sme::MlmeRequest) -> anyhow::Result<()> {
+    fn handle_mlme_request(
+        &mut self,
+        req: wlan_sme::MlmeRequest,
+        mac_role: &fidl_common::WlanMacRole,
+    ) -> anyhow::Result<()> {
         use wlan_sme::MlmeRequest::*;
         match req {
             Scan(req) => self.handle_mlme_scan_request(req)?,
@@ -142,14 +146,20 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                 self.device.auth_resp(mlme_to_fullmac::convert_authenticate_response(resp))?;
             }
             Deauthenticate(req) => {
-                self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                // As an AP, leave the controlled port open for other clients.
+                if *mac_role == fidl_common::WlanMacRole::Client {
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                }
                 self.device.deauth(mlme_to_fullmac::convert_deauthenticate_request(req))?;
             }
             AssocResponse(resp) => {
                 self.device.assoc_resp(mlme_to_fullmac::convert_associate_response(resp))?;
             }
             Disassociate(req) => {
-                self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                // As an AP, leave the controlled port open for other clients.
+                if *mac_role == fidl_common::WlanMacRole::Client {
+                    self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
+                }
                 self.device.disassoc(mlme_to_fullmac::convert_disassociate_request(req))?;
             }
             Start(req) => {
@@ -349,12 +359,14 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::AuthenticateInd { ind });
             }
             FullmacDriverEvent::DeauthConf { resp } => {
+                // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
                     self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::DeauthenticateConf { resp });
             }
             FullmacDriverEvent::DeauthInd { ind, wake_lease } => {
+                // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
                     self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
                 }
@@ -365,12 +377,14 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::AssociateInd { ind });
             }
             FullmacDriverEvent::DisassocConf { resp } => {
+                // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
                     self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
                 }
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::DisassociateConf { resp });
             }
             FullmacDriverEvent::DisassocInd { ind, wake_lease } => {
+                // As an AP, leave the controlled port open for other clients.
                 if *mac_role == fidl_common::WlanMacRole::Client {
                     self.set_link_state(fidl_mlme::ControlledPortState::Closed)?;
                 }
@@ -473,7 +487,7 @@ mod handle_mlme_request_tests {
             max_channel_time: 7,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::StartScan { req }) => req);
@@ -504,7 +518,7 @@ mod handle_mlme_request_tests {
             max_channel_time: 7,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::StartScan { req }) => req);
@@ -525,7 +539,7 @@ mod handle_mlme_request_tests {
             max_channel_time: 7,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Err(_));
         let scan_end = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(fidl_mlme::MlmeEvent::OnScanEnd { end }) => end);
@@ -578,7 +592,7 @@ mod handle_mlme_request_tests {
             })),
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert!(h.mlme.is_bss_protected);
 
@@ -638,7 +652,7 @@ mod handle_mlme_request_tests {
             })),
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::ReconnectReq { req }) => req);
@@ -664,7 +678,7 @@ mod handle_mlme_request_tests {
             result_code: fidl_mlme::AuthenticateResultCode::Success,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::AuthResp { resp }) => resp);
@@ -678,26 +692,31 @@ mod handle_mlme_request_tests {
         );
     }
 
-    #[test]
-    fn test_deauthenticate_request() {
+    #[test_case(fidl_common::WlanMacRole::Client; "client")]
+    #[test_case(fidl_common::WlanMacRole::Ap; "ap")]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_deauthenticate_request(mac_role: fidl_common::WlanMacRole) {
         let mut h = TestHelper::set_up_with_link_state(fidl_mlme::ControlledPortState::Open);
         let fidl_req = wlan_sme::MlmeRequest::Deauthenticate(fidl_mlme::DeauthenticateRequest {
             peer_sta_address: [1u8; 6],
             reason_code: fidl_ieee80211::ReasonCode::LeavingNetworkDeauth,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &mac_role).unwrap();
 
-        assert_matches!(
-            h.driver_calls.try_recv(),
-            Ok(DriverCall::OnLinkStateChanged { req }) => {
-              assert_eq!(req.online, Some(false));
-          }
-        );
+        if mac_role == fidl_common::WlanMacRole::Client {
+            assert_matches!(
+                h.driver_calls.try_recv(),
+                Ok(DriverCall::OnLinkStateChanged { req }) => {
+                    assert_eq!(req.online, Some(false));
+                }
+            );
+        }
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::DeauthReq { req }) => req);
         assert_eq!(driver_req.peer_sta_address, Some([1u8; 6]));
         assert_eq!(driver_req.reason_code, Some(fidl_ieee80211::ReasonCode::LeavingNetworkDeauth));
+        assert_matches!(h.driver_calls.try_recv(), Err(_));
     }
 
     #[test]
@@ -711,7 +730,7 @@ mod handle_mlme_request_tests {
             rates: vec![4, 5],
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::AssocResp { resp }) => resp);
@@ -720,30 +739,35 @@ mod handle_mlme_request_tests {
         assert_eq!(driver_req.association_id, Some(2));
     }
 
-    #[test]
-    fn test_disassociate_request() {
+    #[test_case(fidl_common::WlanMacRole::Client; "client")]
+    #[test_case(fidl_common::WlanMacRole::Ap; "ap")]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_disassociate_request(mac_role: fidl_common::WlanMacRole) {
         let mut h = TestHelper::set_up_with_link_state(fidl_mlme::ControlledPortState::Open);
         let fidl_req = wlan_sme::MlmeRequest::Disassociate(fidl_mlme::DisassociateRequest {
             peer_sta_address: [1u8; 6],
             reason_code: fidl_ieee80211::ReasonCode::LeavingNetworkDisassoc,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &mac_role).unwrap();
 
-        assert_matches!(
-            h.driver_calls.try_recv(),
-            Ok(DriverCall::OnLinkStateChanged { req }) => {
-              assert_eq!(req.online, Some(false));
-          }
-        );
+        if mac_role == fidl_common::WlanMacRole::Client {
+            assert_matches!(
+                h.driver_calls.try_recv(),
+                Ok(DriverCall::OnLinkStateChanged { req }) => {
+                    assert_eq!(req.online, Some(false));
+                }
+            );
+        }
 
         let driver_req =
-            assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::Disassoc{ req }) => req);
+            assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::Disassoc { req }) => req);
         assert_eq!(driver_req.peer_sta_address, Some([1u8; 6]));
         assert_eq!(
             driver_req.reason_code,
             Some(fidl_ieee80211::ReasonCode::LeavingNetworkDisassoc)
         );
+        assert_matches!(h.driver_calls.try_recv(), Err(_));
     }
 
     #[test]
@@ -769,7 +793,7 @@ mod handle_mlme_request_tests {
             phy: fidl_ieee80211::WlanPhyType::Vht,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::StartBss { req }) => req);
@@ -796,7 +820,7 @@ mod handle_mlme_request_tests {
         let fidl_req =
             wlan_sme::MlmeRequest::Stop(fidl_mlme::StopRequest { ssid: vec![1u8; SSID_LEN] });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::StopBss { req }) => req);
@@ -820,7 +844,7 @@ mod handle_mlme_request_tests {
             }],
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SetKeys { req }) => req);
@@ -866,7 +890,7 @@ mod handle_mlme_request_tests {
         }
         let fidl_req = wlan_sme::MlmeRequest::SetKeys(fidl_mlme::SetKeysRequest { keylist });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SetKeys { req }) => req);
@@ -905,7 +929,7 @@ mod handle_mlme_request_tests {
             keylist: vec![key.clone(); 5],
         });
 
-        assert!(h.mlme.handle_mlme_request(fidl_req).is_err());
+        assert!(h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).is_err());
 
         // No SetKeys and SetKeysResp
         assert_matches!(h.driver_calls.try_recv(), Err(_));
@@ -932,7 +956,7 @@ mod handle_mlme_request_tests {
         });
 
         // An error is expected when converting the response
-        assert!(h.mlme.handle_mlme_request(fidl_req).is_err());
+        assert!(h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).is_err());
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SetKeys { .. }));
         // No SetKeysConf MLME event because the SetKeysResp from driver has different number of
@@ -949,7 +973,7 @@ mod handle_mlme_request_tests {
             data: vec![3u8; 4],
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req =
             assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::EapolTx { req }) => req);
@@ -976,7 +1000,7 @@ mod handle_mlme_request_tests {
             state: controlled_port_state,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::OnLinkStateChanged { req }) => {
             assert_eq!(req.online, Some(expected_link_state));
@@ -998,7 +1022,7 @@ mod handle_mlme_request_tests {
         let (support_responder, mut support_receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::QueryTelemetrySupport(support_responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::QueryTelemetrySupport));
         let support = assert_matches!(support_receiver.try_recv(), Ok(Some(support)) => support);
@@ -1027,7 +1051,7 @@ mod handle_mlme_request_tests {
         let (stats_responder, mut stats_receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::GetIfaceStats(stats_responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::GetIfaceStats));
         let stats = assert_matches!(stats_receiver.try_recv(), Ok(Some(stats)) => stats);
@@ -1100,7 +1124,7 @@ mod handle_mlme_request_tests {
         let (stats_responder, mut stats_receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::GetIfaceHistogramStats(stats_responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::GetIfaceHistogramStats));
         let stats = assert_matches!(stats_receiver.try_recv(), Ok(Some(stats)) => stats);
@@ -1116,7 +1140,7 @@ mod handle_mlme_request_tests {
             status_code: fidl_ieee80211::StatusCode::AntiCloggingTokenRequired,
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req = assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SaeHandshakeResp { resp }) => resp);
         assert_eq!(driver_req.peer_sta_address.unwrap(), [1u8; 6]);
@@ -1136,7 +1160,7 @@ mod handle_mlme_request_tests {
             sae_fields: vec![3u8; 4],
         });
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_frame = assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SaeFrameTx { frame }) => frame);
         assert_eq!(driver_frame.peer_sta_address.unwrap(), [1u8; 6]);
@@ -1150,7 +1174,7 @@ mod handle_mlme_request_tests {
         let mut h = TestHelper::set_up();
         let fidl_req = wlan_sme::MlmeRequest::WmmStatusReq;
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::WmmStatusReq));
     }
@@ -1162,7 +1186,7 @@ mod handle_mlme_request_tests {
         let mac_addr = [1u8; 6];
         let fidl_req = wlan_sme::MlmeRequest::SetMacAddress(mac_addr, responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SetMacAddress { req }) => {
             assert_eq!(req.mac_addr, mac_addr);
         });
@@ -1182,7 +1206,7 @@ mod handle_mlme_request_tests {
         let (support_responder, mut support_receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::QueryApfPacketFilterSupport(support_responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::QueryApfPacketFilterSupport));
         let support = assert_matches!(support_receiver.try_recv(), Ok(Some(support)) => support);
@@ -1198,7 +1222,7 @@ mod handle_mlme_request_tests {
         let (support_responder, mut support_receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::QueryRssiMonitorSupport(support_responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::QueryRssiMonitorSupport));
         let support = assert_matches!(support_receiver.try_recv(), Ok(Some(support)) => support);
@@ -1214,7 +1238,7 @@ mod handle_mlme_request_tests {
             start_responder,
         );
 
-        h.mlme.handle_mlme_request(start_req).unwrap();
+        h.mlme.handle_mlme_request(start_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req = assert_matches!(
             h.driver_calls.try_recv(),
@@ -1227,7 +1251,7 @@ mod handle_mlme_request_tests {
         let (stop_responder, mut stop_receiver) = wlan_sme::responder::Responder::new();
         let stop_req = wlan_sme::MlmeRequest::StopRssiMonitor(stop_responder);
 
-        h.mlme.handle_mlme_request(stop_req).unwrap();
+        h.mlme.handle_mlme_request(stop_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::StopRssiMonitor));
         assert_matches!(stop_receiver.try_recv(), Ok(Some(Ok(()))));
@@ -1243,7 +1267,7 @@ mod handle_mlme_request_tests {
             responder,
         );
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req = assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::InstallApfPacketFilter { req }) => req);
         assert_eq!(driver_req.program, Some(program));
@@ -1262,7 +1286,7 @@ mod handle_mlme_request_tests {
         let (responder, mut receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::ReadApfPacketFilterData(responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::ReadApfPacketFilterData));
         let response = assert_matches!(receiver.try_recv(), Ok(Some(Ok(resp))) => resp);
@@ -1278,7 +1302,7 @@ mod handle_mlme_request_tests {
             responder,
         );
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         let driver_req = assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::SetApfPacketFilterEnabled { req }) => req);
         assert_eq!(driver_req.enabled, Some(true));
@@ -1296,7 +1320,7 @@ mod handle_mlme_request_tests {
         let (responder, mut receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::GetApfPacketFilterEnabled(responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::GetApfPacketFilterEnabled));
         let response = assert_matches!(receiver.try_recv(), Ok(Some(Ok(resp))) => resp);
@@ -1314,7 +1338,7 @@ mod handle_mlme_request_tests {
         let (responder, mut receiver) = wlan_sme::responder::Responder::new();
         let fidl_req = wlan_sme::MlmeRequest::GetScheduledScanEnabled(responder);
 
-        h.mlme.handle_mlme_request(fidl_req).unwrap();
+        h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 
         assert_matches!(h.driver_calls.try_recv(), Ok(DriverCall::GetScheduledScanEnabled));
         let response = assert_matches!(receiver.try_recv(), Ok(Some(Ok(resp))) => resp);
