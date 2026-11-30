@@ -6,7 +6,6 @@
 
 #include <endian.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/device-protocol/display-panel.h>
 #include <lib/driver/compat/cpp/metadata.h>
 #include <lib/driver/component/cpp/driver_export2.h>
@@ -267,7 +266,7 @@ void TiLp8556::GetMaxAbsoluteBrightness(GetMaxAbsoluteBrightnessCompleter::Sync&
 
 void TiLp8556::GetPowerWatts(GetPowerWattsCompleter::Sync& completer) {
   // Only supported on Nelson for now.
-  if (board_pid_ == PDEV_PID_NELSON) {
+  if (board_name_ == "nelson") {
     completer.ReplySuccess(static_cast<float>(backlight_power_));
   } else {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
@@ -367,7 +366,7 @@ zx::result<> TiLp8556::Start(fdf::DriverContext context) {
 
   zx::result board_info = pdev.GetBoardInfo();
   if (board_info.is_ok()) {
-    board_pid_ = board_info->pid;
+    board_name_ = std::move(board_info->board_name);
   }
 
   zx::result mmio = pdev.MapMmio(0);
@@ -393,7 +392,7 @@ zx::result<> TiLp8556::Start(fdf::DriverContext context) {
   power_property_ = root_.CreateBool("power", power_);
   power_watts_property_ = root_.CreateDouble("power_watts", backlight_power_);
 
-  board_pid_property_ = root_.CreateUint("board_pid", board_pid_);
+  board_name_property_ = root_.CreateString("board_name", board_name_);
   panel_id_property_ = root_.CreateUint("panel_id", static_cast<uint32_t>(panel_type_));
   panel_type_property_ = root_.CreateUint("panel_type", static_cast<uint32_t>(GetPanelType()));
 
@@ -453,7 +452,7 @@ zx::result<> TiLp8556::SetCurrentScale(uint16_t scale) {
 }
 
 double TiLp8556::GetBacklightPower(double backlight_brightness) const {
-  if (board_pid_ != PDEV_PID_NELSON) {
+  if (board_name_ != "nelson") {
     return 0;
   }
 

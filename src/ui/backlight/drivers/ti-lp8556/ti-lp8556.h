@@ -16,6 +16,7 @@
 #include <lib/inspect/cpp/inspector.h>
 
 #include <optional>
+#include <string>
 
 #include <hwreg/bitfields.h>
 
@@ -164,14 +165,14 @@ class TiLp8556 : public fdf::DriverBase2,
   inspect::BoolProperty power_property_;
   inspect::DoubleProperty max_absolute_brightness_nits_property_;
   inspect::DoubleProperty power_watts_property_;
-  inspect::UintProperty board_pid_property_;
+  inspect::StringProperty board_name_property_;
   inspect::UintProperty panel_id_property_;
   inspect::UintProperty panel_type_property_;
   std::vector<fuchsia_hardware_ti_metadata::Register> registers_;
   inspect::Inspector inspector_;
 
   display::PanelType panel_type_ = display::PanelType::kUnknown;
-  uint32_t board_pid_ = 0;
+  std::string board_name_;
   double backlight_power_ = 0;
   double max_current_ = 0.0;
 

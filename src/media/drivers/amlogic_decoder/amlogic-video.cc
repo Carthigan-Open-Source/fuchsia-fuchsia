@@ -8,7 +8,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/driver.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/media/codec_impl/codec_diagnostics.h>
 #include <lib/memory_barriers/memory_barriers.h>
@@ -30,9 +29,6 @@
 #include <optional>
 #include <thread>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
-#include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <hwreg/bitfields.h>
 #include <hwreg/mmio.h>
@@ -885,71 +881,32 @@ std::string GetObjectName(zx_handle_t handle) {
 }
 
 zx_status_t AmlogicVideo::SetDeviceType(zx_device_t* parent) {
-  constexpr uint32_t kMaxPropertyCount = 10;
-  zx_device_str_prop_t str_props[kMaxPropertyCount] = {};
-  device_props_args_t prop_out_args = {
-      .str_props = str_props,
-      .str_prop_count = kMaxPropertyCount,
-  };
-  zx_status_t status = device_get_properties(parent, &prop_out_args);
-  if (status != ZX_OK) {
-    DECODE_ERROR("Failed to get device properties. Status: %s", zx_status_get_string(status));
-    return status;
+  zx::result pdev_client_end = ddk::Device<void>::DdkConnectFragmentFidlProtocol<
+      fuchsia_hardware_platform_device::Service::Device>(parent, "pdev");
+  if (pdev_client_end.is_error()) {
+    DECODE_ERROR("Failed to connect to platform device: %s", pdev_client_end.status_string());
+    return pdev_client_end.status_value();
+  }
+  fdf::PDev pdev{std::move(pdev_client_end.value())};
+
+  zx::result board_info = pdev.GetBoardInfo();
+  if (board_info.is_error()) {
+    DECODE_ERROR("Failed to get board info: %s", board_info.status_string());
+    return board_info.status_value();
   }
 
-  uint32_t pid = 0;
-  uint32_t did = 0;
-  uint32_t vid = 0;
+  const std::string& board_name = board_info->board_name;
+  LOG(DEBUG, "board_name: %s", board_name.c_str());
 
-  std::string compatible;
-  for (uint32_t i = 0; i < prop_out_args.actual_str_prop_count; i++) {
-    if (!strcmp(str_props[i].key, bind_fuchsia::PLATFORM_DEV_VID)) {
-      vid = str_props[i].property_value.data.int_val;
-    }
-    if (!strcmp(str_props[i].key, bind_fuchsia::PLATFORM_DEV_PID)) {
-      pid = str_props[i].property_value.data.int_val;
-    }
-    if (!strcmp(str_props[i].key, bind_fuchsia::PLATFORM_DEV_DID)) {
-      did = str_props[i].property_value.data.int_val;
-    }
-
-    if (!strcmp(str_props[i].key, bind_fuchsia::COMPATIBLE)) {
-      ZX_ASSERT(str_props[i].property_value.data_type == ZX_DEVICE_PROPERTY_VALUE_STRING);
-      compatible = std::string(str_props[i].property_value.data.str_val);
-    }
-  }
-
-  LOG(DEBUG, "vid: %d pid: %d did: %d compatible: %s", vid, pid, did, compatible.c_str());
-
-  if (vid == bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC &&
-      did == bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_DEVICETREE) {
-    if (compatible == "amlogic,g12a-vdec") {
-      device_type_ = DeviceType::kG12A;
-    } else if (compatible == "amlogic,g12b-vdec") {
-      device_type_ = DeviceType::kG12B;
-    } else {
-      DECODE_ERROR("Unknown soc compatible string: %s", compatible.c_str());
-      return ZX_ERR_INVALID_ARGS;
-    }
+  if (board_name == "astro") {
+    device_type_ = DeviceType::kG12A;
+  } else if (board_name == "sherlock" || board_name == "vim3") {
+    device_type_ = DeviceType::kG12B;
+  } else if (board_name == "nelson") {
+    device_type_ = DeviceType::kSM1;
   } else {
-    switch (pid) {
-      case bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S912:
-        device_type_ = DeviceType::kGXM;
-        break;
-      case bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2:
-        device_type_ = DeviceType::kG12A;
-        break;
-      case bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_T931:
-      case bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_A311D:
-        device_type_ = DeviceType::kG12B;
-        break;
-      case bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D3:
-        device_type_ = DeviceType::kSM1;
-        break;
-      default:
-        DECODE_ERROR("Unknown soc pid: %d", pid);
-        return ZX_ERR_INVALID_ARGS;
-    }
+    DECODE_ERROR("Unknown board: %s", board_name.c_str());
+    return ZX_ERR_INVALID_ARGS;
   }
 
   return ZX_OK;

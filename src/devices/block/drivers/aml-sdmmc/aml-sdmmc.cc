@@ -10,7 +10,6 @@
 #include <fidl/fuchsia.hardware.sdmmc/cpp/fidl.h>
 #include <inttypes.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>  // TODO(b/301003087): Needed for PDEV_DID_AMLOGIC_SDMMC_A, etc.
 #include <lib/driver/compat/cpp/metadata.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio.h>
@@ -273,18 +272,8 @@ zx::result<> AmlSdmmc::InitResources(
       zx::result device_info = pdev.GetDeviceInfo();
       if (device_info.is_error()) {
         fdf::warn("Failed to get device info: {}", device_info);
-      } else {
-        switch (device_info->did) {
-          case PDEV_DID_AMLOGIC_SDMMC_A:
-            instance_identifier = 'A';
-            break;
-          case PDEV_DID_AMLOGIC_SDMMC_B:
-            instance_identifier = 'B';
-            break;
-          case PDEV_DID_AMLOGIC_SDMMC_C:
-            instance_identifier = 'C';
-            break;
-        }
+      } else if (!device_info->name.empty()) {
+        instance_identifier = "-" + device_info->name;
       }
     }
 

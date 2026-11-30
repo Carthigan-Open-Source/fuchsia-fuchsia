@@ -5,7 +5,6 @@
 #include "ti-lp8556.h"
 
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/device-protocol/display-panel.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
@@ -437,7 +436,7 @@ TEST_F(TiLp8556Test, GetBackLightPower) {
   constexpr display::PanelType kPanelType = display::PanelType::kBoeTv070wsmFitipowerJd9364Nelson;
 
   fdf::PDev::BoardInfo board_info{
-      .pid = PDEV_PID_NELSON,
+      .board_name = "nelson",
   };
 
   driver_test().RunInEnvironmentTypeContext([](auto& env) {
@@ -491,7 +490,7 @@ TEST_F(TiLp8556Test, GetPowerWatts) {
   });
   StartDriver(kDeviceMetadata, kPanelType, kBootloaderPanelId,
               fdf::PDev::BoardInfo{
-                  .pid = PDEV_PID_NELSON,
+                  .board_name = "nelson",
               });
 
   VerifySetBrightness(true, 1.0);

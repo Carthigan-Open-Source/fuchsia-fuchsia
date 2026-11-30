@@ -5,7 +5,6 @@
 #include "src/media/audio/drivers/aml-g12-tdm/composite.h"
 
 #include <fidl/fuchsia.driver.compat/cpp/wire.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 
@@ -113,70 +112,22 @@ zx::result<> Driver::Start(fdf::DriverContext context) {
     }
   }
 
-  zx::result device_info = pdev.GetDeviceInfo();
-  if (device_info.is_error()) {
-    fdf::error("Failed to get device info: {}", device_info);
-    return device_info.take_error();
-  }
-
-  if (device_info->vid == PDEV_VID_GENERIC && device_info->pid == PDEV_PID_GENERIC &&
-      device_info->did == PDEV_DID_DEVICETREE_NODE) {
-    // TODO(https://fxbug.dev/318736574) : Remove and rely only on GetDeviceInfo.
-    zx::result board_info = pdev.GetBoardInfo();
-    if (board_info.is_error()) {
-      fdf::error("Failed to get board info: {}", board_info);
-      return board_info.take_error();
-    }
-
-    if (board_info->vid == PDEV_VID_KHADAS) {
-      switch (board_info->pid) {
-        case PDEV_PID_VIM3:
-          device_info->pid = PDEV_PID_AMLOGIC_A311D;
-          break;
-        default:
-          fdf::error("Unsupported PID {:#x} for VID {:#x}", board_info->pid, board_info->vid);
-          return zx::error(ZX_ERR_NOT_SUPPORTED);
-      }
-    } else if (board_info->vid == PDEV_VID_GOOGLE) {
-      switch (board_info->pid) {
-        case PDEV_PID_SHERLOCK:
-          device_info->pid = PDEV_PID_AMLOGIC_T931;
-          break;
-        case PDEV_PID_ASTRO:
-          device_info->pid = PDEV_PID_AMLOGIC_S905D2;
-          break;
-        default:
-          fdf::error("Unsupported PID {:#x} for VID {:#x}", board_info->pid, board_info->vid);
-          return zx::error(ZX_ERR_NOT_SUPPORTED);
-      }
-    } else {
-      fdf::error("Unsupported VID {:#x}", board_info->vid);
-      return zx::error(ZX_ERR_NOT_SUPPORTED);
-    }
+  zx::result board_info = pdev.GetBoardInfo();
+  if (board_info.is_error()) {
+    fdf::error("Failed to get board info: {}", board_info);
+    return board_info.take_error();
   }
 
   metadata::AmlVersion aml_version = {};
-  switch (device_info->pid) {
-    case PDEV_PID_AMLOGIC_A311D:
-      aml_version = metadata::AmlVersion::kA311D;
-      break;
-    case PDEV_PID_AMLOGIC_T931:
-      [[fallthrough]];
-    case PDEV_PID_AMLOGIC_S905D2:
-      aml_version = metadata::AmlVersion::kS905D2G;  // Also works with T931G.
-      break;
-    case PDEV_PID_AMLOGIC_S905D3:
-      aml_version = metadata::AmlVersion::kS905D3G;
-      break;
-    case PDEV_PID_AMLOGIC_A5:
-      aml_version = metadata::AmlVersion::kA5;
-      break;
-    case PDEV_PID_AMLOGIC_A1:
-      aml_version = metadata::AmlVersion::kA1;
-      break;
-    default:
-      fdf::error("Unsupported PID {:#x}", device_info->pid);
-      return zx::error(ZX_ERR_NOT_SUPPORTED);
+  if (board_info->board_name == "vim3") {
+    aml_version = metadata::AmlVersion::kA311D;
+  } else if (board_info->board_name == "astro" || board_info->board_name == "sherlock") {
+    aml_version = metadata::AmlVersion::kS905D2G;  // Also works with T931G.
+  } else if (board_info->board_name == "nelson") {
+    aml_version = metadata::AmlVersion::kS905D3G;
+  } else {
+    fdf::error("Unsupported board: {}", board_info->board_name);
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   inspector_.emplace(context.CreateInspector(this));

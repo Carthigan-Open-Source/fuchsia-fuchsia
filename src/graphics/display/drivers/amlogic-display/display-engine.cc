@@ -13,7 +13,6 @@
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/component/incoming/cpp/constants.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/device-protocol/display-panel.h>
 #include <lib/driver/compat/cpp/metadata.h>
 #include <lib/driver/incoming/cpp/namespace.h>
@@ -138,31 +137,23 @@ bool IsFullHardwareResetRequired(
     return kDefaultValue;
   }
 
-  const uint32_t vendor_id = board_info_result->board_vendor_id;
-  const uint32_t product_id = board_info_result->board_product_id;
+  const std::string& board_name = board_info_result->board_name;
 
   // On Khadas VIM3, the bootloader display driver may set the display engine
   // and the display device in an invalid state. We completely clear the stale
   // hardware configuration by performing a reset on the display engine.
-  if (vendor_id == PDEV_VID_KHADAS && product_id == PDEV_PID_VIM3) {
+  if (board_name == "vim3") {
     return true;
   }
 
   // On Astro, Sherlock and Nelson, the bootloader display driver sets up the
   // display engine and the panel. The Fuchsia driver doesn't initialize the
   // hardware registers and only loads the current hardware state.
-  if (vendor_id == PDEV_VID_GOOGLE && product_id == PDEV_PID_ASTRO) {
-    return false;
-  }
-  if (vendor_id == PDEV_VID_GOOGLE && product_id == PDEV_PID_SHERLOCK) {
-    return false;
-  }
-  if (vendor_id == PDEV_VID_GOOGLE && product_id == PDEV_PID_NELSON) {
+  if (board_name == "astro" || board_name == "sherlock" || board_name == "nelson") {
     return false;
   }
 
-  fdf::info("Unknown board type (vid={}, pid={}). Falling back to default option ({}).", vendor_id,
-            product_id, kDefaultValue);
+  fdf::info("Unknown board '{}'. Falling back to default option ({}).", board_name, kDefaultValue);
   return kDefaultValue;
 }
 

@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.gpio/cpp/wire_test_base.h>
 #include <fidl/fuchsia.hardware.pin/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.platform.device/cpp/fidl.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-pin/cpp/fake-pin.h>
@@ -151,9 +150,8 @@ class AmlG12CompositeTestEnvironment : public fdf_testing::Environment {
 
     pdev_.SetConfig({.mmios = std::move(mmios),
                      .btis = std::move(btis),
-                     .device_info{{
-                         .vid = PDEV_VID_AMLOGIC,
-                         .pid = PDEV_PID_AMLOGIC_A311D,
+                     .board_info{{
+                         .board_name = "vim3",
                      }}});
 
     for (size_t i = 0; i < kMmioRegCount; ++i) {

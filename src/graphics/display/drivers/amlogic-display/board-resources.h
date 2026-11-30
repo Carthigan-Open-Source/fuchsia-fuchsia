@@ -12,6 +12,7 @@
 #include <lib/zx/result.h>
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 // The *ResourceIndex scoped enums define the interface between the board driver
@@ -20,11 +21,7 @@
 namespace amlogic_display {
 
 struct BoardInfo {
-  // Values are defined in <lib/ddk/platform-defs.h>.
-  uint32_t board_vendor_id;
-
-  // Values are defined in <lib/ddk/platform-defs.h>.
-  uint32_t board_product_id;
+  std::string board_name;
 };
 
 // Typesafe wrapper for [`fuchsia.hardware.platform.device/Device.GetBoardInfo`].

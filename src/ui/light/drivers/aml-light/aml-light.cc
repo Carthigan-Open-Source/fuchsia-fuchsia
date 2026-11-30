@@ -6,7 +6,6 @@
 
 #include <fidl/fuchsia.hardware.light/cpp/fidl.h>
 #include <lib/ddk/binding_driver.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <string.h>
 #include <zircon/errors.h>
@@ -209,11 +208,11 @@ zx_status_t AmlLight::Init() {
     pdev = fdf::PDev{std::move(result.value())};
   }
 
-  fdf::PDev::BoardInfo board_info{.pid = PDEV_PID_GENERIC};
+  std::string board_name;
   {
     zx::result result = pdev.GetBoardInfo();
     if (result.is_ok()) {
-      board_info = std::move(result.value());
+      board_name = std::move(result->board_name);
     }
   }
 
@@ -228,7 +227,7 @@ zx_status_t AmlLight::Init() {
     metadata = std::move(result.value());
   }
 
-  const zx::duration pwm_period = board_info.pid == PDEV_PID_NELSON ? kNelsonPwmPeriod : kPwmPeriod;
+  const zx::duration pwm_period = board_name == "nelson" ? kNelsonPwmPeriod : kPwmPeriod;
 
   zxlogf(INFO, "PWM period: %ld ns", pwm_period.to_nsecs());
 

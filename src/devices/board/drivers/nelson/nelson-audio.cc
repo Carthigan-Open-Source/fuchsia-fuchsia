@@ -195,19 +195,8 @@ zx_status_t Nelson::AudioInit() {
   // Third MIC.
   gpio_init_steps_.push_back(GpioFunction(GPIO_SOC_MICLR_DIN1, S905D3_GPIOA_9_PDM_DIN1_FN));
 
-  // Board info.
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('AUDI');
-  auto result = pbus_.buffer(arena)->GetBoardInfo();
-  if (!result.ok()) {
-    zxlogf(ERROR, "NodeAdd Audio(dev_in) request failed: %s", result.FormatDescription().data());
-    return result.status();
-  }
-  if (result->is_error()) {
-    zxlogf(ERROR, "NodeAdd Audio(dev_in) failed: %s", zx_status_get_string(result->error_value()));
-    return result->error_value();
-  }
-  auto board_info = fidl::ToNatural(result->value()->info);
 
   // Output devices.
   metadata::AmlConfig aml_metadata = {};

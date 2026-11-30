@@ -12,7 +12,6 @@
 
 #include <mutex>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
 
@@ -209,10 +208,9 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
   std::vector<UsbPhy2> usbphy2;
   std::vector<UsbPhy3> usbphy3;
   bool needs_hack = false;
-  zx::result dev_info = pdev.GetDeviceInfo();
-  if (dev_info.is_ok() &&
-      (dev_info->pid == bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2 ||
-       dev_info->pid == bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D3)) {
+  zx::result board_info = pdev.GetBoardInfo();
+  if (board_info.is_ok() &&
+      (board_info->board_name == "astro" || board_info->board_name == "nelson")) {
     fdf::error("Using hack");
     needs_hack = true;
   }

@@ -29,19 +29,14 @@ zx::result<BoardInfo> GetBoardInfo(
                zx::make_result(result->error_value()));
     return zx::error(result->error_value());
   }
-  if (!result.value()->has_vid()) {
-    fdf::error("Failed to get board info: Vendor ID is missing");
-    return zx::error(ZX_ERR_BAD_STATE);
-  }
-  if (!result.value()->has_pid()) {
-    fdf::error("Failed to get board info: Product ID is missing");
+  if (!result.value()->has_board_name()) {
+    fdf::error("Failed to get board info: Board name is missing");
     return zx::error(ZX_ERR_BAD_STATE);
   }
   BoardInfo board_info = {
-      .board_vendor_id = result.value()->vid(),
-      .board_product_id = result.value()->pid(),
+      .board_name = std::string(result.value()->board_name().get()),
   };
-  return zx::ok(board_info);
+  return zx::ok(std::move(board_info));
 }
 
 zx::result<fdf::MmioBuffer> MapMmio(

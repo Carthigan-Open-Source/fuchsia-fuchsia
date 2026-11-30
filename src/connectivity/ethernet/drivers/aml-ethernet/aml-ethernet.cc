@@ -9,7 +9,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/driver.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <stdio.h>
 #include <string.h>
 #include <zircon/compiler.h>
@@ -147,31 +146,25 @@ zx_status_t AmlEthernet::Bind() {
     }
   }
 
-  bool is_vim3 = false;
   zx::result board = pdev_.GetBoardInfo();
+  const bool is_vim3 = board.is_ok() && board->board_name == "vim3";
 
-  if (board.is_error() || board->pid != PDEV_PID_AV400) {
-    // Initialize AMLogic peripheral registers associated with dwmac.
-    // Sorry about the magic...rtfm
-    periph_mmio_->Write32(0x1621, PER_ETH_REG0);
-    if (board.is_ok()) {
-      is_vim3 = ((board->vid == PDEV_VID_KHADAS) && (board->pid == PDEV_PID_VIM3));
-    }
-
-    if (!is_vim3) {
-      periph_mmio_->Write32(0x20000, PER_ETH_REG1);
-    }
-
-    periph_mmio_->Write32(REG2_ETH_REG2_REVERSED | REG2_INTERNAL_PHY_ID, PER_ETH_REG2);
-
-    periph_mmio_->Write32(REG3_CLK_IN_EN | REG3_ETH_REG3_19_RESVERD | REG3_CFG_PHY_ADDR |
-                              REG3_CFG_MODE | REG3_CFG_EN_HIGH | REG3_ETH_REG3_2_RESERVED,
-                          PER_ETH_REG3);
-
-    // Enable clocks and power domain for dwmac
-    hhi_mmio_->SetBits32(1 << 3, HHI_GCLK_MPEG1);
-    hhi_mmio_->ClearBits32((1 << 3) | (1 << 2), HHI_MEM_PD_REG0);
+  // Initialize AMLogic peripheral registers associated with dwmac.
+  // Sorry about the magic...rtfm
+  periph_mmio_->Write32(0x1621, PER_ETH_REG0);
+  if (!is_vim3) {
+    periph_mmio_->Write32(0x20000, PER_ETH_REG1);
   }
+
+  periph_mmio_->Write32(REG2_ETH_REG2_REVERSED | REG2_INTERNAL_PHY_ID, PER_ETH_REG2);
+
+  periph_mmio_->Write32(REG3_CLK_IN_EN | REG3_ETH_REG3_19_RESVERD | REG3_CFG_PHY_ADDR |
+                            REG3_CFG_MODE | REG3_CFG_EN_HIGH | REG3_ETH_REG3_2_RESERVED,
+                        PER_ETH_REG3);
+
+  // Enable clocks and power domain for dwmac
+  hhi_mmio_->SetBits32(1 << 3, HHI_GCLK_MPEG1);
+  hhi_mmio_->ClearBits32((1 << 3) | (1 << 2), HHI_MEM_PD_REG0);
 
   if (i2c_.is_valid()) {
     // WOL reset enable to MCU
