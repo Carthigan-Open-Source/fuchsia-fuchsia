@@ -418,18 +418,32 @@ class DriverLab:
         proxy_transport: ProxyTransport | None = None,
         direct_transport: DirectTransport | None = None,
     ) -> DriverLab:
-        """Connects to a target device or directly to a live driver moniker (Phase 2)."""
-        endpoint_moniker = driver_moniker or node_id or target
+        """Connects to a target device or directly to a live driver moniker (Phase 2).
+
+        `target` names the device the way `ffx -t` does; the default `"default"`
+        passes no explicit target, so fuchsia-controller falls back to
+        `FUCHSIA_DEVICE_ADDR` or `FUCHSIA_NODENAME`.
+
+        `driver_moniker` (or `node_id`) is required to open the FIDL transport
+        unless `proxy_transport` or `direct_transport` is injected.
+        """
+        device_target = None if target == "default" else target
+        endpoint_moniker = driver_moniker or node_id
         active_transport: ProxyTransport | DirectTransport
         if proxy_transport is not None:
             active_transport = proxy_transport
         elif direct_transport is not None:
             active_transport = direct_transport
         elif transport in ("proxy", "in-situ", "auto"):
+            if not endpoint_moniker:
+                raise DriverLabError(
+                    "connect() needs driver_moniker or node_id to open the FIDL"
+                    " transport, or an explicit proxy_transport"
+                )
             from driver_lab.fidl_transport import connect_transport
 
             active_transport = connect_transport(
-                endpoint_moniker, target=target
+                endpoint_moniker, target=device_target
             )
         else:
             raise DriverLabError(
@@ -440,18 +454,14 @@ class DriverLab:
             try:
                 from driver_lab.discovery import connect_discovery
 
-                discovery = connect_discovery(
-                    target=None if target == "default" else target
-                )
+                discovery = connect_discovery(target=device_target)
             except Exception:
                 discovery = None
         if activator is None:
             try:
                 from driver_lab.discovery import connect_activator
 
-                activator = connect_activator(
-                    target=None if target == "default" else target
-                )
+                activator = connect_activator(target=device_target)
             except Exception:
                 activator = None
 

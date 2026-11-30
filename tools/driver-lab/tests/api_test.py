@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from driver_lab.api import (
     EXIT_ACTIVATION,
@@ -1151,6 +1152,154 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
             await lab.bind_proxy(NODE_ID)
         with self.assertRaises(DriverLabError):
             await lab.end_proxy(NODE_ID)
+
+
+class DriverLabConnectTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        base = Path(self._dir.name)
+        self.grants_path = base / "grants.toml"
+        self.evidence_root = base / "evidence"
+
+    async def test_default_target_normalizes_to_none(self) -> None:
+        fake_transport = FakeProxyTarget(make_description())
+        fake_discovery = FakeNodeDiscovery([])
+        fake_activator = FakeProxyActivator(fake_discovery)
+        with mock.patch(
+            "driver_lab.fidl_transport.connect_transport",
+            autospec=True,
+            return_value=fake_transport,
+        ) as mock_transport, mock.patch(
+            "driver_lab.discovery.connect_discovery",
+            autospec=True,
+            return_value=fake_discovery,
+        ) as mock_discovery, mock.patch(
+            "driver_lab.discovery.connect_activator",
+            autospec=True,
+            return_value=fake_activator,
+        ) as mock_activator:
+            await DriverLab.connect(
+                driver_moniker="bootstrap/full-drivers:x",
+                grants_path=self.grants_path,
+                evidence_root=self.evidence_root,
+            )
+
+        mock_transport.assert_called_once_with(
+            "bootstrap/full-drivers:x", target=None
+        )
+        mock_discovery.assert_called_once_with(target=None)
+        mock_activator.assert_called_once_with(target=None)
+
+    async def test_explicit_target_passed_through_unchanged(self) -> None:
+        fake_transport = FakeProxyTarget(make_description())
+        fake_discovery = FakeNodeDiscovery([])
+        fake_activator = FakeProxyActivator(fake_discovery)
+        with mock.patch(
+            "driver_lab.fidl_transport.connect_transport",
+            autospec=True,
+            return_value=fake_transport,
+        ) as mock_transport, mock.patch(
+            "driver_lab.discovery.connect_discovery",
+            autospec=True,
+            return_value=fake_discovery,
+        ) as mock_discovery, mock.patch(
+            "driver_lab.discovery.connect_activator",
+            autospec=True,
+            return_value=fake_activator,
+        ) as mock_activator:
+            await DriverLab.connect(
+                target="192.0.2.1:8022",
+                driver_moniker="bootstrap/full-drivers:x",
+                grants_path=self.grants_path,
+                evidence_root=self.evidence_root,
+            )
+
+        mock_transport.assert_called_once_with(
+            "bootstrap/full-drivers:x", target="192.0.2.1:8022"
+        )
+        mock_discovery.assert_called_once_with(target="192.0.2.1:8022")
+        mock_activator.assert_called_once_with(target="192.0.2.1:8022")
+
+    async def test_missing_moniker_without_injected_transport_raises(
+        self,
+    ) -> None:
+        with mock.patch(
+            "driver_lab.fidl_transport.connect_transport",
+            autospec=True,
+        ) as mock_transport, mock.patch(
+            "driver_lab.discovery.connect_discovery",
+            autospec=True,
+        ) as mock_discovery, mock.patch(
+            "driver_lab.discovery.connect_activator",
+            autospec=True,
+        ) as mock_activator:
+            with self.assertRaises(DriverLabError):
+                await DriverLab.connect(
+                    grants_path=self.grants_path,
+                    evidence_root=self.evidence_root,
+                )
+
+        mock_transport.assert_not_called()
+        mock_discovery.assert_not_called()
+        mock_activator.assert_not_called()
+
+    async def test_injected_proxy_transport_does_not_require_moniker(
+        self,
+    ) -> None:
+        fake_transport = FakeProxyTarget(make_description())
+        fake_discovery = FakeNodeDiscovery([])
+        fake_activator = FakeProxyActivator(fake_discovery)
+        with mock.patch(
+            "driver_lab.fidl_transport.connect_transport",
+            autospec=True,
+        ) as mock_transport, mock.patch(
+            "driver_lab.discovery.connect_discovery",
+            autospec=True,
+            return_value=fake_discovery,
+        ) as mock_discovery, mock.patch(
+            "driver_lab.discovery.connect_activator",
+            autospec=True,
+            return_value=fake_activator,
+        ) as mock_activator:
+            await DriverLab.connect(
+                proxy_transport=fake_transport,
+                grants_path=self.grants_path,
+                evidence_root=self.evidence_root,
+            )
+
+        mock_transport.assert_not_called()
+        mock_discovery.assert_called_once_with(target=None)
+        mock_activator.assert_called_once_with(target=None)
+
+    async def test_node_id_used_as_moniker_fallback(self) -> None:
+        fake_transport = FakeProxyTarget(make_description())
+        fake_discovery = FakeNodeDiscovery([])
+        fake_activator = FakeProxyActivator(fake_discovery)
+        with mock.patch(
+            "driver_lab.fidl_transport.connect_transport",
+            autospec=True,
+            return_value=fake_transport,
+        ) as mock_transport, mock.patch(
+            "driver_lab.discovery.connect_discovery",
+            autospec=True,
+            return_value=fake_discovery,
+        ) as mock_discovery, mock.patch(
+            "driver_lab.discovery.connect_activator",
+            autospec=True,
+            return_value=fake_activator,
+        ) as mock_activator:
+            await DriverLab.connect(
+                node_id="bootstrap/full-drivers:fallback",
+                grants_path=self.grants_path,
+                evidence_root=self.evidence_root,
+            )
+
+        mock_transport.assert_called_once_with(
+            "bootstrap/full-drivers:fallback", target=None
+        )
+        mock_discovery.assert_called_once_with(target=None)
+        mock_activator.assert_called_once_with(target=None)
 
 
 if __name__ == "__main__":
