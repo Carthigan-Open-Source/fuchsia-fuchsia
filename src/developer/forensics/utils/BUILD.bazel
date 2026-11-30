@@ -82,7 +82,10 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",
     ],
-    visibility = ["//src/developer/forensics:__subpackages__"],
+    visibility = [
+        "//src/developer/forensics:__subpackages__",
+        "//src/memory/legacy/monitor/tests:__pkg__",
+    ],
     deps = [
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
         "//zircon/system/ulib/zx",

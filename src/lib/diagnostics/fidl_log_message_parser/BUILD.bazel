@@ -22,6 +22,7 @@ fx_cc_library(
         "//src/developer/debug/debug_agent:__pkg__",
         "//src/developer/forensics/feedback_data:__subpackages__",
         "//src/lib/diagnostics:__subpackages__",
+        "//src/memory/legacy/monitor/tests:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",

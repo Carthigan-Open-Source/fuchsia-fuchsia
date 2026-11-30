@@ -109,6 +109,7 @@ source_set("logs") {
   visibility = [
     ":*",
     "//src/developer/forensics/*",
+    "//src/memory/legacy/monitor/tests:*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",

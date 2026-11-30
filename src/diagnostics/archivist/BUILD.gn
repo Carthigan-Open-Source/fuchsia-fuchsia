@@ -30,6 +30,7 @@ fuchsia_package("archivist-for-embedding") {
     "//src/diagnostics/archivist/bench:*",
     "//src/diagnostics/persistence/tests:*",
     "//src/lib/diagnostics/log/rust/tests:*",
+    "//src/memory/legacy/monitor/tests:*",
 
     # TODO(crbug.com/1408597): Remove once the Chromium tests package the fakes.
     ":archivist-for-embedding.bazel_input.archive",

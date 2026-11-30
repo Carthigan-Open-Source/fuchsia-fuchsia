@@ -10,6 +10,7 @@
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/memory/legacy/monitor/monitor.h"
+#include "src/memory/legacy/monitor/tests/mock_pressure_provider.h"
 
 namespace monitor {
 // Teach gtest how to print levels
@@ -41,25 +42,6 @@ extern void PrintTo(const PressureLevel& level, std::ostream* os) {
 
 namespace monitor::test {
 namespace {
-class MockPressureProvider : public fidl::Server<fuchsia_memorypressure::Provider>,
-                             public fidl::AsyncEventHandler<fuchsia_memorypressure::Watcher> {
- public:
-  explicit MockPressureProvider(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
-  MockPressureProvider(MockPressureProvider&& other) = default;
-  void RegisterWatcher(RegisterWatcherRequest& request,
-                       RegisterWatcherCompleter::Sync& completer) override {
-    watcher.emplace(std::move(request.watcher()), dispatcher_, this);
-  }
-
-  void NotifyPressure(fuchsia_memorypressure::Level level) {
-    (*watcher)->OnLevelChanged({{.level = level}}).Then([](auto) {});
-  }
-
- private:
-  std::optional<fidl::Client<fuchsia_memorypressure::Watcher>> watcher;
-  async_dispatcher_t* dispatcher_;
-};
-
 class MockImminentOomObserver : public ImminentOomObserver {
  public:
   void SetImminentOom(bool imminent_oom) { imminent_oom_ = imminent_oom; }
