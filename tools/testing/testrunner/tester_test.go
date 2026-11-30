@@ -485,7 +485,17 @@ func TestSubprocessTester(t *testing.T) {
 						<-ctx.Done()
 					}
 				}
+				testResult.DataSinks = runtests.DataSinkMap{
+					"custom": {{Name: "a.bin", File: "a.bin"}},
+				}
 				testResult, err = tester.ProcessResult(context.Background(), test, outDir, testResult, err)
+				wantSinks := runtests.DataSinkMap{
+					"custom":       {{Name: "a.bin", File: filepath.Join(failingTest, "a.bin")}},
+					"llvm-profile": {{Name: filepath.Base(failingProfile), File: failingProfile}},
+				}
+				if diff := cmp.Diff(testResult.DataSinks, wantSinks); diff != "" {
+					t.Errorf("tester.ProcessResult DataSinks mismatch (-got +want):\n%s", diff)
+				}
 				if tc.wantErr {
 					if !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("tester.ProcessResult got error %v, want %v", err, context.DeadlineExceeded)
@@ -767,6 +777,711 @@ func TestSubprocessTesterSetupTest(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func envLookup(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
+		}
+	}
+	return ""
+}
+
+func TestSubprocessTesterSummaryDataSinks(t *testing.T) {
+	t.Run("merges target llvm-profile across tests and preserves host and other sinks", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+		oldMergeProfiles := mergeProfiles
+		t.Cleanup(func() { mergeProfiles = oldMergeProfiles })
+
+		var mergedCalls [][]string
+		mergeProfiles = func(_ context.Context, _ string, profiles []string, outputFile, _, _ string, _ int, _ []string, _ string, _ []string) error {
+			mergedCalls = append(mergedCalls, append([]string(nil), profiles...))
+			return os.WriteFile(outputFile, []byte("merged-profraw"), 0o600)
+		}
+
+		// Map test path -> files to write into its outDir + optional host profile + summary DataSinks.
+		type testSpec struct {
+			test         testsharder.Test
+			outRelDir    string
+			hostProfile  string
+			summaryFiles map[string]string
+			summarySinks runtests.DataSinkMap
+		}
+		specs := []testSpec{
+			{
+				test: testsharder.Test{
+					Test: build.Test{
+						Name: "fuchsia-pkg://fuchsia.com/pkg1#meta/test1.cm",
+						Path: filepath.Join("host_x64", "test1"),
+					},
+				},
+				outRelDir:   filepath.Join("test1", "0"),
+				hostProfile: "host1.profraw",
+				summaryFiles: map[string]string{
+					filepath.Join("test", "stdout.txt"):                               "stdout1",
+					filepath.Join("test", "debug", "llvm-profile", "shared.profraw"):  "raw1",
+					filepath.Join("test", "debug", "llvm-profile", "unique1.profraw"): "unique1",
+					filepath.Join("test", "debug", "custom-sink", "trace1.bin"):       "trace1",
+				},
+				summarySinks: runtests.DataSinkMap{
+					"llvm-profile": {
+						{Name: "shared.profraw", File: "test/debug/llvm-profile/shared.profraw"},
+						{Name: "unique1.profraw", File: "test/debug/llvm-profile/unique1.profraw"},
+					},
+					"custom-sink": {
+						{Name: "trace1.bin", File: "test/debug/custom-sink/trace1.bin"},
+					},
+				},
+			},
+			{
+				test: testsharder.Test{
+					Test: build.Test{
+						Name: "fuchsia-pkg://fuchsia.com/pkg2#meta/test2.cm",
+						Path: filepath.Join("host_x64", "test2"),
+					},
+				},
+				outRelDir: filepath.Join("test2", "0"),
+				summaryFiles: map[string]string{
+					filepath.Join("test", "stdout.txt"):                              "stdout2",
+					filepath.Join("test", "debug", "llvm-profile", "shared.profraw"): "raw2",
+				},
+				summarySinks: runtests.DataSinkMap{
+					"llvm-profile": {
+						{Name: "shared.profraw", File: "test/debug/llvm-profile/shared.profraw"},
+					},
+				},
+			},
+		}
+		newRunner = func(_ string, env []string) cmdRunner {
+			return &fakeCmdRunner{
+				onRun: func(_ context.Context) {
+					summaryPath := envLookup(env, constants.TestOutputSummaryPathEnvKey)
+					testOutDir := envLookup(env, constants.TestOutDirEnvKey)
+					llvmProfilePattern := envLookup(env, llvmProfileEnvKey)
+					var matched testSpec
+					for _, spec := range specs {
+						if filepath.Join(localOutputDir, spec.outRelDir) == testOutDir {
+							matched = spec
+							break
+						}
+					}
+					if matched.hostProfile != "" {
+						hostProfPath := filepath.Join(filepath.Dir(llvmProfilePattern), matched.hostProfile)
+						if err := os.WriteFile(hostProfPath, []byte("host-prof"), 0o600); err != nil {
+							t.Fatalf("failed to write host profile: %s", err)
+						}
+					}
+					for rel, contents := range matched.summaryFiles {
+						abs := filepath.Join(testOutDir, rel)
+						if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+							t.Fatalf("failed to mkdir %s: %s", abs, err)
+						}
+						if err := os.WriteFile(abs, []byte(contents), 0o600); err != nil {
+							t.Fatalf("failed to write %s: %s", abs, err)
+						}
+					}
+					summaryBytes, err := json.Marshal(runtests.TestResult{
+						OutputDir:   testOutDir,
+						OutputFiles: []string{"test/stdout.txt"},
+						DataSinks:   matched.summarySinks,
+					})
+					if err != nil {
+						t.Fatalf("failed to marshal summary: %s", err)
+					}
+					if err := os.WriteFile(summaryPath, summaryBytes, 0o600); err != nil {
+						t.Fatalf("failed to write summary: %s", err)
+					}
+				},
+			}
+		}
+
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{
+			OutputDir:    localOutputDir,
+			LLVMProfdata: "llvm-profdata",
+		})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+
+		var sinkRefs []runtests.DataSinkMap
+		for _, spec := range specs {
+			outDir := filepath.Join(localOutputDir, spec.outRelDir)
+			res, err := tester.Test(ctx, spec.test, io.Discard, io.Discard, outDir)
+			if err != nil {
+				t.Fatalf("Test(%s) failed: %s", spec.test.Name, err)
+			}
+			res, err = tester.ProcessResult(ctx, spec.test, outDir, res, err)
+			if err != nil {
+				t.Fatalf("ProcessResult(%s) failed: %s", spec.test.Name, err)
+			}
+			if err := outputs.Record(ctx, *res); err != nil {
+				t.Fatalf("outputs.Record(%s) failed: %s", spec.test.Name, err)
+			}
+			sinkRefs = append(sinkRefs, res.DataSinks)
+		}
+
+		if err := tester.EnsureSinks(ctx, sinkRefs, outputs); err != nil {
+			t.Fatalf("EnsureSinks failed: %s", err)
+		}
+
+		// shared.profraw from test1 and test2 should have collided under v2/llvm-profile/shared.profraw
+		// and triggered exactly one merge.
+		if len(mergedCalls) != 1 {
+			t.Fatalf("got %d profile merges, want 1 (%v)", len(mergedCalls), mergedCalls)
+		}
+		mergedSharedPath := filepath.Join(localOutputDir, "v2", "llvm-profile", "shared.profraw")
+		gotMerged, err := os.ReadFile(mergedSharedPath)
+		if err != nil {
+			t.Fatalf("failed to read merged shared profile: %s", err)
+		}
+		if string(gotMerged) != "merged-profraw" {
+			t.Errorf("merged shared profile = %q, want %q", string(gotMerged), "merged-profraw")
+		}
+		if _, err := os.Stat(filepath.Join(localOutputDir, "v2", "llvm-profile", "unique1.profraw")); err != nil {
+			t.Errorf("expected relocated unique1.profraw in v2/: %s", err)
+		}
+
+		wantTest1Sinks := runtests.DataSinkMap{
+			"llvm-profile": {
+				{Name: "host1.profraw", File: filepath.Join("llvm-profile", "host_x64", "test1", "host1.profraw")},
+				{Name: "shared.profraw", File: filepath.Join("v2", "llvm-profile", "shared.profraw")},
+				{Name: "unique1.profraw", File: filepath.Join("v2", "llvm-profile", "unique1.profraw")},
+			},
+			"custom-sink": {
+				{Name: "trace1.bin", File: filepath.Join("test1", "0", "test", "debug", "custom-sink", "trace1.bin")},
+			},
+		}
+		wantTest2Sinks := runtests.DataSinkMap{
+			"llvm-profile": {
+				{Name: "shared.profraw", File: filepath.Join("v2", "llvm-profile", "shared.profraw")},
+			},
+		}
+		if diff := cmp.Diff(outputs.Summary.Tests[0].DataSinks, wantTest1Sinks); diff != "" {
+			t.Errorf("test1 DataSinks mismatch (-got +want):\n%s", diff)
+		}
+		if diff := cmp.Diff(outputs.Summary.Tests[1].DataSinks, wantTest2Sinks); diff != "" {
+			t.Errorf("test2 DataSinks mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("preserves summary and host sinks relative to localOutputDir when llvmProfdata is empty", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+
+		outRelDir := filepath.Join("test_no_merge", "0")
+		outDir := filepath.Join(localOutputDir, outRelDir)
+		test := testsharder.Test{
+			Test: build.Test{
+				Name: "test_no_merge",
+				Path: filepath.Join("host_x64", "test_no_merge"),
+			},
+		}
+
+		newRunner = func(_ string, env []string) cmdRunner {
+			return &fakeCmdRunner{
+				onRun: func(_ context.Context) {
+					summaryPath := envLookup(env, constants.TestOutputSummaryPathEnvKey)
+					llvmProfilePattern := envLookup(env, llvmProfileEnvKey)
+					if err := os.WriteFile(filepath.Join(filepath.Dir(llvmProfilePattern), "host.profraw"), []byte("host"), 0o600); err != nil {
+						t.Fatalf("failed to write host profile: %s", err)
+					}
+					for _, rel := range []string{
+						filepath.Join("test", "debug", "llvm-profile", "target.profraw"),
+						filepath.Join("test", "debug", "other-sink", "data.bin"),
+					} {
+						abs := filepath.Join(outDir, rel)
+						if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+							t.Fatalf("mkdir failed: %s", err)
+						}
+						if err := os.WriteFile(abs, []byte("data"), 0o600); err != nil {
+							t.Fatalf("write failed: %s", err)
+						}
+					}
+					summaryBytes, err := json.Marshal(runtests.TestResult{
+						OutputDir: outDir,
+						DataSinks: runtests.DataSinkMap{
+							"llvm-profile": {{Name: "target.profraw", File: "test/debug/llvm-profile/target.profraw"}},
+							"other-sink":   {{Name: "data.bin", File: "test/debug/other-sink/data.bin"}},
+						},
+					})
+					if err != nil {
+						t.Fatalf("marshal summary failed: %s", err)
+					}
+					if err := os.WriteFile(summaryPath, summaryBytes, 0o600); err != nil {
+						t.Fatalf("write summary failed: %s", err)
+					}
+				},
+			}
+		}
+
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{OutputDir: localOutputDir})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+
+		res, err := tester.Test(ctx, test, io.Discard, io.Discard, outDir)
+		if err != nil {
+			t.Fatalf("Test failed: %s", err)
+		}
+		res, err = tester.ProcessResult(ctx, test, outDir, res, err)
+		if err != nil {
+			t.Fatalf("ProcessResult failed: %s", err)
+		}
+
+		wantSinks := runtests.DataSinkMap{
+			"llvm-profile": {
+				{Name: "target.profraw", File: filepath.Join(outRelDir, "test", "debug", "llvm-profile", "target.profraw")},
+				{Name: "host.profraw", File: filepath.Join("llvm-profile", "host_x64", "test_no_merge", "host.profraw")},
+			},
+			"other-sink": {
+				{Name: "data.bin", File: filepath.Join(outRelDir, "test", "debug", "other-sink", "data.bin")},
+			},
+		}
+		if diff := cmp.Diff(res.DataSinks, wantSinks); diff != "" {
+			t.Errorf("DataSinks mismatch (-got +want):\n%s", diff)
+		}
+		if err := outputs.Record(ctx, *res); err != nil {
+			t.Fatalf("outputs.Record failed: %s", err)
+		}
+		if err := tester.EnsureSinks(ctx, []runtests.DataSinkMap{res.DataSinks}, outputs); err != nil {
+			t.Fatalf("EnsureSinks failed: %s", err)
+		}
+		if _, err := os.Stat(filepath.Join(localOutputDir, "v2")); !os.IsNotExist(err) {
+			t.Errorf("expected no v2 directory when llvmProfdata is empty, got err=%v", err)
+		}
+	})
+
+	t.Run("skips summary profile merging for multiplied runs", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+		outDir := filepath.Join(localOutputDir, "multiplied", "0")
+
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+		oldMergeProfiles := mergeProfiles
+		t.Cleanup(func() { mergeProfiles = oldMergeProfiles })
+
+		mergeCalled := false
+		mergeProfiles = func(_ context.Context, _ string, _ []string, _, _, _ string, _ int, _ []string, _ string, _ []string) error {
+			mergeCalled = true
+			return nil
+		}
+
+		newRunner = func(_ string, env []string) cmdRunner {
+			return &fakeCmdRunner{
+				onRun: func(_ context.Context) {
+					summaryPath := envLookup(env, constants.TestOutputSummaryPathEnvKey)
+					profPath := filepath.Join(outDir, "test", "debug", "llvm-profile", "mult.profraw")
+					if err := os.MkdirAll(filepath.Dir(profPath), 0o700); err != nil {
+						t.Fatalf("mkdir failed: %s", err)
+					}
+					if err := os.WriteFile(profPath, []byte("mult"), 0o600); err != nil {
+						t.Fatalf("write failed: %s", err)
+					}
+					summaryBytes, err := json.Marshal(runtests.TestResult{
+						OutputDir: outDir,
+						DataSinks: runtests.DataSinkMap{
+							"llvm-profile": {{Name: "mult.profraw", File: "test/debug/llvm-profile/mult.profraw"}},
+						},
+					})
+					if err != nil {
+						t.Fatalf("marshal summary failed: %s", err)
+					}
+					if err := os.WriteFile(summaryPath, summaryBytes, 0o600); err != nil {
+						t.Fatalf("write summary failed: %s", err)
+					}
+				},
+			}
+		}
+
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{
+			OutputDir:    localOutputDir,
+			LLVMProfdata: "llvm-profdata",
+		})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+
+		test := testsharder.Test{Test: build.Test{Name: "multiplied", Path: "host_x64/multiplied"}}
+		res, err := tester.Test(ctx, test, io.Discard, io.Discard, outDir)
+		if err != nil {
+			t.Fatalf("Test failed: %s", err)
+		}
+		res.IsMultipliedRun = true
+		res, err = tester.ProcessResult(ctx, test, outDir, res, err)
+		if err != nil {
+			t.Fatalf("ProcessResult failed: %s", err)
+		}
+		// Simulate runTestOnce removing outDir for passing multiplied runs.
+		if err := os.RemoveAll(outDir); err != nil {
+			t.Fatalf("RemoveAll failed: %s", err)
+		}
+		if err := outputs.Record(ctx, *res); err != nil {
+			t.Fatalf("outputs.Record failed: %s", err)
+		}
+		if err := tester.EnsureSinks(ctx, []runtests.DataSinkMap{res.DataSinks}, outputs); err != nil {
+			t.Fatalf("EnsureSinks failed: %s", err)
+		}
+		if mergeCalled {
+			t.Errorf("mergeProfiles was called for a multiplied run")
+		}
+		if _, err := os.Stat(filepath.Join(localOutputDir, "v2")); !os.IsNotExist(err) {
+			t.Errorf("expected no v2 directory for multiplied run, got err=%v", err)
+		}
+	})
+
+	t.Run("failing multiplied run drops target profiles but preserves other sinks", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+		outRelDir := filepath.Join("multiplied_fail", "0")
+		outDir := filepath.Join(localOutputDir, outRelDir)
+
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+		oldMergeProfiles := mergeProfiles
+		t.Cleanup(func() { mergeProfiles = oldMergeProfiles })
+
+		mergeCalled := false
+		mergeProfiles = func(_ context.Context, _ string, _ []string, _, _, _ string, _ int, _ []string, _ string, _ []string) error {
+			mergeCalled = true
+			return nil
+		}
+
+		newRunner = func(_ string, env []string) cmdRunner {
+			return &fakeCmdRunner{
+				runErrs: []error{errors.New("test failed")},
+				onRun: func(_ context.Context) {
+					summaryPath := envLookup(env, constants.TestOutputSummaryPathEnvKey)
+					for _, rel := range []string{
+						filepath.Join("test", "debug", "llvm-profile", "mult_fail.profraw"),
+						filepath.Join("test", "debug", "custom-sink", "diag.bin"),
+					} {
+						abs := filepath.Join(outDir, rel)
+						if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+							t.Fatalf("mkdir failed: %s", err)
+						}
+						if err := os.WriteFile(abs, []byte("data"), 0o600); err != nil {
+							t.Fatalf("write failed: %s", err)
+						}
+					}
+					summaryBytes, err := json.Marshal(runtests.TestResult{
+						OutputDir: outDir,
+						DataSinks: runtests.DataSinkMap{
+							"llvm-profile": {{Name: "mult_fail.profraw", File: "test/debug/llvm-profile/mult_fail.profraw"}},
+							"custom-sink":  {{Name: "diag.bin", File: "test/debug/custom-sink/diag.bin"}},
+						},
+					})
+					if err != nil {
+						t.Fatalf("marshal summary failed: %s", err)
+					}
+					if err := os.WriteFile(summaryPath, summaryBytes, 0o600); err != nil {
+						t.Fatalf("write summary failed: %s", err)
+					}
+				},
+			}
+		}
+
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{
+			OutputDir:    localOutputDir,
+			LLVMProfdata: "llvm-profdata",
+		})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+
+		test := testsharder.Test{Test: build.Test{Name: "multiplied_fail", Path: "host_x64/multiplied_fail"}}
+		res, err := tester.Test(ctx, test, io.Discard, io.Discard, outDir)
+		if err != nil {
+			t.Fatalf("Test failed: %s", err)
+		}
+		res.IsMultipliedRun = true
+		res, err = tester.ProcessResult(ctx, test, outDir, res, err)
+		if err != nil {
+			t.Fatalf("ProcessResult failed: %s", err)
+		}
+
+		wantSinks := runtests.DataSinkMap{
+			"custom-sink": {
+				{Name: "diag.bin", File: filepath.Join(outRelDir, "test", "debug", "custom-sink", "diag.bin")},
+			},
+		}
+		if diff := cmp.Diff(res.DataSinks, wantSinks); diff != "" {
+			t.Errorf("DataSinks mismatch (-got +want):\n%s", diff)
+		}
+		if err := outputs.Record(ctx, *res); err != nil {
+			t.Fatalf("outputs.Record failed: %s", err)
+		}
+		if err := tester.EnsureSinks(ctx, []runtests.DataSinkMap{res.DataSinks}, outputs); err != nil {
+			t.Fatalf("EnsureSinks failed: %s", err)
+		}
+		if mergeCalled {
+			t.Errorf("mergeProfiles was called for a failing multiplied run")
+		}
+		if _, err := os.Stat(filepath.Join(localOutputDir, "v2")); !os.IsNotExist(err) {
+			t.Errorf("expected no v2 directory for failing multiplied run, got err=%v", err)
+		}
+	})
+
+	t.Run("runTestOnce with summary data_sinks and empty output_files does not race", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+		outDir := filepath.Join(localOutputDir, "empty_outputs", "0")
+
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+		oldMergeProfiles := mergeProfiles
+		t.Cleanup(func() { mergeProfiles = oldMergeProfiles })
+
+		// Delay mergeProfiles to guarantee background work overlaps with
+		// runTestOnce's fallback WalkDir(outDir) if profiles were not staged out.
+		mergeStarted := make(chan struct{})
+		releaseMerge := make(chan struct{})
+		mergeProfiles = func(_ context.Context, _ string, _ []string, outputFile, _, _ string, _ int, _ []string, _ string, _ []string) error {
+			close(mergeStarted)
+			<-releaseMerge
+			return os.WriteFile(outputFile, []byte("merged"), 0o600)
+		}
+		// Pre-populate v2/llvm-profile/shared.profraw so moveProfile invokes mergeProfiles.
+		existingV2 := filepath.Join(localOutputDir, "v2", "llvm-profile", "shared.profraw")
+		if err := os.MkdirAll(filepath.Dir(existingV2), 0o700); err != nil {
+			t.Fatalf("mkdir failed: %s", err)
+		}
+		if err := os.WriteFile(existingV2, []byte("prev"), 0o600); err != nil {
+			t.Fatalf("write failed: %s", err)
+		}
+
+		var onRunErr error
+		newRunner = func(_ string, env []string) cmdRunner {
+			return &fakeCmdRunner{
+				onRun: func(_ context.Context) {
+					summaryPath := envLookup(env, constants.TestOutputSummaryPathEnvKey)
+					profPath := filepath.Join(outDir, "test", "debug", "llvm-profile", "shared.profraw")
+					if err := os.MkdirAll(filepath.Dir(profPath), 0o700); err != nil {
+						onRunErr = fmt.Errorf("mkdir failed: %w", err)
+						return
+					}
+					if err := os.WriteFile(profPath, []byte("cur"), 0o600); err != nil {
+						onRunErr = fmt.Errorf("write failed: %w", err)
+						return
+					}
+					summaryBytes, err := json.Marshal(runtests.TestResult{
+						OutputDir: outDir,
+						DataSinks: runtests.DataSinkMap{
+							"llvm-profile": {{Name: "shared.profraw", File: "test/debug/llvm-profile/shared.profraw"}},
+						},
+					})
+					if err != nil {
+						onRunErr = fmt.Errorf("marshal summary failed: %w", err)
+						return
+					}
+					if err := os.WriteFile(summaryPath, summaryBytes, 0o600); err != nil {
+						onRunErr = fmt.Errorf("write summary failed: %w", err)
+						return
+					}
+				},
+			}
+		}
+
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{
+			OutputDir:    localOutputDir,
+			LLVMProfdata: "llvm-profdata",
+		})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+
+		test := testsharder.Test{Test: build.Test{Name: "empty_outputs", Path: "host_x64/empty_outputs"}}
+		res, err := runTestOnce(ctx, test, tester, outDir, 0, true)
+		if onRunErr != nil {
+			close(releaseMerge)
+			t.Fatalf("fakeCmdRunner.onRun failed: %s", onRunErr)
+		}
+		if err != nil {
+			close(releaseMerge)
+			t.Fatalf("runTestOnce failed: %s", err)
+		}
+		// Wait until background merge is actively running, then record outputs while merge is in-flight.
+		<-mergeStarted
+		if err := outputs.Record(ctx, *res); err != nil {
+			close(releaseMerge)
+			t.Fatalf("outputs.Record failed: %s", err)
+		}
+		close(releaseMerge)
+		if err := tester.EnsureSinks(ctx, []runtests.DataSinkMap{res.DataSinks}, outputs); err != nil {
+			t.Fatalf("EnsureSinks failed: %s", err)
+		}
+		if _, err := os.Stat(filepath.Join(localOutputDir, "v2-staging")); !os.IsNotExist(err) {
+			t.Errorf("expected v2-staging to be cleaned up, got err=%v", err)
+		}
+		wantSinks := runtests.DataSinkMap{
+			"llvm-profile": {{Name: "shared.profraw", File: filepath.Join("v2", "llvm-profile", "shared.profraw")}},
+		}
+		if diff := cmp.Diff(outputs.Summary.Tests[0].DataSinks, wantSinks); diff != "" {
+			t.Errorf("DataSinks mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("EnsureSinks preserves verified v2 sinks even when another sink is missing", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{
+			OutputDir:    localOutputDir,
+			LLVMProfdata: "llvm-profdata",
+		})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		st := tester.(*SubprocessTester)
+		// Put one valid v2 sink and one missing v2 sink in merger, plus a missing sink in sinkRefs.
+		v2File := filepath.Join(localOutputDir, "v2", "llvm-profile", "ok.profraw")
+		if err := os.MkdirAll(filepath.Dir(v2File), 0o700); err != nil {
+			t.Fatalf("mkdir failed: %s", err)
+		}
+		if err := os.WriteFile(v2File, []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write failed: %s", err)
+		}
+		st.merger.sinksPerTest["t1"] = runtests.DataSinkMap{
+			"llvm-profile": {
+				{Name: "ok.profraw", File: filepath.Join("llvm-profile", "ok.profraw")},
+				{Name: "missing_v2.profraw", File: filepath.Join("llvm-profile", "missing_v2.profraw")},
+			},
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+		missingRef := runtests.DataSinkMap{
+			"custom": {{Name: "missing.bin", File: "does/not/exist.bin"}},
+		}
+		if err := outputs.Record(ctx, runtests.TestDetails{
+			Name:       "t1",
+			Status:     runtests.TestSuccess,
+			TestResult: runtests.TestResult{DataSinks: missingRef},
+		}); err != nil {
+			t.Fatalf("outputs.Record failed: %s", err)
+		}
+		if err := tester.EnsureSinks(ctx, []runtests.DataSinkMap{missingRef}, outputs); err == nil {
+			t.Fatalf("EnsureSinks succeeded, want error for missing sinks")
+		}
+		wantProfiles := []runtests.DataSink{
+			{Name: "ok.profraw", File: filepath.Join("v2", "llvm-profile", "ok.profraw")},
+		}
+		if diff := cmp.Diff(outputs.Summary.Tests[0].DataSinks["llvm-profile"], wantProfiles); diff != "" {
+			t.Errorf("outputs.Summary verified v2 llvm-profile mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("partial staging failure still merges already-staged profiles", func(t *testing.T) {
+		ctx := context.Background()
+		localOutputDir := t.TempDir()
+		outDir := filepath.Join(localOutputDir, "partial_stage", "0")
+		validProfile := filepath.Join(outDir, "test", "debug", "llvm-profile", "valid.profraw")
+		if err := os.MkdirAll(filepath.Dir(validProfile), 0o700); err != nil {
+			t.Fatalf("mkdir failed: %s", err)
+		}
+		if err := os.WriteFile(validProfile, []byte("valid-data"), 0o600); err != nil {
+			t.Fatalf("write failed: %s", err)
+		}
+
+		tester, err := NewSubprocessTester(SubprocessTesterOptions{
+			OutputDir:    localOutputDir,
+			LLVMProfdata: "llvm-profdata",
+		})
+		if err != nil {
+			t.Fatalf("NewSubprocessTester failed: %s", err)
+		}
+		outputs, err := CreateTestOutputs(nil, localOutputDir)
+		if err != nil {
+			t.Fatalf("CreateTestOutputs failed: %s", err)
+		}
+
+		test := testsharder.Test{Test: build.Test{Name: "partial_stage", Path: "host_x64/partial_stage"}}
+		result := &runtests.TestDetails{
+			Name:   "partial_stage",
+			Status: runtests.TestSuccess,
+			TestResult: runtests.TestResult{
+				OutputDir: outDir,
+				DataSinks: runtests.DataSinkMap{
+					"llvm-profile": {
+						{Name: "valid.profraw", File: "test/debug/llvm-profile/valid.profraw"},
+						{Name: "missing.profraw", File: "test/debug/llvm-profile/missing.profraw"},
+					},
+				},
+			},
+		}
+		res, err := tester.ProcessResult(ctx, test, outDir, result, nil)
+		if err != nil {
+			t.Fatalf("ProcessResult failed: %s", err)
+		}
+		if err := outputs.Record(ctx, *res); err != nil {
+			t.Fatalf("outputs.Record failed: %s", err)
+		}
+		if err := tester.EnsureSinks(ctx, []runtests.DataSinkMap{res.DataSinks}, outputs); err == nil {
+			t.Fatalf("EnsureSinks succeeded, want error for missing profile during staging")
+		}
+		wantV2Path := filepath.Join(localOutputDir, "v2", "llvm-profile", "valid.profraw")
+		gotData, err := os.ReadFile(wantV2Path)
+		if err != nil {
+			t.Fatalf("expected valid profile to be preserved at %s: %s", wantV2Path, err)
+		}
+		if string(gotData) != "valid-data" {
+			t.Errorf("v2 profile contents = %q, want %q", string(gotData), "valid-data")
+		}
+		wantSinks := runtests.DataSinkMap{
+			"llvm-profile": {{Name: "valid.profraw", File: filepath.Join("v2", "llvm-profile", "valid.profraw")}},
+		}
+		if diff := cmp.Diff(outputs.Summary.Tests[0].DataSinks, wantSinks); diff != "" {
+			t.Errorf("DataSinks mismatch (-got +want):\n%s", diff)
+		}
+	})
+}
+
+func TestProfileDestRelPath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"test/debug/llvm-profile/a.profraw", filepath.Join("llvm-profile", "a.profraw")},
+		{"llvm-profile/a.profraw", filepath.Join("llvm-profile", "a.profraw")},
+		{"/tmp/llvm-profile/test1/0/test/debug/llvm-profile/sub/a.profraw", filepath.Join("llvm-profile", "sub", "a.profraw")},
+		{"../../escape.profraw", filepath.Join("llvm-profile", "escape.profraw")},
+		{"llvm-profile/../../escape.profraw", filepath.Join("llvm-profile", "escape.profraw")},
+		{"/abs/other/a.profraw", filepath.Join("llvm-profile", "abs", "other", "a.profraw")},
+	}
+	for _, tc := range cases {
+		if got := profileDestRelPath(tc.in); got != tc.want {
+			t.Errorf("profileDestRelPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 

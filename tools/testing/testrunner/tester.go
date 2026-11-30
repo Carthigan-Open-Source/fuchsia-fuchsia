@@ -21,6 +21,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -145,6 +146,7 @@ type SubprocessTester struct {
 	target            targets.FuchsiaTarget
 	ffx               FFXInstance
 	powerCycleTimeout time.Duration
+	merger            *profileMerger
 }
 
 type sandboxingProps struct {
@@ -156,18 +158,23 @@ type sandboxingProps struct {
 }
 
 type SubprocessTesterOptions struct {
-	Dir        string
-	Env        []string
-	OutputDir  string
-	NsjailPath string
-	NsjailRoot string
-	Target     targets.FuchsiaTarget
-	Ffx        FFXInstance
+	Dir          string
+	Env          []string
+	OutputDir    string
+	NsjailPath   string
+	NsjailRoot   string
+	LLVMProfdata string
+	Target       targets.FuchsiaTarget
+	Ffx          FFXInstance
 }
 
 // NewSubprocessTester returns a SubprocessTester that can execute tests
 // locally with a given working directory and environment.
 func NewSubprocessTester(opts SubprocessTesterOptions) (Tester, error) {
+	merger, err := newProfileMerger(opts.OutputDir, opts.LLVMProfdata, "debuginfod-cache-subprocess")
+	if err != nil {
+		return nil, err
+	}
 	s := &SubprocessTester{
 		dir:               opts.Dir,
 		env:               opts.Env,
@@ -176,6 +183,7 @@ func NewSubprocessTester(opts SubprocessTesterOptions) (Tester, error) {
 		target:            opts.Target,
 		ffx:               opts.Ffx,
 		powerCycleTimeout: defaultPowerCycleTimeout,
+		merger:            merger,
 	}
 	// If the caller provided a path to NsJail, then intialize sandboxing properties.
 	if opts.NsjailPath != "" {
@@ -568,65 +576,211 @@ func (t *SubprocessTester) ProcessResult(ctx context.Context, test testsharder.T
 		defer cancel()
 		r := newRunner(t.dir, t.env)
 		if powerCycleErr := setPowerState(powerCycleCtx, r, "cycle"); powerCycleErr != nil {
-			return testResult, fmt.Errorf("failed to power cycle target: %w", powerCycleErr)
+			err = errors.Join(err, fmt.Errorf("failed to power cycle target: %w", powerCycleErr))
 		}
 	}
+	var keptSinks runtests.DataSinkMap
+	if len(testResult.DataSinks) > 0 && !(testResult.IsMultipliedRun && testResult.Passed()) {
+		sinkBaseDir := testResult.OutputDir
+		if sinkBaseDir == "" {
+			sinkBaseDir = outDir
+		}
+		type pendingProfile struct {
+			name    string
+			srcPath string
+			destRel string
+		}
+		var profilesToMerge []pendingProfile
+		for sinkType, sinks := range testResult.DataSinks {
+			if sinkType == llvmProfileSinkType && t.merger.enabled() {
+				if testResult.IsMultipliedRun {
+					continue
+				}
+				for _, sink := range sinks {
+					srcPath := sink.File
+					if !filepath.IsAbs(srcPath) {
+						srcPath = filepath.Join(sinkBaseDir, sink.File)
+					}
+					profilesToMerge = append(profilesToMerge, pendingProfile{
+						name:    sink.Name,
+						srcPath: srcPath,
+						destRel: profileDestRelPath(sink.File),
+					})
+				}
+				continue
+			}
+			for _, sink := range sinks {
+				absSinkPath := sink.File
+				if !filepath.IsAbs(absSinkPath) {
+					absSinkPath = filepath.Join(sinkBaseDir, sink.File)
+				}
+				relPath, relErr := relPathTo(t.localOutputDir, absSinkPath)
+				if relErr != nil {
+					logger.Errorf(ctx, "unable to compute relative path for data sink %q: %s", sink.File, relErr)
+					relPath = sink.File
+				}
+				if keptSinks == nil {
+					keptSinks = runtests.DataSinkMap{}
+				}
+				keptSinks[sinkType] = append(keptSinks[sinkType], runtests.DataSink{
+					Name: sink.Name,
+					File: relPath,
+				})
+			}
+		}
+		if len(profilesToMerge) > 0 {
+			// Stage profiles synchronously out of outDir before returning so
+			// runTestOnce's fallback WalkDir(outDir) cannot race with background
+			// profile moves or llvm-profdata.rsp creation.
+			stagingRoot := filepath.Join(t.localOutputDir, "v2-staging")
+			var runStagingDir string
+			var stagedProfiles []pendingProfile
+			var stageErrs []error
+			if mkdirErr := os.MkdirAll(stagingRoot, os.ModePerm); mkdirErr != nil {
+				stageErrs = append(stageErrs, mkdirErr)
+			} else if tmpDir, tmpErr := os.MkdirTemp(stagingRoot, "profiles-*"); tmpErr != nil {
+				stageErrs = append(stageErrs, tmpErr)
+			} else {
+				runStagingDir = tmpDir
+				seen := make(map[string]struct{})
+				for i, p := range profilesToMerge {
+					if _, ok := seen[p.srcPath]; ok {
+						continue
+					}
+					seen[p.srcPath] = struct{}{}
+					stagedPath := filepath.Join(runStagingDir, fmt.Sprintf("%d-%s", i, filepath.Base(p.srcPath)))
+					if renameErr := os.Rename(p.srcPath, stagedPath); renameErr != nil {
+						stageErrs = append(stageErrs, renameErr)
+						continue
+					}
+					stagedProfiles = append(stagedProfiles, pendingProfile{
+						name:    p.name,
+						srcPath: stagedPath,
+						destRel: p.destRel,
+					})
+				}
+			}
+			testName := testResult.Name
+			t.merger.runAsync(ctx, func(mergeCtx context.Context, sinksPerTest map[string]runtests.DataSinkMap) error {
+				if runStagingDir != "" {
+					defer os.RemoveAll(runStagingDir)
+				}
+				errs := append([]error(nil), stageErrs...)
+				for _, p := range stagedProfiles {
+					dest, moveErr := t.merger.moveProfile(mergeCtx, p.srcPath, p.destRel, runStagingDir, testName)
+					if moveErr != nil {
+						errs = append(errs, moveErr)
+						continue
+					}
+					if _, ok := sinksPerTest[testName]; !ok {
+						sinksPerTest[testName] = runtests.DataSinkMap{}
+					}
+					mergedSink := runtests.DataSink{Name: p.name, File: dest}
+					if !slices.Contains(sinksPerTest[testName][llvmProfileSinkType], mergedSink) {
+						sinksPerTest[testName][llvmProfileSinkType] = append(sinksPerTest[testName][llvmProfileSinkType], mergedSink)
+					}
+				}
+				return errors.Join(errs...)
+			})
+		}
+	}
+	testResult.DataSinks = keptSinks
+
 	profileRelDir := testRun.profileRelDir
-	if profileRelDir == "" {
-		return testResult, err
-	}
-	profileAbsDir := filepath.Join(t.localOutputDir, profileRelDir)
-	var sinks []runtests.DataSink
-	profileErr := filepath.WalkDir(profileAbsDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			profileRel, err := filepath.Rel(profileAbsDir, path)
+	if profileRelDir != "" {
+		profileAbsDir := filepath.Join(t.localOutputDir, profileRelDir)
+		var sinks []runtests.DataSink
+		profileErr := filepath.WalkDir(profileAbsDir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			sinks = append(sinks, runtests.DataSink{
-				Name: filepath.Base(path),
-				File: filepath.Join(profileRelDir, profileRel),
-			})
+			if !d.IsDir() {
+				profileRel, err := filepath.Rel(profileAbsDir, path)
+				if err != nil {
+					return err
+				}
+				sinks = append(sinks, runtests.DataSink{
+					Name: filepath.Base(path),
+					File: filepath.Join(profileRelDir, profileRel),
+				})
+			}
+			return nil
+		})
+		if profileErr != nil {
+			logger.Errorf(ctx, "unable to determine whether profiles were emitted: %s", profileErr)
 		}
-		return nil
-	})
-	if profileErr != nil {
-		logger.Errorf(ctx, "unable to determine whether profiles were emitted: %s", profileErr)
-	}
-	if len(sinks) > 0 {
-		testResult.DataSinks = runtests.DataSinkMap{
-			llvmProfileSinkType: sinks,
+		if len(sinks) > 0 {
+			if testResult.DataSinks == nil {
+				testResult.DataSinks = runtests.DataSinkMap{}
+			}
+			testResult.DataSinks[llvmProfileSinkType] = append(testResult.DataSinks[llvmProfileSinkType], sinks...)
 		}
 	}
 	return testResult, err
 }
 
-func (t *SubprocessTester) EnsureSinks(ctx context.Context, sinkRefs []runtests.DataSinkMap, _ *TestOutputs) error {
-	// Nothing to actually copy; if any profiles were emitted, they would have
-	// been written directly to the output directory. We verify here that all
-	// recorded data sinks are actually present.
+func (t *SubprocessTester) EnsureSinks(ctx context.Context, sinkRefs []runtests.DataSinkMap, outputs *TestOutputs) error {
+	defer t.merger.cleanup(ctx)
+	if t.merger.enabled() {
+		defer func() {
+			if err := os.RemoveAll(filepath.Join(t.localOutputDir, "v2-staging")); err != nil {
+				logger.Debugf(ctx, "failed to remove profile staging dir: %s", err)
+			}
+		}()
+	}
+	sinksPerTest, mergeErr := t.merger.wait()
+	var errs []error
+	if mergeErr != nil {
+		errs = append(errs, mergeErr)
+	}
+
+	// Verify sinkRefs and merged v2 sinks independently before updating outputs
+	// (which mutates TestDetails.DataSinks maps shared with sinkRefs), so a
+	// single missing sink in sinkRefs does not drop verified v2/llvm-profile
+	// sinks from summary.json.
 	numSinks := 0
+	verifySink := func(relPath string) error {
+		abs := filepath.Join(t.localOutputDir, relPath)
+		exists, err := osmisc.FileExists(abs)
+		if err != nil {
+			return fmt.Errorf("unable to determine if local data sink %q exists: %w", relPath, err)
+		} else if !exists {
+			return fmt.Errorf("expected a local data sink %q, but no such file exists", relPath)
+		}
+		numSinks++
+		return nil
+	}
 	for _, ref := range sinkRefs {
 		for _, sinks := range ref {
 			for _, sink := range sinks {
-				abs := filepath.Join(t.localOutputDir, sink.File)
-				exists, err := osmisc.FileExists(abs)
-				if err != nil {
-					return fmt.Errorf("unable to determine if local data sink %q exists: %w", sink.File, err)
-				} else if !exists {
-					return fmt.Errorf("expected a local data sink %q, but no such file exists", sink.File)
+				if err := verifySink(sink.File); err != nil {
+					errs = append(errs, err)
 				}
-				numSinks++
 			}
 		}
+	}
+	verifiedV2Sinks := make(map[string]runtests.DataSinkMap)
+	for testName, ref := range sinksPerTest {
+		for sinkType, sinks := range ref {
+			for _, sink := range sinks {
+				if err := verifySink(filepath.Join("v2", sink.File)); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				if _, ok := verifiedV2Sinks[testName]; !ok {
+					verifiedV2Sinks[testName] = runtests.DataSinkMap{}
+				}
+				verifiedV2Sinks[testName][sinkType] = append(verifiedV2Sinks[testName][sinkType], sink)
+			}
+		}
+	}
+	if len(verifiedV2Sinks) > 0 && outputs != nil {
+		outputs.updateDataSinks(verifiedV2Sinks, "v2")
 	}
 	if numSinks > 0 {
 		logger.Debugf(ctx, "local data sinks present: %d", numSinks)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (t *SubprocessTester) RunSnapshot(_ context.Context, _ string) error {
@@ -692,16 +846,7 @@ type FFXTester struct {
 	// A map of the test PackageURL to data needed for processing the test results.
 	testRuns map[string]ffxTestRun
 
-	llvmProfdata      string
-	llvmVersion       string
-	sinksPerTest      map[string]runtests.DataSinkMap
-	debuginfodServers []string
-	debuginfodCache   string
-
-	// The following waitgroup and errs track the goroutines for merging profiles.
-	wg     sync.WaitGroup
-	errs   []error
-	errsMu sync.Mutex
+	merger *profileMerger
 }
 
 type ffxTestRun struct {
@@ -725,36 +870,18 @@ func NewFFXTester(ctx context.Context, opts FFXTesterOptions) (*FFXTester, error
 	if err != nil {
 		return nil, err
 	}
-	debuginfodServers := []string{}
-	debuginfodCache := ""
-	llvmVersion := ""
-	if opts.LLVMProfdata != "" {
-		llvmVersion, opts.LLVMProfdata = covargs.SplitVersion(opts.LLVMProfdata)
-		opts.LLVMProfdata, err = filepath.Abs(opts.LLVMProfdata)
-		if err != nil {
-			return nil, err
-		}
-		debuginfodURLs := strings.TrimSpace(os.Getenv("DEBUGINFOD_URLS"))
-		if debuginfodURLs != "" {
-			debuginfodServers = strings.Split(debuginfodURLs, " ")
-		}
-		debuginfodCache = filepath.Join(opts.OutputDir, "debuginfod-cache")
+	merger, err := newProfileMerger(opts.OutputDir, opts.LLVMProfdata, "debuginfod-cache")
+	if err != nil {
+		return nil, err
 	}
 	return &FFXTester{
-		ffx:               opts.Ffx,
-		localOutputDir:    opts.OutputDir,
-		experiments:       opts.Experiments,
-		target:            opts.Target,
-		testbedConfig:     opts.TestbedConfig,
-		testRuns:          make(map[string]ffxTestRun),
-		llvmProfdata:      opts.LLVMProfdata,
-		llvmVersion:       llvmVersion,
-		sinksPerTest:      make(map[string]runtests.DataSinkMap),
-		debuginfodServers: debuginfodServers,
-		debuginfodCache:   debuginfodCache,
-		wg:                sync.WaitGroup{},
-		errs:              []error{},
-		errsMu:            sync.Mutex{},
+		ffx:            opts.Ffx,
+		localOutputDir: opts.OutputDir,
+		experiments:    opts.Experiments,
+		target:         opts.Target,
+		testbedConfig:  opts.TestbedConfig,
+		testRuns:       make(map[string]ffxTestRun),
+		merger:         merger,
 	}, nil
 }
 
@@ -936,21 +1063,9 @@ func (t *FFXTester) ProcessResult(ctx context.Context, test testsharder.Test, ou
 		t.testOutDirs = append(t.testOutDirs, testOutDir)
 		testResult, err = processTestResult(testRun.result, test, testRun.totalDuration, false)
 		if !finalTestResult.IsMultipliedRun {
-			t.wg.Add(1)
-			go func() {
-				defer t.wg.Done()
-				// Merge profiles in the background. Use a separate context so that it doesn't get
-				// canceled when the test's context gets canceled.
-				l := logger.LoggerFromContext(ctx)
-				mergeCtx := logger.WithLogger(context.Background(), l)
-				mergeCtx, cancel := context.WithCancel(mergeCtx)
-				defer cancel()
-				t.errsMu.Lock()
-				if err := t.getSinks(mergeCtx, testOutDir, t.sinksPerTest, true); err != nil {
-					t.errs = append(t.errs, err)
-				}
-				t.errsMu.Unlock()
-			}()
+			t.merger.runAsync(ctx, func(mergeCtx context.Context, sinksPerTest map[string]runtests.DataSinkMap) error {
+				return t.getSinks(mergeCtx, testOutDir, sinksPerTest, true)
+			})
 		}
 	}
 	if err != nil {
@@ -1179,22 +1294,12 @@ func (t *FFXTester) Close() error {
 }
 
 func (t *FFXTester) EnsureSinks(ctx context.Context, sinks []runtests.DataSinkMap, outputs *TestOutputs) error {
-	defer func() {
-		if err := os.RemoveAll(t.debuginfodCache); err != nil {
-			logger.Debugf(ctx, "failed to remove debuginfod cache: %s", err)
-		}
-	}()
+	defer t.merger.cleanup(ctx)
 	// Wait for all goroutines that are merging profiles.
-	t.wg.Wait()
-	t.errsMu.Lock()
-	if len(t.errs) > 0 {
-		var finalErr error
-		for _, err := range t.errs {
-			finalErr = fmt.Errorf("%w; %w", finalErr, err)
-		}
-		return finalErr
+	sinksPerTest, err := t.merger.wait()
+	if err != nil {
+		return err
 	}
-	sinksPerTest := t.sinksPerTest
 	if err := t.getEarlyBootProfiles(ctx, sinksPerTest); err != nil {
 		// OTA tests cause this command to fail, but aren't used for collecting
 		// coverage anyway. If this fails, just log the error and continue
@@ -1366,41 +1471,171 @@ func (t *FFXTester) getEarlyBootSinks(ctx context.Context, sinkDir string, sinks
 // for testability
 var mergeProfiles = covargs.MergeSameVersionProfiles
 
-// moveProfileToOutputDir moves the profile from the sinkDir to the local output directory.
-// If a profile of the same name already exists, then the two are merged.
-func (t *FFXTester) moveProfileToOutputDir(ctx context.Context, sinkDir, sinkFile, testName string) (string, error) {
-	profile := filepath.Join(sinkDir, sinkFile)
-	destProfile := filepath.Join(t.localOutputDir, "v2", sinkFile)
-	if _, err := os.Stat(destProfile); err == nil && t.llvmProfdata != "" {
+// profileMergeMu serializes file moves and merges into `<localOutputDir>/v2/`
+// across testers that may run background merges concurrently in the same shard.
+var profileMergeMu sync.Mutex
+
+// profileMerger manages background moving and merging of llvm-profile sinks into
+// `<localOutputDir>/v2/`.
+type profileMerger struct {
+	localOutputDir    string
+	llvmProfdata      string
+	llvmVersion       string
+	sinksPerTest      map[string]runtests.DataSinkMap
+	debuginfodServers []string
+	debuginfodCache   string
+
+	// wg and mu/errs serialize and track the goroutines for merging profiles.
+	wg   sync.WaitGroup
+	mu   sync.Mutex
+	errs []error
+}
+
+func newProfileMerger(localOutputDir, llvmProfdata, debuginfodCacheName string) (*profileMerger, error) {
+	var debuginfodServers []string
+	var debuginfodCache string
+	var llvmVersion string
+	if llvmProfdata != "" {
+		llvmVersion, llvmProfdata = covargs.SplitVersion(llvmProfdata)
+		var err error
+		llvmProfdata, err = filepath.Abs(llvmProfdata)
+		if err != nil {
+			return nil, err
+		}
+		debuginfodURLs := strings.TrimSpace(os.Getenv("DEBUGINFOD_URLS"))
+		if debuginfodURLs != "" {
+			debuginfodServers = strings.Split(debuginfodURLs, " ")
+		}
+		debuginfodCache = filepath.Join(localOutputDir, debuginfodCacheName)
+	}
+	return &profileMerger{
+		localOutputDir:    localOutputDir,
+		llvmProfdata:      llvmProfdata,
+		llvmVersion:       llvmVersion,
+		sinksPerTest:      make(map[string]runtests.DataSinkMap),
+		debuginfodServers: debuginfodServers,
+		debuginfodCache:   debuginfodCache,
+	}, nil
+}
+
+func (m *profileMerger) enabled() bool {
+	return m != nil && m.llvmProfdata != ""
+}
+
+func (m *profileMerger) runAsync(ctx context.Context, fn func(context.Context, map[string]runtests.DataSinkMap) error) {
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		// Merge profiles in the background. Use a separate context so that it doesn't get
+		// canceled when the test's context gets canceled.
+		l := logger.LoggerFromContext(ctx)
+		mergeCtx := logger.WithLogger(context.Background(), l)
+		mergeCtx, cancel := context.WithCancel(mergeCtx)
+		defer cancel()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if err := fn(mergeCtx, m.sinksPerTest); err != nil {
+			m.errs = append(m.errs, err)
+		}
+	}()
+}
+
+func (m *profileMerger) wait() (map[string]runtests.DataSinkMap, error) {
+	if m == nil {
+		return nil, nil
+	}
+	m.wg.Wait()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.errs) > 0 {
+		return m.sinksPerTest, errors.Join(m.errs...)
+	}
+	return m.sinksPerTest, nil
+}
+
+func (m *profileMerger) cleanup(ctx context.Context) {
+	if m == nil || m.debuginfodCache == "" {
+		return
+	}
+	if err := os.RemoveAll(m.debuginfodCache); err != nil {
+		logger.Debugf(ctx, "failed to remove debuginfod cache: %s", err)
+	}
+}
+
+// moveProfile moves the profile at srcPath to `<localOutputDir>/v2/<destRelPath>`.
+// If a profile of the same name already exists and llvmProfdata is configured,
+// the two are merged using tempDir for temporary response files.
+func (m *profileMerger) moveProfile(ctx context.Context, srcPath, destRelPath, tempDir, testName string) (string, error) {
+	profileMergeMu.Lock()
+	defer profileMergeMu.Unlock()
+
+	destProfile := filepath.Join(m.localOutputDir, "v2", destRelPath)
+	if _, err := os.Stat(destProfile); err == nil && m.llvmProfdata != "" {
 		// Merge profiles.
-		logger.Debugf(ctx, "merging profile %s to %s", profile, destProfile)
-		if err := mergeProfiles(ctx, sinkDir, []string{destProfile, profile}, destProfile, t.llvmProfdata, t.llvmVersion, 0, t.debuginfodServers, t.debuginfodCache, nil); err != nil {
+		logger.Debugf(ctx, "merging profile %s to %s", srcPath, destProfile)
+		if err := mergeProfiles(ctx, tempDir, []string{destProfile, srcPath}, destProfile, m.llvmProfdata, m.llvmVersion, 0, m.debuginfodServers, m.debuginfodCache, nil); err != nil {
 			logger.Debugf(ctx, "failed to merge profiles: %s", err)
 			// TODO(https://fxbug.dev/368375861): Return err once missing build id issue is resolved.
 			// TODO(https://fxbug.dev/374146495): Remove following code once issue is fixed.
 			testName = url.PathEscape(strings.ReplaceAll(testName, ":", ""))
-			dest := filepath.Join(filepath.Dir(sinkFile), testName, filepath.Base(sinkFile))
-			if err := os.MkdirAll(filepath.Dir(filepath.Join(t.localOutputDir, "v2", dest)), os.ModePerm); err != nil {
-				return sinkFile, err
+			dest := filepath.Join(filepath.Dir(destRelPath), testName, filepath.Base(destRelPath))
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(m.localOutputDir, "v2", dest)), os.ModePerm); err != nil {
+				return destRelPath, err
 			}
-			if err := os.Rename(profile, filepath.Join(t.localOutputDir, "v2", dest)); err != nil {
-				return sinkFile, err
+			if err := os.Rename(srcPath, filepath.Join(m.localOutputDir, "v2", dest)); err != nil {
+				return destRelPath, err
 			}
 			return dest, nil
 		}
 		// Remove old profile.
-		if err := os.Remove(profile); err != nil {
-			return sinkFile, err
+		if err := os.Remove(srcPath); err != nil {
+			return destRelPath, err
 		}
 	} else {
 		if err := os.MkdirAll(filepath.Dir(destProfile), os.ModePerm); err != nil {
-			return sinkFile, err
+			return destRelPath, err
 		}
-		if err := os.Rename(profile, destProfile); err != nil {
-			return sinkFile, err
+		if err := os.Rename(srcPath, destProfile); err != nil {
+			return destRelPath, err
 		}
 	}
-	return sinkFile, nil
+	return destRelPath, nil
+}
+
+// profileDestRelPath strips any leading per-test prefix before `llvm-profile/`
+// so profiles for the same binary across tests collide and merge on the fly.
+func profileDestRelPath(sinkFile string) string {
+	slashed := filepath.ToSlash(filepath.Clean(sinkFile))
+	prefix := llvmProfileSinkType + "/"
+	if idx := strings.LastIndex(slashed, "/"+prefix); idx >= 0 {
+		return filepath.FromSlash(slashed[idx+1:])
+	}
+	if strings.HasPrefix(slashed, prefix) {
+		return filepath.FromSlash(slashed)
+	}
+	rel := filepath.FromSlash(strings.TrimPrefix(slashed, "/"))
+	if !filepath.IsLocal(rel) {
+		rel = filepath.Base(rel)
+	}
+	return filepath.Join(llvmProfileSinkType, rel)
+}
+
+func relPathTo(base, target string) (string, error) {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Rel(absBase, absTarget)
+}
+
+// moveProfileToOutputDir moves the profile from the sinkDir to the local output directory.
+// If a profile of the same name already exists, then the two are merged.
+func (t *FFXTester) moveProfileToOutputDir(ctx context.Context, sinkDir, sinkFile, testName string) (string, error) {
+	return t.merger.moveProfile(ctx, filepath.Join(sinkDir, sinkFile), sinkFile, sinkDir, testName)
 }
 
 func (t *FFXTester) RunSnapshot(ctx context.Context, snapshotFile string) error {

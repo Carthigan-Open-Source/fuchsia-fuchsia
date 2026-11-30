@@ -264,13 +264,14 @@ func execute(
 		"RUST_BACKTRACE=1",
 	)
 	testerOpts := SubprocessTesterOptions{
-		Dir:        opts.LocalWD,
-		Env:        localEnv,
-		OutputDir:  outputs.OutDir,
-		NsjailPath: opts.NsjailPath,
-		NsjailRoot: opts.NsjailRoot,
-		Target:     opts.FuchsiaTarget,
-		Ffx:        ffx,
+		Dir:          opts.LocalWD,
+		Env:          localEnv,
+		OutputDir:    outputs.OutDir,
+		NsjailPath:   opts.NsjailPath,
+		NsjailRoot:   opts.NsjailRoot,
+		LLVMProfdata: opts.LLVMProfdataPath,
+		Target:       opts.FuchsiaTarget,
+		Ffx:          ffx,
 	}
 	localTester, err = NewSubprocessTester(testerOpts)
 	if err != nil {
