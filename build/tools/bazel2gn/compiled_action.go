@@ -45,6 +45,7 @@ var allowedCompiledActionAttrs = map[string]bool{
 	"target_compatible_with": true,
 	"applicable_licenses":    true,
 	"exec_properties":        true,
+	generatedDepsAttr:        true,
 }
 
 // validateCompiledAction checks that all un-skipped attributes on a

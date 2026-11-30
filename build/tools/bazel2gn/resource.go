@@ -98,11 +98,11 @@ type compiledActionOutputRecord struct {
 }
 
 // resolveResourceTargets rewrites references to outputs of same-file
-// `compiled_action()`, `devicetree()`, `dtb()`, and `write_file()` targets in
-// `resource()`, `fuchsia_package_resource()`, `resource_group()`,
-// `fuchsia_package_resource_group()`, and `resource_tree()` targets into
-// `$target_gen_dir/...` or `$target_out_dir/...` paths and adds the generating
-// targets to `deps`.
+// `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, and
+// `write_file()` targets in `resource()`, `fuchsia_package_resource()`,
+// `resource_group()`, `fuchsia_package_resource_group()`, `resource_tree()`,
+// and `copy_file()` targets into `$target_gen_dir/...` or `$target_out_dir/...`
+// paths and adds the generating targets to `deps`.
 func resolveResourceTargets(f *syntax.File) error {
 	actionOuts, err := sameFileGeneratedOutputs(f)
 	if err != nil {
@@ -118,7 +118,11 @@ func resolveResourceTargets(f *syntax.File) error {
 			continue
 		}
 		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || !isResourceRule(fn.Name) || fn.Name == "fuchsia_package_resource_collection" {
+		if !ok {
+			continue
+		}
+		isCopyFile := fn.Name == copyFileRule
+		if (!isResourceRule(fn.Name) || fn.Name == "fuchsia_package_resource_collection") && !isCopyFile {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)
@@ -128,8 +132,18 @@ func resolveResourceTargets(f *syntax.File) error {
 		if skip {
 			continue
 		}
+		consumerName, _ := callStringAttr(call, "name")
 
 		deps := newGeneratedDeps()
+		var selfRefErr error
+		addDep := func(actionName string) {
+			if isCopyFile && actionName == consumerName {
+				selfRefErr = fmt.Errorf("%s %q cannot reference itself in `src`", copyFileRule, consumerName)
+				return
+			}
+			deps.add(actionName)
+		}
+
 		for _, arg := range call.Args {
 			if skip, err := hasSkipAnnotation(arg); err != nil || skip {
 				continue
@@ -139,12 +153,25 @@ func resolveResourceTargets(f *syntax.File) error {
 				continue
 			}
 			kv := arg.(*syntax.BinaryExpr)
+			if _, hasRaw := overwrittenRaw(kv); hasRaw {
+				continue
+			}
 			switch attr {
 			case "src", "sources", "srcs":
-				rewriteResourceSourceExpr(kv.Y, actionOuts, deps.add)
+				if attr == "src" {
+					if _, hasOwnerPath := overwrittenPathOnAny(kv); hasOwnerPath {
+						continue
+					}
+				}
+				rewriteResourceSourceExpr(kv.Y, actionOuts, addDep)
 			case "files":
-				rewriteResourceGroupFilesExpr(kv.Y, actionOuts, deps.add)
+				if !isCopyFile {
+					rewriteResourceGroupFilesExpr(kv.Y, actionOuts, addDep)
+				}
 			}
+		}
+		if selfRefErr != nil {
+			return stmtError(stmt, selfRefErr)
 		}
 
 		if len(deps.labels) > 0 {
@@ -174,8 +201,9 @@ func (d *generatedDeps) add(actionName string) {
 }
 
 // sameFileGeneratedOutputs returns the GN paths of outputs of same-file
-// `compiled_action()`, `dtb()`, and `write_file()` targets, keyed by the Bazel
-// labels and file names that reference them.
+// `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, and
+// `write_file()` targets, keyed by the Bazel labels and file names that
+// reference them.
 func sameFileGeneratedOutputs(f *syntax.File) (map[string]compiledActionOutputRecord, error) {
 	actionOuts := map[string]compiledActionOutputRecord{}
 	for _, stmt := range f.Stmts {
@@ -219,6 +247,17 @@ func sameFileGeneratedOutputs(f *syntax.File) (map[string]compiledActionOutputRe
 				for _, rec := range bareRecs {
 					actionOuts[":"+actionName] = rec
 				}
+			}
+		case copyFileRule:
+			// An invalid `out` is reported when validating the `copy_file()`.
+			if relOut, gnPath, err := copyFileOutPaths(call); err == nil {
+				rec := compiledActionOutputRecord{
+					actionName: actionName,
+					gnPath:     gnPath,
+				}
+				actionOuts[relOut] = rec
+				actionOuts[":"+relOut] = rec
+				actionOuts[":"+actionName] = rec
 			}
 		case "devicetree":
 			actionOuts[":"+actionName] = compiledActionOutputRecord{
@@ -379,7 +418,11 @@ func appendGeneratedDeps(call *syntax.CallExpr, deps []string) {
 		if !hasName || attr != "deps" {
 			continue
 		}
-		if list, ok := unwrapParenExpr(arg.(*syntax.BinaryExpr).Y).(*syntax.ListExpr); ok {
+		kv := arg.(*syntax.BinaryExpr)
+		if _, hasRaw := overwrittenRaw(kv); hasRaw {
+			continue
+		}
+		if list, ok := unwrapParenExpr(kv.Y).(*syntax.ListExpr); ok {
 			depsList = list
 			for _, elem := range list.List {
 				if s, err := stringLiteralValue(elem); err == nil {

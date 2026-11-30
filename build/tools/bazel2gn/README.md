@@ -236,6 +236,46 @@ concatenation of those. `newline` may only be `"auto"` or `"unix"`, `testonly`,
 generated target in an `if` block when `target_compatible_with` is set), and
 `tags` is ignored. Any other attribute (such as `is_executable`) is an error.
 
+#### `copy_file()`
+
+Skylib's `copy_file()` (from `@bazel_skylib//rules:copy_file.bzl`) maps to GN's
+built-in `copy()` under `$target_gen_dir/<out>`:
+
+```bzl
+copy_file(
+    name = "copy_config",
+    src = select({
+        "@platforms//os:fuchsia": "config.h.fuchsia",
+        "@platforms//os:linux": "config.h.linux",
+    }),
+    out = "config.h",
+)
+```
+
+is synced to:
+
+```gn
+copy("copy_config") {
+  if (is_fuchsia) {
+    sources = [ "config.h.fuchsia" ]
+  } else if (is_linux) {
+    sources = [ "config.h.linux" ]
+  }
+  outputs = [ "$target_gen_dir/config.h" ]
+}
+```
+
+`out` must be a relative path inside the package and is placed in
+`$target_gen_dir` unless overwritten with `# @bazel2gn:path_overwrite:`.
+`allow_symlink` and `is_executable = False` are omitted (`is_executable = True`
+is an error because GN `copy()` does not mark non-executable sources
+executable), and `testonly`, `visibility`, `tags`, and `target_compatible_with`
+are handled like on other rules. Same-file `resource*()`, chained `copy_file()`,
+`compiled_action()`, and C/C++ `srcs` / `hdrs` references to a `copy_file()`
+target or its `out` path are rewritten to `"$target_gen_dir/<out>"` with the
+`copy_file()` target added to `deps` (or `public_deps` for C/C++ library
+`hdrs`).
+
 #### Large RBE workers
 
 Rust targets that need a lot of memory to compile run on large RBE workers with
@@ -447,9 +487,14 @@ counterparts in `//build/devicetree/devicetree.gni` and
 *   `resource()` supports both `src` + `dest` (converted to single-element
     `sources` and `outputs` lists in GN) and `sources` +
     `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
+<<<<<<< HEAD
     refers to an output of a `compiled_action()`, `write_file()`, `dtb()`, or
     `devicetree()` in the same `BUILD.bazel`, `bazel2gn` rewrites it to the
     corresponding `$target_gen_dir/...` or `$target_out_dir/...` path and adds
+=======
+    refers to an output of a `compiled_action()` or `copy_file()` in the same
+    `BUILD.bazel`, `bazel2gn` rewrites it to `"$target_gen_dir/<out>"` and adds
+>>>>>>> d962a72d921af0308248dc42618e188f6f7ec09e ([bazel2gn] Convert copy_file to copy)
     the generating target to `deps`.
 *   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
     directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or

@@ -45,6 +45,11 @@ motivation, and comment annotations.
 -   [`config.go`](./config.go): Loads and validates optional per-directory-tree
     `.bazel2gn.json` configuration files (`gn_imports` and custom `rules`
     mappings) along the path from `--fuchsia_dir` to the synced package.
+-   [`copy_file.go`](./copy_file.go): Validates and converts Skylib `copy_file`
+    targets into GN `copy` targets under `$target_gen_dir` (unless overwritten),
+    and rewrites same-file `copy_file` output references in `compiled_action`
+    `srcs` / `args` and C/C++ `srcs` / `hdrs` (same-file `resource*` and chained
+    `copy_file` references are rewritten in [`resource.go`](./resource.go)).
 -   [`ctf_fx_package.go`](./ctf_fx_package.go): Converts `ctf_fx_package`
     into `ctf_fuchsia_package`, keeping `package_name` unchanged (no `-gn`
     suffix) because CTF releases identify packages by name.

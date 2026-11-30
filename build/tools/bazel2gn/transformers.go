@@ -306,6 +306,9 @@ func addListifiedAnnotation(expr syntax.Expr) {
 
 func bazelExprToGNList(expr syntax.Expr) (syntax.Expr, error) {
 	expr = unwrapParenExpr(expr)
+	if hasBranching(expr) {
+		return expr, nil
+	}
 	if comments := expr.Comments(); comments != nil {
 		for _, c := range comments.Before {
 			if c.Text == listifiedAnnotation {

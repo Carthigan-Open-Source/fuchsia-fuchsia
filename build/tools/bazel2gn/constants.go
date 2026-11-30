@@ -198,6 +198,7 @@ var bazelRuleToGNTemplate = map[string]string{
 
 	// Other
 	"compiled_action":                     "compiled_action",
+	copyFileRule:                          "copy",
 	"fidlgentest_go_test":                 "fidlgentest_go_test",
 	"fuchsia_package_resource":            "resource",
 	"fuchsia_package_resource_collection": "group",
@@ -371,6 +372,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"aidl_cpp":  {"hash_files": true},
 	"aidl_ndk":  {"hash_files": true},
 	"aidl_rust": {"hash_files": true},
+	// `allow_symlink` controls whether Bazel symlinks vs. copies the file, and
+	// `is_executable = False` is the default (`validateCopyFile()` rejects
+	// non-`False` values because GN `copy()` does not `chmod +x`).
+	copyFileRule: {"allow_symlink": true, "is_executable": true},
 }
 
 // unsupportedAttrsByRules lists attributes that bazel2gn can't translate yet.
@@ -679,6 +684,13 @@ var compiledActionAttrMap = map[string]string{
 	"outs": "outputs",
 }
 
+// copyFileAttrMap maps from attribute names in Skylib `copy_file()` to GN
+// `copy()` parameter names.
+var copyFileAttrMap = map[string]string{
+	"src": "sources",
+	"out": "outputs",
+}
+
 // idkCcAttrMap maps from attribute name in Bazel IDK C++ rules to GN parameter names.
 var idkCcAttrMap = mustMergeMaps(idkAttrMap, ccLibAttrMap)
 
@@ -850,6 +862,7 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Others
 	"compiled_action": compiledActionAttrMap,
+	copyFileRule:      copyFileAttrMap,
 	// `gn_release_output` only exists on Bazel `devicetree()` to set GN
 	// `release_output`; Bazel ignores it.
 	"devicetree": {

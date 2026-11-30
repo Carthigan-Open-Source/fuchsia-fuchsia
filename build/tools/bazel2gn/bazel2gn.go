@@ -83,6 +83,9 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	if err := resolvePowerConfigSources(f); err != nil {
 		return nil, err
 	}
+	if err := resolveCopyFileConsumers(f); err != nil {
+		return nil, err
+	}
 	varStmts := map[string]*syntax.AssignStmt{}
 	for _, stmt := range f.Stmts {
 		if assign, ok := stmt.(*syntax.AssignStmt); ok {
@@ -413,6 +416,10 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		}
 	case "icu_renamed_binary":
 		if err := prepareIcuRenamedBinary(expr, nil); err != nil {
+			return nil, err
+		}
+	case copyFileRule:
+		if err := validateCopyFile(expr); err != nil {
 			return nil, err
 		}
 	case "resource", "fuchsia_package_resource", "icu_resource", "resource_group", "fuchsia_package_resource_group", "resource_tree", "fuchsia_package_resource_collection":
@@ -877,7 +884,7 @@ func execPropertiesToGN(expr *syntax.BinaryExpr, bazelRule string) ([]string, er
 // being one of the attributes that set `deps`.
 func isAppendedDepsAttr(attr, bazelRule string) bool {
 	switch attr {
-	case "aspect_hints":
+	case "aspect_hints", generatedDepsAttr:
 		return true
 	case "dynamic_deps":
 		// `deps` and `dynamic_deps` of `fx_cc_shared_library()` both map to
@@ -1162,6 +1169,10 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		case "api", "outputs", "sources", "inputs", "args_sources", "args_source_root":
 			if bazelRule == compiledActionRule && attrName == "outputs" {
 				transformers = append(transformers, compiledActionOutsTransformer)
+			} else if bazelRule == copyFileRule && attrName == "outputs" {
+				transformers = append(transformers, copyFileOutTransformer(expr), bazelExprToGNList)
+			} else if bazelRule == copyFileRule && attrName == "sources" {
+				transformers = append(transformers, copyFileSrcTransformer(expr), bazelExprToGNList)
 			} else if bazelRule == "cmc_merge" && attrName == "sources" {
 				transformers = append(transformers, bazelCmcMergeSrcsToGN)
 			} else {
