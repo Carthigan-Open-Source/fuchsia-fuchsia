@@ -152,6 +152,12 @@ var bazelRuleToGNTemplate = map[string]string{
 	"devicetree_visitor":  "devicetree_visitor",
 	"dtb":                 "dtb",
 
+	// Fuzzing
+	"cc_fuzzer":        "cpp_fuzzer",
+	"fuzzer_component": "fuchsia_fuzzer_component",
+	"fuzzer_package":   "fuchsia_fuzzer_package",
+	"rustc_fuzzer":     "rustc_fuzzer",
+
 	// Components
 	"cmc_merge":                                 "cmc_merge",
 	"expect_includes":                           "expect_includes",
@@ -341,6 +347,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"deprecated_do_not_use_legacy_dfv1_driver_component": {"includes": true},
 	"dml_outputs":                             {"includes": true},
 	"driver_component":                        {"includes": true},
+	"fuzzer_component":                        {"includes": true, "testonly": true},
 	"fx_component_manifest":                   {"includes": true},
 	"fx_component_manifest_with_expectations": {"includes": true},
 	"fx_compiled_manifest":                    {"includes": true},
@@ -354,8 +361,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// always sets `testonly = true` on the GN `cc_test_executable()` instead.
 	// (`callExprToGN()` rejects non-`True` values.)
 	"fx_cc_test_binary": {"testonly": true},
-	// GN `vulkan_test()` defaults `testonly = true` inside the template.
-	"vulkan_test": {"testonly": true},
+	// GN fuzzer templates and `vulkan_test()` always set `testonly = true` internally.
+	"cc_fuzzer":    {"testonly": true},
+	"rustc_fuzzer": {"testonly": true},
+	"vulkan_test":  {"testonly": true},
 	// `hdrs` lists `.dtsi` and header inputs needed in the Bazel action sandbox.
 	// GN discovers includes via depfiles instead, and `dtb()`, `devicetree()`,
 	// and `devicetree_fragment()` do not accept `public`.
@@ -783,6 +792,7 @@ var attrMapsByRules = map[string]map[string]string{
 	"deprecated_do_not_use_legacy_dfv1_cc_driver": fxCcBinaryAttrMap,
 	"fuchsia_cc_dso":       fuchsiaCcDsoAttrMap,
 	"cc_driver":            fxCcBinaryAttrMap,
+	"cc_fuzzer":            fxCcBinaryAttrMap,
 	"fx_cc_binary":         fxCcBinaryAttrMap,
 	"fx_cc_library":        fxCcLibAttrMap,
 	"fx_cc_shared_library": fxCcSharedLibAttrMap,
@@ -817,6 +827,7 @@ var attrMapsByRules = map[string]map[string]string{
 	"rustc_binary":        rustBinAttrMap,
 	"rustc_cdylib":        rustCommonAttrMap,
 	"rustc_dylib":         rustCommonAttrMap,
+	"rustc_fuzzer":        rustCommonAttrMap,
 	"rustc_library":       rustCommonAttrMap,
 	"rustc_proc_macro":    rustCommonAttrMap,
 	"rustc_staticlib":     rustCommonAttrMap,
@@ -1046,6 +1057,7 @@ var rustHighmemGNTemplates = map[string]bool{
 	"icu_rustc_library":   true,
 	"rustc_binary":        true,
 	"rustc_cdylib":        true,
+	"rustc_fuzzer":        true,
 	"rustc_library":       true,
 	"rustc_staticlib":     true,
 	"rustc_test":          true,

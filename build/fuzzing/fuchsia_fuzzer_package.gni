@@ -39,6 +39,7 @@ template("fuchsia_fuzzer_package") {
       "rust_fuzzer_components",
       "exclude_from_clusterfuzz",
       "test_components",
+      "test_specs",
       "visibility",
     ]
 
@@ -126,7 +127,9 @@ template("fuchsia_fuzzer_package") {
       package_name = package_name
       deps = []
       forward_variables_from(invoker, "*", no_forward)
-      forward_variables_from(invoker, [ "visibility" ])
+      if (defined(invoker.visibility)) {
+        visibility += invoker.visibility
+      }
       deps += cpp_fuzzer_components
       deps += rust_fuzzer_components
     }
@@ -146,10 +149,16 @@ template("fuchsia_fuzzer_package") {
           if (component_set.is_fuzzed) {
             build_rule = "fuchsia_fuzzer_package"
           }
-
-          # Fuzzer tests may produce errors so long as they do not crash.
-          log_settings = {
-            max_severity = "ERROR"
+          if (defined(invoker.test_specs)) {
+            forward_variables_from(invoker.test_specs, "*")
+          }
+          if (!defined(log_settings)) {
+            log_settings = {
+            }
+          }
+          if (!defined(log_settings.max_severity)) {
+            # Fuzzer tests may produce errors so long as they do not crash.
+            log_settings.max_severity = "ERROR"
           }
         }
         group_deps += [ ":$test_target" ]

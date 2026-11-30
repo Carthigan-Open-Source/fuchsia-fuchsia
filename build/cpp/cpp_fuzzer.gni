@@ -16,16 +16,23 @@ import("//build/fuzzing/host_library_fuzzer.gni")
 #     Same meaning as for `host_library_fuzzer` when building for host, ignored otherwise.
 #
 template("cpp_fuzzer") {
-  ignored_parameters = []
+  ignored_parameters = [ "visibility" ]
   if (is_fuchsia) {
     ignored_parameters += [ "test_inputs" ]
 
     fuchsia_library_fuzzer(target_name) {
       forward_variables_from(invoker, "*", ignored_parameters)
+      forward_variables_from(invoker, [ "visibility" ])
     }
   } else {
+    ignored_parameters += [
+      "disable_lto",
+      "expect_includes_deps",
+    ]
+
     host_library_fuzzer(target_name) {
       forward_variables_from(invoker, "*", ignored_parameters)
+      forward_variables_from(invoker, [ "visibility" ])
     }
   }
   not_needed(invoker, ignored_parameters)

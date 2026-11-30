@@ -513,16 +513,85 @@ func nonNegativeIntSpecToGN(expr syntax.Expr, attr string) (int64, error) {
 	return val, nil
 }
 
+type fxTestSpecBuilder struct {
+	specs            []string
+	maxLogSeverity   string
+	minLogSeverity   string
+	logSettingsIndex int
+}
+
+func newFxTestSpecBuilder() *fxTestSpecBuilder {
+	return &fxTestSpecBuilder{logSettingsIndex: -1}
+}
+
+func (b *fxTestSpecBuilder) handleAttr(attrName string, rhs syntax.Expr, errTarget, skipHint string) (bool, error) {
+	switch attrName {
+	case "max_log_severity", "min_log_severity":
+		severity, err := stringLiteralValue(rhs)
+		if err != nil {
+			return true, fmt.Errorf("%s %s: %v", errTarget, attrName, err)
+		}
+		if attrName == "max_log_severity" {
+			b.maxLogSeverity = severity
+		} else {
+			b.minLogSeverity = severity
+		}
+		if b.logSettingsIndex < 0 {
+			b.logSettingsIndex = len(b.specs)
+		}
+		return true, nil
+	case "parallel", "package_resolution_timeout_secs":
+		val, err := nonNegativeIntSpecToGN(rhs, attrName)
+		if err != nil {
+			return true, fmt.Errorf("%s %s: %v; %s", errTarget, attrName, err, skipHint)
+		}
+		if val > 0 {
+			b.specs = append(b.specs, fmt.Sprintf("%s = %d", attrName, val))
+		}
+		return true, nil
+	case "build_only", "create_no_exception_channel":
+		ident, ok := unwrapParenExpr(rhs).(*syntax.Ident)
+		if !ok || (ident.Name != "True" && ident.Name != "False") {
+			return true, fmt.Errorf("%s %s must be True or False", errTarget, attrName)
+		}
+		if ident.Name == "True" {
+			b.specs = append(b.specs, fmt.Sprintf("%s = true", attrName))
+		}
+		return true, nil
+	case "environments":
+		envs, err := fxTestEnvironmentsToGN(rhs)
+		if err != nil {
+			return true, fmt.Errorf("%s environments: %v; %s", errTarget, err, skipHint)
+		}
+		b.specs = append(b.specs, "environments = [")
+		for _, env := range envs {
+			b.specs = append(b.specs, indentPrefix+env+",")
+		}
+		b.specs = append(b.specs, "]")
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (b *fxTestSpecBuilder) toGN() []string {
+	specs := b.specs
+	if b.logSettingsIndex >= 0 {
+		// GN takes both severities in a single `log_settings` scope, which goes
+		// where the first of them appeared so that output order follows the
+		// Bazel attribute order like the other specs.
+		specs = slices.Insert(specs, b.logSettingsIndex, logSettingsToGN(b.maxLogSeverity, b.minLogSeverity)...)
+	}
+	return wrapTestSpecs(specs)
+}
+
 // fxTestSpecsToGN converts the attributes of an `fx_test()` call to the
 // `test_specs` of a GN `fuchsia_test_package()`.
 func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 	testName, _ := callStringAttr(call, "name")
-	var specs []string
-	// GN takes both severities in a single `log_settings` scope, which goes
-	// where the first of them appeared so that output order follows the
-	// Bazel attribute order like the other specs.
-	var maxLogSeverity, minLogSeverity string
-	logSettingsIndex := -1
+	errTarget := fmt.Sprintf("fx_test %q", testName)
+	const skipHint = "use # @bazel2gn:skip on the fx_package and write the GN copy by hand"
+	specBuilder := newFxTestSpecBuilder()
 	for _, arg := range call.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
 		if !ok || binaryExpr.Op != syntax.EQ {
@@ -539,61 +608,25 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 		if !ok {
 			return nil, fmt.Errorf("expected identifier for argument name, got %T", binaryExpr.X)
 		}
+		if handled, err := specBuilder.handleAttr(ident.Name, binaryExpr.Y, errTarget, skipHint); handled {
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		switch ident.Name {
-		case "max_log_severity", "min_log_severity":
-			severity, err := stringLiteralValue(binaryExpr.Y)
-			if err != nil {
-				return nil, fmt.Errorf("fx_test %q %s: %v", testName, ident.Name, err)
-			}
-			if ident.Name == "max_log_severity" {
-				maxLogSeverity = severity
-			} else {
-				minLogSeverity = severity
-			}
-			if logSettingsIndex < 0 {
-				logSettingsIndex = len(specs)
-			}
-		case "parallel", "package_resolution_timeout_secs":
-			val, err := nonNegativeIntSpecToGN(binaryExpr.Y, ident.Name)
-			if err != nil {
-				return nil, fmt.Errorf("fx_test %q %s: %v; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", testName, ident.Name, err)
-			}
-			if val > 0 {
-				specs = append(specs, fmt.Sprintf("%s = %d", ident.Name, val))
-			}
-		case "build_only", "create_no_exception_channel":
-			rhs, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident)
-			if !ok || (rhs.Name != "True" && rhs.Name != "False") {
-				return nil, fmt.Errorf("fx_test %q %s must be True or False", testName, ident.Name)
-			}
-			if rhs.Name == "True" {
-				specs = append(specs, fmt.Sprintf("%s = true", ident.Name))
-			}
-		case "environments":
-			envs, err := fxTestEnvironmentsToGN(binaryExpr.Y)
-			if err != nil {
-				return nil, fmt.Errorf("fx_test %q environments: %v; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", testName, err)
-			}
-			specs = append(specs, "environments = [")
-			for _, env := range envs {
-				specs = append(specs, indentPrefix+env+",")
-			}
-			specs = append(specs, "]")
 		case "test_type":
 			// Set on each test component by `resolveTestPackages()`.
 			if _, err := stringLiteralValue(binaryExpr.Y); err != nil {
-				return nil, fmt.Errorf("fx_test %q test_type: %v; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", testName, err)
+				return nil, fmt.Errorf("fx_test %q test_type: %v; %s", testName, err, skipHint)
 			}
 		case "name", "package", "tags", "testonly", "visibility":
 			// These don't affect the GN test specs.
 		default:
-			return nil, fmt.Errorf("bazel2gn doesn't support attribute %q of fx_test %q; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", ident.Name, testName)
+			return nil, fmt.Errorf("bazel2gn doesn't support attribute %q of fx_test %q; %s", ident.Name, testName, skipHint)
 		}
 	}
-	if logSettingsIndex >= 0 {
-		specs = slices.Insert(specs, logSettingsIndex, logSettingsToGN(maxLogSeverity, minLogSeverity)...)
-	}
-	return wrapTestSpecs(specs), nil
+	return specBuilder.toGN(), nil
 }
 
 // fxTestEnvironmentsToGN converts a list literal of

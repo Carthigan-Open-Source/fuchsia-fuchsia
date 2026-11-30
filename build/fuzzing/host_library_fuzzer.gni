@@ -82,6 +82,7 @@ template("host_library_fuzzer") {
   } else {
     group(target_name) {
       testonly = true
+      forward_variables_from(invoker, [ "visibility" ])
       deps = [ ":$target_name($host_toolchain)" ]
     }
     not_needed(invoker, "*")

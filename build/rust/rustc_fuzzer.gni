@@ -69,15 +69,30 @@ template("rustc_fuzzer") {
   }
 
   staticlib_vars = [
+    "allow_legacy_edition",
+    "check_cfgs",
+    "crate_name",
     "deps",
-    "version",
+    "disable_clippy",
+    "disable_rbe",
+    "dynamic_libstd",
     "edition",
-    "source_root",
     "enforce_source_listing",
-    "sources",
-    "inputs",
     "features",
+    "inputs",
+    "link_deps",
+    "lint_config",
+    "non_rust_deps",
+    "pool",
+    "proc_macro_deps",
+    "public",
+    "quiet_clippy",
     "rustenv",
+    "rustflags",
+    "source_root",
+    "sources",
+    "validations",
+    "version",
   ]
 
   config(fuzzer_cfg) {
@@ -104,19 +119,28 @@ template("rustc_fuzzer") {
   staticlib_vars += [ "configs" ]
 
   # https://fxbug.dev/42176112: rustc multiple codegen units are incompatible with fuzzing.
-  ignored_parameters = []
+  ignored_parameters = [
+    "disable_rustdoc",
+    "original_target_name",
+    "rustfunction",
+    "visibility",
+  ]
   if (is_fuchsia) {
     ignored_parameters += [ "test_inputs" ]
 
     fuchsia_library_fuzzer(target_name) {
       forward_variables_from(invoker, "*", staticlib_vars + ignored_parameters)
+      forward_variables_from(invoker, [ "visibility" ])
       deps = [ ":$fuzzer_lib" ]
       configs += [ "//build/config/rust:one_codegen_unit" ]
     }
   } else {
+    ignored_parameters += [ "expect_includes_deps" ]
+
     # TODO(https://fxbug.dev/42056966): Remove once all fuzzers are using explicit manifests.
     host_library_fuzzer(target_name) {
       forward_variables_from(invoker, "*", staticlib_vars + ignored_parameters)
+      forward_variables_from(invoker, [ "visibility" ])
       deps = [ ":$fuzzer_lib" ]
       configs += [ "//build/config/rust:one_codegen_unit" ]
     }
@@ -131,7 +155,9 @@ template("rustc_starnix_fuzzer") {
                            [
                              "exclude_toolchain_tags",
                              "expect_includes_deps",
+                             "visibility",
                            ])
+    forward_variables_from(invoker, [ "visibility" ])
     expect_includes_deps =
         [ "//src/sys/fuzzing/libfuzzer:libfuzzer_starnix_includes" ]
 

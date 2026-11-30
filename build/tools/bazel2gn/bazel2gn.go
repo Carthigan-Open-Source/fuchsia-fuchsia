@@ -406,6 +406,10 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if err := validateFxComponent(expr); err != nil {
 			return nil, err
 		}
+	case "fuzzer_component":
+		if err := validateFuzzerComponent(expr); err != nil {
+			return nil, err
+		}
 	case "rustc_test", "host_rustc_test":
 		if err := validateRustTestOutputName(expr, rawAttrs); err != nil {
 			return nil, err
@@ -439,6 +443,12 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
 		}
 		return fxUnittestPackageToGN(expr)
+	}
+	if bazelRule == "fuzzer_package" {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return fuzzerPackageToGN(expr)
 	}
 	if bazelRule == ctfFxPackageRule {
 		if len(rawAttrs) > 0 {
@@ -508,7 +518,7 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		// it so `testonly = False` (or any non-`True` expression) fails
 		// conversion rather than silently generating a `testonly = true` GN
 		// `cc_test_executable()`.
-		if (bazelRule == "fx_cc_test_binary" || bazelRule == "vulkan_test") && ident.Name == "testonly" {
+		if (bazelRule == "fx_cc_test_binary" || bazelRule == "vulkan_test" || bazelRule == "cc_fuzzer" || bazelRule == "rustc_fuzzer") && ident.Name == "testonly" {
 			if rhsIdent, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident); !ok || rhsIdent.Name != "True" {
 				return nil, fmt.Errorf("%s targets are always testonly; testonly must be True if specified", bazelRule)
 			}
@@ -1147,7 +1157,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		switch attrName {
 		case "visibility":
 			transformers = append(transformers, bazelVisibilityToGN)
-		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs":
+		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs", "expect_includes_deps":
 			transformers = append(transformers, bazelDepToGN)
 		case "files":
 			if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {
@@ -1186,7 +1196,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "manifest":
-			if isFxManifestRule(bazelRule) || bazelRule == "icu_fuchsia_component" || bazelRule == "driver_component" || bazelRule == "deprecated_do_not_use_legacy_dfv1_driver_component" {
+			if isFxManifestRule(bazelRule) || bazelRule == "icu_fuchsia_component" || bazelRule == "driver_component" || bazelRule == "deprecated_do_not_use_legacy_dfv1_driver_component" || bazelRule == "fuzzer_component" {
 				transformers = append(transformers, bazelManifestToGN(bazelRule))
 			}
 		case "depfile":

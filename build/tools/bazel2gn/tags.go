@@ -33,6 +33,7 @@ var excludeToolchainTagsGNTemplates = map[string]bool{
 	"rustc_binary":     true,
 	"rustc_cdylib":     true,
 	"rustc_dylib":      true,
+	"rustc_fuzzer":     true,
 	"rustc_library":    true,
 	"rustc_test":       true,
 }

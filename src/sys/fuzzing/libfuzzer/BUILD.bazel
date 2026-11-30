@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/fuzz:default.shard",
+    ],
+    shard = "default.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+cml_shard(
+    name = "starnix.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/fuzz:starnix.shard",
+    ],
+    shard = "starnix.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+expect_includes(
+    name = "libfuzzer_includes",
+    includes = [":default.shard"],
+    visibility = ["//:__subpackages__"],
+)
+
+expect_includes(
+    name = "libfuzzer_starnix_includes",
+    includes = [":starnix.shard"],
+    visibility = ["//:__subpackages__"],
+)
+
+# The libFuzzer stats conversions are built separately to allow their use by
+# realmfuzzer et al.
+fx_cc_library(
+    name = "stats-lib",
+    testonly = True,
+    srcs = ["stats.cc"],
+    hdrs = ["stats.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing:__subpackages__"],
+    deps = [
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//third_party/re2",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "engine-lib",
+    testonly = True,
+    srcs = ["runner.cc"],
+    hdrs = ["runner.h"],
+    implementation_deps = [
+        ":stats-lib",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//third_party/boringssl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/sys/fuzzing/common",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//third_party/re2",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "engine-bin",
+    testonly = True,
+    srcs = ["engine-main.cc"],
+    gn_output_name = "libfuzzer_engine",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":engine-lib"],
+)
+
+fx_packaged_binary(
+    name = "engine-bin_packaged_bin",
+    testonly = True,
+    binary = ":engine-bin",
+    binary_name = "libfuzzer_engine",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/fuzzing:__pkg__"],
+)

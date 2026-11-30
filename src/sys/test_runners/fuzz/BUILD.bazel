@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -14,6 +15,18 @@ load(
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    shard = "default.shard.cml",
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
+)
+
+cml_shard(
+    name = "starnix.shard",
+    shard = "starnix.shard.cml",
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
+)
 
 rustc_binary(
     name = "bin",

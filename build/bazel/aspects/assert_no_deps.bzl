@@ -17,6 +17,7 @@ _DEP_ATTRS = [
     "deps",
     "implementation_deps",
     "link_deps",
+    "package",
     "resources",
     "runtime_deps",
     "shared_library",

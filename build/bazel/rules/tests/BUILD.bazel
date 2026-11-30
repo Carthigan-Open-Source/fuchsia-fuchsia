@@ -95,6 +95,7 @@ filegroup(
         "//build/bazel/rules/drivers/tests:build_only_tests",
         "//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/rules/fidl/tests:build_only_tests",
+        "//build/bazel/rules/fuzzing/tests:build_only_tests",
         # Tests `fostr_fidl()`.
         "//src/lib/fostr/build/tests:build_only_tests",
         # Tests `power_config()`.
@@ -153,6 +154,7 @@ filegroup(
     srcs = [
         "//build/bazel/bazel_idk/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/fidl/tests:targets_to_build_in_host_configurations",
+        "//build/bazel/rules/fuzzing/tests:targets_to_build_in_host_configuration",
         "//build/bazel/toolchains/tests",
 
         # Aspect and component rule tests
@@ -301,6 +303,7 @@ test_suite(
         "//build/bazel/rules/devicetree/tests:host_tests",
         "//build/bazel/rules/fidl/tests/banjo:host_tests",
         "//build/bazel/rules/fidl/tests/python:host_tests",
+        "//build/bazel/rules/fuzzing/tests:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
         "//build/bazel/rules/icu/tests:host_tests",
         "//build/bazel/rules/python/tests:host_tests",
@@ -337,6 +340,7 @@ test_suite(
         "//build/bazel/rules/cc/tests:analysis_tests",
         "//build/bazel/rules/drivers/tests:analysis_tests",
         "//build/bazel/rules/fidl/tests/banjo:analysis_tests",
+        "//build/bazel/rules/fuzzing/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
         "//tools/power_config/build/tests:analysis_tests",
     ],

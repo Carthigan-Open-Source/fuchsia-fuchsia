@@ -764,6 +764,20 @@ so `bazel2gn` translates test rules too:
     `fx_test_component_with_expectations()` targets (and any
     `fx_component_manifest_with_expectations()` referenced only by them) are
     ignored.
+*   Fuzzer rules from `//build/bazel/rules/fuzzing:*` (`cc_fuzzer()`,
+    `rustc_fuzzer()`, `fuzzer_component()`, and `fuzzer_package()`) sync to
+    GN's `cpp_fuzzer()`, `rustc_fuzzer()`, `fuchsia_fuzzer_component()`, and
+    `fuchsia_fuzzer_package()` (from `//build/fuzz.gni`), so GN's `asan-fuzzer`
+    and `ubsan-fuzzer` builders continue building sanitizer- and
+    coverage-instrumented fuzzers while Bazel builds and packages uninstrumented
+    smoke tests. `fuzzer_component()` maps `manifest` to a GN `.cml` path and
+    omits Bazel-only `includes`. `fuzzer_package()` appends `-gn` to
+    `package_name` (like `fx_unittest_package()` and `fx_package()` with
+    `test_components`), merges `components` and `resources` into `deps`, maps
+    `validate_elf_binaries` to `!disable_elf_binaries_checks`, and translates
+    log settings, `parallel`, `build_only`, and `environments` into
+    `test_specs`. All fuzzer rules are always `testonly` (`testonly = False` is
+    an error).
 *   The `with_unit_tests`, `with_host_unit_tests`, and `test_deps` attributes
     of Rust rules are passed through to the GN templates.
 *   `test_suite()`, `wrap_host_rust_test()`, and the other `host_*_test()`

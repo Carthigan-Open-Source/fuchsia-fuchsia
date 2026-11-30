@@ -30,19 +30,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 rustc_macro("fuzz") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
-  visibility = [
-    ":*",
-    "//examples/fuzzers/*",
-    "//src/connectivity/*",
-    "//src/devices/*",
-    "//src/diagnostics/*",
-    "//src/lib/diagnostics/log/encoding/rust:*",
-    "//src/starnix/*",
-    "//src/storage/*",
-    "//src/sys/*",
-    "//zircon/kernel/*",
-    "//zircon/system/*",
-  ]
+  visibility = [ "//*" ]
   deps = [
     "//third_party/rust_crates:quote",
     "//third_party/rust_crates:syn",

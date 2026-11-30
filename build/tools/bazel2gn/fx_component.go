@@ -482,9 +482,9 @@ func resolveComponentTargetsWithConfig(f *syntax.File, cfg *Config) error {
 		}
 		var targetAttrs []string
 		switch {
-		case isConvertedFxComponentRule(fn.Name) || fn.Name == "icu_fuchsia_component":
+		case isConvertedFxComponentRule(fn.Name) || fn.Name == "icu_fuchsia_component" || fn.Name == "fuzzer_component":
 			targetAttrs = []string{"deps"}
-		case fn.Name == "fx_unittest_package" || fn.Name == internalFxTestPackageRule || fn.Name == "fuchsia_package_resource_collection":
+		case fn.Name == "fx_unittest_package" || fn.Name == "fuzzer_package" || fn.Name == internalFxTestPackageRule || fn.Name == "fuchsia_package_resource_collection":
 			targetAttrs = []string{"resources"}
 		case isResourceRule(fn.Name):
 			targetAttrs = []string{"data_deps"}
