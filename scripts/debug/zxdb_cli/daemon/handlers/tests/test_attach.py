@@ -106,7 +106,7 @@ class TestAttachHandler(DaemonTestCase):
             return_value=Mock(dump_dap=lambda: {"success": True})
         )
 
-        async def ffx_side_effect(*args: str) -> object:
+        async def ffx_side_effect(*args: str) -> list[dict[str, object]]:
             if args == ("driver", "host", "list"):
                 return [
                     {

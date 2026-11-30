@@ -83,9 +83,9 @@ class TestThreadsAndStateHandler(DaemonTestCase):
         """Verifies handle(threads) prunes cached threads when DAP returns an empty list."""
         mock_dap_client = mock_dap_client_class.return_value
         mock_threads_resp = Mock()
-        mock_body = Mock()
-        mock_body.threads = []
-        mock_body.model_dump.return_value = {"threads": []}
+        mock_body = Mock(
+            threads=[], model_dump=Mock(return_value={"threads": []})
+        )
         mock_threads_resp.body = mock_body
         mock_dap_client.zxdb_threads = AsyncMock(return_value=mock_threads_resp)
 
@@ -166,8 +166,7 @@ class TestThreadsAndStateHandler(DaemonTestCase):
         """Verifies handle_get_state prunes cached threads when DAP returns an empty list."""
         mock_dap_client = mock_dap_client_class.return_value
         mock_threads_resp = Mock()
-        mock_body = Mock()
-        mock_body.threads = []
+        mock_body = Mock(threads=[])
         mock_threads_resp.body = mock_body
         mock_dap_client.zxdb_threads = AsyncMock(return_value=mock_threads_resp)
 

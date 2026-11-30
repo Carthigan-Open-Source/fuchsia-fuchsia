@@ -90,8 +90,7 @@ class TestVariablesHandler(DaemonTestCase):
     ) -> None:
         mock_dap_client = mock_dap_client_class.return_value
 
-        mock_stack_resp = Mock()
-        mock_stack_resp.body.stack_frames = []
+        mock_stack_resp = Mock(body=Mock(stack_frames=[]))
         mock_dap_client.stack_trace = AsyncMock(return_value=mock_stack_resp)
 
         daemon = Daemon(port=15678)

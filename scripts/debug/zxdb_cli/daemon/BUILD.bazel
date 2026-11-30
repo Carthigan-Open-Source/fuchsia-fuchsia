@@ -33,7 +33,6 @@ test_suite(
     visibility = ["//scripts:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 # Enable mypy for the dual-built GN target so GN consumers
 # (//scripts/debug/zxdb_cli/tests:integration_test_lib and GN host tests)
 # that run mypy still receive type information.
@@ -79,7 +78,6 @@ py_library(
         "target_repo.py",
     ],
     imports = [".."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//scripts/debug/zxdb_cli/tests:__pkg__"],
     deps = [
@@ -155,26 +153,22 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_async_backtrace",
     testonly = True,
     srcs = ["handlers/tests/test_async_backtrace.py"],
     main = "handlers/tests/test_async_backtrace.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":daemon_lib",
         ":test_helpers",
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_attach",
     testonly = True,
     srcs = ["handlers/tests/test_attach.py"],
     main = "handlers/tests/test_attach.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":daemon_lib",
         ":test_helpers",
@@ -214,26 +208,22 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_driver_list",
     testonly = True,
     srcs = ["handlers/tests/test_driver_list.py"],
     main = "handlers/tests/test_driver_list.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":daemon_lib",
         ":test_helpers",
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_evaluate_and_console",
     testonly = True,
     srcs = ["handlers/tests/test_evaluate_and_console.py"],
     main = "handlers/tests/test_evaluate_and_console.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":daemon_lib",
         ":test_helpers",
@@ -284,13 +274,11 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_threads_and_state",
     testonly = True,
     srcs = ["handlers/tests/test_threads_and_state.py"],
     main = "handlers/tests/test_threads_and_state.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":daemon_lib",
         ":test_helpers",
@@ -308,13 +296,11 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_variables",
     testonly = True,
     srcs = ["handlers/tests/test_variables.py"],
     main = "handlers/tests/test_variables.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":daemon_lib",
         ":test_helpers",

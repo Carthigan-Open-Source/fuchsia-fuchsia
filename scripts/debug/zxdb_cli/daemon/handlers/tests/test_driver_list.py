@@ -23,7 +23,7 @@ class TestDriverListHandler(DaemonTestCase):
     async def test_handle_driver_list_and_matching(
         self, mock_ffx_json: AsyncMock
     ) -> None:
-        async def ffx_side_effect(*args: str) -> object:
+        async def ffx_side_effect(*args: str) -> list[dict[str, object]]:
             if args == ("driver", "host", "list"):
                 return [
                     {

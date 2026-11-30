@@ -188,8 +188,7 @@ class TestAsyncBacktraceHandler(DaemonTestCase):
 
         mock_abt_resp = Mock()
         mock_abt_resp.success = True
-        mock_abt_resp.body = Mock()
-        mock_abt_resp.body.tasks = []
+        mock_abt_resp.body = Mock(tasks=[])
         mock_dap_client.zxdb_async_backtrace = AsyncMock(
             return_value=mock_abt_resp
         )
@@ -272,8 +271,7 @@ class TestAsyncBacktraceHandler(DaemonTestCase):
 
         mock_resp_1 = Mock()
         mock_resp_1.success = True
-        mock_resp_1.body = Mock()
-        mock_resp_1.body.tasks = []
+        mock_resp_1.body = Mock(tasks=[])
 
         mock_resp_2 = Mock()
         mock_resp_2.success = True

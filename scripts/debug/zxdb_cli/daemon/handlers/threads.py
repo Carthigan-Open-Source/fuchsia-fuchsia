@@ -30,6 +30,7 @@ async def handle(
         # TODO(https://fxbug.dev/552813275): Wrap zxdb requests with
         # capability.enable(zxdb) before calling zxdb_threads.
         resp = await daemon.dap_client.zxdb_threads()
+        thread_entries: list[ThreadEntry] = []
         if resp.body is not None and resp.body.threads is not None:
             daemon.update_thread_cache(resp.body.threads)
             thread_entries = [
@@ -40,8 +41,6 @@ async def handle(
                 )
                 for t in resp.body.threads
             ]
-        else:
-            thread_entries = []
         return Response(
             success=True,
             body=ThreadsResponse(threads=thread_entries),
