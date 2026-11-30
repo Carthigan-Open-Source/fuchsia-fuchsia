@@ -43,7 +43,7 @@ class DiagnosticsReport : public ModuleDiagnosticsPrintfReportBase<DiagnosticsRe
   void Printf(const char* format, ...) const;
 
   // That's just the varargs wrapper for this.
-  void Printf(const char* format, va_list args) const;
+  void VPrintf(const char* format, va_list args) const;
 
   // StartupModule is a typedef in the OS-specific header, so each one defines
   // the one explicit specialization that will be used.  This can't just use a

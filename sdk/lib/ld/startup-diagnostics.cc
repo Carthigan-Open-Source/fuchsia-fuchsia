@@ -19,16 +19,16 @@ namespace ld {
 void DiagnosticsReport::Printf(const char* format, ...) const {
   va_list args;
   va_start(args, format);
-  Printf(format, args);
+  VPrintf(format, args);
   va_end(args);
 }
 
 // The formatted message from elfldltl::PrintfDiagnosticsReport should be a
 // single line with no newline, so append one.
-void DiagnosticsReport::Printf(const char* format, va_list args) const {
+void DiagnosticsReport::VPrintf(const char* format, va_list args) const {
   using LIBC_NAMESPACE::printf_core::PrintfNewline;
-  using LIBC_NAMESPACE::printf_core::VPrintf;
-  VPrintf<PrintfNewline::kYes>(startup_.log, startup_.diagnostics_buffer.get(), format, args);
+  LIBC_NAMESPACE::printf_core::VPrintf<PrintfNewline::kYes>(
+      startup_.log, startup_.diagnostics_buffer.get(), format, args);
 }
 
 template <>

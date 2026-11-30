@@ -62,7 +62,7 @@ void VPrintf(const char* fmt, va_list args) {
     // It's not easy to prefix with "%s: *** " and ProgramName() in a single
     // formatted line, so these detail lines won't be marked that way.  But the
     // header and footer lines will be.
-    report->Printf(fmt, args);
+    report->VPrintf(fmt, args);
   }
 }
 
