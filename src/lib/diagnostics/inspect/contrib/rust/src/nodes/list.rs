@@ -23,12 +23,7 @@ pub struct BoundedListNode {
 impl BoundedListNode {
     /// Create a new BoundedListNode with capacity 1 or |capacity|, whichever is larger.
     pub fn new(node: Node, capacity: usize) -> Self {
-        Self {
-            node,
-            index: 0,
-            capacity: std::cmp::max(capacity, 1),
-            items: VecDeque::with_capacity(capacity),
-        }
+        Self { node, index: 0, capacity: std::cmp::max(capacity, 1), items: VecDeque::new() }
     }
 
     /// Returns how many children are in the `BoundedListNode`.
@@ -332,5 +327,25 @@ mod tests {
                 },
             },
         });
+    }
+
+    #[fuchsia::test]
+    fn test_bounded_list_node_does_not_preallocate() {
+        let inspector = Inspector::default();
+        let list_node = inspector.root().create_child("list_node");
+        let mut list_node = BoundedListNode::new(list_node, 100);
+        assert_eq!(list_node.capacity(), 100);
+        assert_eq!(list_node.items.capacity(), 0);
+
+        // A failed adoption on an empty list must not trigger allocation.
+        let other_inspector = Inspector::default();
+        let other_node = other_inspector.root().create_child("other");
+        assert_matches!(list_node.adopt_entry(other_node), Err(Error::AdoptionIntoWrongVmo));
+        assert_eq!(list_node.items.capacity(), 0);
+
+        // Pushing an entry allocates lazily without reserving the full max capacity.
+        let _ = list_node.add_entry(|_| {});
+        assert!(list_node.items.capacity() >= 1);
+        assert!(list_node.items.capacity() < 100);
     }
 }
