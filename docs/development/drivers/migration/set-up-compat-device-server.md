@@ -77,7 +77,7 @@ do the following:
         "syslog/client.shard.cml",
     ],
    ```
-   (Source: [`simple_driver.cml`][dfv2-simple-driver-cml])
+   (Source: [`simple_driver.dml`][dfv2-simple-driver-dml])
 
    This shard defines the `use`, `capabilities`, and `expose` fields for
    `fuchsia.driver.compat.Service`.
@@ -514,7 +514,7 @@ zx::result<std::vector<aml_voltage_table_t>> voltage_table =
 [compat-fidl]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/fidl/fuchsia.driver.compat/compat.fidl
 [dfv2-simple-driver-example]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/simple/dfv2/
 [dfv2-simple-driver-build-gn]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/simple/dfv2/BUILD.gn
-[dfv2-simple-driver-cml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/simple/dfv2/meta/simple_driver.cml
+[dfv2-simple-driver-dml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/simple/dfv2/meta/simple_driver.dml
 [device-server-h]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/compat/cpp/device_server.h
 [banjo-transport-example]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/transport/banjo/v2/
 [banjo-server-h]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/compat/cpp/banjo_server.h

@@ -12,30 +12,42 @@ driver must be validated using this manual test.
 Start with a [supported Intel device][fuchsia-hardware-support].
 
 1. Replace the PCI device IDs from
-   `src/graphics/display/drivers/intel-display/meta/intel-display.bind` with
-   `0xFFFF` so the display device won't bind to `intel-display`:
+   `src/graphics/display/drivers/intel-display/meta/intel-display.dml` with
+   `"0xFFFF"` so the display device won't bind to `intel-display`:
 
    ```
-   primary parent "pci" {
-     fuchsia.Service == "fuchsia.hardware.pci.Service";
-     fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;
-
-     accept fuchsia.BIND_PCI_DID {
-       0xFFFF, // Only keep a placeholder. No Intel display device will bind to this driver.
-     }
+   {
+       name: "pci",
+       service: "fuchsia.hardware.pci.Service",
+       primary: true,
+       bind: {
+           pci: {
+               vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+               did: [
+                   // Only keep a placeholder. No Intel display device will bind to this driver.
+                   "0xFFFF",
+               ],
+           },
+       },
    }
    ```
 
 2. Remove the rejected PCI device IDs from the framebuffer driver bind rules in
-   `src/graphics/display/drivers/framebuffer-intel-display/meta/framebuffer-intel-display.bind`:
+   `src/graphics/display/drivers/framebuffer-intel-display/meta/framebuffer-intel-display.dml`:
 
    ```
-   primary parent "pci" {
-     fuchsia.Service == "fuchsia.hardware.pci.Service";
-     fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;
-     fuchsia.BIND_PCI_CLASS == fuchsia.pci.BIND_PCI_CLASS.DISPLAY;
-
-     // The rejected PCI device list is removed.
+   {
+       name: "pci",
+       primary: true,
+       bind: {
+           // The shard above uses the PCI service.
+           service: "fuchsia.hardware.pci.Service",
+           pci: {
+               vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+               class: "fuchsia.pci.BIND_PCI_CLASS.DISPLAY",
+           },
+           // The rejected PCI device list (`rules`) is removed.
+       },
    }
    ```
 

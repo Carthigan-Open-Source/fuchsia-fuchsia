@@ -794,7 +794,7 @@ All the **source code files** mentioned in this section:
 - [`//sdk/lib/driver/testing/cpp`][driver-testing-cpp]
 - [`//src/connectivity/wlan/drivers/third_party/nxp/nxpfmac/device.cc`][nxpfmac-device-cc]
 - [`//src/connectivity/wlan/drivers/wlansoftmac/device.cc`][wlanoftmac-device-cc]
-- [`//src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.cml`][wlansofmac-cml]
+- [`//src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.dml`][wlansoftmac-dml]
 - [`//examples/drivers/transport/driver/`][driver-transport-example]
 
 All the **documentation pages** mentioned in this section:
@@ -823,7 +823,6 @@ All the **documentation pages** mentioned in this section:
 [driver-runtime-rfc]: /docs/contribute/governance/rfcs/0126_driver_runtime.md
 [cpp-tutorial]: /docs/development/languages/fidl/tutorials/cpp/README.md
 [synchronized-dispatchers]: /docs/concepts/drivers/driver-dispatcher-and-threads.md#synchronous-operations
-[wlanofmac-cml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.cml
 [driver-dispatcher]: /docs/concepts/drivers/driver-dispatcher-and-threads.md
 [discoverable]: /docs/reference/fidl/language/attributes.md#discoverable
 [wlanphy-impl-fidl]: https://fuchsia-review.git.corp.google.com/c/fuchsia/+/928355/6/sdk/banjo/fuchsia.hardware.wlanphyimpl/wlanphy-impl.fidl
@@ -855,7 +854,7 @@ All the **documentation pages** mentioned in this section:
 [fake-pdev-h]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/bus/testing/fake-pdev/fake-pdev.h
 [gc-wlan-device-cc]: https://fuchsia-review.git.corp.google.com/c/fuchsia/+/660030/109
 [gc-wlanphy-device-test-cc]: https://fuchsia-review.git.corp.google.com/c/fuchsia/+/655947/75
-[wlansofmac-cml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.cml
+[wlansoftmac-dml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.dml
 [softmac-fidl]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/fidl/fuchsia.wlan.softmac/softmac.fidl
 [driver-testing-cpp]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/testing/cpp/
 [driver-base-test-cc]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/component/cpp/tests/driver_base_test.cc

@@ -69,7 +69,7 @@ use: [
   { service: "fuchsia.wlan.softmac.Service" },
 ],
 ```
-(Source: [`wlansoftmac.cml`][wlanofmac-cml])
+(Source: [`wlansoftmac.dml`][wlansoftmac-dml])
 
 If the `colocate` field is `true`, this driver talks to other drivers
 co-located in the same process.
@@ -151,7 +151,7 @@ testing server or client) in the test class. For more information, see
 [driver-runtime-rfc]: /docs/contribute/governance/rfcs/0126_driver_runtime.md
 [cpp-bindings]: /docs/reference/fidl/bindings/cpp-bindings.md
 [synchronized-dispatchers]: /docs/concepts/drivers/driver-dispatcher-and-threads.md#synchronous-operations
-[wlanofmac-cml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.cml
+[wlansoftmac-dml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.dml
 [driver-dispatcher]: /docs/concepts/drivers/driver-dispatcher-and-threads.md
 [update-banjo-to-fidl]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-from-banjo-to-fidl
 [update-driver-runtime]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-to-use-the-driver-runtime

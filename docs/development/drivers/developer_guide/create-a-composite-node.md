@@ -186,7 +186,7 @@ successful if the following conditions are met:
   }
   ```
 
-  (**Source**: [`virtio_input.bind`][virtio-input-bind])
+  (**Source**: [`virtio_input-cpp.dml`][virtio-input-dml])
 
 Nodes do not need to be matched in the order listed in the composite driver's
 bind rules.
@@ -635,7 +635,7 @@ For more information on the `ffx driver` command, see
 [board-driver]: /docs/glossary#board-driver
 [driver-manager]: /docs/concepts/drivers/driver_framework.md#driver-manager
 [driver-index]: /docs/concepts/drivers/driver_framework.md#driver-index
-[virtio-input-bind]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/ui/input/drivers/virtio/meta/virtio_input.bind
+[virtio-input-dml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/ui/input/drivers/virtio/meta/virtio_input-cpp.dml
 [ticket-01]: https://g-issues.fuchsia.dev/issues/42058532
 [bind-rules-tutorial]: /docs/development/drivers/tutorials/bind-rules-tutorial.md
 [bind-dir]: https://cs.opensource.google/fuchsia/fuchsia/+/main:/src/devices/bind/

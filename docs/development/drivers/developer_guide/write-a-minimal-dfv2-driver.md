@@ -168,7 +168,7 @@ To write bind rules for your driver, do the following:
    gizmo.example.TEST_NODE_ID == "skeleton_driver";
    ```
 
-   (Source: [`skeleton_driver.bind`][skeleton-driver-bind])
+   (Source: [`skeleton_driver.dml`][skeleton-driver-dml])
 
 1. In the `BUILD.gn` file, include the following line to import the
    bind build rules:
@@ -244,7 +244,7 @@ To create a Fuchsia component for the driver, do the following:
    }
    ```
 
-   (Source: [`skeleton_driver.cml`][skeleton-driver-cml])
+   (Source: [`skeleton_driver.dml`][skeleton-driver-dml])
 
 1. In the `BUILD.gn` file, include the following line to import the component
    build rules:
@@ -438,9 +438,8 @@ guide.
 [skeleton-driver-h]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/skeleton/skeleton_driver.h
 [skeleton-driver-cc]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/skeleton/skeleton_driver.cc
 [build-gn]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/skeleton/BUILD.gn
-[skeleton-driver-bind]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/skeleton/meta/skeleton_driver.bind
+[skeleton-driver-dml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/skeleton/meta/skeleton_driver.dml
 [node-properties]: /docs/development/drivers/tutorials/bind-rules-tutorial.md#looking-up-node-properties
-[skeleton-driver-cml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/skeleton/meta/skeleton_driver.cml
 [structured-logger-h]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/logging/cpp/structured_logger.h
 [topology-fidl]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/fidl/fuchsia.driver.framework/topology.fidl
 [node-adds-args]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/driver/component/cpp/node_add_args.h
