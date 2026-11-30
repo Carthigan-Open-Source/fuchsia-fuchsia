@@ -76,6 +76,7 @@ rustc_binary(
     crate_name = "pkg_cache",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     tags = ["manual"],
     deps = [
         ":config_lib",

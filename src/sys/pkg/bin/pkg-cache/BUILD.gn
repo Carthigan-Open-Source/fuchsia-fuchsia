@@ -107,6 +107,7 @@ rustc_binary("bin") {
   output_name = "pkg_cache"
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   deps = [
     ":config_lib",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
@@ -207,6 +208,7 @@ rustc_test("bin_test") {
     "src/test_utils.rs",
   ]
   edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   deps = [
            ":config_lib",
            "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",

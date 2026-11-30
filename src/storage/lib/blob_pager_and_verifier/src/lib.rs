@@ -59,7 +59,7 @@ use linked_hash_map::LinkedHashMap;
 use refaults_vmo::{AtomicBitVec, PageFaultCounter};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use storage_ptr_slice::PtrByteSlice;
 use storage_units::page_size;
@@ -134,6 +134,13 @@ struct CachedBlob {
     // Tracks which pages have been supplied at least once to distinguish first-time page faults
     // from refaults while the blob remains cached.
     pages_supplied: AtomicBitVec,
+    // Set when the blob is explicitly evicted (e.g. deleted by GC) while still referenced, so
+    // `update_retain_state` closes it immediately once all child VMOs and retainers drop rather
+    // than caching it in `unreferenced_lru`.
+    evicted: AtomicBool,
+    // Set when `evict` explicitly closes `vmo_key` on `mapping_session`, suppressing the
+    // fire-and-forget close spawned by `Drop`.
+    closed: AtomicBool,
 }
 
 // RAII guard retaining a `CachedBlob` in `Cache` across `FileSession`s and inline-tail reads.
@@ -178,6 +185,9 @@ impl CachedBlob {
 
 impl Drop for CachedBlob {
     fn drop(&mut self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if let Some(cache) = self.cache.upgrade() {
             let session = cache.mapping_session.clone();
             let vmo_key = self.vmo_key;
@@ -192,6 +202,7 @@ struct OpeningState {
     root_hash: [u8; 32],
     event: Arc<event_listener::Event>,
     verifier: Option<ReadSizedMerkleVerifier>,
+    evicted: bool,
 }
 
 enum BlobState {
@@ -343,7 +354,7 @@ impl PendingEntry {
         let (cached, event) =
             {
                 let mut state = self.cache.state.lock();
-                let OpeningState { root_hash, event, verifier } =
+                let OpeningState { root_hash, event, verifier, evicted } =
                     match state.blob_states_by_key.remove(&self.key) {
                         Some(BlobState::Opening(opening)) => *opening,
                         _ => {
@@ -368,6 +379,8 @@ impl PendingEntry {
                     registration: zero_children_registration,
                     merkle_verifier,
                     pages_supplied,
+                    evicted: AtomicBool::new(evicted),
+                    closed: AtomicBool::new(false),
                 });
 
                 cached.registration.receiver().blob.set(Arc::downgrade(&cached)).expect(
@@ -403,7 +416,13 @@ impl Drop for PendingEntry {
                         state.blob_states_by_key.remove(&self.key)
                     {
                         let OpeningState { root_hash, event, .. } = *opening;
-                        state.keys_by_hash.remove(&root_hash);
+                        if let hash_map::Entry::Occupied(entry) =
+                            state.keys_by_hash.entry(root_hash)
+                        {
+                            if *entry.get() == self.key {
+                                entry.remove();
+                            }
+                        }
                         event
                     } else {
                         return;
@@ -831,6 +850,7 @@ impl Cache {
                 root_hash: *identifier,
                 event,
                 verifier: None,
+                evicted: false,
             })),
         );
         Ok(CacheLookup::Missing(PendingEntry { cache: self.clone(), key }))
@@ -906,8 +926,15 @@ impl Cache {
                 blob.wait_for_zero_children();
                 return;
             }
-            state.unreferenced_lru.insert(blob.vmo_key, ());
-            state.evict_excess_unreferenced(self.cache_capacity)
+            if blob.evicted.load(Ordering::Acquire) {
+                match state.blob_states_by_key.remove(&blob.vmo_key) {
+                    Some(BlobState::Ready { blob: cached, .. }) => vec![cached],
+                    _ => Vec::new(),
+                }
+            } else {
+                state.unreferenced_lru.insert(blob.vmo_key, ());
+                state.evict_excess_unreferenced(self.cache_capacity)
+            }
         };
         drop(evicted);
     }
@@ -1451,6 +1478,66 @@ impl BlobPagerAndVerifier {
     /// Returns a reference to the [`PageFaultCounter`] tracking page fault and refault statistics.
     pub fn page_fault_counter(&self) -> &PageFaultCounter {
         &self.cache.page_fault_counter
+    }
+
+    /// Evicts a single blob from the cache by Merkle root hash (for example after deletion).
+    ///
+    /// Removes `identifier` from `keys_by_hash` immediately so subsequent `create_vmo` calls will
+    /// not hit the evicted entry. If the blob is currently cached with zero open child VMOs and no
+    /// active in-process retainers (e.g. `FileSession`s), it is removed from the cache and its
+    /// `MappingSession` key is closed synchronously before returning so the underlying filesystem
+    /// can immediately release its open handle and reclaim disk space. If clients still hold child
+    /// VMOs, an in-process retainer is active, or the blob is still opening, the entry is marked
+    /// evicted so it will be closed as soon as its last reference is dropped rather than entering
+    /// the unreferenced LRU cache. If `identifier` is not in `keys_by_hash` (for example it was
+    /// never cached or was already evicted by LRU), this returns immediately without waiting for
+    /// any previously spawned background close.
+    pub async fn evict(&self, identifier: &[u8; 32]) {
+        let to_close = {
+            let mut state = self.cache.state.lock();
+            let Some(key) = state.keys_by_hash.remove(identifier) else {
+                return;
+            };
+            let was_in_lru = state.unreferenced_lru.remove(&key).is_some();
+            match state.blob_states_by_key.get_mut(&key) {
+                Some(BlobState::Opening(opening)) => {
+                    opening.evicted = true;
+                    None
+                }
+                Some(BlobState::Ready { blob: cached, retain_state }) => {
+                    let is_unreferenced = was_in_lru
+                        || (*retain_state & !WATCHING_ZERO_CHILDREN == 0 && !cached.has_children());
+                    if is_unreferenced {
+                        if let Some(BlobState::Ready { blob: cached, .. }) =
+                            state.blob_states_by_key.remove(&key)
+                        {
+                            cached.closed.store(true, Ordering::Release);
+                            Some((key, cached))
+                        } else {
+                            None
+                        }
+                    } else {
+                        cached.evicted.store(true, Ordering::Release);
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+
+        if let Some((key, cached)) = to_close {
+            drop(cached);
+            match self.cache.mapping_session.close(key).await {
+                Ok(Ok(())) => {}
+                Ok(Err(raw)) => {
+                    let status = zx::Status::err_from_raw(raw);
+                    log::warn!(status:?, key; "Failed to close evicted blob mapping");
+                }
+                Err(error) => {
+                    log::warn!(error:?, key; "FIDL error closing evicted blob mapping");
+                }
+            }
+        }
     }
 
     /// Evicts all unreferenced blobs from the internal LRU cache.
@@ -2388,6 +2475,519 @@ mod tests {
             assert!(state.keys_by_hash.get(&hash3).is_some());
         }
 
+        drop(pager_and_verifier);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evict_unreferenced_blob_closes_synchronously() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (close_tx, mut close_rx) = futures::channel::mpsc::unbounded();
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            responder.send(Ok(8192)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            let _ = close_tx.unbounded_send(key);
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new_with_cache_capacity(&mapping_proxy, &mapper_proxy, 2)
+                .await
+                .expect("BlobPagerAndVerifier::new_with_cache_capacity failed"),
+        );
+
+        let hash1: [u8; 32] = [0x11; 32];
+        let hash2: [u8; 32] = [0x22; 32];
+        let hash_missing: [u8; 32] = [0xff; 32];
+
+        let vmo1 = pager_and_verifier.create_vmo(&hash1).await.expect("create_vmo 1 failed");
+        let vmo2 = pager_and_verifier.create_vmo(&hash2).await.expect("create_vmo 2 failed");
+        let (key1, key2) = {
+            let state = pager_and_verifier.cache.state.lock();
+            (*state.keys_by_hash.get(&hash1).unwrap(), *state.keys_by_hash.get(&hash2).unwrap())
+        };
+
+        // Drop both child VMOs so both sit in `unreferenced_lru`.
+        drop(vmo1);
+        drop(vmo2);
+        while pager_and_verifier.cache.state.lock().unreferenced_lru.len() < 2 {
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(close_rx.try_recv().is_err());
+
+        // Evicting an absent blob is a no-op.
+        pager_and_verifier.evict(&hash_missing).await;
+        assert!(close_rx.try_recv().is_err());
+
+        // Evicting `hash1` closes `key1` synchronously before returning, while keeping `hash2`
+        // cached in the unreferenced LRU.
+        pager_and_verifier.evict(&hash1).await;
+        assert_eq!(close_rx.try_recv().expect("expected synchronous close for key1"), key1);
+        assert!(close_rx.try_recv().is_err(), "expected no duplicate close for key1");
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.keys_by_hash.get(&hash1).is_none());
+            assert!(state.blob_states_by_key.get(&key1).is_none());
+            assert!(!state.unreferenced_lru.contains_key(&key1));
+            assert_eq!(state.keys_by_hash.get(&hash2), Some(&key2));
+            assert!(state.unreferenced_lru.contains_key(&key2));
+        }
+
+        drop(pager_and_verifier);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evict_referenced_blob_closes_on_zero_children() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (close_tx, mut close_rx) = futures::channel::mpsc::unbounded();
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            responder.send(Ok(8192)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            let _ = close_tx.unbounded_send(key);
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new_with_cache_capacity(&mapping_proxy, &mapper_proxy, 2)
+                .await
+                .expect("BlobPagerAndVerifier::new_with_cache_capacity failed"),
+        );
+
+        let hash1: [u8; 32] = [0x11; 32];
+        let vmo1 = pager_and_verifier.create_vmo(&hash1).await.expect("create_vmo 1 failed");
+        let key1 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+
+        // Evicting while a client still holds `vmo1` removes `hash1` from `keys_by_hash` so new
+        // opens won't hit the stale entry, while keeping `key1` active until `vmo1` is dropped.
+        pager_and_verifier.evict(&hash1).await;
+        assert!(close_rx.try_recv().is_err());
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.keys_by_hash.get(&hash1).is_none());
+            assert!(matches!(state.blob_states_by_key.get(&key1), Some(BlobState::Ready { .. })));
+        }
+
+        // Dropping `vmo1` closes `key1` immediately instead of placing it in `unreferenced_lru`.
+        drop(vmo1);
+        assert_eq!(close_rx.next().await.expect("expected close for evicted blob"), key1);
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.blob_states_by_key.is_empty());
+            assert!(state.unreferenced_lru.is_empty());
+        }
+
+        drop(pager_and_verifier);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evict_retained_blob_closes_on_release() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (close_tx, mut close_rx) = futures::channel::mpsc::unbounded();
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            responder.send(Ok(8192)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            let _ = close_tx.unbounded_send(key);
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new_with_cache_capacity(&mapping_proxy, &mapper_proxy, 2)
+                .await
+                .expect("BlobPagerAndVerifier::new_with_cache_capacity failed"),
+        );
+
+        let hash1: [u8; 32] = [0x11; 32];
+        let vmo1 = pager_and_verifier.create_vmo(&hash1).await.expect("create_vmo 1 failed");
+        let key1 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+
+        // Retain the blob in-process (as `FileSession` and `ChildInlineTail` do), then drop `vmo1`
+        // so the blob has zero VMO children but a non-zero retain count.
+        let retained = pager_and_verifier.cache.retain_by_hash(&hash1).expect("retain failed");
+        drop(vmo1);
+        while pager_and_verifier.cache.state.lock().blob_states_by_key.get(&key1).is_some_and(|s| {
+            matches!(s, BlobState::Ready { retain_state, .. } if *retain_state & WATCHING_ZERO_CHILDREN != 0)
+        }) {
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Evicting while retained must keep `key1` active (not close synchronously) until the
+        // retainer drops.
+        pager_and_verifier.evict(&hash1).await;
+        assert!(close_rx.try_recv().is_err());
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.keys_by_hash.get(&hash1).is_none());
+            assert!(matches!(state.blob_states_by_key.get(&key1), Some(BlobState::Ready { .. })));
+        }
+
+        drop(retained);
+        assert_eq!(close_rx.next().await.expect("expected close on retainer drop"), key1);
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.blob_states_by_key.is_empty());
+            assert!(state.unreferenced_lru.is_empty());
+        }
+
+        drop(pager_and_verifier);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evict_opening_blob_bypasses_lru() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (open_started_tx, open_started_rx) = oneshot::channel();
+        let (release_open_tx, release_open_rx) = oneshot::channel();
+        let (close_tx, mut close_rx) = futures::channel::mpsc::unbounded();
+        let mapping_task = fasync::Task::spawn(async move {
+            let mut open_started_tx = Some(open_started_tx);
+            let mut release_open_rx = Some(release_open_rx);
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            if let Some(tx) = open_started_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_open_rx.take() {
+                                let _ = rx.await;
+                            }
+                            responder.send(Ok(8192)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            let _ = close_tx.unbounded_send(key);
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new_with_cache_capacity(&mapping_proxy, &mapper_proxy, 2)
+                .await
+                .expect("BlobPagerAndVerifier::new_with_cache_capacity failed"),
+        );
+
+        let hash1: [u8; 32] = [0x11; 32];
+        let pager_clone = pager_and_verifier.clone();
+        let open_task = fasync::Task::spawn(async move { pager_clone.create_vmo(&hash1).await });
+
+        open_started_rx.await.expect("open_started_rx failed");
+        let key1 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+
+        // Evict while `hash1` is still in `BlobState::Opening`.
+        pager_and_verifier.evict(&hash1).await;
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert!(state.keys_by_hash.get(&hash1).is_none());
+            assert!(matches!(
+                state.blob_states_by_key.get(&key1),
+                Some(BlobState::Opening(opening)) if opening.evicted
+            ));
+        }
+
+        // Let the open finish; `vmo1` is returned, but `hash1` is not cached in `keys_by_hash` and
+        // dropping `vmo1` immediately closes `key1` instead of adding it to `unreferenced_lru`.
+        let _ = release_open_tx.send(());
+        let vmo1 = open_task.await.expect("create_vmo failed");
+        assert!(pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).is_none());
+
+        drop(vmo1);
+        assert_eq!(close_rx.next().await.expect("expected close for evicted opening blob"), key1);
+        assert!(pager_and_verifier.cache.state.lock().unreferenced_lru.is_empty());
+
+        drop(pager_and_verifier);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evict_referenced_blob_allows_reopen() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (close_tx, mut close_rx) = futures::channel::mpsc::unbounded();
+        let mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            responder.send(Ok(8192)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            let _ = close_tx.unbounded_send(key);
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new_with_cache_capacity(&mapping_proxy, &mapper_proxy, 2)
+                .await
+                .expect("BlobPagerAndVerifier::new_with_cache_capacity failed"),
+        );
+
+        let hash1: [u8; 32] = [0x11; 32];
+        let vmo1 = pager_and_verifier.create_vmo(&hash1).await.expect("create_vmo 1 failed");
+        let key1 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+
+        // Evict while `vmo1` is still open, then reopen the same hash to get a fresh key.
+        pager_and_verifier.evict(&hash1).await;
+        let vmo2 = pager_and_verifier.create_vmo(&hash1).await.expect("create_vmo 2 failed");
+        let key2 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+        assert_ne!(key1, key2);
+
+        // Dropping `vmo1` closes `key1` without disturbing the newly opened `key2`.
+        drop(vmo1);
+        assert_eq!(close_rx.next().await.expect("expected close for evicted key1"), key1);
+        assert!(close_rx.try_recv().is_err());
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert_eq!(state.keys_by_hash.get(&hash1), Some(&key2));
+            assert!(state.blob_states_by_key.get(&key1).is_none());
+            assert!(matches!(state.blob_states_by_key.get(&key2), Some(BlobState::Ready { .. })));
+        }
+
+        drop(vmo2);
+        drop(pager_and_verifier);
+        mapping_task.await;
+        mapper_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evict_opening_blob_failure_preserves_newer_entry() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+
+        let (open1_started_tx, open1_started_rx) = oneshot::channel();
+        let (fail_open1_tx, fail_open1_rx) = oneshot::channel();
+        let (close_tx, mut close_rx) = futures::channel::mpsc::unbounded();
+        let mapping_task = fasync::Task::spawn(async move {
+            let mut open1_started_tx = Some(open1_started_tx);
+            let mut fail_open1_rx = Some(fail_open1_rx);
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                let mut pending_open1: Option<fmapping::MappingSessionOpenResponder> = None;
+                let mut open_count = 0usize;
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { responder, .. } => {
+                            open_count += 1;
+                            if open_count == 1 {
+                                pending_open1 = Some(responder);
+                                if let Some(tx) = open1_started_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            } else {
+                                responder.send(Ok(8192)).expect("send failed");
+                                if let Some(rx) = fail_open1_rx.take() {
+                                    let _ = rx.await;
+                                }
+                                if let Some(open1_responder) = pending_open1.take() {
+                                    open1_responder
+                                        .send(Err(zx::Status::NOT_FOUND.into_raw()))
+                                        .expect("send failed");
+                                }
+                            }
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            let _ = close_tx.unbounded_send(key);
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new_with_cache_capacity(&mapping_proxy, &mapper_proxy, 2)
+                .await
+                .expect("BlobPagerAndVerifier::new_with_cache_capacity failed"),
+        );
+
+        let hash1: [u8; 32] = [0x11; 32];
+        let pager_clone = pager_and_verifier.clone();
+        let open1_task = fasync::Task::spawn(async move { pager_clone.create_vmo(&hash1).await });
+
+        open1_started_rx.await.expect("open1_started_rx failed");
+        let key1 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+
+        // Evict while `open1_task` is still in `Opening`, then open the same hash again so
+        // `keys_by_hash` points to `key2`.
+        pager_and_verifier.evict(&hash1).await;
+        let vmo2 = pager_and_verifier.create_vmo(&hash1).await.expect("create_vmo 2 failed");
+        let key2 = *pager_and_verifier.cache.state.lock().keys_by_hash.get(&hash1).unwrap();
+        assert_ne!(key1, key2);
+
+        // Fail `open1_task`; `PendingEntry::drop` for `key1` must close `key1` without removing
+        // `key2` from `keys_by_hash`.
+        let _ = fail_open1_tx.send(());
+        assert!(open1_task.await.is_err());
+        assert_eq!(close_rx.next().await.expect("expected close for failed key1"), key1);
+        {
+            let state = pager_and_verifier.cache.state.lock();
+            assert_eq!(state.keys_by_hash.get(&hash1), Some(&key2));
+            assert!(state.blob_states_by_key.get(&key1).is_none());
+            assert!(matches!(state.blob_states_by_key.get(&key2), Some(BlobState::Ready { .. })));
+        }
+
+        drop(vmo2);
         drop(pager_and_verifier);
         mapping_task.await;
         mapper_task.await;

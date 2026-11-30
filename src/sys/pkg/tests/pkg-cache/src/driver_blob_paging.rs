@@ -137,3 +137,146 @@ async fn blob_reader_forwarding() {
 
     env.stop().await;
 }
+
+fn make_incompressible_blob(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut data = vec![0u8; len];
+    for chunk in data.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    data
+}
+
+async fn query_used_bytes(root: &fidl_fuchsia_io::DirectoryProxy) -> u64 {
+    let (status, info) = root.query_filesystem().await.expect("query_filesystem fidl failed");
+    zx::Status::ok(status).expect("query_filesystem failed");
+    info.expect("missing FilesystemInfo").used_bytes
+}
+
+async fn wait_for_reclamation(
+    root: &fidl_fuchsia_io::DirectoryProxy,
+    used_before: u64,
+    min_reclaimed: u64,
+) {
+    for _ in 0..200 {
+        let used_now = query_used_bytes(root).await;
+        if used_before.saturating_sub(used_now) >= min_reclaimed {
+            return;
+        }
+        fasync::Timer::new(std::time::Duration::from_millis(25)).await;
+    }
+    let used_now = query_used_bytes(root).await;
+    panic!(
+        "expected at least {min_reclaimed} bytes reclaimed (before={used_before}, now={used_now})"
+    );
+}
+
+#[fuchsia::test]
+async fn driver_blob_paging_gc_evicts_cached_blob() {
+    let env = TestEnv::builder().fxblob().use_driver_blob_paging(true).build().await;
+    env.block_until_started().await;
+
+    const BLOB_SIZE: usize = 512 * 1024;
+    let content = make_incompressible_blob(0x1234_5678_9abc_def0, BLOB_SIZE);
+    let blob_hash = fuchsia_merkle::root_from_slice(&content);
+    env.write_to_blobfs(&blob_hash, &content).await;
+
+    let blobfs_root = env.blobfs.root_dir_proxy().expect("root_dir_proxy failed");
+    let used_with_blob = query_used_bytes(&blobfs_root).await;
+
+    // Open and read the blob via BlobReader so BlobPagerAndVerifier caches it, then drop the VMO
+    // so there are no remaining client references when GC runs.
+    let vmo = env
+        .proxies
+        .blob_reader
+        .get_vmo(&blob_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    assert_eq!(vmo.read_to_vec::<u8>(0, 4096).expect("read_to_vec failed"), &content[..4096]);
+    drop(vmo);
+
+    // Run GC; pkg-cache must unlink the blob, evict it from BlobPagerAndVerifier, and close its
+    // MappingSession key so Fxfs reclaims the blob's space.
+    env.proxies.space_manager.gc().await.expect("gc fidl failed").expect("gc failed");
+    assert!(!env.blobfs.list_blobs().unwrap().contains(&blob_hash));
+
+    // A subsequent GetVmo must miss the pager cache and observe NOT_FOUND.
+    let err = env
+        .proxies
+        .blob_reader
+        .get_vmo(&blob_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect_err("expected NOT_FOUND for GC'd blob");
+    assert_eq!(err, zx::Status::NOT_FOUND);
+
+    wait_for_reclamation(&blobfs_root, used_with_blob, (BLOB_SIZE / 2) as u64).await;
+
+    env.stop().await;
+}
+
+#[fuchsia::test]
+async fn driver_blob_paging_gc_reclaims_space_after_held_vmo_drops() {
+    let env = TestEnv::builder().fxblob().use_driver_blob_paging(true).build().await;
+    env.block_until_started().await;
+
+    const BLOB_SIZE: usize = 512 * 1024;
+    let content = make_incompressible_blob(0xfedc_ba98_7654_3210, BLOB_SIZE);
+    let blob_hash = fuchsia_merkle::root_from_slice(&content);
+    env.write_to_blobfs(&blob_hash, &content).await;
+
+    let blobfs_root = env.blobfs.root_dir_proxy().expect("root_dir_proxy failed");
+    let used_with_blob = query_used_bytes(&blobfs_root).await;
+
+    // Hold a client VMO open across GC.
+    let vmo = env
+        .proxies
+        .blob_reader
+        .get_vmo(&blob_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    assert_eq!(vmo.read_to_vec::<u8>(0, 4096).expect("read_to_vec failed"), &content[..4096]);
+
+    env.proxies.space_manager.gc().await.expect("gc fidl failed").expect("gc failed");
+    assert!(!env.blobfs.list_blobs().unwrap().contains(&blob_hash));
+
+    // New opens must observe NOT_FOUND even while the existing VMO is still held.
+    let err = env
+        .proxies
+        .blob_reader
+        .get_vmo(&blob_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect_err("expected NOT_FOUND for GC'd blob");
+    assert_eq!(err, zx::Status::NOT_FOUND);
+
+    // The held VMO must remain readable (including pages not previously faulted in), and the
+    // blob's disk space must remain allocated until the last client VMO drops.
+    let tail_offset = 256 * 1024;
+    assert_eq!(
+        vmo.read_to_vec::<u8>(tail_offset as u64, 4096).expect("read_to_vec after gc failed"),
+        &content[tail_offset..tail_offset + 4096]
+    );
+    let used_while_held = query_used_bytes(&blobfs_root).await;
+    assert!(
+        used_with_blob.saturating_sub(used_while_held) < (BLOB_SIZE / 2) as u64,
+        "expected blob space to remain allocated while VMO is held (before={used_with_blob}, while_held={used_while_held})"
+    );
+
+    // Dropping the last client VMO must close the evicted mapping immediately (without retaining it
+    // in `unreferenced_lru`) so Fxfs reclaims the blob's space.
+    drop(vmo);
+    wait_for_reclamation(&blobfs_root, used_with_blob, (BLOB_SIZE / 2) as u64).await;
+
+    env.stop().await;
+}

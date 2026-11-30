@@ -586,6 +586,78 @@ async fn test_unlink_open_blob() -> Result<(), Error> {
     Ok(())
 }
 
+// Verifies that calling `BlobPagerAndVerifier::evict` after unlinking an unreferenced blob
+// releases Fxfs's open blob handle so deleted blob space is reclaimed without evicting the entire
+// LRU cache.
+#[fuchsia::test(threads = 4)]
+async fn test_evict_reclaims_unlinked_blob_space() -> Result<(), Error> {
+    let env = TestPartitionEnv::new().await?;
+    let blob_pager = BlobPagerAndVerifier::new(&env.mapping_provider, &env.mapper_proxy)
+        .await
+        .context("Failed to create BlobPagerAndVerifier")?;
+
+    let query_used_bytes = || async {
+        let (status, info) = env.volume.root().query_filesystem().await?;
+        zx::Status::ok(status)?;
+        Ok::<u64, Error>(info.context("missing FilesystemInfo")?.used_bytes)
+    };
+
+    let blob_a = TestBlob::new_uncompressed(vec![0xAAu8; 512 * 1024]);
+    env.write_blob(&blob_a).await?;
+
+    let paged_vmo = blob_pager
+        .create_vmo(&blob_a.hash.into())
+        .await
+        .context("Failed to create paged VMO for Blob A")?;
+    let paged_vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+    let byte = std::thread::spawn(move || {
+        let mut buf = [0u8; 1];
+        paged_vmo_reader.read(&mut buf, 0).map(|_| buf[0])
+    })
+    .join()
+    .unwrap()
+    .context("Failed to read Blob A")?;
+    assert_eq!(byte, 0xAA);
+    drop(paged_vmo);
+
+    let used_with_blob = query_used_bytes().await?;
+
+    let unlink_res = env
+        .volume
+        .root()
+        .unlink(&blob_a.hash.to_string(), &fio::UnlinkOptions::default())
+        .await
+        .context("FIDL error on unlink")?;
+    unlink_res.map_err(zx::Status::err_from_raw).context("Failed to unlink Blob A")?;
+
+    // Evict the deleted blob from `BlobPagerAndVerifier` so Fxfs drops its `OpenedNode<FxBlob>`
+    // and tombstones the blob.
+    blob_pager.evict(&blob_a.hash.into()).await;
+
+    // A subsequent open must miss the cache and observe `NOT_FOUND`.
+    let reopen_err = blob_pager
+        .create_vmo(&blob_a.hash.into())
+        .await
+        .expect_err("re-opening evicted deleted blob unexpectedly succeeded");
+    assert_eq!(reopen_err.root_cause().downcast_ref::<zx::Status>(), Some(&zx::Status::NOT_FOUND));
+
+    // Wait for Fxfs's background graveyard tombstoner to reclaim the unlinked blob's space.
+    let mut reclaimed = false;
+    for _ in 0..200 {
+        let used_now = query_used_bytes().await?;
+        if used_with_blob.saturating_sub(used_now) >= 256 * 1024 {
+            reclaimed = true;
+            break;
+        }
+        fasync::Timer::new(std::time::Duration::from_millis(25)).await;
+    }
+    ensure!(reclaimed, "Expected space for evicted unlinked blob to be reclaimed");
+
+    drop(blob_pager);
+    env.shutdown().await?;
+    Ok(())
+}
+
 #[fuchsia::test(threads = 4)]
 async fn test_profile_record_and_replay() -> Result<(), Error> {
     let env = TestPartitionEnv::new().await?;

@@ -301,7 +301,12 @@ impl BlobMappingSession {
                             );
                         }
                         Err(error) => {
-                            error!(error:?; "Failed to open blob");
+                            if !FxfsError::NotFound.matches(&error)
+                                && error.root_cause().downcast_ref::<zx::Status>()
+                                    != Some(&zx::Status::NOT_FOUND)
+                            {
+                                error!(error:?; "Failed to open blob");
+                            }
                             responder.send(Err(map_to_status(error).into_raw())).unwrap_or_else(
                                 |error| warn!(error:?; "Failed to send mapping session response"),
                             );

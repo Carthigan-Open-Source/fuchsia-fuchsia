@@ -10,8 +10,7 @@ use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
 use fuchsia_hash::{Hash, ParseHashError};
-use futures::future::BoxFuture;
-use futures::{FutureExt as _, StreamExt as _, stream};
+use futures::{StreamExt as _, stream};
 use log::{error, info};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -349,12 +348,24 @@ impl Client {
             .collect()
     }
 
-    /// Delete the blob with the given merkle hash.
+    /// Delete the blob with the given merkle hash and evict it from the configured [`BlobReader`]
+    /// cache when `unlink` returns `Ok(())` or `Status::NOT_FOUND`.
+    ///
+    /// Note that `unlink` and `evict` are not atomic and are not serialized against concurrent
+    /// readers or writers of the same hash; callers (such as GC) are expected to coordinate
+    /// deletions with package/blob liveness. Dropping the returned future while awaiting `unlink`
+    /// may leave the blob unlinked on disk without running `evict` (a subsequent `delete_blob`
+    /// observing `NOT_FOUND` will still run `evict`).
     pub async fn delete_blob(&self, blob: &Hash) -> Result<(), BlobfsError> {
         let dir = self.dir.as_ref().ok_or(BlobfsError::DirectoryNotConfigured)?;
-        dir.unlink(&blob.to_string(), &fio::UnlinkOptions::default())
+        let result = dir
+            .unlink(&blob.to_string(), &fio::UnlinkOptions::default())
             .await?
-            .map_err(|s| BlobfsError::Unlink(Status::err_from_raw(s)))
+            .map_err(|s| BlobfsError::Unlink(Status::err_from_raw(s)));
+        if matches!(result, Ok(()) | Err(BlobfsError::Unlink(Status::NOT_FOUND))) {
+            self.reader.evict(blob).await;
+        }
+        result
     }
 
     /// Open a new blob for write.
@@ -448,20 +459,25 @@ pub enum GetBlobVmoError {
 }
 
 /// A reader for retrieving blob VMOs by their Merkle root hash.
+#[async_trait::async_trait]
 pub trait BlobReader: Send + Sync + std::fmt::Debug {
     /// Returns the read-only VMO backing the blob identified by `blob`.
-    fn get_vmo<'a>(&'a self, blob: &'a Hash) -> BoxFuture<'a, Result<zx::Vmo, GetBlobVmoError>>;
+    async fn get_vmo(&self, blob: &Hash) -> Result<zx::Vmo, GetBlobVmoError>;
+
+    /// Evicts any currently cached state for `blob` (for example after the blob has been deleted),
+    /// awaiting closure of any cached unreferenced mapping so underlying filesystem handles are
+    /// released promptly. Eviction is keyed by hash and is not serialized against concurrent
+    /// `get_vmo` calls or blob writes by `BlobReader` itself.
+    async fn evict(&self, _blob: &Hash) {}
 }
 
+#[async_trait::async_trait]
 impl BlobReader for ffxfs::BlobReaderProxy {
-    fn get_vmo<'a>(&'a self, blob: &'a Hash) -> BoxFuture<'a, Result<zx::Vmo, GetBlobVmoError>> {
-        async move {
-            self.get_vmo(blob)
-                .await
-                .map_err(GetBlobVmoError::Fidl)?
-                .map_err(|s| GetBlobVmoError::GetVmo(Status::err_from_raw(s)))
-        }
-        .boxed()
+    async fn get_vmo(&self, blob: &Hash) -> Result<zx::Vmo, GetBlobVmoError> {
+        self.get_vmo(blob)
+            .await
+            .map_err(GetBlobVmoError::Fidl)?
+            .map_err(|s| GetBlobVmoError::GetVmo(Status::err_from_raw(s)))
     }
 }
 
@@ -775,5 +791,116 @@ mod tests {
                 assert_eq!(client.list_known_blobs().await.unwrap().len(), 256);
             })
             .await;
+    }
+
+    #[fuchsia::test]
+    async fn delete_blob_evicts_reader_cache() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Unlink(Hash),
+            EvictStart(Hash),
+            EvictEnd(Hash),
+            DeleteReturned(Hash),
+        }
+
+        #[derive(Debug)]
+        struct RecordingReader {
+            events: Arc<std::sync::Mutex<Vec<Event>>>,
+            evict_tx: futures::channel::mpsc::UnboundedSender<(
+                Hash,
+                futures::channel::oneshot::Sender<()>,
+            )>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobReader for RecordingReader {
+            async fn get_vmo(&self, _blob: &Hash) -> Result<zx::Vmo, GetBlobVmoError> {
+                Err(GetBlobVmoError::GetVmo(Status::NOT_FOUND))
+            }
+
+            async fn evict(&self, blob: &Hash) {
+                self.events.lock().unwrap().push(Event::EvictStart(*blob));
+                let (done_tx, done_rx) = futures::channel::oneshot::channel();
+                self.evict_tx.unbounded_send((*blob, done_tx)).unwrap();
+                done_rx.await.unwrap();
+                self.events.lock().unwrap().push(Event::EvictEnd(*blob));
+            }
+        }
+
+        let (dir, mut dir_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fio::DirectoryMarker>();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (evict_tx, mut evict_rx) = futures::channel::mpsc::unbounded();
+        let reader = Arc::new(RecordingReader { events: Arc::clone(&events), evict_tx });
+        let client = Client::new(dir, None, reader as Arc<dyn BlobReader>, None)
+            .expect("Client::new failed");
+
+        let hash_ok = Hash::from([1u8; 32]);
+        let hash_not_found = Hash::from([2u8; 32]);
+        let hash_denied = Hash::from([3u8; 32]);
+
+        let server_events = Arc::clone(&events);
+        let server = async move {
+            for (expected_hash, response) in [
+                (hash_ok, Ok(())),
+                (hash_not_found, Err(Status::NOT_FOUND.into_raw())),
+                (hash_denied, Err(Status::ACCESS_DENIED.into_raw())),
+            ] {
+                match dir_stream.try_next().await.unwrap().unwrap() {
+                    fio::DirectoryRequest::Unlink { name, responder, .. } => {
+                        assert_eq!(name, expected_hash.to_string());
+                        server_events.lock().unwrap().push(Event::Unlink(expected_hash));
+                        responder.send(response).unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        };
+
+        let driver_events = Arc::clone(&events);
+        let evict_driver = async move {
+            while let Some((hash, done_tx)) = evict_rx.next().await {
+                assert!(
+                    !driver_events.lock().unwrap().contains(&Event::DeleteReturned(hash)),
+                    "delete_blob returned before evict completed for {hash}"
+                );
+                done_tx.send(()).unwrap();
+            }
+        };
+
+        let client_events = Arc::clone(&events);
+        let client_fut = async move {
+            assert_matches!(client.delete_blob(&hash_ok).await, Ok(()));
+            client_events.lock().unwrap().push(Event::DeleteReturned(hash_ok));
+            assert_matches!(
+                client.delete_blob(&hash_not_found).await,
+                Err(BlobfsError::Unlink(Status::NOT_FOUND))
+            );
+            client_events.lock().unwrap().push(Event::DeleteReturned(hash_not_found));
+            assert_matches!(
+                client.delete_blob(&hash_denied).await,
+                Err(BlobfsError::Unlink(Status::ACCESS_DENIED))
+            );
+            client_events.lock().unwrap().push(Event::DeleteReturned(hash_denied));
+            // Drop `client` (and its `RecordingReader`) so `evict_rx` closes.
+            drop(client);
+        };
+
+        futures::join!(server, client_fut, evict_driver);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                Event::Unlink(hash_ok),
+                Event::EvictStart(hash_ok),
+                Event::EvictEnd(hash_ok),
+                Event::DeleteReturned(hash_ok),
+                Event::Unlink(hash_not_found),
+                Event::EvictStart(hash_not_found),
+                Event::EvictEnd(hash_not_found),
+                Event::DeleteReturned(hash_not_found),
+                Event::Unlink(hash_denied),
+                Event::DeleteReturned(hash_denied),
+            ]
+        );
     }
 }

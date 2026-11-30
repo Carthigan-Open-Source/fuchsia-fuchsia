@@ -9,7 +9,7 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_component::client::connect_to_protocol;
-use futures::{FutureExt as _, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use log::error;
 use std::sync::Arc;
 
@@ -24,21 +24,20 @@ impl std::fmt::Debug for DriverBlobReader {
     }
 }
 
+#[async_trait::async_trait]
 impl blobfs::BlobReader for DriverBlobReader {
-    fn get_vmo<'a>(
-        &'a self,
-        blob: &'a fuchsia_hash::Hash,
-    ) -> futures::future::BoxFuture<'a, Result<zx::Vmo, blobfs::GetBlobVmoError>> {
-        async move {
-            self.0.create_vmo(blob).await.map_err(|e| {
-                if let Some(&status) = e.root_cause().downcast_ref::<zx::Status>() {
-                    blobfs::GetBlobVmoError::GetVmo(status)
-                } else {
-                    blobfs::GetBlobVmoError::GetVmo(zx::Status::INTERNAL)
-                }
-            })
-        }
-        .boxed()
+    async fn get_vmo(&self, blob: &fuchsia_hash::Hash) -> Result<zx::Vmo, blobfs::GetBlobVmoError> {
+        self.0.create_vmo(blob).await.map_err(|e| {
+            if let Some(&status) = e.root_cause().downcast_ref::<zx::Status>() {
+                blobfs::GetBlobVmoError::GetVmo(status)
+            } else {
+                blobfs::GetBlobVmoError::GetVmo(zx::Status::INTERNAL)
+            }
+        })
+    }
+
+    async fn evict(&self, blob: &fuchsia_hash::Hash) {
+        self.0.evict(blob).await;
     }
 }
 

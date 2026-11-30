@@ -58,6 +58,7 @@ rustc_library("blobfs") {
   ]
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   visibility = [
     ":*",
     "//src/storage/benchmarks/fuchsia/pkgdir-component:*",
@@ -87,6 +88,7 @@ rustc_test("blobfs_test") {
     "src/mock.rs",
   ]
   edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   deps = [
            "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
            "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",

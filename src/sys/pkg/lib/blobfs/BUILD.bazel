@@ -18,6 +18,7 @@ rustc_library(
     ],
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     visibility = [
         "//src/storage/benchmarks/fuchsia/pkgdir-component:__pkg__",
         "//src/sys/pkg:__subpackages__",

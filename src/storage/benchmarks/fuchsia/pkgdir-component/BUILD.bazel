@@ -21,6 +21,7 @@ rustc_binary(
     srcs = ["src/main.rs"],
     binary_name = "pkgdir",
     edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
