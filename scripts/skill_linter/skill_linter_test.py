@@ -1073,14 +1073,14 @@ class TestSkillLinter(unittest.TestCase):
             self.assertIn("view_file ceiling", err_findings[0]["message"])
 
             legacy_dir = os.path.join(
-                repo_dir, "zircon", "skills", "kernel-review"
+                repo_dir, "zircon", "skills", "cpp-to-rust-rubric"
             )
             os.makedirs(legacy_dir)
             legacy_md = os.path.join(legacy_dir, "SKILL.md")
             with open(legacy_md, "w", encoding="utf-8") as f:
                 f.write(
                     "---\n"
-                    "name: kernel-review\n"
+                    "name: cpp-to-rust-rubric\n"
                     "description: Legacy. Use when testing. Don't use for"
                     " prod.\n"
                     "---\n\n" + "\n".join("line" for _ in range(820)) + "\n"

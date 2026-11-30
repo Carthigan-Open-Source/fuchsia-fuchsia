@@ -88,7 +88,6 @@ _LEGACY_OVERSIZED_SKILLS = frozenset(
         "src/devices/skills/autoda-fix/SKILL.md",
         "src/devices/skills/driver-lab/SKILL.md",
         "zircon/skills/cpp-to-rust-rubric/SKILL.md",
-        "zircon/skills/kernel-review/SKILL.md",
     }
 )
 
