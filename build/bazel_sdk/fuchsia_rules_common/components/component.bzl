@@ -31,7 +31,7 @@ load(
     "FuchsiaComponentManifestInfo",
 )
 
-def _make_fuchsia_component_providers(*, component_name, manifest, resources, is_driver, is_test, moniker, run_tag, test_realm):
+def _make_fuchsia_component_providers(*, component_name, manifest, resources, is_driver, is_test, check_references, moniker, run_tag, test_realm):
     return [
         FuchsiaComponentInfo(
             name = component_name,
@@ -39,6 +39,7 @@ def _make_fuchsia_component_providers(*, component_name, manifest, resources, is
             resources = resources,
             is_driver = is_driver,
             is_test = is_test,
+            check_references = check_references,
             moniker = moniker,
             run_tag = run_tag,
             test_realm = test_realm,
@@ -89,6 +90,7 @@ def _component_common_impl(ctx):
         resources = resources,
         is_driver = ctx.attr.is_driver,
         is_test = ctx.attr.is_test,
+        check_references = ctx.attr.check_references,
         moniker = ctx.attr.moniker.format(COMPONENT_NAME = component_name),
         run_tag = ctx.label.name,
         test_realm = ctx.attr.test_realm or None,
@@ -158,6 +160,18 @@ number of dependencies which will be included in the final package.
             """,
             # Cannot be mandatory because it is a string.
             mandatory = False,
+        ),
+        "check_references": attr.bool(
+            doc = """Whether to validate component manifest references against package contents.
+
+            If `True`, `cmc validate-references` verifies that files referenced
+            by the component manifest (such as `program.binary`) are provided by
+            the package.
+
+            Only used for platform components. The SDK always validates
+            references.
+            """,
+            default = True,
         ),
     },
 )

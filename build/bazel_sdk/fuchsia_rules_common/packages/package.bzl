@@ -247,7 +247,11 @@ def build_fuchsia_package_common_impl(
         subpackages_inputs = [subpackages_json] + subpackage_files
 
     # Validate binary paths in cmls.
-    component_manifest_files = [c.component_info.manifest for c in packaged_components]
+    component_manifest_files = [
+        c.component_info.manifest
+        for c in packaged_components
+        if getattr(c.component_info, "check_references", True)
+    ]
     depfile = ctx.actions.declare_file(pkg_dir + "components_validation.depfile")
     ctx.actions.run(
         executable = ctx.executable._validate_component_manifests,

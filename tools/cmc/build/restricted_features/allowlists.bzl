@@ -89,11 +89,13 @@ RESTRICTED_FEATURE_ALLOWLISTS = SECURITY_OWNED_RESTRICTED_FEATURE_ALLOWLISTS | {
         "//src/ui/tests/integration_input_tests/web-touch-input:*",
     ],
     # LINT.ThenChange(//tools/cmc/build/restricted_features/BUILD.gn:allow_non_hermetic_packages)
-
-    # GN-known restricted features that do not have a Bazel user yet.
-    # When a Bazel component needs one of these, mirror its allowlist from
-    # //tools/cmc/build/restricted_features/BUILD.gn here. Mirror allowlists
-    # from //tools/cmc/build/restricted_features/security_owned/BUILD.gn in
-    # //tools/cmc/build/restricted_features/security_owned/allowlists.bzl.
-    "allow_long_names": None,
+    # LINT.IfChange(allow_long_names)
+    "allow_long_names": [
+        # driver collections
+        "//sdk/lib/driver_test_realm/*",
+        "//src/devices/bin/driver_manager/*",
+        "//src/devices/bin/driver_manager_rust/*",
+        "//tools/cmc:*",
+    ],
+    # LINT.ThenChange(//tools/cmc/build/restricted_features/BUILD.gn:allow_long_names)
 }

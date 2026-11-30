@@ -665,6 +665,7 @@ filegroup(
         ":example_cc_test",
         ":example_cc_test_unittest_package",
         ":example_check_includes_disabled_package",
+        ":example_check_references_disabled_package",
         ":example_cml_shard_invalid_name_failure_test",
         ":example_cml_shard_mismatched_shard_failure_test",
         ":example_compiled_manifest_consumer",
@@ -703,7 +704,6 @@ filegroup(
         ":example_unittest_package_default_name",
         ":example_unittest_package_with_packaged_binary_resource",
         ":example_unknown_restricted_feature_failure_test",
-        ":example_unsupported_restricted_feature_failure_test",
         ":example_zxtest_unittest_package",
         ":gn_visibility_pattern_matches_test",
         ":verify_example_bootfs_files_package_full",
@@ -1249,6 +1249,22 @@ fx_package(
     components = [":example_check_includes_disabled_component"],
 )
 
+# Tests that `check_references = False` skips `cmc validate-references` when a
+# component manifest references a binary not provided by the package.
+fx_component(
+    name = "example_check_references_disabled_component",
+    testonly = True,
+    check_references = False,
+    compiled_manifest = ":example_test_manifest",
+)
+
+fx_package(
+    name = "example_check_references_disabled_package",
+    package_name = "fx-check-references-disabled-package-example",
+    testonly = True,
+    components = [":example_check_references_disabled_component"],
+)
+
 # Tests that `resource()` accepts a `filegroup()` target (such as `@gn_targets`
 # entries) in `src` even though `filegroup()` provides `InstrumentedFilesInfo`.
 filegroup(
@@ -1405,20 +1421,6 @@ analysis_failure_test(
     name = "example_restricted_feature_not_allowed_failure_test",
     expected_message = "is not allowed to use the restricted CML feature \"dynamic_dictionaries\"",
     target_under_test = ":example_restricted_feature_not_allowed_manifest",
-)
-
-# "allow_long_names" is known in GN but not yet supported in Bazel.
-fx_component_manifest(
-    name = "example_unsupported_restricted_feature_manifest",
-    manifest = "meta/example_helper.cml",
-    restricted_features = ["allow_long_names"],
-    tags = ["manual"],
-)
-
-analysis_failure_test(
-    name = "example_unsupported_restricted_feature_failure_test",
-    expected_message = "not yet supported in Bazel; mirror its allowlist from BUILD.gn",
-    target_under_test = ":example_unsupported_restricted_feature_manifest",
 )
 
 gn_visibility_test(

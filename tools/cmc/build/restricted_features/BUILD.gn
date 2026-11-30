@@ -30,6 +30,7 @@ group("dynamic_dictionaries") {
 
 # LINT.ThenChange(//tools/cmc/build/restricted_features/allowlists.bzl:dynamic_dictionaries)
 
+# LINT.IfChange(allow_long_names)
 # The allowlist of components that can use the "allow_long_names" feature in
 # CML.
 group("allow_long_names") {
@@ -41,6 +42,8 @@ group("allow_long_names") {
     "//tools/cmc:*",
   ]
 }
+
+# LINT.ThenChange(//tools/cmc/build/restricted_features/allowlists.bzl:allow_long_names)
 
 # LINT.IfChange(allow_non_hermetic_packages)
 # The allowlist of test components that can resolve non-hermetic packages.

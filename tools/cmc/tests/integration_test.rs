@@ -631,10 +631,12 @@ fn example_cml_integration_test() {
     if let Some(di) = &mut cm_decl.debug_info {
         if let Some(ms) = &mut di.manifest_sources {
             if let Some(entry) = ms.get_mut(0) {
-                *entry = entry.replace(
-                    "obj/tools/cmc/example_component_manifest_merge_merge.cml",
-                    "tools/cmc/meta/example.cml",
-                );
+                if *entry == "obj/tools/cmc/example_component_manifest_merge_merge.cml"
+                    || (entry.starts_with("bazel-out/")
+                        && entry.ends_with("/bin/tools/cmc/example_component_manifest_merge.cml"))
+                {
+                    *entry = "tools/cmc/meta/example.cml".to_string();
+                }
             }
         }
     }

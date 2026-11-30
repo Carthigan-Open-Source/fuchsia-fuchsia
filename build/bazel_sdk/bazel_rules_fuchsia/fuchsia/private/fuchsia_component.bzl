@@ -54,7 +54,7 @@ def fuchsia_component(
     """
 
     # Prevent callers from passing through these attributes, which are set appropriately below.
-    for attr in ["is_driver", "is_test", "test_realm"]:
+    for attr in ["is_driver", "is_test", "test_realm", "check_references"]:
         if attr in kwargs:
             fail("Attribute `%s` is not supported. Use the appropriate macro instead." % attr)
 
@@ -70,6 +70,8 @@ def fuchsia_component(
         is_test = False,
         # The SDK does not use test realms.
         test_realm = "",
+        # The SDK always validates component manifest references.
+        check_references = True,
         **kwargs
     )
 
@@ -95,7 +97,7 @@ def fuchsia_test_component(
     """
 
     # Prevent passing through these attributes, which are set appropriately below.
-    for attr in ["moniker", "is_driver", "is_test", "test_realm"]:
+    for attr in ["moniker", "is_driver", "is_test", "test_realm", "check_references"]:
         if attr in kwargs:
             fail("Attribute `%s` is not supported." % attr)
 
@@ -112,6 +114,8 @@ def fuchsia_test_component(
         testonly = True,
         # The SDK does not use test realms.
         test_realm = "",
+        # The SDK always validates component manifest references.
+        check_references = True,
         **kwargs
     )
 
@@ -144,7 +148,7 @@ def fuchsia_driver_component(
     """
 
     # Prevent passing through these attributes, which are set appropriately below.
-    for attr in ["moniker", "is_driver", "is_test", "test_realm"]:
+    for attr in ["moniker", "is_driver", "is_test", "test_realm", "check_references"]:
         if attr in kwargs:
             fail("Attribute `%s` is not supported." % attr)
 
@@ -163,5 +167,7 @@ def fuchsia_driver_component(
         is_test = False,
         # The SDK does not use test realms.
         test_realm = "",
+        # The SDK always validates component manifest references.
+        check_references = True,
         **kwargs
     )
