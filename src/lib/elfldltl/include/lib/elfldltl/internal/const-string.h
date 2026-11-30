@@ -23,32 +23,33 @@ using namespace std::literals;
 template <typename T>
 consteval std::string ToString(T n, unsigned int base = 10, bool alt = false) {
   std::string str;
-  auto it = str.begin();
+  using RawU = std::make_unsigned_t<T>;
+  using U = std::make_unsigned_t<decltype(+n)>;
+  RawU raw_u = static_cast<RawU>(n);
   if constexpr (std::is_signed_v<T>) {
     if (n < 0) {
       str = '-';
-      it = ++str.begin();
-      n = -n;
+      raw_u = static_cast<RawU>(U{0} - raw_u);
     }
   }
+  U un = raw_u;
   if (alt) {
     switch (base) {
       case 8:
         str += '0';
-        it = str.end();
         break;
       case 16:
         str += "0x";
-        it = str.end();
         break;
       default:
         break;
     }
   }
+  auto it = str.end();
   do {
-    it = str.insert(it, "0123456789abcdef"[n % base]);
-    n /= base;
-  } while (n > 0);
+    it = str.insert(it, "0123456789abcdef"[un % base]);
+    un /= base;
+  } while (un > 0);
   return str;
 }
 
