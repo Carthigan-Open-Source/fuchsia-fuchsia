@@ -261,6 +261,9 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
+    use chrono::NaiveDate;
+
+    use crate::header::Iso8601Time;
 
     #[fuchsia::test]
     fn add_duplicate_header_is_ok() {
@@ -519,5 +522,80 @@ mod tests {
         ];
         let headers = HeaderSet::decode(&buf[..]);
         assert_matches!(headers, Err(PacketError::BufferTooSmall));
+    }
+
+    #[fuchsia::test]
+    fn decode_and_roundtrip_header_set_with_local_time_iso8601() {
+        // Local TimeIso8601 (35 bytes) followed immediately by other headers.
+        // Order follows `HeaderIdentifier` discriminant order (`0x44`, `0x97`, `0xd6`).
+        let buf = [
+            0x44, 0x00, 0x23, // HI = TimeIso8601, total length = 35 bytes
+            0x00, 0x32, 0x00, 0x30, 0x00, 0x32, 0x00, 0x33, 0x00, 0x30, 0x00, 0x32, 0x00, 0x32,
+            0x00, 0x34, 0x00, 0x54, 0x00, 0x31, 0x00, 0x32, 0x00, 0x34, 0x00, 0x31, 0x00, 0x33,
+            0x00, 0x30, 0x00, 0x00, // "20230224T124130\0" (local)
+            0x97, 0x01, // SRM = Enable
+            0xd6, 0x00, 0x00, 0x00, 0x05, // Permissions = 5
+        ];
+        let naive = NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
+        let expected = HeaderSet::from_headers(vec![
+            Header::TimeIso8601(Iso8601Time::Local(naive)),
+            Header::SingleResponseMode(SingleResponseMode::Enable),
+            Header::Permissions(5),
+        ])
+        .unwrap();
+
+        let decoded = HeaderSet::decode(&buf).expect("can decode header set with local time");
+        assert_eq!(decoded, expected);
+
+        assert_eq!(decoded.encoded_len(), buf.len());
+        let mut reencoded = vec![0; decoded.encoded_len()];
+        decoded.encode(&mut reencoded).expect("can encode header set");
+        assert_eq!(reencoded, buf);
+        let roundtripped = HeaderSet::decode(&reencoded).expect("can decode re-encoded set");
+        assert_eq!(roundtripped, expected);
+    }
+
+    #[fuchsia::test]
+    fn decode_and_roundtrip_header_set_with_utc_time_iso8601() {
+        // UTC TimeIso8601 (37 bytes) followed immediately by other headers.
+        // Order follows `HeaderIdentifier` discriminant order (`0x44`, `0x97`, `0xd6`).
+        let buf = [
+            0x44, 0x00, 0x25, // HI = TimeIso8601, total length = 37 bytes
+            0x00, 0x32, 0x00, 0x30, 0x00, 0x32, 0x00, 0x33, 0x00, 0x30, 0x00, 0x32, 0x00, 0x32,
+            0x00, 0x34, 0x00, 0x54, 0x00, 0x31, 0x00, 0x32, 0x00, 0x34, 0x00, 0x31, 0x00, 0x33,
+            0x00, 0x30, 0x00, 0x5a, 0x00, 0x00, // "20230224T124130Z\0" (UTC)
+            0x97, 0x01, // SRM = Enable
+            0xd6, 0x00, 0x00, 0x00, 0x05, // Permissions = 5
+        ];
+        let naive = NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
+        let expected = HeaderSet::from_headers(vec![
+            Header::TimeIso8601(Iso8601Time::Utc(naive.and_utc())),
+            Header::SingleResponseMode(SingleResponseMode::Enable),
+            Header::Permissions(5),
+        ])
+        .unwrap();
+
+        let decoded = HeaderSet::decode(&buf).expect("can decode header set with utc time");
+        assert_eq!(decoded, expected);
+
+        assert_eq!(decoded.encoded_len(), buf.len());
+        let mut reencoded = vec![0; decoded.encoded_len()];
+        decoded.encode(&mut reencoded).expect("can encode header set");
+        assert_eq!(reencoded, buf);
+        let roundtripped = HeaderSet::decode(&reencoded).expect("can decode re-encoded set");
+        assert_eq!(roundtripped, expected);
+    }
+
+    #[fuchsia::test]
+    fn add_utc_time_iso8601_when_local_exists_is_error() {
+        let naive = NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
+        let local = Header::TimeIso8601(Iso8601Time::Local(naive));
+        let utc = Header::TimeIso8601(Iso8601Time::Utc(naive.and_utc()));
+
+        let mut headers = HeaderSet::from_header(local.clone());
+        // Adding the exact same Local header is a no-op.
+        headers.add(local).expect("duplicate local time header is no-op");
+        // Adding a UTC header with the same digits is a distinct value and must fail.
+        assert_matches!(headers.add(utc), Err(Error::AlreadyExists(HeaderIdentifier::TimeIso8601)));
     }
 }

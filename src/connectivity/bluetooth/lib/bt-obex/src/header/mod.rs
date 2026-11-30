@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use fuchsia_bluetooth::types::Uuid;
 use log::trace;
-use packet_encoding::{decodable_enum, Decodable, Encodable};
+use packet_encoding::{Decodable, Encodable, decodable_enum};
 
 pub use self::header_set::HeaderSet;
 use self::obex_string::ObexString;
@@ -134,6 +134,133 @@ impl From<&str> for MimeType {
     }
 }
 
+/// ISO 8601 timestamp sent in `Header::TimeIso8601`.
+///
+/// Represents either local time (`YYYYMMDDTHHMMSS`) or UTC (`YYYYMMDDTHHMMSSZ`), as defined in
+/// OBEX 1.5 Section 2.2.5. The wire encoding intentionally retains a null-terminated UTF-16BE
+/// string (`ObexString`: 32 bytes for `Local` / 35-byte header and 34 bytes for `Utc` / 37-byte
+/// header), diverging from the single-byte ASCII/ISO-8859-1 byte sequence (15 or 16 bytes)
+/// specified in OBEX 1.5 Section 2.2.5.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Iso8601Time {
+    /// Local time without a timezone indicator (`YYYYMMDDTHHMMSS`).
+    Local(NaiveDateTime),
+    /// UTC time with a trailing `Z` indicator (`YYYYMMDDTHHMMSSZ`).
+    Utc(DateTime<Utc>),
+}
+
+impl Iso8601Time {
+    /// Format string for the date-time portion (`YYYYMMDDTHHMMSS`).
+    const FORMAT: &'static str = "%Y%m%dT%H%M%S";
+
+    /// Expected ASCII length of `YYYYMMDDTHHMMSS` without trailing `Z` or null terminator.
+    const DATE_TIME_LEN_CHARS: usize = 15;
+
+    /// Byte index of the `T` delimiter in `YYYYMMDDTHHMMSS`.
+    const TIME_DELIMITER_INDEX: usize = 8;
+
+    /// Encoded payload length in bytes for `YYYYMMDDTHHMMSS\0` in UTF-16BE.
+    const LOCAL_LENGTH_BYTES: usize = 32;
+
+    /// Encoded payload length in bytes for `YYYYMMDDTHHMMSSZ\0` in UTF-16BE.
+    const UTC_LENGTH_BYTES: usize = 34;
+
+    /// Inclusive minimum year representable in the fixed 4-digit `YYYY` field.
+    const MIN_YEAR: i32 = 0;
+
+    /// Inclusive maximum year representable in the fixed 4-digit `YYYY` field.
+    const MAX_YEAR: i32 = 9999;
+
+    /// Returns the encoded payload length in bytes, including the null terminator.
+    fn len(&self) -> usize {
+        match self {
+            Self::Local(_) => Self::LOCAL_LENGTH_BYTES,
+            Self::Utc(_) => Self::UTC_LENGTH_BYTES,
+        }
+    }
+
+    /// Encodes this timestamp as a null-terminated UTF-16BE byte sequence.
+    ///
+    /// Truncates any subsecond component to match the 1-second resolution of the OBEX format.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PacketError::Data` if the year is outside `0..=9999`.
+    fn to_be_bytes(&self) -> Result<Vec<u8>, PacketError> {
+        let (naive, is_utc) = match self {
+            Self::Local(dt) => (*dt, false),
+            Self::Utc(dt) => (dt.naive_utc(), true),
+        };
+        let year = naive.year();
+        if !(Self::MIN_YEAR..=Self::MAX_YEAR).contains(&year) {
+            return Err(PacketError::data(format!(
+                "ISO 8601 year {year} out of supported range {}..={}",
+                Self::MIN_YEAR,
+                Self::MAX_YEAR,
+            )));
+        }
+        let mut formatted = naive.format(Self::FORMAT).to_string();
+        if is_utc {
+            formatted.push('Z');
+        }
+        Ok(ObexString::from(formatted).to_be_bytes())
+    }
+
+    fn is_canonical_date_time(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        bytes.len() == Self::DATE_TIME_LEN_CHARS
+            && bytes.iter().enumerate().all(|(i, b)| {
+                if i == Self::TIME_DELIMITER_INDEX { *b == b'T' } else { b.is_ascii_digit() }
+            })
+    }
+}
+
+impl TryFrom<&[u8]> for Iso8601Time {
+    type Error = PacketError;
+
+    fn try_from(src: &[u8]) -> Result<Self, Self::Error> {
+        if src.len() != Self::LOCAL_LENGTH_BYTES && src.len() != Self::UTC_LENGTH_BYTES {
+            return Err(PacketError::DataLength);
+        }
+
+        let time_str = ObexString::try_from(src)?.0;
+        let (date_part, is_utc) = match time_str.strip_suffix('Z') {
+            Some(prefix) => (prefix, true),
+            None => (time_str.as_str(), false),
+        };
+        let parsed = NaiveDateTime::parse_from_str(date_part, Self::FORMAT)
+            .map_err(PacketError::external)?;
+
+        if !Self::is_canonical_date_time(date_part) {
+            return Err(PacketError::data("non-canonical ISO 8601 time format"));
+        }
+        debug_assert_eq!(
+            src.len(),
+            if is_utc { Self::UTC_LENGTH_BYTES } else { Self::LOCAL_LENGTH_BYTES },
+        );
+
+        if is_utc { Ok(Self::Utc(parsed.and_utc())) } else { Ok(Self::Local(parsed)) }
+    }
+}
+
+impl From<NaiveDateTime> for Iso8601Time {
+    fn from(src: NaiveDateTime) -> Self {
+        Self::Local(src)
+    }
+}
+
+impl From<DateTime<Utc>> for Iso8601Time {
+    fn from(src: DateTime<Utc>) -> Self {
+        Self::Utc(src)
+    }
+}
+
+impl From<Iso8601Time> for Header {
+    fn from(src: Iso8601Time) -> Self {
+        Header::TimeIso8601(src)
+    }
+}
+
 /// Represents a user-defined Header type.
 // TODO(https://fxbug.dev/42072539): This representation may change depending on what kind of user
 // headers we expect.
@@ -239,11 +366,7 @@ decodable_enum! {
 
 impl From<bool> for SingleResponseMode {
     fn from(src: bool) -> SingleResponseMode {
-        if src {
-            SingleResponseMode::Enable
-        } else {
-            SingleResponseMode::Disable
-        }
+        if src { SingleResponseMode::Enable } else { SingleResponseMode::Disable }
     }
 }
 
@@ -443,9 +566,9 @@ pub enum Header {
     Type(MimeType),
     /// Number of bytes.
     Length(u32),
-    /// Time represented as a well-formed NaiveDateTime (no timezone). This is typically UTC.
+    /// Date/time stamp represented as an ISO 8601 timestamp in local time or UTC.
     /// See OBEX 1.5 Section 2.2.5.
-    TimeIso8601(NaiveDateTime),
+    TimeIso8601(Iso8601Time),
     /// Time represented as the number of seconds elapsed since midnight UTC on January 1, 1970.
     /// This is saved as a well-formed NaiveDateTime (no timezone).
     Time4Byte(NaiveDateTime),
@@ -482,19 +605,6 @@ impl Header {
     /// A Unicode or Byte Sequence Header must be at least 3 bytes - 1 byte for the HI and 2 bytes
     /// for the encoded data length.
     const MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES: usize = 3;
-
-    /// The ISO 8601 time format used in the Time Header packet.
-    /// The format is YYYYMMDDTHHMMSS where "T" delimits the date from the time. It is assumed that
-    /// the time is the local time, but per OBEX 2.2.5, a suffix of "Z" can be included to indicate
-    /// UTC time.
-    const ISO_8601_TIME_FORMAT: &'static str = "%Y%m%dT%H%M%S";
-
-    /// The ISO 8601 time format used in the Time Header Packet.
-    /// The format is YYYYMMDDTHHMMSSZ, where the "Z" denotes UTC time. The format is sent as a UTF-
-    /// 16 null terminated string. There are 32 bytes for the time and 2 bytes for the terminator.
-    // TODO(https://fxbug.dev/42084674): This encoding assumes the timezone is always UTC. Update this
-    // when `Header` supports timezones.
-    const ISO_8601_LENGTH_BYTES: usize = 34;
 
     pub fn identifier(&self) -> HeaderIdentifier {
         match &self {
@@ -553,7 +663,7 @@ impl Header {
                 acc + TagLengthValue::MIN_TRIPLET_LENGTH_BYTES + param.1.len()
             }),
             Type(mime_type) => mime_type.len(),
-            TimeIso8601(_) => Self::ISO_8601_LENGTH_BYTES,
+            TimeIso8601(time) => time.len(),
             WanUuid(_) => Uuid::BLUETOOTH_UUID_LENGTH_BYTES,
             User(UserDefinedHeader { value, .. }) => value.len(),
         }
@@ -647,11 +757,7 @@ impl Encodable for Header {
                 buf[start_index] = v.into();
             }
             TimeIso8601(time) => {
-                let mut formatted = time.format(Self::ISO_8601_TIME_FORMAT).to_string();
-                // Always assume it's UTC.
-                // TODO(https://fxbug.dev/42084674): Conditionally do this when we store timezones.
-                formatted.push('Z');
-                let s = ObexString::from(formatted).to_be_bytes();
+                let s = time.to_be_bytes()?;
                 buf[start_index..start_index + s.len()].copy_from_slice(&s);
             }
             Time4Byte(time) => {
@@ -721,18 +827,7 @@ impl Decodable for Header {
             HeaderIdentifier::Length => {
                 Ok(Header::Length(u32::from_be_bytes(data[..].try_into().unwrap())))
             }
-            HeaderIdentifier::TimeIso8601 => {
-                let mut time_str = ObexString::try_from(data).map(|s| s.to_string())?;
-                // TODO(https://fxbug.dev/42084674): In some cases, the peer can send a local time instead of
-                // UTC. The timezone is not specified. Figure out how to represent this using
-                // DateTime/NaiveDateTime.
-                if time_str.ends_with("Z") {
-                    let _ = time_str.pop();
-                }
-                let parsed = NaiveDateTime::parse_from_str(&time_str, Self::ISO_8601_TIME_FORMAT)
-                    .map_err(PacketError::external)?;
-                Ok(Header::TimeIso8601(parsed))
-            }
+            HeaderIdentifier::TimeIso8601 => Ok(Header::TimeIso8601(Iso8601Time::try_from(data)?)),
             HeaderIdentifier::Time4Byte => {
                 let elapsed_time_seconds = u32::from_be_bytes(data[..].try_into().unwrap());
                 let parsed =
@@ -1020,8 +1115,25 @@ mod tests {
         assert_eq!(result, Header::User(UserDefinedHeader { identifier: 0xb3, value: vec![0x05] }));
     }
 
+    fn encode_time_iso8601_header_bytes(payload_str: &str, null_terminated: bool) -> Vec<u8> {
+        let mut payload: Vec<u8> =
+            payload_str.encode_utf16().flat_map(|c| c.to_be_bytes()).collect();
+        if null_terminated {
+            payload.extend_from_slice(&[0x00, 0x00]);
+        }
+        let total_len: u16 =
+            (Header::MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES + payload.len()).try_into().unwrap();
+        let mut header = vec![0x44];
+        header.extend_from_slice(&total_len.to_be_bytes());
+        header.extend_from_slice(&payload);
+        header
+    }
+
     #[fuchsia::test]
     fn decode_time_header_success() {
+        let expected_naive =
+            NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
+
         let utc_time_buf = [
             0x44, // HI = Time ISO 8601
             0x00, 0x25, // Total length = 37 bytes
@@ -1030,17 +1142,19 @@ mod tests {
             0x00, 0x30, 0x00, 0x5a, 0x00, 0x00, // Time = "20230224T124130Z" (UTC), 34 bytes
         ];
         let result = Header::decode(&utc_time_buf).expect("can decode a utc time header");
-        assert_matches!(result, Header::TimeIso8601(t) if t == NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap());
+        assert_eq!(result, Header::TimeIso8601(Iso8601Time::Utc(expected_naive.and_utc())));
+        assert_eq!(result.encoded_len(), utc_time_buf.len());
 
         let local_time_buf = [
             0x44, // HI = Time ISO 8601
             0x00, 0x23, // Total length = 35 bytes
             0x00, 0x32, 0x00, 0x30, 0x00, 0x32, 0x00, 0x33, 0x00, 0x30, 0x00, 0x32, 0x00, 0x32,
             0x00, 0x34, 0x00, 0x54, 0x00, 0x31, 0x00, 0x32, 0x00, 0x34, 0x00, 0x31, 0x00, 0x33,
-            0x00, 0x30, 0x00, 0x00, // Time = "20230224T124130" (UTC), 32 bytes
+            0x00, 0x30, 0x00, 0x00, // Time = "20230224T124130" (local), 32 bytes
         ];
         let result = Header::decode(&local_time_buf).expect("can decode a local time header");
-        assert_matches!(result, Header::TimeIso8601(t) if t == NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap());
+        assert_eq!(result, Header::TimeIso8601(Iso8601Time::Local(expected_naive)));
+        assert_eq!(result.encoded_len(), local_time_buf.len());
 
         // The timestamp corresponds to September 9, 2001 at 01:46:40.
         let timestamp_buf = [
@@ -1062,6 +1176,93 @@ mod tests {
             0x00, // Time = "20230224124130Z" (UTC, missing the "T" delineator)
         ];
         assert_matches!(Header::decode(&invalid_utc_time_buf), Err(PacketError::Other(_)));
+
+        // Empty payload (total header length = 3).
+        let empty_buf = [0x44, 0x00, 0x03];
+        assert_matches!(Header::decode(&empty_buf), Err(PacketError::DataLength));
+
+        // Missing null terminator: 30-byte local fails the upfront payload length check;
+        // 32-byte UTC passes the length check and fails null-terminator validation.
+        let no_null_local = encode_time_iso8601_header_bytes("20230224T124130", false);
+        assert_matches!(Header::decode(&no_null_local), Err(PacketError::DataLength));
+        let no_null_utc = encode_time_iso8601_header_bytes("20230224T124130Z", false);
+        assert_matches!(Header::decode(&no_null_utc), Err(PacketError::Data(_)));
+
+        // Odd payload lengths (33-byte local, 35-byte UTC) are rejected before UTF-16 decoding.
+        let mut odd_local = encode_time_iso8601_header_bytes("20230224T124130", true);
+        odd_local[2] += 1; // Update 2-byte big-endian total length from 35 to 36.
+        odd_local.push(0x99);
+        assert_matches!(Header::decode(&odd_local), Err(PacketError::DataLength));
+
+        let mut odd_utc = encode_time_iso8601_header_bytes("20230224T124130Z", true);
+        odd_utc[2] += 1; // Update 2-byte big-endian total length from 37 to 38.
+        odd_utc.push(0x00);
+        assert_matches!(Header::decode(&odd_utc), Err(PacketError::DataLength));
+
+        // Wrong-length payloads rejected up front before UTF-16 decoding.
+        let wrong_length_strings = [
+            "",                     // 2 bytes: just the null terminator
+            "20230224124130",       // 30 bytes: missing 'T' (local)
+            "2020224T124130",       // 30 bytes: 3-digit year
+            "20230224T124130ZZ",    // 36 bytes: double 'ZZ'
+            "+20230224T124130Z",    // 36 bytes: leading '+' (UTC)
+            "-20230224T124130Z",    // 36 bytes: leading '-' (UTC)
+            " 20230224T124130Z",    // 36 bytes: leading whitespace (UTC)
+            "20230224T124130+0500", // 42 bytes: positive UTC offset
+            "20230224T124130-0800", // 42 bytes: negative UTC offset
+        ];
+        for s in wrong_length_strings {
+            let buf = encode_time_iso8601_header_bytes(s, true);
+            assert_matches!(
+                Header::decode(&buf),
+                Err(PacketError::DataLength),
+                "expected DataLength decoding ISO 8601 time {s:?}"
+            );
+        }
+
+        // Valid-length (32- or 34-byte) payloads accepted by chrono's `parse_from_str` but
+        // rejected by strict canonical format validation.
+        let non_canonical_strings = [
+            "2023 2 4T124130",   // 32 bytes: space-padded month/day (local)
+            "-1 02 24T124130",   // 32 bytes: negative year with spaces (local)
+            "+1 02 24T124130",   // 32 bytes: positive-signed year with spaces (local)
+            "2023\t2\t4T124130", // 32 bytes: tab-separated month/day (local)
+            "20230224T12413Z",   // 32 bytes: single-digit second (14-char UTC date_part)
+            " 20230224T124130",  // 34 bytes: leading whitespace (local, no 'Z')
+            "2023\t0224T124130", // 34 bytes: embedded tab (local, no 'Z')
+            "2023 2 4T124130Z",  // 34 bytes: space-padded month/day (UTC)
+        ];
+        for s in non_canonical_strings {
+            let buf = encode_time_iso8601_header_bytes(s, true);
+            assert_matches!(
+                Header::decode(&buf),
+                Err(PacketError::Data(_)),
+                "expected Data error for non-canonical ISO 8601 time {s:?}"
+            );
+        }
+
+        // Valid-length (32- or 34-byte) payloads rejected by chrono parsing.
+        let unparseable_strings = [
+            "20230224T124130z",  // 34 bytes: lowercase 'z'
+            "20230224t124130Z",  // 34 bytes: lowercase 't' (UTC)
+            "20230224t124130",   // 32 bytes: lowercase 't' (local)
+            "20230230T124130Z",  // 34 bytes: invalid calendar date (Feb 30, UTC)
+            "20230230T124130",   // 32 bytes: invalid calendar date (Feb 30, local)
+            "-0010224T124130",   // 32 bytes: 15-char negative year
+            "+0230224T124130",   // 32 bytes: 15-char positive-signed year
+            " 0230224T124130",   // 32 bytes: 15-char leading whitespace
+            "20230224T124130 ",  // 34 bytes: trailing whitespace
+            "100000224T124130",  // 34 bytes: 5-digit year
+            "20230224T124130\0", // 34 bytes: extra embedded null terminator
+        ];
+        for s in unparseable_strings {
+            let buf = encode_time_iso8601_header_bytes(s, true);
+            assert_matches!(
+                Header::decode(&buf),
+                Err(PacketError::Other(_)),
+                "expected chrono parse error for ISO 8601 time {s:?}"
+            );
+        }
 
         // The timestamp Header should never produce an Error since the timestamp is bounded by
         // u32::MAX, whereas the only potential failure case in NaiveDateTime is i64::MAX.
@@ -1195,16 +1396,18 @@ mod tests {
 
     #[fuchsia::test]
     fn encode_time_header_success() {
-        // Represents the date "20150603T123456Z" - 34 bytes in UTF 16.
-        let time = Header::TimeIso8601(NaiveDateTime::new(
+        let naive = NaiveDateTime::new(
             NaiveDate::from_ymd_opt(2015, 6, 3).unwrap(),
             NaiveTime::from_hms_milli_opt(12, 34, 56, 0).unwrap(),
-        ));
+        );
+
+        // UTC time: "20150603T123456Z" - 34 bytes in UTF-16BE.
+        let utc_time = Header::TimeIso8601(Iso8601Time::Utc(naive.and_utc()));
         // Total length should be 3 bytes (ID, Length) + 34 bytes (Time).
-        assert_eq!(time.encoded_len(), 37);
+        assert_eq!(utc_time.encoded_len(), 37);
         // Encoding with a larger buffer is OK.
-        let mut buf = vec![0; time.encoded_len() + 2];
-        time.encode(&mut buf).expect("can encode");
+        let mut buf = vec![0; utc_time.encoded_len() + 2];
+        utc_time.encode(&mut buf).expect("can encode");
         let expected_buf = [
             0x44, // Header ID = Time ISO8601
             0x00, 0x25, // Length = 37 bytes total
@@ -1214,6 +1417,25 @@ mod tests {
             0x00, 0x00, // Extra padding on the input `buf`.
         ];
         assert_eq!(buf, expected_buf);
+        let decoded_utc = Header::decode(&buf[..utc_time.encoded_len()]).expect("can decode utc");
+        assert_eq!(decoded_utc, utc_time);
+
+        // Local time: "20150603T123456" - 32 bytes in UTF-16BE.
+        let local_time = Header::TimeIso8601(Iso8601Time::Local(naive));
+        // Total length should be 3 bytes (ID, Length) + 32 bytes (Time).
+        assert_eq!(local_time.encoded_len(), 35);
+        let mut buf = vec![0; local_time.encoded_len()];
+        local_time.encode(&mut buf).expect("can encode");
+        let expected_local_buf = [
+            0x44, // Header ID = Time ISO8601
+            0x00, 0x23, // Length = 35 bytes total
+            0x00, 0x32, 0x00, 0x30, 0x00, 0x31, 0x00, 0x35, 0x00, 0x30, 0x00, 0x36, 0x00, 0x30,
+            0x00, 0x33, 0x00, 0x54, 0x00, 0x31, 0x00, 0x32, 0x00, 0x33, 0x00, 0x34, 0x00, 0x35,
+            0x00, 0x36, 0x00, 0x00, // "20150603T123456"
+        ];
+        assert_eq!(buf, expected_local_buf);
+        let decoded_local = Header::decode(&buf).expect("can decode local");
+        assert_eq!(decoded_local, local_time);
 
         let timestamp =
             Header::Time4Byte(DateTime::from_timestamp(1_000_000, 0).unwrap().naive_utc());
@@ -1225,6 +1447,67 @@ mod tests {
             0x00, 0x0f, 0x42, 0x40, // Time = 1_000_000 in hex bytes, 0xf4240
         ];
         assert_eq!(buf, expected_buf);
+    }
+
+    #[fuchsia::test]
+    fn encode_time_iso8601_year_boundaries() {
+        for (year, month, day, hour, min, sec, expected_prefix) in [
+            (0, 1, 1, 0, 0, 0, "00000101T000000"),
+            (5, 6, 3, 12, 34, 56, "00050603T123456"),
+            (9999, 12, 31, 23, 59, 59, "99991231T235959"),
+        ] {
+            let naive = NaiveDate::from_ymd_opt(year, month, day)
+                .unwrap()
+                .and_hms_opt(hour, min, sec)
+                .unwrap();
+
+            let local_header = Header::TimeIso8601(Iso8601Time::Local(naive));
+            let mut local_buf = vec![0; local_header.encoded_len()];
+            local_header.encode(&mut local_buf).expect("can encode boundary local year");
+            assert_eq!(local_buf, encode_time_iso8601_header_bytes(expected_prefix, true));
+            assert_eq!(Header::decode(&local_buf).expect("can decode local"), local_header);
+
+            let utc_header = Header::TimeIso8601(Iso8601Time::Utc(naive.and_utc()));
+            let mut utc_buf = vec![0; utc_header.encoded_len()];
+            utc_header.encode(&mut utc_buf).expect("can encode boundary utc year");
+            assert_eq!(
+                utc_buf,
+                encode_time_iso8601_header_bytes(&format!("{expected_prefix}Z"), true)
+            );
+            assert_eq!(Header::decode(&utc_buf).expect("can decode utc"), utc_header);
+        }
+
+        for invalid_year in [-1, 10_000] {
+            let naive =
+                NaiveDate::from_ymd_opt(invalid_year, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+
+            let local = Iso8601Time::Local(naive);
+            assert_matches!(local.to_be_bytes(), Err(PacketError::Data(_)));
+            let local_header = Header::from(local);
+            let mut buf = vec![0; local_header.encoded_len()];
+            assert_matches!(local_header.encode(&mut buf), Err(PacketError::Data(_)));
+
+            let utc = Iso8601Time::Utc(naive.and_utc());
+            assert_matches!(utc.to_be_bytes(), Err(PacketError::Data(_)));
+            let utc_header = Header::from(utc);
+            let mut buf = vec![0; utc_header.encoded_len()];
+            assert_matches!(utc_header.encode(&mut buf), Err(PacketError::Data(_)));
+        }
+    }
+
+    #[fuchsia::test]
+    fn iso8601_time_equality_and_conversions() {
+        let naive = NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
+        let utc_dt = naive.and_utc();
+
+        let local = Iso8601Time::from(naive);
+        let utc = Iso8601Time::from(utc_dt);
+        assert_eq!(local, Iso8601Time::Local(naive));
+        assert_eq!(utc, Iso8601Time::Utc(utc_dt));
+        assert_ne!(local, utc);
+        assert_eq!(Header::from(local), Header::TimeIso8601(local));
+        assert_eq!(Header::from(utc), Header::TimeIso8601(utc));
+        assert_ne!(Header::from(local), Header::from(utc));
     }
 
     #[fuchsia::test]
