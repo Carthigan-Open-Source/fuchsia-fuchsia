@@ -368,7 +368,10 @@ REPLACEMENTS_PTR = [
         r'::std::option::Option<unsafe extern "C" fn\([a-zA-Z_0-9: ]*\)>',
         "uaddr",
     ),
-    (r"([:=]) \*(const|mut) ([a-z_][a-zA-Z_0-9:]*)", "\\1 uref<\\3>"),
+    (
+        r"(pub (?:r#)?[a-zA-Z_0-9]+:| =) \*(const|mut) ([a-z_][a-zA-Z_0-9:]*)",
+        "\\1 uref<\\3>",
+    ),
 ]
 
 ARCH32_REPLACEMENTS_PTR = [
@@ -382,7 +385,10 @@ ARCH32_REPLACEMENTS_PTR = [
         r'::std::option::Option<\s*unsafe extern "C" fn\([*a-zA-Z_0-9,:\s]*\),?\s*>',
         "crate::uaddr32",
     ),
-    (r"([:=]) \*(const|mut) ([a-z_][a-zA-Z_0-9:]*)", "\\1 crate::uref32<\\3>"),
+    (
+        r"(pub (?:r#)?[a-zA-Z_0-9]+:| =) \*(const|mut) ([a-z_][a-zA-Z_0-9:]*)",
+        "\\1 crate::uref32<\\3>",
+    ),
     (
         r"pub _u: __kernel_sigaction__bindgen_ty_1,",
         "pub sa_handler: __sighandler_t,",
