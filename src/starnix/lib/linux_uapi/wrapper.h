@@ -71,6 +71,8 @@
 #include <linux/pfkeyv2.h>
 #include <linux/pidfd.h>
 #include <linux/poll.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
 #include <linux/prctl.h>
 #include <linux/ptrace.h>
 #include <linux/random.h>

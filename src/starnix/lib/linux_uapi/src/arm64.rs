@@ -4791,6 +4791,19 @@ pub const PIDFD_SIGNAL_THREAD: u32 = 1;
 pub const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
 pub const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
 pub const PIDFS_IOCTL_MAGIC: u32 = 255;
+pub const ACL_UNDEFINED_ID: i32 = -1;
+pub const ACL_TYPE_ACCESS: u32 = 32768;
+pub const ACL_TYPE_DEFAULT: u32 = 16384;
+pub const ACL_USER_OBJ: u32 = 1;
+pub const ACL_USER: u32 = 2;
+pub const ACL_GROUP_OBJ: u32 = 4;
+pub const ACL_GROUP: u32 = 8;
+pub const ACL_MASK: u32 = 16;
+pub const ACL_OTHER: u32 = 32;
+pub const ACL_READ: u32 = 4;
+pub const ACL_WRITE: u32 = 2;
+pub const ACL_EXECUTE: u32 = 1;
+pub const POSIX_ACL_XATTR_VERSION: u32 = 2;
 pub const PR_SET_PDEATHSIG: u32 = 1;
 pub const PR_GET_PDEATHSIG: u32 = 2;
 pub const PR_GET_DUMPABLE: u32 = 3;
@@ -16943,6 +16956,18 @@ pub struct sadb_x_filter {
     pub sadb_x_filter_dplen: __u8,
 }
 #[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct posix_acl_xattr_entry {
+    pub e_tag: __le16,
+    pub e_perm: __le16,
+    pub e_id: __le32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct posix_acl_xattr_header {
+    pub a_version: __le32,
+}
+#[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct prctl_mm_map {
     pub start_code: __u64,
@@ -25499,6 +25524,8 @@ pub struct xt_target {
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/pfkeyv2.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/pidfd.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/poll.h |
+//    //third_party/android/platform/bionic/libc/kernel/uapi/linux/posix_acl.h |
+//    //third_party/android/platform/bionic/libc/kernel/uapi/linux/posix_acl_xattr.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/posix_types.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/prctl.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/ptrace.h |
