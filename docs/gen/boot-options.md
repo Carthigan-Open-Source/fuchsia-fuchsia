@@ -1146,6 +1146,21 @@ process starts with a handle to a channel on which it receives a single message
 containing initial handles holding all the privileged and essential
 capabilities for the initial process itself and for the system.
 
+### kernel.power.boot-boost=\<bool>
+
+**Default:** `true`
+
+When enabled, platforms with energy models register initial boot performance limits
+(e.g. locking to maximum rate or setting boot performance OPPs) to ensure responsive
+performance during system boot until userspace updates limits.
+
+### kernel.power.rppm=\<bool>
+
+**Default:** `false`
+
+Controls whether platform CPU power drivers register the energy model and enable
+runtime processor power management (RPPM) by the kernel scheduler.
+
 ### kernel.scheduler.prefer-little-cpus=\<bool>
 
 **Default:** `false`
@@ -1171,7 +1186,7 @@ on all products.
 TODO(https://fxbug.dev/322207536): Stop resetting start and finish times when
 unblocking once we solve races higher in the stack.
 
-### kernel.scheduler.fair-demand-weighted-decay=\<bool\>
+### kernel.scheduler.fair-demand-weighted-decay=\<bool>
 
 **Default:** `true`
 
@@ -1189,7 +1204,7 @@ within a few milliseconds.
 TODO(https://fxbug.dev/448195120): Remove the option once the default has
 baked.
 
-### kernel.scheduler.variable-demand-placement=\<bool\>
+### kernel.scheduler.variable-demand-placement=\<bool>
 
 **Default:** `false`
 
@@ -1207,7 +1222,7 @@ TODO(https://fxbug.dev/448195120): Enable by default once synchronous
 hand-offs and producer/consumer pairs on homogeneous cores keep their
 co-location (perfcompare regressions on x64 and VIM3 otherwise).
 
-### kernel.scheduler.variable-demand-migration=\<bool\>
+### kernel.scheduler.variable-demand-migration=\<bool>
 
 **Default:** `false`
 
@@ -1224,7 +1239,7 @@ kernel.scheduler.variable-demand-placement is disabled.
 TODO(https://fxbug.dev/448195120): Enable by default together with
 kernel.scheduler.variable-demand-placement.
 
-### kernel.scheduler.variable-demand-reservation=\<bool\>
+### kernel.scheduler.variable-demand-reservation=\<bool>
 
 **Default:** `false`
 
@@ -1245,7 +1260,7 @@ estimates are larger and longer-lived, and on a heterogeneous device the
 reservations held about 25 units of demand on each idle mid/big CPU, raising
 the processing rate request by about 13% while idle.
 
-### kernel.scheduler.pi-target-eligibility=\<bool\>
+### kernel.scheduler.pi-target-eligibility=\<bool>
 
 **Default:** `true`
 
@@ -1280,7 +1295,7 @@ baked.
 
 ### kernel.scheduler.fair-placement-affinity=\[cluster | idle | headroom | queue-time\]
 
-**Default:** `queue-time`
+**Default:** `idle`
 
 When a fair thread wakes or migrates, candidate CPUs that can supply its
 estimated demand about equally well are ordered by a secondary policy. This
@@ -1363,6 +1378,14 @@ be set from the debugger attached to the kernel (e.g. via QEMU's -s) for boot to
 continue.  This makes it easy to let the virtual boot CPU run through the boot
 loader and early boot code with the debugger attached and then interrupt the
 spin interactively in the debugger to set breakpoints or step through boot code.
+
+### kernel.oom.experimental_expand_memory_stall=\<bool>
+
+**Default:** `false`
+
+When true, expands memory stall measurements to include decompression time and
+time spent waiting for user pagers. This brings Zircon's stall metrics closer to
+Linux's PSI (Pressure Stall Information) semantics.
 
 
 ## Options available only on arm64 machines
@@ -1493,12 +1516,6 @@ timer hardware.  When the force-pct option is set, the kernel will _always_
 choose to use the PCT as the time reference, even if a VCT IRQ is offered in the
 ZBI.  Please note, setting force-pct on a target which has no defined PCT IRQ
 will result in a panic during early boot.
-
-### kernel.arm64.pci=\<bool>
-
-**Default:** `true`
-
-Enables kernel mode PCI support and kernel PCI syscalls.
 
 ### kernel.arm64.smccc-qcom=\<bool>
 
