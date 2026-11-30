@@ -19,6 +19,7 @@ use tokio::process::{self, Command};
 
 const STDIO_BUFFER_SIZE: usize = 2 * 1024;
 const ENV_PATH: &str = "PATH";
+const ENV_LLVM_PROFILE_FILE: &str = "LLVM_PROFILE_FILE";
 const ENV_TEST_OUTPUT_SUMMARY_PATH: &str = "TEST_OUTPUT_SUMMARY_PATH";
 
 pub async fn run_test<E: EnvLike>(
@@ -28,9 +29,16 @@ pub async fn run_test<E: EnvLike>(
 ) -> Result<ExitStatus, TestRunError> {
     let mut log = CommandInvocationLog::new();
     let path_env_var_value = env_like.var(ENV_PATH).unwrap_or_default();
+    let llvm_profile_file = env_like.var(ENV_LLVM_PROFILE_FILE).ok();
 
-    let exit_status =
-        run_test_inner(test_config, outdir, path_env_var_value.as_str(), &mut log).await?;
+    let exit_status = run_test_inner(
+        test_config,
+        outdir,
+        path_env_var_value.as_str(),
+        llvm_profile_file.as_deref(),
+        &mut log,
+    )
+    .await?;
 
     let _ = fs::write(outdir.execution_log(), serde_json::to_string_pretty(&log).unwrap());
 
@@ -71,14 +79,19 @@ async fn run_test_inner(
     test_config: &TestConfig,
     outdir: &OutputDirectory<'_>,
     path_env_var_value: &str,
+    llvm_profile_file: Option<&str>,
     log: &mut CommandInvocationLog,
 ) -> Result<ExitStatus, TestRunError> {
     let mut main_summary = TestResult {
         output_dir: test_config.output_directory.to_string_lossy().to_string(),
         ..Default::default()
     };
-    let mut cmd =
-        create_test_launch_command(test_config, &outdir.test_config(), path_env_var_value);
+    let mut cmd = create_test_launch_command(
+        test_config,
+        &outdir.test_config(),
+        path_env_var_value,
+        llvm_profile_file,
+    );
 
     let exit_status = {
         let mut stdout_writer =
@@ -162,6 +175,7 @@ async fn run_test_inner(
             &output_processor,
             &outdir.test_config(),
             path_env_var_value,
+            llvm_profile_file.map(|_| "/dev/null"),
         );
 
         {
@@ -225,11 +239,13 @@ fn create_test_launch_command(
     test_config: &TestConfig,
     test_config_path: &PathBuf,
     path_env_var_value: &str,
+    llvm_profile_file: Option<&str>,
 ) -> Command {
     create_command(
         &test_config.resolved_host_test_binary(),
         test_config.resolved_host_test_args(test_config_path),
         path_env_var_value,
+        llvm_profile_file,
     )
 }
 
@@ -239,11 +255,13 @@ fn create_output_processor_command(
     output_processor: &OutputProcessor,
     test_config_path: &PathBuf,
     path_env_var_value: &str,
+    llvm_profile_file: Option<&str>,
 ) -> Command {
     create_command(
         &output_processor.resolved_binary(test_config),
         output_processor.resolved_args(test_config, test_config_path),
         path_env_var_value,
+        llvm_profile_file,
     )
 }
 
@@ -251,6 +269,7 @@ fn create_command<'a>(
     binary: &PathBuf,
     args: Box<dyn Iterator<Item = Cow<'a, str>> + 'a>,
     path_env_var_value: &str,
+    llvm_profile_file: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(binary);
 
@@ -260,6 +279,9 @@ fn create_command<'a>(
 
     cmd.env_clear();
     cmd.env(ENV_PATH, path_env_var_value);
+    if let Some(profile_file) = llvm_profile_file {
+        cmd.env(ENV_LLVM_PROFILE_FILE, profile_file);
+    }
 
     if let Ok(current_dir) = std::env::current_dir() {
         cmd.current_dir(current_dir);
@@ -792,6 +814,56 @@ mod tests {
             b"runs_on_failure\n".to_vec(),
             fs::read(output_directory.postprocessor_invocation_stdout(&PathBuf::from("echo")))
                 .expect("read from post-processor stdout succeeds")
+        );
+
+        temp_dir.close().expect("temp directory successfully closed");
+    }
+
+    #[fuchsia::test]
+    async fn test_run_test_forwards_llvm_profile_file() {
+        let temp_dir = tempdir().expect("to create temporary directory");
+
+        let config = TestConfig {
+            host_test_binary: PathBuf::from("echo"),
+            host_test_args: vec![String::from("test_out")],
+            output_directory: temp_dir.path().to_path_buf(),
+            output_processors: vec![OutputProcessor {
+                binary: PathBuf::from("echo"),
+                args: vec![String::from("proc_out")],
+                use_on_success: true,
+                use_on_failure: false,
+                use_if_defined: vec![],
+            }],
+            unknown: HashMap::new(),
+        };
+
+        let output_directory = OutputDirectory::new(&config.output_directory);
+        let fake_env = FakeEnv::from_parts(
+            &[],
+            &[("PATH", "/usr/bin"), (ENV_LLVM_PROFILE_FILE, "/tmp/profiles/%m.profraw")],
+        );
+        let exit_status =
+            run_test(&config, &output_directory, &fake_env).await.expect("run_test should succeed");
+
+        assert_eq!(ExitStatus::from_raw(0), exit_status);
+
+        let mut log_reader = std::io::BufReader::new(
+            fs::File::open(output_directory.execution_log()).expect("can open invocation log"),
+        );
+        let log: Value = from_reader(&mut log_reader).expect("can parse invocation log");
+        assert_eq!(
+            log["test"]["envs"],
+            json!({
+                "PATH": "/usr/bin",
+                "LLVM_PROFILE_FILE": "/tmp/profiles/%m.profraw"
+            })
+        );
+        assert_eq!(
+            log["postprocessors"]["echo"]["envs"],
+            json!({
+                "PATH": "/usr/bin",
+                "LLVM_PROFILE_FILE": "/dev/null"
+            })
         );
 
         temp_dir.close().expect("temp directory successfully closed");

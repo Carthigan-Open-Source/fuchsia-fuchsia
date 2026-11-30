@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,12 @@ pub struct TestResult {
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub output_dir: String,
+
+    /// Data sinks exported by the test, keyed by sink type, with file paths relative to
+    /// `output_dir`.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub data_sinks: HashMap<String, Vec<DataSink>>,
 
     /// Individual test case results.
     #[serde(default)]
@@ -105,6 +112,19 @@ impl TestResult {
         if !other.output_dir.is_empty() && other.output_dir != self.output_dir {
             self.output_dir = other.output_dir;
             changed = true;
+        }
+
+        for (sink_type, other_sinks) in other.data_sinks {
+            if other_sinks.is_empty() {
+                continue;
+            }
+            let entry = self.data_sinks.entry(sink_type).or_default();
+            for sink in other_sinks {
+                if !entry.contains(&sink) {
+                    entry.push(sink);
+                    changed = true;
+                }
+            }
         }
 
         for other_case in other.cases {
@@ -362,6 +382,17 @@ pub struct FailureReasonError {
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub trace: String,
+}
+
+/// A data sink exported by the test, matching `runtests.DataSink` in
+/// `//tools/testing/runtests/runtests.go`.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct DataSink {
+    /// The name of the sink.
+    pub name: String,
+
+    /// Path to the file containing the sink data, relative to `output_dir`.
+    pub file: String,
 }
 
 /// Key-value metadata tag for a test case.
@@ -890,6 +921,7 @@ mod tests {
         let under_test = TestResult {
             output_files: vec![String::from("a"), String::from("b"), String::from("c")],
             output_dir: String::from("/out/dir"),
+            data_sinks: HashMap::new(),
             cases: vec![
                 TestCaseResult {
                     display_name: String::from("case_a"),
@@ -1177,5 +1209,159 @@ mod tests {
         assert!(TestStatus::Abort.is_failure());
         assert!(TestStatus::Fail.is_failure());
         assert!(TestStatus::InfraFail.is_failure());
+    }
+
+    #[fuchsia::test]
+    fn test_data_sinks_serialization_and_deserialization() {
+        let under_test = TestResult {
+            output_dir: String::from("/out/dir"),
+            data_sinks: HashMap::from([
+                (
+                    String::from("llvm-profile"),
+                    vec![
+                        DataSink {
+                            name: String::from("a.profraw"),
+                            file: String::from("test/debug/llvm-profile/a.profraw"),
+                        },
+                        DataSink {
+                            name: String::from("b.profraw"),
+                            file: String::from("test/debug/llvm-profile/b.profraw"),
+                        },
+                    ],
+                ),
+                (
+                    String::from("custom-sink"),
+                    vec![DataSink {
+                        name: String::from("trace.bin"),
+                        file: String::from("test/debug/custom-sink/trace.bin"),
+                    }],
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let temp_dir = tempdir().expect("to create temporary directory");
+        let file_path = temp_dir.path().join("test_output_summary.json");
+
+        under_test.write(&file_path).expect("to write summary");
+
+        let file = File::open(&file_path).expect("to open summary");
+        let mut reader = BufReader::new(file);
+        let file_contents: Value = serde_json5::from_reader(&mut reader).expect("to read summary");
+        assert_eq!(
+            file_contents,
+            json!({
+                "output_dir": "/out/dir",
+                "data_sinks": {
+                    "llvm-profile": [
+                        {
+                            "name": "a.profraw",
+                            "file": "test/debug/llvm-profile/a.profraw"
+                        },
+                        {
+                            "name": "b.profraw",
+                            "file": "test/debug/llvm-profile/b.profraw"
+                        }
+                    ],
+                    "custom-sink": [
+                        {
+                            "name": "trace.bin",
+                            "file": "test/debug/custom-sink/trace.bin"
+                        }
+                    ]
+                },
+                "cases": []
+            })
+        );
+
+        let mut merged = TestResult::default();
+        assert!(merged.maybe_merge_file(&file_path).expect("merge succeeds"));
+        assert_eq!(merged, under_test);
+
+        temp_dir.close().expect("to close temporary directory");
+    }
+
+    #[fuchsia::test]
+    fn test_merge_data_sinks() {
+        let mut under_test = TestResult {
+            data_sinks: HashMap::from([(
+                String::from("llvm-profile"),
+                vec![DataSink {
+                    name: String::from("a.profraw"),
+                    file: String::from("test/debug/llvm-profile/a.profraw"),
+                }],
+            )]),
+            ..Default::default()
+        };
+
+        // Merging new sinks into an existing sink type and a new sink type updates self.
+        assert!(under_test.merge(TestResult {
+            data_sinks: HashMap::from([
+                (
+                    String::from("llvm-profile"),
+                    vec![
+                        DataSink {
+                            name: String::from("a.profraw"),
+                            file: String::from("test/debug/llvm-profile/a.profraw"),
+                        },
+                        DataSink {
+                            name: String::from("b.profraw"),
+                            file: String::from("test/debug/llvm-profile/b.profraw"),
+                        },
+                    ],
+                ),
+                (
+                    String::from("custom-sink"),
+                    vec![DataSink {
+                        name: String::from("trace.bin"),
+                        file: String::from("test/debug/custom-sink/trace.bin"),
+                    }],
+                ),
+            ]),
+            ..Default::default()
+        }));
+
+        let expected = TestResult {
+            data_sinks: HashMap::from([
+                (
+                    String::from("llvm-profile"),
+                    vec![
+                        DataSink {
+                            name: String::from("a.profraw"),
+                            file: String::from("test/debug/llvm-profile/a.profraw"),
+                        },
+                        DataSink {
+                            name: String::from("b.profraw"),
+                            file: String::from("test/debug/llvm-profile/b.profraw"),
+                        },
+                    ],
+                ),
+                (
+                    String::from("custom-sink"),
+                    vec![DataSink {
+                        name: String::from("trace.bin"),
+                        file: String::from("test/debug/custom-sink/trace.bin"),
+                    }],
+                ),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(under_test, expected);
+
+        // Merging duplicate sinks or empty sink lists does not change self and returns false.
+        assert!(!under_test.merge(TestResult {
+            data_sinks: HashMap::from([
+                (
+                    String::from("llvm-profile"),
+                    vec![DataSink {
+                        name: String::from("a.profraw"),
+                        file: String::from("test/debug/llvm-profile/a.profraw"),
+                    }],
+                ),
+                (String::from("empty-sink"), vec![]),
+            ]),
+            ..Default::default()
+        }));
+        assert_eq!(under_test, expected);
     }
 }
