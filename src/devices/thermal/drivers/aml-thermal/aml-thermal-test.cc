@@ -6,13 +6,12 @@
 
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <stdint.h>
+#include <string.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
-#include <string.h>
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
@@ -150,7 +149,7 @@ class FakeAmlTSensor : public AmlTSensor {
       config.trip_point_info()[2].up_temp_celsius() = -273.15f + 2.0f;
     }
 
-    EXPECT_OK(test->InitSensor(config, PDEV_PID_AMLOGIC_T931));
+    EXPECT_OK(test->InitSensor(config, "sherlock"));
     return test;
   }
 

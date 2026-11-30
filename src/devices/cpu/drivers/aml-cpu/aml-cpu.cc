@@ -4,7 +4,6 @@
 
 #include "aml-cpu.h"
 
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_base.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/fit/defer.h>
@@ -12,7 +11,6 @@
 #include <lib/trace-engine/types.h>
 #include <lib/trace/event.h>
 #include <lib/trace/event_args.h>
-#include <zircon/syscalls/smc.h>
 
 #include <algorithm>
 #include <vector>
@@ -20,32 +18,10 @@
 namespace amlogic_cpu {
 
 namespace {
-constexpr uint32_t kCpuGetDvfsTableIndexFuncId = 0x82000088;
-constexpr uint64_t kDefaultClusterId = 0;
-
 constexpr uint32_t kInitialOpp = fuchsia_hardware_cpu_ctrl::wire::kDeviceOperatingPointP0;
-
 }  // namespace
 
-zx_status_t GetPopularVoltageTable(const zx::resource& smc_resource) {
-  if (smc_resource.is_valid()) {
-    zx_smc_parameters_t smc_params = {};
-    smc_params.func_id = kCpuGetDvfsTableIndexFuncId;
-    smc_params.arg1 = kDefaultClusterId;
-
-    zx_smc_result_t smc_result;
-    zx_status_t status = zx_smc_call(smc_resource.get(), &smc_params, &smc_result);
-    if (status != ZX_OK) {
-      fdf::error("zx_smc_call failed: {}", zx_status_get_string(status));
-      return status;
-    }
-  }
-
-  return ZX_OK;
-}
-
 zx::result<AmlCpuConfiguration> LoadConfiguration(fdf::PDev& pdev) {
-  zx_status_t st;
   AmlCpuConfiguration config;
 
   zx::result mmio_result = pdev.MapMmio(0);
@@ -55,41 +31,7 @@ zx::result<AmlCpuConfiguration> LoadConfiguration(fdf::PDev& pdev) {
   }
   auto mmio_buffer = std::move(mmio_result.value());
 
-  zx::result device_info = pdev.GetDeviceInfo();
-  if (device_info.is_error()) {
-    fdf::error("Failed to get device info: {}", device_info);
-    return device_info.take_error();
-  }
-  config.info = std::move(device_info.value());
-
-  config.fragments_per_pf_domain = kFragmentsPerPfDomain;
-  zx_off_t cpu_version_offset = kCpuVersionOffset;
-  if (config.info.pid == PDEV_PID_AMLOGIC_A5) {
-    zx::result smc_resource = pdev.GetSmc(0);
-    if (smc_resource.is_error()) {
-      fdf::error("Failed to get SMC: {}", smc_resource);
-      return smc_resource.take_error();
-    }
-
-    st = GetPopularVoltageTable(smc_resource.value());
-    if (st != ZX_OK) {
-      fdf::error("Failed to get popular voltage table: {}", zx_status_get_string(st));
-      return zx::error(st);
-    }
-    config.fragments_per_pf_domain = kFragmentsPerPfDomainA5;
-    cpu_version_offset = kCpuVersionOffsetA5;
-  } else if (config.info.pid == PDEV_PID_AMLOGIC_A1) {
-    config.fragments_per_pf_domain = kFragmentsPerPfDomainA1;
-    cpu_version_offset = kCpuVersionOffsetA1;
-  }
-
-  config.cpu_version_packed = mmio_buffer.Read32(cpu_version_offset);
-
-  config.has_div16_clients = config.fragments_per_pf_domain == kFragmentsPerPfDomain;
-
-  // For A1, the CPU power is VDD_CORE, which share with other module.
-  // The fixed voltage is 0.8v, we can't adjust it dynamically.
-  config.has_power_client = config.info.pid != PDEV_PID_AMLOGIC_A1;
+  config.cpu_version_packed = mmio_buffer.Read32(kCpuVersionOffset);
 
   return zx::ok(config);
 }

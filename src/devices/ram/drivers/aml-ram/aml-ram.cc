@@ -7,7 +7,6 @@
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/driver.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver-unit-test/utils.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/zx/clock.h>
@@ -27,10 +26,8 @@ constexpr uint64_t kPortKeyCancelMsg = 0x1;
 constexpr uint64_t kPortKeyWorkPendingMsg = 0x2;
 
 // each axi cycle transfer 4 external bus
-// 16bit external bus width: kBytesPerCycle = 2 * 4 = 8
 // 32bit external bus width: kBytesPerCycle = 4 * 4 = 16
 constexpr uint64_t kBytesPerCycle = 16ul;
-constexpr uint64_t kBytesPerCycleA1 = 8ul;
 
 zx_status_t ValidateRequest(const ram_metrics::wire::BandwidthMeasurementConfig& config) {
   // Restrict timer to reasonable values.
@@ -132,46 +129,21 @@ zx::result<std::unique_ptr<AmlRam>> AmlRam::Create(zx_device_t* parent) {
     return zx::error(status);
   }
 
-  zx::result info_result = pdev.GetDeviceInfo();
-  if (info_result.is_error()) {
-    zxlogf(ERROR, "Failed to get device info: %s", info_result.status_string());
-    return info_result.take_error();
+  zx::result board_info = pdev.GetBoardInfo();
+  if (board_info.is_error()) {
+    zxlogf(ERROR, "Failed to get board info: %s", board_info.status_string());
+    return board_info.take_error();
   }
-  fdf::PDev::DeviceInfo info = std::move(info_result.value());
-
-  if (info.pid == PDEV_PID_GENERIC) {
-    zx::result board_info = pdev.GetBoardInfo();
-    if (board_info.is_error()) {
-      zxlogf(ERROR, "Failed to get board info: %s", board_info.status_string());
-      return board_info.take_error();
-    }
-    info.pid = board_info->pid;
-  }
-
-  zx::resource smc_monitor = {};
-  if (info.pid == PDEV_PID_AMLOGIC_A5) {
-    zx::result result = pdev.GetSmc(0);
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to get sip monitor handle: %s", result.status_string());
-      return result.take_error();
-    }
-    smc_monitor = std::move(result.value());
-  }
-
-  std::optional<fdf::MmioBuffer> clk_mmio;
-  if (info.pid == PDEV_PID_AMLOGIC_A1) {
-    zx::result result = pdev.MapMmio(1);
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to map clock mmio: %s", result.status_string());
-      return result.take_error();
-    }
-    clk_mmio.emplace(std::move(result.value()));
+  const std::string& board_name = board_info->board_name;
+  if (board_name != "astro" && board_name != "sherlock" && board_name != "nelson" &&
+      board_name != "vim3") {
+    zxlogf(ERROR, "Unsupported board: %s", board_name.c_str());
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   fbl::AllocChecker ac;
-  auto device = fbl::make_unique_checked<AmlRam>(&ac, parent, *std::move(mmio),
-                                                 *std::move(clk_mmio), std::move(irq),
-                                                 std::move(port), std::move(smc_monitor), info.pid);
+  auto device = fbl::make_unique_checked<AmlRam>(&ac, parent, *std::move(mmio), std::move(irq),
+                                                 std::move(port), board_name);
   if (!ac.check()) {
     zxlogf(ERROR, "aml-ram: Failed to allocate device memory");
     return zx::error(ZX_ERR_NO_MEMORY);
@@ -184,42 +156,22 @@ bool AmlRam::RunUnitTests(void* context, zx_device_t* parent, zx_handle_t channe
   return driver_unit_test::RunZxTests("AmlRam", parent, channel);
 }
 
-AmlRam::AmlRam(zx_device_t* parent, fdf::MmioBuffer mmio, fdf::MmioBuffer clk_mmio,
-               zx::interrupt irq, zx::port port, zx::resource smc_monitor, uint32_t device_pid)
+AmlRam::AmlRam(zx_device_t* parent, fdf::MmioBuffer mmio, zx::interrupt irq, zx::port port,
+               std::string board_name)
     : DeviceType(parent),
       mmio_(std::move(mmio)),
-      clk_mmio_(std::move(clk_mmio)),
       irq_(std::move(irq)),
       port_(std::move(port)),
-      smc_monitor_(std::move(smc_monitor)),
-      device_pid_(device_pid) {
-  // TODO(https://fxbug.dev/42130726): ALL_GRANT counter is broken on S905D2.
-  all_grant_broken_ = device_pid == PDEV_PID_AMLOGIC_S905D2;
+      board_name_(std::move(board_name)) {
+  // TODO(https://fxbug.dev/42130726): ALL_GRANT counter is broken on S905D2 (Astro).
+  all_grant_broken_ = board_name_ == "astro";
 
   // Read windowing data:
-  // The S905D2 and the T931 both support the DMC_STICKY_1 register, which is where the
-  // DDR Windowing tool writes its results.
-  if (device_pid == PDEV_PID_AMLOGIC_S905D2 || device_pid == PDEV_PID_AMLOGIC_T931) {
-    windowing_data_supported_ = true;
-  } else {
-    windowing_data_supported_ = false;
-  }
+  // The S905D2 (Astro) and the T931 (Sherlock) both support the DMC_STICKY_1 register, which is
+  // where the DDR Windowing tool writes its results.
+  windowing_data_supported_ = (board_name_ == "astro" || board_name_ == "sherlock");
 
-  switch (device_pid_) {
-    case PDEV_PID_AMLOGIC_A5:
-      dmc_offsets_ = a5_dmc_regs;
-      break;
-    case PDEV_PID_AMLOGIC_A1:
-      dmc_offsets_ = a1_dmc_regs;
-      break;
-    case PDEV_PID_AMLOGIC_S905D2:
-    case PDEV_PID_AMLOGIC_T931:
-    case PDEV_PID_AMLOGIC_S905D3:
-      dmc_offsets_ = g12_dmc_regs;
-      break;
-    default:
-      ZX_ASSERT_MSG(0, "Unsupport yet");
-  }
+  dmc_offsets_ = g12_dmc_regs;
 }
 
 AmlRam::~AmlRam() {
@@ -301,7 +253,7 @@ zx_status_t AmlRam::FinishReadBandwithCounters(ram_metrics::wire::BandwidthInfo*
 
   bpi->timestamp = start_time;
   bpi->frequency = ReadFrequency();
-  bpi->bytes_per_cycle = (device_pid_ == PDEV_PID_AMLOGIC_A1) ? kBytesPerCycleA1 : kBytesPerCycle;
+  bpi->bytes_per_cycle = kBytesPerCycle;
 
   const bool success = mmio_.Read32(dmc_offsets_.port_ctrl_offset) & DMC_QOS_CLEAR_CTRL;
 
@@ -419,40 +371,8 @@ void AmlRam::Shutdown() {
   }
 }
 
-uint32_t AmlRam::DmcSmcRead(uint32_t addr) const {
-  ZX_ASSERT(smc_monitor_.is_valid());
-  static constexpr uint64_t dmc_read = 0;
-  static const zx_smc_parameters_t kGetPllCtl0Call =
-      amlogic_ram::CreateDmcSmcCall(addr, 0, dmc_read);
-
-  union {
-    zx_smc_result_t raw;
-    uint32_t value;
-  } result;
-  zx_status_t status = zx_smc_call(smc_monitor_.get(), &kGetPllCtl0Call, &result.raw);
-  ZX_ASSERT(status == ZX_OK);
-
-  return result.value;
-}
-
 uint64_t AmlRam::ReadFrequency() const {
-  uint32_t value = {};
-
-  switch (device_pid_) {
-    case PDEV_PID_AMLOGIC_A5:
-      value = DmcSmcRead(dmc_offsets_.pll_ctrl0_reg);
-      break;
-    case PDEV_PID_AMLOGIC_A1:
-      return DmcClockA1::Get(dmc_offsets_.pll_ctrl0_offset).ReadFrom(&clk_mmio_).Rate();
-      break;
-    case PDEV_PID_AMLOGIC_S905D2:
-    case PDEV_PID_AMLOGIC_T931:
-    case PDEV_PID_AMLOGIC_S905D3:
-      value = mmio_.Read32(dmc_offsets_.pll_ctrl0_offset);
-      break;
-    default:
-      ZX_ASSERT_MSG(0, "Unsupport yet");
-  }
+  const uint32_t value = mmio_.Read32(dmc_offsets_.pll_ctrl0_offset);
 
   uint64_t dpll_int_num = value & 0x1ff;
   uint64_t dpll_ref_div_n = (value >> 10) & 0x1f;

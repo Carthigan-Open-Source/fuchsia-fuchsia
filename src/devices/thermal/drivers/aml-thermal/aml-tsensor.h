@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <optional>
+#include <string_view>
 
 #include <ddktl/device.h>
 #include <fbl/macros.h>
@@ -32,7 +33,7 @@ class AmlTSensor {
   zx_status_t Create(zx_device_t* parent,
                      fuchsia_hardware_thermal::ThermalDeviceInfo thermal_config);
   zx_status_t InitSensor(fuchsia_hardware_thermal::ThermalDeviceInfo thermal_config,
-                         uint32_t version);
+                         std::string_view board_name);
   zx_status_t GetStateChangePort(zx_handle_t* port);
   ~AmlTSensor();
 

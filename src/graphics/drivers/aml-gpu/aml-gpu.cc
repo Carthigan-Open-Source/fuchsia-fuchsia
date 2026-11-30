@@ -6,7 +6,6 @@
 
 #include <fidl/fuchsia.hardware.gpu.amlogic/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.gpu.mali/cpp/wire.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/compat/cpp/metadata.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
@@ -27,7 +26,6 @@
 #include <soc/aml-common/aml-registers.h>
 
 #include "s905d2-gpu.h"
-#include "s912-gpu.h"
 #include "src/devices/tee/drivers/optee/tee-smc.h"
 #include "t931-gpu.h"
 
@@ -340,68 +338,21 @@ zx::result<> AmlGpu::Start(fdf::DriverContext context) {
   }
   hiu_buffer_ = std::move(hiu_buffer.value());
 
-  zx::result info_result = pdev.GetDeviceInfo();
-  if (info_result.is_error()) {
-    fdf::error("Failed to get device info: {}", info_result);
-    return info_result.take_error();
+  zx::result board_info_result = pdev.GetBoardInfo();
+  if (board_info_result.is_error()) {
+    fdf::error("Failed to get board info: {}", board_info_result);
+    return board_info_result.take_error();
   }
-  fdf::PDev::DeviceInfo info = std::move(info_result.value());
+  const std::string& board_name = board_info_result->board_name;
 
-  if (info.vid == PDEV_VID_GENERIC && info.pid == PDEV_PID_GENERIC &&
-      info.did == PDEV_DID_DEVICETREE_NODE) {
-    // TODO(https://fxbug.dev/318736574) : Remove and rely only on GetDeviceInfo.
-    zx::result board_info_result = pdev.GetBoardInfo();
-    if (board_info_result.is_error()) {
-      fdf::error("Failed to get board info: {}", board_info_result);
-      return board_info_result.take_error();
-    }
-    fdf::PDev::BoardInfo board_info = std::move(board_info_result.value());
-    if (board_info.vid == PDEV_VID_KHADAS) {
-      switch (board_info.pid) {
-        case PDEV_PID_VIM3:
-          info.pid = PDEV_PID_AMLOGIC_A311D;
-          break;
-        default:
-          fdf::error("Unsupported PID 0x{:x} for VID 0x{:x}", board_info.pid, board_info.vid);
-          return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-    } else if (board_info.vid == PDEV_VID_GOOGLE) {
-      switch (board_info.pid) {
-        case PDEV_PID_ASTRO:
-          info.pid = PDEV_PID_AMLOGIC_S905D2;
-          break;
-        case PDEV_PID_SHERLOCK:
-          info.pid = PDEV_PID_AMLOGIC_T931;
-          break;
-        case PDEV_PID_NELSON:
-          info.pid = PDEV_PID_AMLOGIC_S905D3;
-          break;
-        default:
-          fdf::error("Unsupported PID 0x{:x} for VID 0x{:x}", board_info.pid, board_info.vid);
-          return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-    } else {
-      fdf::error("Unsupported VID 0x{:x}", board_info.vid);
-      return zx::error(ZX_ERR_INVALID_ARGS);
-    }
-  }
-
-  switch (info.pid) {
-    case PDEV_PID_AMLOGIC_S912:
-      gpu_block_ = &s912_gpu_blocks;
-      break;
-    case PDEV_PID_AMLOGIC_S905D2:
-    case PDEV_PID_AMLOGIC_S905D3:
-      gpu_block_ = &s905d2_gpu_blocks;
-      break;
+  if (board_name == "astro" || board_name == "nelson") {
+    gpu_block_ = &s905d2_gpu_blocks;
+  } else if (board_name == "sherlock" || board_name == "vim3") {
     // A311D and T931 have the same GPU registers.
-    case PDEV_PID_AMLOGIC_T931:
-    case PDEV_PID_AMLOGIC_A311D:
-      gpu_block_ = &t931_gpu_blocks;
-      break;
-    default:
-      fdf::error("unsupported SOC PID {}", info.pid);
-      return zx::error(ZX_ERR_INVALID_ARGS);
+    gpu_block_ = &t931_gpu_blocks;
+  } else {
+    fdf::error("Unsupported board: {}", board_name);
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   auto reset_register_client =
@@ -413,7 +364,7 @@ zx::result<> AmlGpu::Start(fdf::DriverContext context) {
 
   reset_register_ = fidl::WireSyncClient(std::move(reset_register_client.value()));
 
-  if (info.pid == PDEV_PID_AMLOGIC_S905D3 && builder.supports_protected_mode()) {
+  if (board_name == "nelson" && builder.supports_protected_mode()) {
     // S905D3 needs to use an SMC into the TEE to do protected mode switching.
     static constexpr uint32_t kTrustedOsSmcIndex = 0;
     zx::result secure_monitor = pdev.GetSmc(kTrustedOsSmcIndex);

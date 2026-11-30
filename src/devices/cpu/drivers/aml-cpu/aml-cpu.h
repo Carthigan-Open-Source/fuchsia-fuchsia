@@ -21,27 +21,10 @@
 
 namespace amlogic_cpu {
 
-// Fragments are provided to this driver in groups of 4. Fragments are provided as follows:
-// [4 fragments for cluster 0]
-// [4 fragments for cluster 1]
-// [...]
-// [4 fragments for cluster n]
-// Each fragment is a combination of the fixed string + id.
-constexpr size_t kFragmentsPerPfDomain = 4;
-constexpr size_t kFragmentsPerPfDomainA5 = 2;
-constexpr size_t kFragmentsPerPfDomainA1 = 1;
-
 constexpr zx_off_t kCpuVersionOffset = 0x220;
-constexpr zx_off_t kCpuVersionOffsetA5 = 0x300;
-constexpr zx_off_t kCpuVersionOffsetA1 = 0x220;
 
 struct AmlCpuConfiguration {
-  fdf::PDev::DeviceInfo info;
-  size_t fragments_per_pf_domain;
   uint32_t cpu_version_packed;
-
-  bool has_div16_clients;
-  bool has_power_client;
 };
 
 class AmlCpu : public fidl::WireServer<fuchsia_hardware_cpu_ctrl::Device> {
@@ -149,7 +132,6 @@ class AmlCpu : public fidl::WireServer<fuchsia_hardware_cpu_ctrl::Device> {
 std::vector<fuchsia_hardware_amlogic_metadata::OperatingPoint> PerformanceDomainOpPoints(
     const fuchsia_hardware_amlogic_metadata::PerformanceDomain& perf_domain,
     std::span<const fuchsia_hardware_amlogic_metadata::OperatingPoint> op_points);
-zx_status_t GetPopularVoltageTable(const zx::resource& smc_resource);
 zx::result<AmlCpuConfiguration> LoadConfiguration(fdf::PDev& pdev);
 
 }  // namespace amlogic_cpu

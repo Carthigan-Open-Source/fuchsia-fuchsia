@@ -5,7 +5,6 @@
 #include "aml-gpio.h"
 
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_export.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
@@ -15,14 +14,12 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <string_view>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
-#include "a1-blocks.h"
-#include "a113-blocks.h"
-#include "a5-blocks.h"
 #include "s905d2-blocks.h"
 #include "src/devices/gpio/drivers/aml-gpio/aml_gpio_config.h"
 
@@ -115,8 +112,8 @@ fpromise::promise<void, zx_status_t> AmlGpioDriver::InitResources() {
           fdf::error("Failed to get device info: {}", zx_status_get_string(info.status()));
           return completer.complete_error(info->error_value());
         }
-        if (!info->value()->has_pid() || !info->value()->has_irq_count()) {
-          fdf::error("No pid or irq_count entry in device info");
+        if (!info->value()->has_irq_count()) {
+          fdf::error("No irq_count entry in device info");
           return completer.complete_error(ZX_ERR_BAD_STATE);
         }
 
@@ -129,69 +126,40 @@ fpromise::promise<void, zx_status_t> AmlGpioDriver::InitResources() {
 void AmlGpioDriver::OnGetNodeDeviceInfo(
     const fuchsia_hardware_platform_device::wire::NodeDeviceInfo& info,
     fpromise::completer<void, zx_status_t> completer) {
-  if (info.pid() == 0) {
-    // TODO(https://fxbug.dev/318736574) : Remove and rely only on GetDeviceInfo.
-    pdev_->GetBoardInfo().Then([this, irq_count = info.irq_count(),
-                                completer = std::move(completer)](auto& board_info) mutable {
-      if (!board_info.ok()) {
-        fdf::error("Call to get board info failed: {}", board_info.status_string());
-        return completer.complete_error(board_info.status());
-      }
-      if (board_info->is_error()) {
-        fdf::error("Failed to get board info: {}", zx_status_get_string(board_info.status()));
-        return completer.complete_error(board_info->error_value());
-      }
-      if (!board_info->value()->has_vid() || !board_info->value()->has_pid()) {
-        fdf::error("No vid or pid entry in board info");
-        return completer.complete_error(ZX_ERR_BAD_STATE);
-      }
+  pdev_->GetBoardInfo().Then([this, irq_count = info.irq_count(),
+                              completer = std::move(completer)](auto& board_info) mutable {
+    if (!board_info.ok()) {
+      fdf::error("Call to get board info failed: {}", board_info.status_string());
+      return completer.complete_error(board_info.status());
+    }
+    if (board_info->is_error()) {
+      fdf::error("Failed to get board info: {}", zx_status_get_string(board_info.status()));
+      return completer.complete_error(board_info->error_value());
+    }
+    if (!board_info->value()->has_board_name()) {
+      fdf::error("No board_name entry in board info");
+      return completer.complete_error(ZX_ERR_BAD_STATE);
+    }
 
-      OnGetBoardInfo(*board_info->value(), irq_count, std::move(completer));
-    });
-  } else {
-    MapMmios(info.pid(), info.irq_count(), std::move(completer));
-  }
+    OnGetBoardInfo(*board_info->value(), irq_count, std::move(completer));
+  });
 }
 
 void AmlGpioDriver::OnGetBoardInfo(
     const fuchsia_hardware_platform_device::wire::BoardInfo& board_info, uint32_t irq_count,
     fpromise::completer<void, zx_status_t> completer) {
-  uint32_t pid = 0;
-  if (board_info.vid() == PDEV_VID_AMLOGIC) {
-    pid = board_info.pid();
-  } else if (board_info.vid() == PDEV_VID_GOOGLE) {
-    switch (board_info.pid()) {
-      case PDEV_PID_ASTRO:
-        pid = PDEV_PID_AMLOGIC_S905D2;
-        break;
-      case PDEV_PID_SHERLOCK:
-        pid = PDEV_PID_AMLOGIC_T931;
-        break;
-      case PDEV_PID_NELSON:
-        pid = PDEV_PID_AMLOGIC_S905D3;
-        break;
-      default:
-        fdf::error("Unsupported PID 0x{:x} for VID 0x{:x}", board_info.pid(), board_info.vid());
-        return completer.complete_error(ZX_ERR_INVALID_ARGS);
-    }
-  } else if (board_info.vid() == PDEV_VID_KHADAS) {
-    switch (board_info.pid()) {
-      case PDEV_PID_VIM3:
-        pid = PDEV_PID_AMLOGIC_A311D;
-        break;
-      default:
-        fdf::error("Unsupported PID 0x{:x} for VID 0x{:x}", board_info.pid(), board_info.vid());
-        return completer.complete_error(ZX_ERR_INVALID_ARGS);
-    }
-  } else {
-    fdf::error("Unsupported VID 0x{:x}", board_info.vid());
+  const std::string_view board_name = board_info.board_name().get();
+  if (board_name != "astro" && board_name != "sherlock" && board_name != "nelson" &&
+      board_name != "vim3") {
+    fdf::error("Unsupported board: {}", board_name);
     return completer.complete_error(ZX_ERR_INVALID_ARGS);
   }
 
-  MapMmios(pid, irq_count, std::move(completer));
+  const bool has_s905d2_sdio_mux = (board_name == "astro");
+  MapMmios(has_s905d2_sdio_mux, irq_count, std::move(completer));
 }
 
-void AmlGpioDriver::MapMmios(uint32_t pid, uint32_t irq_count,
+void AmlGpioDriver::MapMmios(bool has_s905d2_sdio_mux, uint32_t irq_count,
                              fpromise::completer<void, zx_status_t> completer) {
   constexpr int kMmioIds[] = {MMIO_GPIO, MMIO_GPIO_AO, MMIO_GPIO_INTERRUPTS};
   static_assert(std::size(kMmioIds) == MMIO_COUNT);
@@ -203,7 +171,7 @@ void AmlGpioDriver::MapMmios(uint32_t pid, uint32_t irq_count,
 
   auto task =
       fpromise::join_promise_vector(std::move(promises))
-          .then([this, pid, irq_count, completer = std::move(completer)](
+          .then([this, has_s905d2_sdio_mux, irq_count, completer = std::move(completer)](
                     fpromise::result<std::vector<fpromise::result<fdf::MmioBuffer, zx_status_t>>>&
                         results) mutable {
             ZX_DEBUG_ASSERT(results.is_ok());
@@ -215,21 +183,22 @@ void AmlGpioDriver::MapMmios(uint32_t pid, uint32_t irq_count,
               }
               mmios.push_back(std::move(result.value()));
             }
-            OnMapMmios(pid, irq_count, std::move(mmios), std::move(completer));
+            OnMapMmios(has_s905d2_sdio_mux, irq_count, std::move(mmios), std::move(completer));
           });
   executor_->schedule_task(std::move(task));
 }
 
-void AmlGpioDriver::OnMapMmios(uint32_t pid, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
+void AmlGpioDriver::OnMapMmios(bool has_s905d2_sdio_mux, uint32_t irq_count,
+                               std::vector<fdf::MmioBuffer> mmios,
                                fpromise::completer<void, zx_status_t> completer) {
   if (!suspend_enabled_) {
     // Skip checking wake vector pins if suspend is disabled.
-    InitDevice(pid, irq_count, std::move(mmios), {}, std::move(completer));
+    InitDevice(has_s905d2_sdio_mux, irq_count, std::move(mmios), {}, std::move(completer));
     return;
   }
 
   pdev_->GetMetadata(fuchsia_hardware_pinimpl::Metadata::kSerializableName)
-      .Then([this, pid, irq_count, mmios = std::move(mmios),
+      .Then([this, has_s905d2_sdio_mux, irq_count, mmios = std::move(mmios),
              completer = std::move(completer)](auto& result) mutable {
         if (!result.ok()) {
           fdf::error("Failed to send GetMetadata request: {}", result.status_string());
@@ -238,7 +207,7 @@ void AmlGpioDriver::OnMapMmios(uint32_t pid, uint32_t irq_count, std::vector<fdf
         }
         if (result->is_error()) {
           if (result->error_value() == ZX_ERR_NOT_FOUND) {
-            InitDevice(pid, irq_count, std::move(mmios), {}, std::move(completer));
+            InitDevice(has_s905d2_sdio_mux, irq_count, std::move(mmios), {}, std::move(completer));
           } else {
             fdf::error("Failed to get metadata: {}", zx_status_get_string(result->error_value()));
             completer.complete_error(result->error_value());
@@ -255,10 +224,11 @@ void AmlGpioDriver::OnMapMmios(uint32_t pid, uint32_t irq_count, std::vector<fdf
           return;
         }
 
-        OnGetMetadata(pid, irq_count, std::move(mmios), metadata.value(), std::move(completer));
+        OnGetMetadata(has_s905d2_sdio_mux, irq_count, std::move(mmios), metadata.value(),
+                      std::move(completer));
       });
 }
-void AmlGpioDriver::OnGetMetadata(uint32_t pid, uint32_t irq_count,
+void AmlGpioDriver::OnGetMetadata(bool has_s905d2_sdio_mux, uint32_t irq_count,
                                   std::vector<fdf::MmioBuffer> mmios,
                                   const fuchsia_hardware_pinimpl::Metadata& metadata,
                                   fpromise::completer<void, zx_status_t> completer) {
@@ -288,10 +258,12 @@ void AmlGpioDriver::OnGetMetadata(uint32_t pid, uint32_t irq_count,
     return;
   }
 
-  InitDevice(pid, irq_count, std::move(mmios), std::move(wake_vector_pins), std::move(completer));
+  InitDevice(has_s905d2_sdio_mux, irq_count, std::move(mmios), std::move(wake_vector_pins),
+             std::move(completer));
 }
 
-void AmlGpioDriver::InitDevice(uint32_t pid, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
+void AmlGpioDriver::InitDevice(bool has_s905d2_sdio_mux, uint32_t irq_count,
+                               std::vector<fdf::MmioBuffer> mmios,
                                std::set<uint32_t> wake_vector_pins,
                                fpromise::completer<void, zx_status_t> completer) {
   ZX_DEBUG_ASSERT(mmios.size() == MMIO_COUNT);
@@ -303,34 +275,10 @@ void AmlGpioDriver::InitDevice(uint32_t pid, uint32_t irq_count, std::vector<fdf
     return;
   }
 
-  cpp20::span<const AmlGpioBlock> gpio_blocks;
-  const AmlGpioInterrupt* gpio_interrupt;
-
-  switch (pid) {
-    case PDEV_PID_AMLOGIC_A113:
-      gpio_blocks = {a113_gpio_blocks, std::size(a113_gpio_blocks)};
-      gpio_interrupt = &a113_interrupt_block;
-      break;
-    case PDEV_PID_AMLOGIC_S905D2:
-    case PDEV_PID_AMLOGIC_T931:
-    case PDEV_PID_AMLOGIC_A311D:
-    case PDEV_PID_AMLOGIC_S905D3:
-      // S905D2, T931, A311D, S905D3 are identical.
-      gpio_blocks = {s905d2_gpio_blocks, std::size(s905d2_gpio_blocks)};
-      gpio_interrupt = &s905d2_interrupt_block;
-      break;
-    case PDEV_PID_AMLOGIC_A5:
-      gpio_blocks = {a5_gpio_blocks, std::size(a5_gpio_blocks)};
-      gpio_interrupt = &a5_interrupt_block;
-      break;
-    case PDEV_PID_AMLOGIC_A1:
-      gpio_blocks = {a1_gpio_blocks, std::size(a1_gpio_blocks)};
-      gpio_interrupt = &a1_interrupt_block;
-      break;
-    default:
-      fdf::error("Unsupported SOC PID {}", pid);
-      return completer.complete_error(ZX_ERR_INVALID_ARGS);
-  }
+  // S905D2, T931, A311D, and S905D3 share identical GPIO register blocks.
+  const cpp20::span<const AmlGpioBlock> gpio_blocks{s905d2_gpio_blocks,
+                                                    std::size(s905d2_gpio_blocks)};
+  const AmlGpioInterrupt* gpio_interrupt = &s905d2_interrupt_block;
 
   fbl::AllocChecker ac;
 
@@ -350,8 +298,8 @@ void AmlGpioDriver::InitDevice(uint32_t pid, uint32_t irq_count, std::vector<fdf
 
   device_.reset(new (&ac) AmlGpio(
       *std::move(pdev_client), std::move(mmios[MMIO_GPIO]), std::move(mmios[MMIO_GPIO_AO]),
-      std::move(mmios[MMIO_GPIO_INTERRUPTS]), gpio_blocks, gpio_interrupt, pid, std::move(irq_info),
-      std::move(wake_vector_pins)));
+      std::move(mmios[MMIO_GPIO_INTERRUPTS]), gpio_blocks, gpio_interrupt, has_s905d2_sdio_mux,
+      std::move(irq_info), std::move(wake_vector_pins)));
   if (!ac.check()) {
     fdf::error("Device object alloc failed");
     return completer.complete_error(ZX_ERR_NO_MEMORY);
@@ -718,9 +666,6 @@ void AmlGpio::Configure(fuchsia_hardware_pinimpl::wire::PinImplConfigureRequest*
     fdf::error("Pin mux alt config out of range {}", request->config.function());
     return completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
   }
-  if (request->config.has_drive_strength_ua() && pid_ == PDEV_PID_AMLOGIC_A113) {
-    return completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
-  }
 
   if (request->config.has_pull()) {
     SetPull(block, pinindex, request->config.pull());
@@ -734,10 +679,8 @@ void AmlGpio::Configure(fuchsia_hardware_pinimpl::wire::PinImplConfigureRequest*
 
   auto new_config = fuchsia_hardware_pin::wire::Configuration::Builder(arena)
                         .pull(GetPull(block, pinindex))
-                        .function(GetFunction(request->pin, block));
-  if (pid_ != PDEV_PID_AMLOGIC_A113) {
-    new_config.drive_strength_ua(GetDriveStrength(request->pin, block));
-  }
+                        .function(GetFunction(request->pin, block))
+                        .drive_strength_ua(GetDriveStrength(request->pin, block));
   completer.buffer(arena).ReplySuccess(new_config.Build());
 }
 
@@ -781,7 +724,7 @@ void AmlGpio::SetPull(const AmlGpioBlock* block, uint32_t pinindex,
 uint64_t AmlGpio::GetFunction(uint32_t index, const AmlGpioBlock* block) {
   ZX_DEBUG_ASSERT(index >= block->start_pin);
 
-  if (pid_ == PDEV_PID_AMLOGIC_S905D2) {
+  if (has_s905d2_sdio_mux_) {
     if (index == S905D2_WIFI_SDIO_CLK) {
       constexpr uint32_t kOffset = S905D2_PREG_PAD_GPIO5_O * sizeof(uint32_t);
       constexpr uint32_t kMask = 0x00020000;
@@ -809,7 +752,7 @@ uint64_t AmlGpio::GetFunction(uint32_t index, const AmlGpioBlock* block) {
 void AmlGpio::SetFunction(uint32_t index, const AmlGpioBlock* block, uint64_t function) {
   ZX_DEBUG_ASSERT(index >= block->start_pin);
 
-  if (pid_ == PDEV_PID_AMLOGIC_S905D2) {
+  if (has_s905d2_sdio_mux_) {
     // This is product-specific behavior (e.g. for Astro) where SDMMC port B output is routed to
     // GPIOX via undocumented mux bits instead of the standard pinmux registers.
     if (index == S905D2_WIFI_SDIO_CLK) {

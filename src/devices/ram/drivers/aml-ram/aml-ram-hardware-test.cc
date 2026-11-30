@@ -66,7 +66,7 @@ class AmlRamHardwareTest : public zxtest::Test {
       aml_ram::kPortIdGe2D,
   };
 
-  bool DeviceHasCamera() { return device_->device_pid_ == PDEV_PID_AMLOGIC_T931; }
+  bool DeviceHasCamera() { return device_->board_name_ == "sherlock"; }
   void MeasureBandwidthTest(const std::array<uint32_t, MEMBW_MAX_CHANNELS>& channels,
                             uint32_t cycles_to_measure) {
     device_->MeasureBandwidthTest(channels, cycles_to_measure);

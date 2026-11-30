@@ -5,7 +5,6 @@
 #include "aml-tsensor.h"
 
 #include <lib/ddk/debug.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <string.h>
 #include <threads.h>
@@ -360,43 +359,10 @@ zx_status_t AmlTSensor::Create(zx_device_t* parent,
   }
   fdf::PDev pdev{std::move(pdev_client_end.value())};
 
-  uint32_t pid = 0;
-  zx::result board_info_result = pdev.GetBoardInfo();
-  if (board_info_result.is_ok() && board_info_result->pid != PDEV_PID_GENERIC) {
-    const auto& board_info = board_info_result.value();
-    if (board_info.vid == PDEV_VID_AMLOGIC) {
-      pid = board_info.pid;
-    } else if (board_info.vid == PDEV_VID_GOOGLE) {
-      switch (board_info.pid) {
-        case PDEV_PID_ASTRO:
-          pid = PDEV_PID_AMLOGIC_S905D2;
-          break;
-        case PDEV_PID_SHERLOCK:
-          pid = PDEV_PID_AMLOGIC_T931;
-          break;
-        default:
-          zxlogf(ERROR, "Unsupported PID 0x%x for VID 0x%x", board_info.pid, board_info.vid);
-          return ZX_ERR_INVALID_ARGS;
-      }
-    } else if (board_info.vid == PDEV_VID_KHADAS) {
-      switch (board_info.pid) {
-        case PDEV_PID_VIM3:
-          pid = PDEV_PID_AMLOGIC_A311D;
-          break;
-        default:
-          zxlogf(ERROR, "Unsupported PID 0x%x for VID 0x%x", board_info.pid, board_info.vid);
-          return ZX_ERR_INVALID_ARGS;
-      }
-    } else {
-      pid = board_info.pid;
-    }
-  } else {
-    zx::result device_info_result = pdev.GetDeviceInfo();
-    if (device_info_result.is_error()) {
-      zxlogf(ERROR, "Failed to get device info: %s", device_info_result.status_string());
-      return device_info_result.status_value();
-    }
-    pid = device_info_result.value().pid;
+  zx::result board_info = pdev.GetBoardInfo();
+  if (board_info.is_error()) {
+    zxlogf(ERROR, "Failed to get board info: %s", board_info.status_string());
+    return board_info.status_value();
   }
 
   // Map amlogic temperature sensor peripheral control registers.
@@ -429,37 +395,23 @@ zx_status_t AmlTSensor::Create(zx_device_t* parent,
   }
   tsensor_irq_ = std::move(irq.value());
 
-  return InitSensor(std::move(thermal_config), pid);
+  return InitSensor(std::move(thermal_config), board_info->board_name);
 }
 
 zx_status_t AmlTSensor::InitSensor(fuchsia_hardware_thermal::ThermalDeviceInfo thermal_config,
-                                   uint32_t version) {
+                                   std::string_view board_name) {
   thermal_config_ = std::move(thermal_config);
 
-  switch (version) {
-    case PDEV_PID_GENERIC:
-    case PDEV_PID_AMLOGIC_S905D2:
-    case PDEV_PID_AMLOGIC_T931:
-    case PDEV_PID_AMLOGIC_A311D:
-      // Get the trim info.
-      trim_info_ = trim_mmio_->Read32(0);
-      // Set the clk.
-      hiu_mmio_->Write32(AML_HHI_TS_CLK_ENABLE, AML_HHI_TS_CLK_CNTL);
-      break;
-    case PDEV_PID_AMLOGIC_A5:
-      // Get the trim info.
-      trim_info_ = trim_mmio_->Read32(0);
-      // Set the clk.
-      hiu_mmio_->Write32(AML_HHI_TS_CLK_ENABLE_A5, AML_HHI_TS_CLK_CNTL_A5);
-      break;
-    case PDEV_PID_AMLOGIC_A1:
-      // Get the trim info.
-      trim_info_ = trim_mmio_->Read32(0);
-      // Set the clk.
-      hiu_mmio_->Write32(AML_HHI_TS_CLK_ENABLE_A1, AML_HHI_TS_CLK_CNTL_A1);
-      break;
-    default:
-      ZX_ASSERT_MSG(0, "Unsupport version");
+  if (board_name == "astro" || board_name == "sherlock" || board_name == "nelson" ||
+      board_name == "vim3") {
+    // Get the trim info.
+    trim_info_ = trim_mmio_->Read32(0);
+    // Set the clk.
+    hiu_mmio_->Write32(AML_HHI_TS_CLK_ENABLE, AML_HHI_TS_CLK_CNTL);
+  } else {
+    zxlogf(ERROR, "Unsupported board: %.*s", static_cast<int>(board_name.size()),
+           board_name.data());
+    return ZX_ERR_INVALID_ARGS;
   }
 
   // Not setting IRQ's here.

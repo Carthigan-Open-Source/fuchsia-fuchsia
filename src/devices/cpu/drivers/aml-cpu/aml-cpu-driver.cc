@@ -75,29 +75,23 @@ zx::result<std::unique_ptr<AmlCpuPerformanceDomain>> AmlCpuDriver::BuildPerforma
     std::vector<fuchsia_hardware_amlogic_metadata::OperatingPoint> pd_op_points,
     const AmlCpuConfiguration& config, const std::shared_ptr<fdf::Namespace>& incoming) {
   char fragment_name[32];
-  fidl::ClientEnd<fuchsia_hardware_clock::Clock> pll_div16_client;
-  fidl::ClientEnd<fuchsia_hardware_clock::Clock> cpu_div16_client;
-  if (config.has_div16_clients) {
-    const char* pll_name = perf_domain.id() == 1 ? "sys-pll-div16" : "sys-pllb-div16";
-    zx::result pll_clock_client =
-        incoming->Connect<fuchsia_hardware_clock::Service::Clock>(pll_name);
-    if (pll_clock_client.is_error()) {
-      fdf::error("Failed to get clock protocol from fragment '{}': {}\n", pll_name,
-                 pll_clock_client);
-      return zx::error(pll_clock_client.status_value());
-    }
-    pll_div16_client = std::move(*pll_clock_client);
-
-    const char* cpu_div16_name = perf_domain.id() == 1 ? "sys-cpu-div16" : "sys-cpub-div16";
-    zx::result cpu_clock_client =
-        incoming->Connect<fuchsia_hardware_clock::Service::Clock>(cpu_div16_name);
-    if (cpu_clock_client.is_error()) {
-      fdf::error("Failed to get clock protocol from fragment '{}': {}\n", cpu_div16_name,
-                 cpu_clock_client);
-      return zx::error(cpu_clock_client.status_value());
-    }
-    cpu_div16_client = std::move(*cpu_clock_client);
+  const char* pll_name = perf_domain.id() == 1 ? "sys-pll-div16" : "sys-pllb-div16";
+  zx::result pll_clock_client = incoming->Connect<fuchsia_hardware_clock::Service::Clock>(pll_name);
+  if (pll_clock_client.is_error()) {
+    fdf::error("Failed to get clock protocol from fragment '{}': {}\n", pll_name, pll_clock_client);
+    return zx::error(pll_clock_client.status_value());
   }
+  fidl::ClientEnd<fuchsia_hardware_clock::Clock> pll_div16_client{std::move(*pll_clock_client)};
+
+  const char* cpu_div16_name = perf_domain.id() == 1 ? "sys-cpu-div16" : "sys-cpub-div16";
+  zx::result cpu_clock_client =
+      incoming->Connect<fuchsia_hardware_clock::Service::Clock>(cpu_div16_name);
+  if (cpu_clock_client.is_error()) {
+    fdf::error("Failed to get clock protocol from fragment '{}': {}\n", cpu_div16_name,
+               cpu_clock_client);
+    return zx::error(cpu_clock_client.status_value());
+  }
+  fidl::ClientEnd<fuchsia_hardware_clock::Clock> cpu_div16_client{std::move(*cpu_clock_client)};
 
   const char* scaler_name = perf_domain.id() == 1 ? "sys-cpu-big-clk" : "sys-cpu-little-clk";
   zx::result clock_client = incoming->Connect<fuchsia_hardware_clock::Service::Clock>(scaler_name);
@@ -107,20 +101,15 @@ zx::result<std::unique_ptr<AmlCpuPerformanceDomain>> AmlCpuDriver::BuildPerforma
   }
   fidl::ClientEnd<fuchsia_hardware_clock::Clock> cpu_scaler_client{std::move(*clock_client)};
 
-  // For A1, the CPU power is VDD_CORE, which share with other module.
-  // The fixed voltage is 0.8v, we can't adjust it dynamically.
-  fidl::ClientEnd<fuchsia_hardware_power::Device> power_client;
-  if (config.has_power_client) {
-    snprintf(fragment_name, sizeof(fragment_name), "power-%02d", perf_domain.id());
-    zx::result client_end_result =
-        incoming->Connect<fuchsia_hardware_power::Service::Device>(fragment_name);
-    if (client_end_result.is_error()) {
-      fdf::error("Failed to create power client, st = {}", client_end_result);
-      return zx::error(client_end_result.error_value());
-    }
-
-    power_client = std::move(client_end_result.value());
+  snprintf(fragment_name, sizeof(fragment_name), "power-%02d", perf_domain.id());
+  zx::result client_end_result =
+      incoming->Connect<fuchsia_hardware_power::Service::Device>(fragment_name);
+  if (client_end_result.is_error()) {
+    fdf::error("Failed to create power client, st = {}", client_end_result);
+    return zx::error(client_end_result.error_value());
   }
+  fidl::ClientEnd<fuchsia_hardware_power::Device> power_client{
+      std::move(client_end_result.value())};
 
   auto device = std::make_unique<AmlCpuPerformanceDomain>(dispatcher(), std::move(pd_op_points),
                                                           std::move(perf_domain),

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.hardware.clock/cpp/wire_test_base.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 
@@ -226,10 +225,6 @@ class AmlCpuEnvironment : public fdf_testing::Environment {
 
     pdev_server_.SetConfig(fdf_fake::FakePDev::Config{
         .mmios = std::move(mmios),
-        .device_info =
-            fdf::PDev::DeviceInfo{
-                .pid = PDEV_PID_ASTRO,
-            },
     });
     EXPECT_OK(to_driver_vfs
                   .AddService<fuchsia_hardware_platform_device::Service>(

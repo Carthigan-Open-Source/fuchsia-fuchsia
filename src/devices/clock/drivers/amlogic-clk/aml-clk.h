@@ -17,13 +17,12 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/zircon-internal/thread_annotations.h>
-#include <zircon/syscalls/smc.h>
+
+#include <string_view>
 
 #include <fbl/array.h>
 #include <fbl/mutex.h>
 #include <hwreg/mmio.h>
-#include <soc/aml-a1/a1-hiu.h>
-#include <soc/aml-a5/a5-hiu.h>
 #include <soc/aml-s905d2/s905d2-hiu.h>
 
 #include "aml-clk-blocks.h"
@@ -43,7 +42,6 @@ class AmlClock : public fdf::DriverBase2,
   static constexpr uint32_t kHiuMmio = 0;
   static constexpr uint32_t kDosbusMmio = 1;
   static constexpr uint32_t kMsrMmio = 2;
-  static constexpr uint32_t kCpuCtrlMmio = 3;
 
   DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(AmlClock);
   AmlClock() : fdf::DriverBase2(kDriverName) {}
@@ -90,7 +88,7 @@ class AmlClock : public fdf::DriverBase2,
   // Called by devfs_connector_ when a client connects.
   void DevfsConnect(fidl::ServerEnd<fuchsia_hardware_clock_measure::Measurer> request);
 
-  zx_status_t PopulateRegisterBlocks(uint32_t device_id, fdf::PDev& pdev);
+  zx_status_t PopulateRegisterBlocks(std::string_view board_name);
 
   zx_status_t InitChildNode();
 
@@ -114,15 +112,10 @@ class AmlClock : public fdf::DriverBase2,
 
   void InitHiu();
 
-  void InitHiuA5();
-
-  void InitHiuA1();
-
   // IO MMIO
   std::optional<fdf::MmioBuffer> hiu_mmio_;
   std::optional<fdf::MmioBuffer> dosbus_mmio_;
   std::optional<fdf::MmioBuffer> msr_mmio_;
-  std::optional<fdf::MmioBuffer> cpuctrl_mmio_;
 
   // Protects clock gate registers.
   // Clock gates.

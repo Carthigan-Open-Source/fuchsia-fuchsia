@@ -4,7 +4,6 @@
 
 #include "aml-nna.h"
 
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_export.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <stdlib.h>
@@ -18,7 +17,6 @@
 #include <bind/fuchsia/platform/cpp/bind.h>
 #include <bind/fuchsia/verisilicon/platform/cpp/bind.h>
 
-#include "a5-nna-regs.h"
 #include "s905d3-nna-regs.h"
 #include "t931-nna-regs.h"
 
@@ -126,64 +124,20 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
   }
   memory_pd_mmio_.emplace(std::move(memory_pd_mmio.value()));
 
-  // TODO(fxb/318736574) : Replace with GetDeviceInfo.
   zx::result info_result = pdev.GetBoardInfo();
   if (info_result.is_error()) {
     fdf::error("Failed to get board info: {}", info_result);
     return info_result.take_error();
   }
-  const auto& info = info_result.value();
+  const std::string& board_name = info_result->board_name;
 
-  uint32_t nna_pid = 0;
-  if (info.vid == PDEV_VID_AMLOGIC) {
-    nna_pid = info.pid;
-  } else if (info.vid == PDEV_VID_GOOGLE) {
-    switch (info.pid) {
-      case PDEV_PID_SHERLOCK:
-        nna_pid = PDEV_PID_AMLOGIC_T931;
-        break;
-      case PDEV_PID_NELSON:
-        nna_pid = PDEV_PID_AMLOGIC_S905D3;
-        break;
-      default:
-        fdf::error("unhandled PID {:#x} for VID {:#x}", info.pid, info.vid);
-        return zx::error(ZX_ERR_INVALID_ARGS);
-    }
-  } else if (info.vid == PDEV_VID_KHADAS) {
-    switch (info.pid) {
-      case PDEV_PID_VIM3:
-        nna_pid = PDEV_PID_AMLOGIC_A311D;
-        break;
-      default:
-        fdf::error("unhandled PID {:#x} for VID {:#x}", info.pid, info.vid);
-        return zx::error(ZX_ERR_INVALID_ARGS);
-    }
+  if (board_name == "sherlock" || board_name == "vim3") {
+    nna_block_ = T931NnaBlock;
+  } else if (board_name == "nelson") {
+    nna_block_ = S905d3NnaBlock;
   } else {
-    fdf::error("unhandled VID {:#x}", info.vid);
+    fdf::error("unhandled board: {}", board_name);
     return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-
-  switch (nna_pid) {
-    case PDEV_PID_AMLOGIC_A311D:
-    case PDEV_PID_AMLOGIC_T931:
-      nna_block_ = T931NnaBlock;
-      break;
-    case PDEV_PID_AMLOGIC_S905D3:
-      nna_block_ = S905d3NnaBlock;
-      break;
-    case PDEV_PID_AMLOGIC_A5: {
-      nna_block_ = A5NnaBlock;
-      zx::result result = pdev.GetSmc(0);
-      if (result.is_error()) {
-        fdf::error("unable to get sip monitor handle: {}", result);
-        return result.take_error();
-      }
-      smc_monitor_ = std::move(result.value());
-      break;
-    }
-    default:
-      fdf::error("unhandled PID {:#x}", nna_pid);
-      return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   const bool is_power_domain = nna_block_.nna_power_version == kNnaPowerDomain;

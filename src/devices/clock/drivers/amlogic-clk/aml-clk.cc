@@ -5,7 +5,6 @@
 #include "aml-clk.h"
 
 #include <fidl/fuchsia.hardware.clock/cpp/wire.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <string.h>
@@ -15,12 +14,8 @@
 #include <fbl/auto_lock.h>
 #include <soc/aml-meson/aml-clk-common.h>
 
-#include "aml-a1-blocks.h"
-#include "aml-a5-blocks.h"
-#include "aml-axg-blocks.h"
 #include "aml-g12a-blocks.h"
 #include "aml-g12b-blocks.h"
-#include "aml-gxl-blocks.h"
 #include "aml-sm1-blocks.h"
 
 namespace amlogic_clock {
@@ -28,146 +23,64 @@ namespace amlogic_clock {
 #define MSR_WAIT_BUSY_RETRIES 5
 #define MSR_WAIT_BUSY_TIMEOUT_US 10000
 
-zx_status_t AmlClock::PopulateRegisterBlocks(uint32_t device_id, fdf::PDev& pdev) {
+zx_status_t AmlClock::PopulateRegisterBlocks(std::string_view board_name) {
   // Populate the correct register blocks.
-  switch (device_id) {
-    case PDEV_DID_AMLOGIC_AXG_CLK: {
-      // Gauss
-      gates_ = axg_clk_gates;
-      gate_count_ = std::size(axg_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
-      break;
+  if (board_name == "astro") {
+    // S905D2 / G12A
+    clk_msr_offsets_ = g12a_clk_msr;
+
+    clk_table_ = static_cast<const char* const*>(g12a_clk_table);
+    clk_table_count_ = std::size(g12a_clk_table);
+
+    gates_ = g12a_clk_gates;
+    gate_count_ = std::size(g12a_clk_gates);
+    meson_gate_enable_count_.resize(gate_count_);
+
+    InitHiu();
+
+    constexpr size_t cpu_clk_count = std::size(g12a_cpu_clks);
+    cpu_clks_.reserve(cpu_clk_count);
+    for (const auto& g12a_cpu_clk : g12a_cpu_clks) {
+      cpu_clks_.emplace_back(&hiu_mmio_.value(), g12a_cpu_clk.reg, &pllclk_[g12a_cpu_clk.pll],
+                             g12a_cpu_clk.initial_hz);
     }
-    case PDEV_DID_AMLOGIC_GXL_CLK: {
-      gates_ = gxl_clk_gates;
-      gate_count_ = std::size(gxl_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
-      break;
+  } else if (board_name == "sherlock" || board_name == "vim3") {
+    // T931 / A311D / G12B
+    clk_msr_offsets_ = g12b_clk_msr;
+
+    clk_table_ = static_cast<const char* const*>(g12b_clk_table);
+    clk_table_count_ = std::size(g12b_clk_table);
+
+    gates_ = g12b_clk_gates;
+    gate_count_ = std::size(g12b_clk_gates);
+    meson_gate_enable_count_.resize(gate_count_);
+
+    InitHiu();
+
+    constexpr size_t cpu_clk_count = std::size(g12b_cpu_clks);
+    cpu_clks_.reserve(cpu_clk_count);
+    for (const auto& g12b_cpu_clk : g12b_cpu_clks) {
+      cpu_clks_.emplace_back(&hiu_mmio_.value(), g12b_cpu_clk.reg, &pllclk_[g12b_cpu_clk.pll],
+                             g12b_cpu_clk.initial_hz);
     }
-    case PDEV_DID_AMLOGIC_G12A_CLK: {
-      // Astro
-      clk_msr_offsets_ = g12a_clk_msr;
+  } else if (board_name == "nelson") {
+    // S905D3 / SM1
+    clk_msr_offsets_ = sm1_clk_msr;
 
-      clk_table_ = static_cast<const char* const*>(g12a_clk_table);
-      clk_table_count_ = std::size(g12a_clk_table);
+    clk_table_ = static_cast<const char* const*>(sm1_clk_table);
+    clk_table_count_ = std::size(sm1_clk_table);
 
-      gates_ = g12a_clk_gates;
-      gate_count_ = std::size(g12a_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
+    gates_ = sm1_clk_gates;
+    gate_count_ = std::size(sm1_clk_gates);
+    meson_gate_enable_count_.resize(gate_count_);
 
-      InitHiu();
+    muxes_ = sm1_muxes;
+    mux_count_ = std::size(sm1_muxes);
 
-      constexpr size_t cpu_clk_count = std::size(g12a_cpu_clks);
-      cpu_clks_.reserve(cpu_clk_count);
-      for (const auto& g12a_cpu_clk : g12a_cpu_clks) {
-        cpu_clks_.emplace_back(&hiu_mmio_.value(), g12a_cpu_clk.reg, &pllclk_[g12a_cpu_clk.pll],
-                               g12a_cpu_clk.initial_hz);
-      }
-
-      break;
-    }
-    case PDEV_DID_AMLOGIC_G12B_CLK: {
-      // Sherlock
-      clk_msr_offsets_ = g12b_clk_msr;
-
-      clk_table_ = static_cast<const char* const*>(g12b_clk_table);
-      clk_table_count_ = std::size(g12b_clk_table);
-
-      gates_ = g12b_clk_gates;
-      gate_count_ = std::size(g12b_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
-
-      InitHiu();
-
-      constexpr size_t cpu_clk_count = std::size(g12b_cpu_clks);
-      cpu_clks_.reserve(cpu_clk_count);
-      for (const auto& g12b_cpu_clk : g12b_cpu_clks) {
-        cpu_clks_.emplace_back(&hiu_mmio_.value(), g12b_cpu_clk.reg, &pllclk_[g12b_cpu_clk.pll],
-                               g12b_cpu_clk.initial_hz);
-      }
-
-      break;
-    }
-    case PDEV_DID_AMLOGIC_SM1_CLK: {
-      // Nelson
-      clk_msr_offsets_ = sm1_clk_msr;
-
-      clk_table_ = static_cast<const char* const*>(sm1_clk_table);
-      clk_table_count_ = std::size(sm1_clk_table);
-
-      gates_ = sm1_clk_gates;
-      gate_count_ = std::size(sm1_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
-
-      muxes_ = sm1_muxes;
-      mux_count_ = std::size(sm1_muxes);
-
-      InitHiu();
-
-      break;
-    }
-    case PDEV_DID_AMLOGIC_A5_CLK: {
-      // AV400
-      uint32_t chip_id = PDEV_PID_AMLOGIC_A5;
-
-      zx::result smc_resource = pdev.GetSmc(0);
-      if (smc_resource.is_error()) {
-        fdf::error("Failed to get SMC: {}", smc_resource);
-        return smc_resource.status_value();
-      }
-
-      clk_msr_offsets_ = a5_clk_msr;
-
-      clk_table_ = static_cast<const char* const*>(a5_clk_table);
-      clk_table_count_ = std::size(a5_clk_table);
-
-      gates_ = a5_clk_gates;
-      gate_count_ = std::size(a5_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
-
-      muxes_ = a5_muxes;
-      mux_count_ = std::size(a5_muxes);
-
-      pll_count_ = a5::PLL_COUNT;
-      InitHiuA5();
-
-      constexpr size_t cpu_clk_count = std::size(a5_cpu_clks);
-      cpu_clks_.reserve(cpu_clk_count);
-      // For A5, there is only 1 CPU clock
-      cpu_clks_.emplace_back(&hiu_mmio_.value(), a5_cpu_clks[0].reg, &pllclk_[a5_cpu_clks[0].pll],
-                             a5_cpu_clks[0].initial_hz, chip_id, std::move(smc_resource.value()));
-
-      break;
-    }
-    case PDEV_DID_AMLOGIC_A1_CLK: {
-      // clover
-      uint32_t chip_id = PDEV_PID_AMLOGIC_A1;
-      clk_msr_offsets_ = a1_clk_msr;
-
-      clk_table_ = static_cast<const char* const*>(a1_clk_table);
-      clk_table_count_ = std::size(a1_clk_table);
-
-      gates_ = a1_clk_gates;
-      gate_count_ = std::size(a1_clk_gates);
-      meson_gate_enable_count_.resize(gate_count_);
-
-      muxes_ = a1_muxes;
-      mux_count_ = std::size(a1_muxes);
-
-      pll_count_ = a1::PLL_COUNT;
-      InitHiuA1();
-
-      constexpr size_t cpu_clk_count = std::size(a1_cpu_clks);
-      cpu_clks_.reserve(cpu_clk_count);
-      // For A1, there is only 1 CPU clock
-      cpu_clks_.emplace_back(&cpuctrl_mmio_.value(), a1_cpu_clks[0].reg,
-                             &pllclk_[a1_cpu_clks[0].pll], a1_cpu_clks[0].initial_hz, chip_id);
-
-      break;
-    }
-    default:
-      fdf::error("Unsupported SOC DID: {}", device_id);
-      return ZX_ERR_INVALID_ARGS;
+    InitHiu();
+  } else {
+    fdf::error("Unsupported board: {}", board_name);
+    return ZX_ERR_INVALID_ARGS;
   }
   return ZX_OK;
 }
@@ -219,51 +132,12 @@ zx::result<> AmlClock::Start(fdf::DriverContext context) {
     dosbus_mmio_.emplace(std::move(dosbus_mmio.value()));
   }
 
-  // Use the Pdev Device Info to determine if we've been provided with two
-  // MMIO regions.
+  // Use the Pdev Device Info to determine if we've been provided with an MSR
+  // MMIO region.
   zx::result device_info = pdev.GetDeviceInfo();
   if (device_info.is_error()) {
     fdf::error("Failed to get device info: {}", device_info);
     return device_info.take_error();
-  }
-
-  if (device_info->vid == PDEV_VID_GENERIC && device_info->pid == PDEV_PID_GENERIC &&
-      device_info->did == PDEV_DID_DEVICETREE_NODE) {
-    // TODO(https://fxbug.dev/318736574) : Remove and rely only on GetDeviceInfo.
-    zx::result board_info = pdev.GetBoardInfo();
-    if (board_info.is_error()) {
-      fdf::error("Failed to get board info: {}", board_info);
-      return board_info.take_error();
-    }
-
-    if (board_info->vid == PDEV_VID_KHADAS) {
-      switch (board_info->pid) {
-        case PDEV_PID_VIM3:
-          device_info->pid = PDEV_PID_AMLOGIC_A311D;
-          device_info->did = PDEV_DID_AMLOGIC_G12B_CLK;
-          break;
-        default:
-          fdf::error("Unsupported PID 0x{:x} for VID 0x{:x}", board_info->pid, board_info->vid);
-          return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-    } else if (board_info->vid == PDEV_VID_GOOGLE) {
-      switch (board_info->pid) {
-        case PDEV_PID_ASTRO:
-          device_info->pid = PDEV_PID_AMLOGIC_S905D2;
-          device_info->did = PDEV_DID_AMLOGIC_G12A_CLK;
-          break;
-        case PDEV_PID_SHERLOCK:
-          device_info->pid = PDEV_PID_AMLOGIC_T931;
-          device_info->did = PDEV_DID_AMLOGIC_G12B_CLK;
-          break;
-        default:
-          fdf::error("Unsupported PID 0x{:x} for VID 0x{:x}", board_info->pid, board_info->vid);
-          return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-    } else {
-      fdf::error("Unsupported VID 0x{:x}", board_info->vid);
-      return zx::error(ZX_ERR_INVALID_ARGS);
-    }
   }
 
   if (device_info->mmio_count > kMsrMmio) {
@@ -275,17 +149,13 @@ zx::result<> AmlClock::Start(fdf::DriverContext context) {
     msr_mmio_ = std::move(msr_mmio.value());
   }
 
-  // For A1, this register is within cpuctrl mmio
-  if (device_info->pid == PDEV_PID_AMLOGIC_A1 && device_info->mmio_count > kCpuCtrlMmio) {
-    zx::result cpuctrl_mmio = pdev.MapMmio(kCpuCtrlMmio);
-    if (cpuctrl_mmio.is_error()) {
-      fdf::error("Failed to map cpuctrl mmio: {}", cpuctrl_mmio);
-      return cpuctrl_mmio.take_error();
-    }
-    cpuctrl_mmio_ = std::move(cpuctrl_mmio.value());
+  zx::result board_info = pdev.GetBoardInfo();
+  if (board_info.is_error()) {
+    fdf::error("Failed to get board info: {}", board_info);
+    return board_info.take_error();
   }
 
-  zx_status_t status = PopulateRegisterBlocks(device_info->did, pdev);
+  zx_status_t status = PopulateRegisterBlocks(board_info->board_name);
   if (status != ZX_OK) {
     fdf::error("Failed to populate register blocks: {}", zx_status_get_string(status));
     return zx::error(status);
@@ -796,24 +666,6 @@ void AmlClock::InitHiu() {
   for (unsigned int pllnum = 0; pllnum < pll_count_; pllnum++) {
     const hhi_plls_t pll = static_cast<hhi_plls_t>(pllnum);
     pllclk_.emplace_back(pll, &*hiudev_);
-    pllclk_[pllnum].Init();
-  }
-}
-
-void AmlClock::InitHiuA5() {
-  pllclk_.reserve(pll_count_);
-  for (unsigned int pllnum = 0; pllnum < pll_count_; pllnum++) {
-    auto plldev = a5::CreatePllDevice(&dosbus_mmio_.value(), pllnum);
-    pllclk_.emplace_back(std::move(plldev));
-    pllclk_[pllnum].Init();
-  }
-}
-
-void AmlClock::InitHiuA1() {
-  pllclk_.reserve(pll_count_);
-  for (unsigned int pllnum = 0; pllnum < pll_count_; pllnum++) {
-    auto plldev = a1::CreatePllDevice(&dosbus_mmio_.value(), pllnum);
-    pllclk_.emplace_back(std::move(plldev));
     pllclk_[pllnum].Init();
   }
 }

@@ -5,7 +5,6 @@
 #include "aml-gpio.h"
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/wire_test_base.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 
 #include <gtest/gtest.h>
@@ -44,7 +43,6 @@ zx_status_t zx_object_get_info(zx_handle_t handle, uint32_t topic, void* buffer,
 namespace gpio {
 
 // TODO(531774305): Switch to fake-platform-device and remove this.
-template <uint32_t kPid>
 class FakePlatformDevice final
     : public fidl::testing::WireTestBase<fuchsia_hardware_platform_device::Device> {
  public:
@@ -99,8 +97,13 @@ class FakePlatformDevice final
   void GetNodeDeviceInfo(GetNodeDeviceInfoCompleter::Sync& completer) override {
     fidl::Arena arena;
     auto info = fuchsia_hardware_platform_device::wire::NodeDeviceInfo::Builder(arena);
-    completer.ReplySuccess(
-        info.vid(PDEV_VID_AMLOGIC).pid(kPid).irq_count(interrupt_count_).Build());
+    completer.ReplySuccess(info.irq_count(interrupt_count_).Build());
+  }
+
+  void GetBoardInfo(GetBoardInfoCompleter::Sync& completer) override {
+    fidl::Arena arena;
+    auto info = fuchsia_hardware_platform_device::wire::BoardInfo::Builder(arena);
+    completer.ReplySuccess(info.board_name("astro").Build());
   }
 
   void GetMetadata(fuchsia_hardware_platform_device::wire::DeviceGetMetadataRequest* request,
@@ -161,7 +164,6 @@ class TestAmlGpioDriver : public AmlGpioDriver {
   }
 };
 
-template <uint32_t kPid>
 class FakeAmlGpioTestEnvironment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
@@ -179,40 +181,38 @@ class FakeAmlGpioTestEnvironment : public fdf_testing::Environment {
   ddk_mock::MockMmioRegRegion& mmio() { return mmio_gpio_; }
   ddk_mock::MockMmioRegRegion& ao_mmio() { return mmio_gpio_ao_; }
   ddk_mock::MockMmioRegRegion& interrupt_mmio() { return mmio_interrupt_; }
-  FakePlatformDevice<kPid>& pdev() { return pdev_; }
+  FakePlatformDevice& pdev() { return pdev_; }
 
  private:
   ddk_mock::MockMmioRegRegion mmio_gpio_{sizeof(uint32_t), kGpioRegSize};
   ddk_mock::MockMmioRegRegion mmio_gpio_ao_{sizeof(uint32_t), kGpioRegSize};
   ddk_mock::MockMmioRegRegion mmio_interrupt_{sizeof(uint32_t), kInterruptRegSize,
                                               kInterruptRegOffset};
-  FakePlatformDevice<kPid> pdev_{mmio_gpio_.GetMmioBuffer(), mmio_gpio_ao_.GetMmioBuffer(),
-                                 mmio_interrupt_.GetMmioBuffer()};
+  FakePlatformDevice pdev_{mmio_gpio_.GetMmioBuffer(), mmio_gpio_ao_.GetMmioBuffer(),
+                           mmio_interrupt_.GetMmioBuffer()};
 };
 
-template <uint32_t kPid>
 class FixtureConfig final {
  public:
   using DriverType = TestAmlGpioDriver;
-  using EnvironmentType = FakeAmlGpioTestEnvironment<kPid>;
+  using EnvironmentType = FakeAmlGpioTestEnvironment;
 };
 
-template <uint32_t kPid>
 class AmlGpioTestBase : public testing::Test {
  public:
   void SetUp() override {}
   void TearDown() override {}
 
  protected:
-  void CheckA113GetInterrupt(uint32_t expected_kernel_interrupt_flags,
-                             uint32_t expected_register_polarity_values) {
+  void CheckGetInterrupt(uint32_t expected_kernel_interrupt_flags,
+                         uint32_t expected_register_polarity_values) {
     driver_test_.RunInEnvironmentTypeContext([&](auto& env) {
       env.pdev().SetExpectedInterruptFlags(expected_kernel_interrupt_flags);
       auto& interrupt_mmio = env.interrupt_mmio();
       interrupt_mmio[0x3c20 * sizeof(uint32_t)].ExpectRead(expected_register_polarity_values);
 
       // Modify IRQ index for IRQ pin.
-      interrupt_mmio[0x3c21 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000048);
+      interrupt_mmio[0x3c21 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000017);
       // Interrupt select filter.
       interrupt_mmio[0x3c23 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000007);
     });
@@ -239,12 +239,12 @@ class AmlGpioTestBase : public testing::Test {
         [callback = std::move(callback)](auto& env) mutable { callback(env.interrupt_mmio()); });
   }
 
-  void WithPDev(fit::callback<void(FakePlatformDevice<kPid>&)> callback) {
+  void WithPDev(fit::callback<void(FakePlatformDevice&)> callback) {
     driver_test_.RunInEnvironmentTypeContext(
         [callback = std::move(callback)](auto& env) mutable { callback(env.pdev()); });
   }
 
-  fdf_testing::BackgroundDriverTest<FixtureConfig<kPid>>& driver_test() { return driver_test_; }
+  fdf_testing::BackgroundDriverTest<FixtureConfig>& driver_test() { return driver_test_; }
   fdf::WireSyncClient<fuchsia_hardware_pinimpl::PinImpl>& client() { return client_; }
 
  private:
@@ -253,12 +253,12 @@ class AmlGpioTestBase : public testing::Test {
     mmio_reg.ExpectRead(read_value).ExpectWrite(expected_write_value);
   }
 
-  fdf_testing::BackgroundDriverTest<FixtureConfig<kPid>> driver_test_;
+  fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test_;
   fdf::WireSyncClient<fuchsia_hardware_pinimpl::PinImpl> client_;
 };
 
-template <uint32_t kPid, bool kSuspendEnabled = false>
-class AmlGpioTest : public AmlGpioTestBase<kPid> {
+template <bool kSuspendEnabled = false>
+class AmlGpioTest : public AmlGpioTestBase {
  public:
   void SetUp() override {
     fuchsia_hardware_pin::Configuration pin_config{{.wake_vector = std::optional<bool>(true)}};
@@ -273,32 +273,30 @@ class AmlGpioTest : public AmlGpioTestBase<kPid> {
             },
     }};
 
-    AmlGpioTestBase<kPid>::WithPDev([&](auto& pdev) {
+    WithPDev([&](auto& pdev) {
       pdev.SetInterruptCount(8);
       pdev.SetMetadata(metadata);
     });
 
     aml_gpio_config::Config fake_config{{.suspend_enabled = kSuspendEnabled}};
-    ASSERT_OK(AmlGpioTestBase<kPid>::driver_test().StartDriverWithCustomStartArgs(
+    ASSERT_OK(driver_test().StartDriverWithCustomStartArgs(
         [&](fdf::DriverStartArgs& start_args) { start_args.config(fake_config.ToVmo()); }));
 
     // Wait for initialization to complete in background.
-    AmlGpioTestBase<kPid>::driver_test().runtime().RunUntil([&]() {
-      return AmlGpioTestBase<kPid>::driver_test().RunInNodeContext(
-          fit::callback<bool(fdf_testing::TestNode&)>(
-              [&](fdf_testing::TestNode& node) { return node.children().contains("aml-gpio"); }));
+    driver_test().runtime().RunUntil([&]() {
+      return driver_test().RunInNodeContext(fit::callback<bool(fdf_testing::TestNode&)>(
+          [&](fdf_testing::TestNode& node) { return node.children().contains("aml-gpio"); }));
     });
 
-    zx::result client = AmlGpioTestBase<kPid>::driver_test()
-                            .template Connect<fuchsia_hardware_pinimpl::Service::Device>();
+    zx::result client = driver_test().template Connect<fuchsia_hardware_pinimpl::Service::Device>();
     ASSERT_OK(client);
-    AmlGpioTestBase<kPid>::client().Bind(std::move(client.value()));
+    this->client().Bind(std::move(client.value()));
   }
 
   void TearDown() override {
-    ASSERT_OK(AmlGpioTestBase<kPid>::driver_test().StopDriver());
+    ASSERT_OK(driver_test().StopDriver());
 
-    AmlGpioTestBase<kPid>::driver_test().RunInEnvironmentTypeContext([](auto& env) {
+    driver_test().RunInEnvironmentTypeContext([](auto& env) {
       env.mmio().VerifyAll();
       env.ao_mmio().VerifyAll();
       env.interrupt_mmio().VerifyAll();
@@ -306,47 +304,10 @@ class AmlGpioTest : public AmlGpioTestBase<kPid> {
   }
 };
 
-using A113AmlGpioTest = AmlGpioTest<PDEV_PID_AMLOGIC_A113>;
-using S905d2AmlGpioTest = AmlGpioTest<PDEV_PID_AMLOGIC_S905D2>;
-using WakeableAmlGpioTest = AmlGpioTest<PDEV_PID_AMLOGIC_S905D2, /*kSuspendEnabled=*/true>;
+using S905d2AmlGpioTest = AmlGpioTest</*kSuspendEnabled=*/false>;
+using WakeableAmlGpioTest = AmlGpioTest</*kSuspendEnabled=*/true>;
 
 // PinImplSetAltFunction Tests
-TEST_F(A113AmlGpioTest, A113AltMode1) {
-  WithMmio([](auto& mmio_region) {
-    mmio_region[0x24 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000001);
-  });
-
-  fdf::Arena arena('GPIO');
-  auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena).function(1).Build();
-  fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x00, config);
-  ASSERT_TRUE(result.ok());
-  EXPECT_TRUE(result->is_ok());
-}
-
-TEST_F(A113AmlGpioTest, A113AltMode2) {
-  WithMmio([](auto& mmio_region) {
-    mmio_region[0x26 * sizeof(uint32_t)].ExpectRead(0x00000009 << 8).ExpectWrite(0x00000005 << 8);
-  });
-
-  fdf::Arena arena('GPIO');
-  auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena).function(5).Build();
-  fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x12, config);
-  ASSERT_TRUE(result.ok());
-  EXPECT_TRUE(result->is_ok());
-}
-
-TEST_F(A113AmlGpioTest, A113AltMode3) {
-  WithAoMmio([](auto& ao_mmio) {
-    ao_mmio[0x05 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000005 << 16);
-  });
-
-  fdf::Arena arena('GPIO');
-  auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena).function(5).Build();
-  fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x56, config);
-  ASSERT_TRUE(result.ok());
-  EXPECT_TRUE(result->is_ok());
-}
-
 TEST_F(S905d2AmlGpioTest, S905d2AltMode) {
   WithMmio([](auto& mmio) {
     mmio[0xb6 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000001);
@@ -401,7 +362,7 @@ TEST_F(S905d2AmlGpioTest, S905d2SdioDataCmdAltMode) {
   EXPECT_EQ(result.value()->new_config.function(), 1u);
 }
 
-TEST_F(A113AmlGpioTest, AltModeFail1) {
+TEST_F(S905d2AmlGpioTest, AltModeFail1) {
   fdf::Arena arena('GPIO');
   auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena).function(16).Build();
   fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x00, config);
@@ -409,7 +370,7 @@ TEST_F(A113AmlGpioTest, AltModeFail1) {
   EXPECT_FALSE(result->is_ok());
 }
 
-TEST_F(A113AmlGpioTest, AltModeFail2) {
+TEST_F(S905d2AmlGpioTest, AltModeFail2) {
   fdf::Arena arena('GPIO');
   auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena).function(1).Build();
   fdf::WireUnownedResult result = client().buffer(arena)->Configure(0xFFFF, config);
@@ -418,84 +379,6 @@ TEST_F(A113AmlGpioTest, AltModeFail2) {
 }
 
 // PinImplConfigIn Tests
-TEST_F(A113AmlGpioTest, A113NoPull0) {
-  WithMmio([](auto& mmio) {
-    mmio[0x12 * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // oen
-    mmio[0x3c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // pull
-    mmio[0x4a * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFE);  // pull_en
-  });
-
-  fdf::Arena arena('GPIO');
-  auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena)
-                    .pull(fuchsia_hardware_pin::Pull::kNone)
-                    .Build();
-
-  {
-    fdf::WireUnownedResult result = client().buffer(arena)->Configure(0, config);
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-  }
-
-  {
-    fdf::WireUnownedResult result =
-        client().buffer(arena)->SetBufferMode(0, fuchsia_hardware_gpio::BufferMode::kInput);
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-  }
-}
-
-TEST_F(A113AmlGpioTest, A113NoPullMid) {
-  WithMmio([](auto& mmio) {
-    mmio[0x12 * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // oen
-    mmio[0x3c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // pull
-    mmio[0x4a * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFBFFFF);  // pull_en
-  });
-
-  fdf::Arena arena('GPIO');
-  auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena)
-                    .pull(fuchsia_hardware_pin::Pull::kNone)
-                    .Build();
-
-  {
-    fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x12, config);
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-  }
-
-  {
-    fdf::WireUnownedResult result =
-        client().buffer(arena)->SetBufferMode(0x12, fuchsia_hardware_gpio::BufferMode::kInput);
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-  }
-}
-
-TEST_F(A113AmlGpioTest, A113NoPullHigh) {
-  WithAoMmio([](auto& ao_mmio) {
-    ao_mmio[0x08 * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // oen
-    ao_mmio[0x0b * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // pull
-    ao_mmio[0x0b * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFEFFFF);  // pull_en
-  });
-
-  fdf::Arena arena('GPIO');
-  auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena)
-                    .pull(fuchsia_hardware_pin::Pull::kNone)
-                    .Build();
-
-  {
-    fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x56, config);
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-  }
-
-  {
-    fdf::WireUnownedResult result =
-        client().buffer(arena)->SetBufferMode(0x56, fuchsia_hardware_gpio::BufferMode::kInput);
-    ASSERT_TRUE(result.ok());
-    EXPECT_TRUE(result->is_ok());
-  }
-}
-
 TEST_F(S905d2AmlGpioTest, S905d2NoPull0) {
   WithMmio([](auto& mmio) {
     mmio[0x1c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // oen
@@ -574,7 +457,7 @@ TEST_F(S905d2AmlGpioTest, S905d2PullDown) {
   }
 }
 
-TEST_F(A113AmlGpioTest, A113NoPullFail) {
+TEST_F(S905d2AmlGpioTest, NoPullFail) {
   fdf::Arena arena('GPIO');
   auto config = fuchsia_hardware_pin::wire::Configuration::Builder(arena)
                     .pull(fuchsia_hardware_pin::Pull::kNone)
@@ -585,30 +468,30 @@ TEST_F(A113AmlGpioTest, A113NoPullFail) {
 }
 
 // PinImplConfigOut Tests
-TEST_F(A113AmlGpioTest, A113Out) {
+TEST_F(S905d2AmlGpioTest, S905d2Out) {
   WithMmio([](auto& mmio) {
-    mmio[0x0d * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // output
-    mmio[0x0c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFB);  // oen
+    mmio[0x1d * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // output
+    mmio[0x1c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFB);  // oen
   });
 
   fdf::Arena arena('GPIO');
   fdf::WireUnownedResult result =
-      client().buffer(arena)->SetBufferMode(0x19, fuchsia_hardware_gpio::BufferMode::kOutputHigh);
+      client().buffer(arena)->SetBufferMode(0x02, fuchsia_hardware_gpio::BufferMode::kOutputHigh);
 
   ASSERT_TRUE(result.ok());
   EXPECT_TRUE(result->is_ok());
 }
 
 // PinImplRead Tests
-TEST_F(A113AmlGpioTest, A113Read) {
+TEST_F(S905d2AmlGpioTest, S905d2Read) {
   WithMmio([](auto& mmio) {
-    mmio[0x12 * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // oen
-    mmio[0x3c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // pull
-    mmio[0x4a * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFDF);  // pull_en
+    mmio[0x1c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // oen
+    mmio[0x3e * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFF);  // pull
+    mmio[0x4c * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFDF);  // pull_en
 
-    mmio[0x14 * sizeof(uint32_t)].ExpectRead(0x00000020);  // read 0x01.
-    mmio[0x14 * sizeof(uint32_t)].ExpectRead(0x00000000);  // read 0x00.
-    mmio[0x14 * sizeof(uint32_t)].ExpectRead(0x00000020);  // read 0x01.
+    mmio[0x1e * sizeof(uint32_t)].ExpectRead(0x00000020);  // read 0x01.
+    mmio[0x1e * sizeof(uint32_t)].ExpectRead(0x00000000);  // read 0x00.
+    mmio[0x1e * sizeof(uint32_t)].ExpectRead(0x00000020);  // read 0x01.
   });
 
   fdf::Arena arena('GPIO');
@@ -653,46 +536,46 @@ TEST_F(A113AmlGpioTest, A113Read) {
 }
 
 // PinImplGetInterrupt Tests
-TEST_F(A113AmlGpioTest, A113GetInterruptFail) {
+TEST_F(S905d2AmlGpioTest, GetInterruptFail) {
   fdf::Arena arena('GPIO');
   fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0xFFFF, {});
   ASSERT_TRUE(result.ok());
   EXPECT_FALSE(result->is_ok());
 }
 
-TEST_F(A113AmlGpioTest, A113GetInterruptEdgeLow) {
+TEST_F(S905d2AmlGpioTest, GetInterruptEdgeLow) {
   // Request edge low polarity. Expect the kernel polarity to be converted to edge high.
-  CheckA113GetInterrupt(ZX_INTERRUPT_MODE_EDGE_HIGH, 0x0001'0001);
+  CheckGetInterrupt(ZX_INTERRUPT_MODE_EDGE_HIGH, 0x0001'0001);
 }
 
-TEST_F(A113AmlGpioTest, A113GetInterruptEdgeHigh) {
+TEST_F(S905d2AmlGpioTest, GetInterruptEdgeHigh) {
   // Request edge high polarity. Expect the kernel polarity to stay as edge high.
-  CheckA113GetInterrupt(ZX_INTERRUPT_MODE_EDGE_HIGH, 0x0000'0001);
+  CheckGetInterrupt(ZX_INTERRUPT_MODE_EDGE_HIGH, 0x0000'0001);
 }
 
-TEST_F(A113AmlGpioTest, A113GetInterruptLevelLow) {
+TEST_F(S905d2AmlGpioTest, GetInterruptLevelLow) {
   // Request level low polarity. Expect the kernel polarity to be converted to level high.
-  CheckA113GetInterrupt(ZX_INTERRUPT_MODE_LEVEL_HIGH, 0x0001'0000);
+  CheckGetInterrupt(ZX_INTERRUPT_MODE_LEVEL_HIGH, 0x0001'0000);
 }
 
-TEST_F(A113AmlGpioTest, A113GetInterruptLevelHigh) {
+TEST_F(S905d2AmlGpioTest, GetInterruptLevelHigh) {
   // Request level high polarity. Expect the kernel polarity to stay as level high.
-  CheckA113GetInterrupt(ZX_INTERRUPT_MODE_LEVEL_HIGH, 0x0000'0000);
+  CheckGetInterrupt(ZX_INTERRUPT_MODE_LEVEL_HIGH, 0x0000'0000);
 }
 
 // PinImplReleaseInterrupt Tests
-TEST_F(A113AmlGpioTest, A113ReleaseInterruptFail) {
+TEST_F(S905d2AmlGpioTest, ReleaseInterruptFail) {
   fdf::Arena arena('GPIO');
   fdf::WireUnownedResult result = client().buffer(arena)->ReleaseInterrupt(0x66);
   ASSERT_TRUE(result.ok());
   EXPECT_FALSE(result->is_ok());
 }
 
-TEST_F(A113AmlGpioTest, A113ReleaseInterrupt) {
+TEST_F(S905d2AmlGpioTest, ReleaseInterrupt) {
   WithInterruptMmio([](auto& interrupt_mmio) {
     interrupt_mmio[0x3c21 * sizeof(uint32_t)]
         .ExpectRead(0x00000000)
-        .ExpectWrite(0x00000048);  // modify
+        .ExpectWrite(0x00000017);  // modify
     interrupt_mmio[0x3c20 * sizeof(uint32_t)].ExpectRead(0x00010001);
     interrupt_mmio[0x3c23 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000007);
   });
@@ -713,11 +596,11 @@ TEST_F(A113AmlGpioTest, A113ReleaseInterrupt) {
 }
 
 // PinImplConfigureInterrupt Tests
-TEST_F(A113AmlGpioTest, A113ConfigureInterrupt) {
+TEST_F(S905d2AmlGpioTest, ConfigureInterrupt) {
   WithInterruptMmio([](auto& interrupt_mmio) {
     interrupt_mmio[0x3c21 * sizeof(uint32_t)]
         .ExpectRead(0x00000000)
-        .ExpectWrite(0x00000048);  // modify
+        .ExpectWrite(0x00000017);  // modify
     interrupt_mmio[0x3c20 * sizeof(uint32_t)].ExpectRead(0x00010001);
     interrupt_mmio[0x3c23 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000007);
     interrupt_mmio[0x3c20 * sizeof(uint32_t)]
@@ -780,7 +663,7 @@ TEST_F(A113AmlGpioTest, A113ConfigureInterrupt) {
   }
 }
 
-TEST_F(A113AmlGpioTest, A113ConfigureThenGetInterrupt) {
+TEST_F(S905d2AmlGpioTest, ConfigureThenGetInterrupt) {
   fdf::Arena arena('GPIO');
 
   // Configuring the interrupt first should not result in any MMIO accesses.
@@ -797,7 +680,7 @@ TEST_F(A113AmlGpioTest, A113ConfigureThenGetInterrupt) {
 
   WithInterruptMmio([](auto& interrupt_mmio) {
     interrupt_mmio[0x3c20 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000001);
-    interrupt_mmio[0x3c21 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000048);
+    interrupt_mmio[0x3c21 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000017);
     interrupt_mmio[0x3c23 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000007);
   });
 
@@ -809,15 +692,6 @@ TEST_F(A113AmlGpioTest, A113ConfigureThenGetInterrupt) {
 }
 
 // PinImplSetDriveStrength Tests
-TEST_F(A113AmlGpioTest, A113SetDriveStrength) {
-  fdf::Arena arena('GPIO');
-  auto config =
-      fuchsia_hardware_pin::wire::Configuration::Builder(arena).drive_strength_ua(2).Build();
-  fdf::WireUnownedResult result = client().buffer(arena)->Configure(0x87, config);
-  ASSERT_TRUE(result.ok());
-  EXPECT_FALSE(result->is_ok());
-}
-
 TEST_F(S905d2AmlGpioTest, S905d2SetDriveStrength) {
   WithAoMmio([](auto& ao_mmio) {
     ao_mmio[0x08 * sizeof(uint32_t)].ExpectRead(0xFFFFFFFF).ExpectWrite(0xFFFFFFFB);
@@ -891,11 +765,11 @@ TEST_F(WakeableAmlGpioTest, WakeableInterruptOption) {
   EXPECT_TRUE(result->is_ok());
 }
 
-TEST_F(A113AmlGpioTest, DestroyInterruptOnRelease) {
+TEST_F(S905d2AmlGpioTest, DestroyInterruptOnRelease) {
   WithInterruptMmio([](auto& interrupt_mmio) {
     interrupt_mmio[0x3c21 * sizeof(uint32_t)]
         .ExpectRead(0x00000000)
-        .ExpectWrite(0x00000048);  // modify
+        .ExpectWrite(0x00000017);  // modify
     interrupt_mmio[0x3c20 * sizeof(uint32_t)].ExpectRead(0x00010001);
     interrupt_mmio[0x3c23 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x00000007);
   });
@@ -923,7 +797,7 @@ TEST_F(A113AmlGpioTest, DestroyInterruptOnRelease) {
   EXPECT_EQ(interrupt.wait(nullptr), ZX_ERR_CANCELED);
 }
 
-TEST_F(A113AmlGpioTest, ExceedProvidedInterrupts) {
+TEST_F(S905d2AmlGpioTest, ExceedProvidedInterrupts) {
   fdf::Arena arena('GPIO');
 
   WithPDev([](auto& pdev) { pdev.SetExpectedInterruptFlags(ZX_INTERRUPT_MODE_LEVEL_HIGH); });
@@ -985,8 +859,8 @@ TEST_F(A113AmlGpioTest, ExceedProvidedInterrupts) {
   }
 }
 
-using A113AmlGpioStartTest = AmlGpioTestBase<PDEV_PID_AMLOGIC_A113>;
-TEST_F(A113AmlGpioStartTest, TooManyProvidedInterrupts) {
+using AmlGpioStartTest = AmlGpioTestBase;
+TEST_F(AmlGpioStartTest, TooManyProvidedInterrupts) {
   WithPDev([](auto& pdev) { pdev.SetInterruptCount(9); });
 
   aml_gpio_config::Config fake_config{{.suspend_enabled = false}};
@@ -998,7 +872,7 @@ TEST_F(A113AmlGpioStartTest, TooManyProvidedInterrupts) {
             ZX_ERR_INVALID_ARGS);
 }
 
-TEST_F(A113AmlGpioStartTest, TooManyWakeableInterrupts) {
+TEST_F(AmlGpioStartTest, TooManyWakeableInterrupts) {
   fuchsia_hardware_pin::Configuration pin_1_config{{.wake_vector = std::optional<bool>(true)}};
   fuchsia_hardware_pin::Configuration pin_2_config{{.wake_vector = std::optional<bool>(true)}};
 

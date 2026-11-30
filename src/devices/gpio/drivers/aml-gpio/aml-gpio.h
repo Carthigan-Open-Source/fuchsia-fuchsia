@@ -58,13 +58,14 @@ class AmlGpio : public fdf::WireServer<fuchsia_hardware_pinimpl::PinImpl> {
   AmlGpio(fidl::ClientEnd<fuchsia_hardware_platform_device::Device> pdev, fdf::MmioBuffer mmio_gpio,
           fdf::MmioBuffer mmio_gpio_ao, fdf::MmioBuffer mmio_interrupt,
           cpp20::span<const AmlGpioBlock> gpio_blocks, const AmlGpioInterrupt* gpio_interrupt,
-          uint32_t pid, fbl::Array<InterruptInfo> irq_info, std::set<uint32_t> wake_vector_pins)
+          bool has_s905d2_sdio_mux, fbl::Array<InterruptInfo> irq_info,
+          std::set<uint32_t> wake_vector_pins)
       : pdev_(std::move(pdev), fdf::Dispatcher::GetCurrent()->async_dispatcher()),
         mmios_{std::move(mmio_gpio), std::move(mmio_gpio_ao)},
         mmio_interrupt_(std::move(mmio_interrupt)),
         gpio_blocks_(gpio_blocks),
         gpio_interrupt_(gpio_interrupt),
-        pid_(pid),
+        has_s905d2_sdio_mux_(has_s905d2_sdio_mux),
         irq_info_(std::move(irq_info)),
         wake_vector_pins_(std::move(wake_vector_pins)) {}
 
@@ -121,7 +122,7 @@ class AmlGpio : public fdf::WireServer<fuchsia_hardware_pinimpl::PinImpl> {
   fdf::MmioBuffer mmio_interrupt_;
   const cpp20::span<const AmlGpioBlock> gpio_blocks_;
   const AmlGpioInterrupt* gpio_interrupt_;
-  const uint32_t pid_;
+  const bool has_s905d2_sdio_mux_;
   fbl::Array<InterruptInfo> irq_info_;
   uint8_t irq_status_{};
   uint8_t wake_irq_status_{};
@@ -150,13 +151,15 @@ class AmlGpioDriver : public fdf::DriverBase2 {
                            fpromise::completer<void, zx_status_t> completer);
   void OnGetBoardInfo(const fuchsia_hardware_platform_device::wire::BoardInfo& board_info,
                       uint32_t irq_count, fpromise::completer<void, zx_status_t> completer);
-  void MapMmios(uint32_t pid, uint32_t irq_count, fpromise::completer<void, zx_status_t> completer);
-  void OnMapMmios(uint32_t pid, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
+  void MapMmios(bool has_s905d2_sdio_mux, uint32_t irq_count,
+                fpromise::completer<void, zx_status_t> completer);
+  void OnMapMmios(bool has_s905d2_sdio_mux, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
                   fpromise::completer<void, zx_status_t> completer);
-  void OnGetMetadata(uint32_t pid, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
+  void OnGetMetadata(bool has_s905d2_sdio_mux, uint32_t irq_count,
+                     std::vector<fdf::MmioBuffer> mmios,
                      const fuchsia_hardware_pinimpl::Metadata& metadata,
                      fpromise::completer<void, zx_status_t> completer);
-  void InitDevice(uint32_t pid, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
+  void InitDevice(bool has_s905d2_sdio_mux, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
                   std::set<uint32_t> wake_vector_pins,
                   fpromise::completer<void, zx_status_t> completer);
   zx::result<> AddNode();

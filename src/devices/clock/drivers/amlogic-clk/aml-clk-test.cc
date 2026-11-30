@@ -4,24 +4,23 @@
 
 #include "aml-clk.h"
 
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/mmio/testing/cpp/test-helper.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/mmio-ptr/fake.h>
 
+#include <string>
+#include <string_view>
+
 #include <soc/aml-a311d/a311d-hw.h>
-#include <soc/aml-meson/a5-clk.h>
 #include <soc/aml-meson/aml-clk-common.h>
-#include <soc/aml-meson/axg-clk.h>
 #include <soc/aml-meson/g12a-clk.h>
 #include <soc/aml-meson/sm1-clk.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
 #include <soc/aml-s912/s912-hw.h>
 
-#include "aml-axg-blocks.h"
 #include "aml-g12a-blocks.h"
 #include "aml-g12b-blocks.h"
 #include "aml-sm1-blocks.h"
@@ -40,10 +39,12 @@ class Environment : public fdf_testing::Environment {
     return zx::ok();
   }
 
-  void SetupPDev(fdf::MmioBuffer hiu_buffer, fdf::MmioBuffer dos_buffer, uint32_t pdev_did) {
+  void SetupPDev(fdf::MmioBuffer hiu_buffer, fdf::MmioBuffer dos_buffer,
+                 std::string_view board_name) {
     fdf_fake::FakePDev::Config pdev_config{
-        .use_fake_smc = true,
-        .device_info = std::make_optional<fdf::PDev::DeviceInfo>({.did = pdev_did})};
+        .device_info = fdf::PDev::DeviceInfo{},
+        .board_info = fdf::PDev::BoardInfo{.board_name = std::string(board_name)},
+    };
     pdev_config.mmios[AmlClock::kHiuMmio] = std::move(hiu_buffer);
     pdev_config.mmios[AmlClock::kDosbusMmio] = std::move(dos_buffer);
     ASSERT_OK(pdev_.SetConfig(std::move(pdev_config)));
@@ -92,17 +93,18 @@ class AmlClockTest : public ::testing::Test {
 
   void TearDown() override { ASSERT_OK(driver_test_.StopDriver()); }
 
-  void InitDriver(fdf::MmioBuffer hiu_buffer, uint32_t pdev_did) {
+  void InitDriver(fdf::MmioBuffer hiu_buffer, std::string_view board_name) {
     auto [_, dos_buffer] = MakeDosbusMmio();
-    InitDriver(std::move(hiu_buffer), std::move(dos_buffer), pdev_did);
+    InitDriver(std::move(hiu_buffer), std::move(dos_buffer), board_name);
   }
 
-  void InitDriver(fdf::MmioBuffer hiu_buffer, fdf::MmioBuffer dos_buffer, uint32_t pdev_did) {
-    driver_test_.RunInEnvironmentTypeContext([hiu_buffer = std::move(hiu_buffer),
-                                              dos_buffer = std::move(dos_buffer),
-                                              pdev_did](Environment& environment) mutable {
-      environment.SetupPDev(std::move(hiu_buffer), std::move(dos_buffer), pdev_did);
-    });
+  void InitDriver(fdf::MmioBuffer hiu_buffer, fdf::MmioBuffer dos_buffer,
+                  std::string_view board_name) {
+    driver_test_.RunInEnvironmentTypeContext(
+        [hiu_buffer = std::move(hiu_buffer), dos_buffer = std::move(dos_buffer),
+         board_name = std::string(board_name)](Environment& environment) mutable {
+          environment.SetupPDev(std::move(hiu_buffer), std::move(dos_buffer), board_name);
+        });
     ASSERT_OK(driver_test_.StartDriver());
     zx::result clock_impl = driver_test_.Connect<fuchsia_hardware_clockimpl::Service::Device>();
     ASSERT_OK(clock_impl);
@@ -111,11 +113,11 @@ class AmlClockTest : public ::testing::Test {
 
   auto clock_impl() { return clock_impl_.buffer(clock_impl_arena_); }
 
-  void TestPlls(const uint32_t pdev_did) {
+  void TestPlls(std::string_view board_name) {
     auto ignored = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
     auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
 
-    InitDriver(std::move(buffer), pdev_did);
+    InitDriver(std::move(buffer), board_name);
 
     constexpr uint16_t kPllStart = 0;
     constexpr uint16_t kPllEnd = HIU_PLL_COUNT;
@@ -160,56 +162,12 @@ class AmlClockTest : public ::testing::Test {
 
 namespace {
 
-TEST_F(AmlClockTest, AxgEnableDisableAll) {
-  auto expected = std::make_unique<uint8_t[]>(S912_HIU_LENGTH);
-  auto buffer = fdf_testing::CreateMmioBuffer(S912_HIU_LENGTH);
-  auto actual = buffer.View(0);
-
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_AXG_CLK);
-
-  // Initialization sets a bunch of registers that we don't care about, so we
-  // can reset the array to a clean slate.
-  memset(expected.get(), 0, S912_HIU_LENGTH);
-
-  EXPECT_EQ(MmioMemcmp(actual, expected), 0);
-  constexpr uint16_t kClkStart = 0;
-  constexpr uint16_t kClkEnd = static_cast<uint16_t>(axg_clk::CLK_AXG_COUNT);
-
-  for (uint16_t i = kClkStart; i < kClkEnd; ++i) {
-    if (axg_clk_gates[i].register_set != kMesonRegisterSetHiu)
-      continue;
-    const uint32_t reg = axg_clk_gates[i].reg;
-    const uint32_t bit = (1u << axg_clk_gates[i].bit);
-    uint32_t* ptr = reinterpret_cast<uint32_t*>(&expected[reg]);
-    (*ptr) |= bit;
-
-    const uint32_t clk_i = aml_clk_common::AmlClkId(i, aml_clk_common::aml_clk_type::kMesonGate);
-    EnableClock(clk_i);
-  }
-
-  EXPECT_EQ(MmioMemcmp(actual, expected), 0);
-
-  for (uint16_t i = kClkStart; i < kClkEnd; ++i) {
-    if (axg_clk_gates[i].register_set != kMesonRegisterSetHiu)
-      continue;
-    const uint32_t reg = axg_clk_gates[i].reg;
-    const uint32_t bit = (1u << axg_clk_gates[i].bit);
-    uint32_t* ptr = reinterpret_cast<uint32_t*>(&expected[reg]);
-    (*ptr) &= ~(bit);
-
-    const uint32_t clk_i = aml_clk_common::AmlClkId(i, aml_clk_common::aml_clk_type::kMesonGate);
-    DisableClock(clk_i);
-  }
-
-  EXPECT_EQ(MmioMemcmp(actual, expected), 0);
-}
-
 TEST_F(AmlClockTest, G12aEnableDisableAll) {
   auto expected = std::make_unique<uint8_t[]>(S912_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S912_HIU_LENGTH);
   auto actual = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), "astro");
 
   // Initialization sets a bunch of registers that we don't care about, so we
   // can reset the array to a clean slate.
@@ -254,7 +212,7 @@ TEST_F(AmlClockTest, Sm1EnableDisableAll) {
   auto buffer = fdf_testing::CreateMmioBuffer(S905D3_HIU_LENGTH);
   auto actual = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_SM1_CLK);
+  InitDriver(std::move(buffer), "nelson");
 
   // Initialization sets a bunch of registers that we don't care about, so we
   // can reset the array to a clean slate.
@@ -299,7 +257,7 @@ TEST_F(AmlClockTest, G12aEnableDos) {
   auto actual = buffer.View(0);
 
   auto [dos_data, dos_buffer] = MakeDosbusMmio();
-  InitDriver(std::move(buffer), std::move(dos_buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), std::move(dos_buffer), "astro");
 
   EnableClock(g12a_clk::CLK_DOS_GCLK_VDEC);
 
@@ -316,7 +274,7 @@ TEST_F(AmlClockTest, Sm1EnableDos) {
   auto actual = buffer.View(0);
 
   auto [dos_data, dos_buffer] = MakeDosbusMmio();
-  InitDriver(std::move(buffer), std::move(dos_buffer), PDEV_DID_AMLOGIC_SM1_CLK);
+  InitDriver(std::move(buffer), std::move(dos_buffer), "nelson");
 
   EnableClock(sm1_clk::CLK_DOS_GCLK_VDEC);
 
@@ -333,7 +291,7 @@ TEST_F(AmlClockTest, G12bEnableHcodec) {
   auto actual = buffer.View(0);
 
   auto [dos_data, dos_buffer] = MakeDosbusMmio();
-  InitDriver(std::move(buffer), std::move(dos_buffer), PDEV_DID_AMLOGIC_G12B_CLK);
+  InitDriver(std::move(buffer), std::move(dos_buffer), "sherlock");
 
   EnableClock(g12b_clk::G12B_CLK_DOS_GCLK_HCODEC);
 
@@ -349,7 +307,7 @@ TEST_F(AmlClockTest, G12bEnableAudio) {
   auto buffer = fdf_testing::CreateMmioBuffer(A311D_HIU_LENGTH);
   auto actual = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12B_CLK);
+  InitDriver(std::move(buffer), "vim3");
 
   EnableClock(g12b_clk::G12B_CLK_AUDIO);
 
@@ -361,7 +319,7 @@ TEST_F(AmlClockTest, G12bEnableEmmcC) {
   auto buffer = fdf_testing::CreateMmioBuffer(A311D_HIU_LENGTH);
   auto actual = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12B_CLK);
+  InitDriver(std::move(buffer), "vim3");
 
   EnableClock(g12b_clk::G12B_CLK_EMMC_C);
 
@@ -369,15 +327,15 @@ TEST_F(AmlClockTest, G12bEnableEmmcC) {
   EXPECT_EQ(0x1u << 26, actual.Read32(kHhiGclkMpeg0Offset * sizeof(uint32_t)));
 }
 
-TEST_F(AmlClockTest, G12aSetRate) { TestPlls(PDEV_DID_AMLOGIC_G12A_CLK); }
+TEST_F(AmlClockTest, G12aSetRate) { TestPlls("astro"); }
 
-TEST_F(AmlClockTest, G12bSetRate) { TestPlls(PDEV_DID_AMLOGIC_G12B_CLK); }
+TEST_F(AmlClockTest, G12bSetRate) { TestPlls("sherlock"); }
 
 TEST_F(AmlClockTest, Sm1MuxRo) {
   auto buffer = fdf_testing::CreateMmioBuffer(S905D3_HIU_LENGTH);
   auto regs = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_SM1_CLK);
+  InitDriver(std::move(buffer), "nelson");
 
   // Ensure that SetInput fails for RO muxes.
   fdf::WireUnownedResult result = clock_impl()->SetInput(sm1_clk::CLK_MPEG_CLK_SEL, 0);
@@ -412,7 +370,7 @@ TEST_F(AmlClockTest, Sm1Mux) {
   auto buffer = fdf_testing::CreateMmioBuffer(S905D3_HIU_LENGTH);
   auto regs = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_SM1_CLK);
+  InitDriver(std::move(buffer), "nelson");
 
   const uint32_t newParentIdx = test_mux.n_inputs - 1;
   fdf::WireUnownedResult result = clock_impl()->SetInput(kTestMux, newParentIdx);
@@ -442,7 +400,7 @@ TEST_F(AmlClockTest, TestCpuClkSetRate) {
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), "astro");
 
   for (unsigned int kCpuClkSupportedFrequency : kCpuClkSupportedFrequencies) {
     SetClockRate(kTestCpuClk, kCpuClkSupportedFrequency);
@@ -461,50 +419,12 @@ TEST_F(AmlClockTest, TestCpuClkQuerySupportedRates) {
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), "astro");
 
   fdf::WireUnownedResult rate = clock_impl()->QuerySupportedRate(kTestCpuClk, kJustOver1GHz);
   ASSERT_TRUE(rate.ok()) << rate.FormatDescription();
   ASSERT_TRUE(rate->is_ok()) << rate.FormatDescription();
   EXPECT_EQ(rate.value()->hz, gigahertz(1));
-}
-
-TEST_F(AmlClockTest, TestCpuClkQuerySupportedRatesA5NotFound) {
-  constexpr uint32_t kTestCpuClk = a5_clk::CLK_SYS_CPU_CLK;
-
-  auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
-
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_A5_CLK);
-
-  fdf::WireUnownedResult rate = clock_impl()->QuerySupportedRate(kTestCpuClk, megahertz(20));
-  ASSERT_TRUE(rate.ok()) << rate.FormatDescription();
-  EXPECT_STATUS(rate.value(), ZX_ERR_NOT_FOUND);
-}
-
-TEST_F(AmlClockTest, TestCpuClkQuerySupportedRatesA5Fclk) {
-  constexpr uint32_t kTestCpuClk = a5_clk::CLK_SYS_CPU_CLK;
-
-  auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
-
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_A5_CLK);
-
-  fdf::WireUnownedResult rate = clock_impl()->QuerySupportedRate(kTestCpuClk, gigahertz(1) + 1);
-  ASSERT_TRUE(rate.ok()) << rate.FormatDescription();
-  ASSERT_TRUE(rate->is_ok()) << rate.FormatDescription();
-  EXPECT_EQ(rate.value()->hz, gigahertz(1));
-}
-
-TEST_F(AmlClockTest, TestCpuClkQuerySupportedRatesA5SysPll) {
-  constexpr uint32_t kTestCpuClk = a5_clk::CLK_SYS_CPU_CLK;
-
-  auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
-
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_A5_CLK);
-
-  fdf::WireUnownedResult rate = clock_impl()->QuerySupportedRate(kTestCpuClk, megahertz(1550));
-  ASSERT_TRUE(rate.ok()) << rate.FormatDescription();
-  ASSERT_TRUE(rate->is_ok()) << rate.FormatDescription();
-  EXPECT_EQ(rate.value()->hz, megahertz(1500));
 }
 
 TEST_F(AmlClockTest, TestCpuClkGetRate) {
@@ -514,7 +434,7 @@ TEST_F(AmlClockTest, TestCpuClkGetRate) {
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), "astro");
 
   SetClockRate(kTestCpuClk, kOneGHz);
 
@@ -533,7 +453,7 @@ TEST_F(AmlClockTest, TestCpuClkG12b) {
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12B_CLK);
+  InitDriver(std::move(buffer), "vim3");
 
   SetClockRate(kTestCpuBigClk, kBigClockTestFreq);
 
@@ -557,7 +477,7 @@ TEST_F(AmlClockTest, DisableRefZero) {
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
   auto actual = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), "astro");
 
   // Initialization sets a bunch of registers that we don't care about, so we
   // can reset the array to a clean slate.
@@ -579,7 +499,7 @@ TEST_F(AmlClockTest, EnableDisableRefCount) {
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
   auto actual = buffer.View(0);
 
-  InitDriver(std::move(buffer), PDEV_DID_AMLOGIC_G12A_CLK);
+  InitDriver(std::move(buffer), "astro");
 
   // Initialization sets a bunch of registers that we don't care about, so we
   // can reset the array to a clean slate.

@@ -8,7 +8,6 @@
 #include <lib/async-loop/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 
@@ -53,8 +52,8 @@ class AmlRamDeviceTest : public zxtest::Test {
     irq_signaller_ = config.irqs[0].borrow();
     config.mmios[0] = mmio_.mmio();
 
-    config.device_info = fdf::PDev::DeviceInfo{
-        .pid = PDEV_PID_AMLOGIC_T931,
+    config.board_info = fdf::PDev::BoardInfo{
+        .board_name = "sherlock",
     };
 
     dmc_offsets_ = g12_dmc_regs;

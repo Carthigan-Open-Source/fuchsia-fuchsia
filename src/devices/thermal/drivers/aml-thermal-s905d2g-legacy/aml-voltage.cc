@@ -5,7 +5,6 @@
 #include "aml-voltage.h"
 
 #include <lib/ddk/debug.h>
-#include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/zx/result.h>
 #include <string.h>
 #include <unistd.h>
@@ -59,21 +58,6 @@ zx::result<fidl::WireSyncClient<fuchsia_hardware_pwm::Pwm>> CreateAndEnablePwm(z
 zx_status_t AmlVoltageRegulator::Create(
     zx_device_t* parent, const fuchsia_hardware_thermal::wire::ThermalDeviceInfo& thermal_config,
     const aml_thermal_info_t* thermal_info) {
-  zx::result pdev_client_end = ddk::Device<void>::DdkConnectFragmentFidlProtocol<
-      fuchsia_hardware_platform_device::Service::Device>(parent, "pdev");
-  if (pdev_client_end.is_error()) {
-    zxlogf(ERROR, "Failed to connect to platform device: %s", pdev_client_end.status_string());
-    return pdev_client_end.status_value();
-  }
-  fdf::PDev pdev{std::move(pdev_client_end.value())};
-
-  zx::result device_info_result = pdev.GetDeviceInfo();
-  if (device_info_result.is_error()) {
-    zxlogf(ERROR, "Failed to get device info: %s", device_info_result.status_string());
-    return device_info_result.status_value();
-  }
-  fdf::PDev::DeviceInfo device_info = std::move(device_info_result.value());
-
   auto pwm_client = CreateAndEnablePwm(parent, "pwm-big-cluster");
   if (pwm_client.is_error()) {
     return pwm_client.status_value();

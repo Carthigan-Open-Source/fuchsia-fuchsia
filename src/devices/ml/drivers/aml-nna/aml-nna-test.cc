@@ -4,10 +4,12 @@
 
 #include "aml-nna.h"
 
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+
+#include <string>
+#include <string_view>
 
 #include <gtest/gtest.h>
 #include <mock-mmio-reg/mock-mmio-reg.h>
@@ -19,7 +21,7 @@ namespace aml_nna {
 
 class AmlNnaTestEnvironment : public fdf_testing::Environment {
  public:
-  void Init(uint32_t pid) {
+  void Init(std::string_view board_name) {
     std::map<uint32_t, fdf_fake::Mmio> mmios;
     mmios.insert({AmlNnaDriver::kHiuMmioIndex, hiu_mmio_.GetMmioBuffer()});
     mmios.insert({AmlNnaDriver::kPowerDomainMmioIndex, power_mmio_.GetMmioBuffer()});
@@ -27,8 +29,7 @@ class AmlNnaTestEnvironment : public fdf_testing::Environment {
 
     pdev_.SetConfig({.mmios = std::move(mmios),
                      .board_info{{
-                         .vid = PDEV_VID_AMLOGIC,
-                         .pid = pid,
+                         .board_name = std::string(board_name),
                      }}});
   }
 
@@ -75,8 +76,9 @@ class FixtureConfig final {
 
 class AmlNnaTest : public ::testing::Test {
  public:
-  void StartDriver(uint32_t vid) {
-    driver_test_.RunInEnvironmentTypeContext([vid](auto& env) { env.Init(vid); });
+  void StartDriver(std::string_view board_name) {
+    driver_test_.RunInEnvironmentTypeContext(
+        [board_name = std::string(board_name)](auto& env) { env.Init(board_name); });
     ASSERT_OK(driver_test_.StartDriver());
   }
 
@@ -116,7 +118,7 @@ TEST_F(AmlNnaTest, InitT931) {
     hiu_mmio[0x72 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x7000000);
   });
 
-  StartDriver(PDEV_PID_AMLOGIC_T931);
+  StartDriver("sherlock");
 }
 
 TEST_F(AmlNnaTest, InitS905d3) {
@@ -138,7 +140,7 @@ TEST_F(AmlNnaTest, InitS905d3) {
     hiu_mmio[0x72 * sizeof(uint32_t)].ExpectRead(0x00000000).ExpectWrite(0x7000000);
   });
 
-  StartDriver(PDEV_PID_AMLOGIC_S905D3);
+  StartDriver("nelson");
 }
 
 }  // namespace aml_nna
