@@ -349,8 +349,8 @@ async fn main() -> Result<(), Error> {
     let cache_for_sampler = cache.clone();
     let _sampler_task = fasync::Task::local(async move {
         cache_for_sampler
-            .run_sampler(wakeup, move |wake_lease| {
-                let _ = sample_updates.unbounded_send(DriverUpdate::Sampled { wake_lease });
+            .run_sampler(wakeup, move |sample| {
+                let _ = sample_updates.unbounded_send(DriverUpdate::Sampled(sample));
             })
             .await;
     });
