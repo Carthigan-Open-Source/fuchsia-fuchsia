@@ -3620,7 +3620,15 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_run_unsupported_host_test_with_filter_fails(self) -> None:
+    @parameterized.expand(
+        (
+            ("single_execution", ()),
+            ("repeated_executions_with_count", ("--count", "2")),
+        )
+    )
+    async def test_run_unsupported_host_test_with_filter_fails(
+        self, _name: str, extra_flags: Sequence[str]
+    ) -> None:
         """Selecting only host tests that do not support --test-filter exits with code 1."""
         self._mock_run_command(0)
         opaque_path = os.path.join(
@@ -3643,6 +3651,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                     "1",
                     "--test-filter",
                     "foo",
+                    *extra_flags,
                 ]
             ),
             recorder=recorder,
@@ -3664,10 +3673,12 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             warnings,
         )
 
-    async def test_run_mixed_host_tests_with_filter_skips_unsupported(
+    def _setup_mixed_filterable_and_opaque_host_tests(
         self,
-    ) -> None:
-        """Selecting a filterable Python host test alongside an opaque host_test runs the matching case and skips the opaque test."""
+        mock_select: mock.AsyncMock,
+        *,
+        first_is_e2e: bool = False,
+    ) -> mock.MagicMock:
         self._mock_enumerate_test_cases(
             command.CommandOutput(
                 stdout="Suite.test_case_1\nSuite.test_case_2",
@@ -3677,17 +3688,30 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                 wrapper_return_code=None,
             )
         )
-        command_mock = self._mock_run_command(0)
-
-        baz_test = test_list_file.Test(
+        first_test = test_list_file.Test(
             build=tests_json_file.TestEntry(
                 test=tests_json_file.TestSection(
                     name="host_x64/baz_test",
                     label="//src/sys:baz_test(//build/toolchain/host:x64)",
                     path="host_x64/baz_test",
                     os="linux",
-                    list_cases_argument="list_host_python_unittests",
-                )
+                    list_cases_argument=(
+                        "list_mobly_tests"
+                        if first_is_e2e
+                        else "list_host_python_unittests"
+                    ),
+                ),
+                environments=(
+                    [
+                        tests_json_file.EnvironmentEntry(
+                            dimensions=tests_json_file.DimensionsEntry(
+                                device_type="AEMU"
+                            )
+                        )
+                    ]
+                    if first_is_e2e
+                    else []
+                ),
             )
         )
         opaque_test = test_list_file.Test(
@@ -3704,19 +3728,90 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         os.makedirs(os.path.dirname(opaque_path), exist_ok=True)
         with open(opaque_path, "w") as f:
             f.write("#!/bin/sh\nexit 0\n")
-
-        mock_select = mock.AsyncMock(
-            return_value=selection_types.TestSelections(
-                selected=[baz_test, opaque_test],
-                selected_but_not_run=[],
-                best_score={baz_test.name(): 0, opaque_test.name(): 0},
-                group_matches=[],
-                fuzzy_distance_threshold=3,
-            )
+        mock_select.return_value = selection_types.TestSelections(
+            selected=[first_test, opaque_test],
+            selected_but_not_run=[],
+            best_score={first_test.name(): 0, opaque_test.name(): 0},
+            group_matches=[],
+            fuzzy_distance_threshold=3,
         )
-        patch = mock.patch("selection.select_tests", mock_select)
-        patch.start()
-        self.addCleanup(patch.stop)
+        return self._mock_run_command(0)
+
+    @parameterized.expand(
+        (
+            ("zero_match_filterable_and_opaque", False),
+            ("skipped_e2e_without_flag_and_opaque", True),
+        )
+    )
+    @mock.patch.object(selection, "select_tests", autospec=True)
+    async def test_run_no_executed_tests_with_unsupported_host_test_fails(
+        self,
+        _name: str,
+        first_is_e2e: bool,
+        mock_select: mock.AsyncMock,
+    ) -> None:
+        """When zero tests execute and one or more selected tests do not support --test-filter, fx test exits 1."""
+        command_mock = self._setup_mixed_filterable_and_opaque_host_tests(
+            mock_select, first_is_e2e=first_is_e2e
+        )
+
+        if first_is_e2e:
+            self._mock_has_package_server_connected_to_device(True)
+        recorder = event.EventRecorder()
+        exit_code = await main.async_main_wrapper(
+            args.parse_args(
+                [
+                    "--simple",
+                    "--no-build",
+                    "--no-preflight",
+                    "--no-e2e",
+                    "--test-filter",
+                    "NonExistent*",
+                ]
+            ),
+            recorder=recorder,
+        )
+        self.assertEqual(exit_code, 1)
+        command_mock.assert_not_called()
+
+        recorded_events = [e async for e in recorder.iter()]
+        suite_statuses = tuple(
+            e.payload.test_suite_ended.status
+            for e in recorded_events
+            if e.payload is not None and e.payload.test_suite_ended is not None
+        )
+        self.assertSequenceEqual(
+            suite_statuses,
+            (event.TestSuiteStatus.SKIPPED, event.TestSuiteStatus.SKIPPED),
+        )
+        warnings = tuple(
+            e.payload.user_message.value
+            for e in recorded_events
+            if e.payload is not None
+            and e.payload.user_message is not None
+            and e.payload.user_message.level == event.MessageLevel.WARNING
+        )
+        self.assertTrue(
+            any("host_cc_tests.static_test:" in w for w in warnings),
+            warnings,
+        )
+        self.assertTrue(
+            any(
+                "No matching test cases ran, and one or more selected tests do not support --test-filter"
+                in w
+                for w in warnings
+            ),
+            warnings,
+        )
+
+    @mock.patch.object(selection, "select_tests", autospec=True)
+    async def test_run_mixed_host_tests_with_filter_skips_unsupported(
+        self, mock_select: mock.AsyncMock
+    ) -> None:
+        """Selecting a filterable Python host test alongside an opaque host_test runs the matching case and skips the opaque test."""
+        command_mock = self._setup_mixed_filterable_and_opaque_host_tests(
+            mock_select
+        )
 
         recorder = event.EventRecorder()
         exit_code = await main.async_main_wrapper(

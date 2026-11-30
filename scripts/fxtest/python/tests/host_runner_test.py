@@ -14,6 +14,19 @@ import host_runner
 import test_list_file
 import tests_json_file
 
+_OVERSIZED_MATCHED_CASES = tuple(
+    f"OptSuite.Match_{i:04d}_{'a' * 1000}" for i in range(65)
+)
+_OVERSIZED_UNMATCHED_CASES = tuple(
+    f"OtherSuite.Skip_{i:04d}_{'b' * 1000}" for i in range(65)
+)
+_OVERSIZED_SLOW_CASES = tuple(
+    f"OptSuite.Slow_{i:04d}_{'c' * 1000}" for i in range(65)
+)
+_OVERSIZED_BAD_CHAR_CLASS_CASES = tuple(
+    f"OptSuite.Bad_1_{i:04d}_{'d' * 1000}" for i in range(65)
+)
+
 
 def _make_host_test(
     rel_path: str,
@@ -139,23 +152,209 @@ class TestHostRunner(unittest.TestCase):
             ),
         )
 
-    def test_go_build_filter_args(self) -> None:
-        top_cases = ("TestAEMUBuilder", "TestQEMUBuilder", "TestOther")
-        runner = host_runner.GoRunner()
-        self.assertSequenceEqual(
-            runner.build_filter_args(
-                top_cases,
+    @parameterized.expand(
+        (
+            (
+                "glob_subtest_and_top_exclude",
                 ("Test*Builder/sub_*", "TestOther", "-TestAEMUBuilder"),
+                (
+                    "-test.run",
+                    "^Test.*Builder$/^sub_.*$|TestOther",
+                    "-test.skip",
+                    "TestAEMUBuilder",
+                ),
             ),
             (
-                "-test.run",
-                "^Test.*Builder$/^sub_.*$|TestOther",
-                "-test.skip",
-                "TestAEMUBuilder",
+                "char_classes_negation_and_unclosed_bracket",
+                ("Test[AQ]EMU*/case_[ab]/not_[!ab]/raw_[",),
+                (
+                    "-test.run",
+                    r"^Test[AQ]EMU.*$/^case_[ab]$/^not_[^ab]$/^raw_\[$",
+                ),
+            ),
+            (
+                "escapes_regex_metacharacters",
+                ("TestFoo.v1*",),
+                ("-test.run", r"^TestFoo\.v1.*$"),
+            ),
+            (
+                "subtest_exclusion_preserves_top_level",
+                ("TestOther", "-TestOther/sub_bad"),
+                ("-test.run", "TestOther", "-test.skip", "TestOther/sub_bad"),
+            ),
+            (
+                "negative_only_omits_test_run",
+                ("-TestAEMU*",),
+                ("-test.skip", "^TestAEMU.*$"),
             ),
         )
+    )
+    def test_go_build_filter_args(
+        self,
+        _name: str,
+        filters: Sequence[str],
+        expected: Sequence[str],
+    ) -> None:
+        top_cases = (
+            "TestAEMUBuilder",
+            "TestQEMUBuilder",
+            "TestFoo.v1_alpha",
+            "TestOther",
+        )
+        self.assertSequenceEqual(
+            host_runner.GoRunner().build_filter_args(top_cases, filters),
+            expected,
+        )
+
+    @parameterized.expand(
+        (
+            ("unmatched_positive", ("TestNonExistent",)),
+            ("negative_only_excludes_all_top_level", ("-Test*",)),
+        )
+    )
+    def test_go_build_filter_args_raises_no_matching_cases(
+        self, _name: str, filters: Sequence[str]
+    ) -> None:
+        top_cases = ("TestAEMUBuilder", "TestQEMUBuilder", "TestOther")
         with self.assertRaises(host_runner.NoMatchingCasesError):
-            runner.build_filter_args(top_cases, ("TestNonExistent",))
+            host_runner.GoRunner().build_filter_args(top_cases, filters)
+
+    @parameterized.expand(
+        (
+            (
+                "exact_complement_when_unmatched_fits",
+                (*_OVERSIZED_MATCHED_CASES, "Suite.Case_1", "Suite.Case_2"),
+                ("-Case_[12]",),
+                "--gtest_filter=*-Suite.Case_1:Suite.Case_2",
+            ),
+            (
+                "all_cases_matched_returns_universal_wildcard",
+                _OVERSIZED_MATCHED_CASES,
+                ("*",),
+                "--gtest_filter=*",
+            ),
+            (
+                "qualified_glob_and_substring",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_UNMATCHED_CASES),
+                ("OptSuite.Match*", "sub"),
+                "--gtest_filter=OptSuite.Match*:*sub*",
+            ),
+            (
+                "unqualified_leaf_glob",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_UNMATCHED_CASES),
+                ("Opt*",),
+                "--gtest_filter=Opt*:*.Opt*",
+            ),
+            (
+                "leading_star_separator_and_positive_delimiter_translation",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_UNMATCHED_CASES),
+                ("*Opt*", "Instantiation/Param*", "ns::Case*", "foo-bar"),
+                "--gtest_filter=*Opt*:Instantiation/Param*:ns??Case*:*foo?bar*",
+            ),
+            (
+                "unclosed_negation_bracket_preserved_on_positive_fallback",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_UNMATCHED_CASES),
+                ("*Match*", "Case_[!]_1"),
+                "--gtest_filter=*Match*:Case_[!]_1:*.Case_[!]_1",
+            ),
+            (
+                "bare_dash_falls_back_to_star",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_BAD_CHAR_CLASS_CASES),
+                ("-", "-Bad_[12]*"),
+                "--gtest_filter=*",
+            ),
+            (
+                "positive_char_class_range_superset_approximation",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_UNMATCHED_CASES),
+                ("Match_[0-9]*",),
+                "--gtest_filter=Match_?*:*.Match_?*",
+            ),
+            (
+                "scoped_excluded_exact_ignores_unselected_suites_on_double_overflow",
+                (
+                    *_OVERSIZED_MATCHED_CASES,
+                    *_OVERSIZED_UNMATCHED_CASES,
+                    "OptSuite.Bad_1",
+                ),
+                ("Opt*", "-Other*", "-Bad_[12]*"),
+                "--gtest_filter=Opt*:*.Opt*-OptSuite.Bad_1",
+            ),
+            (
+                "oversized_char_class_exclusion_dropped_without_widening",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_BAD_CHAR_CLASS_CASES),
+                ("Opt*", "-Bad_[12]*"),
+                "--gtest_filter=Opt*:*.Opt*",
+            ),
+            (
+                "negative_only_leaf_glob_unclosed_bracket_and_foreign_colon_guard",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_SLOW_CASES),
+                ("-Slow*", "-Bad_[!]_1", "-ns::Case*"),
+                "--gtest_filter=-Slow*:*.Slow*:Bad_[!]_1:*.Bad_[!]_1",
+            ),
+            (
+                "combined_positive_and_negative",
+                (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_SLOW_CASES),
+                ("Opt*", "-Slow*", "-Suite.Bad*"),
+                "--gtest_filter=Opt*:*.Opt*-Slow*:*.Slow*:Suite.Bad*",
+            ),
+        )
+    )
+    def test_build_gtest_filter_arg_oversized_fallback(
+        self,
+        _name: str,
+        all_cases: Sequence[str],
+        filters: Sequence[str],
+        expected: str,
+    ) -> None:
+        self.assertSequenceEqual(
+            host_runner.GTestRunner("gtest").build_filter_args(
+                all_cases, filters
+            ),
+            (expected,),
+        )
+        self.assertSequenceEqual(
+            host_runner.GTestRunner("gunit").build_filter_args(
+                all_cases, filters
+            ),
+            (expected.replace("--gtest_filter=", "--gunit_filter=", 1),),
+        )
+
+    def test_detect_elf_gtest_runner_mmap_markers_and_magic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            zxtest_elf = tmp_dir / "zxtest_elf"
+            zxtest_elf.write_bytes(
+                b"\x7fELF" + (b"\x00" * 20) + b"_ZN6zxtest6Runner\x00"
+            )
+            # Compat gunit binaries may also link InitGoogleTest; gunit must win.
+            gunit_compat_elf = tmp_dir / "gunit_compat_elf"
+            gunit_compat_elf.write_bytes(
+                b"\x7fELF"
+                + (b"\x00" * 20)
+                + b"InitGoogleTest\x00InitGoogleUnit\x00"
+            )
+            unmarked_elf = tmp_dir / "unmarked_elf"
+            unmarked_elf.write_bytes(b"\x7fELF" + (b"\x00" * 80))
+            empty_file = tmp_dir / "empty_file"
+            empty_file.write_bytes(b"")
+            non_elf_with_marker = tmp_dir / "script.sh"
+            non_elf_with_marker.write_bytes(b"#!/bin/sh\n--gtest_filter\n")
+
+            self.assertEqual(
+                host_runner._detect_elf_gtest_runner(zxtest_elf),
+                host_runner.GTestRunner("gtest"),
+            )
+            self.assertEqual(
+                host_runner._detect_elf_gtest_runner(gunit_compat_elf),
+                host_runner.GTestRunner("gunit"),
+            )
+            self.assertIsNone(
+                host_runner._detect_elf_gtest_runner(unmarked_elf)
+            )
+            self.assertIsNone(host_runner._detect_elf_gtest_runner(empty_file))
+            self.assertIsNone(
+                host_runner._detect_elf_gtest_runner(non_elf_with_marker)
+            )
 
         # Match fnmatchcase bracket semantics: [!a] negates, [^a] is literal ^ or a.
         self.assertEqual(
@@ -177,12 +376,25 @@ class TestHostRunner(unittest.TestCase):
             (out_dir / "go_test.sh").write_text(
                 '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/go_test.runtime_dir"\nexec "./go_test_parser" ./go_bin -test.timeout 5m -test.v "$@"\n'
             )
+            # Direct Go wrapper without go_test_parser
+            (out_dir / "direct_go.sh").write_text(
+                '#!/bin/bash\nexec host_x64/my_go_bin -test.v "$@"\n'
+            )
             # Direct GTest/zxtest ELF and gunit ELF
             (out_dir / "gtest_bin").write_bytes(
                 b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00"
             )
             (out_dir / "gunit_bin").write_bytes(
                 b"\x7fELF\x02\x01\x01\x00--gunit_filter\x00"
+            )
+            # GN create_test.sh C++ wrapper (out_dir-relative binary, repeated env tokens, quoted spaces)
+            host_subdir = out_dir / "host_x64"
+            host_subdir.mkdir()
+            (host_subdir / "gn_cc_bin").write_bytes(
+                b"\x7fELF\x02\x01\x01\x00MakeAndRegisterTestInfo\x00"
+            )
+            (host_subdir / "gn_cc_wrapper.sh").write_text(
+                '#!/bin/bash\nexec env KEY="val with spaces" env EXTRA=1 host_x64/gn_cc_bin "$@"\n'
             )
             # Bazel C++ wrapper -> GTest ELF
             bazel_cc_runtime = out_dir / "bazel_cc.runtime_dir"
@@ -249,10 +461,18 @@ class TestHostRunner(unittest.TestCase):
             write_bazel_py_test("bazel_py_custom", "custom_main")
 
             def detect(
-                rel_path: str, list_arg: str | None = None
+                rel_path: str,
+                list_arg: str | None = None,
+                execution_entry: test_list_file.TestListExecutionEntry
+                | None = None,
             ) -> host_runner.HostTestRunner | None:
                 return host_runner.detect_host_test_runner(
-                    _make_host_test(rel_path, list_cases_argument=list_arg), tmp
+                    _make_host_test(
+                        rel_path,
+                        list_cases_argument=list_arg,
+                        execution_entry=execution_entry,
+                    ),
+                    tmp,
                 )
 
             self.assertEqual(
@@ -279,6 +499,7 @@ class TestHostRunner(unittest.TestCase):
             )
             self.assertEqual(detect("rust_test.sh"), host_runner.RustRunner())
             self.assertEqual(detect("go_test.sh"), host_runner.GoRunner())
+            self.assertEqual(detect("direct_go.sh"), host_runner.GoRunner())
             self.assertEqual(
                 detect("gtest_bin"), host_runner.GTestRunner("gtest")
             )
@@ -286,9 +507,22 @@ class TestHostRunner(unittest.TestCase):
                 detect("gunit_bin"), host_runner.GTestRunner("gunit")
             )
             self.assertEqual(
+                detect("host_x64/gn_cc_wrapper.sh"),
+                host_runner.GTestRunner("gtest"),
+            )
+            self.assertEqual(
                 detect("bazel_cc"), host_runner.GTestRunner("gtest")
             )
             self.assertIsNone(detect("plain_cc"))
+            self.assertIsNone(
+                detect(
+                    "gtest_bin",
+                    list_arg="list_host_python_unittests",
+                    execution_entry=test_list_file.TestListExecutionEntry(
+                        "fuchsia-pkg://fuchsia.com/pkg#meta/comp.cm"
+                    ),
+                )
+            )
 
 
 if __name__ == "__main__":

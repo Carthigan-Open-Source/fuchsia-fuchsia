@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import asyncio
+from collections.abc import Sequence
 import json
 import os
 import pathlib
@@ -34,6 +35,38 @@ def _make_exec_env(
         log_file=None,
         test_list_file="",
         gemini_api_key=gemini_api_key,
+    )
+
+
+def _make_host_test(
+    rel_path: str,
+    *,
+    list_cases_argument: str | None = None,
+    execution_entry: test_list_file.TestListExecutionEntry | None = None,
+    is_e2e: bool = False,
+) -> test_list_file.Test:
+    """Create a path-based host or E2E Test entry for unit tests."""
+    environments = (
+        [
+            tests_json_file.EnvironmentEntry(
+                dimensions=tests_json_file.DimensionsEntry(device_type="AEMU")
+            )
+        ]
+        if is_e2e
+        else []
+    )
+    return test_list_file.Test(
+        tests_json_file.TestEntry(
+            tests_json_file.TestSection(
+                rel_path,
+                f"//{rel_path}",
+                "linux",
+                path=rel_path,
+                list_cases_argument=list_cases_argument,
+            ),
+            environments=environments,
+        ),
+        test_list_file.TestListEntry(rel_path, [], execution=execution_entry),
     )
 
 
@@ -2126,24 +2159,36 @@ class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
     ) -> command.CommandOutput:
         return command.CommandOutput(stdout, "", return_code, 0.1, None)
 
+    def test_custom_python_main_callable_omits_enumerate_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp)
+            (out_dir / "custom_main.py").write_text("def custom_main(): pass\n")
+            (out_dir / "custom_py.sh").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == "--list_host_python_unittests" ]]; then\n'
+                "  exec python3 lister.pyz --list_tests 'custom_main.py'\n"
+                "fi\n"
+                "exec python3 'custom_main.py' \"$@\"\n"
+            )
+            self.assertIsNone(
+                execution.TestExecution(
+                    _make_host_test(
+                        "custom_py.sh",
+                        list_cases_argument="list_host_python_unittests",
+                    ),
+                    _make_exec_env("/fuchsia", tmp),
+                    args.parse_args([]),
+                ).enumerate_cases_command_line()
+            )
+
     @mock.patch.object(execution, "run_command", autospec=True)
     async def test_python_unittest_host_filter_and_custom_callable(
         self, mock_run_command: mock.AsyncMock
     ) -> None:
         exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
-        py_test = test_list_file.Test(
-            tests_json_file.TestEntry(
-                tests_json_file.TestSection(
-                    "host_x64/py_test.sh",
-                    "//foo:py_test",
-                    "linux",
-                    path="host_x64/py_test.sh",
-                    list_cases_argument="list_host_python_unittests",
-                )
-            ),
-            test_list_file.TestListEntry(
-                "host_x64/py_test.sh", [], execution=None
-            ),
+        py_test = _make_host_test(
+            "host_x64/py_test.sh",
+            list_cases_argument="list_host_python_unittests",
         )
 
         # Matching filter runs only matching unittest cases before extra_args.
@@ -2247,16 +2292,10 @@ class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
                 rel_path: str, cli: list[str]
             ) -> tuple[execution.TestExecution, args.Flags]:
                 parsed_flags = args.parse_args(cli)
-                t = test_list_file.Test(
-                    tests_json_file.TestEntry(
-                        tests_json_file.TestSection(
-                            rel_path, f"//{rel_path}", "linux", path=rel_path
-                        )
-                    ),
-                    test_list_file.TestListEntry(rel_path, [], execution=None),
-                )
                 return (
-                    execution.TestExecution(t, exec_env, parsed_flags),
+                    execution.TestExecution(
+                        _make_host_test(rel_path), exec_env, parsed_flags
+                    ),
                     parsed_flags,
                 )
 
@@ -2366,7 +2405,6 @@ class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
                     recorder, opaque_flags, event.GLOBAL_RUN_ID
                 )
             mock_run_command.assert_not_called()
-
             # 5. Missing host test binary (e.g. --no-build) raises TestCouldNotRun
             missing_exec, missing_flags = make_exec(
                 "unbuilt_bin", ["--test-filter", "anything"]
@@ -2376,6 +2414,315 @@ class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
                     recorder, missing_flags, event.GLOBAL_RUN_ID
                 )
             mock_run_command.assert_not_called()
+
+    @parameterized.expand(
+        (
+            (
+                "rust_strips_benchmarks_and_headers",
+                "rust.sh",
+                b'#!/bin/bash\nexec host_x64/rust_test_parser host_x64/bin "$@"\n',
+                None,
+                (),
+                (
+                    "starting tool rust_test_parser\n"
+                    "mod::case_a: test\n"
+                    "mod::bench_b: benchmark\n"
+                    "top_case: test\n\n"
+                    "2 tests, 1 benchmark\n"
+                ),
+                ("--list", "--format=terse"),
+                "mod::case_a\ntop_case",
+            ),
+            (
+                "go_strips_wrapper_and_pass_lines",
+                "go.sh",
+                b'#!/bin/bash\nexec host_x64/go_test_parser host_x64/bin -test.v "$@"\n',
+                None,
+                (),
+                (
+                    "starting tool go_test_parser\n"
+                    "Running host_x64/bin\n"
+                    "TestAlpha\n"
+                    "BenchmarkBeta\n"
+                    "ExampleGamma\n"
+                    "FuzzDelta\n"
+                    "PASS\n"
+                    "ok  pkg 0.001s\n"
+                ),
+                ("-test.list", "."),
+                "TestAlpha\nBenchmarkBeta\nExampleGamma\nFuzzDelta",
+            ),
+            (
+                "gtest_excludes_disabled_by_default",
+                "gtest_bin",
+                b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00",
+                None,
+                (),
+                "Suite.\n  ActiveCase\n  DISABLED_SlowCase\n",
+                ("--gtest_list_tests",),
+                "Suite.ActiveCase",
+            ),
+            (
+                "gtest_includes_disabled_when_requested",
+                "gtest_bin",
+                b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00",
+                None,
+                ("--also-run-disabled-tests",),
+                "Suite.\n  ActiveCase\n  DISABLED_SlowCase\n",
+                ("--gtest_list_tests", "--gtest_also_run_disabled_tests"),
+                "Suite.ActiveCase\nSuite.DISABLED_SlowCase",
+            ),
+            (
+                "gunit_includes_disabled_when_requested",
+                "gunit_bin",
+                b"\x7fELF\x02\x01\x01\x00--gunit_filter\x00",
+                None,
+                ("--also-run-disabled-tests",),
+                "Suite.\n  ActiveCase\n  DISABLED_SlowCase\n",
+                ("--gunit_list_tests", "--gunit_also_run_disabled_tests"),
+                "Suite.ActiveCase\nSuite.DISABLED_SlowCase",
+            ),
+            (
+                "mobly_zero_cases_banner_only",
+                "mobly.sh",
+                b'#!/bin/bash\nexec ./mobly_driver "$@"\n',
+                "list_mobly_tests",
+                (),
+                "Starting Mobly driver...\n==========> EmptyMoblySuite <==========\n",
+                ("--list_mobly_tests",),
+                "",
+            ),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_enumerate_test_cases_host_runners(
+        self,
+        _name: str,
+        rel_path: str,
+        file_bytes: bytes,
+        list_arg: str | None,
+        cli_flags: Sequence[str],
+        raw_stdout: str,
+        expected_enum_flags: Sequence[str],
+        expected_stdout: str,
+        mock_run_command: mock.AsyncMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / rel_path).write_bytes(file_bytes)
+            parsed_flags = args.parse_args(list(cli_flags))
+            test_exec = execution.TestExecution(
+                _make_host_test(rel_path, list_cases_argument=list_arg),
+                _make_exec_env("/fuchsia", tmp),
+                parsed_flags,
+            )
+            mock_run_command.return_value = self._make_command_output(
+                raw_stdout
+            )
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+
+            enumeration_output = await test_exec.enumerate_test_cases(recorder)
+
+            assert enumeration_output is not None
+            self.assertEqual(mock_run_command.call_count, 1)
+            self.assertSequenceEqual(
+                mock_run_command.call_args.args,
+                (f"{tmp}/{rel_path}", *expected_enum_flags),
+            )
+            self.assertEqual(enumeration_output.stdout, expected_stdout)
+
+    @parameterized.expand(
+        (
+            (
+                "rust_include_ignored",
+                "rust.sh",
+                b'#!/bin/bash\nexec host_x64/rust_test_parser host_x64/bin "$@"\n',
+                ("rust.sh", "--include-ignored"),
+            ),
+            (
+                "gtest_also_run_disabled",
+                "gtest_bin",
+                b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00",
+                ("gtest_bin", "--gtest_also_run_disabled_tests"),
+            ),
+            (
+                "gunit_also_run_disabled",
+                "gunit_bin",
+                b"\x7fELF\x02\x01\x01\x00--gunit_filter\x00",
+                ("gunit_bin", "--gunit_also_run_disabled_tests"),
+            ),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_also_run_disabled_tests_without_filter(
+        self,
+        _name: str,
+        rel_path: str,
+        file_bytes: bytes,
+        expected_args: Sequence[str],
+        mock_run_command: mock.AsyncMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / rel_path).write_bytes(file_bytes)
+            parsed_flags = args.parse_args(["--also-run-disabled-tests"])
+            test_exec = execution.TestExecution(
+                _make_host_test(rel_path),
+                _make_exec_env("/fuchsia", tmp),
+                parsed_flags,
+            )
+            mock_run_command.return_value = self._make_command_output("ok")
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+
+            await test_exec.run(recorder, parsed_flags, event.GLOBAL_RUN_ID)
+
+            self.assertEqual(mock_run_command.call_count, 1)
+            self.assertSequenceEqual(
+                mock_run_command.call_args.args, expected_args
+            )
+
+    @parameterized.expand(
+        (
+            (
+                "enum_nonzero_exit",
+                command.CommandOutput("", "enumeration error", 2, 0.1, None),
+                "Suite.*",
+                execution.TestCouldNotRun,
+            ),
+            (
+                "enum_none_output",
+                None,
+                "Suite.*",
+                execution.TestCouldNotRun,
+            ),
+            (
+                "zero_matching_cases",
+                command.CommandOutput("Suite.\n  CaseA\n", "", 0, 0.1, None),
+                "NoMatch*",
+                execution.TestSkipped,
+            ),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_run_host_filter_aborts_before_binary_on_enum_error_or_zero_match(
+        self,
+        _name: str,
+        enum_output: command.CommandOutput | None,
+        filter_pattern: str,
+        expected_exc: type[execution.TestExecutionError],
+        mock_run_command: mock.AsyncMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "gtest_bin").write_bytes(
+                b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00"
+            )
+            parsed_flags = args.parse_args(["--test-filter", filter_pattern])
+            test_exec = execution.TestExecution(
+                _make_host_test("gtest_bin"),
+                _make_exec_env("/fuchsia", tmp),
+                parsed_flags,
+            )
+            mock_run_command.return_value = enum_output
+            recorder = event.EventRecorder()
+            recorder.emit_init()
+
+            with self.assertRaises(expected_exc):
+                await test_exec.run(recorder, parsed_flags, event.GLOBAL_RUN_ID)
+
+            # Only the enumeration command ran; the test binary was never invoked.
+            self.assertEqual(mock_run_command.call_count, 1)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_mobly_e2e_glob_and_exclusion_filter_and_zero_match_skip(
+        self, mock_run_command: mock.AsyncMock
+    ) -> None:
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        device_env = environment.DeviceEnvironment(
+            address="127.0.0.1",
+            port="22",
+            name="fuchsia-dut",
+            private_key_path="/path/to/key",
+        )
+        mobly_test = _make_host_test(
+            "host_x64/mobly_e2e",
+            list_cases_argument="list_mobly_tests",
+            is_e2e=True,
+        )
+        raw_mobly_list = (
+            "==========> MyMoblySuite <==========\n"
+            "test_fast\n"
+            "test_slow\n"
+            "helper_case\n"
+        )
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+
+        match_flags = args.parse_args(
+            [
+                "--e2e",
+                "--test-filter=test_*",
+                "--test-filter=-*_slow",
+            ]
+        )
+        match_exec = execution.TestExecution(
+            mobly_test, exec_env, match_flags, device_env=device_env
+        )
+        mock_run_command.side_effect = [
+            self._make_command_output(raw_mobly_list),
+            self._make_command_output("PASS"),
+        ]
+        await match_exec.run(recorder, match_flags, event.GLOBAL_RUN_ID)
+        self.assertEqual(mock_run_command.call_count, 2)
+        self.assertSequenceEqual(
+            mock_run_command.call_args_list[1].args,
+            (
+                "host_x64/mobly_e2e",
+                "--ssh-key",
+                "/path/to/key",
+                "--test_cases",
+                "test_fast",
+            ),
+        )
+
+        mock_run_command.reset_mock()
+        skip_flags = args.parse_args(["--e2e", "--test-filter", "unmatched_*"])
+        skip_exec = execution.TestExecution(
+            mobly_test, exec_env, skip_flags, device_env=device_env
+        )
+        mock_run_command.side_effect = [
+            self._make_command_output(raw_mobly_list)
+        ]
+        with self.assertRaises(execution.TestSkipped):
+            await skip_exec.run(recorder, skip_flags, event.GLOBAL_RUN_ID)
+        self.assertEqual(mock_run_command.call_count, 1)
+
+        # .hermetic Mobly wrapper without list_cases_argument still gets --list_mobly_tests and --ssh-key.
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "hermetic_mobly.sh").write_text(
+                '#!/bin/bash\nexec host_x64/mobly_test_parser ./driver ./test "$@"\n'
+            )
+            hermetic_exec = execution.TestExecution(
+                _make_host_test("hermetic_mobly.sh", is_e2e=True),
+                _make_exec_env("/fuchsia", tmp),
+                args.parse_args(["--e2e"]),
+                device_env=device_env,
+            )
+            self.assertSequenceEqual(
+                hermetic_exec.enumerate_cases_command_line() or (),
+                (f"{tmp}/hermetic_mobly.sh", "--list_mobly_tests"),
+            )
+            self.assertSequenceEqual(
+                hermetic_exec.command_line(
+                    extra_runner_args=("--test_cases", "test_fast")
+                ),
+                (
+                    "hermetic_mobly.sh",
+                    "--ssh-key",
+                    "/path/to/key",
+                    "--test_cases",
+                    "test_fast",
+                ),
+            )
 
 
 class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
