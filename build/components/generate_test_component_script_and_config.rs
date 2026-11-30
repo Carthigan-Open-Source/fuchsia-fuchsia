@@ -75,9 +75,12 @@ fn generate_bash_script(args: &Args) -> Result<(), Error> {
     let mut file = File::create(&args.script_output_filename)?;
     file.write_all(b"#!/bin/bash\n")?;
     file.write_all(b"\n")?;
+    // Suppress host coverage profiles from test-pilot itself when invoked by a
+    // host test runner (such as fx coverage or testrunner's SubprocessTester)
+    // with LLVM_PROFILE_FILE set under host_coverage builds.
     file.write_all(
         format!(
-            "${{FUCHSIA_HOST_TOOLS}}/test-pilot --include={} $@\n",
+            "LLVM_PROFILE_FILE=/dev/null ${{FUCHSIA_HOST_TOOLS}}/test-pilot --include={} $@\n",
             args.test_config_output_filename
         )
         .as_bytes(),
