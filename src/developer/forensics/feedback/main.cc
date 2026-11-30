@@ -145,11 +145,6 @@ int main() {
     local_device_id_path = std::nullopt;
   }
 
-  std::optional<zx::duration> delete_previous_boot_logs_time(std::nullopt);
-  if (files::IsFile(kPreviousLogsFilePath)) {
-    delete_previous_boot_logs_time = zx::hour(24);
-  }
-
   const Annotations startup_annotations =
       GetStartupAnnotations(reboot_log.GetFinalShutdownInfo(),
                             feedback_config->spontaneous_reboot_reason, kBuildCompilationModePath);
@@ -184,7 +179,10 @@ int main() {
               .snapshot_config = *snapshot_config,
               .snapshot_exclusion_config = *snapshot_exclusion_config,
               .limit_inspect_data = feedback_config->build_type_config.enable_limit_inspect_data,
-              .delete_previous_boot_logs_time = delete_previous_boot_logs_time,
+              .persisted_logs_config =
+                  PersistedLogsConfig{
+                      .max_previous_boot_age_uptime = kMaxPreviousBootAgeUptime,
+                  },
               .root_job = GetRootJobForInspect(),
           }});
 

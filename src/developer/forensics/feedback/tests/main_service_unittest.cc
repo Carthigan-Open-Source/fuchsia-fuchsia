@@ -64,7 +64,7 @@ class MainServiceTest : public UnitTestFixture {
                               .snapshot_config{},
                               .snapshot_exclusion_config{},
                               .limit_inspect_data = false,
-                              .delete_previous_boot_logs_time = std::nullopt,
+                              .persisted_logs_config = {},
                           },
                       }) {
     AddHandler(main_service_.GetHandler<fuchsia_feedback::LastRebootInfoProvider>());
@@ -315,7 +315,7 @@ TEST_F(MainServiceShutdownTest, WritesGracefulShutdownInfo) {
               .snapshot_config = {},
               .snapshot_exclusion_config = {},
               .limit_inspect_data = false,
-              .delete_previous_boot_logs_time = std::nullopt,
+              .persisted_logs_config = {},
           },
       });
 

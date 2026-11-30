@@ -11,10 +11,11 @@
 #include <lib/fit/function.h>
 #include <lib/sys/cpp/service_directory.h>
 #include <lib/zx/job.h>
-#include <lib/zx/time.h>
 
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
 
 #include "src/developer/forensics/feedback/annotations/annotation_manager.h"
 #include "src/developer/forensics/feedback/attachment_providers.h"
@@ -33,7 +34,7 @@ class FeedbackData : public fidl::AsyncEventHandler<fuchsia_process_lifecycle::L
     SnapshotConfig snapshot_config;
     SnapshotExclusionConfig snapshot_exclusion_config;
     bool limit_inspect_data;
-    std::optional<zx::duration> delete_previous_boot_logs_time;
+    PersistedLogsConfig persisted_logs_config;
     zx::job root_job;
   };
 
@@ -50,6 +51,11 @@ class FeedbackData : public fidl::AsyncEventHandler<fuchsia_process_lifecycle::L
   void on_fidl_error(fidl::UnbindInfo error) override;
 
  private:
+  AttachmentProviders MakeAttachmentProviders(const PersistedLogsConfig& persisted_logs_config,
+                                              RedactorBase* redactor,
+                                              const std::set<std::string>& allowlist,
+                                              zx::job root_job);
+
   std::shared_ptr<sys::ServiceDirectory> SpawnSystemLogRecorder();
 
   async_dispatcher_t* dispatcher_;

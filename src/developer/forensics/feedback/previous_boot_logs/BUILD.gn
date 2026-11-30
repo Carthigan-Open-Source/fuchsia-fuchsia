@@ -20,6 +20,8 @@ source_set("boot_info") {
 
 source_set("previous_boot_logs") {
   sources = [
+    "previous_boot_logs_factory.cc",
+    "previous_boot_logs_factory.h",
     "single_previous_boot_logs.cc",
     "single_previous_boot_logs.h",
   ]
@@ -27,6 +29,7 @@ source_set("previous_boot_logs") {
   public_deps = [
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit-promise",
+    "//src/developer/forensics/feedback:config",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/attachments:file_backed_provider",
     "//src/lib/fxl",
@@ -36,6 +39,7 @@ source_set("previous_boot_logs") {
 
   deps = [
     "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback_data:constants",
     "//src/lib/files",
   ]

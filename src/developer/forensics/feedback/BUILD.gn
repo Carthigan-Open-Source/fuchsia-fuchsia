@@ -26,6 +26,7 @@ source_set("config") {
   public_deps = [
     ":constants",
     "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/zx",
   ]
 
   deps = [
@@ -91,7 +92,6 @@ source_set("main_service") {
     ":namespace_init",
     ":network_watcher",
     ":stop_signals",
-    "previous_boot_logs",
     "reboot_log",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
@@ -121,6 +121,7 @@ source_set("main_service") {
     "//src/developer/forensics/feedback/annotations:target_channel_provider",
     "//src/developer/forensics/feedback/annotations:time_provider",
     "//src/developer/forensics/feedback/annotations:ui_state_provider",
+    "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/attachments:disk_backed_system_log",
     "//src/developer/forensics/feedback/attachments:file_backed_provider",
     "//src/developer/forensics/feedback/attachments:inspect",
@@ -144,7 +145,10 @@ source_set("main_service") {
     "//zircon/system/ulib/zx",
   ]
 
-  deps = [ "//sdk/lib/syslog/cpp" ]
+  deps = [
+    "previous_boot_logs",
+    "//sdk/lib/syslog/cpp",
+  ]
 }
 
 source_set("namespace_init") {

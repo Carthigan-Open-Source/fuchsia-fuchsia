@@ -20,14 +20,14 @@
 
 namespace forensics::feedback {
 
-// Collects the previous boot log from |path| and deletes it after |delete_previous_boot_log_at| of
-// uptime. Deletion is attempted in 3 different ways: proactively at construction, "proactively" via
-// a delayed task (which does not advance during suspend), and lazily at snapshot generation if
-// |delete_previous_boot_log_at| has passed.
+// Collects the previous boot log from |path| and deletes it after |max_previous_boot_age_uptime|
+// of uptime. Deletion is attempted in 3 different ways: proactively at construction, "proactively"
+// via a delayed task (which does not advance during suspend), and lazily at snapshot generation if
+// |max_previous_boot_age_uptime| has passed.
 class SinglePreviousBootLogs : public FileBackedProvider {
  public:
   SinglePreviousBootLogs(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
-                         std::optional<zx::duration> delete_previous_boot_log_at, std::string path);
+                         zx::duration max_previous_boot_age_uptime, std::string path);
 
   // Returns a promise, that is immediately available, to the previous boot log.
   ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override;

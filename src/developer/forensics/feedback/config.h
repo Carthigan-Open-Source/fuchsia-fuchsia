@@ -6,6 +6,7 @@
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_CONFIG_H_
 
 #include <lib/inspect/cpp/vmo/types.h>
+#include <lib/zx/time.h>
 
 #include <optional>
 #include <set>
@@ -60,6 +61,11 @@ struct SnapshotExclusionConfig {
 // TODO(https://fxbug.dev/540147629): Implement once Feedback supports retaining more than one
 // previous boot.
 constexpr bool UsesMultiPreviousBootLogs() { return false; }
+
+struct PersistedLogsConfig {
+  // How long logs from a previous boot are retained before they expire, measured in uptime.
+  zx::duration max_previous_boot_age_uptime;
+};
 
 // This should match FeedbackInternalConfig in
 // //src/lib/assembly/platform_configuration/src/subsystems/forensics.rs.

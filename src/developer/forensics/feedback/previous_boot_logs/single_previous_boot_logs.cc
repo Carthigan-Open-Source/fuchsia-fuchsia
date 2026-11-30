@@ -13,23 +13,25 @@
 #include <utility>
 
 #include "src/developer/forensics/feedback_data/constants.h"
+#include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
 
 namespace forensics::feedback {
 
-SinglePreviousBootLogs::SinglePreviousBootLogs(
-    async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
-    const std::optional<zx::duration> delete_previous_boot_log_at, std::string path)
+SinglePreviousBootLogs::SinglePreviousBootLogs(async_dispatcher_t* dispatcher,
+                                               timekeeper::Clock* clock,
+                                               const zx::duration max_previous_boot_age_uptime,
+                                               std::string path)
     : FileBackedProvider(feedback_data::kAttachmentLogSystemPrevious, path),
       clock_(clock),
       is_file_deleted_(false),
       path_(std::move(path)),
       delete_previous_boot_log_at_(std::nullopt) {
-  if (!delete_previous_boot_log_at.has_value()) {
+  if (!files::IsFile(path_)) {
     return;
   }
 
-  delete_previous_boot_log_at_ = zx::time_boot(0) + *delete_previous_boot_log_at;
+  delete_previous_boot_log_at_ = zx::time_boot(0) + max_previous_boot_age_uptime;
   const zx::time_boot now = clock_->BootNow();
   if (now >= *delete_previous_boot_log_at_) {
     DeletePreviousBootLog(/*lazy=*/false);

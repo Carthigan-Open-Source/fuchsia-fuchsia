@@ -7,6 +7,8 @@
 
 #include <lib/zx/time.h>
 
+#include <cstddef>
+
 #include "src/developer/forensics/utils/storage_size.h"
 
 namespace forensics::feedback {
@@ -19,6 +21,12 @@ const char kDefaultSnapshotExclusionConfigPath[] = "/feedback-config/snapshot_ex
 constexpr char kInspectConfigKey[] = "config";
 
 constexpr StorageSize kPersistedLogsFileSize = StorageSize::Kilobytes(64);
+
+// TODO(https://fxbug.dev/540147629): Let products configure this once Feedback supports retaining
+// more than one previous boot.
+
+// How long Feedback retains logs from a previous boot before they expire.
+constexpr zx::duration kMaxPreviousBootAgeUptime = zx::hour(24);
 
 constexpr char kPersistedLogsTotalSizeKey[] = "persisted_logs_total_size_kib";
 constexpr char kReportPersistenceMaxTmpSizeKey[] = "report_persistence_max_tmp_size_kib";

@@ -68,9 +68,7 @@ class SinglePreviousBootLogsTest : public UnitTestFixture {
 };
 
 TEST_F(SinglePreviousBootLogsTest, CheckKeys) {
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(),
-                                            /*delete_previous_boot_log_at=*/std::nullopt,
-                                            "/unused/path");
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), "/unused/path");
   EXPECT_EQ(previous_boot_logs.GetKeys(),
             AttachmentKeys{feedback_data::kAttachmentLogSystemPrevious});
 }
@@ -172,18 +170,17 @@ TEST_F(SinglePreviousBootLogsTest, LazilyDeletesPreviousBootLogAfterMaxAge) {
 }
 
 TEST_F(SinglePreviousBootLogsTest, NoPreviousBootLog) {
-  // Create a file even though we're testing what happens when SinglePreviousBootLogs thinks
-  // there's no file. This will let us ensure SinglePreviousBootLogs doesn't attempt to delete the
-  // file.
   const std::string path = LogPath();
-  ASSERT_TRUE(files::WriteFile(path, ""));
+  ASSERT_FALSE(files::IsFile(path));
 
-  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(),
-                                            /*delete_previous_boot_log_at=*/std::nullopt, path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path);
 
-  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kMissingValue)));
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kFileReadFailure)));
 
-  // Arbitrarily run for 25 hours.
+  // Create a file afterwards to verify no proactive deletion task was scheduled when the file did
+  // not exist at construction.
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+
   RunLoopFor(zx::hour(25));
   EXPECT_TRUE(files::IsFile(path));
 }

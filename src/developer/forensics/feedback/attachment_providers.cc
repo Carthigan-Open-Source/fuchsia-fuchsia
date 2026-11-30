@@ -15,9 +15,9 @@ namespace forensics::feedback {
 AttachmentProviders::AttachmentProviders(
     async_dispatcher_t* dispatcher, std::shared_ptr<sys::ServiceDirectory> services,
     std::shared_ptr<sys::ServiceDirectory> system_log_recorder_services,
-    std::optional<zx::duration> delete_previous_boot_log_at, timekeeper::Clock* clock,
+    std::unique_ptr<AttachmentProvider> previous_boot_logs, timekeeper::Clock* clock,
     RedactorBase* redactor, feedback_data::InspectDataBudget* inspect_data_budget,
-    std::set<std::string> allowlist, cobalt::Logger* cobalt, zx::job root_job)
+    const std::set<std::string>& allowlist, cobalt::Logger* cobalt, zx::job root_job)
     : kernel_log_(dispatcher, services, AttachmentProviderBackoff(), redactor),
       system_log_(dispatcher, std::move(system_log_recorder_services),
                   std::make_unique<backoff::ExponentialBackoff>(zx::sec(1), 2u, zx::min(5)),
@@ -25,7 +25,7 @@ AttachmentProviders::AttachmentProviders(
       inspect_(dispatcher, services, AttachmentProviderBackoff(), inspect_data_budget, redactor),
       previous_boot_inspect_(dispatcher, services, AttachmentProviderBackoff(), redactor,
                              kPreviousBootInspectPath),
-      previous_boot_log_(dispatcher, clock, delete_previous_boot_log_at, kPreviousLogsFilePath),
+      previous_boot_logs_(std::move(previous_boot_logs)),
       previous_boot_kernel_log_(feedback_data::kAttachmentLogKernelPrevious,
                                 forensics::feedback::kPreviousBootKernelLogPath,
                                 /*warn_if_unavailable=*/false),
@@ -36,7 +36,7 @@ AttachmentProviders::AttachmentProviders(
                               &kernel_log_,
                               &previous_boot_kernel_log_,
                               &system_log_,
-                              &previous_boot_log_,
+                              previous_boot_logs_.get(),
                               &inspect_,
                               &previous_boot_inspect_,
                               &kernel_boot_options_,
