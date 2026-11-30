@@ -390,6 +390,21 @@ TYPED_TEST(ElfldltlLoadTests, RelroBounds) {
     EXPECT_EQ(r.start, 0u);
     EXPECT_EQ(r.end, kPageSize);
   }
+  {
+    Phdr phdr{.vaddr = 0x500, .memsz = 0x100};
+    Region r = load_info.RelroBounds(phdr, kPageSize);
+    EXPECT_TRUE(r.empty());
+  }
+  {
+    Phdr phdr{.vaddr = static_cast<typename Elf::size_type>(-1)};
+    Region r = load_info.RelroBounds(phdr, kPageSize);
+    EXPECT_TRUE(r.empty());
+  }
+  {
+    Phdr phdr{.vaddr = kPageSize, .memsz = static_cast<typename Elf::size_type>(-1)};
+    Region r = load_info.RelroBounds(phdr, kPageSize);
+    EXPECT_TRUE(r.empty());
+  }
 }
 
 TYPED_TEST(ElfldltlLoadTests, ApplyRelroMissing) {

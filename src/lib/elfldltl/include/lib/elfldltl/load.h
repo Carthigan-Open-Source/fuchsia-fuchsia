@@ -455,15 +455,30 @@ class LoadInfo {
   // TODO(https://fxbug.dev/42074388): Address the discrepancy between our round-up behavior and
   // glibc's round-down behavior for RELRO start.
   static constexpr Region RelroBounds(const std::optional<Phdr>& relro, size_type page_size) {
-    Region region;
     if (relro) {
-      region.start = relro->vaddr;
-      if (region.start & (page_size - 1)) {
-        region.start = (region.start + page_size - 1) & -page_size;
+      size_type vaddr = relro->vaddr;
+      size_type memsz = relro->memsz;
+      size_type start = vaddr;
+      if (start & (page_size - 1)) {
+        if (__builtin_add_overflow(start, page_size - 1, &start)) [[unlikely]] {
+          return {};
+        }
+        start &= -page_size;
       }
-      region.end = (relro->vaddr + relro->memsz) & -page_size;
+      size_type end;
+      if (__builtin_add_overflow(vaddr, memsz, &end)) [[unlikely]] {
+        return {};
+      }
+      end &= -page_size;
+      if (end <= start) [[unlikely]] {
+        return {};
+      }
+      Region region;
+      region.start = start;
+      region.end = end;
+      return region;
     }
-    return region;
+    return {};
   }
 
   // Apply RELRO for loading after relocation, adjusting the segments to

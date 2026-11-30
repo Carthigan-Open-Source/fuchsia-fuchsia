@@ -485,27 +485,36 @@ class PhdrLoadObserver
       return std::invoke(callback_, diag, phdr);
     };
 
+    // Skip any segment that fails validity checks (except the kContiguous
+    // first-segment p_offset check below, which still records the segment)
+    // even when Diagnostics returns true to keep going, so invalid segments do
+    // not pollute the address bounds or reach the callback.
+
     // `p_align` must be a nonzero multiple of the runtime page size, or this
     // file cannot be loaded through normal memory mapping.  DecodePhdr() has
     // already verified that `p_align` is a power of two and that `p_offset`
     // and `p_vaddr` are congruent modulo `p_align`, which guarantees
     // congruence modulo the page size.
-    if ((phdr.align() == 0 || (phdr.align() & (page_size_ - 1)) != 0) &&
-        !diag.FormatError("PT_LOAD's `p_align` is not page-aligned"sv, phdr.align())) [[unlikely]] {
-      return false;
+    if (phdr.align() == 0 || (phdr.align() & (page_size_ - 1)) != 0) [[unlikely]] {
+      return diag.FormatError("PT_LOAD's `p_align` is not page-aligned"sv, phdr.align());
     }
 
-    if (phdr.memsz() == 0 && !diag.FormatWarning("PT_LOAD has `p_memsz == 0`"sv)) {
-      return false;
+    // If Diagnostics kept going after DecodePhdr() diagnosed a non-power-of-two
+    // `p_align` or incongruent `p_offset` and `p_vaddr`, skip this segment
+    // without repeating those errors.
+    const size_type align = phdr.align();
+    if (!std::has_single_bit(align) ||
+        (phdr.offset() & (align - 1)) != (phdr.vaddr() & (align - 1))) [[unlikely]] {
+      return true;
     }
 
-    if (phdr.memsz() < phdr.filesz() && !diag.FormatError("PT_LOAD has `p_memsz < p_filesz`"sv)) {
-      return false;
+    if (phdr.memsz() < phdr.filesz()) [[unlikely]] {
+      return diag.FormatError("PT_LOAD has `p_memsz < p_filesz`"sv);
     }
 
-    // If diagnostics kept going after an invalid `p_align`, clamp to at least
-    // 1 so the alignment arithmetic below does not underflow `align - 1`.
-    const size_type align = std::max<size_type>(phdr.align(), 1);
+    if (phdr.memsz() == 0) [[unlikely]] {
+      return diag.FormatWarning("PT_LOAD has `p_memsz == 0`"sv);
+    }
 
     // Technically, having `p_vaddr + p_memsz` or `p_offset + p_filesz` be
     // exactly 2^64 is kosher per the ELF spec; however, such an ELF is not
@@ -592,11 +601,10 @@ class PhdrLoadObserver
   bool NoHeadersSeen() const { return vaddr_start_ == 0 && vaddr_size_ == 0; }
 
   void UpdateHighWatermarks(const Phdr& phdr) {
-    auto align = std::max<size_type>(phdr.align(), 1);  // As above.
-    high_memory_watermark_ = AlignUp(phdr.vaddr() + phdr.memsz(), align);
+    high_memory_watermark_ = AlignUp(phdr.vaddr() + phdr.memsz(), phdr.align());
 
     if constexpr (kTrackFileOffsets) {
-      high_file_watermark_ = AlignUp(phdr.offset() + phdr.filesz(), align);
+      high_file_watermark_ = AlignUp(phdr.offset() + phdr.filesz(), phdr.align());
     }
   }
 

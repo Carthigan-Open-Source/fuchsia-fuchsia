@@ -830,6 +830,7 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverZeroAlign) {
     EXPECT_EQ(0u, diag.warnings());
     ASSERT_EQ(1u, errors.size());
     EXPECT_EQ("PT_LOAD's `p_align` is not page-aligned", errors.front());
+    EXPECT_EQ(0u, vaddr_size);
   }
 }
 
@@ -881,6 +882,70 @@ TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverMemszTooSmall) {
   EXPECT_EQ("PT_LOAD has `p_memsz < p_filesz`", errors.front());
 }
 
+TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverZeroMemszNonzeroFilesz) {
+  using Elf = typename TestFixture::Elf;
+  using Phdr = typename Elf::Phdr;
+  using size_type = typename Elf::size_type;
+  using LoadObserver = elfldltl::PhdrLoadObserver<Elf, elfldltl::PhdrLoadPolicy::kBasic>;
+
+  constexpr Phdr kPhdrs[] = {
+      {.type = ElfPhdrType::kLoad, .filesz = 0x100, .memsz = 0, .align = kPageSize},
+  };
+
+  std::vector<std::string> errors;
+  auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+  size_type vaddr_start = 0;
+  size_type vaddr_size = 0;
+  EXPECT_TRUE(elfldltl::DecodePhdrs(diag, std::span(kPhdrs),
+                                    LoadObserver(kPageSize, vaddr_start, vaddr_size)));
+
+  EXPECT_EQ(1u, diag.errors());
+  EXPECT_EQ(0u, diag.warnings());
+  ASSERT_EQ(1u, errors.size());
+  EXPECT_EQ("PT_LOAD has `p_memsz < p_filesz`", errors.front());
+  EXPECT_EQ(0u, vaddr_size);
+}
+
+TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverDecodePhdrErrorsSkipped) {
+  using Elf = typename TestFixture::Elf;
+  using Phdr = typename Elf::Phdr;
+  using size_type = typename Elf::size_type;
+  using LoadObserver = elfldltl::PhdrLoadObserver<Elf, elfldltl::PhdrLoadPolicy::kBasic>;
+
+  // DecodePhdrs() diagnoses these invalid segments; when Diagnostics keeps
+  // going, PhdrLoadObserver must skip them without repeating errors or
+  // updating address bounds.
+  constexpr struct {
+    Phdr phdr;
+    std::string_view expected_error;
+  } kCases[] = {
+      {
+          {.type = ElfPhdrType::kLoad, .offset = 1, .memsz = kPageSize, .align = kPageSize},
+          "PT_LOAD header has incongruent `p_offset` and `p_vaddr` modulo `p_align`",
+      },
+      {
+          {.type = ElfPhdrType::kLoad, .memsz = kPageSize, .align = 3 * kPageSize},
+          "PT_LOAD header has `p_align` that is not zero or a power of two",
+      },
+  };
+
+  for (const auto& [phdr, expected_error] : kCases) {
+    std::vector<std::string> errors;
+    auto diag = elfldltl::CollectStringsDiagnostics(errors, kFlags);
+
+    size_type vaddr_start = 0;
+    size_type vaddr_size = 0;
+    EXPECT_TRUE(elfldltl::DecodePhdrs(diag, std::span(&phdr, 1),
+                                      LoadObserver(kPageSize, vaddr_start, vaddr_size)));
+
+    EXPECT_EQ(1u, diag.errors());
+    EXPECT_EQ(0u, diag.warnings());
+    ASSERT_EQ(1u, errors.size());
+    EXPECT_EQ(expected_error, errors.front());
+    EXPECT_EQ(0u, vaddr_size);
+  }
+}
 TYPED_TEST(ElfldltlPhdrTests, BasicLoadObserverMemEndOverflow) {
   using Elf = typename TestFixture::Elf;
   using Phdr = typename Elf::Phdr;
