@@ -35,6 +35,13 @@ set -euo pipefail
 # 6. gn_non_test_deps_leaked_to_test (error): a `rustc_test` / `host_rustc_test`
 #    in BUILD.bazel that sets `crate = ":<lib>"` when `:<lib>` had `non_test_deps`
 #    in the base BUILD.gn, leaking test-excluded dependencies into the unit test.
+# 7. raw_attribute_for_supported_bazel2gn_tag (error): newly added/changed
+#    `# @bazel2gn:raw_attribute:exclude_toolchain_tags` on a target where
+#    `bazel2gn` natively supports `tags = ["exclude_toolchain_tags=<tag>"]`
+#    (supported Rust rules, and `rustc_library`/`rust_library` only with Starlark
+#    `with_unit_tests`/`with_host_unit_tests`), `disable_instrumentation = True`
+#    (for `["instrumented"]` on supporting C++ rules), or on a `# @bazel2gn:skip`
+#    target where the raw attribute has no effect.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -861,6 +868,225 @@ def check_rust_target_lint_and_test_deps(
             )
 
 
+# Rules whose GN templates natively accept `tags = ["exclude_toolchain_tags=<tag>"]`
+# unconditionally in build/tools/bazel2gn/tags.go.
+BAZEL2GN_EXCLUDE_TAG_RULES = {
+    "fuchsia_rust_dso",
+    "icu_rustc_binary",
+    "rust_binary",
+    "rustc_binary",
+    "rustc_cdylib",
+    "rustc_dylib",
+    "rustc_test",
+    "host_rustc_test",
+}
+
+# Rust library rules where build/tools/bazel2gn/tags.go accepts
+# `tags = ["exclude_toolchain_tags=<tag>"]` ONLY when Starlark `with_unit_tests`
+# or `with_host_unit_tests` is explicitly set (and not False). Raw-attribute
+# `with_unit_tests = true` does not satisfy bazel2gn's Starlark check.
+BAZEL2GN_EXCLUDE_TAG_RUST_LIB_RULES = {
+    "rust_library",
+    "rustc_library",
+}
+
+# C++ rules supporting `disable_instrumentation = True`, which bazel2gn converts
+# exclusively to `exclude_toolchain_tags = [ "instrumented" ]`.
+BAZEL2GN_DISABLE_INSTRUMENTATION_RULES = {
+    "fx_cc_binary",
+    "fx_cc_shared_library",
+    "fuchsia_cc_dso",
+}
+
+RAW_EXCLUDE_TOOLCHAIN_TAGS_RE = re.compile(
+    r"#\s*@bazel2gn:raw_attribute:.*\bexclude_toolchain_tags\s*(\+?=)\s*(.*)"
+)
+
+
+# Map statement-level target Call AST nodes by starting line number.
+def map_statement_calls_by_line(tree):
+    calls = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            calls[getattr(node.value, "lineno", 0)] = node.value
+    return calls
+
+
+# Find the statement Call node immediately following a comment block (1-based line).
+def find_following_call(bzl_lines, comment_lineno, calls_by_line):
+    idx = comment_lineno  # 0-based index of the line after comment_lineno
+    while idx < len(bzl_lines):
+        stripped = bzl_lines[idx].strip()
+        if stripped.startswith("#"):
+            idx += 1
+            continue
+        if not stripped:
+            return None
+        return calls_by_line.get(idx + 1)
+    return None
+
+
+# Extract string literal `name` keyword argument from a Call AST node.
+def get_call_target_name(call_node):
+    for kw in call_node.keywords:
+        if (
+            kw.arg == "name"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        ):
+            return kw.value.value
+    return ""
+
+
+# Parse a literal list of non-empty, non-interpolated GN tag strings.
+def parse_literal_tag_list(rhs_text):
+    try:
+        val = ast.literal_eval(rhs_text.strip())
+    except Exception:
+        return None
+    if (
+        isinstance(val, list)
+        and val
+        and all(isinstance(x, str) and x and "$" not in x for x in val)
+    ):
+        return val
+    return None
+
+
+# Return True if a Call node passes Starlark with_unit_tests/with_host_unit_tests != False.
+def has_starlark_with_unit_tests(call_node):
+    for kw in call_node.keywords:
+        if kw.arg in ("with_unit_tests", "with_host_unit_tests"):
+            if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                return True
+    return False
+
+
+# Return True if a Call node has a `tags` attribute that is not a plain string list literal.
+def has_non_literal_tags_attr(call_node):
+    for kw in call_node.keywords:
+        if kw.arg == "tags":
+            if not isinstance(kw.value, ast.List):
+                return True
+            if not all(
+                isinstance(el, ast.Constant) and isinstance(el.value, str)
+                for el in kw.value.elts
+            ):
+                return True
+    return False
+
+
+# Collect pre-existing (target_name, stripped_line) raw exclude_toolchain_tags directives
+# from a base BUILD.bazel file so untouched legacy directives in collateral files are ignored.
+def collect_base_raw_exclude_entries(base_bzl):
+    entries = set()
+    if not base_bzl:
+        return entries
+    try:
+        base_tree = ast.parse(base_bzl)
+    except Exception:
+        return entries
+    base_lines = base_bzl.splitlines()
+    base_calls = map_statement_calls_by_line(base_tree)
+    for idx, line in enumerate(base_lines, start=1):
+        if not RAW_EXCLUDE_TOOLCHAIN_TAGS_RE.search(line):
+            continue
+        call_node = find_following_call(base_lines, idx, base_calls)
+        tname = get_call_target_name(call_node) if call_node is not None else ""
+        entries.add((tname, line.strip()))
+    return entries
+
+
+# Check `# @bazel2gn:raw_attribute:exclude_toolchain_tags` only when newly added/changed
+# and bazel2gn genuinely supports a native replacement on that target (or target is skipped).
+def check_raw_attribute_exclude_toolchain_tags(rel, tree, bzl_lines, base_bzl):
+    calls_by_line = map_statement_calls_by_line(tree)
+    base_entries = collect_base_raw_exclude_entries(base_bzl)
+    for idx, bzl_line in enumerate(bzl_lines, start=1):
+        m = RAW_EXCLUDE_TOOLCHAIN_TAGS_RE.search(bzl_line)
+        if not m:
+            continue
+        call_node = find_following_call(bzl_lines, idx, calls_by_line)
+        if call_node is None:
+            continue
+        tname = get_call_target_name(call_node)
+        if (tname, bzl_line.strip()) in base_entries:
+            continue
+        call_line = getattr(call_node, "lineno", idx)
+        if has_bazel2gn_skip_above(bzl_lines, call_line):
+            _emit(
+                findings,
+                "raw_attribute_for_supported_bazel2gn_tag",
+                "error",
+                rel,
+                idx,
+                (
+                    f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
+                    "`exclude_toolchain_tags` on a `# @bazel2gn:skip` target, where "
+                    "the directive has no effect."
+                ),
+                (
+                    "Remove the unused `# @bazel2gn:raw_attribute:exclude_toolchain_tags` "
+                    "comment from the `# @bazel2gn:skip` target (for example, binaries "
+                    "wrapped by `bazel_host_tool` in BUILD.gn)."
+                ),
+            )
+            continue
+        op = m.group(1)
+        parsed_tags = parse_literal_tag_list(m.group(2))
+        if op != "=" or parsed_tags is None:
+            continue
+        rule_name = call_node.func.id if isinstance(call_node.func, ast.Name) else ""
+        supports_exclude_tag = (
+            rule_name in BAZEL2GN_EXCLUDE_TAG_RULES
+            or (
+                rule_name in BAZEL2GN_EXCLUDE_TAG_RUST_LIB_RULES
+                and has_starlark_with_unit_tests(call_node)
+            )
+        )
+        if supports_exclude_tag and not has_non_literal_tags_attr(call_node):
+            tag_items = ", ".join(f'"exclude_toolchain_tags={t}"' for t in parsed_tags)
+            _emit(
+                findings,
+                "raw_attribute_for_supported_bazel2gn_tag",
+                "error",
+                rel,
+                idx,
+                (
+                    f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
+                    f"`exclude_toolchain_tags` on `{rule_name}`, which `bazel2gn` "
+                    "supports natively via `tags`."
+                ),
+                (
+                    f"Replace the `# @bazel2gn:raw_attribute:` comment with "
+                    f"`tags = [{tag_items}]` (merging into any existing `tags` list) "
+                    "and re-run `fx bazel2gn`."
+                ),
+            )
+            continue
+        if (
+            rule_name in BAZEL2GN_DISABLE_INSTRUMENTATION_RULES
+            and parsed_tags == ["instrumented"]
+        ):
+            _emit(
+                findings,
+                "raw_attribute_for_supported_bazel2gn_tag",
+                "error",
+                rel,
+                idx,
+                (
+                    f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
+                    f'`exclude_toolchain_tags = [ "instrumented" ]` on `{rule_name}`, '
+                    "which `bazel2gn` supports natively via `disable_instrumentation = True`."
+                ),
+                (
+                    "Replace the `# @bazel2gn:raw_attribute:` comment with "
+                    "`disable_instrumentation = True` on the target and re-run "
+                    "`fx bazel2gn`."
+                ),
+            )
+
+
 candidate_bzl_rels = []
 seen_bzl_rels = set()
 for scan_td in target_dirs:
@@ -903,30 +1129,7 @@ for rel in candidate_bzl_rels:
     check_rust_edition_and_safety_lints(
         rel, cur_pkg, raw_bzl, tree, clean_base_gn, base_editions
     )
-    for idx, bzl_line in enumerate(bzl_lines, start=1):
-        if re.search(
-            r"#\s*@bazel2gn:raw_attribute:.*\bexclude_toolchain_tags\s*\+?=",
-            bzl_line,
-        ):
-            _emit(
-                findings,
-                "raw_attribute_for_supported_bazel2gn_tag",
-                "error",
-                rel,
-                idx,
-                (
-                    f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
-                    "`exclude_toolchain_tags`, which `bazel2gn` supports natively."
-                ),
-                (
-                    'Use `tags = ["exclude_toolchain_tags=<tag>", ...]` (plus '
-                    "`target_compatible_with = HOST_OS_CONSTRAINTS` when host-only, "
-                    "or `disable_instrumentation = True` on `fx_cc_*` for "
-                    '`"instrumented"`) instead of `# @bazel2gn:raw_attribute:`. '
-                    "If the binary is wrapped by `bazel_host_tool` in BUILD.gn "
-                    "and marked `# @bazel2gn:skip`, remove the `raw_attribute`."
-                ),
-            )
+    check_raw_attribute_exclude_toolchain_tags(rel, tree, bzl_lines, base_bzl)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue

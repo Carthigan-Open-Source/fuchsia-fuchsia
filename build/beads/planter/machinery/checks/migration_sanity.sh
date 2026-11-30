@@ -10376,10 +10376,16 @@ def gn_construct_recipe(key):
     kind = key[0]
     if kind == "exclude_toolchain_tags":
         return (
-            f'`tags = ["exclude_toolchain_tags={key[1]}"]`'
-            + (" (or `disable_instrumentation = True` on `fx_cc_binary`)" if key[1] == "instrumented" else "")
-            + "; never `# @bazel2gn:raw_attribute:exclude_toolchain_tags`, which "
-            "`raw_attribute_for_supported_bazel2gn_tag` rejects"
+            f'`tags = ["exclude_toolchain_tags={key[1]}"]` on supported Rust rules '
+            "(on `rustc_library` only when Starlark `with_unit_tests = True`)"
+            + (
+                " or `disable_instrumentation = True` on `fx_cc_binary`/"
+                "`fx_cc_shared_library`/`fuchsia_cc_dso`"
+                if key[1] == "instrumented"
+                else ""
+            )
+            + "; use `# @bazel2gn:raw_attribute:exclude_toolchain_tags` only when "
+            "bazel2gn does not support a native form on that rule"
         )
     if kind == "configs -=":
         return (
