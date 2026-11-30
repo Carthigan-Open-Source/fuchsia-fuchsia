@@ -1290,14 +1290,22 @@ struct RegistryMetrics {
     updates: MethodInspect,
 }
 
-#[derive(Inspect, Default)]
-struct OperationsMetrics {
-    delegated: IValue<RegistryMetrics>,
+#[derive(Unit, Default)]
+struct LookupMetrics {
+    /// Number of `PrivilegedNetworkLookup.Lookup` calls that succeeded and
+    /// returned a `NetworkToken`.
+    succeeded: u64,
     /// Number of `PrivilegedNetworkLookup.Lookup` calls that responded with
     /// `NOT_FOUND`, i.e. no registered network had the requested Starnix
     /// handle (not yet registered, already removed, or handle changed) or
     /// the request used an unknown lookup variant.
-    lookup_not_found_count: IValue<u64>,
+    not_found: u64,
+}
+
+#[derive(Inspect, Default)]
+struct OperationsMetrics {
+    delegated: IValue<RegistryMetrics>,
+    lookup: IValue<LookupMetrics>,
     inspect_node: fuchsia_inspect::Node,
 }
 
@@ -1306,8 +1314,11 @@ impl OperationsMetrics {
         &mut self,
         result: &Result<fnp_properties::NetworkToken, fnp_properties::LookupError>,
     ) {
-        if matches!(result, Err(fnp_properties::LookupError::NotFound)) {
-            *self.lookup_not_found_count.as_mut() += 1;
+        let mut lookup = self.lookup.as_mut();
+        match result {
+            Ok(_) => lookup.succeeded += 1,
+            Err(fnp_properties::LookupError::NotFound) => lookup.not_found += 1,
+            Err(_) => {}
         }
     }
 
@@ -4752,12 +4763,17 @@ mod tests {
             .with_operations_inspect(&telemetry_node, "operations")
             .expect("attach inspect");
         inspector.root().record(telemetry_node);
-        async fn lookup_not_found_count(inspector: &fuchsia_inspect::Inspector) -> u64 {
+        async fn lookup_counts(inspector: &fuchsia_inspect::Inspector) -> (u64, u64) {
             let hierarchy = fuchsia_inspect::reader::read(inspector).await.unwrap();
-            hierarchy
-                .get_property_by_path(&["telemetry", "operations", "lookup_not_found_count"])
+            let succeeded = hierarchy
+                .get_property_by_path(&["telemetry", "operations", "lookup", "succeeded"])
                 .and_then(|p| p.uint())
-                .expect("lookup_not_found_count present")
+                .expect("lookup/succeeded present");
+            let not_found = hierarchy
+                .get_property_by_path(&["telemetry", "operations", "lookup", "not_found"])
+                .and_then(|p| p.uint())
+                .expect("lookup/not_found present");
+            (succeeded, not_found)
         }
         let (lookup_proxy, lookup_stream) = fidl::endpoints::create_proxy_and_stream::<
             fnp_properties::PrivilegedNetworkLookupMarker,
@@ -4787,17 +4803,17 @@ mod tests {
         };
 
         // Lookup before any networks are added returns NotFound and is counted.
-        assert_eq!(lookup_not_found_count(&inspector).await, 0);
+        assert_eq!(lookup_counts(&inspector).await, (0, 0));
         assert_eq!(
             drive_request(&mut service, lookup(STARNIX_HANDLE)).await,
             Err(fnp_properties::LookupError::NotFound)
         );
-        assert_eq!(lookup_not_found_count(&inspector).await, 1);
+        assert_eq!(lookup_counts(&inspector).await, (0, 1));
 
         // Add DELEGATED_ID_1 as a non-default network and look up its token by STARNIX_HANDLE.
         service.update(set_handle(true, STARNIX_HANDLE)).await;
         let token_1 = drive_request(&mut service, lookup(STARNIX_HANDLE)).await.unwrap();
-        assert_eq!(lookup_not_found_count(&inspector).await, 1);
+        assert_eq!(lookup_counts(&inspector).await, (1, 1));
         assert_eq!(
             service.tokens.get_contents(&token_1),
             Ok(&NetworkTokenContents { network_id: DELEGATED_ID_1, is_default: false })
@@ -4811,13 +4827,14 @@ mod tests {
             drive_request(&mut service, lookup(STARNIX_HANDLE)).await,
             Err(fnp_properties::LookupError::NotFound)
         );
-        assert_eq!(lookup_not_found_count(&inspector).await, 2);
+        assert_eq!(lookup_counts(&inspector).await, (1, 2));
         assert_eq!(
             service.tokens.get_contents(&token_1),
             Ok(&NetworkTokenContents { network_id: DELEGATED_ID_1, is_default: false })
         );
         let token_1_updated =
             drive_request(&mut service, lookup(STARNIX_HANDLE_UPDATED)).await.unwrap();
+        assert_eq!(lookup_counts(&inspector).await, (2, 2));
         assert_eq!(token_1.koid().unwrap(), token_1_updated.koid().unwrap());
 
         // Removing DELEGATED_ID_1 invalidates `token_1` and causes Lookup to return NotFound.
@@ -4829,7 +4846,7 @@ mod tests {
             drive_request(&mut service, lookup(STARNIX_HANDLE_UPDATED)).await,
             Err(fnp_properties::LookupError::NotFound)
         );
-        assert_eq!(lookup_not_found_count(&inspector).await, 3);
+        assert_eq!(lookup_counts(&inspector).await, (2, 3));
     }
 
     #[test]
