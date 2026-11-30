@@ -18,7 +18,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from build.scripts.python_forkserver import client, forkserver_wrap
+from build.scripts.python_forkserver import client, forkserver_wrap, worker
 
 _SRC_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -77,11 +77,13 @@ def _fake_checkout(root: pathlib.Path) -> pathlib.Path:
         "worker.py",
     ):
         shutil.copy2(_SRC_DIR / name, fs_dir / name)
-    # The other modules that warm-up imports.
-    modules_dir = root / "build" / "python" / "modules"
-    modules_dir.mkdir(parents=True)
-    (modules_dir / "serialization.py").touch()
-    (root / "build" / "scripts" / "service_profile.py").touch()
+    # The RBE wrappers that warm-up preloads.
+    rbe_dir = root / "build" / "rbe"
+    rbe_dir.mkdir(parents=True)
+    for name in worker._WRAPPER_MODULES:
+        (rbe_dir / f"{name}.py").write_text(
+            "def main(argv, env):\n    return 0\n"
+        )
     return fs_dir / "server.py"
 
 

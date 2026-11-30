@@ -129,6 +129,12 @@ how to turn the forkserver off):
 * the request comes from another working directory than the one the server
   warmed up in (for example, a nested build).
 
+The RBE wrappers in `//build/rbe` (C++ compile, C++ link, Rust, and prebuilt
+tool) are imported once at warm-up, and a worker runs them by calling
+`module.main(argv, env)`, the same call as their `__main__` blocks. A script
+can be preloaded this way when it has a `main(argv, env)` entry point and
+importing it has no side effects.
+
 ## Protocol
 
 One request per connection on an abstract `AF_UNIX` stream socket. The

@@ -4,7 +4,8 @@
 """Stand-in for the //build/rbe/*_remote_wrapper.py scripts in server_test.py.
 
 server_test.py copies this file into its fake checkout's //build/rbe under
-each RBE wrapper's name, and runs it both through the forkserver and with
+each RBE wrapper's name, so the server imports it at warm-up and runs it
+through main(argv, env), and runs it both through the forkserver and with
 plain `python3`, expecting the same results. What matters for the tests:
 
 - Like the real wrappers, it imports `remote_action`, a sibling module in
@@ -17,7 +18,9 @@ plain `python3`, expecting the same results. What matters for the tests:
 - Its first argument picks what to do: print its argv, cwd, umask, and
   environment; exit with a code; raise; get interrupted; report its signal
   handlers; run a subprocess or asyncio; write a file; kill itself; sleep;
-  or wait for its stdin to close.
+  wait for its stdin to close; or say whether it was imported in another
+  process (`import_pid`: by the server at warm-up, so preloaded) or in this
+  one.
 """
 
 import asyncio
@@ -31,10 +34,15 @@ from collections.abc import Mapping
 
 import remote_action
 
+_IMPORT_PID = os.getpid()
+
 
 def main(argv: list[str], env: Mapping[str, str]) -> int:
     cmd = argv[0] if argv else "noop"
     if cmd == "noop":
+        return 0
+    if cmd == "import_pid":
+        print("preloaded" if _IMPORT_PID != os.getpid() else "fresh")
         return 0
     if cmd == "sigs":
         print(

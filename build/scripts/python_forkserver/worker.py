@@ -7,7 +7,8 @@ server.py calls warm_up() once, then forks a worker per request and calls
 run() in it. The worker takes on the request's working directory check,
 umask, environment, stdio, and argv, and runs SCRIPT the way
 `python3 -S SCRIPT ARGS` would with the server's interpreter and startup
-flags.
+flags: a preloaded RBE wrapper through its main(argv, env), and any other
+script from its file.
 """
 
 import atexit
@@ -30,12 +31,15 @@ from typing import Any, NamedTuple, NoReturn
 
 import client
 
-_PREWARM_EXTRA_MODULES = (
-    "select",
-    "build.python.modules.serialization",
-    "build.scripts.service_profile",
+_WRAPPER_MODULES = (
+    "cxx_remote_wrapper",
+    "cxx_link_remote_wrapper",
+    "rustc_remote_wrapper",
+    "prebuilt_tool_remote_wrapper",
 )
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# The RBE wrappers, imported at warm-up and run from their modules.
+_RBE_DIR = _PROJECT_ROOT / "build" / "rbe"
 
 # Interpreter startup variables that each worker applies from the request's
 # environment, as `python3 -S SCRIPT` would read them at startup.
@@ -77,6 +81,11 @@ class WarmState(NamedTuple):
     local_modules: frozenset[str]
     # Top-level modules found only through the checkout root that warm-up added.
     root_modules: frozenset[str]
+    # The preloaded RBE wrapper modules, by name.
+    wrappers: dict[str, types.ModuleType]
+    # The wrappers' paths relative to the warm-up directory, as build commands
+    # name them, to module names.
+    wrapper_scripts: dict[str, str]
 
 
 def is_path_module(module: Any) -> bool:
@@ -95,20 +104,35 @@ def is_path_module(module: Any) -> bool:
 
 
 def warm_up(cwd: bytes) -> WarmState:
-    """Changes to `cwd` and pre-imports common modules."""
+    """Changes to `cwd` and pre-imports common modules and the RBE wrappers."""
     os.chdir(cwd)
-    # The server's module search path, plus the checkout root so
-    # `from build... import ...` works even when invoked outside
+    # Same module search path as `python3 -S build/rbe/X_remote_wrapper.py`:
+    # sys.path[0] is the wrappers' directory, plus the checkout root so
+    # `from build.rbe import ...` works even when invoked outside
     # `fx build` without PYTHONPATH.
     client_path = tuple(sys.path[1:])
     project_root = str(_PROJECT_ROOT)
     added_project_root = project_root not in sys.path
     if added_project_root:
         sys.path.append(project_root)
+    sys.path[0] = str(_RBE_DIR)
     # Served scripts get the server's warning filters, whatever imports set.
     filters = warnings.filters[:]
-    for extra in _PREWARM_EXTRA_MODULES:
-        importlib.import_module(extra)
+    wrappers: dict[str, types.ModuleType] = {}
+    wrapper_scripts: dict[str, str] = {}
+    server_argv = sys.argv
+    for name in _WRAPPER_MODULES:
+        # Parsers built now get the program name that a direct
+        # `python3 -S X_remote_wrapper.py` would give them.
+        sys.argv = [str(_RBE_DIR / f"{name}.py")]
+        mod = importlib.import_module(name)
+        wrappers[name] = mod
+        get_parser = getattr(mod, "_get_main_arg_parser", None)
+        if callable(get_parser):
+            get_parser()
+        rel = os.path.relpath(_RBE_DIR / f"{name}.py", os.fsdecode(cwd))
+        wrapper_scripts[rel] = name
+    sys.argv = server_argv
     warnings.filters[:] = filters  # type: ignore[index]
     warnings._filters_mutated()  # type: ignore[attr-defined]
 
@@ -118,7 +142,7 @@ def warm_up(cwd: bytes) -> WarmState:
         if "." in name or not is_path_module(mod):
             continue
         origin = getattr(mod.__spec__, "origin", None)
-        if isinstance(origin, str) and os.path.dirname(origin) == sys.path[0]:
+        if isinstance(origin, str) and os.path.dirname(origin) == str(_RBE_DIR):
             local_mods.add(name)
         elif (
             added_project_root
@@ -130,7 +154,12 @@ def warm_up(cwd: bytes) -> WarmState:
     gc.collect()
     gc.freeze()
     return WarmState(
-        client_path, sys.path[0], frozenset(local_mods), frozenset(root_mods)
+        client_path,
+        str(_RBE_DIR),
+        frozenset(local_mods),
+        frozenset(root_mods),
+        wrappers,
+        wrapper_scripts,
     )
 
 
@@ -168,6 +197,7 @@ def run(
                 % (import_cwd, request.cwd),
             )
             os._exit(1)
+        wrapper = _preloaded_wrapper(os.fsdecode(request.argv[0]), warm)
         if _peer_closed(conn):
             os._exit(1)  # The client is gone, so nobody wants the result.
         # Before apply_request(): if conn landed on fd 0-2, dup2() would
@@ -175,7 +205,10 @@ def run(
         conn.close()
         apply_request(request, fds)
         started = True
-        code = run_script(warm)
+        if wrapper is not None:
+            code = run_wrapper(wrapper)
+        else:
+            code = run_script(warm)
     except KeyboardInterrupt as e:
         if started:
             # Like the interpreter: no frames from this file.
@@ -201,6 +234,23 @@ def run(
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         os.kill(os.getpid(), signal.SIGINT)
     os._exit(code & 0xFF)
+
+
+def _preloaded_wrapper(script: str, warm: WarmState) -> types.ModuleType | None:
+    """Returns the preloaded RBE wrapper module that `script` names, if any.
+
+    Returns None for any other script, which runs from its file.
+    """
+    if script in warm.wrapper_scripts:
+        return warm.wrappers[warm.wrapper_scripts[script]]
+    name = os.path.basename(script)
+    if (
+        name.endswith(".py")
+        and name[:-3] in warm.wrappers
+        and Path(script).resolve().parent == _RBE_DIR
+    ):
+        return warm.wrappers[name[:-3]]
+    return None
 
 
 def _peer_closed(conn: socket.socket) -> bool:
@@ -284,6 +334,28 @@ def run_script(warm: WarmState) -> int:
                 code = compile(f.read(), script, "exec", dont_inherit=True)
             exec(code, main_module.__dict__)
         result: Any = None
+    except SystemExit as e:
+        result = e.code
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:
+        print_uncaught(e, __file__)
+        return 1
+    return _exit_code(result)
+
+
+def run_wrapper(module: types.ModuleType) -> int:
+    """Runs a preloaded RBE wrapper the way `python3 -S <wrapper>` would.
+
+    Mirrors the wrappers' __main__ blocks:
+      remote_action.init_from_main_once()
+      sys.exit(main(sys.argv[1:], os.environ))
+    """
+    sys.modules["__main__"] = module
+    module.__name__ = "__main__"
+    try:
+        sys.modules["remote_action"].init_from_main_once()
+        result: Any = module.main(sys.argv[1:], os.environ)
     except SystemExit as e:
         result = e.code
     except KeyboardInterrupt:

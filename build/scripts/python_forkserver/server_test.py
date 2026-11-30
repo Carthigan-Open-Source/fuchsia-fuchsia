@@ -6,7 +6,6 @@
 """Integration tests for server.py, worker.py, and client.py."""
 
 import concurrent.futures
-import importlib.util
 import json
 import os
 import resource
@@ -92,16 +91,8 @@ class ForkserverTest(unittest.TestCase):
             )
         }
         files["build/rbe/remote_action.py"] = _FAKE_REMOTE_ACTION
-        for mod in (
-            "cxx_remote_wrapper",
-            "cxx_link_remote_wrapper",
-            "rustc_remote_wrapper",
-            "prebuilt_tool_remote_wrapper",
-        ):
+        for mod in worker._WRAPPER_MODULES:
             files[f"build/rbe/{mod}.py"] = _FAKE_WRAPPER
-        # Warm-up imports these too (see test_prewarm_modules_are_in_checkout).
-        files["build/python/modules/serialization.py"] = ""
-        files["build/scripts/service_profile.py"] = ""
         self._write_tree(self.tree, files)
 
         self.wrapper_rel = "../../build/rbe/cxx_remote_wrapper.py"
@@ -480,6 +471,25 @@ class ForkserverTest(unittest.TestCase):
         self.assertEqual(stats["exit_nonzero"], 0)
         self.assertEqual(stats["signaled"], 0)
 
+    def test_rbe_wrappers_are_preloaded(self) -> None:
+        proc, sock, _ = self._start_server("preload", forkers=1)
+        # The RBE wrappers run from the modules imported at warm-up.
+        c_wrapper = self._run_client(["import_pid"], sock)
+        self.assertEqual(c_wrapper.returncode, 0)
+        self.assertEqual(c_wrapper.stdout.strip(), "preloaded")
+        d_wrapper = self._run_direct(["import_pid"])
+        self.assertEqual(d_wrapper.stdout.strip(), "fresh")
+        # Any other script, even one in //build/rbe, runs from its file.
+        shutil.copy2(_FAKE_WRAPPER, self.rbe_dir / "unregistered_wrapper.py")
+        c_extra = self._run_client(
+            ["import_pid"],
+            sock,
+            wrapper="../../build/rbe/unregistered_wrapper.py",
+        )
+        self.assertEqual(c_extra.returncode, 0)
+        self.assertEqual(c_extra.stdout.strip(), "fresh")
+        self.assertEqual(self._stop_server(proc), 0)
+
     def test_hard_failures_and_running_without_a_server(self) -> None:
         proc, sock, stats_path = self._start_server("failures", forkers=2)
         self.assertEqual(self._run_client(["echo", "ok"], sock).returncode, 0)
@@ -589,15 +599,8 @@ class ForkserverTest(unittest.TestCase):
         # The other forker still reported its requests.
         self.assertTrue(stats_path.is_file())
 
-    def test_prewarm_modules_are_in_checkout(self) -> None:
-        # setUp stubs these in the test tree. Warm-up imports them with no
-        # fallback, so if one moves in the checkout, this fails first.
-        for name in worker._PREWARM_EXTRA_MODULES:
-            self.assertIsNotNone(importlib.util.find_spec(name), name)
-
     def test_warm_up_failure_stops_the_server(self) -> None:
-        modules_dir = self.tree / "build" / "python" / "modules"
-        (modules_dir / "serialization.py").write_text(
+        (self.tree / "build" / "rbe" / "rustc_remote_wrapper.py").write_text(
             "raise RuntimeError('no')\n"
         )
         # It exits before the ready byte, so forkserver_wrap.py reports it.
@@ -874,10 +877,10 @@ class ForkserverTest(unittest.TestCase):
         self.assertEqual(stats["completed"], len(cases) + 3)
 
     def test_warm_up_imports_leave_the_warning_filters_alone(self) -> None:
-        # A module the server pre-imports that changes the warning filters.
-        modules_dir = self.tree / "build" / "python" / "modules"
-        (modules_dir / "serialization.py").write_text(
-            "import warnings\nwarnings.simplefilter('ignore')\n"
+        # A wrapper the server pre-imports that changes the warning filters.
+        (self.tree / "build" / "rbe" / "rustc_remote_wrapper.py").write_text(
+            "import warnings\nwarnings.simplefilter('ignore')\n\n\n"
+            "def main(argv, env):\n    return 0\n"
         )
         warn_dir = self.tree / "build" / "warn"
         warn_dir.mkdir(parents=True)
@@ -991,6 +994,12 @@ class ForkserverTest(unittest.TestCase):
             self.tree,
             {
                 "build/scripts/service_profile.py": "LOADED = True\n",
+                # Like the real wrappers, imports from the checkout root's
+                # `build` namespace package at warm-up.
+                "build/rbe/rustc_remote_wrapper.py": (
+                    "import build.scripts.service_profile\n\n\n"
+                    "def main(argv, env):\n    return 0\n"
+                ),
                 "build/go/build.py": "KIND = 'go_build_module'\n",
                 "build/go/gen_meta.py": (
                     "import build\nprint(getattr(build, 'KIND', 'namespace'))\n"
@@ -1039,7 +1048,12 @@ class ForkserverTest(unittest.TestCase):
         from unittest import mock
 
         warm = worker.WarmState(
-            tuple(sys.path[1:]), "/nonexistent", frozenset(), frozenset()
+            tuple(sys.path[1:]),
+            "/nonexistent",
+            frozenset(),
+            frozenset(),
+            wrappers={},
+            wrapper_scripts={},
         )
         try:
             with mock.patch(

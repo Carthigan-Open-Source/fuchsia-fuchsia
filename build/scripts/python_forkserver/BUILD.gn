@@ -75,7 +75,10 @@ if (is_host) {
 
   python_build_time_tests("forkserver_wrap_test") {
     tests = [ "forkserver_wrap_test.py" ]
-    deps = [ ":forkserver_wrap" ]
+    deps = [
+      ":forkserver_wrap",
+      ":worker",
+    ]
   }
 }
 

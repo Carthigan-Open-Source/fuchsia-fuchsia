@@ -24,10 +24,12 @@ through client.py (`python3 -S client.py SCRIPT ARGS`).
 Served scripts run with this server's interpreter and startup flags (start it
 the way the build starts Python actions, e.g. `python3 -S -W
 error::SyntaxWarning`); `PYTHON*` startup variables are read once, when the
-server starts. Each script runs from its file, with the module search path,
-environment, and fresh __main__ that `python3 -S SCRIPT` would give it with
-the request's environment; modules imported at warm-up stay loaded unless the
-script would find a different file under that name.
+server starts. The four RBE wrappers in //build/rbe are imported at warm-up
+and run from those modules (worker.run_wrapper()). Every other script runs
+from its file, with the module search path, environment, and fresh __main__
+that `python3 -S SCRIPT` would give it with the request's environment; modules
+imported at warm-up stay loaded unless the script would find a different file
+under that name.
 
 The server warms up when it starts, from its working directory (some modules
 compute paths relative to the cwd at import time), and only serves requests
@@ -114,7 +116,7 @@ def main(argv: list[str]) -> int:
         warmup_s = time.monotonic() - t0
         warmup_ms = warmup_s * 1000
         print(
-            f"python_forkserver: imported {len(sys.modules)} modules "
+            f"python_forkserver: imported {len(warm.wrappers)} wrappers "
             f"from {os.fsdecode(import_cwd)} in {warmup_ms:.1f} ms",
             file=sys.stderr,
             flush=True,
