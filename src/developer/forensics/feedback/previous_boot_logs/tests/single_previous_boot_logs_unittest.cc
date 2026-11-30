@@ -5,13 +5,25 @@
 #include "src/developer/forensics/feedback/previous_boot_logs/single_previous_boot_logs.h"
 
 #include <lib/async/cpp/executor.h>
+#include <lib/syslog/cpp/macros.h>
+#include <lib/zx/time.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
 #include "src/developer/forensics/feedback_data/constants.h"
+#include "src/developer/forensics/testing/gmatchers.h"
 #include "src/developer/forensics/testing/gpretty_printers.h"  // IWYU pragma: keep
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/errors.h"
 #include "src/lib/files/file.h"
+#include "src/lib/files/path.h"
 #include "src/lib/files/scoped_temp_dir.h"
 #include "src/lib/timekeeper/async_test_clock.h"
 #include "src/lib/timekeeper/clock.h"
@@ -19,6 +31,10 @@
 
 namespace forensics::feedback {
 namespace {
+
+using ::testing::Optional;
+
+constexpr char kPreviousBootLog[] = "previous boot log";
 
 class SinglePreviousBootLogsTest : public UnitTestFixture {
  public:
@@ -29,78 +45,93 @@ class SinglePreviousBootLogsTest : public UnitTestFixture {
 
   timekeeper::Clock* Clock() { return &clock_; }
 
-  std::string NewFile() {
-    std::string path;
-    dir_.NewTempFile(&path);
-    return path;
+  std::string LogPath() {
+    return files::JoinPath(temp_dir_.path(), "log.system.previous_boot.txt");
   }
 
-  std::string NewFile(const std::string& data) {
-    std::string path;
-    dir_.NewTempFileWithData(data, &path);
-    return path;
+  std::optional<AttachmentData> Collect(SinglePreviousBootLogs& provider) {
+    std::optional<AttachmentData> data;
+    executor_.schedule_task(provider.Get(/*ticket=*/1)
+                                .and_then([&data](AttachmentDataMap& result) {
+                                  data = std::move(
+                                      result.at(feedback_data::kAttachmentLogSystemPrevious));
+                                })
+                                .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+    RunLoopUntilIdle();
+    return data;
   }
 
  private:
   async::Executor executor_;
   timekeeper::AsyncTestClock clock_;
-
-  files::ScopedTempDir dir_;
+  files::ScopedTempDir temp_dir_;
 };
 
 TEST_F(SinglePreviousBootLogsTest, CheckKeys) {
-  SinglePreviousBootLogs previous_boot_log(dispatcher(), Clock(),
-                                           /*delete_previous_boot_log_at=*/std::nullopt,
-                                           "/unused/path");
-  EXPECT_EQ(previous_boot_log.GetKeys(),
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(),
+                                            /*delete_previous_boot_log_at=*/std::nullopt,
+                                            "/unused/path");
+  EXPECT_EQ(previous_boot_logs.GetKeys(),
             AttachmentKeys{feedback_data::kAttachmentLogSystemPrevious});
 }
 
-TEST_F(SinglePreviousBootLogsTest, PreviousBootLogDeletedAfterDeviceUptimeThresholdReached) {
-  const uint64_t kTicket = 21;
-  const std::string path = NewFile();
+TEST_F(SinglePreviousBootLogsTest, CollectsPreviousBootLog) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
-  // Check that the file exists
-  EXPECT_TRUE(files::IsFile(path));
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(24), path);
 
-  SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
-  EXPECT_TRUE(files::IsFile(path));
-
-  RunLoopFor(zx::sec(5));
-
-  bool called = false;
-  GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([&called](const AttachmentDataMap& result) {
-                                    called = true;
-                                    const AttachmentData& data =
-                                        result.at(feedback_data::kAttachmentLogSystemPrevious);
-                                    ASSERT_TRUE(data.HasError());
-                                    EXPECT_EQ(data.Error(), Error::kCustom);
-                                  })
-                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
-  RunLoopUntilIdle();
-  EXPECT_TRUE(called);
-
-  // Check that the file is deleted after 5 seconds.
-  EXPECT_FALSE(files::IsFile(path));
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(kPreviousBootLog)));
 }
 
-TEST_F(SinglePreviousBootLogsTest, ForceCompletionCalledWhenPromiseIsIncomplete) {
-  const std::string path = NewFile();
-  const uint64_t kTicket = 21;
+TEST_F(SinglePreviousBootLogsTest, DeletesPreviousBootLogAfterMaxAge) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
-  SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(2), path);
 
-  AttachmentData attachment(Error::kNotSet);
-  GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([&attachment](AttachmentDataMap& res) {
-                                    attachment = std::move(
-                                        res.at(feedback_data::kAttachmentLogSystemPrevious));
-                                  })
-                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  RunLoopFor(zx::hour(1));
+  EXPECT_TRUE(files::IsFile(path));
 
-  previous_boot_log_.ForceCompletion(kTicket, Error::kDefault);
+  RunLoopFor(zx::hour(1));
+  EXPECT_FALSE(files::IsFile(path));
 
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kCustom)));
+}
+
+TEST_F(SinglePreviousBootLogsTest, DoesNotDeleteAfterDestruction) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+
+  {
+    SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::hour(2), path);
+    EXPECT_TRUE(files::IsFile(path));
+  }
+
+  RunLoopFor(zx::hour(2));
+  EXPECT_TRUE(files::IsFile(path));
+}
+
+TEST_F(SinglePreviousBootLogsTest, LazilyDeletesPreviousBootLogAfterMaxAge) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+
+  timekeeper::TestClock clock;
+  clock.SetBoot(zx::time_boot(0));
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), &clock, zx::sec(5), path);
+  EXPECT_TRUE(files::IsFile(path));
+
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(kPreviousBootLog)));
+  EXPECT_TRUE(files::IsFile(path));
+
+  clock.SetBoot(zx::time_boot(0) + zx::sec(5));
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kCustom)));
+  EXPECT_FALSE(files::IsFile(path));
+
+  // Recreate the file and advance past the delayed task to verify the task becomes a no-op once the
+  // file has already been lazily deleted.
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
+  RunLoopFor(zx::sec(5));
   EXPECT_TRUE(files::IsFile(path));
 }
 
@@ -108,66 +139,41 @@ TEST_F(SinglePreviousBootLogsTest, NoPreviousBootLog) {
   // Create a file even though we're testing what happens when SinglePreviousBootLogs thinks
   // there's no file. This will let us ensure SinglePreviousBootLogs doesn't attempt to delete the
   // file.
-  const std::string path = NewFile();
-  const uint64_t kTicket = 21;
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, ""));
 
-  EXPECT_TRUE(files::IsFile(path));
-
-  SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(),
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(),
                                             /*delete_previous_boot_log_at=*/std::nullopt, path);
-  GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([](const AttachmentDataMap& result) {
-                                    const AttachmentData& data =
-                                        result.at(feedback_data::kAttachmentLogSystemPrevious);
-                                    ASSERT_TRUE(data.HasError());
-                                    EXPECT_EQ(data.Error(), Error::kMissingValue);
-                                  })
-                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+
+  EXPECT_THAT(Collect(previous_boot_logs), Optional(AttachmentDataIs(Error::kMissingValue)));
 
   // Arbitrarily run for 25 hours.
   RunLoopFor(zx::hour(25));
-
   EXPECT_TRUE(files::IsFile(path));
 }
 
-TEST_F(SinglePreviousBootLogsTest, LazilyDeleted) {
-  const uint64_t kTicket = 21;
-  const std::string path = NewFile();
-  files::WriteFile(path, "test data");
+TEST_F(SinglePreviousBootLogsTest, ForceCompletionCalledWhenPromiseIsIncomplete) {
+  const std::string path = LogPath();
+  ASSERT_TRUE(files::WriteFile(path, kPreviousBootLog));
 
-  timekeeper::TestClock clock;
-  SinglePreviousBootLogs previous_boot_log_(dispatcher(), &clock, zx::sec(5), path);
-  EXPECT_TRUE(files::IsFile(path));
+  SinglePreviousBootLogs previous_boot_logs(dispatcher(), Clock(), zx::sec(5), path);
 
-  std::optional<AttachmentData> result = std::nullopt;
-  GetExecutor().schedule_task(
-      previous_boot_log_.Get(kTicket)
-          .and_then([&result](AttachmentDataMap& promise_result) mutable {
-            result = std::move(promise_result.at(feedback_data::kAttachmentLogSystemPrevious));
-          })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  // Schedule Get() directly instead of calling Collect(), which runs the loop before
+  // ForceCompletion() can be called.
+  constexpr uint64_t kTicket = 21;
+  std::optional<AttachmentData> data;
+  GetExecutor().schedule_task(previous_boot_logs.Get(kTicket)
+                                  .and_then([&data](AttachmentDataMap& result) {
+                                    data = std::move(
+                                        result.at(feedback_data::kAttachmentLogSystemPrevious));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+
+  previous_boot_logs.ForceCompletion(kTicket, Error::kDefault);
   RunLoopUntilIdle();
 
-  ASSERT_TRUE(result.has_value());
-  ASSERT_TRUE(result->HasValue());
+  EXPECT_THAT(data, Optional(AttachmentDataIs(kPreviousBootLog)));
   EXPECT_TRUE(files::IsFile(path));
-
-  clock.SetBoot(clock.BootNow() + zx::sec(5));
-  result = std::nullopt;
-  GetExecutor().schedule_task(
-      previous_boot_log_.Get(kTicket)
-          .and_then([&result](AttachmentDataMap& promise_result) {
-            result = std::move(promise_result.at(feedback_data::kAttachmentLogSystemPrevious));
-          })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
-  RunLoopUntilIdle();
-
-  ASSERT_TRUE(result.has_value());
-  ASSERT_TRUE(result->HasError());
-  EXPECT_EQ(result->Error(), Error::kCustom);
-
-  // Check that the file is deleted after 5 seconds.
-  EXPECT_FALSE(files::IsFile(path));
 }
 
 }  // namespace
