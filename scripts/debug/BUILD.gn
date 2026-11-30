@@ -4,6 +4,7 @@
 
 import("//build/python/host.gni")
 import("//build/python/python_binary.gni")
+import("//build/python/python_host_test.gni")
 
 if (is_host) {
   python_binary("debug") {
@@ -20,9 +21,22 @@ if (is_host) {
     binary = ":debug"
   }
 
+  python_host_test("test_main") {
+    main_source = "test_main.py"
+    sources = [ "main.py" ]
+    libraries = [
+      "//scripts/debug/zxdb_cli/cli:cli_lib",
+      "//scripts/lib/package_server",
+    ]
+    test_data_deps = [ "//scripts/debug/zxdb_cli/shared:pydantic_test_data" ]
+  }
+
   group("tests") {
     testonly = true
-    deps = [ "zxdb_cli:tests" ]
+    deps = [
+      ":test_main",
+      "zxdb_cli:tests",
+    ]
   }
 
   group("install") {
@@ -30,5 +44,10 @@ if (is_host) {
       ":install-debug",
       "zxdb_cli:install",
     ]
+  }
+} else {
+  group("tests") {
+    testonly = true
+    deps = [ ":tests($host_toolchain)" ]
   }
 }

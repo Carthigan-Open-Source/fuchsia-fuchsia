@@ -4,13 +4,16 @@
 
 import argparse
 import asyncio
+import importlib
 import sys
+import typing
+from collections.abc import Sequence
 
 import package_server
 
 
-async def main(args: list[str] | None = None) -> int:
-    args = sys.argv[1:] if args is None else args
+async def _async_main(args: Sequence[str] | None) -> int:
+    resolved_args = sys.argv[1:] if args is None else args
     parser = argparse.ArgumentParser(
         description="Fuchsia Debugging Wrapper", add_help=False
     )
@@ -18,14 +21,15 @@ async def main(args: list[str] | None = None) -> int:
         "command", nargs="?", help="Command to run (e.g., 'cli')"
     )
 
-    parsed_args, fallback_args = parser.parse_known_args(args)
+    parsed_args, fallback_args = parser.parse_known_args(resolved_args)
 
     if parsed_args.command == "cli":
-        from cli.cli import main as cli_main
+        # Load cli.cli lazily so --help and interactive fallback avoid importing
+        # pydantic_core when FUCHSIA_BUILD_DIR_FROM_FX is unset outside the build dir.
+        cli_module = typing.cast(typing.Any, importlib.import_module("cli.cli"))
+        return int(await cli_module.main(fallback_args))
 
-        return await cli_main(fallback_args)
-
-    if args and args[0] in ("-h", "--help"):
+    if resolved_args and resolved_args[0] in ("-h", "--help"):
         print("Fuchsia Debugging Wrapper")
         print("Usage:")
         print("  fx debug cli [command]  : Use the machine-friendly CLI")
@@ -39,7 +43,7 @@ async def main(args: list[str] | None = None) -> int:
         # TODO(https://fxbug.dev/464692993): Refactor `//scripts/fxtest/python/debugger.py` into a
         # shared library and use it here.
         ffx_cmd = await asyncio.subprocess.create_subprocess_exec(
-            "ffx", "debug", "connect", *args, stdin=sys.stdin
+            "ffx", "debug", "connect", *resolved_args, stdin=sys.stdin
         )
 
         try:
@@ -63,5 +67,9 @@ async def main(args: list[str] | None = None) -> int:
             return ffx_cmd.returncode
 
 
+def main(args: Sequence[str] | None = None) -> int:
+    return asyncio.run(_async_main(args))
+
+
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    sys.exit(main())
