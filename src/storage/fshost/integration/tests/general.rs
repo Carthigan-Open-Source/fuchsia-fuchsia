@@ -5,6 +5,8 @@
 use blob_writer::BlobWriter;
 use crypt_policy as _;
 use delivery_blob::{CompressionMode, Type1Blob};
+use diagnostics_assertions::{AnyUintProperty, NonZeroUintProperty, assert_data_tree};
+use diagnostics_reader::ArchiveReader;
 use fidl_fuchsia_fxfs::BlobCreatorProxy;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_update_verify::HealthStatus;
@@ -280,13 +282,71 @@ async fn disable_block_watcher() {
     fixture.tear_down().await;
 }
 
+#[fuchsia::test]
+async fn data_stats_inspect() {
+    let mut builder = new_builder();
+    builder.with_disk().format_volumes(volumes_spec()).format_data(data_fs_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_data_file().await;
+
+    let selector = format!("realm_builder\\:{}/test-fshost:root", fixture.realm.root.child_name());
+    let inspector = ArchiveReader::inspect()
+        .add_selector(selector)
+        .snapshot()
+        .await
+        .expect("inspect snapshot failed")
+        .into_iter()
+        .next()
+        .and_then(|result| result.payload)
+        .expect("expected one inspect hierarchy");
+
+    assert_data_tree!(inspector, root: contains {
+        data_stats: {
+            stats: {
+                allocated_bytes: NonZeroUintProperty,
+                allocated_inodes: AnyUintProperty,
+                fvm_free_bytes: AnyUintProperty,
+                total_bytes: NonZeroUintProperty,
+                used_bytes: AnyUintProperty,
+                used_inodes: AnyUintProperty,
+            },
+            data: {
+                ".testdata": {
+                    size: 0u64,
+                    storage_size: 0u64,
+                },
+                problems: {
+                    size: 0u64,
+                    storage_size: 0u64,
+                },
+                ssh: {
+                    authorized_keys: {
+                        size: 11u64,
+                        storage_size: NonZeroUintProperty,
+                    },
+                    config: {
+                        size: 0u64,
+                        storage_size: 0u64,
+                    },
+                    size: 11u64,
+                    storage_size: NonZeroUintProperty,
+                },
+                size: 11u64,
+                storage_size: NonZeroUintProperty,
+            },
+        },
+    });
+
+    fixture.tear_down().await;
+}
+
 #[cfg(feature = "fxblob")]
 mod fxblob {
     use super::*;
 
     use assert_matches::assert_matches;
-    use diagnostics_assertions::assert_data_tree;
-    use diagnostics_reader::ArchiveReader;
     use fidl::endpoints::{DiscoverableProtocolMarker as _, Proxy};
     use fidl_fuchsia_fshost::StarnixVolumeProviderProxy;
     use fshost_test_fixture::STARNIX_VOLUME_NAME;

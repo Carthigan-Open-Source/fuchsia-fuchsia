@@ -130,8 +130,8 @@ async fn main() -> Result<(), Error> {
         shutdown_tx.clone(),
     );
 
-    // Records inspect metrics. Too expensive to build the tree data in newer fxfs environments.
-    register_stats(inspector.root(), env.data_root()?, config.data_filesystem_format != "fxfs");
+    // Records inspect metrics
+    register_stats(inspector.root(), env.data_root()?);
     let blob_exposed_dir = env.blobfs_exposed_dir()?;
     let data_exposed_dir = env.data_exposed_dir()?;
     let gpt_exposed_dir = env.partition_manager_exposed_dir()?;

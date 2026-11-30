@@ -251,6 +251,8 @@ template("fshost_integration_test_package") {
     source_root = "tests/general.rs"
     deps = [
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//src/lib/diagnostics/reader/rust",
+      "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
       "//src/lib/fuchsia-async",
       "//src/lib/fuchsia-component",
       "//src/lib/fuchsia-fs",
@@ -270,8 +272,6 @@ template("fshost_integration_test_package") {
         "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/rust/zx",
-        "//src/lib/diagnostics/reader/rust",
-        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates:assert_matches",
       ]
