@@ -1012,7 +1012,7 @@ alias(
 )
 
 alias(
-    name = "fuse3-0.9.0",
+    name = "fuse3-0.10.0",
     actual = "//third_party/rust_crates/forks/fuse3:fuse3",
     tags = ["manual"],
 )

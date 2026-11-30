@@ -353,7 +353,7 @@ askama = "0.16.1"
 async-fs = "2.2.0"
 cargo_metadata = "0.23.1"
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
-fuse3 = { version = "0.9.0", features = ["tokio-runtime", "unprivileged"] }
+fuse3 = { version = "0.10.0", features = ["tokio-runtime", "unprivileged"] }
 home = "0.5.12"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "rustls-native-certs", "ring", "tls12"] }
 indoc = "2.0.8"
@@ -479,7 +479,6 @@ constant_time_eq = { path = "forks/constant_time_eq" }
 fatfs = { path = "forks/fatfs" }
 fuse3 = { path = "forks/fuse3" }
 libc = { path = "forks/libc-0.2.191" }
-nix_0_29_0 = { package = "nix", path = "forks/nix-0.29.0" }
 nom-language = { package = "nom-language", path = "forks/nom-language-0.1.0" }
 notify = { path = "forks/notify" }
 num-bigint-dig = { path = "forks/num-bigint-dig" }
@@ -850,31 +849,6 @@ output_name = "mock-omaha-server"
 
 [gn.package.mockall_derive."0.15.0"]
 # Has build script but no config needed.
-
-[gn.package.nix."0.29.0"]
-group_visibility = { import = "//src/lib/fuchsia_nix/nix_visibility.gni", variable = "nix_visibility" }
-visibility = [
-  "//third_party/rust_crates/compat/icu:*",":*"]
-
-[gn.package.nix."0.29.0".platform."cfg(target_os = \"linux\")"]
-rustflags = [
-  "--cfg=linux",
-  "--cfg=linux_android",
-]
-
-[gn.package.nix."0.29.0".platform."cfg(target_os = \"freebsd\")"]
-rustflags = [
-  "--cfg=bsd",
-  "--cfg=freebsd",
-  "--cfg=freebsdlike",
-]
-
-[gn.package.nix."0.29.0".platform."cfg(target_os = \"macos\")"]
-rustflags = [
-  "--cfg=apple_targets",
-  "--cfg=bsd",
-  "--cfg=macos",
-]
 
 [gn.package.nix."0.31.3"]
 group_visibility = { import = "//src/lib/fuchsia_nix/nix_visibility.gni", variable = "nix_visibility" }

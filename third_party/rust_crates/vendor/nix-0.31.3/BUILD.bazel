@@ -63,7 +63,17 @@ rust_library(
         "socket",
         "term",
         "user",
-    ],
+    ] + select({
+        "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
+            "mount",  # aarch64-unknown-linux-gnu
+            "uio",  # aarch64-unknown-linux-gnu
+        ],
+        "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [
+            "mount",  # x86_64-unknown-linux-gnu
+            "uio",  # x86_64-unknown-linux-gnu
+        ],
+        "//conditions:default": [],
+    }),
     crate_root = "src/lib.rs",
     edition = "2021",
     rustc_flags = [

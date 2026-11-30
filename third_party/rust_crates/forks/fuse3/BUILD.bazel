@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "fuse3",
     package_url = "https://github.com/Sherlock-Holo/fuse3",
-    package_version = "0.9.0",
+    package_version = "0.10.0",
 )
 
 license(
@@ -76,13 +76,13 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.9.0",
+    version = "0.10.0",
     deps = [
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
-        "//third_party/rust_crates/forks/nix-0.29.0:nix",
         "//third_party/rust_crates/vendor/async-notify-0.3.4:async_notify",
         "//third_party/rust_crates/vendor/bytes-1.12.1:bytes",
         "//third_party/rust_crates/vendor/futures-util-0.3.34:futures_util",
+        "//third_party/rust_crates/vendor/nix-0.31.3:nix",
         "//third_party/rust_crates/vendor/slab-0.4.12:slab",
         "//third_party/rust_crates/vendor/tokio-1.54.1:tokio",
         "//third_party/rust_crates/vendor/tracing-0.1.44:tracing",

@@ -707,7 +707,7 @@ impl FuseFilesystem for FuseFs {
         info!("init");
         // Advertise 1 MiB (1 << 20 bytes) maximum write buffer size, a common size for
         // modern FUSE drivers to enable efficient I/O chunks.
-        Ok(ReplyInit { max_write: std::num::NonZeroU32::new(1 << 20).unwrap() })
+        Ok(ReplyInit::new(std::num::NonZeroU32::new(1 << 20).unwrap()))
     }
 
     /// Gracefully close filesystem. Currently fuse3 cannot handle unmount gracefully,

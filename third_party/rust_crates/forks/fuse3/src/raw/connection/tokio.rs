@@ -16,7 +16,7 @@ use std::ops::{Deref, DerefMut};
     target_os = "freebsd",
 ))]
 use std::os::fd::OwnedFd;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(target_os = "freebsd")]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(
@@ -525,7 +525,7 @@ impl NonBlockFuseConnection {
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     fn set_fd_non_blocking(fd: BorrowedFd) -> io::Result<()> {
-        let flags = nix::fcntl::fcntl(fd.as_raw_fd(), FcntlArg::F_GETFL).map_err(io::Error::from)?;
+        let flags = nix::fcntl::fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
         debug!(
             "set fd {:?} to non-blocking",
             OFlag::from_bits_truncate(flags)
@@ -533,7 +533,7 @@ impl NonBlockFuseConnection {
         let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
 
         debug!("set fd {:?} to non-blocking", flags);
-        nix::fcntl::fcntl(fd.as_raw_fd(), FcntlArg::F_SETFL(flags)).map_err(io::Error::from)?;
+        nix::fcntl::fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(io::Error::from)?;
 
         Ok(())
     }

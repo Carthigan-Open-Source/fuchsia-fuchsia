@@ -1902,7 +1902,7 @@ dependencies = [
  "mock-omaha-server",
  "mockall",
  "munge",
- "nix 0.31.3",
+ "nix",
  "nom",
  "nom-language",
  "nom_locate",
@@ -2072,13 +2072,13 @@ dependencies = [
 
 [[package]]
 name = "fuse3"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-notify",
  "bytes",
  "futures-util",
  "libc",
- "nix 0.29.0",
+ "nix",
  "slab",
  "tokio",
  "tracing",
@@ -3221,17 +3221,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77a5d83df9f36fe23f0c3648c6bbb8b0298bb5f1939c8f2704431371f4b84d43"
 dependencies = [
  "smallvec",
-]
-
-[[package]]
-name = "nix"
-version = "0.29.0"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "libc",
- "memoffset",
 ]
 
 [[package]]
@@ -4738,7 +4727,7 @@ dependencies = [
  "libc",
  "log",
  "memchr",
- "nix 0.31.3",
+ "nix",
  "radix_trie",
  "unicode-segmentation",
  "unicode-width 0.2.3",
@@ -6468,7 +6457,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix 0.31.3",
+ "nix",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

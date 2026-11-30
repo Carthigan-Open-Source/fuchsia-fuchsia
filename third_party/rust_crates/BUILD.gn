@@ -705,13 +705,13 @@ group("fragile-3.0.0") {
 
 if (!(current_os == "fuchsia")) {
   group("fuse3") {
-    public_deps = [ ":fuse3-v0_9_0" ]
+    public_deps = [ ":fuse3-v0_10_0" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("fuse3-0.9.0") {
-    public_deps = [ ":fuse3-v0_9_0" ]
+  group("fuse3-0.10.0") {
+    public_deps = [ ":fuse3-v0_10_0" ]
   }
 }
 
@@ -9627,15 +9627,15 @@ rustc_library("fragile-v3_0_0") {
   applicable_licenses = [ ":fragile-v3_0_0.license" ]
 }
 
-license("fuse3-v0_9_0.license") {
+license("fuse3-v0_10_0.license") {
   public_package_name = "fuse3"
   license_files = [ "//third_party/rust_crates/forks/fuse3/LICENSE" ]
 }
 
-rustc_library("fuse3-v0_9_0") {
+rustc_library("fuse3-v0_10_0") {
   crate_name = "fuse3"
   source_root = "//third_party/rust_crates/forks/fuse3/src/lib.rs"
-  output_name = "fuse3-3875188392059e65"
+  output_name = "fuse3-dea1b45f6ffb46de"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -9643,11 +9643,11 @@ rustc_library("fuse3-v0_9_0") {
 
   deps = []
   deps += [ ":libc-v0_2_191" ]
-  deps += [ ":nix-v0_29_0" ]
   deps += [ ":trait-make-v0_1_0($host_toolchain)" ]
   deps += [ ":async-notify-v0_3_4" ]
   deps += [ ":bytes-v1_12_1" ]
   deps += [ ":futures-util-v0_3_34" ]
+  deps += [ ":nix-v0_31_3" ]
   deps += [ ":slab-v0_4_12" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tracing-v0_1_44" ]
@@ -9658,15 +9658,15 @@ rustc_library("fuse3-v0_9_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=3875188392059e65",
-    "-Cextra-filename=-3875188392059e65",
+    "-Cmetadata=dea1b45f6ffb46de",
+    "-Cextra-filename=-dea1b45f6ffb46de",
     "--cfg=feature=\"tokio-runtime\"",
     "--cfg=feature=\"unprivileged\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":fuse3-v0_9_0.license" ]
+  applicable_licenses = [ ":fuse3-v0_10_0.license" ]
 }
 
 license("futures-v0_3_34.license") {
@@ -13987,68 +13987,6 @@ rustc_library("nibble_vec-v0_1_0") {
   applicable_licenses = [ ":nibble_vec-v0_1_0.license" ]
 }
 
-license("nix-v0_29_0.license") {
-  public_package_name = "nix"
-  license_files = [ "//third_party/rust_crates/forks/nix-0.29.0/LICENSE" ]
-}
-
-rustc_library("nix-v0_29_0") {
-  crate_name = "nix"
-  source_root = "//third_party/rust_crates/forks/nix-0.29.0/src/lib.rs"
-  output_name = "nix-667a724b6458b815"
-  edition = "2021"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":libc-v0_2_191" ]
-  deps += [ ":bitflags-v2_13_2" ]
-  deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":memoffset-v0_9_1" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=667a724b6458b815",
-    "-Cextra-filename=-667a724b6458b815",
-    "--cfg=feature=\"feature\"",
-    "--cfg=feature=\"fs\"",
-    "--cfg=feature=\"memoffset\"",
-    "--cfg=feature=\"mount\"",
-    "--cfg=feature=\"socket\"",
-    "--cfg=feature=\"uio\"",
-    "--cfg=feature=\"user\"",
-  ]
-  if (false) {
-    rustflags += [
-      "--cfg=bsd",
-      "--cfg=freebsd",
-      "--cfg=freebsdlike",
-    ]
-  }
-  if (current_os == "linux") {
-    rustflags += [
-      "--cfg=linux",
-      "--cfg=linux_android",
-    ]
-  }
-  if (current_os == "mac") {
-    rustflags += [
-      "--cfg=apple_targets",
-      "--cfg=bsd",
-      "--cfg=macos",
-    ]
-  }
-
-  visibility = []
-  visibility += [ "//third_party/rust_crates/compat/icu:*" ]
-  visibility += [ ":*" ]
-
-  applicable_licenses = [ ":nix-v0_29_0.license" ]
-}
-
 license("nix-v0_31_3.license") {
   public_package_name = "nix"
   license_files = [ "//third_party/rust_crates/vendor/nix-0.31.3/LICENSE" ]
@@ -14081,12 +14019,14 @@ rustc_library("nix-v0_31_3") {
     "--cfg=feature=\"hostname\"",
     "--cfg=feature=\"ioctl\"",
     "--cfg=feature=\"memoffset\"",
+    "--cfg=feature=\"mount\"",
     "--cfg=feature=\"net\"",
     "--cfg=feature=\"poll\"",
     "--cfg=feature=\"process\"",
     "--cfg=feature=\"signal\"",
     "--cfg=feature=\"socket\"",
     "--cfg=feature=\"term\"",
+    "--cfg=feature=\"uio\"",
     "--cfg=feature=\"user\"",
   ]
   if (false) {
