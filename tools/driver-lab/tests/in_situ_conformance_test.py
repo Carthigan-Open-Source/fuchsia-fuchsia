@@ -644,7 +644,7 @@ class InSituConformanceTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*self.tasks, return_exceptions=True)
 
     def _make_fidl_transport(self) -> FidlProxyTransport:
-        context = Context(target="")
+        context = Context()
         self._context = context
         client_channel, server_channel = context.channel_create()
         proxy_server = _LifecycleBridgeProxyServer(
