@@ -2888,19 +2888,19 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("zstd") {
-  public_deps = [ ":zstd-v0_14_3" ]
+  public_deps = [ ":zstd-v0_14_4" ]
 }
 
-group("zstd-0.14.3") {
-  public_deps = [ ":zstd-v0_14_3" ]
+group("zstd-0.14.4") {
+  public_deps = [ ":zstd-v0_14_4" ]
 }
 
 group("zstd-safe") {
-  public_deps = [ ":zstd-safe-v8_2_0" ]
+  public_deps = [ ":zstd-safe-v8_3_0" ]
 }
 
-group("zstd-safe-8.2.0") {
-  public_deps = [ ":zstd-safe-v8_2_0" ]
+group("zstd-safe-8.3.0") {
+  public_deps = [ ":zstd-safe-v8_3_0" ]
 }
 
 group("mock-omaha-server.mock-omaha-server") {
@@ -26674,29 +26674,29 @@ rustc_library("zmij-v1_0_23") {
   applicable_licenses = [ ":zmij-v1_0_23.license" ]
 }
 
-license("zstd-v0_14_3.license") {
+license("zstd-v0_14_4.license") {
   public_package_name = "zstd"
-  license_files = [ "//third_party/rust_crates/vendor/zstd-0.14.3/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/zstd-0.14.4/LICENSE" ]
 }
 
-rustc_library("zstd-v0_14_3") {
+rustc_library("zstd-v0_14_4") {
   crate_name = "zstd"
-  source_root = "//third_party/rust_crates/vendor/zstd-0.14.3/src/lib.rs"
-  output_name = "zstd-36c90f48d41d453f"
+  source_root = "//third_party/rust_crates/vendor/zstd-0.14.4/src/lib.rs"
+  output_name = "zstd-9c92e9b25c20d8a7"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zstd-safe-v8_2_0" ]
+  deps += [ ":zstd-safe-v8_3_0" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=36c90f48d41d453f",
-    "-Cextra-filename=-36c90f48d41d453f",
+    "-Cmetadata=9c92e9b25c20d8a7",
+    "-Cextra-filename=-9c92e9b25c20d8a7",
     "--cfg=feature=\"arrays\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"legacy\"",
@@ -26705,32 +26705,33 @@ rustc_library("zstd-v0_14_3") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zstd-v0_14_3.license" ]
+  applicable_licenses = [ ":zstd-v0_14_4.license" ]
 }
 
-license("zstd-safe-v8_2_0.license") {
+license("zstd-safe-v8_3_0.license") {
   public_package_name = "zstd_safe"
-  license_files = [ "//third_party/rust_crates/vendor/zstd-safe-8.2.0/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/zstd-safe-8.3.0/LICENSE" ]
 }
 
-rustc_library("zstd-safe-v8_2_0") {
+rustc_library("zstd-safe-v8_3_0") {
   crate_name = "zstd_safe"
-  source_root = "//third_party/rust_crates/vendor/zstd-safe-8.2.0/src/lib.rs"
-  output_name = "zstd_safe-7946a1c0bd533e4d"
+  source_root = "//third_party/rust_crates/vendor/zstd-safe-8.3.0/src/lib.rs"
+  output_name = "zstd_safe-46bb8b20d53db432"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zstd-sys-v2_1_2+zstd_1_5_7" ]
+  deps += [ ":zstd-sys-v2_1_3+zstd_1_5_7" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=7946a1c0bd533e4d",
-    "-Cextra-filename=-7946a1c0bd533e4d",
+    "-Cmetadata=46bb8b20d53db432",
+    "-Cextra-filename=-46bb8b20d53db432",
+    "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"arrays\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"legacy\"",
@@ -26740,13 +26741,13 @@ rustc_library("zstd-safe-v8_2_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zstd-safe-v8_2_0.license" ]
+  applicable_licenses = [ ":zstd-safe-v8_3_0.license" ]
 }
 
-rustc_library("zstd-sys-v2_1_2+zstd_1_5_7") {
+rustc_library("zstd-sys-v2_1_3+zstd_1_5_7") {
   crate_name = "zstd_sys"
   source_root = "//third_party/rust_crates/forks/zstd-sys/src/lib.rs"
-  output_name = "zstd_sys-da47f2e2ce65da20"
+  output_name = "zstd_sys-57024dc00ae74cb2"
   edition = "2015"
   disable_clippy = true
   enforce_source_listing = false
@@ -26759,8 +26760,8 @@ rustc_library("zstd-sys-v2_1_2+zstd_1_5_7") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=da47f2e2ce65da20",
-    "-Cextra-filename=-da47f2e2ce65da20",
+    "-Cmetadata=57024dc00ae74cb2",
+    "-Cextra-filename=-57024dc00ae74cb2",
     "--cfg=feature=\"legacy\"",
     "--cfg=feature=\"std\"",
     "--cfg=feature=\"zdict_builder\"",
