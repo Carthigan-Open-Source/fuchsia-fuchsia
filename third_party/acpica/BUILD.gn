@@ -4,6 +4,7 @@
 
 import("//zircon/system/ulib/acpica/acpica.gni")
 
+# LINT.IfChange
 source_root = "src"
 
 group("headers") {
@@ -254,3 +255,4 @@ static_library("acpica") {
     defines += [ "ACPI_USE_LOCAL_CACHE" ]
   }
 }
+# LINT.ThenChange(BUILD.bazel)
