@@ -584,9 +584,9 @@ mod tests {
             }
 
             let expected = reference.iter().rposition(|c| *c >= context);
-            let found = contexts.find_greater_or_equal(&context).map(|found| {
-                contexts.contexts.iter().position(|c| std::ptr::eq(c, found)).unwrap()
-            });
+            let found = contexts
+                .find_greater_or_equal(&context)
+                .map(|found| contexts.iter().position(|c| std::ptr::eq(c, found)).unwrap());
             assert_eq!(found, expected);
 
             let dominated = reference.iter().any(|c| *c >= context);
@@ -595,10 +595,8 @@ mod tests {
                 reference.push(context.clone());
             }
             contexts.insert(context, DataDependencies::default());
-            assert_eq!(contexts.contexts.len(), reference.len());
-            for (c, r) in contexts.contexts.iter().zip(reference.iter()) {
-                assert_eq!(&c.computation_context, r);
-            }
+            let live: Vec<_> = contexts.iter().map(|c| &c.computation_context).collect();
+            assert_eq!(live, reference.iter().collect::<Vec<_>>());
         }
     }
 
@@ -2255,23 +2253,31 @@ mod tests {
         let mut c_exact_1 = ComputationContext::default();
         c_exact_1.registers[1] = Type::from(1);
         tc.insert(c_exact_1.clone(), DataDependencies::default());
-        assert_eq!(tc.contexts.len(), 1);
+        assert_eq!(tc.iter().count(), 1);
 
         // Inserting an incomparable state appends without removing `c_exact_1`.
         let mut c_exact_2 = ComputationContext::default();
         c_exact_2.registers[1] = Type::from(2);
         tc.insert(c_exact_2.clone(), DataDependencies::default());
-        assert_eq!(tc.contexts.len(), 2);
+        assert_eq!(tc.iter().count(), 2);
 
         // Re-inserting a dominated state is a no-op.
         tc.insert(c_exact_1, DataDependencies::default());
-        assert_eq!(tc.contexts.len(), 2);
+        assert_eq!(tc.iter().count(), 2);
 
         // Inserting a strictly wider state (`UNKNOWN_SCALAR`) replaces both smaller states.
         let mut c_wider = ComputationContext::default();
         c_wider.registers[1] = Type::UNKNOWN_SCALAR;
-        tc.insert(c_wider, DataDependencies::default());
-        assert_eq!(tc.contexts.len(), 1);
+        tc.insert(c_wider.clone(), DataDependencies::default());
+        assert_eq!(tc.iter().count(), 1);
+
+        // The next incomparable state reuses the freed slot and comes after `c_wider` in order.
+        let mut c_other = ComputationContext::default();
+        c_other.registers[2] = Type::from(3);
+        tc.insert(c_other.clone(), DataDependencies::default());
+        assert_eq!(tc.iter().count(), 2);
+        let live: Vec<_> = tc.iter().map(|c| &c.computation_context).collect();
+        assert_eq!(live, [&c_wider, &c_other]);
     }
 
     #[test]
@@ -2460,7 +2466,7 @@ mod tests {
             ctx.set_reg(0, Type::from(i as u64)).unwrap();
             contexts.insert(ctx, DataDependencies::default());
         }
-        assert_eq!(contexts.contexts.len(), MAX_TERMINATING_CONTEXTS_PER_PC);
+        assert_eq!(contexts.iter().count(), MAX_TERMINATING_CONTEXTS_PER_PC);
         for i in 0..(total_inserted - MAX_TERMINATING_CONTEXTS_PER_PC) {
             let mut ctx = ComputationContext::default();
             ctx.set_reg(0, Type::from(i as u64)).unwrap();
@@ -2477,5 +2483,124 @@ mod tests {
                 "retained context {i} should still be present"
             );
         }
+    }
+
+    #[test]
+    fn test_terminating_contexts_circular_eviction_and_removal_order() {
+        let mut contexts = TerminatingContexts::default();
+        // Wrap the ring buffer to a non-zero eviction cursor (offset = 17).
+        let wrap_offset = 17;
+        let initial_inserted = MAX_TERMINATING_CONTEXTS_PER_PC + wrap_offset;
+        // Tag r1 so a later broader insert can selectively dominate only entries with r1 == 0.
+        // The first tagged entry is before the wrap (slot 22), so removing it moves the entry in
+        // slot 0 to slot 63. The second is in the wrapped prefix (slot 5).
+        let tagged = [wrap_offset + 5, MAX_TERMINATING_CONTEXTS_PER_PC + 5];
+        let r1 = |i: usize| Type::from(if tagged.contains(&i) { 0u64 } else { 1u64 });
+        for i in 0..initial_inserted {
+            let mut ctx = ComputationContext::default();
+            ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            ctx.set_reg(1, r1(i)).unwrap();
+            contexts.insert(ctx, DataDependencies::default());
+        }
+        assert_eq!(contexts.iter().count(), MAX_TERMINATING_CONTEXTS_PER_PC);
+
+        // Entries 0..wrap_offset were evicted; wrap_offset..initial_inserted are retained.
+        for i in 0..initial_inserted {
+            let mut ctx = ComputationContext::default();
+            ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            ctx.set_reg(1, r1(i)).unwrap();
+            let expected_present = i >= wrap_offset;
+            assert_eq!(
+                contexts.find_greater_or_equal(&ctx).is_some(),
+                expected_present,
+                "context {i} presence mismatch after partial wrap"
+            );
+        }
+
+        // Remove the two entries with r1 == 0 by inserting a wider context (r0 = UNKNOWN_SCALAR,
+        // r1 = 0). Chronological order of surviving entries must be preserved so the next eviction
+        // still drops `wrap_offset` (the true oldest entry), not `MAX_TERMINATING_CONTEXTS_PER_PC`.
+        let mut wider = ComputationContext::default();
+        wider.set_reg(0, Type::UNKNOWN_SCALAR).unwrap();
+        wider.set_reg(1, Type::from(0u64)).unwrap();
+        contexts.insert(wider.clone(), DataDependencies::default());
+        assert_eq!(contexts.iter().count(), MAX_TERMINATING_CONTEXTS_PER_PC - 1);
+
+        // The live entries are the survivors in insertion order, followed by `wider`.
+        let mut expected: Vec<ComputationContext> = (wrap_offset..initial_inserted)
+            .filter(|i| !tagged.contains(i))
+            .map(|i| {
+                let mut ctx = ComputationContext::default();
+                ctx.set_reg(0, Type::from(i as u64)).unwrap();
+                ctx.set_reg(1, Type::from(1u64)).unwrap();
+                ctx
+            })
+            .collect();
+        expected.push(wider);
+        let live: Vec<_> = contexts.iter().map(|c| c.computation_context.clone()).collect();
+        assert_eq!(live, expected);
+
+        // Refill the vacated slot, then insert once more to evict the oldest entry.
+        for i in initial_inserted..(initial_inserted + 2) {
+            let mut next_ctx = ComputationContext::default();
+            next_ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            next_ctx.set_reg(1, Type::from(1u64)).unwrap();
+            contexts.insert(next_ctx, DataDependencies::default());
+            assert_eq!(contexts.iter().count(), MAX_TERMINATING_CONTEXTS_PER_PC);
+        }
+
+        // `wrap_offset` should now be evicted, while `wrap_offset + 1` and
+        // `MAX_TERMINATING_CONTEXTS_PER_PC` remain retained.
+        let mut oldest = ComputationContext::default();
+        oldest.set_reg(0, Type::from(wrap_offset as u64)).unwrap();
+        oldest.set_reg(1, Type::from(1u64)).unwrap();
+        assert!(contexts.find_greater_or_equal(&oldest).is_none());
+
+        for retained in [
+            wrap_offset + 1,
+            MAX_TERMINATING_CONTEXTS_PER_PC,
+            initial_inserted,
+            initial_inserted + 1,
+        ] {
+            let mut probe = ComputationContext::default();
+            probe.set_reg(0, Type::from(retained as u64)).unwrap();
+            probe.set_reg(1, Type::from(1u64)).unwrap();
+            assert!(
+                contexts.find_greater_or_equal(&probe).is_some(),
+                "context {retained} should still be retained"
+            );
+        }
+
+        // Check that `find_greater_or_equal` returns the most recently inserted matching context
+        // even when wrapped: `c_old` fills the last slot and `c_new` wraps to slot 0, so a
+        // backward scan from the last slot would return `c_old`.
+        let mut tie_cache = TerminatingContexts::default();
+        for i in 0..(MAX_TERMINATING_CONTEXTS_PER_PC - 1) {
+            let mut ctx = ComputationContext::default();
+            ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            tie_cache.insert(ctx, DataDependencies::default());
+        }
+        // Insert two incomparable contexts that both dominate (r0 = 999, r1 = 999):
+        // first: (r0 = UNKNOWN_SCALAR, r1 = 999) with deps_old,
+        // second: (r0 = 999, r1 = UNKNOWN_SCALAR) with deps_new.
+        let mut c_old = ComputationContext::default();
+        c_old.set_reg(0, Type::UNKNOWN_SCALAR).unwrap();
+        c_old.set_reg(1, Type::from(999u64)).unwrap();
+        let mut deps_old = DataDependencies::default();
+        deps_old.registers = 0b0010;
+        tie_cache.insert(c_old, deps_old);
+
+        let mut c_new = ComputationContext::default();
+        c_new.set_reg(0, Type::from(999u64)).unwrap();
+        c_new.set_reg(1, Type::UNKNOWN_SCALAR).unwrap();
+        let mut deps_new = DataDependencies::default();
+        deps_new.registers = 0b0001;
+        tie_cache.insert(c_new, deps_new);
+
+        let mut query = ComputationContext::default();
+        query.set_reg(0, Type::from(999u64)).unwrap();
+        query.set_reg(1, Type::from(999u64)).unwrap();
+        let hit = tie_cache.find_greater_or_equal(&query).expect("dominating entry expected");
+        assert_eq!(hit.dependencies, deps_new);
     }
 }

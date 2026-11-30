@@ -5581,27 +5581,49 @@ pub struct TerminatingContext {
     pub known_scalars: KnownScalars,
 }
 
-impl Clone for TerminatingContext {
-    fn clone(&self) -> Self {
-        Self {
-            computation_context: self.computation_context.clone(),
-            dependencies: self.dependencies,
-            known_scalars: self.known_scalars,
-        }
-    }
-}
-
 /// The contexts known to terminate at a given pc. The contexts are pairwise incomparable: each
 /// time a bigger context is inserted, the smaller ones are removed.
+///
+/// `contexts` is a ring of at most `MAX_TERMINATING_CONTEXTS_PER_PC` slots. The `len` live
+/// entries sit in insertion order starting at slot `next_evict` and wrapping at `contexts.len()`.
+/// The other slots hold removed entries until they are overwritten. Inserting never clones an
+/// entry: removals move the remaining live entries down with swaps, and once every slot is live,
+/// a new entry overwrites the oldest one.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct TerminatingContexts {
-    pub contexts: Vec<TerminatingContext>,
+    contexts: Vec<TerminatingContext>,
+    /// Slot of the oldest live entry: less than `contexts.len()`, or 0 when `contexts` is empty.
+    /// It is 0 while `contexts.len() < MAX_TERMINATING_CONTEXTS_PER_PC`, because the ring only
+    /// wraps once it is full.
+    next_evict: usize,
+    /// Number of live entries, at most `contexts.len()`.
+    len: usize,
 }
 
 impl Default for TerminatingContexts {
     fn default() -> Self {
-        Self { contexts: Vec::new() }
+        Self { contexts: Vec::new(), next_evict: 0, len: 0 }
+    }
+}
+
+/// Iterator over the live entries of a `TerminatingContexts`, oldest first.
+struct TerminatingContextsIter<'a> {
+    contexts: &'a TerminatingContexts,
+    offset: usize,
+}
+
+impl<'a> Iterator for TerminatingContextsIter<'a> {
+    type Item = &'a TerminatingContext;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset < self.contexts.len {
+            let entry = &self.contexts.contexts[self.contexts.slot(self.offset)];
+            self.offset += 1;
+            Some(entry)
+        } else {
+            None
+        }
     }
 }
 
@@ -5622,48 +5644,31 @@ fn compare_terminating_entry(
     }
 }
 
-/// Clones `contexts[start..end]` into a fresh `Vec`.
-fn clone_terminating_contexts_range(
-    contexts: &[TerminatingContext],
-    start: usize,
-    end: usize,
-) -> Vec<TerminatingContext> {
-    let mut out = Vec::new();
-    let mut i = start;
-    while i < end {
-        out.push(contexts[i].clone());
-        i += 1;
-    }
-    out
-}
-
-/// Appends `entry` while keeping `contexts.len() <= MAX_TERMINATING_CONTEXTS_PER_PC` by evicting
-/// the oldest entries from the front if needed.
-fn append_bounded_terminating_context(
-    contexts: &mut Vec<TerminatingContext>,
-    entry: TerminatingContext,
-) {
-    if contexts.len() >= MAX_TERMINATING_CONTEXTS_PER_PC {
-        let start = (contexts.len() - MAX_TERMINATING_CONTEXTS_PER_PC) + 1;
-        *contexts = clone_terminating_contexts_range(contexts, start, contexts.len());
-    }
-    contexts.push(entry);
-}
-
 impl TerminatingContexts {
+    /// Returns the live entries, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &TerminatingContext> {
+        TerminatingContextsIter { contexts: self, offset: 0 }
+    }
+
+    /// Returns the slot of the live entry at `offset` from the oldest one.
+    fn slot(&self, offset: usize) -> usize {
+        let slot = self.next_evict + offset;
+        if slot >= self.contexts.len() { slot - self.contexts.len() } else { slot }
+    }
+
     /// Returns the most recently inserted context that is greater than or equal to `context`.
     pub fn find_greater_or_equal(
         &self,
         context: &ComputationContext,
     ) -> Option<&TerminatingContext> {
-        if self.contexts.len() == 0 {
+        if self.len == 0 {
             return None;
         }
         let known_scalars = KnownScalars::new(context);
-        let mut i = self.contexts.len();
-        while i > 0 {
-            i -= 1;
-            let c = &self.contexts[i];
+        let mut offset = self.len;
+        while offset > 0 {
+            offset -= 1;
+            let c = &self.contexts[self.slot(offset)];
             if c.known_scalars >= known_scalars && c.computation_context >= *context {
                 return Some(c);
             }
@@ -5682,32 +5687,70 @@ impl TerminatingContexts {
     /// removes the contexts smaller than it.
     pub fn insert(&mut self, context: ComputationContext, dependencies: DataDependencies) {
         let known_scalars = KnownScalars::new(&context);
-        let mut any_removed = false;
-        let mut new_contexts = Vec::new();
-        let mut i = 0;
-        while i < self.contexts.len() {
-            let (keep, dominated_here) =
-                compare_terminating_entry(&self.contexts[i], &context, &known_scalars);
-            if dominated_here {
-                return;
-            }
-            if !keep {
-                if !any_removed {
-                    new_contexts = clone_terminating_contexts_range(&self.contexts, 0, i);
-                    any_removed = true;
+        // Drop the live entries smaller than `context` and move the others down over them,
+        // keeping their order. The entries are pairwise incomparable, so with a transitive
+        // `partial_cmp`, an entry that dominates `context` is found before any entry is dropped.
+        // Otherwise the dropped entries stay dropped, which only loses cached contexts.
+        let mut kept = 0;
+        let mut offset = 0;
+        let mut dominated = false;
+        while offset < self.len {
+            let mut keep = true;
+            if !dominated {
+                let (keep_here, dominated_here) = compare_terminating_entry(
+                    &self.contexts[self.slot(offset)],
+                    &context,
+                    &known_scalars,
+                );
+                if dominated_here {
+                    // Return only if nothing was dropped yet. Otherwise finish moving the
+                    // remaining entries down so the live range stays contiguous.
+                    if kept == offset {
+                        return;
+                    }
+                    dominated = true;
                 }
-            } else if any_removed {
-                new_contexts.push(self.contexts[i].clone());
+                keep = keep_here;
             }
-            i += 1;
+            if keep {
+                self.move_live(offset, kept);
+                kept += 1;
+            }
+            offset += 1;
         }
-        let entry =
-            TerminatingContext { computation_context: context, dependencies, known_scalars };
-        if any_removed {
-            append_bounded_terminating_context(&mut new_contexts, entry);
-            self.contexts = new_contexts;
+        self.len = kept;
+        if !dominated {
+            self.push_live(TerminatingContext {
+                computation_context: context,
+                dependencies,
+                known_scalars,
+            });
+        }
+    }
+
+    /// Moves the live entry at offset `from` to offset `to` by swapping their slots.
+    fn move_live(&mut self, from: usize, to: usize) {
+        if from != to {
+            let from = self.slot(from);
+            let to = self.slot(to);
+            self.contexts.swap(from, to);
+        }
+    }
+
+    /// Adds `entry` as the newest live entry, overwriting the oldest one if every slot is live.
+    fn push_live(&mut self, entry: TerminatingContext) {
+        if self.len < self.contexts.len() {
+            let slot = self.slot(self.len);
+            self.contexts[slot] = entry;
+            self.len += 1;
+        } else if self.contexts.len() < MAX_TERMINATING_CONTEXTS_PER_PC {
+            // The ring has not wrapped yet, so `next_evict` is 0 and the next slot is at the end.
+            self.contexts.push(entry);
+            self.len += 1;
         } else {
-            append_bounded_terminating_context(&mut self.contexts, entry);
+            let next_evict = self.slot(1);
+            self.contexts[self.next_evict] = entry;
+            self.next_evict = next_evict;
         }
     }
 }

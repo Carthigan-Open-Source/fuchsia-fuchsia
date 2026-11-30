@@ -1135,50 +1135,36 @@ theorem find_greater_or_equal_deps_sound
   | none => simp at hfind
   | some c_hit =>
     cases Option.some.inj (ok_inj hfind)
-    by_cases hlen0 : alloc.vec.Vec.len tc.contexts = 0#usize
+    by_cases hlen0 : tc.len = 0#usize
     · simp [hlen0] at hge_loop
     · simp only [hlen0, ↓reduceIte] at hge_loop
       rcases bind_eq_ok hge_loop with ⟨ks, _, hge_loop⟩
       unfold verifier.TerminatingContexts.find_greater_or_equal_loop at hge_loop
+      -- Every candidate the loop returns is read with `Vec.index` from `tc.contexts`, so
+      -- membership needs no invariant on the loop offset.
       have hmem_ge : c_hit ∈ tc.contexts.val ∧
           core.cmp.PartialOrd.ge.trait_default
             verifier.ComputationContext.Insts.CoreCmpPartialOrdComputationContext
             c_hit.computation_context ctx = ok true := by
         have hmain := loop_ok_induct
-          (fun i1 => verifier.TerminatingContexts.find_greater_or_equal_loop.body
-            tc.contexts ctx ks i1)
-          (fun i1 => i1.val ≤ tc.contexts.val.length)
+          (fun o => verifier.TerminatingContexts.find_greater_or_equal_loop.body
+            tc.contexts tc.next_evict tc.len ctx ks o)
+          (fun _ => True)
           (fun out => ∀ c, out = some c →
             c ∈ tc.contexts.val ∧
             core.cmp.PartialOrd.ge.trait_default
               verifier.ComputationContext.Insts.CoreCmpPartialOrdComputationContext
               c.computation_context ctx = ok true)
-          ?_ (alloc.vec.Vec.len tc.contexts) (some c_hit) (Nat.le_refl _) hge_loop
+          ?_ tc.len (some c_hit) trivial hge_loop
         · exact hmain c_hit rfl
-        · intro i1 hle_i
+        · intro o _
           unfold verifier.TerminatingContexts.find_greater_or_equal_loop.body
           constructor
-          · intro i2 hbody
-            by_cases hgt : i1 > 0#usize
-            · simp only [hgt, ↓reduceIte] at hbody
-              rcases bind_eq_ok hbody with ⟨i_prev, _, hbody⟩
-              rcases bind_eq_ok hbody with ⟨_, hidx, hbody⟩
-              have hi_lt : i_prev.val < tc.contexts.val.length := (vec_index_usize_ok hidx).1
-              rcases bind_eq_ok hbody with ⟨b, _, hbody⟩
-              cases b with
-              | false => cases ok_inj hbody; omega
-              | true =>
-                simp only [↓reduceIte] at hbody
-                rcases bind_eq_ok hbody with ⟨b1, _, hbody⟩
-                cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at hbody <;>
-                  cases ok_inj hbody
-                omega
-            · simp only [hgt, ↓reduceIte] at hbody
-              cases ok_inj hbody
+          · intro _ _; trivial
           · intro out hbody
-            by_cases hgt : i1 > 0#usize
-            · simp only [hgt, ↓reduceIte] at hbody
-              rcases bind_eq_ok hbody with ⟨i_prev, hsub, hbody⟩
+            split at hbody
+            · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+              rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
               rcases bind_eq_ok hbody with ⟨c_cur, hidx, hbody⟩
               have hc_mem : c_cur ∈ tc.contexts.val := by
                 obtain ⟨hlt_idx, hget⟩ := vec_index_usize_ok hidx
@@ -1187,20 +1173,23 @@ theorem find_greater_or_equal_deps_sound
                 exact List.getElem_mem hlt_idx
               rcases bind_eq_ok hbody with ⟨b, _, hbody⟩
               cases b with
-              | false => cases ok_inj hbody
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte] at hbody
+                cases ok_inj hbody
               | true =>
                 simp only [↓reduceIte] at hbody
                 rcases bind_eq_ok hbody with ⟨b1, hb1, hbody⟩
                 cases b1 with
-                | false => cases ok_inj hbody
+                | false =>
+                  simp only [Bool.false_eq_true, ↓reduceIte] at hbody
+                  cases ok_inj hbody
                 | true =>
                   simp only [↓reduceIte] at hbody
                   cases ok_inj hbody
                   intro c hc_eq
                   cases Option.some.inj hc_eq
                   exact ⟨hc_mem, hb1⟩
-            · simp only [hgt, ↓reduceIte] at hbody
-              cases ok_inj hbody
+            · cases ok_inj hbody
               intro _ hc_eq; cases hc_eq
       obtain ⟨hc_mem, hge_cc⟩ := hmem_ge
       obtain ⟨hbroad_valid, F, hF_le, hsem_broad⟩ := htc c_hit hc_mem
@@ -1209,10 +1198,90 @@ theorem find_greater_or_equal_deps_sound
       exact hsem_broad l₁ l₂ s₁ s₂ ρ resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ
         (ComputationContext_ge_subsumes hbroad_valid hctx hge_cc hrel)
 
-private theorem TerminatingContext_clone_spec (t : verifier.TerminatingContext) :
-    verifier.TerminatingContext.Insts.CoreCloneClone.clone t = ok t := by
-  unfold verifier.TerminatingContext.Insts.CoreCloneClone.clone
-  rw [bind_ok_eq (ComputationContext_clone_spec t.computation_context)]
+private theorem slice_index_usize_mem {α : Type} {s : Slice α} {i : Std.Usize} {x : α}
+    (h : Slice.index_usize s i = ok x) : x ∈ s.val := by
+  obtain ⟨hlt, hget⟩ := slice_index_usize_ok h
+  rw [List.getElem?_eq_getElem hlt] at hget
+  cases Option.some.inj hget
+  exact List.getElem_mem hlt
+
+private theorem slice_update_mem {α : Type} {s s' : Slice α} {i : Std.Usize} {x : α}
+    (h : Slice.update s i x = ok s') : ∀ e ∈ s'.val, e ∈ s.val ∨ e = x := by
+  unfold Slice.update at h
+  split at h
+  · simp at h
+  · cases ok_inj h
+    intro e he
+    rw [Slice.from_val] at he
+    exact List.mem_or_eq_of_mem_set he
+
+/-- Swapping two slots keeps the same entries. -/
+private theorem slice_swap_mem {α : Type} {s s' : Slice α} {a b : Std.Usize}
+    (h : core.slice.Slice.swap s a b = ok s') : ∀ e ∈ s'.val, e ∈ s.val := by
+  unfold core.slice.Slice.swap at h
+  rcases bind_eq_ok h with ⟨av, hav, h⟩
+  rcases bind_eq_ok h with ⟨bv, hbv, h⟩
+  rcases bind_eq_ok h with ⟨s1, hs1, h⟩
+  intro e he
+  rcases slice_update_mem h e he with he1 | rfl
+  · rcases slice_update_mem hs1 e he1 with he2 | rfl
+    · exact he2
+    · exact slice_index_usize_mem hbv
+  · exact slice_index_usize_mem hav
+
+/-- `move_live` only swaps two slots, so it keeps the same entries. -/
+private theorem TerminatingContexts_move_live_mem
+    {self self' : verifier.TerminatingContexts} {src dst : Std.Usize}
+    (h : verifier.TerminatingContexts.move_live self src dst = ok self') :
+    ∀ e ∈ self'.contexts.val, e ∈ self.contexts.val := by
+  unfold verifier.TerminatingContexts.move_live at h
+  split at h
+  · rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨⟨s, back⟩, hderef, h⟩
+    rcases bind_eq_ok h with ⟨s1, hswap, h⟩
+    cases ok_inj h
+    have hd := Prod.mk.inj (ok_inj hderef)
+    unfold alloc.vec.Vec.deref_mut at hd
+    obtain ⟨hs, hback⟩ := hd
+    subst hs hback
+    exact slice_swap_mem hswap
+  · cases ok_inj h
+    exact fun _ he => he
+
+/-- `push_live` keeps the old entries except possibly one it overwrites, and adds `entry`. -/
+private theorem TerminatingContexts_push_live_mem
+    {self self' : verifier.TerminatingContexts} {entry : verifier.TerminatingContext}
+    (h : verifier.TerminatingContexts.push_live self entry = ok self') :
+    ∀ e ∈ self'.contexts.val, e ∈ self.contexts.val ∨ e = entry := by
+  unfold verifier.TerminatingContexts.push_live at h
+  dsimp only at h
+  split at h
+  · rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨⟨_, back⟩, hmut, h⟩
+    obtain ⟨_, _, hset⟩ := vec_index_mut_usize_ok hmut
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    cases ok_inj h
+    intro e he
+    change e ∈ (back entry).val at he
+    rw [(hset entry).1] at he
+    exact List.mem_or_eq_of_mem_set he
+  · split at h
+    · rcases bind_eq_ok h with ⟨v, hpush, h⟩
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      cases ok_inj h
+      intro e he
+      change e ∈ v.val at he
+      rw [vec_push_ok_val hpush, List.mem_append, List.mem_singleton] at he
+      exact he
+    · rcases bind_eq_ok h with ⟨_, _, h⟩
+      rcases bind_eq_ok h with ⟨⟨_, back⟩, hmut, h⟩
+      obtain ⟨_, _, hset⟩ := vec_index_mut_usize_ok hmut
+      cases ok_inj h
+      intro e he
+      change e ∈ (back entry).val at he
+      rw [(hset entry).1] at he
+      exact List.mem_or_eq_of_mem_set he
 
 theorem TerminatingContexts_insert_sound
     {prog : Program} {env : ExecEnv} {vCounter maxFuel F : Nat}
@@ -1226,167 +1295,108 @@ theorem TerminatingContexts_insert_sound
     TerminatingContextsInv prog env vCounter maxFuel tc' := by
   unfold verifier.TerminatingContexts.insert at hins
   rcases bind_eq_ok hins with ⟨ks, _, hins⟩
-  rcases bind_eq_ok hins with ⟨v_out, hloop0, hins⟩
-  cases ok_inj hins
-  have hclone_sub : ∀ (s : Slice verifier.TerminatingContext) (j lim : Std.Usize)
-      (out : alloc.vec.Vec verifier.TerminatingContext),
-      verifier.clone_terminating_contexts_range s j lim = ok out →
-      (∀ e ∈ out.val, e ∈ s.val) := by
-    intro s j lim out hcp
-    unfold verifier.clone_terminating_contexts_range verifier.clone_terminating_contexts_range_loop at hcp
-    exact loop_ok_induct
-      (fun (nc1, j1) => verifier.clone_terminating_contexts_range_loop.body s lim nc1 j1)
-      (fun (nc1, _) => ∀ e ∈ nc1.val, e ∈ s.val)
-      (fun res => ∀ e ∈ res.val, e ∈ s.val)
-      (by
-        rintro ⟨nc1, j1⟩ hinv
-        unfold verifier.clone_terminating_contexts_range_loop.body
-        dsimp only
-        constructor
-        · rintro ⟨nc2, j2⟩ hbody
-          split at hbody
-          · rcases bind_eq_ok hbody with ⟨elem, hidx, hbody⟩
-            rw [bind_ok_eq (TerminatingContext_clone_spec elem)] at hbody
-            rcases bind_eq_ok hbody with ⟨nc_p, hpush, hbody⟩
-            rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
-            cases ok_inj hbody
-            have helem_mem : elem ∈ s.val := by
-              obtain ⟨hlt_j, hget⟩ := slice_index_usize_ok hidx
-              rw [List.getElem?_eq_getElem hlt_j] at hget
-              cases Option.some.inj hget
-              exact List.getElem_mem hlt_j
-            intro e he
-            rw [vec_push_ok_val hpush, List.mem_append, List.mem_singleton] at he
-            rcases he with he1 | rfl
-            · exact hinv e he1
-            · exact helem_mem
-          · cases ok_inj hbody
-        · intro res hbody
-          split at hbody
-          · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
-            rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
-            rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
-            rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
-            cases ok_inj hbody
-          · cases ok_inj hbody; exact hinv)
-      (alloc.vec.Vec.new verifier.TerminatingContext, j) out
-      (by intro _ h; cases h) hcp
-  have happend_sub : ∀ (ctxs out : alloc.vec.Vec verifier.TerminatingContext)
-      (ent : verifier.TerminatingContext),
-      verifier.append_bounded_terminating_context ctxs ent = ok out →
-      ∀ e ∈ out.val, e ∈ ctxs.val ∨ e = ent := by
-    intro ctxs out ent hap
-    unfold verifier.append_bounded_terminating_context at hap
-    rcases bind_eq_ok hap with ⟨ctxs1, hctxs1, hpush⟩
-    have hsub1 : ∀ e ∈ ctxs1.val, e ∈ ctxs.val := by
-      split at hctxs1
-      · rcases bind_eq_ok hctxs1 with ⟨_, _, hctxs1⟩
-        rcases bind_eq_ok hctxs1 with ⟨_, _, hctxs1⟩
-        intro e he
-        have hmem := hclone_sub (alloc.vec.Vec.deref ctxs) _ _ ctxs1 hctxs1 e he
-        simpa [alloc.vec.Vec.deref] using hmem
-      · cases ok_inj hctxs1
-        exact fun _ h => h
-    intro e he
-    rw [vec_push_ok_val hpush, List.mem_append, List.mem_singleton] at he
-    rcases he with he1 | rfl
-    · exact Or.inl (hsub1 e he1)
-    · exact Or.inr rfl
-  unfold verifier.TerminatingContexts.insert_loop at hloop0
-  have hout_mem : ∀ e ∈ v_out.val,
+  unfold verifier.TerminatingContexts.insert_loop at hins
+  -- The loop only swaps slots (`move_live`) and finally adds the new entry (`push_live`).
+  have hkeep_mem : ∀ (keep : Bool) (s1 s3 : verifier.TerminatingContexts) (o1 k1 k3 : Std.Usize),
+      (if keep = true then
+        (do
+          let s2 ← verifier.TerminatingContexts.move_live s1 o1 k1
+          let k2 ← k1 + 1#usize
+          ok (s2, k2))
+      else ok (s1, k1)) = ok (s3, k3) →
+      ∀ e ∈ s3.contexts.val, e ∈ s1.contexts.val := by
+    intro keep s1 s3 o1 k1 k3 h
+    cases keep
+    · simp only [Bool.false_eq_true, ↓reduceIte] at h
+      cases (Prod.mk.inj (ok_inj h)).1
+      exact fun _ he => he
+    · simp only [↓reduceIte] at h
+      rcases bind_eq_ok h with ⟨s2, hm, h⟩
+      rcases bind_eq_ok h with ⟨_, _, h⟩
+      cases (Prod.mk.inj (ok_inj h)).1
+      exact TerminatingContexts_move_live_mem hm
+  have hout_mem : ∀ e ∈ tc'.contexts.val,
       e ∈ tc.contexts.val ∨ (e.computation_context = ctx ∧ e.dependencies = deps) := by
     exact loop_ok_induct
-      (fun (ar1, nc1, i1) =>
-        verifier.TerminatingContexts.insert_loop.body tc ctx deps ks ar1 nc1 i1)
-      (fun (_, nc1, _) => ∀ e ∈ nc1.val, e ∈ tc.contexts.val)
-      (fun res => ∀ e ∈ res.val,
+      (fun (s1, k1, o1, d1) =>
+        verifier.TerminatingContexts.insert_loop.body ctx deps ks s1 k1 o1 d1)
+      (fun (s1, _, _, _) => ∀ e ∈ s1.contexts.val, e ∈ tc.contexts.val)
+      (fun (res : verifier.TerminatingContexts) => ∀ e ∈ res.contexts.val,
         e ∈ tc.contexts.val ∨ (e.computation_context = ctx ∧ e.dependencies = deps))
       (by
-        rintro ⟨ar1, nc1, i1⟩ hinv
+        rintro ⟨s1, k1, o1, d1⟩ hinv
         unfold verifier.TerminatingContexts.insert_loop.body
         dsimp only
         constructor
-        · rintro ⟨ar2, nc2, i2⟩ hbody
+        · rintro ⟨s2, k2, o2, d2⟩ hbody
           split at hbody
-          · rcases bind_eq_ok hbody with ⟨elem, hidx, hbody⟩
-            have helem_mem : elem ∈ tc.contexts.val := by
-              obtain ⟨hlt_i, hget⟩ := vec_index_usize_ok hidx
-              rw [List.getElem?_eq_getElem hlt_i] at hget
-              cases Option.some.inj hget
-              exact List.getElem_mem hlt_i
-            rcases bind_eq_ok hbody with ⟨p_kd, hkd, _⟩
-            rcases p_kd with ⟨keep, dom⟩
-            rw [bind_pair_ok_eq hkd] at hbody
-            cases dom with
-            | true => simp at hbody
-            | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte] at hbody
-              rcases bind_eq_ok hbody with ⟨⟨ar_mid, nc_mid⟩, hstep, hbody⟩
+          · split at hbody
+            · rcases bind_eq_ok hbody with ⟨s3, hm, hbody⟩
+              rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
               rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
               cases ok_inj hbody
-              cases keep with
+              exact fun e he => hinv e (TerminatingContexts_move_live_mem hm e he)
+            · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+              rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+              rcases bind_eq_ok hbody with ⟨p_kd, hkd, _⟩
+              rcases p_kd with ⟨keep, dom⟩
+              rw [bind_pair_ok_eq hkd] at hbody
+              cases dom with
               | true =>
-                simp only [↓reduceIte] at hstep
-                rcases bind_eq_ok hstep with ⟨nc_v, hnc, hstep⟩
-                rcases Prod.mk.inj (ok_inj hstep) with ⟨_, rfl⟩
-                cases ar1 with
-                | false => cases ok_inj hnc; exact hinv
-                | true =>
-                  simp only [↓reduceIte, TerminatingContext_clone_spec, bind_ok] at hnc
-                  intro e he
-                  rw [vec_push_ok_val hnc, List.mem_append, List.mem_singleton] at he
-                  rcases he with he1 | rfl
-                  · exact hinv e he1
-                  · exact helem_mem
+                simp only [↓reduceIte] at hbody
+                split at hbody
+                · cases ok_inj hbody
+                · rcases bind_eq_ok hbody with ⟨⟨s3, k3⟩, hsk, hbody⟩
+                  rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+                  cases ok_inj hbody
+                  exact fun e he => hinv e (hkeep_mem _ _ _ _ _ _ hsk e he)
               | false =>
-                simp only [Bool.false_eq_true, ↓reduceIte] at hstep
-                cases ar1 with
-                | true =>
-                  simp only [↓reduceIte] at hstep
-                  rcases Prod.mk.inj (ok_inj hstep) with ⟨_, rfl⟩
-                  exact hinv
-                | false =>
-                  simp only [Bool.false_eq_true, ↓reduceIte] at hstep
-                  rcases bind_eq_ok hstep with ⟨nc_cp, hcp, hstep⟩
-                  rcases Prod.mk.inj (ok_inj hstep) with ⟨_, rfl⟩
-                  intro e he
-                  have hmem := hclone_sub (alloc.vec.Vec.deref tc.contexts) 0#usize i1 nc_cp hcp e he
-                  simpa [alloc.vec.Vec.deref] using hmem
-          · split at hbody <;> {
-              rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+                simp only [Bool.false_eq_true, ↓reduceIte] at hbody
+                rcases bind_eq_ok hbody with ⟨⟨s3, k3⟩, hsk, hbody⟩
+                rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+                cases ok_inj hbody
+                exact fun e he => hinv e (hkeep_mem _ _ _ _ _ _ hsk e he)
+          · split at hbody
+            · cases ok_inj hbody
+            · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
               cases ok_inj hbody
-            }
         · intro res hbody
           split at hbody
-          · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
-            rcases bind_eq_ok hbody with ⟨p_kd, hkd, _⟩
-            rcases p_kd with ⟨keep, dom⟩
-            rw [bind_pair_ok_eq hkd] at hbody
-            cases dom with
-            | true =>
-              simp only [↓reduceIte] at hbody
-              cases ok_inj hbody
-              exact fun e he => Or.inl he
-            | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte] at hbody
-              rcases bind_eq_ok hbody with ⟨⟨_, _⟩, _, hbody⟩
+          · split at hbody
+            · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+              rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
               rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
               cases ok_inj hbody
+            · rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+              rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+              rcases bind_eq_ok hbody with ⟨p_kd, hkd, _⟩
+              rcases p_kd with ⟨keep, dom⟩
+              rw [bind_pair_ok_eq hkd] at hbody
+              cases dom with
+              | true =>
+                simp only [↓reduceIte] at hbody
+                split at hbody
+                · cases ok_inj hbody
+                  exact fun e he => Or.inl (hinv e he)
+                · rcases bind_eq_ok hbody with ⟨⟨_, _⟩, _, hbody⟩
+                  rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+                  cases ok_inj hbody
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte] at hbody
+                rcases bind_eq_ok hbody with ⟨⟨_, _⟩, _, hbody⟩
+                rcases bind_eq_ok hbody with ⟨_, _, hbody⟩
+                cases ok_inj hbody
           · split at hbody
-            · rcases bind_eq_ok hbody with ⟨nc_p, hap, hbody⟩
+            · cases ok_inj hbody
+              exact fun e he => Or.inl (hinv e he)
+            · rcases bind_eq_ok hbody with ⟨s3, hp, hbody⟩
               cases ok_inj hbody
               intro e he
-              rcases happend_sub nc1 res _ hap e he with he1 | rfl
+              rcases TerminatingContexts_push_live_mem hp e he with he1 | rfl
               · exact Or.inl (hinv e he1)
-              · exact Or.inr ⟨rfl, rfl⟩
-            · rcases bind_eq_ok hbody with ⟨nc_p, hap, hbody⟩
-              cases ok_inj hbody
-              intro e he
-              rcases happend_sub tc.contexts res _ hap e he with he1 | rfl
-              · exact Or.inl he1
               · exact Or.inr ⟨rfl, rfl⟩)
-      (false, alloc.vec.Vec.new verifier.TerminatingContext, 0#usize) v_out
-      (by intro _ h; cases h) hloop0
+      (tc, 0#usize, 0#usize, false) tc'
+      (fun _ he => he) hins
   intro entry hentry
   rcases hout_mem entry hentry with hold | ⟨hcc, hdd⟩
   · exact htc entry hold
