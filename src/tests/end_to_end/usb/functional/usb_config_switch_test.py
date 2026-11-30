@@ -96,8 +96,10 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         self._switched: bool = False
         await super().setup_test()
 
-        self._serial: str = await self.dut.serial_number()
-        asserts.assert_true(self._serial, "The DUT has no serial number")
+        serial = await self.dut.serial_number()
+        if not serial:
+            raise signals.TestError("The DUT has no serial number")
+        self._serial: str = serial
         configurations = self._get_config()["configurations"]
         asserts.assert_equal(
             len(configurations), 1, "Expected exactly one USB configuration"

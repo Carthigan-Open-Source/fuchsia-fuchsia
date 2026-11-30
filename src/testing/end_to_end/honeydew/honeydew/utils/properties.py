@@ -4,11 +4,12 @@
 """Utility module for different type of property decorators in Honeydew."""
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from functools import cached_property
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 R = TypeVar("R")
+S = TypeVar("S")
 
 
 class DynamicProperty(property):
@@ -54,7 +55,9 @@ class Transport(cached_property[R]):
         self.name: str = func.__name__
 
 
-def persistent_method(func: Callable[..., Any]) -> Callable[..., Any]:
+def persistent_method(
+    func: Callable[[S], Coroutine[Any, Any, R]],
+) -> Callable[[S], Coroutine[Any, Any, R]]:
     """An async method decorator that is persistent throughout device interaction.
 
     Value is queried only once and cached on the instance.
@@ -62,9 +65,9 @@ def persistent_method(func: Callable[..., Any]) -> Callable[..., Any]:
     cache_name = f"_{func.__name__}_async_cached_value"
 
     @functools.wraps(func)
-    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+    async def wrapper(self: S) -> R:
         if not hasattr(self, cache_name):
-            setattr(self, cache_name, await func(self, *args, **kwargs))
-        return getattr(self, cache_name)
+            setattr(self, cache_name, await func(self))
+        return cast(R, getattr(self, cache_name))
 
     return wrapper

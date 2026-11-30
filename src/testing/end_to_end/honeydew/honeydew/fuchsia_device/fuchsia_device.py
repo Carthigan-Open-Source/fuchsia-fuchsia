@@ -289,7 +289,9 @@ class FuchsiaDevice(
         Raises:
             FuchsiaDeviceError: On failure.
         """
-        return (await self._product_info())["manufacturer"]
+        return self._require_fidl_str(
+            (await self._product_info()).manufacturer, "manufacturer"
+        )
 
     async def model(self) -> str:
         """Returns the model of the device, cached after the first retrieval.
@@ -300,7 +302,9 @@ class FuchsiaDevice(
         Raises:
             FuchsiaDeviceError: On failure.
         """
-        return (await self._product_info())["model"]
+        return self._require_fidl_str(
+            (await self._product_info()).model, "model"
+        )
 
     @properties.PersistentProperty
     def product(self) -> str:
@@ -323,15 +327,15 @@ class FuchsiaDevice(
         Raises:
             FuchsiaDeviceError: On failure.
         """
-        return (await self._product_info())["name"]
+        return self._require_fidl_str((await self._product_info()).name, "name")
 
-    async def serial_number(self) -> str:
+    async def serial_number(self) -> str | None:
         """Returns the serial number of the device, cached after the first retrieval.
 
         Returns:
-            Serial number of the device.
+            Serial number of the device, or None if unavailable.
         """
-        return (await self._device_info_from_fidl())["serial_number"]
+        return (await self._device_info_from_fidl()).serial_number
 
     # List all the dynamic properties
     async def firmware_version(self) -> str:
@@ -339,8 +343,13 @@ class FuchsiaDevice(
 
         Returns:
             Firmware version of the device.
+
+        Raises:
+            FuchsiaDeviceError: On failure.
         """
-        return (await self._build_info())["version"]
+        return self._require_fidl_str(
+            (await self._build_info()).version, "version"
+        )
 
     async def last_reboot_reason(self) -> str:
         """Returns the last reboot reason of the device.
@@ -1510,6 +1519,14 @@ class FuchsiaDevice(
             raise fc_errors.FuchsiaControllerError(
                 "Fuchsia Controller FIDL Error"
             ) from status
+
+    def _require_fidl_str(self, value: str | None, field: str) -> str:
+        """Returns a non-None FIDL string field or raises FuchsiaDeviceError."""
+        if value is None:
+            raise errors.FuchsiaDeviceError(
+                f"{self.device_name}: FIDL info missing '{field}' field"
+            )
+        return value
 
     async def boot_id(self) -> str:
         """Gets the boot id from a device.

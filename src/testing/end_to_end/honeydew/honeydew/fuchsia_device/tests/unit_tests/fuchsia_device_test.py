@@ -1113,11 +1113,11 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "_product_info",
-        return_value={
-            "manufacturer": "default-manufacturer",
-            "model": "default-model",
-            "name": "default-product-name",
-        },
+        return_value=f_hwinfo.ProductInfo(
+            manufacturer="default-manufacturer",
+            model="default-model",
+            name="default-product-name",
+        ),
         autospec=True,
     )
     async def test_manufacturer(self, *unused_args: Any) -> None:
@@ -1129,11 +1129,11 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "_product_info",
-        return_value={
-            "manufacturer": "default-manufacturer",
-            "model": "default-model",
-            "name": "default-product-name",
-        },
+        return_value=f_hwinfo.ProductInfo(
+            manufacturer="default-manufacturer",
+            model="default-model",
+            name="default-product-name",
+        ),
         autospec=True,
     )
     async def test_model(self, *unused_args: Any) -> None:
@@ -1154,11 +1154,11 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "_product_info",
-        return_value={
-            "manufacturer": "default-manufacturer",
-            "model": "default-model",
-            "name": "default-product-name",
-        },
+        return_value=f_hwinfo.ProductInfo(
+            manufacturer="default-manufacturer",
+            model="default-model",
+            name="default-product-name",
+        ),
         autospec=True,
     )
     async def test_product_name(self, *unused_args: Any) -> None:
@@ -1170,9 +1170,9 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "_device_info_from_fidl",
-        return_value={
-            "serial_number": "default-serial-number",
-        },
+        return_value=f_hwinfo.DeviceInfo(
+            serial_number="default-serial-number",
+        ),
         autospec=True,
     )
     async def test_serial_number(self, *unused_args: Any) -> None:
@@ -1185,14 +1185,45 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "_build_info",
-        return_value={
-            "version": "1.2.3",
-        },
+        return_value=f_buildinfo.BuildInfo(
+            version="1.2.3",
+        ),
         autospec=True,
     )
     async def test_firmware_version(self, *unused_args: Any) -> None:
         """Testcase for FuchsiaDevice.firmware_version property"""
         self.assertEqual(await self.fd_fc_obj.firmware_version(), "1.2.3")
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "_product_info",
+        return_value=f_hwinfo.ProductInfo(),
+        autospec=True,
+    )
+    async def test_product_info_missing_required_fields_raises(
+        self, *unused_args: Any
+    ) -> None:
+        """Testcase for FuchsiaDevice product info methods when fields are None."""
+        for call in (
+            self.fd_fc_obj.manufacturer,
+            self.fd_fc_obj.model,
+            self.fd_fc_obj.product_name,
+        ):
+            with self.assertRaises(errors.FuchsiaDeviceError):
+                await call()
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "_build_info",
+        return_value=f_buildinfo.BuildInfo(),
+        autospec=True,
+    )
+    async def test_firmware_version_missing_raises(
+        self, *unused_args: Any
+    ) -> None:
+        """Testcase for FuchsiaDevice.firmware_version when version is None."""
+        with self.assertRaises(errors.FuchsiaDeviceError):
+            await self.fd_fc_obj.firmware_version()
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
