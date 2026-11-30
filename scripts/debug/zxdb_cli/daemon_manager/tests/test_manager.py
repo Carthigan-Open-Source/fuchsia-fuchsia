@@ -559,7 +559,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
         mock_send_signal.return_value = True
         _cleanup_process(mock_proc)
         mock_send_signal.assert_called_once_with(
-            mock_proc, signal.SIGTERM, mock_proc.terminate, 15.0, pgid=None
+            mock_proc, signal.SIGTERM, mock_proc.terminate, 20.0, pgid=None
         )
 
     @patch("daemon_manager.manager._send_signal_and_wait")
@@ -585,7 +585,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                     mock_proc,
                     signal.SIGTERM,
                     mock_proc.terminate,
-                    15.0,
+                    20.0,
                     pgid=None,
                 )
                 mock_send_signal.assert_any_call(
@@ -1498,7 +1498,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
 
         with self.subTest(case="caps_large_startup_timeout"):
             manager = DaemonManager(
-                socket_path=sock_path, startup_timeout=120.0
+                socket_path=sock_path, startup_timeout=320.0
             )
             with mock.patch.object(
                 manager_mod, "_HANDSHAKE_TIMEOUT_SECS", 0.02
@@ -1655,7 +1655,7 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(os.close, w)
             try:
                 manager = DaemonManager()
-                self.assertEqual(manager.startup_timeout, 150.0)
+                self.assertEqual(manager.startup_timeout, 320.0)
                 with self.assertRaises(DaemonStartupTimeoutError):
                     await asyncio.wait_for(
                         manager._wait_for_ready_signal(r, timeout=0.01),
@@ -1931,7 +1931,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
     def test_stop_sync_success(self) -> None:
         """Tests that stop_sync() connects, sends StopRequest, reads response/EOF, and unlinks."""
         cases = (
-            ("default_timeout", None, (b"",), 15.0),
+            ("default_timeout", None, (b"",), 20.0),
             ("explicit_timeout", 3.0, (b'{"success": true}', b""), 3.0),
         )
         for case_name, timeout, recv_chunks, expected_timeout in cases:
@@ -2096,7 +2096,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
         self.manager.stop_sync()
 
         self.mock_cleanup.assert_called_once_with(
-            mock_proc, sigterm_timeout=15.0, pgid=None
+            mock_proc, sigterm_timeout=20.0, pgid=None
         )
         self.assertIsNone(self.manager._proc)
 
@@ -2106,7 +2106,7 @@ class TestDaemonManagerStopSync(unittest.TestCase):
         mock_proc = _make_mock_popen()
         self.manager._proc = mock_proc
 
-        self.manager.stop_sync(timeout=20.0)
+        self.manager.stop_sync(timeout=30.0)
 
         self.mock_cleanup.assert_called_once_with(
             mock_proc,

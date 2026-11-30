@@ -11,7 +11,6 @@ import signal
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from typing import Any, Final, final
 
-import package_server
 from async_utils.command import AsyncCommand, CommandOutput
 from daemon.constants import UDS_PATH
 from daemon.handlers import (
@@ -44,6 +43,7 @@ from daemon.handlers import (
     watch_req,
 )
 from daemon.state import Process, Thread
+from daemon.target_repo import TargetRepoError, TargetRepoManager
 from ffx_cmd.lib import FfxCmd
 from pydap.client import READER_STOPPED_EVENT
 from pydap.dap_types import Breakpoint
@@ -71,7 +71,6 @@ logger = logging.getLogger(__name__)
 MAX_EVENT_HISTORY_SIZE: Final[int] = 100
 _DAP_READY_TIMEOUT_SECS = 30.0
 _TEARDOWN_GRACE_PERIOD_SECS = 1.0
-_PACKAGE_SERVER_PROBE_TIMEOUT_SECS = 5.0
 _MAX_EARLY_EXIT_OUTPUT_CHARS = 2048
 
 
@@ -340,8 +339,7 @@ class Daemon:
         self.next_target_id = 1
         self.dap_proc: AsyncCommand | None = None
         self._dap_wait_task: asyncio.Task[CommandOutput] | None = None
-        self.package_server_proc: Any = None
-        self.repo_name: str | None = None
+        self.target_repo = TargetRepoManager(self.stop_event)
         self.ready_fd = ready_fd
 
         # Statically register handlers.
@@ -496,25 +494,6 @@ class Daemon:
             dap_wait_task.cancel()
             await asyncio.gather(dap_wait_task, return_exceptions=True)
 
-    async def _cleanup_package_server(self) -> None:
-        pkg_proc = self.package_server_proc
-        repo_name = self.repo_name
-        if pkg_proc is None and repo_name is None:
-            return
-        self.package_server_proc = None
-        self.repo_name = None
-        try:
-            await package_server.cleanup_foreground_server(
-                pkg_proc,
-                repo_name,
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to clean up package server %s: %s",
-                repo_name or "<unnamed>",
-                e,
-            )
-
     async def _cleanup_session_resources_impl(self) -> None:
         await self.dap_client.close()
 
@@ -534,7 +513,7 @@ class Daemon:
 
         results = await asyncio.gather(
             self._cleanup_dap_proc(dap_wait_task),
-            self._cleanup_package_server(),
+            self.target_repo.stop(),
             return_exceptions=True,
         )
         for res in results:
@@ -550,24 +529,6 @@ class Daemon:
             )
             self._cleanup_task.add_done_callback(_consume_task_exception)
         await asyncio.shield(self._cleanup_task)
-
-    async def _ensure_package_server(self) -> Response[Any] | None:
-        if not await package_server.is_running(
-            timeout=_PACKAGE_SERVER_PROBE_TIMEOUT_SECS
-        ):
-            try:
-                repo_name = package_server.ephemeral_repository_name("zxdb")
-                self.package_server_proc = await package_server.start(repo_name)
-                self.repo_name = repo_name
-            except Exception as e:
-                return Response(
-                    success=False,
-                    message=f"Failed to start package server: {e}",
-                )
-        else:
-            self.package_server_proc = None
-            self.repo_name = None
-        return None
 
     async def _cleanup_failed_dap_start(
         self,
@@ -611,8 +572,10 @@ class Daemon:
         return args
 
     async def _start_dap_server(self) -> Response[Any] | None:
-        if (err_resp := await self._ensure_package_server()) is not None:
-            return err_resp
+        try:
+            await self.target_repo.ensure_serving()
+        except TargetRepoError as e:
+            return Response(success=False, message=str(e))
         if self.stop_event.is_set():
             return Response(success=False, message="Daemon stopping")
 

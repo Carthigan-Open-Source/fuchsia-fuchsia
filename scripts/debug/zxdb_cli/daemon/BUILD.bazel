@@ -14,6 +14,7 @@ test_suite(
     tests = [
         ":daemon_events_test",
         ":daemon_test",
+        ":target_repo_test",
         ":test_async_backtrace",
         ":test_attach",
         ":test_breakpoints",
@@ -75,6 +76,7 @@ py_library(
         "handlers/wait_for_event.py",
         "handlers/watch_req.py",
         "state.py",
+        "target_repo.py",
     ],
     imports = [".."],
     tags = ["no-pyrefly"],
@@ -136,6 +138,17 @@ host_py_test(
     testonly = True,
     srcs = ["tests/test_events.py"],
     main = "tests/test_events.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "target_repo_test",
+    testonly = True,
+    srcs = ["tests/test_target_repo.py"],
+    main = "tests/test_target_repo.py",
     deps = [
         ":daemon_lib",
         ":test_helpers",

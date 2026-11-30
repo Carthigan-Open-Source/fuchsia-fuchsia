@@ -25,17 +25,22 @@ from shared.protocol.stop import StopRequest
 _LOGGER = logging.getLogger(__name__)
 
 UDS_PATH: Final[Path] = Path("/tmp/fx-debug-daemon.sock")
-# Stay above worst-case startup (5s is_running probe + 30s package_server.start
-# [including 15s probe] + ~6s foreground cleanup + 30s _DAP_READY_TIMEOUT_SECS
-# + ~30s _connect_to_dap [20s poll + 5s initialize + 5s initialized] + ~8s
-# cleanup_session_resources = ~109s, plus 10s handshake) so daemon-side error
-# diagnostics return over UDS before DaemonManager times out.
-_DEFAULT_STARTUP_TIMEOUT_SECS = 150.0
-# Aligned above worst-case daemon teardown (1.0s active_handlers + 6.0s
-# cleanup_foreground_server = 7.0s, plus headroom for DAP/writer close)
+# Stay above worst-case startup (10s handshake +
+# TargetRepoManager.ensure_serving() [13s prior stop + 20s host list (15s +
+# 5s kill grace) + 10s target list (5s + 5s kill grace) + 6s stale stop +
+# 20s post-stop list (15s + 5s kill grace) + 3s exit poll + 10s stale
+# deregister (5s + 5s kill grace) + 105s start_background (3x30s + 3x5s kill
+# grace) + 30s wait_for_registration = 217s] + 30s _DAP_READY_TIMEOUT_SECS +
+# ~30s _connect_to_dap() + 14s failure cleanup_session_resources() [1s writer
+# close + 13s repo teardown], ~301s max even if every step nearly times out
+# sequentially) so daemon-side error diagnostics return over UDS before
+# DaemonManager times out.
+_DEFAULT_STARTUP_TIMEOUT_SECS = 320.0
+# Aligned above worst-case daemon teardown (1s active handlers + 1s detach +
+# 1s writer close + 2s deregister + 5s AsyncCommand kill grace + 6s stop = ~16s)
 # so cooperative shutdown finishes before SIGTERM/SIGKILL fallback or early
 # socket unlink.
-_STOP_GRACE_PERIOD_SECS = 15.0
+_STOP_GRACE_PERIOD_SECS = 20.0
 _SIGTERM_GRACE_PERIOD_SECS = _STOP_GRACE_PERIOD_SECS
 _SIGTERM_FALLBACK_GRACE_SECS = 3.0
 _HANDSHAKE_TIMEOUT_SECS = 10.0

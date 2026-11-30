@@ -11,6 +11,7 @@ group("tests") {
   deps = [
     ":daemon_events_test($host_toolchain)",
     ":daemon_test($host_toolchain)",
+    ":target_repo_test($host_toolchain)",
     ":test_async_backtrace($host_toolchain)",
     ":test_attach($host_toolchain)",
     ":test_breakpoints($host_toolchain)",
@@ -53,6 +54,10 @@ if (is_host) {
     {
       target_name = "daemon_events_test"
       source = "tests/test_events.py"
+    },
+    {
+      target_name = "target_repo_test"
+      source = "tests/test_target_repo.py"
     },
     {
       target_name = "test_async_backtrace"
@@ -191,6 +196,7 @@ if (is_host) {
       "handlers/wait_for_event.py",
       "handlers/watch_req.py",
       "state.py",
+      "target_repo.py",
     ]
     imports = [ ".." ]
     visibility = [

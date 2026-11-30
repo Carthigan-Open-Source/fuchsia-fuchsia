@@ -31,9 +31,12 @@ maintaining the experience for human developers.
 ### Automated Package Server
 
 Both the interactive fallback and the background daemon automatically ensure
-that the Fuchsia package server is running. This removes the need for developers
-(or agents) to manually check and start the package server before beginning a
-debugging session.
+that a Fuchsia package server is running before starting a debugging session.
+The background daemon also ensures that a package repository is registered on
+the target: when starting a new daemon session, it cleans up any stale `zxdb-*`
+server or orphaned target registration for the active build directory's
+repository and waits for target registration to complete, so startup can take
+up to 320 seconds when probing or waiting on slow targets.
 
 ### Basic Workflow Examples
 

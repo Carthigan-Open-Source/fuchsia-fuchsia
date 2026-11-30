@@ -14,7 +14,9 @@ from typing import Any, Callable
 from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
+import build_dir
 import daemon.daemon as daemon_mod
+import daemon.target_repo as target_repo_mod
 from async_utils.command import AsyncCommand, AsyncCommandError, CommandOutput
 from daemon.daemon import CommandHandlerRegistry, Daemon
 from daemon.state import Process, Thread
@@ -105,6 +107,33 @@ def _make_disconnecting_uds_streams(
     mock_reader.read.side_effect = blocking_read
     mock_writer.wait_closed.side_effect = ConnectionResetError("eof")
     return mock_reader, mock_writer, disconnect_gate
+
+
+async def _own_target_repo(
+    target_repo: target_repo_mod.TargetRepoManager,
+    mock_package_server: mock.Mock,
+    repo_name: str,
+) -> None:
+    ok_output = CommandOutput("", "", 0, 0.1, None)
+    mock_package_server.ephemeral_repository_name.return_value = repo_name
+    mock_package_server.get_running_server_names.return_value = frozenset(
+        {repo_name}
+    )
+    mock_package_server.get_registered_fuchsia_repo_names.return_value = (
+        frozenset({repo_name})
+    )
+    mock_package_server.deregister.return_value = ok_output
+    mock_package_server.stop.return_value = ok_output
+    await target_repo.ensure_serving()
+    mock_package_server.ephemeral_repository_name.reset_mock(
+        return_value=True, side_effect=True
+    )
+    mock_package_server.get_running_server_names.reset_mock(
+        return_value=True, side_effect=True
+    )
+    mock_package_server.get_registered_fuchsia_repo_names.reset_mock(
+        return_value=True, side_effect=True
+    )
 
 
 class TestDaemonCore(DaemonTestCase):
@@ -682,7 +711,7 @@ class TestDaemonCore(DaemonTestCase):
         with self.subTest(
             case="logs_and_continues_when_inflight_reap_fails"
         ), mock.patch.object(
-            daemon_mod, "package_server", autospec=True, spec_set=True
+            target_repo_mod, "package_server", autospec=True, spec_set=True
         ) as mock_package_server:
             daemon, mock_dap_client, mock_writer = _make_connected_daemon()
             reap_started = asyncio.Event()
@@ -696,11 +725,9 @@ class TestDaemonCore(DaemonTestCase):
                 "Operation not permitted"
             )
             daemon.dap_proc = mock_dap_proc
-            mock_pkg_proc = mock.create_autospec(
-                asyncio.subprocess.Process, instance=True, spec_set=True
+            await _own_target_repo(
+                daemon.target_repo, mock_package_server, "zxdb-inflight"
             )
-            daemon.package_server_proc = mock_pkg_proc
-            daemon.repo_name = "zxdb-inflight"
 
             with self.assertLogs(
                 daemon_mod.logger, level="WARNING"
@@ -724,13 +751,13 @@ class TestDaemonCore(DaemonTestCase):
             self.assertIn("Operation not permitted", "\n".join(logs.output))
             mock_dap_client.zxdb_detach.assert_not_called()
             mock_writer.close.assert_called_once_with()
-            mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
-                mock_pkg_proc, "zxdb-inflight"
-            )
+            mock_package_server.deregister.assert_awaited_once()
+            mock_package_server.stop.assert_awaited_once_with("zxdb-inflight")
             self.assertIsNone(daemon.zxdb_writer)
             self.assertIsNone(daemon.dap_proc)
-            self.assertIsNone(daemon.package_server_proc)
-            self.assertIsNone(daemon.repo_name)
+            await daemon.target_repo.stop()
+            mock_package_server.deregister.assert_awaited_once()
+            mock_package_server.stop.assert_awaited_once_with("zxdb-inflight")
             self.assertFalse(daemon.dap_ready_event.is_set())
 
         with self.subTest(
@@ -785,19 +812,11 @@ class TestDaemonCore(DaemonTestCase):
             self.assertIsNone(daemon.connect_to_existing)
             self.assertFalse(daemon.dap_ready_event.is_set())
 
-    @mock.patch.object(
-        daemon_mod, "package_server", autospec=True, spec_set=True
-    )
-    async def test_cleanup_session_resources_cleans_handles_and_stops_package_server(
-        self, mock_package_server: mock.Mock
+    async def test_cleanup_session_resources_cleans_handles_and_stops_target_repo(
+        self,
     ) -> None:
         daemon = Daemon(port=15678)
         self.addAsyncCleanup(daemon.dap_client.close)
-        mock_pkg_proc = mock.create_autospec(
-            asyncio.subprocess.Process, instance=True, spec_set=True
-        )
-        daemon.package_server_proc = mock_pkg_proc
-        daemon.repo_name = "zxdb-cleanup123"
         daemon.connect_to_existing = True
         daemon.dap_initialized_event.set()
         daemon.dap_ready_event.set()
@@ -819,8 +838,11 @@ class TestDaemonCore(DaemonTestCase):
         )
         daemon.dap_proc = mock_dap_proc
 
-        await daemon.cleanup_session_resources()
-        await daemon.cleanup_session_resources()
+        with mock.patch.object(
+            daemon.target_repo, "stop", autospec=True
+        ) as mock_target_repo_stop:
+            await daemon.cleanup_session_resources()
+            await daemon.cleanup_session_resources()
 
         self.assertFalse(daemon.dap_client.is_running)
         self.assertTrue(daemon.event_queue.empty())
@@ -835,11 +857,8 @@ class TestDaemonCore(DaemonTestCase):
         self.assertIsNone(daemon.zxdb_reader)
         mock_dap_proc.terminate.assert_called_once_with()
         self.assertIsNone(daemon.dap_proc)
-        mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
-            mock_pkg_proc, "zxdb-cleanup123"
-        )
-        self.assertIsNone(daemon.package_server_proc)
-        self.assertIsNone(daemon.repo_name)
+        self.assertEqual(mock_target_repo_stop.await_count, 2)
+        mock_target_repo_stop.assert_awaited_with()
 
     async def test_cleanup_session_resources_allows_subsequent_start_after_dap_failure(
         self,
@@ -927,43 +946,85 @@ class TestDaemonCore(DaemonTestCase):
 
     @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
     @mock.patch.object(
-        daemon_mod, "package_server", autospec=True, spec_set=True
+        target_repo_mod, "package_server", autospec=True, spec_set=True
     )
     async def test_cleanup_session_resources_serializes_overlapping_calls(
         self, mock_package_server: mock.Mock
     ) -> None:
-        stop_entered = asyncio.Event()
-        release_stop = asyncio.Event()
+        wait_closed_entered = asyncio.Event()
+        release_wait_closed = asyncio.Event()
+        self.addCleanup(release_wait_closed.set)
 
-        async def blocking_cleanup(*_args: Any, **_kwargs: Any) -> None:
-            stop_entered.set()
-            await release_stop.wait()
+        async def blocking_wait_closed() -> None:
+            wait_closed_entered.set()
+            await release_wait_closed.wait()
 
-        mock_package_server.cleanup_foreground_server.side_effect = (
-            blocking_cleanup
+        mock_writer = mock.create_autospec(
+            asyncio.StreamWriter, instance=True, spec_set=True
         )
+        mock_writer.wait_closed.side_effect = blocking_wait_closed
 
         daemon = Daemon(port=15678)
-        mock_pkg_proc = mock.create_autospec(
-            asyncio.subprocess.Process, instance=True, spec_set=True
+        daemon.zxdb_writer = mock_writer
+        await _own_target_repo(
+            daemon.target_repo, mock_package_server, "zxdb-lock123"
         )
-        daemon.package_server_proc = mock_pkg_proc
-        daemon.repo_name = "zxdb-lock123"
 
         first_call = asyncio.create_task(daemon.cleanup_session_resources())
-        await stop_entered.wait()
+        await wait_closed_entered.wait()
         second_call = asyncio.create_task(daemon.cleanup_session_resources())
         await asyncio.sleep(0)
         self.assertFalse(second_call.done())
 
-        release_stop.set()
+        release_wait_closed.set()
         await asyncio.gather(first_call, second_call)
 
-        mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
-            mock_pkg_proc, "zxdb-lock123"
+        mock_writer.close.assert_called_once_with()
+        mock_writer.wait_closed.assert_awaited_once_with()
+        self.assertIsNone(daemon.zxdb_writer)
+        mock_package_server.deregister.assert_awaited_once()
+        mock_package_server.stop.assert_awaited_once_with("zxdb-lock123")
+
+    @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
+    @mock.patch.object(
+        target_repo_mod, "package_server", autospec=True, spec_set=True
+    )
+    async def test_teardown_shields_inflight_target_repo_stop(
+        self, mock_package_server: mock.Mock
+    ) -> None:
+        deregister_entered = asyncio.Event()
+        release_deregister = asyncio.Event()
+        self.addCleanup(release_deregister.set)
+
+        async def blocking_deregister(
+            _name: str, **_kwargs: Any
+        ) -> CommandOutput | None:
+            deregister_entered.set()
+            await release_deregister.wait()
+            return CommandOutput("", "", 0, 0.1, None)
+
+        mock_package_server.deregister.side_effect = blocking_deregister
+
+        daemon = Daemon(port=15678)
+        await _own_target_repo(
+            daemon.target_repo, mock_package_server, "zxdb-shield123"
         )
-        self.assertIsNone(daemon.package_server_proc)
-        self.assertIsNone(daemon.repo_name)
+
+        startup_task = asyncio.create_task(daemon.target_repo.stop())
+        await deregister_entered.wait()
+        daemon.active_handlers.add(startup_task)
+        daemon.startup_handlers.add(startup_task)
+
+        teardown_task = asyncio.create_task(daemon._teardown_resources())
+        await asyncio.gather(startup_task, return_exceptions=True)
+        self.assertTrue(startup_task.cancelled())
+        self.assertFalse(teardown_task.done())
+
+        release_deregister.set()
+        await asyncio.wait_for(teardown_task, timeout=1.0)
+
+        mock_package_server.deregister.assert_awaited_once()
+        mock_package_server.stop.assert_awaited_once_with("zxdb-shield123")
 
     async def test_reap_dap_proc_escalates_to_sigkill_on_timeout(self) -> None:
         killed = asyncio.Event()
@@ -1644,12 +1705,13 @@ class TestDaemonCore(DaemonTestCase):
             self.assertEqual(len(daemon.active_handlers), 0)
 
     @mock.patch.object(
-        daemon_mod, "package_server", autospec=True, spec_set=True
+        target_repo_mod, "package_server", autospec=True, spec_set=True
     )
     async def test_teardown_clears_state_when_detach_close_and_stop_fail(
         self, mock_package_server: mock.Mock
     ) -> None:
         hang_event = asyncio.Event()
+        self.addCleanup(hang_event.set)
 
         async def hang(*_args: Any, **_kwargs: Any) -> Any:
             await hang_event.wait()
@@ -1660,10 +1722,23 @@ class TestDaemonCore(DaemonTestCase):
         )
         for case_name, detach_effect, wait_closed_effect in cases:
             with self.subTest(case=case_name):
-                mock_package_server.cleanup_foreground_server.reset_mock()
+                mock_package_server.deregister.reset_mock(
+                    return_value=True, side_effect=True
+                )
+                mock_package_server.stop.reset_mock(
+                    return_value=True, side_effect=True
+                )
 
                 daemon, mock_dap_client, mock_writer = _make_connected_daemon()
-                daemon.repo_name = f"zxdb-{case_name}"
+                await _own_target_repo(
+                    daemon.target_repo,
+                    mock_package_server,
+                    f"zxdb-{case_name}",
+                )
+                mock_package_server.deregister.side_effect = (
+                    build_dir.GetBuildDirectoryError("deregister")
+                )
+                mock_package_server.stop.side_effect = AsyncCommandError("stop")
                 mock_dap_client.zxdb_detach.side_effect = detach_effect
                 mock_writer.wait_closed.side_effect = wait_closed_effect
                 daemon.zxdb_reader = mock.create_autospec(
@@ -1680,12 +1755,20 @@ class TestDaemonCore(DaemonTestCase):
                 mock_dap_client.zxdb_detach.assert_awaited_once()
                 mock_writer.close.assert_called_once_with()
                 mock_writer.wait_closed.assert_awaited_once_with()
-                mock_package_server.cleanup_foreground_server.assert_awaited_once_with(
-                    None, f"zxdb-{case_name}"
+                mock_package_server.deregister.assert_awaited_once_with(
+                    f"zxdb-{case_name}",
+                    timeout=target_repo_mod._DEREGISTER_TEARDOWN_GRACE_PERIOD_SECS,
+                )
+                mock_package_server.stop.assert_awaited_once_with(
+                    f"zxdb-{case_name}"
                 )
                 self.assertIsNone(daemon.zxdb_writer)
                 self.assertIsNone(daemon.zxdb_reader)
-                self.assertIsNone(daemon.repo_name)
+                await daemon.target_repo.stop()
+                mock_package_server.deregister.assert_awaited_once()
+                mock_package_server.stop.assert_awaited_once_with(
+                    f"zxdb-{case_name}"
+                )
 
     async def test_run_completes_server_teardown_when_final_cleanup_fails(
         self,
@@ -1757,12 +1840,15 @@ class TestStartDapServer(DaemonTestCase):
                 daemon_mod, "FfxCmd", autospec=True, spec_set=True
             )
         )
-        self.mock_package_server = self.enterContext(
+        self.mock_ensure_serving = self.enterContext(
             mock.patch.object(
-                daemon_mod, "package_server", autospec=True, spec_set=True
+                target_repo_mod.TargetRepoManager,
+                "ensure_serving",
+                autospec=True,
+                spec_set=True,
+                return_value=None,
             )
         )
-        self.mock_package_server.is_running.return_value = True
         self.mock_dap_proc = _make_mock_dap_proc()
         self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
 
@@ -1776,18 +1862,9 @@ class TestStartDapServer(DaemonTestCase):
         )
         return loop_exceptions
 
-    async def test_start_dap_server_uses_ephemeral_repository_name(
-        self,
-    ) -> None:
-        self.mock_package_server.is_running.return_value = False
-        self.mock_package_server.ephemeral_repository_name.return_value = (
-            "zxdb-deadbeef12345678"
-        )
-        self.mock_package_server.start.return_value = mock.create_autospec(
-            asyncio.subprocess.Process, instance=True, spec_set=True
-        )
-        self.mock_ffx_cmd.return_value.start.side_effect = RuntimeError(
-            "stop before signal wait"
+    async def test_start_dap_server_returns_target_repo_error(self) -> None:
+        self.mock_ensure_serving.side_effect = target_repo_mod.TargetRepoError(
+            "Failed to start package server"
         )
 
         daemon = Daemon(port=15678)
@@ -1796,36 +1873,9 @@ class TestStartDapServer(DaemonTestCase):
         self.assertIsNotNone(resp)
         assert resp is not None
         self.assertFalse(resp.success)
-        self.assertEqual(daemon.repo_name, "zxdb-deadbeef12345678")
-        self.mock_package_server.is_running.assert_awaited_once_with(
-            timeout=daemon_mod._PACKAGE_SERVER_PROBE_TIMEOUT_SECS
-        )
-        self.mock_package_server.ephemeral_repository_name.assert_called_once_with(
-            "zxdb"
-        )
-        self.mock_package_server.start.assert_awaited_once_with(
-            "zxdb-deadbeef12345678"
-        )
-
-    async def test_start_dap_server_does_not_set_repo_name_on_start_failure(
-        self,
-    ) -> None:
-        self.mock_package_server.is_running.return_value = False
-        self.mock_package_server.ephemeral_repository_name.return_value = (
-            "zxdb-deadbeef12345678"
-        )
-        self.mock_package_server.start.side_effect = RuntimeError(
-            "package server failed"
-        )
-
-        daemon = Daemon(port=15678)
-        resp = await daemon._start_dap_server()
-
-        self.assertIsNotNone(resp)
-        assert resp is not None
-        self.assertFalse(resp.success)
-        self.assertIsNone(daemon.repo_name)
-        self.assertIsNone(daemon.package_server_proc)
+        self.assertEqual(resp.message, "Failed to start package server")
+        self.mock_ensure_serving.assert_awaited_once_with(daemon.target_repo)
+        self.mock_ffx_cmd.return_value.start.assert_not_called()
 
     async def test_start_dap_server_early_exit(self) -> None:
         # Simulate early exit without stderr/stdout output.
