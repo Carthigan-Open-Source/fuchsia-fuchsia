@@ -58,7 +58,7 @@ PRESET_MODES: tuple[str, ...] = (
     # riscv64: debug, balanced, release
     "minimal.riscv64-debug",
     "minimal.riscv64-balanced",
-    "minimal.riscv64-release",
+    "fuchsia.riscv64-release",
 )
 
 PRESET_SANITIZERS: tuple[str, ...] = (
