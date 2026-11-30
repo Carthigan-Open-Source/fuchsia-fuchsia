@@ -98,10 +98,9 @@ class QueryRecordingMockBazelLauncher(MockBazelLauncher):
 
         set_match = re.search(r"set\((.*)\)", query_str)
         if set_match:
+            # Only quoted words are labels, so anything after set(...) (such
+            # as "+ $bzl_targets") is ignored below.
             set_body = set_match.group(1)
-            # If rbuildfiles(...) follows set(...), trim at the closing ')' of set(...)
-            if ") + siblings(" in set_body:
-                set_body = set_body.partition(") + siblings(")[0]
             queried_sources = {
                 item.replace('\\"', '"').replace("\\\\", "\\")
                 for item in re.findall(r'"((?:\\.|[^"\\])*)"', set_body)
@@ -769,7 +768,7 @@ class FindTestsAffectedByChangedFilesTest(unittest.TestCase):
         )
         self.assertEqual(
             mock_bazel_launcher.query_expressions[0],
-            'allrdeps(siblings(rbuildfiles("src/bazel/foo.bzl")))',
+            'let bzl_targets = siblings(rbuildfiles("src/bazel/foo.bzl")) in allrdeps($bzl_targets)',
         )
 
         # Verify that when both source files (including filenames with query
@@ -799,7 +798,7 @@ class FindTestsAffectedByChangedFilesTest(unittest.TestCase):
         self.assertEqual(len(mock_bazel_launcher.queries), 1)
         self.assertEqual(
             mock_bazel_launcher.query_expressions[0],
-            'allrdeps(set("@@//:src/foo/bar(1).txt" "@@//src/bazel:test4.cc") + siblings(rbuildfiles("src/bazel/foo.bzl")))',
+            'let bzl_targets = siblings(rbuildfiles("src/bazel/foo.bzl")) in allrdeps(set("@@//:src/foo/bar(1).txt" "@@//src/bazel:test4.cc") + $bzl_targets)',
         )
 
         # Verify that fatal bazel query exit codes (such as 2 for syntax/flag

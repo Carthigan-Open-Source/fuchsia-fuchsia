@@ -480,13 +480,9 @@ def find_bazel_tests_affected_by_changed_files(
             )
         return ret.stdout.splitlines()
 
-    query_terms: list[str] = []
-    if changed_input_labels:
-        quoted_inputs = " ".join(
-            _quote_bazel_query_word(label)
-            for label in sorted(changed_input_labels)
-        )
-        query_terms.append(f"set({quoted_inputs})")
+    quoted_inputs = " ".join(
+        _quote_bazel_query_word(label) for label in sorted(changed_input_labels)
+    )
     if changed_bzl_files:
         if _DEBUG:
             debug_log(
@@ -497,9 +493,25 @@ def find_bazel_tests_affected_by_changed_files(
         bzl_args = ", ".join(
             _quote_bazel_query_word(path) for path in sorted(changed_bzl_files)
         )
-        query_terms.append(f"siblings(rbuildfiles({bzl_args}))")
-
-    query_expr = f"allrdeps({' + '.join(query_terms)})"
+        # Bind siblings(rbuildfiles(...)) with `let` rather than nesting it
+        # directly inside allrdeps(). When nested, each rbuildfiles() task
+        # starts a nested allrdeps() visit on the same fixed-size thread pool
+        # (sized by CPU count) and blocks waiting for it, so once every pool
+        # thread is blocked that way the query deadlocks with the CPU idle.
+        # `let` fully evaluates the binding before allrdeps() starts.
+        # See https://fxbug.dev/587966665 and
+        # https://github.com/bazelbuild/bazel/issues/33030.
+        allrdeps_input = (
+            f"set({quoted_inputs}) + $bzl_targets"
+            if changed_input_labels
+            else "$bzl_targets"
+        )
+        query_expr = (
+            f"let bzl_targets = siblings(rbuildfiles({bzl_args}))"
+            f" in allrdeps({allrdeps_input})"
+        )
+    else:
+        query_expr = f"allrdeps(set({quoted_inputs}))"
 
     # Pass --universe_scope via a temporary --bazelrc file rather than argv:
     # the full label list can exceed Linux's 128 KiB MAX_ARG_STRLEN, and the
