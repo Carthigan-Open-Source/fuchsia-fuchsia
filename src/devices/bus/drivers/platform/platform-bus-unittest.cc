@@ -30,6 +30,14 @@
 
 namespace {
 
+const zbi_platform_id_t kPlatformId = []() {
+  zbi_platform_id_t plat_id = {};
+  plat_id.vid = PDEV_VID_TEST;
+  plat_id.pid = PDEV_PID_PBUS_TEST;
+  strcpy(plat_id.board_name, "pbus-unit-test");
+  return plat_id;
+}();
+
 class BootItems final : public fidl::WireServer<fuchsia_boot::Items> {
  public:
   fidl::ProtocolHandler<fuchsia_boot::Items> handler(async_dispatcher_t* dispatcher) {
@@ -53,22 +61,17 @@ class BootItems final : public fidl::WireServer<fuchsia_boot::Items> {
     bytes.insert(bytes.end(), partitions_bytes, partitions_bytes + partitions.size_bytes());
   }
 
+  void SetPlatformId(std::optional<zbi_platform_id_t> platform_id) { platform_id_ = platform_id; }
+
  private:
   zx_status_t GetBootItem(const std::vector<board_test::DeviceEntry>& entries, uint32_t type,
                           uint32_t extra, zx::vmo* out, uint32_t* length);
 
+  std::optional<zbi_platform_id_t> platform_id_ = kPlatformId;
   std::optional<std::vector<uint8_t>> partition_map_bytes_;
 
   fidl::ServerBindingGroup<fuchsia_boot::Items> bindings_;
 };
-
-const zbi_platform_id_t kPlatformId = []() {
-  zbi_platform_id_t plat_id = {};
-  plat_id.vid = PDEV_VID_TEST;
-  plat_id.pid = PDEV_PID_PBUS_TEST;
-  strcpy(plat_id.board_name, "pbus-unit-test");
-  return plat_id;
-}();
 
 #define BOARD_REVISION_TEST 42
 
@@ -99,15 +102,18 @@ zx_status_t BootItems::GetBootItem(const std::vector<board_test::DeviceEntry>& e
       break;
     }
     case ZBI_TYPE_PLATFORM_ID: {
-      zx_status_t status = zx::vmo::create(sizeof(kPlatformId), 0, &vmo);
+      if (!platform_id_.has_value()) {
+        return ZX_ERR_NOT_FOUND;
+      }
+      zx_status_t status = zx::vmo::create(sizeof(*platform_id_), 0, &vmo);
       if (status != ZX_OK) {
         return status;
       }
-      status = vmo.write(&kPlatformId, 0, sizeof(kPlatformId));
+      status = vmo.write(&(*platform_id_), 0, sizeof(*platform_id_));
       if (status != ZX_OK) {
         return status;
       }
-      *length = sizeof(kPlatformId);
+      *length = sizeof(*platform_id_);
       break;
     }
     case ZBI_TYPE_DRV_BOARD_INFO: {
@@ -854,6 +860,153 @@ TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceIdsEmitCompatible) {
 
   ASSERT_OK(driver_test.StopDriver());
 }
+
+TEST_F(PlatformBusTest, BoardNodeEmitsCompatible) {
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& root) {
+    ASSERT_TRUE(root.children().contains("sys"));
+    auto& sys_node = root.children().at("sys");
+    ASSERT_TRUE(sys_node.children().contains("platform"));
+    auto& platform_node = sys_node.children().at("platform");
+    ASSERT_TRUE(platform_node.children().contains("pt"));
+    EXPECT_THAT(platform_node.children().at("pt").GetProperties(),
+                ::testing::IsSupersetOf({
+                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
+                                       static_cast<uint32_t>(PDEV_VID_TEST)),
+                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
+                                       static_cast<uint32_t>(PDEV_PID_PBUS_TEST)),
+                    fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,pbus-unit-test"),
+                }));
+  });
+}
+
+TEST(PlatformBusBoardNodeTest, BoardCompatibleStringDerivation) {
+  struct TestCase {
+    uint32_t vid;
+    uint32_t pid;
+    const char* board_name;
+    const char* expected_compat;
+  };
+  constexpr TestCase kTestCases[] = {
+      {PDEV_VID_GOOGLE, PDEV_PID_ASTRO, "astro", "google,astro"},
+      {PDEV_VID_KHADAS, PDEV_PID_VIM3, "vim3", "khadas,vim3"},
+      {PDEV_VID_QEMU, PDEV_PID_QEMU, "qemu-arm64", "qemu,arm64"},
+      {PDEV_VID_QEMU, PDEV_PID_QEMU, "qemu-riscv64", "qemu,riscv64"},
+      {PDEV_VID_96BOARDS, 0, "crosvm", "google,crosvm"},
+      {PDEV_VID_96BOARDS, 0, "hikey", "96boards,hikey"},
+      {PDEV_VID_INTEL, PDEV_PID_X86, "x64", "fuchsia,x64"},
+      {PDEV_VID_INTEL, PDEV_PID_X86, "nuc", "intel,nuc"},
+      {PDEV_VID_TEST, PDEV_PID_PBUS_TEST, "driver-integration-test",
+       "fuchsia,driver-integration-test"},
+      {PDEV_VID_GOOGLE, PDEV_PID_ASTRO, "custom,board", "custom,board"},
+  };
+
+  for (const auto& tc : kTestCases) {
+    SCOPED_TRACE(tc.expected_compat);
+    zbi_platform_id_t plat_id = {};
+    plat_id.vid = tc.vid;
+    plat_id.pid = tc.pid;
+    strncpy(plat_id.board_name, tc.board_name, sizeof(plat_id.board_name) - 1);
+
+    fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+    driver_test.RunInEnvironmentTypeContext(
+        [plat_id](TestEnvironment& env) { env.boot_items().SetPlatformId(plat_id); });
+    ASSERT_OK(driver_test.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+      platform_bus_config::Config config;
+      args.config(config.ToVmo());
+    }));
+
+    driver_test.RunInNodeContext([&](fdf_testing::TestNode& root) {
+      ASSERT_TRUE(root.children().contains("sys"));
+      auto& sys_node = root.children().at("sys");
+      ASSERT_TRUE(sys_node.children().contains("platform"));
+      auto& platform_node = sys_node.children().at("platform");
+      ASSERT_TRUE(platform_node.children().contains("pt"));
+      EXPECT_THAT(
+          platform_node.children().at("pt").GetProperties(),
+          ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, tc.expected_compat)));
+    });
+
+    ASSERT_OK(driver_test.StopDriver());
+  }
+}
+
+#if __x86_64__
+TEST(PlatformBusBoardNodeTest, MissingPlatformIdEmitsX64Compatible) {
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+  driver_test.RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.boot_items().SetPlatformId(std::nullopt); });
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+    platform_bus_config::Config config;
+    args.config(config.ToVmo());
+  }));
+
+  driver_test.RunInNodeContext([](fdf_testing::TestNode& root) {
+    ASSERT_TRUE(root.children().contains("sys"));
+    auto& sys_node = root.children().at("sys");
+    ASSERT_TRUE(sys_node.children().contains("platform"));
+    auto& platform_node = sys_node.children().at("platform");
+    ASSERT_TRUE(platform_node.children().contains("pt"));
+    EXPECT_THAT(
+        platform_node.children().at("pt").GetProperties(),
+        ::testing::IsSupersetOf({
+            fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
+                               static_cast<uint32_t>(PDEV_VID_INTEL)),
+            fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, static_cast<uint32_t>(PDEV_PID_X86)),
+            fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,x64"),
+        }));
+  });
+
+  zx::result pbus_client =
+      driver_test.Connect<fuchsia_hardware_platform_bus::Service::PlatformBus>("pt");
+  ASSERT_OK(pbus_client);
+  fdf::WireSyncClient<fuchsia_hardware_platform_bus::PlatformBus> pbus(
+      std::move(pbus_client.value()));
+  fdf::Arena arena('TEST');
+  auto info = pbus.buffer(arena)->GetBoardInfo();
+  ASSERT_TRUE(info.ok());
+  ASSERT_TRUE(info->is_ok());
+  EXPECT_TRUE(info->value()->info.board_name.empty());
+
+  ASSERT_OK(driver_test.StopDriver());
+}
+
+TEST(PlatformBusBoardNodeTest, EmptyBoardNameEmitsX64Compatible) {
+  zbi_platform_id_t plat_id = {};
+  plat_id.vid = PDEV_VID_INTEL;
+  plat_id.pid = PDEV_PID_X86;
+
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+  driver_test.RunInEnvironmentTypeContext(
+      [plat_id](TestEnvironment& env) { env.boot_items().SetPlatformId(plat_id); });
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+    platform_bus_config::Config config;
+    args.config(config.ToVmo());
+  }));
+
+  driver_test.RunInNodeContext([](fdf_testing::TestNode& root) {
+    ASSERT_TRUE(root.children().contains("sys"));
+    auto& sys_node = root.children().at("sys");
+    ASSERT_TRUE(sys_node.children().contains("platform"));
+    auto& platform_node = sys_node.children().at("platform");
+    ASSERT_TRUE(platform_node.children().contains("pt"));
+    EXPECT_THAT(platform_node.children().at("pt").GetProperties(),
+                ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,x64")));
+  });
+
+  zx::result pbus_client =
+      driver_test.Connect<fuchsia_hardware_platform_bus::Service::PlatformBus>("pt");
+  ASSERT_OK(pbus_client);
+  fdf::WireSyncClient<fuchsia_hardware_platform_bus::PlatformBus> pbus(
+      std::move(pbus_client.value()));
+  fdf::Arena arena('TEST');
+  auto info = pbus.buffer(arena)->GetBoardInfo();
+  ASSERT_TRUE(info.ok());
+  ASSERT_TRUE(info->is_ok());
+  EXPECT_TRUE(info->value()->info.board_name.empty());
+
+  ASSERT_OK(driver_test.StopDriver());
+}
+#endif
 
 }  // namespace
 

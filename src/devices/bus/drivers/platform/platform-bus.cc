@@ -45,6 +45,59 @@ namespace fss = fuchsia_system_state;
 
 constexpr uint32_t kDummyIommuIndex = 0;
 
+std::optional<std::string> BoardCompatibleString(uint32_t vid, std::string_view board_name) {
+  if (board_name.empty()) {
+#if __x86_64__
+    // On x64 without a ZBI_TYPE_PLATFORM_ID (or with an empty board_name), emit
+    // "fuchsia,x64" without mutating board_info_.board_name(), so
+    // GetBoardName() continues to block until the x86 board driver populates it
+    // from SMBIOS.
+    return "fuchsia,x64";
+#else
+    return std::nullopt;
+#endif
+  }
+
+  if (board_name.find(',') != std::string_view::npos) {
+    return std::string(board_name);
+  }
+
+  std::string_view vendor;
+  switch (vid) {
+    case PDEV_VID_GOOGLE:
+      vendor = "google";
+      break;
+    case PDEV_VID_KHADAS:
+      vendor = "khadas";
+      break;
+    case PDEV_VID_96BOARDS:
+      // crosvm reuses VID 0x02 (legacy 96Boards).
+      vendor = (board_name == "crosvm") ? "google" : "96boards";
+      break;
+    case PDEV_VID_QEMU: {
+      vendor = "qemu";
+      constexpr std::string_view kQemuPrefix = "qemu-";
+      if (board_name.starts_with(kQemuPrefix) && board_name.size() > kQemuPrefix.size()) {
+        board_name.remove_prefix(kQemuPrefix.size());
+      }
+      break;
+    }
+    case PDEV_VID_INTEL:
+      vendor = (board_name == "x64") ? "fuchsia" : "intel";
+      break;
+    default:
+      vendor = "fuchsia";
+      break;
+  }
+
+  std::string compat;
+  compat.reserve(vendor.size() + 1 + board_name.size());
+  compat.append(vendor);
+  compat.push_back(',');
+  compat.append(board_name);
+  return compat;
+}
+
 zx::result<> ValidateResources(fhpb::Node& node) {
   if (node.name() == std::nullopt) {
     fdf::error("Node has no name?");
@@ -776,10 +829,15 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
   }
   platform_node_ = std::move(platform_node.value());
 
-  std::array passthrough_props = {
+  std::vector<fuchsia_driver_framework::NodeProperty2> passthrough_props = {
       fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, board_info_.vid()),
       fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, board_info_.pid()),
   };
+  if (std::optional<std::string> board_compat =
+          BoardCompatibleString(board_info_.vid(), board_info_.board_name());
+      board_compat.has_value()) {
+    passthrough_props.push_back(fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, *board_compat));
+  }
 
   device_server_.Initialize("pt");
   device_server_.Serve(dispatcher(), outgoing().get());
