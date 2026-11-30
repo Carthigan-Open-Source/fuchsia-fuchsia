@@ -14,8 +14,8 @@
 
 #include "mmio-ops.h"
 
-// Tests may predefine mmio_hw_mb() to observe barriers. This header only #undefs the macro
-// if it defined it. The override is valid only in a single-translation-unit test binary.
+// Tests may predefine mmio_hw_mb() or mmio_hw_rmb() to observe barriers. This header only #undefs
+// a macro if it defined it. The override is valid only in a single-translation-unit test binary.
 #ifndef mmio_hw_mb
 #define FDF_DEFINED_MMIO_HW_MB 1
 #if defined(__aarch64__)
@@ -24,6 +24,17 @@
 #define mmio_hw_mb() __asm__ volatile("mfence" ::: "memory")
 #elif defined(__riscv)
 #define mmio_hw_mb() __asm__ volatile("fence iorw,iorw" ::: "memory")
+#endif
+#endif
+
+#ifndef mmio_hw_rmb
+#define FDF_DEFINED_MMIO_HW_RMB 1
+#if defined(__aarch64__)
+#define mmio_hw_rmb() __asm__ volatile("dsb ld" : : : "memory")
+#elif defined(__x86_64__)
+#define mmio_hw_rmb() __asm__ volatile("lfence" ::: "memory")
+#elif defined(__riscv)
+#define mmio_hw_rmb() __asm__ volatile("fence ir,iorw" ::: "memory")
 #endif
 #endif
 
@@ -133,9 +144,16 @@ inline constexpr MmioBufferOps kDefaultOps = [] {
   return ops;
 }();
 
+inline void ReadBarrier() { mmio_hw_rmb(); }
+
 #ifdef FDF_DEFINED_MMIO_HW_MB
 #undef mmio_hw_mb
 #undef FDF_DEFINED_MMIO_HW_MB
+#endif
+
+#ifdef FDF_DEFINED_MMIO_HW_RMB
+#undef mmio_hw_rmb
+#undef FDF_DEFINED_MMIO_HW_RMB
 #endif
 
 }  // namespace fdf::internal
@@ -144,6 +162,30 @@ namespace fdf {
 inline const MmioBufferOps* MmioBuffer::GetDefaultOps() { return &internal::kDefaultOps; }
 inline const MmioBufferOps* MmioBuffer::GetUnsynchronizedOps() {
   return &internal::kUnsynchronizedOps;
+}
+
+inline uint8_t MmioBuffer::ReadBack8(zx_off_t offs) const {
+  const uint8_t val = Read8(offs);
+  internal::ReadBarrier();
+  return val;
+}
+
+inline uint16_t MmioBuffer::ReadBack16(zx_off_t offs) const {
+  const uint16_t val = Read16(offs);
+  internal::ReadBarrier();
+  return val;
+}
+
+inline uint32_t MmioBuffer::ReadBack32(zx_off_t offs) const {
+  const uint32_t val = Read32(offs);
+  internal::ReadBarrier();
+  return val;
+}
+
+inline uint64_t MmioBuffer::ReadBack64(zx_off_t offs) const {
+  const uint64_t val = Read64(offs);
+  internal::ReadBarrier();
+  return val;
 }
 }  // namespace fdf
 

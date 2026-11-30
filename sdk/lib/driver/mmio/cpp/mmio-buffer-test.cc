@@ -2,12 +2,39 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <vector>
+
 namespace {
+enum class BarrierEvent {
+  kWriteBarrier,
+  kReadBarrier,
+  kRead8,
+  kRead16,
+  kRead32,
+  kRead64,
+};
 int g_hw_mb_count = 0;
+int g_hw_rmb_count = 0;
+std::vector<BarrierEvent>* g_event_log = nullptr;
+
+void RecordWriteBarrier() {
+  ++g_hw_mb_count;
+  if (g_event_log != nullptr) {
+    g_event_log->push_back(BarrierEvent::kWriteBarrier);
+  }
+}
+
+void RecordReadBarrier() {
+  ++g_hw_rmb_count;
+  if (g_event_log != nullptr) {
+    g_event_log->push_back(BarrierEvent::kReadBarrier);
+  }
+}
 }  // namespace
-// Replaces the hardware barrier so the UnsynchronizedOps test can count barriers; must stay above
+// Replaces the hardware barriers so tests can count and order barriers; must stay above
 // all includes.
-#define mmio_hw_mb() (++g_hw_mb_count)
+#define mmio_hw_mb() RecordWriteBarrier()
+#define mmio_hw_rmb() RecordReadBarrier()
 
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/mmio/cpp/mmio.h>
@@ -528,6 +555,90 @@ TEST(MmioBuffer, UnsynchronizedOps) {
   unsync_buffer.Write32(0x87654321, 0);
   EXPECT_EQ(0x87654321u, unsync_buffer.Read32(0));
   EXPECT_EQ(0, g_hw_mb_count);
+}
+
+TEST(MmioBuffer, ReadBackOrdersLoadBeforeReadBarrier) {
+  const size_t size = zx_system_get_page_size();
+  std::vector<BarrierEvent> events;
+  g_event_log = &events;
+
+  static constexpr fdf::MmioBufferOps kLoggingOps = {
+      .Read8 = [](const void* ctx, const fdf::MmioBuffer& mmio, zx_off_t offs) -> uint8_t {
+        static_cast<std::vector<BarrierEvent>*>(const_cast<void*>(ctx))
+            ->push_back(BarrierEvent::kRead8);
+        return static_cast<uint8_t>(offs + 0x10);
+      },
+      .Read16 = [](const void* ctx, const fdf::MmioBuffer& mmio, zx_off_t offs) -> uint16_t {
+        static_cast<std::vector<BarrierEvent>*>(const_cast<void*>(ctx))
+            ->push_back(BarrierEvent::kRead16);
+        return static_cast<uint16_t>(offs + 0x1000);
+      },
+      .Read32 = [](const void* ctx, const fdf::MmioBuffer& mmio, zx_off_t offs) -> uint32_t {
+        static_cast<std::vector<BarrierEvent>*>(const_cast<void*>(ctx))
+            ->push_back(BarrierEvent::kRead32);
+        return static_cast<uint32_t>(offs + 0x10000000u);
+      },
+      .Read64 = [](const void* ctx, const fdf::MmioBuffer& mmio, zx_off_t offs) -> uint64_t {
+        static_cast<std::vector<BarrierEvent>*>(const_cast<void*>(ctx))
+            ->push_back(BarrierEvent::kRead64);
+        return static_cast<uint64_t>(offs) + 0x1000000000000000ull;
+      },
+      .ReadBuffer = nullptr,
+      .Write8 = nullptr,
+      .Write16 = nullptr,
+      .Write32 = nullptr,
+      .Write64 = nullptr,
+      .WriteBuffer = nullptr,
+  };
+
+  auto logged =
+      fdf_testing::CreateMmioBuffer(size, ZX_CACHE_POLICY_UNCACHED_DEVICE, &kLoggingOps, &events);
+  EXPECT_EQ(0x11u, logged.ReadBack8(1));
+  EXPECT_EQ(0x1002u, logged.ReadBack16(2));
+  EXPECT_EQ(0x10000004u, logged.ReadBack<uint32_t>(4));
+  EXPECT_EQ(0x1000000000000008ull, logged.ReadBack64(8));
+
+  const std::vector<BarrierEvent> expected = {
+      BarrierEvent::kRead8,       BarrierEvent::kReadBarrier, BarrierEvent::kRead16,
+      BarrierEvent::kReadBarrier, BarrierEvent::kRead32,      BarrierEvent::kReadBarrier,
+      BarrierEvent::kRead64,      BarrierEvent::kReadBarrier,
+  };
+  EXPECT_EQ(expected, events);
+
+  events.clear();
+  fdf::MmioView logged_view = logged.View(0x20, 0x10);
+  EXPECT_EQ(0x10000004u, logged_view.ReadBack32(4));
+  const std::vector<BarrierEvent> expected_view = {
+      BarrierEvent::kRead32,
+      BarrierEvent::kReadBarrier,
+  };
+  EXPECT_EQ(expected_view, events);
+  g_event_log = nullptr;
+
+  // Verify real MmioBuffer and MmioView ReadBack with both DefaultOps and UnsynchronizedOps.
+  auto default_buffer = fdf_testing::CreateMmioBuffer(size);
+  auto unsync_buffer = fdf::SetMmioBufferOps(fdf_testing::CreateMmioBuffer(size),
+                                             fdf::MmioBuffer::GetUnsynchronizedOps());
+  default_buffer.Write32(0xCAFEBABEu, 0x24);
+  unsync_buffer.Write64(0x0123456789ABCDEFull, 0x30);
+
+  g_hw_mb_count = 0;
+  g_hw_rmb_count = 0;
+  EXPECT_EQ(0xCAFEBABEu, default_buffer.Read32(0x24));
+  EXPECT_EQ(0, g_hw_rmb_count);
+
+  fdf::MmioView view = default_buffer.View(0x20, 0x10);
+  EXPECT_EQ(0xCAFEBABEu, view.ReadBack32(0x4));
+  EXPECT_EQ(0, g_hw_mb_count);
+  EXPECT_EQ(1, g_hw_rmb_count);
+
+  g_hw_rmb_count = 0;
+  EXPECT_EQ(0x0123456789ABCDEFull, unsync_buffer.ReadBack<uint64_t>(0x30));
+  EXPECT_EQ(0, g_hw_mb_count);
+  EXPECT_EQ(1, g_hw_rmb_count);
+
+  // Out-of-bounds ReadBack asserts before issuing a barrier.
+  ASSERT_DEATH(view.ReadBack32(0x10), "");
 }
 
 }  // namespace

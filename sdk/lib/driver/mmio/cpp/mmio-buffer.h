@@ -40,7 +40,14 @@ class MmioBuffer {
   MmioBuffer(const MmioBuffer&) = delete;
   MmioBuffer& operator=(const MmioBuffer&) = delete;
 
-  // Returns the default MmioBufferOps instance.
+  // Returns the default MmioBufferOps instance, which issues a trailing memory barrier after each
+  // write (`dmb sy` on AArch64, `mfence` on x86-64, and `fence iorw,iorw` on RISC-V).
+  //
+  // On AArch64, device memory mapped as Device-nGnRE (`ZX_CACHE_POLICY_UNCACHED_DEVICE`) permits
+  // early write acknowledgement, so that trailing barrier may complete before a write reaches the
+  // target device. When a later load or store to a different device depends on prior writes to
+  // this device, call `ReadBack` on this peripheral first (see `DataSynchronizationBarrier()` in
+  // `<lib/memory_barriers/memory_barriers.h>` for an example).
   static const MmioBufferOps* GetDefaultOps();
 
   // Returns an MmioBufferOps table whose writes omit the trailing hardware memory barrier, for
@@ -204,6 +211,29 @@ class MmioBuffer {
     }
   }
 
+  // Loads a value of type `T` at `offs` and then issues a read synchronization barrier (`dsb ld`
+  // on AArch64, `lfence` on x86-64, and `fence ir,iorw` on RISC-V), returning the loaded value.
+  //
+  // Use this after writes to one device when a later load or store to a different device depends
+  // on those writes having arrived. `offs` must target the same peripheral (register block) that
+  // received the writes and a register whose read has no side effects (not a clear-on-read status
+  // register or a FIFO). See `DataSynchronizationBarrier()` in
+  // `<lib/memory_barriers/memory_barriers.h>` for an example.
+  template <typename T>
+  T ReadBack(zx_off_t offs) const {
+    if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      return ReadBack8(offs);
+    } else if constexpr (sizeof(T) == sizeof(uint16_t)) {
+      return ReadBack16(offs);
+    } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
+      return ReadBack32(offs);
+    } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+      return ReadBack64(offs);
+    } else {
+      static_assert(false);
+    }
+  }
+
   template <typename T>
   T ReadMasked(T mask, zx_off_t offs) const {
     return (Read<T>(offs) & mask);
@@ -289,6 +319,11 @@ class MmioBuffer {
   uint16_t Read16(zx_off_t offs) const { return ops_->Read16(ctx_, *this, offs); }
   uint32_t Read32(zx_off_t offs) const { return ops_->Read32(ctx_, *this, offs); }
   uint64_t Read64(zx_off_t offs) const { return ops_->Read64(ctx_, *this, offs); }
+
+  uint8_t ReadBack8(zx_off_t offs) const;
+  uint16_t ReadBack16(zx_off_t offs) const;
+  uint32_t ReadBack32(zx_off_t offs) const;
+  uint64_t ReadBack64(zx_off_t offs) const;
 
   // Read `size` bytes from the MmioBuffer into `buffer`. There are no access width guarantees
   // when using this operation and must only be used with devices where arbitrary access widths are
