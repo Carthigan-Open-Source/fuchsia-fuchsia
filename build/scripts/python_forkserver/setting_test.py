@@ -39,5 +39,21 @@ class LoadTest(unittest.TestCase):
                 )
 
 
+class SaveTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.source_dir = pathlib.Path(self._tmp.name)
+        self.config = self.source_dir / ".fx" / "config" / "python_forkserver"
+
+    def test_enable_then_disable(self) -> None:
+        forkserver_setting.save(self.source_dir, enabled=True)
+        self.assertTrue(forkserver_setting.load(self.source_dir))
+        forkserver_setting.save(self.source_dir, enabled=False)
+        self.assertFalse(forkserver_setting.load(self.source_dir))
+        # Emptied rather than deleted, so that GN notices the change.
+        self.assertEqual(self.config.read_text(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

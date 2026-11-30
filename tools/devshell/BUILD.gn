@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/python/python_host_test.gni")
+import("//build/python/python_library.gni")
 import("//tools/devshell/test_runner/host_script_test.gni")
 
 if (!is_host) {
@@ -57,6 +59,26 @@ if (!is_host) {
       "//scripts/debug:install",
     ]
   }
+
+  # Stage setting.py at build/scripts/python_forkserver/ for .pyz zipapps;
+  # //build and //build/scripts lack __init__.py so mypy must see setting.py
+  # via FUCHSIA_DIR on PYTHONPATH rather than in mypy's staging dir (see
+  # //tools/devshell/fx_cli:build_scripts_lock_utils_pyz_lib).
+  # //build/scripts/python_forkserver:setting still type-checks setting.py.
+  python_library("build_scripts_python_forkserver_setting_pyz_lib") {
+    testonly = true
+    visibility = [ ":*" ]
+    library_name = "build/scripts/python_forkserver"
+    source_root = "//build/scripts/python_forkserver"
+    sources = [ "setting.py" ]
+    enable_mypy = false
+  }
+
+  python_host_test("build_forkserver_test") {
+    main_source = "build_forkserver_test.py"
+    sources = [ "build_forkserver.py" ]
+    libraries = [ ":build_scripts_python_forkserver_setting_pyz_lib" ]
+  }
 }
 
 # Tests need to be in the default toolchain, because build_api_module only
@@ -64,6 +86,7 @@ if (!is_host) {
 group("tests") {
   testonly = true
   deps = [
+    ":build_forkserver_test($host_toolchain)",
     ":fx_script_tests($host_toolchain)",
     "//tools/devshell/fx_cli:tests($host_toolchain)",
     "//tools/devshell/lib:tests($host_toolchain)",
@@ -91,6 +114,7 @@ test_scripts = [
   "tests/fx-internal/vars_test",
   "tests/fx-internal/verify_default_keys_test",
   "tests/subcommands/fx_add_test_test",
+  "tests/subcommands/fx_build_forkserver_test",
   "tests/subcommands/fx_build_test",
   "tests/subcommands/fx_clean_test",
   "tests/subcommands/fx_config_load_test",
@@ -242,6 +266,7 @@ host_script_test_data("fx_bash_tests") {
       files = [
         # Essential tools and libraries for fx build and its tests
         "//tools/devshell/build",
+        "//tools/devshell/build-forkserver",
         "//tools/devshell/build-metrics",
         "//tools/devshell/contrib/add-host-test",
         "//tools/devshell/contrib/add-test",

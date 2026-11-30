@@ -17,8 +17,9 @@ Design doc: [go/fuchsia-python-forkserver](http://go/fuchsia-python-forkserver).
   the server when one is advertised, or execs `python3 -S SCRIPT ARGS`
   otherwise.
 * `forkserver_wrap.py`: runs a command with a server for it.
-* `setting.py`: tells `fx build` whether the `//.fx/config/python_forkserver`
-  opt-in is on, with the same rule as `python_forkserver.gni`.
+* `setting.py`: reads the `//.fx/config/python_forkserver` opt-in,
+  with the same rule as `python_forkserver.gni`. `fx build` uses it to decide
+  whether to start a server.
 * `python_forkserver.gni`: reads the `//.fx/config/python_forkserver` opt-in
   for GN.
 * `example/`: a toy build action, and how to run it on a server by hand.
@@ -30,12 +31,14 @@ Linux only.
 Turn it on for a checkout, then build as usual:
 
 ```sh
-echo FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1 > .fx/config/python_forkserver
+fx build-forkserver enable
 fx build
 ```
 
-GN (`python_forkserver.gni`) and `fx build` (`setting.py`) both read that file,
-with the same rule: on if a line is exactly
+`fx build-forkserver enable` writes `FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1` to
+`//.fx/config/python_forkserver` and regenerates the current build directory
+(`fx gen`). GN (`python_forkserver.gni`) and `fx build` (`setting.py`) both read
+that file, with the same rule: on if a line is exactly
 `FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1`, off otherwise or without the file.
 When it's on, `top_build_wrap.py` runs the build under `forkserver_wrap.py`,
 which starts one server per build, sets `FX_PYTHON_FORKSERVER_SOCKET` for the
@@ -43,14 +46,15 @@ build, and stops the server afterwards. The server's log and stats land under
 the build's log directory as `python_forkserver.log` and
 `python_forkserver.stats.json`.
 
-To turn it off, write `FX_BUILD_INTERNAL_PYTHON_FORKSERVER=0` to the same file.
-Only builds with it on have `client.py` in their commands, so toggling it
-reruns the actions that use it.
-Write the file rather than deleting it: Ninja regenerates at the start of the
-next build when the file changes, but not when it appears or disappears. So
-creating it makes that one build start a server that no action uses
-(harmless), and deleting it leaves `client.py` in the commands without a
-server, which then run the slow way.
+To turn it off, run `fx build-forkserver disable`, which empties the file.
+`fx build-forkserver status` shows the setting. Only builds with it on have `client.py` in their commands, so toggling
+it reruns the actions that use it.
+
+The command empties the file rather than deleting it, and regenerates, because
+Ninja regenerates at the start of the next build when the file changes, but not
+when it appears or disappears. Other build directories of the checkout pick up
+a change to an existing file at their next build; after the file is first
+created, run `fx --dir DIR gen` in them.
 
 `fx ninja` doesn't start a server. To run Ninja by hand with one, wrap it with
 `top_build_wrap.py`, as `fx build` does:

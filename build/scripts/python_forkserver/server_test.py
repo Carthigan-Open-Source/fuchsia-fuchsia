@@ -530,7 +530,7 @@ class ForkserverTest(unittest.TestCase):
         )
         self.assertEqual(c_nosock.returncode, 1)
         self.assertIn("isn't running", c_nosock.stderr)
-        self.assertIn("python_forkserver", c_nosock.stderr)
+        self.assertIn("fx build-forkserver disable", c_nosock.stderr)
         self.assertFalse(missing_target.exists())
 
         # 4. Unset FX_PYTHON_FORKSERVER_SOCKET -> execs plain Python.
@@ -643,7 +643,7 @@ class ForkserverTest(unittest.TestCase):
             # of silently running it in-process, and says how to opt out.
             self.assertEqual(res.returncode, 1)
             self.assertIn("didn't answer within 0.2 s", res.stderr)
-            self.assertIn("python_forkserver", res.stderr)
+            self.assertIn("fx build-forkserver disable", res.stderr)
             self.assertFalse(target.exists())
         finally:
             os.kill(forker, signal.SIGCONT)

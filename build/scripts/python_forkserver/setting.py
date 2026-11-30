@@ -4,10 +4,11 @@
 
 """Whether a checkout runs its Python build actions on the forkserver.
 
-Reads //.fx/config/python_forkserver with the same rule as
+Reads and writes //.fx/config/python_forkserver with the same rule as
 python_forkserver.gni, which decides whether build commands go through
-client.py. Ninja regenerates at the start of a build when the file changes,
-so `fx build` starts a server exactly when the regenerated commands use one.
+client.py. Ninja regenerates at the start of a build when the file changes, so
+`fx build` starts a server exactly when the regenerated commands use one.
+`fx build-forkserver` writes it via //tools/devshell/build_forkserver.py.
 """
 
 import pathlib
@@ -31,7 +32,15 @@ def load(source_dir: pathlib.Path) -> bool:
     return any(line.strip() == _ON for line in text.splitlines())
 
 
-# LINT.ThenChange(
-#   //build/scripts/python_forkserver/client.py:turn_off,
-#   //build/scripts/python_forkserver/python_forkserver.gni:rule,
-# )
+def save(source_dir: pathlib.Path, enabled: bool) -> None:
+    """Writes the config file so that load() returns `enabled`.
+
+    Turning it off empties the file rather than deleting it: GN regenerates
+    when the file changes, but not when it appears or disappears.
+    """
+    config = source_dir / _CONFIG
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f"{_ON}\n" if enabled else "")
+
+
+# LINT.ThenChange(//build/scripts/python_forkserver/python_forkserver.gni:rule)

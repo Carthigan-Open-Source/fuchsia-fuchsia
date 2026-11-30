@@ -5,17 +5,16 @@
 # Whether Python build actions run on the per-build Python forkserver
 # (//build/scripts/python_forkserver/README.md).
 #
-# Not a GN arg: //.fx/config/python_forkserver turns it on for every build
-# directory of a checkout when it has the line
-# FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1. A missing file, or anything else, is
-# off. `fx build` reads the same file with the same rule (setting.py) to decide
+# Not a GN arg: `fx build-forkserver enable` turns it on for every build
+# directory of a checkout by writing FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1 to
+# //.fx/config/python_forkserver. A missing file, or anything else, is off.
+# `fx build` reads the same file with the same rule (setting.py) to decide
 # whether to start a server.
 #
 # Editing the file regenerates the build (GN tracks read_file()) at the start
 # of the next build, so the commands and the server agree. Creating or deleting
-# it doesn't (path_exists() isn't tracked): creating it makes one build start a
-# server that no action uses, and deleting it leaves client.py in the commands
-# without a server. So to toggle, always write the file, with =1 or =0.
+# it doesn't (path_exists() isn't tracked), so `fx build-forkserver` empties the
+# file rather than deleting it, and regenerates the current build directory.
 # LINT.IfChange(rule)
 _python_forkserver_enabled = false
 _config = "//.fx/config/python_forkserver"
@@ -25,10 +24,7 @@ if (path_exists(_config)) {
                      [ "FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1" ]) != []
 }
 
-# LINT.ThenChange(
-#   //build/scripts/python_forkserver/client.py:turn_off,
-#   //build/scripts/python_forkserver/setting.py:rule,
-# )
+# LINT.ThenChange(//build/scripts/python_forkserver/setting.py:rule)
 
 # Put python_forkserver_client_args right after the interpreter flags of a
 # `python_exe_src -S` command to run its script on the build's Python

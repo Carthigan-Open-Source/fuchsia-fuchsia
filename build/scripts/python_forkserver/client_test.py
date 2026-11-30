@@ -199,7 +199,7 @@ class LauncherTest(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 1)
         self.assertIn("isn't running", res.stderr)
-        self.assertIn(".fx/config/python_forkserver", res.stderr)
+        self.assertIn("fx build-forkserver disable", res.stderr)
         self.assertFalse(self.marker.exists())
 
     def test_exits_with_the_worker_status(self) -> None:

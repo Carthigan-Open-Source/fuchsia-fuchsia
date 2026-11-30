@@ -122,16 +122,6 @@ class Request:
 SLOW_PATH_MARKER = ".python_forkserver_slow_path"
 _HANDSHAKE_TIMEOUT_S = 2.0
 _FORWARDED_SIGNALS = (_signal.SIGINT, _signal.SIGTERM, _signal.SIGHUP)
-# How to turn the forkserver off. setting.py owns this setting, but importing
-# it (and pathlib) here would slow down every action.
-# LINT.IfChange(turn_off)
-_TURN_OFF = (
-    "echo FX_BUILD_INTERNAL_PYTHON_FORKSERVER=0 > .fx/config/python_forkserver"
-)
-# LINT.ThenChange(
-#   //build/scripts/python_forkserver/python_forkserver.gni:rule,
-#   //build/scripts/python_forkserver/setting.py:rule,
-# )
 
 
 def _worker_alive(pid: int) -> bool:
@@ -227,7 +217,7 @@ class _Messenger:
             _die_by_signal(self.pending_signal)
         print(
             f"client.py: the Python forkserver {problem}. To build without it, "
-            f"run `{_TURN_OFF}` in your Fuchsia checkout.",
+            "run `fx build-forkserver disable`.",
             file=sys.stderr,
             flush=True,
         )
