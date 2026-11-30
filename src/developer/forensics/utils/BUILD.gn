@@ -38,10 +38,7 @@ source_set("archive") {
   ]
   visibility = [
     ":*",
-    "//src/developer/forensics/feedback_data/*",
-    "//src/developer/forensics/snapshot/tests:*",
-    "//src/developer/forensics/testing/fakes:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
@@ -66,8 +63,7 @@ static_library("fidl_event_handler") {
   public = [ "fidl_event_handler.h" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/exceptions/handler:*",
-    "//src/developer/forensics/testing/stubs:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     "//sdk/lib/fidl/cpp/wire",
@@ -80,10 +76,7 @@ source_set("inspect_node_manager") {
   public = [ "inspect_node_manager.h" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/crash_reports/info:*",
-    "//src/developer/forensics/feedback:*",
-    "//src/developer/forensics/feedback_data:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     "//sdk/lib/syslog/cpp",
@@ -96,8 +89,7 @@ static_library("instrumented_binding_set") {
   public = [ "instrumented_binding_set.h" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/feedback:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     ":inspect_node_manager",
@@ -116,9 +108,7 @@ source_set("logs") {
   ]
   visibility = [
     ":*",
-    "//src/developer/forensics/feedback/tests:*",
-    "//src/developer/forensics/feedback_data/*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
@@ -135,8 +125,7 @@ source_set("numbered_entries") {
   ]
   visibility = [
     ":*",
-    "//src/developer/forensics/feedback_data/system_log_recorder:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
 }
 
@@ -144,9 +133,7 @@ static_library("promise_timeout") {
   public = [ "promise_timeout.h" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/exceptions/handler:*",
-    "//src/developer/forensics/exceptions/tests:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     ":errors",
@@ -164,8 +151,7 @@ source_set("purge_memory") {
   ]
   visibility = [
     ":*",
-    "//src/developer/forensics/feedback_data/system_log_recorder:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [ "//sdk/lib/async:async-cpp" ]
 }
@@ -174,10 +160,7 @@ static_library("regexp") {
   public = [ "regexp.h" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/crash_reports:*",
-    "//src/developer/forensics/feedback/annotations:*",
-    "//src/developer/forensics/feedback_data/system_log_recorder/tests:*",
-    "//src/developer/forensics/utils/redact:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [ "//third_party/re2" ]
 }
@@ -186,7 +169,7 @@ static_library("sized_data") {
   public = [ "sized_data.h" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/crash_reports/*",
+    "//src/developer/forensics/*",
   ]
 }
 
@@ -205,11 +188,7 @@ source_set("time") {
   deps = [ "//src/lib/fxl" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/crash_reports/info:*",
-    "//src/developer/forensics/feedback/annotations:*",
-    "//src/developer/forensics/feedback/reboot_log:*",
-    "//src/developer/forensics/feedback/tests:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     "//sdk/lib/syslog/cpp",
@@ -227,9 +206,7 @@ source_set("utc_time_provider") {
   ]
   visibility = [
     ":*",
-    "//src/developer/forensics/crash_reports:*",
-    "//src/developer/forensics/feedback_data:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     ":utc_clock_ready_watcher",
@@ -247,9 +224,7 @@ source_set("utc_clock_ready_watcher") {
   ]
   visibility = [
     ":*",
-    "//src/developer/forensics/crash_reports:*",
-    "//src/developer/forensics/testing/stubs:*",
-    "//src/developer/forensics/utils/tests:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [
     "//sdk/lib/async",

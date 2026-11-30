@@ -31,9 +31,7 @@ fidl("fuchsia.feedback.internal") {
   sources = [ "system_log_recorder.fidl" ]
   visibility = [
     ":*",
-    "//src/developer/forensics/feedback/attachments:*",
-    "//src/developer/forensics/feedback_data/system_log_recorder:*",
-    "//src/developer/forensics/testing/stubs:*",
+    "//src/developer/forensics/*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]
 }

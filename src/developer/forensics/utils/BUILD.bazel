@@ -19,12 +19,7 @@ fx_cc_library(
         "//src/lib/fxl",
         "//third_party/zlib:minizip",
     ],
-    visibility = [
-        "//src/developer/forensics/feedback_data:__subpackages__",
-        "//src/developer/forensics/snapshot/tests:__pkg__",
-        "//src/developer/forensics/testing/fakes:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
         "//src/lib/fsl",
@@ -47,10 +42,7 @@ fx_cc_library(
 fx_cc_library(
     name = "fidl_event_handler",
     hdrs = ["fidl_event_handler.h"],
-    visibility = [
-        "//src/developer/forensics/exceptions/handler:__pkg__",
-        "//src/developer/forensics/testing/stubs:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/lib/fidl/cpp/wire",
         "//sdk/lib/syslog/cpp",
@@ -61,12 +53,7 @@ fx_cc_library(
     name = "inspect_node_manager",
     srcs = ["inspect_node_manager.cc"],
     hdrs = ["inspect_node_manager.h"],
-    visibility = [
-        "//src/developer/forensics/crash_reports/info:__pkg__",
-        "//src/developer/forensics/feedback:__pkg__",
-        "//src/developer/forensics/feedback_data:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",
@@ -78,10 +65,7 @@ fx_cc_library(
 fx_cc_library(
     name = "instrumented_binding_set",
     hdrs = ["instrumented_binding_set.h"],
-    visibility = [
-        "//src/developer/forensics/feedback:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         ":inspect_node_manager",
         "//sdk/lib/fidl/cpp",
@@ -98,11 +82,7 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",
     ],
-    visibility = [
-        "//src/developer/forensics/feedback/tests:__pkg__",
-        "//src/developer/forensics/feedback_data:__subpackages__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
         "//zircon/system/ulib/zx",
@@ -118,21 +98,14 @@ fx_cc_library(
         "//src/lib/files",
         "//src/lib/fxl",
     ],
-    visibility = [
-        "//src/developer/forensics/feedback_data/system_log_recorder:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     alwayslink = True,
 )
 
 fx_cc_library(
     name = "promise_timeout",
     hdrs = ["promise_timeout.h"],
-    visibility = [
-        "//src/developer/forensics/exceptions/handler:__pkg__",
-        "//src/developer/forensics/exceptions/tests:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         ":errors",
         "//sdk/lib/async:async-cpp",
@@ -148,10 +121,7 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/memory/lib/scudo",
     ],
-    visibility = [
-        "//src/developer/forensics/feedback_data/system_log_recorder:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = ["//sdk/lib/async:async-cpp"],
     alwayslink = True,
 )
@@ -159,19 +129,14 @@ fx_cc_library(
 fx_cc_library(
     name = "regexp",
     hdrs = ["regexp.h"],
-    visibility = [
-        "//src/developer/forensics/crash_reports:__pkg__",
-        "//src/developer/forensics/feedback/annotations:__pkg__",
-        "//src/developer/forensics/feedback_data/system_log_recorder/tests:__pkg__",
-        "//src/developer/forensics/utils/redact:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = ["//third_party/re2"],
 )
 
 fx_cc_library(
     name = "sized_data",
     hdrs = ["sized_data.h"],
-    visibility = ["//src/developer/forensics/crash_reports:__subpackages__"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
 )
 
 fx_cc_library(
@@ -186,13 +151,7 @@ fx_cc_library(
     srcs = ["time.cc"],
     hdrs = ["time.h"],
     implementation_deps = ["//src/lib/fxl"],
-    visibility = [
-        "//src/developer/forensics/crash_reports/info:__pkg__",
-        "//src/developer/forensics/feedback/annotations:__pkg__",
-        "//src/developer/forensics/feedback/reboot_log:__pkg__",
-        "//src/developer/forensics/feedback/tests:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/lib/syslog/cpp",
         "//src/lib/timekeeper",
@@ -209,11 +168,7 @@ fx_cc_library(
         ":time",
         "//src/lib/files",
     ],
-    visibility = [
-        "//src/developer/forensics/crash_reports:__pkg__",
-        "//src/developer/forensics/feedback_data:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         ":utc_clock_ready_watcher",
         "//src/lib/timekeeper:system",
@@ -230,11 +185,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.time:fuchsia.time_cpp",
         "//sdk/lib/syslog/cpp",
     ],
-    visibility = [
-        "//src/developer/forensics/crash_reports:__pkg__",
-        "//src/developer/forensics/testing/stubs:__pkg__",
-        "//src/developer/forensics/utils/tests:__pkg__",
-    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/lib/async",
         "//sdk/lib/async:async-cpp",
