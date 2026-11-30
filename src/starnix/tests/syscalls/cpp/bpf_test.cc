@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -750,14 +751,21 @@ TEST_F(BpfMapTest, PinMap) {
   Pin(map_fd(), pin_path);
   EXPECT_EQ(access(pin_path, F_OK), 0) << strerror(errno);
 
-  struct statx statx1;
+  // Backdate atime so a single BPF_OBJ_GET advances it without racing coarse
+  // kernel timer ticks.
+  const struct timespec past_times[2] = {
+      {.tv_sec = 1, .tv_nsec = 0},
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, pin_path, past_times, 0), SyscallSucceeds());
+
+  struct statx statx1 = {};
   ASSERT_EQ(statx(AT_FDCWD, pin_path, 0, STATX_ATIME, &statx1), 0) << strerror(errno);
+  ASSERT_EQ(statx1.stx_atime.tv_sec, 1);
+  ASSERT_EQ(statx1.stx_atime.tv_nsec, 0u);
 
   // Close the map fd.
   map_fd_.reset();
-
-  // Sleep a bit to allow the atime to change.
-  usleep(10000);
 
   union bpf_attr attr = {.pathname = (uintptr_t)pin_path};
   fbl::unique_fd pinned_map_fd(bpf(BPF_OBJ_GET, &attr));
@@ -765,11 +773,10 @@ TEST_F(BpfMapTest, PinMap) {
   CheckMapInfo(pinned_map_fd.get());
 
   // The atime should have changed.
-  struct statx statx2;
+  struct statx statx2 = {};
   ASSERT_EQ(statx(AT_FDCWD, pin_path, 0, STATX_ATIME, &statx2), 0) << strerror(errno);
-  EXPECT_TRUE(statx1.stx_atime.tv_sec < statx2.stx_atime.tv_sec ||
-              (statx1.stx_atime.tv_sec == statx2.stx_atime.tv_sec &&
-               statx1.stx_atime.tv_nsec < statx2.stx_atime.tv_nsec));
+  EXPECT_GT(std::tie(statx2.stx_atime.tv_sec, statx2.stx_atime.tv_nsec),
+            std::tie(statx1.stx_atime.tv_sec, statx1.stx_atime.tv_nsec));
   EXPECT_EQ(unlink(pin_path), 0) << strerror(errno);
 }
 
