@@ -66,10 +66,10 @@ use {
             let mut handle_infos = select_handle_infos(&handle_defs, &{{ .Handles }});
         {{- end }}
 
-        let buffer = Buffer {
-            chunks: Vec::from(chunks!{{ .Bytes }}),
-            handles: vec!{{ .HandleValues }},
-        };
+        let buffer = Buffer::from_raw_parts(
+            Vec::from(chunks!{{ .Bytes }}),
+            vec!{{ .HandleValues }},
+        );
         let {{ .ValueVar }}: {{ .ValueType }} = buffer.into_decoded::<{{ .WireValueType }}>().unwrap().into_natural();
         {{ .EqualityCheck }}
         {{- if .UnusedHandles }}
@@ -110,10 +110,10 @@ use {
             let mut handle_infos = select_handle_infos(&handle_defs, &{{ .Handles }});
         {{- end }}
 
-        let buffer = Buffer {
-            chunks: Vec::from(chunks!{{ .Bytes }}),
-            handles: vec!{{ .HandleValues }}
-        };
+        let buffer = Buffer::from_raw_parts(
+            Vec::from(chunks!{{ .Bytes }}),
+            vec!{{ .HandleValues }},
+        );
 
         match buffer.into_decoded::<{{ .WireValueType }}>() {
             Err(err) => assert_matches!(err, {{ .ErrorPattern }}),

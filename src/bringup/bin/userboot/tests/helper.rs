@@ -7,7 +7,7 @@ use fidl_next::wire::Uint64;
 use fidl_next::{AsDecoderExt as _, CHUNK_SIZE, Message, Method, Request};
 use fidl_next_fuchsia_boot::svc_stash::Store;
 use fidl_next_fuchsia_boot::userboot::{
-    PostBootfsFiles, PostBootfsVmo, PostBootHandles, PostStashSvc,
+    PostBootHandles, PostBootfsFiles, PostBootfsVmo, PostStashSvc,
 };
 use fidl_next_fuchsia_debugdata::publisher::Publish;
 use fuchsia_runtime::{HandleInfo, HandleType, take_startup_handle};
@@ -85,7 +85,7 @@ fn read_fidl_message(channel: &Channel) -> Message<Channel> {
             Uint64(u64::from_le_bytes(chunk.try_into().expect("chunk has CHUNK_SIZE bytes")))
         })
         .collect();
-    let buffer = Buffer { chunks, handles };
+    let buffer = Buffer::from_raw_parts(chunks, handles);
     Message::<Channel>::decode(buffer).expect("failed to decode FIDL header")
 }
 

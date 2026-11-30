@@ -5,7 +5,7 @@
 //! A transport implementation which uses Zircon channels.
 
 use core::marker::PhantomData;
-use core::mem::replace;
+use core::mem::{replace, take};
 use core::pin::Pin;
 use core::slice;
 use core::task::{Context, Poll};
@@ -15,9 +15,10 @@ use fidl_next_codec::encoder::InternalHandleEncoder;
 use fidl_next_codec::fuchsia::{HandleDecoder, HandleEncoder};
 use fidl_next_codec::{AsDecoder, CHUNK_SIZE, Chunk, DecodeError, Decoder, EncodeError, Encoder};
 use fuchsia_async::{RWHandle, ReadableHandle as _};
+use fuchsia_loom::sync::{Arc, Mutex};
 use zx::sys::{
-    ZX_ERR_BUFFER_TOO_SMALL, ZX_ERR_PEER_CLOSED, ZX_ERR_SHOULD_WAIT, ZX_OK, zx_channel_read,
-    zx_channel_write, zx_handle_t,
+    ZX_CHANNEL_MAX_MSG_HANDLES, ZX_ERR_BUFFER_TOO_SMALL, ZX_ERR_PEER_CLOSED, ZX_ERR_SHOULD_WAIT,
+    ZX_OK, zx_channel_read, zx_channel_write, zx_handle_t,
 };
 use zx::{Channel, NullableHandle, Status};
 
@@ -26,12 +27,81 @@ use crate::{NonBlockingTransport, Transport};
 /// The shared part of a channel.
 pub struct Shared {
     channel: RWHandle<Channel>,
-    // TODO: recycle send/recv buffers to reduce allocations
+    pool: Arc<BufferPool>,
 }
 
 impl Shared {
     fn new(channel: Channel) -> Self {
-        Self { channel: RWHandle::new(channel) }
+        Self { channel: RWHandle::new(channel), pool: Arc::new(BufferPool::new()) }
+    }
+}
+
+/// Most buffers a channel keeps for reuse. A request/response exchange needs
+/// two or three in rotation (one being sent or read into, one held by the
+/// decoded message); the rest absorb short bursts of concurrent requests.
+const MAX_POOLED_BUFFERS: usize = 4;
+
+/// Largest chunk capacity (16 KiB) of a buffer that a channel keeps for reuse.
+/// A buffer that grew past this to carry a larger message is freed instead of
+/// pooled, so an idle channel holds at most `MAX_POOLED_BUFFERS` buffers of
+/// this size.
+const MAX_POOLED_CHUNKS: usize = 16 * 1024 / CHUNK_SIZE;
+
+/// Largest handle capacity of a buffer that a channel keeps for reuse. This is
+/// twice the per-message limit, because growing a buffer to fit a message can
+/// double its capacity.
+const MAX_POOLED_HANDLES: usize = 2 * ZX_CHANNEL_MAX_MSG_HANDLES as usize;
+
+/// Storage that one channel recycles for its sends and receives, so that
+/// steady-state traffic doesn't allocate.
+///
+/// Pooled storage keeps its capacity, so a message larger than the default
+/// capacity grows a buffer once instead of hitting `ZX_ERR_BUFFER_TOO_SMALL`
+/// on every receive.
+///
+/// The pool holds bare vectors rather than `Buffer`s, so it never holds a
+/// reference to itself. A buffer that outlives its channel keeps the pool
+/// alive until the buffer is dropped.
+struct BufferPool {
+    free: Mutex<Vec<(Vec<Chunk>, Vec<NullableHandle>)>>,
+}
+
+impl BufferPool {
+    fn new() -> Self {
+        Self { free: Mutex::new(Vec::new()) }
+    }
+
+    /// Returns an empty buffer which goes back to `pool` when dropped.
+    fn take(pool: &Arc<Self>) -> Buffer {
+        let recycled = pool.free.lock().ok().and_then(|mut free| free.pop());
+        let mut buffer = match recycled {
+            Some((chunks, handles)) => Buffer::from_raw_parts(chunks, handles),
+            None => Buffer::new(),
+        };
+        buffer.pool = Some(Arc::clone(pool));
+        buffer
+    }
+
+    /// Clears and recycles `chunks` and `handles` for reuse.
+    ///
+    /// The storage is freed instead if the pool is full or its capacity is
+    /// outside the pooled range. Storage smaller than the default capacity
+    /// (such as vectors a caller took out of a buffer) isn't pooled, so every
+    /// pooled buffer still reads small messages in one call.
+    fn recycle(&self, mut chunks: Vec<Chunk>, mut handles: Vec<NullableHandle>) {
+        chunks.clear();
+        // Closes any handles that weren't moved out by decoding.
+        handles.clear();
+        let poolable = (DEFAULT_CHUNK_CAPACITY..=MAX_POOLED_CHUNKS).contains(&chunks.capacity())
+            && (DEFAULT_HANDLE_CAPACITY..=MAX_POOLED_HANDLES).contains(&handles.capacity());
+        if !poolable {
+            return;
+        }
+        if let Ok(mut free) = self.free.lock()
+            && free.len() < MAX_POOLED_BUFFERS
+        {
+            free.push((chunks, handles));
+        }
     }
 }
 
@@ -46,6 +116,8 @@ pub struct Buffer {
     pub chunks: Vec<Chunk>,
     /// The handles of the buffer.
     pub handles: Vec<NullableHandle>,
+    /// Where to return the buffer's storage when it's dropped.
+    pool: Option<Arc<BufferPool>>,
 }
 
 impl Default for Buffer {
@@ -60,6 +132,45 @@ impl Buffer {
         Self {
             chunks: Vec::with_capacity(DEFAULT_CHUNK_CAPACITY),
             handles: Vec::with_capacity(DEFAULT_HANDLE_CAPACITY),
+            pool: None,
+        }
+    }
+
+    /// Creates a buffer that holds the given chunks and handles, such as a
+    /// message read from a channel without this transport.
+    ///
+    /// The buffer doesn't belong to any channel's pool, so its storage is freed
+    /// when it's dropped.
+    pub fn from_raw_parts(chunks: Vec<Chunk>, handles: Vec<NullableHandle>) -> Self {
+        Self { chunks, handles, pool: None }
+    }
+
+    /// Reserves room for `additional` chunks without letting amortized doubling
+    /// cross `MAX_POOLED_CHUNKS` while the target size still fits in the pool.
+    #[inline]
+    fn reserve_chunks(&mut self, additional: usize) {
+        let needed = self.chunks.len().checked_add(additional).expect("capacity overflow");
+        if needed <= self.chunks.capacity() {
+            return;
+        }
+        // `reserve` could double the capacity past the pool's limit, and the
+        // buffer would be freed instead of reused. Cap amortized growth at
+        // `MAX_POOLED_CHUNKS` so multi-write encodes neither overshoot the pool
+        // limit nor reallocate per field.
+        if needed <= MAX_POOLED_CHUNKS
+            && self.chunks.capacity().saturating_mul(2) > MAX_POOLED_CHUNKS
+        {
+            self.chunks.reserve_exact(MAX_POOLED_CHUNKS - self.chunks.len());
+        } else {
+            self.chunks.reserve(additional);
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.recycle(take(&mut self.chunks), take(&mut self.handles));
         }
     }
 }
@@ -79,12 +190,14 @@ impl Encoder for Buffer {
 
     #[inline]
     fn write_zeroes(&mut self, len: usize) {
-        Encoder::write_zeroes(&mut self.chunks, len)
+        self.reserve_chunks(len.div_ceil(CHUNK_SIZE));
+        Encoder::write_zeroes(&mut self.chunks, len);
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        Encoder::write(&mut self.chunks, bytes)
+        self.reserve_chunks(bytes.len().div_ceil(CHUNK_SIZE));
+        Encoder::write(&mut self.chunks, bytes);
     }
 
     #[inline]
@@ -220,8 +333,8 @@ impl Transport for Channel {
     type SendBuffer = Buffer;
     type SendFutureState = SendFutureState;
 
-    fn acquire(_: &Self::Shared) -> Self::SendBuffer {
-        Buffer::new()
+    fn acquire(shared: &Self::Shared) -> Self::SendBuffer {
+        BufferPool::take(&shared.pool)
     }
 
     fn begin_send(_: &Self::Shared, buffer: Self::SendBuffer) -> Self::SendFutureState {
@@ -240,8 +353,8 @@ impl Transport for Channel {
     type RecvFutureState = RecvFutureState;
     type RecvBuffer = Buffer;
 
-    fn begin_recv(_: &Self::Shared, _: &mut Self::Exclusive) -> Self::RecvFutureState {
-        RecvFutureState { buffer: Some(Buffer::new()) }
+    fn begin_recv(shared: &Self::Shared, _: &mut Self::Exclusive) -> Self::RecvFutureState {
+        RecvFutureState { buffer: Some(BufferPool::take(&shared.pool)) }
     }
 
     fn poll_recv(
@@ -279,8 +392,10 @@ impl Transport for Channel {
                 }
                 ZX_ERR_PEER_CLOSED => return Poll::Ready(Err(None)),
                 ZX_ERR_BUFFER_TOO_SMALL => {
+                    // Both vectors are empty here, so reserving `n` guarantees a
+                    // capacity of at least `n`.
                     let min_chunks = (actual_bytes as usize).div_ceil(CHUNK_SIZE);
-                    buffer.chunks.reserve(min_chunks);
+                    buffer.reserve_chunks(min_chunks);
                     buffer.handles.reserve(actual_handles as usize);
                 }
                 ZX_ERR_SHOULD_WAIT => {
@@ -332,13 +447,17 @@ impl NonBlockingTransport for Channel {
 mod tests {
     use core::pin::pin;
 
-    use fidl_next_codec::{AsDecoder as _, CHUNK_SIZE, DecoderExt as _, EncoderExt as _};
+    use fidl_next_codec::{
+        AsDecoder as _, CHUNK_SIZE, DecoderExt as _, Encoder as _, EncoderExt as _,
+    };
     use fuchsia_async as fasync;
+    use fuchsia_loom::sync::Arc;
     use futures::future::poll_fn;
     use zx::{Channel, EventPair, Instant, NullableHandle, Rights, Signals, Status, WaitResult};
 
     use crate::fuchsia::channel::{
-        Buffer, DEFAULT_CHUNK_CAPACITY, DEFAULT_HANDLE_CAPACITY, Exclusive, Shared,
+        Buffer, DEFAULT_CHUNK_CAPACITY, DEFAULT_HANDLE_CAPACITY, Exclusive, MAX_POOLED_BUFFERS,
+        MAX_POOLED_CHUNKS, Shared,
     };
     use crate::testing::*;
     use crate::{
@@ -647,9 +766,7 @@ mod tests {
             send_end.write(&expected_bytes, &mut send_handles).expect("write should succeed");
 
             let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
-            let received_bytes: Vec<u8> =
-                received.chunks.iter().flat_map(|chunk| chunk.to_le_bytes()).collect();
-            assert_eq!(received_bytes, expected_bytes);
+            assert_eq!(received_bytes(&received), expected_bytes);
             assert_eq!(received.handles.len(), handle_count);
 
             for peer in &peer_handles {
@@ -666,5 +783,212 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn received_bytes(buffer: &Buffer) -> Vec<u8> {
+        buffer.chunks.iter().flat_map(|chunk| chunk.to_le_bytes()).collect()
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn send_buffers_are_recycled() {
+        let (client_end, _server_end) = Channel::create();
+        let (shared, _exclusive) = client_end.split();
+
+        let mut buffer = Channel::acquire(&shared);
+        buffer.write_zeroes(800);
+        let ptr = buffer.chunks.as_ptr();
+        let mut future_state = Channel::begin_send(&shared, buffer);
+        assert_eq!(Channel::send_immediately(&mut future_state, &shared), Ok(()));
+        drop(future_state);
+
+        let buffer = Channel::acquire(&shared);
+        assert!(buffer.chunks.is_empty());
+        assert_eq!(buffer.chunks.as_ptr(), ptr);
+        assert!(buffer.chunks.capacity() >= 800 / CHUNK_SIZE);
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn pool_is_bounded() {
+        let (client_end, _server_end) = Channel::create();
+        let (shared, _exclusive) = client_end.split();
+
+        let buffers: Vec<_> =
+            (0..MAX_POOLED_BUFFERS + 2).map(|_| Channel::acquire(&shared)).collect();
+        assert!(shared.pool.free.lock().unwrap().is_empty());
+        drop(buffers);
+        assert_eq!(shared.pool.free.lock().unwrap().len(), MAX_POOLED_BUFFERS);
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn recv_grows_and_reuses_recycled_buffer() {
+        let (send_end, recv_end) = Channel::create();
+        let (shared, mut exclusive) = recv_end.split();
+
+        send_end.write(&[1; 16], &mut []).expect("write should succeed");
+        let small = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+        assert_eq!(received_bytes(&small), [1; 16]);
+        drop(small);
+
+        // Larger than the recycled buffer's capacity, but small enough to go
+        // back into the pool.
+        let large: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
+        send_end.write(&large, &mut []).expect("write should succeed");
+        let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+        assert_eq!(received_bytes(&received), large);
+        drop(received);
+
+        // The next receive reuses the grown buffer.
+        send_end.write(&[2; 16], &mut []).expect("write should succeed");
+        let reused = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+        assert_eq!(received_bytes(&reused), [2; 16]);
+        assert!(reused.chunks.capacity() >= large.len() / CHUNK_SIZE);
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn pool_keeps_buffers_up_to_max_pooled_chunks() {
+        let (send_end, recv_end) = Channel::create();
+        let (shared, mut exclusive) = recv_end.split();
+        let max_bytes = MAX_POOLED_CHUNKS * CHUNK_SIZE;
+
+        let largest = vec![3; max_bytes];
+        send_end.write(&largest, &mut []).expect("write should succeed");
+        let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+        assert_eq!(received_bytes(&received), largest);
+        drop(received);
+        assert_eq!(shared.pool.free.lock().unwrap().len(), 1);
+
+        let oversized = vec![4; max_bytes + CHUNK_SIZE];
+        send_end.write(&oversized, &mut []).expect("write should succeed");
+        let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+        assert_eq!(received_bytes(&received), oversized);
+        drop(received);
+        assert!(shared.pool.free.lock().unwrap().is_empty());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn regrown_recv_buffer_stays_poolable() {
+        let (send_end, recv_end) = Channel::create();
+        let (shared, mut exclusive) = recv_end.split();
+
+        // Consecutive receives of slightly different sizes near 8 KiB. Doubling
+        // the first buffer's capacity to fit the second message would take it
+        // past `MAX_POOLED_CHUNKS`.
+        for byte_count in [8224, 8240] {
+            let message = vec![5; byte_count];
+            send_end.write(&message, &mut []).expect("write should succeed");
+            let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+            assert_eq!(received_bytes(&received), message);
+            drop(received);
+
+            let free = shared.pool.free.lock().unwrap();
+            assert_eq!(free.len(), 1);
+            assert!(free[0].0.capacity() <= MAX_POOLED_CHUNKS);
+        }
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn regrown_send_buffer_stays_poolable() {
+        let (client_end, _server_end) = Channel::create();
+        let (shared, _exclusive) = client_end.split();
+
+        // Grow a pooled buffer to 8,224 bytes (1,028 chunks), whose capacity
+        // would overshoot `MAX_POOLED_CHUNKS` if doubled on the next send.
+        let mut buffer = Channel::acquire(&shared);
+        buffer.write_zeroes(8224);
+        assert!(buffer.chunks.capacity() > MAX_POOLED_CHUNKS / 2);
+        assert!(buffer.chunks.capacity() < MAX_POOLED_CHUNKS);
+        drop(buffer);
+
+        // Take the recycled buffer and encode 8,240 bytes (1,030 chunks) using
+        // both `write` and `write_zeroes`, capping capacity at `MAX_POOLED_CHUNKS`.
+        let mut buffer = Channel::acquire(&shared);
+        buffer.write(&[1; 8224]);
+        buffer.write_zeroes(16);
+        assert_eq!(buffer.chunks.len(), 8240 / CHUNK_SIZE);
+        assert_eq!(buffer.chunks.capacity(), MAX_POOLED_CHUNKS);
+
+        // Further writes up to 16 KiB reuse the capped allocation without
+        // reallocating per field.
+        let ptr = buffer.chunks.as_ptr();
+        let remaining = MAX_POOLED_CHUNKS * CHUNK_SIZE - buffer.bytes_written();
+        buffer.write(&vec![2; remaining / 2]);
+        buffer.write_zeroes(remaining - remaining / 2);
+        assert_eq!(buffer.chunks.as_ptr(), ptr);
+        assert_eq!(buffer.chunks.len(), MAX_POOLED_CHUNKS);
+        assert_eq!(buffer.chunks.capacity(), MAX_POOLED_CHUNKS);
+        drop(buffer);
+
+        {
+            let free = shared.pool.free.lock().unwrap();
+            assert_eq!(free.len(), 1);
+            assert_eq!(free[0].0.capacity(), MAX_POOLED_CHUNKS);
+        }
+
+        // Verify `write` alone also caps growth at `MAX_POOLED_CHUNKS`.
+        shared.pool.free.lock().unwrap().clear();
+        let mut buffer = Channel::acquire(&shared);
+        buffer.write_zeroes(8224);
+        drop(buffer);
+
+        let mut buffer = Channel::acquire(&shared);
+        buffer.write(&[3; 8240]);
+        assert_eq!(buffer.chunks.capacity(), MAX_POOLED_CHUNKS);
+        drop(buffer);
+
+        {
+            let free = shared.pool.free.lock().unwrap();
+            assert_eq!(free.len(), 1);
+            assert_eq!(free[0].0.capacity(), MAX_POOLED_CHUNKS);
+        }
+
+        // Encoding an oversized message (> 16 KiB) succeeds and is freed on
+        // drop instead of pooled.
+        let mut buffer = Channel::acquire(&shared);
+        buffer.write(&vec![4; MAX_POOLED_CHUNKS * CHUNK_SIZE + CHUNK_SIZE]);
+        assert!(buffer.chunks.capacity() > MAX_POOLED_CHUNKS);
+        drop(buffer);
+        assert!(shared.pool.free.lock().unwrap().is_empty());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn taken_storage_is_not_pooled() {
+        let (client_end, _server_end) = Channel::create();
+        let (shared, _exclusive) = client_end.split();
+
+        let mut buffer = Channel::acquire(&shared);
+        buffer.chunks = Vec::new();
+        drop(buffer);
+        assert!(shared.pool.free.lock().unwrap().is_empty());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn buffer_outliving_its_channel_frees_the_pool() {
+        let (client_end, _server_end) = Channel::create();
+        let (shared, _exclusive) = client_end.split();
+        let pool = Arc::downgrade(&shared.pool);
+
+        let buffer = Channel::acquire(&shared);
+        drop(shared);
+        assert!(pool.upgrade().is_some());
+        drop(buffer);
+        assert!(pool.upgrade().is_none());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn recycled_recv_buffer_closes_unclaimed_handles() {
+        let (send_end, recv_end) = Channel::create();
+        let (shared, mut exclusive) = recv_end.split();
+        let (send_eventpair, peer_eventpair) = EventPair::create();
+
+        send_end.write(&[0; 8], &mut [send_eventpair.into_handle()]).expect("write should succeed");
+        let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+        assert_eq!(received.handles.len(), 1);
+        drop(received);
+
+        assert_eq!(
+            peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+            WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
+        );
+        assert!(shared.pool.free.lock().unwrap()[0].1.is_empty());
     }
 }
