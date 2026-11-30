@@ -43,8 +43,6 @@ if (is_host) {
       "driver-default/README.md.tmpl",
       "driver-default/meta/{{snake_case PROJECT_NAME}}.dml.tmpl-cpp",
       "driver-default/meta/{{snake_case PROJECT_NAME}}.dml.tmpl-rust",
-      "driver-default/meta/{{snake_case PROJECT_NAME}}_info.json.tmpl-cpp",
-      "driver-default/meta/{{snake_case PROJECT_NAME}}_info.json.tmpl-rust",
       "driver-default/src/lib.rs.tmpl-rust",
       "driver-default/tests/{{snake_case PROJECT_NAME}}_test.cc.tmpl-cpp",
       "driver-default/{{snake_case PROJECT_NAME}}.cc.tmpl-cpp",

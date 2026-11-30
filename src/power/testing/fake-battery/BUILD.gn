@@ -53,7 +53,6 @@ fuchsia_driver_component("fake_battery_component") {
     ":fake_battery_bind",
     ":fake_battery_driver",
   ]
-  info = "meta/component_info.json"
 }
 
 fuchsia_driver_package("fake_battery") {

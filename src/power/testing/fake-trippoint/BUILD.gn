@@ -46,5 +46,4 @@ fuchsia_driver_component("fake_trippoint_component") {
   component_name = "fake_trippoint"
   dml_label = ":fake_trippoint_dml"
   deps = [ ":driver" ]
-  info = "meta/fake_trippoint_info.json"
 }

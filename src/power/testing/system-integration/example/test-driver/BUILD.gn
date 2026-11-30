@@ -33,7 +33,6 @@ fuchsia_driver_component("component") {
     ":bind",
     ":driver",
   ]
-  info = "meta/info.json"
 }
 
 fuchsia_driver_package("power-system-integration-example-test-driver") {

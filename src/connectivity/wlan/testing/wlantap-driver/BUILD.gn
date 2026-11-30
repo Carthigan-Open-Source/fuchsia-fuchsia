@@ -65,7 +65,6 @@ fuchsia_cc_driver("wlantap_driver-driver") {
 }
 
 fuchsia_driver_component("wlantap_driver") {
-  info = "meta/wlantap_driver-info.json"
   dml_label = ":wlantap-driver-dml"
   deps = [ ":wlantap_driver-driver" ]
 }

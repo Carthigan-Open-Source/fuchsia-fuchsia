@@ -58,7 +58,6 @@ fuchsia_driver_component("usb-vsock-service") {
     ":usb-vsock-service-driver",
     ":usb_vsock_service_bind",
   ]
-  info = "meta/usb_vsock_service_info.json"
   dml_label = ":usb-vsock-service-dml"
 }
 

@@ -56,7 +56,6 @@ fuchsia_driver_component("component") {
     ":bind_rules",
     ":driver",
   ]
-  info = "meta/{{snake_case PROJECT_NAME}}_info.json"
 }
 
 fuchsia_driver_package("pkg") {

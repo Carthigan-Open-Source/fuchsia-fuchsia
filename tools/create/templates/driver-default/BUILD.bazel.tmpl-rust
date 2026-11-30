@@ -15,7 +15,6 @@ exports_files(
         "BUILD.gn",
         "README.md",
         "meta/{{snake_case PROJECT_NAME}}.dml",
-        "meta/{{snake_case PROJECT_NAME}}_info.json",
         "src/lib.rs",
     ],
     visibility = ["//tools/create/goldens:__pkg__"],

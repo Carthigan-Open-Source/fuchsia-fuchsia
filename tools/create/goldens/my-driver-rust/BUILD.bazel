@@ -15,7 +15,6 @@ exports_files(
         "BUILD.gn",
         "README.md",
         "meta/my_driver_rust.dml",
-        "meta/my_driver_rust_info.json",
         "src/lib.rs",
     ],
     visibility = ["//tools/create/goldens:__pkg__"],

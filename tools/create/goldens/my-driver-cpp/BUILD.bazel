@@ -26,7 +26,6 @@ exports_files(
         "BUILD.gn",
         "README.md",
         "meta/my_driver_cpp.dml",
-        "meta/my_driver_cpp_info.json",
         "my_driver_cpp.cc",
         "my_driver_cpp.h",
         "tests/my_driver_cpp_test.cc",

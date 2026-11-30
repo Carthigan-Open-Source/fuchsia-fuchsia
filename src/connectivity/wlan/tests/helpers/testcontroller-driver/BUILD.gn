@@ -41,7 +41,6 @@ fuchsia_driver_component("testcontroller_driver") {
     "//src/connectivity/wlan/tests/drivers-only/fullmac-tests:*",
   ]
   deps = [ ":testcontroller_driver-driver" ]
-  info = "meta/testcontroller_driver-info.json"
   dml_label = ":testcontroller_driver-dml"
 }
 

@@ -50,7 +50,6 @@ fuchsia_component("logger_cpp") {
 fuchsia_driver_component("logger_driver") {
   testonly = true
   deps = [ ":logger_driver_bin" ]
-  info = "meta/logger-info.json"
   manifest = "meta/logger_driver.cml"
 }
 
