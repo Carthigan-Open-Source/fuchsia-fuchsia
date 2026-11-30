@@ -641,13 +641,13 @@
     },
     {
         "package": "fuchsia/third_party/rust_bindgen/linux-amd64",
-        "version": "git_revisions:6bbde80a916cd0591f452b1a061ed8f12281f277,5e63f2ce42db2c42f1d0012a3b5fa9c6113f750a-patch",
-        "instance_id": "f6t3HvK2LDhhAz_FSzqOE8NLYsgw1gWVr-0f9nXPz_4C"
+        "version": "git_revisions:a2f8322f88b31c651c2bb57c066a9c52a9e6d695,af6388c513b2fa42aeb09f3aaf4d42742858223d-patch",
+        "instance_id": "53Nwrv-28G0-aaBWAdBdm79ilsKjqsC4YZOurqrgz3YC"
     },
     {
         "package": "fuchsia/third_party/rust_bindgen/linux-arm64",
-        "version": "git_revisions:6bbde80a916cd0591f452b1a061ed8f12281f277,5e63f2ce42db2c42f1d0012a3b5fa9c6113f750a-patch",
-        "instance_id": "B_hDeMJnwjFla02NZLoA-IsMiyViRUGgQYLIZt5S-rsC"
+        "version": "git_revisions:a2f8322f88b31c651c2bb57c066a9c52a9e6d695,af6388c513b2fa42aeb09f3aaf4d42742858223d-patch",
+        "instance_id": "KV-EjWExgO80bg2ZsyrCjqFR_8nWC1xhwfgqZSZx9psC"
     },
     {
         "package": "fuchsia/third_party/rust_cargo_outdated/linux-amd64",
