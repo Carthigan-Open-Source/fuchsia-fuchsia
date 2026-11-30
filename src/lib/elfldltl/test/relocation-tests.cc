@@ -277,7 +277,192 @@ TYPED_TEST(ElfldltlRelocationTests, VisitSymbolicEmpty) {
   EXPECT_EQ(0u, count);
 }
 
-// TODO(https://fxbug.dev/42147289): real VisitSymbolic tests
+constexpr uint32_t kAbsoluteType = static_cast<uint32_t>(TestType::kAbsolute);
+constexpr uint32_t kPltType = static_cast<uint32_t>(TestType::kPlt);
+
+TYPED_TEST(ElfldltlRelocationTests, VisitSymbolicRel) {
+  using Elf = TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Rel = RelocInfo::Rel;
+
+  constexpr Rel relocs[] = {
+      {8, Rel::MakeInfo(0, kRelativeType)},
+      {16, Rel::MakeInfo(1, kAbsoluteType)},
+      {24, Rel::MakeInfo(2, kAbsoluteType)},
+  };
+
+  RelocInfo info;
+  info.set_rel(relocs, 1);
+
+  size_t count = 0;
+  EXPECT_TRUE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    auto offset = RelocOffset(info, reloc);
+    switch (count++) {
+      case 0:
+        EXPECT_EQ(16u, offset);
+        EXPECT_EQ(1u, reloc.symndx());
+        break;
+      case 1:
+        EXPECT_EQ(24u, offset);
+        EXPECT_EQ(2u, reloc.symndx());
+        break;
+      default:
+        ADD_FAILURE() << "unexpected relocation #" << count;
+        break;
+    }
+    return true;
+  }));
+  EXPECT_EQ(2u, count);
+
+  // Returning false stops the walk early.
+  count = 0;
+  EXPECT_FALSE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    EXPECT_EQ(16u, RelocOffset(info, reloc));
+    ++count;
+    return false;
+  }));
+  EXPECT_EQ(1u, count);
+}
+
+TYPED_TEST(ElfldltlRelocationTests, VisitSymbolicRela) {
+  using Elf = TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Rela = RelocInfo::Rela;
+
+  constexpr Rela relocs[] = {
+      {8, Rela::MakeInfo(0, kRelativeType), 0},
+      {16, Rela::MakeInfo(1, kAbsoluteType), 123},
+      {24, Rela::MakeInfo(2, kAbsoluteType), 456},
+  };
+
+  RelocInfo info;
+  info.set_rela(relocs, 1);
+
+  size_t count = 0;
+  EXPECT_TRUE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    auto offset = RelocOffset(info, reloc);
+    auto addend = RelocAddend(info, reloc)();
+    switch (count++) {
+      case 0:
+        EXPECT_EQ(16u, offset);
+        EXPECT_EQ(1u, reloc.symndx());
+        EXPECT_EQ(123, addend);
+        break;
+      case 1:
+        EXPECT_EQ(24u, offset);
+        EXPECT_EQ(2u, reloc.symndx());
+        EXPECT_EQ(456, addend);
+        break;
+      default:
+        ADD_FAILURE() << "unexpected relocation #" << count;
+        break;
+    }
+    return true;
+  }));
+  EXPECT_EQ(2u, count);
+
+  // Returning false stops the walk early.
+  count = 0;
+  EXPECT_FALSE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    EXPECT_EQ(16u, RelocOffset(info, reloc));
+    ++count;
+    return false;
+  }));
+  EXPECT_EQ(1u, count);
+}
+
+TYPED_TEST(ElfldltlRelocationTests, VisitSymbolicJmprelRel) {
+  using Elf = TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Rel = RelocInfo::Rel;
+
+  constexpr Rel jmprel[] = {
+      {32, Rel::MakeInfo(3, kPltType)},
+      {40, Rel::MakeInfo(4, kPltType)},
+  };
+
+  RelocInfo info;
+  info.set_jmprel(typename RelocInfo::RelTable{jmprel});
+
+  size_t count = 0;
+  EXPECT_TRUE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    auto offset = RelocOffset(info, reloc);
+    switch (count++) {
+      case 0:
+        EXPECT_EQ(32u, offset);
+        EXPECT_EQ(3u, reloc.symndx());
+        EXPECT_EQ(kPltType, reloc.type());
+        break;
+      case 1:
+        EXPECT_EQ(40u, offset);
+        EXPECT_EQ(4u, reloc.symndx());
+        EXPECT_EQ(kPltType, reloc.type());
+        break;
+      default:
+        ADD_FAILURE() << "unexpected relocation #" << count;
+        break;
+    }
+    return true;
+  }));
+  EXPECT_EQ(2u, count);
+
+  // Returning false stops the jmprel walk early.
+  count = 0;
+  EXPECT_FALSE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    EXPECT_EQ(32u, RelocOffset(info, reloc));
+    ++count;
+    return false;
+  }));
+  EXPECT_EQ(1u, count);
+}
+
+TYPED_TEST(ElfldltlRelocationTests, VisitSymbolicJmprelRela) {
+  using Elf = TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Rela = RelocInfo::Rela;
+
+  constexpr Rela jmprel[] = {
+      {32, Rela::MakeInfo(3, kPltType), 789},
+      {40, Rela::MakeInfo(4, kPltType), 1011},
+  };
+
+  RelocInfo info;
+  info.set_jmprel(typename RelocInfo::RelaTable{jmprel});
+
+  size_t count = 0;
+  EXPECT_TRUE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    auto offset = RelocOffset(info, reloc);
+    auto addend = RelocAddend(info, reloc)();
+    switch (count++) {
+      case 0:
+        EXPECT_EQ(32u, offset);
+        EXPECT_EQ(3u, reloc.symndx());
+        EXPECT_EQ(kPltType, reloc.type());
+        EXPECT_EQ(789, addend);
+        break;
+      case 1:
+        EXPECT_EQ(40u, offset);
+        EXPECT_EQ(4u, reloc.symndx());
+        EXPECT_EQ(kPltType, reloc.type());
+        EXPECT_EQ(1011, addend);
+        break;
+      default:
+        ADD_FAILURE() << "unexpected relocation #" << count;
+        break;
+    }
+    return true;
+  }));
+  EXPECT_EQ(2u, count);
+
+  // Returning false stops the jmprel walk early.
+  count = 0;
+  EXPECT_FALSE(info.VisitSymbolic([&](auto&& reloc) -> bool {
+    EXPECT_EQ(32u, RelocOffset(info, reloc));
+    ++count;
+    return false;
+  }));
+  EXPECT_EQ(1u, count);
+}
 
 template <elfldltl::ElfMachine Machine>
 constexpr void CheckMachine() {

@@ -34,7 +34,7 @@ struct RelocationFuzzer {
     // This will get four data blobs that exhaust the provider.
     auto fuzz = [&](auto rel, auto rela, auto relr, auto jmprel) -> bool {
       RelocInfo info;
-      info.set_rel(rel, relcount).set_rela(rela, relacount).set_jmprel(jmprel);
+      info.set_rel(rel, relcount).set_rela(rela, relacount).set_relr(relr).set_jmprel(jmprel);
       // These walks never fail for any "bad data" reasons, they should just
       // call the visitor.  It never fails, so the walks should never fail.
       auto visitor = [](auto&& reloc) -> bool { return true; };
