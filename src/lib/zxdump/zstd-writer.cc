@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <zircon/assert.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <thread>
 
@@ -66,7 +67,7 @@ fit::result<FdError> ZstdWriter::Write(size_t offset, ByteView data) {
   // If there are holes we have to feed zero bytes to the compressor.
   while (offset > offset_) {
     static constexpr std::byte kZero[32] = {};
-    auto pad = ByteView{kZero, sizeof(kZero)}.subspan(0, offset - offset_);
+    auto pad = ByteView{kZero, sizeof(kZero)}.subspan(0, std::min(offset - offset_, sizeof(kZero)));
     auto result = Write(offset_, pad);
     if (result.is_error()) {
       return result.take_error();
