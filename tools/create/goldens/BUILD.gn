@@ -20,7 +20,7 @@ group("goldens") {
 }
 
 bazel_test_suite("host_tests") {
-  host_tests = [ "//tools/create/goldens:host_tests" ]
+  tests = [ "//tools/create/goldens/..." ]
 }
 
 group("tests") {

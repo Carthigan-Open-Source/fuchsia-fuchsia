@@ -126,17 +126,3 @@ golden_test(
     project_subtype = "visitor",
     project_type = "devicetree",
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":my-component-test-cpp_test",
-        ":my-component-test-rust_test",
-        ":my-component-v2-cpp_test",
-        ":my-component-v2-rust_test",
-        ":my-devicetree-visitor_test",
-        ":my-driver-cpp_test",
-        ":my-driver-rust_test",
-    ],
-    visibility = ["//tools/create/goldens:__pkg__"],
-)

@@ -27,12 +27,11 @@ pass the `--host` flag to `fx test`.
 5. Create a golden project in `//tools/create/goldens`.
     * Use the `fx create` command to create a golden project, using the `--override-copyright-year 2020`
       flag. This makes sure that tests don't start failing in 2021+.
-6. Add a `golden_test()` to `//tools/create/goldens/BUILD.bazel` and add it to
-   the `host_tests` test suite in the same file.
+6. Add a `golden_test()` to `//tools/create/goldens/BUILD.bazel`.
     * See the existing tests for examples.
     * The test will generate a project and compare it with your golden project.
     * Execute the tests with
-      `fx bazel test --config=host //tools/create/goldens:host_tests`.
+      `fx bazel test --config=host //tools/create/goldens/...`.
     * If your project includes a `BUILD.bazel` file, it's its own Bazel
       package, and the golden test can only read the files that it exports.
       List every generated file in an `exports_files()` call in that
