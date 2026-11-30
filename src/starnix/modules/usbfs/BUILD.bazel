@@ -18,7 +18,7 @@ rustc_library(
         "device.rs",
         "lib.rs",
         "sysfs.rs",
-        "testing/starnix_replayer.rs",
+        "//src/starnix/modules/usbfs/testing:starnix_replayer.rs",
     ],
     crate_name = "starnix_modules_usbfs",
     crate_root = "lib.rs",

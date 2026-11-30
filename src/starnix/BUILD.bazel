@@ -20,6 +20,7 @@ test_suite(
     tests = [
         "//src/starnix/lib:host_tests",
         "//src/starnix/modules/kgsl/uapi_manual:host_tests",
+        "//src/starnix/modules/usbfs/testing:host_tests",
         "//src/starnix/tools/tar_to_pkg:host_tests",
     ],
 )

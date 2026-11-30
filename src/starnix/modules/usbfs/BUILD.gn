@@ -61,10 +61,10 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("usbfs") {
   sources = [
+    "//src/starnix/modules/usbfs/testing/starnix_replayer.rs",
     "device.rs",
     "lib.rs",
     "sysfs.rs",
-    "testing/starnix_replayer.rs",
   ]
   crate_name = "starnix_modules_usbfs"
   source_root = "lib.rs"
