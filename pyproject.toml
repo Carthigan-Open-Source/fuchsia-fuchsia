@@ -103,9 +103,13 @@ python-version = "3.14"
 # LINT.ThenChange(//build/config/python_interpreter.gni:python_version)
 python-platform = "linux"
 
+# Do not treat mypy-specific `# type: ignore[<code>]` tags as blanket ignores.
+type-ignore-unknown-tag-behavior = "no-effect"
+
 [tool.pyrefly.errors]
 implicit-any-type-argument = "error"
 unused-ignore = "error"
+unused-type-ignore = "error"
 redundant-cast = "error"
 incompatible-comparison = "error"
 implicit-any-empty-container = "error"

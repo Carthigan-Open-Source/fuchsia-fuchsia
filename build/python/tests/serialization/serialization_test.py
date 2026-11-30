@@ -719,7 +719,9 @@ class SerializeToDictDecorator(unittest.TestCase):
 
         instance = SimpleClass(8, "some value")
         self.assertEqual(
-            instance.to_dict(), {"int_field": 8, "str_field": "some value"}  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            instance.to_dict(),  # type: ignore[attr-defined]
+            {"int_field": 8, "str_field": "some value"},
         )
 
     def test_from_dict_decorator(self) -> None:
@@ -731,6 +733,7 @@ class SerializeToDictDecorator(unittest.TestCase):
 
         raw = {"int_field": 8, "str_field": "some value"}
         self.assertEqual(
+            # pyrefly: ignore[missing-attribute]
             SimpleClass.from_dict(raw),  # type: ignore[attr-defined]
             SimpleClass(8, "some value"),
         )
@@ -751,6 +754,7 @@ class SerializeToJsonDecorator(unittest.TestCase):
             str_field: str
 
         instance = SimpleClass(8, "some value")
+        # pyrefly: ignore[missing-attribute]
         result = instance.json_dumps(indent=6)  # type: ignore[attr-defined]
         self.assertEqual(
             result,
@@ -771,7 +775,9 @@ class SerializeToJsonDecorator(unittest.TestCase):
         raw_json = json.dumps(raw)
 
         self.assertEqual(
-            SimpleClass.json_loads(raw_json), SimpleClass(8, "some value")  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            SimpleClass.json_loads(raw_json),  # type: ignore[attr-defined]
+            SimpleClass(8, "some value"),
         )
 
     def test_to_json_decorator_with_field_serializer(self) -> None:
@@ -786,6 +792,7 @@ class SerializeToJsonDecorator(unittest.TestCase):
             str_field: str
 
         instance = SimpleClass(8, "some value")
+        # pyrefly: ignore[missing-attribute]
         result = instance.json_dumps(indent=6)  # type: ignore[attr-defined]
         self.assertEqual(
             result,

@@ -1065,11 +1065,11 @@ class MetricsTest(unittest.TestCase):
         orig_stat = pathlib.Path.stat
 
         def _fail_args_stat(
-            path_obj: pathlib.Path, *args: object, **kwargs: object
+            path_obj: pathlib.Path, *, follow_symlinks: bool = True
         ) -> os.stat_result:
             if path_obj == args_json:
                 raise PermissionError("stat blocked")
-            return orig_stat(path_obj, *args, **kwargs)  # type: ignore[arg-type]
+            return orig_stat(path_obj, follow_symlinks=follow_symlinks)
 
         with mock.patch.object(
             pathlib.Path, "stat", autospec=True, side_effect=_fail_args_stat

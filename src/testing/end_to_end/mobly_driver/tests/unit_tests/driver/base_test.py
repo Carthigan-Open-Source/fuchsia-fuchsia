@@ -46,7 +46,8 @@ class BaseMoblyDriverTest(unittest.TestCase):
     ) -> None:
         """Test case for initialization success"""
         with patch.dict(os.environ, test_env, clear=True):
-            d = base.BaseDriver(  # type: ignore[abstract]
+            # pyrefly: ignore[bad-instantiation]
+            d = base.BaseDriver(
                 honeydew_config={},
                 output_path=output_path,
             )
@@ -59,4 +60,5 @@ class BaseMoblyDriverTest(unittest.TestCase):
         """Test case for initialization failure"""
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(KeyError):
-                base.BaseDriver(honeydew_config={})  # type: ignore[abstract]
+                # pyrefly: ignore[bad-instantiation]
+                base.BaseDriver(honeydew_config={})

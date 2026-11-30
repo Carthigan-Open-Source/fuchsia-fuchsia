@@ -1546,7 +1546,8 @@ class TestUSBTestBackend(unittest.TestCase):
 
     def test_abstract_class_cannot_instantiate(self) -> None:
         with self.assertRaises(TypeError):
-            backend.USBTestBackend()  # type: ignore[abstract]
+            # pyrefly: ignore[bad-instantiation]
+            backend.USBTestBackend()
 
     def test_claimed_interface_is_abstract(self) -> None:
         class IncompleteBackend(backend.USBTestBackend):
@@ -1572,7 +1573,8 @@ class TestUSBTestBackend(unittest.TestCase):
 
         # Incomplete backend omitting claimed_interface cannot be instantiated
         with self.assertRaises(TypeError):
-            IncompleteBackend()  # type: ignore[abstract]
+            # pyrefly: ignore[bad-instantiation]
+            IncompleteBackend()
 
         # Implementing claimed_interface allows clean instantiation and usage
         class CompleteBackend(IncompleteBackend):

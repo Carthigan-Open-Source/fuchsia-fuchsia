@@ -124,7 +124,7 @@ def dataclass_json(
             return cls(**kws)
 
         assert not hasattr(cls, "from_dict")
-        cls.from_dict = from_dict  # type: ignore[attr-defined]
+        cls.from_dict = from_dict
         return cls
 
     return decorator

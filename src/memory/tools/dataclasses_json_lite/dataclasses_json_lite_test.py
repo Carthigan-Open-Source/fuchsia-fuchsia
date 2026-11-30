@@ -26,13 +26,15 @@ class DataclassesJsonLite(unittest.TestCase):
                 maybe_number=None,
                 maybe_number2=None,
             ),
-            MyClass.from_dict(dict(number=12, numbers=[1, 2, 3])),  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(dict(number=12, numbers=[1, 2, 3])),
         )
         self.assertEqual(
             MyClass(
                 number=12, numbers=[1, 2, 3], maybe_number=13, maybe_number2=14
             ),
-            MyClass.from_dict(  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(
                 dict(
                     number=12,
                     numbers=[1, 2, 3],
@@ -52,7 +54,8 @@ class DataclassesJsonLite(unittest.TestCase):
 
         self.assertEqual(
             MyClass(number=12, numbers=[1, 2, 3], numbers2=[2, 3]),
-            MyClass.from_dict(dict(n=12, ns=[1, 2, 3], ns2=[2, 3])),  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(dict(n=12, ns=[1, 2, 3], ns2=[2, 3])),
         )
 
     def test_sub_class(self) -> None:
@@ -73,7 +76,8 @@ class DataclassesJsonLite(unittest.TestCase):
                 member=UserClass(name="A", age=1),
                 members=[[UserClass(name="B", age=2)]],
             ),
-            MyClass.from_dict(  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(
                 dict(
                     member=dict(name="A", age=1),
                     members=[[dict(name="B", age=2)]],
@@ -104,7 +108,8 @@ class DataclassesJsonLite(unittest.TestCase):
                 member=UserClass(name="A", age=1),
                 other=UserClass(name="B", age=2),
             ),
-            MyClass.from_dict(dict(member=["A", 1], O=["B", 2])),  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(dict(member=["A", 1], O=["B", 2])),
         )
 
     def test_unknown_field(self) -> None:
@@ -114,11 +119,13 @@ class DataclassesJsonLite(unittest.TestCase):
             age: int = field(metadata=config(field_name="AA"))
 
         with self.assertRaises(ValueError) as ctx:
-            MyClass.from_dict(dict(age=1))  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(dict(age=1))
         self.assertIn("age", str(ctx.exception))
 
         with self.assertRaises(ValueError) as ctx:
-            MyClass.from_dict(dict(banana=1))  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(dict(banana=1))
             self.assertIn("banana", str(ctx.exception))
 
     def test_missing_field(self) -> None:
@@ -129,7 +136,8 @@ class DataclassesJsonLite(unittest.TestCase):
             town: str = "Paris"
 
         with self.assertRaises(TypeError) as ctx:
-            MyClass.from_dict(dict())  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyClass.from_dict(dict())
         self.assertIn(
             "missing 1 required positional argument: 'age'", str(ctx.exception)
         )
@@ -142,7 +150,8 @@ class DataclassesJsonLite(unittest.TestCase):
             opt_sub: MyComposedClass | None = None
 
         self.assertEqual(
-            MyComposedClass.from_dict(  # type: ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            MyComposedClass.from_dict(
                 dict(opt_sub=dict(list_sub=[]), list_sub=[dict(list_sub=[])])
             ),
             MyComposedClass(

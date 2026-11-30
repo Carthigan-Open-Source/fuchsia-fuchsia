@@ -25,20 +25,23 @@ class IPerfServerModuleTest(unittest.TestCase):
     """Tests the iperf_server module factory and port detection functions."""
 
     def test_create_creates_local_iperf_server_with_int(self) -> None:
-        servers = iperf_server.create([5201])  # type: ignore[list-item]
+        # pyrefly: ignore[bad-argument-type]
+        servers = iperf_server.create([5201])
         self.assertEqual(len(servers), 1)
         self.assertIsInstance(servers[0], IPerfServer)
         self.assertEqual(servers[0].port, 5201)
 
     def test_create_creates_local_iperf_server_with_str(self) -> None:
-        servers = iperf_server.create(["5201"])  # type: ignore[list-item]
+        # pyrefly: ignore[bad-argument-type]
+        servers = iperf_server.create(["5201"])
         self.assertEqual(len(servers), 1)
         self.assertIsInstance(servers[0], IPerfServer)
         self.assertEqual(servers[0].port, 5201)
 
     def test_create_cannot_create_local_iperf_server_with_bad_str(self) -> None:
         with self.assertRaises(ValueError):
-            iperf_server.create(["not_a_port"])  # type: ignore[list-item]
+            # pyrefly: ignore[bad-argument-type]
+            iperf_server.create(["not_a_port"])
 
     @mock.patch("libs.ssh.connection.SshConnection")
     @mock.patch(

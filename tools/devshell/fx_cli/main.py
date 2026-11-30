@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Mapping, Sequence
 from typing import Callable, TextIO
 
@@ -412,7 +413,9 @@ def _run_child_process(
 ) -> int:
     """Run cmd_argv as a child process, forwarding SIGTERM/SIGHUP if received."""
     proc: subprocess.Popen[str] | None = None
-    prev_handlers: dict[int, object] = {}
+    prev_handlers: dict[
+        int, Callable[[int, types.FrameType | None], object] | int | None
+    ] = {}
     is_main_thread = threading.current_thread() is threading.main_thread()
 
     def _forward_signal(signum: int, _frame: object) -> None:
@@ -442,7 +445,7 @@ def _run_child_process(
     finally:
         if is_main_thread:
             for sig, handler in prev_handlers.items():
-                signal.signal(sig, handler)  # type: ignore[arg-type]
+                signal.signal(sig, handler)
 
     if stdout is not sys.stdout and out_str:
         stdout.write(out_str)

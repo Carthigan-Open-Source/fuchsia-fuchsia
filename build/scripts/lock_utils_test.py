@@ -181,8 +181,6 @@ class BlockingFileLockTest(unittest.TestCase):
                     entered_wait.set()
                 return written
 
-            stream.write = notify_on_write  # type: ignore[method-assign]
-
             def release_holder() -> None:
                 entered_wait.wait(timeout=5.0)
                 fcntl.flock(holder_fd, fcntl.LOCK_UN)
@@ -191,14 +189,19 @@ class BlockingFileLockTest(unittest.TestCase):
             releaser = threading.Thread(target=release_holder, daemon=True)
             releaser.start()
             try:
-                with lock_utils.BlockingFileLock(
-                    lockfile,
-                    write_pid=True,
-                    waiting_message="waiting for holder...",
-                    acquired_message="acquired after wait",
-                    released_message="released after wait",
-                    message_stream=stream,
-                ) as lock:
+                with (
+                    mock.patch.object(
+                        stream, "write", side_effect=notify_on_write
+                    ),
+                    lock_utils.BlockingFileLock(
+                        lockfile,
+                        write_pid=True,
+                        waiting_message="waiting for holder...",
+                        acquired_message="acquired after wait",
+                        released_message="released after wait",
+                        message_stream=stream,
+                    ) as lock,
+                ):
                     self.assertTrue(lock.waited)
                     self.assertEqual(
                         lockfile.read_text(encoding="utf-8"),

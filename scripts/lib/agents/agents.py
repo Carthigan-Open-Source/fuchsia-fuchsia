@@ -10,7 +10,7 @@ import typing
 from importlib.resources import files
 
 try:
-    from agents import data  # type: ignore[attr-defined]
+    from agents import data
 except ImportError:
     data = None
 

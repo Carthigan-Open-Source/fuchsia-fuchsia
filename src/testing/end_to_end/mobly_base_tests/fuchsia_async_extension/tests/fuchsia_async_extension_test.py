@@ -78,40 +78,40 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         test_obj = StubTest()
 
         # Test Mobly framework calling them synchronously
-        test_obj.pre_run()  # type: ignore[unused-coroutine]
+        test_obj.pre_run()  # pyrefly: ignore[unused-coroutine]
         self.assertIn("pre_run_async", test_obj.call_order)
 
-        test_obj.setup_class()  # type: ignore[unused-coroutine]
+        test_obj.setup_class()  # pyrefly: ignore[unused-coroutine]
         self.assertIn("setup_class_async", test_obj.call_order)
 
-        test_obj.setup_test()  # type: ignore[unused-coroutine]
+        test_obj.setup_test()  # pyrefly: ignore[unused-coroutine]
         self.assertIn("setup_test_async", test_obj.call_order)
 
-        test_obj.teardown_test()  # type: ignore[unused-coroutine]
+        test_obj.teardown_test()  # pyrefly: ignore[unused-coroutine]
         self.assertIn("teardown_test_async", test_obj.call_order)
 
-        test_obj.teardown_class()  # type: ignore[unused-coroutine]
+        test_obj.teardown_class()  # pyrefly: ignore[unused-coroutine]
         self.assertIn("teardown_class_async", test_obj.call_order)
 
-        test_obj.on_fail(None)  # type: ignore[unused-coroutine]
+        test_obj.on_fail(None)  # pyrefly: ignore[unused-coroutine]
         self.assertIn("on_fail_async", test_obj.call_order)
 
-        test_obj.on_pass(None)  # type: ignore[unused-coroutine]
+        test_obj.on_pass(None)  # pyrefly: ignore[unused-coroutine]
         self.assertIn("on_pass_async", test_obj.call_order)
 
-        test_obj.on_skip(None)  # type: ignore[unused-coroutine]
+        test_obj.on_skip(None)  # pyrefly: ignore[unused-coroutine]
         self.assertIn("on_skip_async", test_obj.call_order)
 
     def test_test_methods_are_synchronous(self) -> None:
         test_obj = StubTest()
 
-        test_obj.test_fake()  # type: ignore[unused-coroutine]
+        test_obj.test_fake()  # pyrefly: ignore[unused-coroutine]
         self.assertIn("test_fake_async", test_obj.call_order)
 
     def test_super_calls_work_inside_async_context(self) -> None:
         test_obj = FakeSubclassTest()
 
-        test_obj.setup_test()  # type: ignore[unused-coroutine]
+        test_obj.setup_test()  # pyrefly: ignore[unused-coroutine]
 
         self.assertEqual(
             test_obj.call_order,
@@ -125,7 +125,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
     def test_super_setup_class_calls_work_inside_async_context(self) -> None:
         test_obj = FakeSetupClassSubclassTest()
 
-        test_obj.setup_class()  # type: ignore[unused-coroutine]
+        test_obj.setup_class()  # pyrefly: ignore[unused-coroutine]
 
         self.assertEqual(
             test_obj.call_order,
@@ -334,7 +334,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         test_obj.summary_writer = FakeWriter()
 
         with self.assertRaises(signals.ControllerError):
-            test_obj.setup_class()  # type: ignore[unused-coroutine]
+            test_obj.setup_class()  # pyrefly: ignore[unused-coroutine]
 
     def test_mobly_register_controller_min_number(self) -> None:
         class FakeSyncController:
@@ -390,7 +390,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         test_obj.summary_writer = FakeWriter()
 
         with self.assertRaises(signals.ControllerError):
-            test_obj.setup_class()  # type: ignore[unused-coroutine]
+            test_obj.setup_class()  # pyrefly: ignore[unused-coroutine]
 
     def test_abort_all_cancels_running_async_task(self) -> None:
         task_cancelled = False
@@ -423,9 +423,9 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
 
             test_obj = AbortableAsyncTest()
             with self.assertRaises(signals.TestAbortAll):
-                test_obj.test_interrupted()  # type: ignore[unused-coroutine]
+                test_obj.test_interrupted()  # pyrefly: ignore[unused-coroutine]
 
-            test_obj.teardown_test()  # type: ignore[unused-coroutine]
+            test_obj.teardown_test()  # pyrefly: ignore[unused-coroutine]
             self.assertTrue(task_cancelled)
             self.assertFalse(background_continued)
         finally:

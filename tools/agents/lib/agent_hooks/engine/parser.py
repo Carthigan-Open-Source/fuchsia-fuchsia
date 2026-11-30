@@ -74,7 +74,8 @@ class SchemaArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.register("action", "parsers", _LazySubParsersAction)
 
-    def parse_known_args(  # type: ignore[override]
+    # pyrefly: ignore[bad-override]
+    def parse_known_args(
         self,
         args: Sequence[str] | None = None,
         namespace: _SchemaNamespace | None = None,
@@ -141,9 +142,8 @@ class SchemaArgumentParser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
-class _LazySubParsersAction(
-    argparse._SubParsersAction  # type: ignore[type-arg]
-):
+# pyrefly: ignore[implicit-any-type-argument]
+class _LazySubParsersAction(argparse._SubParsersAction):
     """On-demand subparser dispatcher that tolerates unknown subcommands."""
 
     def __init__(
@@ -165,7 +165,7 @@ class _LazySubParsersAction(
     def __call__(
         self,
         parser: argparse.ArgumentParser,
-        namespace: _SchemaNamespace,  # type: ignore[override]
+        namespace: _SchemaNamespace,
         values: Any,
         option_string: str | None = None,
     ) -> None:
@@ -287,7 +287,8 @@ class CommandSchema:
             if _with_subparsers and (
                 subs or (not path_tuple and cls.strict_global_prefix)
             ):
-                parser.add_subparsers(  # type: ignore[call-overload]
+                # pyrefly: ignore[no-matching-overload]
+                parser.add_subparsers(
                     schema_cls=cls,
                     path=path_tuple,
                     subs=subs,

@@ -3,6 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import email.message
 import inspect
 import io
 import json
@@ -135,7 +136,9 @@ class ParseRemoteUrlTest(unittest.TestCase):
 class GerritGetterTest(unittest.TestCase):
     def test_unauthorized_probe_uses_gob_curl(self) -> None:
         def urlopen(url: str, timeout: int) -> Any:
-            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)  # type: ignore[arg-type]
+            raise urllib.error.HTTPError(
+                url, 401, "Unauthorized", email.message.Message(), None
+            )
 
         run = mock.Mock(
             return_value=subprocess.CompletedProcess(
@@ -155,7 +158,9 @@ class GerritGetterTest(unittest.TestCase):
 
     def test_other_probe_errors_propagate(self) -> None:
         def urlopen(url: str, timeout: int) -> Any:
-            raise urllib.error.HTTPError(url, 500, "Oops", {}, None)  # type: ignore[arg-type]
+            raise urllib.error.HTTPError(
+                url, 500, "Oops", email.message.Message(), None
+            )
 
         with mock.patch.object(urllib.request, "urlopen", urlopen):
             with self.assertRaises(urllib.error.HTTPError):

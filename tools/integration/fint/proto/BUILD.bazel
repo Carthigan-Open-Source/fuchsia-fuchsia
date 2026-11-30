@@ -30,6 +30,8 @@ py_library(
         "context_pb2.py",
         "static_pb2.py",
     ],
+    # Skip type-checking protoc-generated *_pb2.py sources.
+    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/integration/fint:__pkg__"],
     deps = [

@@ -227,9 +227,8 @@ class TestDataParseErrors(unittest.TestCase):
 
         self.assertRaises(
             DataParseError,
-            lambda: BadUnion.from_dict(  # type:ignore[attr-defined]
-                {"val": 30}
-            ),
+            # pyrefly: ignore[missing-attribute]
+            lambda: BadUnion.from_dict({"val": 30}),  # type: ignore[attr-defined]
         )
 
     def test_invalid_class(self) -> None:
@@ -246,6 +245,7 @@ class TestDataParseErrors(unittest.TestCase):
         """Test that missing a required field raises DataParseError rather than TypeError."""
         self.assertRaises(
             DataParseError,
+            # pyrefly: ignore[missing-attribute]
             lambda: City.from_dict({}),  # type: ignore[attr-defined]
         )
 
@@ -257,6 +257,7 @@ class TestDataParseErrors(unittest.TestCase):
         class ReversedOptional:
             val: typing.Union[None, int] = None
 
+        # pyrefly: ignore[missing-attribute]
         obj = ReversedOptional.from_dict({"val": 42})  # type: ignore[attr-defined]
         self.assertEqual(obj.val, 42)
 
@@ -279,18 +280,22 @@ class TestDataParseEnums(unittest.TestCase):
         value = ContainsEnum(status=StatusEnum.Failure)
         value2 = ContainsEnum(status=StatusEnum.OK)
 
-        value_dict = value.to_dict()  # type:ignore[attr-defined]
+        # pyrefly: ignore[missing-attribute]
+        value_dict = value.to_dict()  # type: ignore[attr-defined]
         self.assertEqual(value_dict["status"], "FAILURE")
-        value2_dict = value2.to_dict()  # type:ignore[attr-defined]
+        # pyrefly: ignore[missing-attribute]
+        value2_dict = value2.to_dict()  # type: ignore[attr-defined]
         self.assertEqual(value2_dict["status"], "OK")
 
         self.assertEqual(
             value,
-            ContainsEnum.from_dict(value_dict),  # type:ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            ContainsEnum.from_dict(value_dict),  # type: ignore[attr-defined]
         )
         self.assertEqual(
             value2,
-            ContainsEnum.from_dict(value2_dict),  # type:ignore[attr-defined]
+            # pyrefly: ignore[missing-attribute]
+            ContainsEnum.from_dict(value2_dict),  # type: ignore[attr-defined]
         )
 
     def test_invalid_enum_parsing(self) -> None:

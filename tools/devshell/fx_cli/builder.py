@@ -1152,6 +1152,7 @@ def _run_bazel_build_and_stage(
         bep_file.unlink(missing_ok=True)
 
 
+# pyrefly: ignore[missing-attribute]
 _run_bazel_build_and_stage._is_default_impl = True  # type: ignore[attr-defined]
 
 
