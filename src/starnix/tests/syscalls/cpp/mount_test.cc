@@ -380,6 +380,27 @@ TEST_F(MountTest, ErofsReadOnlySmokeTest) {
   ASSERT_EQ(expected_contents, observed_contents);
 }
 
+TEST_F(MountTest, ErofsRejectsCasefoldMountOption) {
+  fbl::unique_fd erofs_image(open("data/simple.erofs", O_RDONLY));
+  ASSERT_TRUE(erofs_image.is_valid()) << strerror(errno);
+  auto loop_res = test_helper::ScopedLoopDevice::Create(erofs_image.get());
+  ASSERT_THAT(loop_res, SyscallResultIsOk());
+  auto scoped_loop_device = std::move(loop_res.value());
+
+  std::string mount_dir = TestPath("erofs_casefold");
+  ASSERT_THAT(mkdir(mount_dir.c_str(), 0755), SyscallSucceeds());
+
+  auto res = test_helper::ScopedMount::Mount(scoped_loop_device.path(), mount_dir, "erofs",
+                                             MS_RDONLY, "casefold");
+  if (!test_helper::IsStarnix() && res.is_error() && res.error_value() == ENODEV) {
+    GTEST_SKIP() << "erofs filesystem is not supported by kernel.";
+  }
+  EXPECT_THAT(res, SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMount::Mount(scoped_loop_device.path(), mount_dir, "erofs",
+                                              MS_RDONLY, "casefold=1"),
+              SyscallResultIsErrno(EINVAL));
+}
+
 TEST_F(MountTest, RemountReadOnlyToReadWriteIgnored) {
   // Create a tmpfs mount with a readonly superblock, and verify the reported mount flags.
   ASSERT_SUCCESS(MakeDir("a"));
@@ -1062,9 +1083,15 @@ TEST_F(MountTest, RemotefsCasefoldInvalidMountOptions) {
   auto mount_dir = TestPath("casefold_opt_mount");
   ASSERT_SUCCESS(MakeDir("casefold_opt_mount"));
 
-  // Invalid `casefold=<value>` and `casefold` on non-Fxfs `/pkg` mounts fail with `EINVAL`.
+  // Invalid `casefold=<value>` (rejected before namespace lookup for both `remotefs` and
+  // `remotevol`) and `casefold` on non-Fxfs `/pkg` mounts fail with `EINVAL`.
   EXPECT_THAT(test_helper::ScopedMount::Mount("/data/casefold_invalid_opt", mount_dir, "remotefs",
                                               0, "casefold=1"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMount::Mount("/svc", mount_dir, "remotefs", 0, "casefold=1"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMount::Mount("none", mount_dir, "remotevol", 0,
+                                              "keylocation=/svc,casefold=1"),
               SyscallResultIsErrno(EINVAL));
   EXPECT_THAT(test_helper::ScopedMount::Mount("/pkg/data/system", mount_dir, "remotefs", MS_RDONLY,
                                               "casefold"),

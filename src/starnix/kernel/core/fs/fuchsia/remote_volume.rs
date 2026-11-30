@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use super::remote::parse_casefold_option;
 use crate::fs::fuchsia::RemoteFs;
 use crate::task::CurrentTask;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
@@ -19,6 +20,7 @@ use starnix_logging::{Level, log, log_error};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{errno, error, from_status_like_fdio, statfs};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use sync_io_client::SyncIo;
 use thiserror::Error;
 
@@ -27,9 +29,47 @@ const CRYPT_THREAD_ROLE: &str = "fuchsia.starnix.remotevol.crypt";
 // container's data storage capability.
 const KEY_FILE_PATH: &str = "key_file";
 
+/// Guards a mounted remote volume's exposed directory, ensuring `fuchsia.fs.Admin.Shutdown` is
+/// called at most once when explicitly unmounted or dropped on mount failure.
+struct MountedVolume {
+    exposed_dir_proxy: fio::DirectorySynchronousProxy,
+    unmounted: AtomicBool,
+}
+
+impl MountedVolume {
+    fn new(exposed_dir_proxy: fio::DirectorySynchronousProxy) -> Self {
+        Self { exposed_dir_proxy, unmounted: AtomicBool::new(false) }
+    }
+
+    fn unmount(&self) {
+        if self.unmounted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (proxy, server_end) = create_sync_proxy::<fidl_fuchsia_fs::AdminMarker>();
+        if let Err(e) = fdio::service_connect_at(
+            self.exposed_dir_proxy.as_channel(),
+            &format!("svc/{}", fidl_fuchsia_fs::AdminMarker::PROTOCOL_NAME),
+            server_end.into(),
+        ) {
+            log_error!(e:%; "StarnixVolumeProvider.Unmount failed to connect to fuchsia.fs.Admin");
+            return;
+        }
+
+        if let Err(e) = proxy.shutdown(zx::MonotonicInstant::INFINITE) {
+            log_error!(e:%; "StarnixVolumeProvider.Unmount failed at FIDL layer");
+        }
+    }
+}
+
+impl Drop for MountedVolume {
+    fn drop(&mut self) {
+        self.unmount();
+    }
+}
+
 pub struct RemoteVolume<I> {
     remotefs: RemoteFs<I>,
-    exposed_dir_proxy: fio::DirectorySynchronousProxy,
+    volume: MountedVolume,
     crypt_service: Arc<CryptService>,
     _ns_lease: Option<NsMountLease>,
 }
@@ -81,19 +121,7 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
     }
 
     fn unmount(&self) {
-        let (proxy, server_end) = create_sync_proxy::<fidl_fuchsia_fs::AdminMarker>();
-        if let Err(e) = fdio::service_connect_at(
-            self.exposed_dir_proxy.as_channel(),
-            &format!("svc/{}", fidl_fuchsia_fs::AdminMarker::PROTOCOL_NAME),
-            server_end.into(),
-        ) {
-            log_error!(e:%; "StarnixVolumeProvider.Unmount failed to connect to fuchsia.fs.Admin");
-            return;
-        }
-
-        if let Err(e) = proxy.shutdown(zx::MonotonicInstant::INFINITE) {
-            log_error!(e:%; "StarnixVolumeProvider.Unmount failed at FIDL layer");
-        }
+        self.volume.unmount();
     }
 
     fn crypt_service(&self) -> Option<Arc<CryptService>> {
@@ -103,7 +131,7 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
     fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
         let (proxy, server_end) = create_sync_proxy::<DebugMarker>();
         if let Err(e) = fdio::service_connect_at(
-            self.exposed_dir_proxy.as_channel(),
+            self.volume.exposed_dir_proxy.as_channel(),
             &format!("svc/{}", DebugMarker::PROTOCOL_NAME),
             server_end.into(),
         ) {
@@ -301,6 +329,7 @@ pub fn new_remote_vol(
         log_error!("TODO(b/570047887): remotevol_in_process is not yet implemented");
         return Err(errno!(ENOTSUP));
     }
+    parse_casefold_option(&options)?;
     // TODO(https://fxbug.dev/460156877): Starnix cannot handle multiple volumes.
     let volume_provider = current_task
         .kernel()
@@ -417,10 +446,10 @@ pub fn new_remote_vol(
 
     crypt_service.set_uuid(guid);
 
-    let exposed_dir_proxy = exposed_dir_client_end.into_sync_proxy();
+    let volume = MountedVolume::new(exposed_dir_client_end.into_sync_proxy());
 
     let root = syncio::directory_open_directory_async(
-        &exposed_dir_proxy,
+        &volume.exposed_dir_proxy,
         "root",
         fio::PERM_READABLE | fio::PERM_WRITABLE,
     )
@@ -432,8 +461,7 @@ pub fn new_remote_vol(
         RemoteFs::new(root.into_channel(), rights, &options, "remotevol")?;
 
     let use_remote_ids = remotefs.use_remote_ids();
-    let remotevol =
-        RemoteVolume { remotefs, exposed_dir_proxy, crypt_service, _ns_lease: ns_lease };
+    let remotevol = RemoteVolume { remotefs, volume, crypt_service, _ns_lease: ns_lease };
     let fs =
         FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), remotevol, options)?;
 
@@ -477,7 +505,9 @@ mod test {
         .expect("RemoteFs::new failed");
         let remotevol = RemoteVolume {
             remotefs,
-            exposed_dir_proxy: fio::DirectorySynchronousProxy::new(zx::Channel::create().0),
+            volume: MountedVolume::new(fio::DirectorySynchronousProxy::new(
+                zx::Channel::create().0,
+            )),
             crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
             _ns_lease: None,
         };
@@ -619,8 +649,8 @@ mod test {
                                             .get()
                                             .and_then(Weak::upgrade)
                                             .expect("kernel alive during unmount");
-                                        // `RemoteVolume::unmount()` must finish shutting down the
-                                        // volume before `_ns_lease` is dropped.
+                                        // Volume shutdown (both on unmount and post-mount failure)
+                                        // must finish before `_ns_lease` is dropped.
                                         assert_eq!(
                                             kernel
                                                 .container_namespace
@@ -694,9 +724,8 @@ mod test {
             },
         ]);
 
-        let mount_options = || FileSystemOptions {
-            params: MountParams::parse(b"keylocation=/data/fbe_keys".into())
-                .expect("parse keylocation"),
+        let mount_options = |params: &[u8]| FileSystemOptions {
+            params: MountParams::parse(params.into()).expect("parse mount params"),
             ..Default::default()
         };
 
@@ -707,28 +736,48 @@ mod test {
             // Failing in `StarnixVolumeProvider.Mount` after `open_ns_dir()` must release the
             // acquired `/data/fbe_keys` lease so a subsequent mount can proceed.
             assert_eq!(
-                new_remote_vol(current_task, mount_options()).unwrap_err(),
+                new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
+                    .unwrap_err(),
                 errno!(EIO),
                 "expected EIO from failing StarnixVolumeProvider.Mount"
             );
+            assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 0);
 
             // Mounting succeeds once the provider succeeds, and holds the exclusive lease for the
             // lifetime of the returned `FileSystem`.
             fail_mount.store(false, Ordering::Release);
-            let fs = new_remote_vol(current_task, mount_options())
-                .expect("mount should succeed after failed mount released lease");
-            assert_eq!(new_remote_vol(current_task, mount_options()).unwrap_err(), errno!(EBUSY));
+            let fs =
+                new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys,casefold"))
+                    .expect("mount should succeed after failed mount released lease");
+            assert_eq!(
+                new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
+                    .unwrap_err(),
+                errno!(EBUSY)
+            );
+            fs.root().set_casefold(current_task, true).expect("enable casefold on volume root");
 
-            // Dropping the `FileSystem` shuts down the volume while holding the lease, then
+            // Dropping the `FileSystem` shuts down the volume once while holding the lease, then
             // releases the lease so the volume can be mounted again.
             drop(fs);
             assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 1);
-            let _remounted = new_remote_vol(current_task, mount_options())
-                .expect("remount should succeed after FileSystem drop");
+
+            // Failing in `RemoteFs::new` after `StarnixVolumeProvider.Mount` succeeds must shut
+            // down the mounted volume while still holding the lease, then release the lease.
+            assert_eq!(
+                new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
+                    .unwrap_err(),
+                errno!(EUCLEAN),
+                "expected EUCLEAN mounting casefolded volume root without casefold"
+            );
+            assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 2);
+
+            let _remounted =
+                new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys,casefold"))
+                    .expect("remount should succeed after post-mount failure released lease");
         })
         .await;
 
-        assert_eq!(shutdown_count.load(Ordering::Acquire), 2);
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 3);
         scope.shutdown();
         scope.wait().await;
         fixture.close().await;

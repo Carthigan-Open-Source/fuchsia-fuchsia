@@ -407,6 +407,10 @@ pub fn new_fs(
         return Err(errno!(EROFS));
     }
 
+    if options.params.get(FsStr::new(b"casefold")).is_some() {
+        return Err(errno!(EINVAL));
+    }
+
     let fsoffset = options.params.get_as::<u64>(b"fsoffset")?;
     let page_size = zx::system_get_page_size() as u64;
 

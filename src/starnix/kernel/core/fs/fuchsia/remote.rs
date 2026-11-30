@@ -85,10 +85,19 @@ fn is_special(file_info: &fio::FileInfo) -> bool {
     )
 }
 
+pub(super) fn parse_casefold_option(options: &FileSystemOptions) -> Result<bool, Errno> {
+    match options.params.get(FsStr::new(b"casefold")) {
+        Some(val) if val.is_empty() => Ok(true),
+        Some(_) => error!(EINVAL),
+        None => Ok(false),
+    }
+}
+
 pub fn new_remote_fs(
     current_task: &CurrentTask,
     options: FileSystemOptions,
 ) -> Result<FileSystemHandle, Errno> {
+    parse_casefold_option(&options)?;
     let kernel = current_task.kernel();
     let requested_path = std::str::from_utf8(&options.source)
         .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
@@ -512,11 +521,7 @@ impl<I: SyncIo> RemoteFs<I> {
         options: &FileSystemOptions,
         name: &'static str,
     ) -> Result<(RemoteFs<I>, Box<dyn FsNodeOps>, FsNodeInfo, u64), Errno> {
-        let casefold = match options.params.get(FsStr::new(b"casefold")) {
-            Some(val) if val.is_empty() => true,
-            Some(_) => return error!(EINVAL),
-            None => false,
-        };
+        let casefold = parse_casefold_option(options)?;
         let vfs_type = root_io
             .query_filesystem()
             .ok()
