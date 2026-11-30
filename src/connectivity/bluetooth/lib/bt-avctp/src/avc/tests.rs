@@ -176,6 +176,55 @@ fn send_stop_avc_passthrough_command(transport_mode: Transport) {
 #[test_case(Transport::Socket ; "socket")]
 #[test_case(Transport::Fidl ; "fidl")]
 #[fuchsia::test]
+fn start_avc_passthrough_writes_synchronously_and_checks_tx_labels(transport_mode: Transport) {
+    const MAX_IN_FLIGHT_TX_LABELS: usize = 16;
+
+    let (mut exec, _stream, peer, mut channel) = setup_stream_test(transport_mode);
+
+    // Calling `start_avc_passthrough_command` transmits immediately without polling the future.
+    let first_fut = peer.start_avc_passthrough_command(&[69, 0]).expect("send succeeds");
+    expect_remote_recv(
+        &mut exec,
+        &[
+            0x00, // TxLabel 0, Single 0, Command 0, Ipid 0
+            0x11, // AV PROFILE
+            0x0e, // AV PROFILE
+            0x00, // command: Control
+            0x48, // panel subunit_type 9 (<< 3), subunit_id 0
+            0x7c, // op code: passthrough
+            0x45, // keycode 69
+            0x00, // passthrough payload
+        ],
+        &mut channel,
+    );
+
+    // Exhaust the remaining 15 transaction labels (total 16 in-flight futures).
+    let mut pending = vec![first_fut];
+    for _ in 1..MAX_IN_FLIGHT_TX_LABELS {
+        pending.push(peer.start_avc_passthrough_command(&[69, 0]).expect("send succeeds"));
+    }
+
+    // The 17th concurrent command must fail synchronously with `Error::OutOfRange`.
+    assert_eq!(peer.start_avc_passthrough_command(&[69, 0]).err(), Some(Error::OutOfRange));
+
+    // Dropping one pending future releases its transaction label so a new send succeeds.
+    drop(pending.pop());
+    assert!(peer.start_avc_passthrough_command(&[69, 0]).is_ok());
+}
+
+#[fuchsia::test]
+fn start_avc_passthrough_closed_socket_fails_synchronously() {
+    let (_exec, _stream, peer, channel) = setup_stream_test(Transport::Socket);
+    drop(channel);
+    assert!(matches!(
+        peer.start_avc_passthrough_command(&[69, 0]),
+        Err(Error::PeerWrite(zx::Status::PEER_CLOSED))
+    ));
+}
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
 fn receive_register_notification_command(transport_mode: Transport) {
     let (mut exec, mut stream, _peer, mut channel) = setup_stream_test(transport_mode);
     let notif_command_packet = &[

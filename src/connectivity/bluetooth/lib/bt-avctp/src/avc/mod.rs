@@ -226,13 +226,17 @@ impl Peer {
         Ok(stream)
     }
 
-    /// Sends an AVC passthrough command to the remote peer. Returns the command response ignoring
-    /// any interim responses. Returns error if the underlying socket is closed or the command isn't
-    /// acknowledged with an interim response after 1000 ms.
-    pub async fn send_avc_passthrough_command<'a>(
-        &'a self,
-        payload: &'a [u8],
-    ) -> Result<CommandResponse> {
+    /// Sends an AVC passthrough command to the remote peer and returns a future that waits for
+    /// the command response, ignoring any interim responses.
+    ///
+    /// Writing the packet happens synchronously during this call, before returning `Ok`.
+    /// Returns an error immediately if the command cannot be sent (for example, if all AVCTP
+    /// transaction labels are exhausted or the underlying socket is closed). The returned future
+    /// resolves to `Err(Error::Timeout)` if the command is not answered within 1000 ms.
+    pub fn start_avc_passthrough_command(
+        &self,
+        payload: &[u8],
+    ) -> Result<impl Future<Output = Result<CommandResponse>> + use<>> {
         let avc_header = Header::new(
             CommandType::Control,
             u8::from(&SubunitType::Panel),
@@ -248,21 +252,33 @@ impl Peer {
 
         let mut response_stream = self.inner.send_command(buf.as_slice())?;
 
-        let timeout = MonotonicInstant::after(Peer::passthrough_command_timeout());
-        loop {
-            if let Some(resp) = response_stream
-                .next()
-                .on_timeout(timeout, || return Some(Err(Error::Timeout)))
-                .await
-            {
-                let value = CommandResponse::try_from(resp?)?;
-                if value.0 == ResponseType::Interim {
-                    continue;
+        Ok(async move {
+            let timeout = MonotonicInstant::after(Peer::passthrough_command_timeout());
+            loop {
+                if let Some(resp) = response_stream
+                    .next()
+                    .on_timeout(timeout, || return Some(Err(Error::Timeout)))
+                    .await
+                {
+                    let value = CommandResponse::try_from(resp?)?;
+                    if value.0 == ResponseType::Interim {
+                        continue;
+                    }
+                    return Ok(value);
+                } else {
+                    return Err(Error::PeerDisconnected);
                 }
-                return Ok(value);
-            } else {
-                return Err(Error::PeerDisconnected);
             }
-        }
+        })
+    }
+
+    /// Sends an AVC passthrough command to the remote peer. Returns the command response ignoring
+    /// any interim responses. Returns error if the underlying socket is closed or the command isn't
+    /// acknowledged with an interim response after 1000 ms.
+    pub async fn send_avc_passthrough_command<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> Result<CommandResponse> {
+        self.start_avc_passthrough_command(payload)?.await
     }
 }
