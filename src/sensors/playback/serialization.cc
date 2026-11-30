@@ -8,6 +8,8 @@
 #include <lib/fdio/io.h>
 #include <stdio.h>
 
+#include <utility>
+
 #include "src/sensors/playback/proto/dataset.pb.h"
 #include "src/sensors/playback/proto_conversion.h"
 
@@ -52,11 +54,11 @@ zx_status_t Serializer::Open(const std::string& dataset_name,
   }
 
   size_t header_size = header_bytes.size();
-  size_t bytes_written = ::write(fd, &header_size, sizeof(header_size));
+  ssize_t bytes_written = ::write(fd, &header_size, sizeof(header_size));
   if (bytes_written < 0) {
     FX_LOGS(ERROR) << "Serializer: Failed to write header size with error: " << errno;
     return ZX_ERR_IO;
-  } else if (bytes_written < sizeof(header_size)) {
+  } else if (std::cmp_less(bytes_written, sizeof(header_size))) {
     FX_LOGS(ERROR) << "Serializer: Failed to write header size.";
     return ZX_ERR_IO;
   }
@@ -65,7 +67,7 @@ zx_status_t Serializer::Open(const std::string& dataset_name,
   if (bytes_written < 0) {
     FX_LOGS(ERROR) << "Serializer: Failed to write header bytes with error: " << errno;
     return ZX_ERR_IO;
-  } else if (bytes_written < header_size) {
+  } else if (std::cmp_less(bytes_written, header_size)) {
     FX_LOGS(ERROR) << "Serializer: Failed to write all header bytes.";
     return ZX_ERR_IO;
   }
@@ -92,11 +94,11 @@ zx_status_t Serializer::WriteEvent(const SensorEvent& event,
   }
 
   size_t event_size = event_bytes.size();
-  size_t bytes_written = ::write(*fd_, &event_size, sizeof(event_size));
+  ssize_t bytes_written = ::write(*fd_, &event_size, sizeof(event_size));
   if (bytes_written < 0) {
     FX_LOGS(ERROR) << "Serializer: Failed to write event size with error: " << errno;
     return ZX_ERR_IO;
-  } else if (bytes_written < sizeof(event_size)) {
+  } else if (std::cmp_less(bytes_written, sizeof(event_size))) {
     FX_LOGS(ERROR) << "Serializer: Failed to write event size.";
     return ZX_ERR_IO;
   }
@@ -105,7 +107,7 @@ zx_status_t Serializer::WriteEvent(const SensorEvent& event,
   if (bytes_written < 0) {
     FX_LOGS(ERROR) << "Serializer: Failed to write event bytes with error: " << errno;
     return ZX_ERR_IO;
-  } else if (bytes_written < event_size) {
+  } else if (std::cmp_less(bytes_written, event_size)) {
     FX_LOGS(ERROR) << "Serializer: Failed to write all event bytes.";
     return ZX_ERR_IO;
   }
@@ -121,11 +123,11 @@ zx_status_t Deserializer::Open(std::string& dataset_name, std::vector<SensorInfo
   }
 
   size_t header_size;
-  size_t bytes_read = ::read(fd, &header_size, sizeof(header_size));
+  ssize_t bytes_read = ::read(fd, &header_size, sizeof(header_size));
   if (bytes_read < 0) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read header size with error: " << errno;
     return ZX_ERR_IO;
-  } else if (bytes_read < sizeof(header_size)) {
+  } else if (std::cmp_less(bytes_read, sizeof(header_size))) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read header size.";
     return ZX_ERR_BAD_STATE;
   }
@@ -136,7 +138,7 @@ zx_status_t Deserializer::Open(std::string& dataset_name, std::vector<SensorInfo
   if (bytes_read < 0) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read header bytes with error: " << errno;
     return ZX_ERR_IO;
-  } else if (bytes_read < header_size) {
+  } else if (std::cmp_less(bytes_read, header_size)) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read all header bytes.";
     return ZX_ERR_BAD_STATE;
   }
@@ -166,14 +168,14 @@ fit::result<zx_status_t, RecordedSensorEvent> Deserializer::ReadEvent() {
   }
 
   size_t event_size;
-  size_t bytes_read = ::read(*fd_, &event_size, sizeof(event_size));
+  ssize_t bytes_read = ::read(*fd_, &event_size, sizeof(event_size));
   if (bytes_read == 0) {
     // End of file, return "error" ZX_OK.
     return fit::error(ZX_OK);
   } else if (bytes_read < 0) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read event size with error: " << errno;
     return fit::error(ZX_ERR_IO);
-  } else if (bytes_read < sizeof(event_size)) {
+  } else if (std::cmp_less(bytes_read, sizeof(event_size))) {
     FX_LOGS(ERROR) << "Deserializer: Couldn't read complete event size.";
     return fit::error(ZX_ERR_BAD_STATE);
   }
@@ -188,7 +190,7 @@ fit::result<zx_status_t, RecordedSensorEvent> Deserializer::ReadEvent() {
   } else if (bytes_read < 0) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read event with error: " << errno;
     return fit::error(ZX_ERR_IO);
-  } else if (bytes_read < event_size) {
+  } else if (std::cmp_less(bytes_read, event_size)) {
     FX_LOGS(ERROR) << "Deserializer: Failed to read all event bytes.";
     return fit::error(ZX_ERR_BAD_STATE);
   }

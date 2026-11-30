@@ -6,9 +6,17 @@
 
 #include <fcntl.h>
 #include <fidl/fuchsia.hardware.sensors/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/fdio/io.h>
+#include <lib/fdio/namespace.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/vfs/cpp/pseudo_dir.h>
+#include <lib/vfs/cpp/pseudo_file.h>
 #include <stdio.h>
+
+#include <memory>
 
 #include <gtest/gtest.h>
 
@@ -339,6 +347,44 @@ class SensorsPlaybackSerializationTest : public testing::Test {
   void TearDown() override { unlink(kTestDatasetPath); }
 };
 
+namespace {
+
+const char kSizeLimitedDirectoryPath[] = "/size_limited";
+const char kSizeLimitedDatasetPath[] = "/size_limited/dataset";
+
+// Binds a directory into this component's namespace at kSizeLimitedDirectoryPath containing a
+// single writable file, "dataset", that fails writes at or beyond |max_file_size| bytes with
+// ZX_ERR_NO_SPACE. The directory is served on its own thread because Serializer performs blocking
+// I/O.
+class SizeLimitedDirectory {
+ public:
+  explicit SizeLimitedDirectory(size_t max_file_size) {
+    auto file = std::make_unique<vfs::PseudoFile>(
+        max_file_size, [](std::vector<uint8_t>* output, size_t max_bytes) { return ZX_OK; },
+        [](const std::vector<uint8_t>& input) { return ZX_OK; });
+    ZX_ASSERT(dir_.AddEntry("dataset", std::move(file)) == ZX_OK);
+    auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    ZX_ASSERT(dir_.Serve(fuchsia_io::kPermReadable | fuchsia_io::kPermWritable, std::move(server),
+                         loop_.dispatcher()) == ZX_OK);
+    ZX_ASSERT(loop_.StartThread("size-limited-directory") == ZX_OK);
+    ZX_ASSERT(fdio_ns_get_installed(&ns_) == ZX_OK);
+    ZX_ASSERT(fdio_ns_bind(ns_, kSizeLimitedDirectoryPath, client.TakeChannel().release()) ==
+              ZX_OK);
+  }
+
+  ~SizeLimitedDirectory() {
+    EXPECT_EQ(fdio_ns_unbind(ns_, kSizeLimitedDirectoryPath), ZX_OK);
+    loop_.Shutdown();
+  }
+
+ private:
+  vfs::PseudoDir dir_;
+  async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  fdio_ns_t* ns_ = nullptr;
+};
+
+}  // namespace
+
 TEST_F(SensorsPlaybackSerializationTest, SerializeDeserializeTest) {
   const std::string dataset_name = "Test Dataset";
   std::vector<SensorInfo> sensor_list;
@@ -392,6 +438,46 @@ TEST_F(SensorsPlaybackSerializationTest, DeserializeFailureNoSuchFile) {
   Deserializer deserializer("FileThatDoesNotExist");
 
   ASSERT_EQ(deserializer.Open(read_dataset_name, read_sensor_list), ZX_ERR_IO);
+}
+
+TEST_F(SensorsPlaybackSerializationTest, DeserializeFailureReadError) {
+  std::string read_dataset_name;
+  std::vector<SensorInfo> read_sensor_list;
+  // A directory can be opened read-only, but read() on it fails.
+  Deserializer deserializer("/tmp");
+
+  ASSERT_EQ(deserializer.Open(read_dataset_name, read_sensor_list), ZX_ERR_IO);
+}
+
+TEST_F(SensorsPlaybackSerializationTest, SerializeFailureWriteError) {
+  const std::string dataset_name = "Test Dataset";
+  std::vector<SensorInfo> sensor_list;
+  std::vector<SensorEvent> event_list;
+
+  sensor_list.push_back(CreateAccelerometer(kAccelSensorId));
+  CreateAccelerometerEvents(kAccelSensorId, event_list);
+
+  std::string header_bytes;
+  ASSERT_TRUE(CreateDatasetHeader(dataset_name, sensor_list).SerializeToString(&header_bytes));
+  const size_t header_end = sizeof(size_t) + header_bytes.size();
+
+  // Each of these file size limits makes a different write() fail: the header size, the header,
+  // the event size, and then the event.
+  for (size_t max_file_size : {size_t{0}, sizeof(size_t)}) {
+    SCOPED_TRACE(max_file_size);
+    SizeLimitedDirectory dir(max_file_size);
+    Serializer serializer(kSizeLimitedDatasetPath);
+
+    EXPECT_EQ(serializer.Open(dataset_name, sensor_list), ZX_ERR_IO);
+  }
+  for (size_t max_file_size : {header_end, header_end + sizeof(size_t)}) {
+    SCOPED_TRACE(max_file_size);
+    SizeLimitedDirectory dir(max_file_size);
+    Serializer serializer(kSizeLimitedDatasetPath);
+
+    ASSERT_EQ(serializer.Open(dataset_name, sensor_list), ZX_OK);
+    EXPECT_EQ(serializer.WriteEvent(event_list.front()), ZX_ERR_IO);
+  }
 }
 
 TEST_F(SensorsPlaybackSerializationTest, DeserializeFailureReadWhenFileNotOpen) {

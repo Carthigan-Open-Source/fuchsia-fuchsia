@@ -50,6 +50,9 @@ test("serialization_test") {
   sources = [ "serialization_unittest.cc" ]
   deps = [
     ":serialization",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/vfs/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/sys/test_runners:tmp_storage",
     "//third_party/googletest:gtest",
