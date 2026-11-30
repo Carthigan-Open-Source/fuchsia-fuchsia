@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -13,6 +14,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <linux/bpf.h>
 #include <linux/capability.h>
 
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
@@ -30,6 +32,16 @@ constexpr bool kMlockAlwaysOnFault = true;
 #else
 constexpr bool kMlockAlwaysOnFault = false;
 #endif
+
+// Creates a BPF ring buffer of `size` bytes. Returns an invalid fd on failure, with `errno` set.
+static fbl::unique_fd CreateRingBuffer(size_t size) {
+  // BPF_MAP_TYPE_RINGBUF, which the host sysroot's headers predate.
+  constexpr uint32_t kBpfMapTypeRingbuf = 27;
+  union bpf_attr attr = {};
+  attr.map_type = kBpfMapTypeRingbuf;
+  attr.max_entries = static_cast<uint32_t>(size);
+  return fbl::unique_fd(static_cast<int>(syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr))));
+}
 
 class MlockProcTest : public ProcTestBase {
  protected:
@@ -514,6 +526,120 @@ TEST_F(MlockProcTest, MlockStopsPopulatingAtProtNoneMapping) {
     EXPECT_EQ(GetRss(start), page_size);
   }
   EXPECT_EQ(GetRss(last_page), 0u);
+}
+
+TEST_F(MlockProcTest, MlockSkipsSpecialMappings) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // The special mappings provided by the kernel are never locked.
+  auto vdso = reinterpret_cast<void*>(getauxval(AT_SYSINFO_EHDR));
+  if (!vdso) {
+    GTEST_SKIP() << "No vDSO";
+  }
+  EXPECT_THAT(mlock(vdso, page_size), SyscallSucceeds());
+  auto smap = FindMemoryMappingExt(vdso);
+  ASSERT_NE(smap, std::nullopt);
+  EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
+}
+
+TEST_F(MlockProcTest, MlockSkipsRingBuffers) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // The data pages of a BPF ring buffer are never locked (they aren't backed by a VMO on Starnix,
+  // so they can't be pinned).
+  fbl::unique_fd ringbuf = CreateRingBuffer(page_size);
+  if (!ringbuf.is_valid()) {
+    if (errno == EPERM || errno == EACCES) {
+      GTEST_SKIP() << "Can't create a BPF ring buffer: " << strerror(errno);
+    }
+    FAIL() << "BPF_MAP_CREATE failed: " << strerror(errno);
+  }
+  // The producer page and the data pages, mapped twice.
+  const size_t size = page_size + 2 * page_size;
+  auto data =
+      test_helper::ScopedMMap::MMap(nullptr, size, PROT_READ, MAP_SHARED, ringbuf.get(), page_size);
+  ASSERT_THAT(data, SyscallResultIsOk());
+  EXPECT_THAT(mlock(data->mapping(), size), SyscallSucceeds());
+  auto smap = FindMemoryMappingExt(data->mapping());
+  ASSERT_NE(smap, std::nullopt);
+  EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
+}
+
+TEST_F(MlockProcTest, MlockSkipsRingBuffersInMixedRange) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  fbl::unique_fd ringbuf = CreateRingBuffer(page_size);
+  if (!ringbuf.is_valid()) {
+    if (errno == EPERM || errno == EACCES) {
+      GTEST_SKIP() << "Can't create a BPF ring buffer: " << strerror(errno);
+    }
+    FAIL() << "BPF_MAP_CREATE failed: " << strerror(errno);
+  }
+  // Place a BPF ring buffer between two private anonymous pages in a single contiguous range.
+  const size_t ringbuf_size = page_size + 2 * page_size;
+  const size_t total_size = page_size + ringbuf_size + page_size;
+  uint8_t* start;
+  auto mapping = MapIsolated(total_size, &start);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  uint8_t* ringbuf_addr = start + page_size;
+  uint8_t* after_addr = ringbuf_addr + ringbuf_size;
+  ASSERT_EQ(
+      mmap(ringbuf_addr, ringbuf_size, PROT_READ, MAP_SHARED | MAP_FIXED, ringbuf.get(), page_size),
+      ringbuf_addr)
+      << strerror(errno);
+
+  ASSERT_THAT(mlock(start, total_size), SyscallSucceeds());
+
+  for (uint8_t* page : {start, after_addr}) {
+    auto smap = FindMemoryMappingExt(page);
+    ASSERT_NE(smap, std::nullopt);
+    EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
+    if (!kMlockAlwaysOnFault) {
+      EXPECT_EQ(GetRss(page), page_size);
+    }
+  }
+  auto ringbuf_smap = FindMemoryMappingExt(ringbuf_addr);
+  ASSERT_NE(ringbuf_smap, std::nullopt);
+  EXPECT_FALSE(ringbuf_smap->ContainsFlag("lo")) << *ringbuf_smap;
+
+  EXPECT_THAT(munlock(start, total_size), SyscallSucceeds());
+}
+
+TEST_F(MlockProcTest, MlockSkippedMappingsCountTowardRlimit) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  auto vdso = reinterpret_cast<void*>(getauxval(AT_SYSINFO_EHDR));
+  if (!vdso) {
+    GTEST_SKIP() << "No vDSO";
+  }
+
+  struct rlimit rlim;
+  ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+  if (rlim.rlim_max < page_size && !test_helper::HasCapabilityEffective(CAP_SYS_RESOURCE)) {
+    GTEST_SKIP() << "RLIMIT_MEMLOCK max too small to lock one page";
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([page_size, rlim, vdso] {
+    struct rlimit target = {
+        .rlim_cur = page_size,
+        .rlim_max = std::max<rlim_t>(rlim.rlim_max, page_size),
+    };
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &target), SyscallSucceeds());
+
+    test_helper::UnsetCapabilityEffective(CAP_IPC_LOCK);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_IPC_LOCK));
+
+    // Under the limit, mlock() on the vDSO succeeds without consuming RLIMIT_MEMLOCK.
+    ASSERT_THAT(mlock(vdso, page_size), SyscallSucceeds());
+
+    // Locking an anonymous page fills the 1-page RLIMIT_MEMLOCK quota.
+    uint8_t* start;
+    auto mapping = MapIsolated(page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, page_size), SyscallSucceeds());
+
+    // Now the vDSO's size pushes the request past RLIMIT_MEMLOCK.
+    EXPECT_THAT(mlock(vdso, page_size), SyscallFailsWithErrno(ENOMEM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 class MlockProtTest : public MlockProcTest,

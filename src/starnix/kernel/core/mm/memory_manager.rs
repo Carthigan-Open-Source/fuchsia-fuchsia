@@ -2779,6 +2779,10 @@ impl MemoryManagerState {
             // Handle mappings that extend past the region to be locked.
             range.end = std::cmp::min(range.end, end_addr);
 
+            if !self.can_lock(context, &mapping) {
+                continue;
+            }
+
             // PROT_NONE mappings generate ENOMEM but are left locked.
             if !mapping
                 .flags()
@@ -2822,13 +2826,21 @@ impl MemoryManagerState {
             released_mappings.extend(self.mappings.insert(range, mapping));
         }
 
-        // Apply the hint before populating, so that a populate failure does not skip it.
+        // Apply the hint before populating, so that a populate failure does not skip it. It only
+        // applies to the locked mappings, so that the ones that can't be locked are left alone.
         match kernel.features.mlock_pin_flavor {
             MlockPinFlavor::VmarAlwaysNeed => {
-                context
-                    .user_vmar
-                    .op_range(zx::VmarOp::ALWAYS_NEED, start_addr.ptr(), end_addr - start_addr)
-                    .map_err(Self::mlock_op_range_status_to_errno)?;
+                for (range, mapping) in self.mappings.range(start_addr..end_addr) {
+                    if !mapping.flags().contains(MappingFlags::LOCKED) {
+                        continue;
+                    }
+                    let start = std::cmp::max(range.start, start_addr);
+                    let end = std::cmp::min(range.end, end_addr);
+                    context
+                        .user_vmar
+                        .op_range(zx::VmarOp::ALWAYS_NEED, start.ptr(), end - start)
+                        .map_err(Self::mlock_op_range_status_to_errno)?;
+                }
             }
             // The shadow process doesn't use any vmar-level operations to pin memory.
             MlockPinFlavor::Noop | MlockPinFlavor::ShadowProcess => (),
@@ -2839,7 +2851,8 @@ impl MemoryManagerState {
 
     /// Populates the locked `range`, as required by mlock(2). `range` must be page-aligned and
     /// already materialized in `user_vmar` (e.g., by `lock_range()`). Populating stops at the
-    /// first `PROT_NONE` mapping.
+    /// first `PROT_NONE` mapping. Mappings that aren't locked (e.g. the ones that can't be locked)
+    /// are skipped.
     fn populate_locked_range(
         &self,
         context: &MappingContext,
@@ -2854,6 +2867,10 @@ impl MemoryManagerState {
             let sub_end = std::cmp::min(range.end, end_addr);
             debug_assert!(sub_start < sub_end, "mappings.range() yields intersecting ranges");
             let sub_len = sub_end - sub_start;
+
+            if !mapping.flags().contains(MappingFlags::LOCKED) {
+                continue;
+            }
 
             // Private mappings that are writable in the VMAR are committed. Unmodified private
             // file mappings are prefetched instead, as COMMIT would break copy-on-write without
@@ -2949,6 +2966,21 @@ impl MemoryManagerState {
             ),
         };
         shadow_process.pin_pages(vmo, offset, range.end - range.start)
+    }
+
+    /// Returns whether `mapping` can be locked. The vDSO and vvar are never locked, and neither is
+    /// memory that isn't backed by a VMO (e.g. BPF ring buffers), which can't be pinned. Locking a
+    /// range that contains such mappings succeeds without locking them.
+    fn can_lock(&self, context: &MappingContext, mapping: &Mapping) -> bool {
+        if matches!(mapping.name(), MappingNameRef::Vdso | MappingNameRef::Vvar) {
+            return false;
+        }
+        match self.get_mapping_backing(mapping) {
+            MappingBacking::Memory(m) => m.memory().as_vmo().is_some(),
+            MappingBacking::PrivateAnonymous => {
+                context.private_anonymous.backing.as_vmo().is_some()
+            }
+        }
     }
 
     /// Re-establishes the mlock pin for the locked `mapping` covering `range` after its backing
