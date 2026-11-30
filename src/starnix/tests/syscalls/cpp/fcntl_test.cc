@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -438,6 +439,41 @@ TEST(FcntlTest, CloseRangeUnshare) {
   // Because the child passed CLOSE_RANGE_UNSHARE, the parent's FD table is unaffected.
   EXPECT_THAT(fcntl(fd0.get(), F_GETFD), SyscallSucceeds());
   EXPECT_THAT(fcntl(fd1.get(), F_GETFD), SyscallSucceeds());
+}
+
+TEST(FcntlTest, GetFlExcludesCloexecAndCreationFlags) {
+  auto mask = [](int flags, int bits) {
+    return static_cast<int>(static_cast<unsigned int>(flags) & static_cast<unsigned int>(bits));
+  };
+
+  test_helper::ScopedTempDir temp_dir;
+  std::string path = temp_dir.path() + "/file";
+
+  fbl::unique_fd fd(SAFE_SYSCALL(
+      open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_CLOEXEC, 0600)));
+
+  int fd_flags = SAFE_SYSCALL(fcntl(fd.get(), F_GETFD));
+  EXPECT_EQ(mask(fd_flags, FD_CLOEXEC), FD_CLOEXEC);
+
+  int file_flags = SAFE_SYSCALL(fcntl(fd.get(), F_GETFL));
+  EXPECT_EQ(mask(file_flags, O_ACCMODE), O_RDWR);
+  EXPECT_EQ(mask(file_flags, O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC), 0);
+
+  // Reopening without O_CLOEXEC and installing via dup3(..., O_CLOEXEC) should preserve both
+  // F_GETFL and F_GETFD identically.
+  fbl::unique_fd reopened(SAFE_SYSCALL(open(path.c_str(), mask(file_flags, O_ACCMODE))));
+  ASSERT_THAT(dup3(reopened.get(), fd.get(), O_CLOEXEC), SyscallSucceeds());
+  reopened.reset();
+
+  EXPECT_EQ(SAFE_SYSCALL(fcntl(fd.get(), F_GETFD)), fd_flags);
+  EXPECT_EQ(SAFE_SYSCALL(fcntl(fd.get(), F_GETFL)), file_flags);
+
+  fbl::unique_fd opath_fd(
+      SAFE_SYSCALL(open(temp_dir.path().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)));
+  EXPECT_EQ(mask(SAFE_SYSCALL(fcntl(opath_fd.get(), F_GETFD)), FD_CLOEXEC), FD_CLOEXEC);
+  int opath_flags = SAFE_SYSCALL(fcntl(opath_fd.get(), F_GETFL));
+  EXPECT_EQ(mask(opath_flags, O_PATH | O_DIRECTORY), O_PATH | O_DIRECTORY);
+  EXPECT_EQ(mask(opath_flags, O_CLOEXEC), 0);
 }
 
 }  // namespace
