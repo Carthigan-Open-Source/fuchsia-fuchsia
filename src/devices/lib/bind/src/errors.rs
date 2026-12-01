@@ -5,7 +5,7 @@
 use crate::bytecode_encoder::error::BindRulesEncodeError;
 use crate::compiler::dependency_graph::DependencyError;
 use crate::compiler::{BindRulesDecodeError, CompilerError};
-use crate::debugger::{debugger, offline_debugger};
+use crate::debugger::offline_debugger;
 use crate::interpreter::common::BytecodeError;
 use crate::linter::LinterError;
 use crate::parser::common::{BindParserError, CompoundIdentifier};
@@ -320,79 +320,6 @@ impl From<offline_debugger::DebuggerError> for UserError {
             offline_debugger::DebuggerError::InvalidValueSymbol(symbol) => UserError::new(
                 "E306",
                 &format!("Symbol is not a valid value type: `{:?}`.", symbol),
-                None,
-                true,
-            ),
-        }
-    }
-}
-
-impl From<debugger::DebuggerError> for UserError {
-    fn from(error: debugger::DebuggerError) -> Self {
-        match error {
-            debugger::DebuggerError::BindFlagsNotSupported => {
-                UserError::new("E001", "The BIND_FLAGS property is not supported.", None, false)
-            }
-            debugger::DebuggerError::InvalidCondition(condition) => UserError::new(
-                "E002",
-                &format!("A bind rules instruction contained an invalid condition: {}.", condition),
-                None,
-                true,
-            ),
-            debugger::DebuggerError::InvalidOperation(operation) => UserError::new(
-                "E003",
-                &format!("A bind rules instruction contained an invalid operation: {}.", operation),
-                None,
-                true,
-            ),
-            debugger::DebuggerError::InvalidAstLocation(ast_location) => UserError::new(
-                "E004",
-                &format!(
-                    "A bind rules instruction contained an invalid AST location: {}.",
-                    ast_location
-                ),
-                None,
-                true,
-            ),
-            debugger::DebuggerError::IncorrectAstLocation => UserError::new(
-                "E005",
-                "The debugger only works with bind rules written in the new bind language.",
-                None,
-                false,
-            ),
-            debugger::DebuggerError::MissingLabel => UserError::new(
-                "E006",
-                "The bind rules contained a GOTO with no matching LABEL.",
-                None,
-                true,
-            ),
-            debugger::DebuggerError::MissingBindProtocol => UserError::new(
-                "E007",
-                concat!(
-                    "Device doesn't have a BIND_PROTOCOL property. ",
-                    "The outcome of the bind rules would depend on the device's protocol_id."
-                ),
-                None,
-                false,
-            ),
-            debugger::DebuggerError::NoOutcome => UserError::new(
-                "E008",
-                "Reached the end of the instructions without binding or aborting.",
-                None,
-                true,
-            ),
-            debugger::DebuggerError::DuplicateKey(key) => UserError::new(
-                "E009",
-                &format!("The device has multiple values for the key {:#06x}.", key),
-                None,
-                false,
-            ),
-            debugger::DebuggerError::IncorrectCondition => {
-                UserError::new("E010", "An incorrect condition type was encountered.", None, true)
-            }
-            debugger::DebuggerError::InvalidDeprecatedKey(key) => UserError::new(
-                "E011",
-                &format!("The bind rules contained an invalid deprecated key: {:#06x}.", key),
                 None,
                 true,
             ),

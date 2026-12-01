@@ -3,8 +3,5 @@
 // found in the LICENSE file.
 
 pub mod debug_dump;
-pub mod debugger;
 pub mod device_specification;
 pub mod offline_debugger;
-
-pub use self::debugger::debug;

@@ -38,7 +38,6 @@ rustc_library(
         "src/compiler/test_lib.rs",
         "src/ddk_bind_constants.rs",
         "src/debugger/debug_dump.rs",
-        "src/debugger/debugger.rs",
         "src/debugger/device_specification.rs",
         "src/debugger/mod.rs",
         "src/debugger/offline_debugger.rs",
