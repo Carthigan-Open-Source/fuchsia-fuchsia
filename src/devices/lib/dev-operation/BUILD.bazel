@@ -25,6 +25,7 @@ fx_cc_source_library_zx(
         "include/lib/operation/helpers/intrusive_double_list.h",
         "include/lib/operation/helpers/intrusive_pointer_traits.h",
         "include/lib/operation/helpers/macros.h",
+        "include/lib/operation/nand.h",
         "include/lib/operation/operation.h",
     ],
     implementation_deps = ["//zircon/system/ulib/zx"],
