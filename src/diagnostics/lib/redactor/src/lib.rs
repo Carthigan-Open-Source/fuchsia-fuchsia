@@ -3,16 +3,16 @@
 // found in the LICENSE file.
 
 //! Shared `#![no_std]` in-process redaction and hashing utilities for network
-//! identifiers (MAC addresses, BSSIDs, and SSIDs).
+//! identifiers.
 //!
 //! This crate is `#![no_std]` so that platform-agnostic base crates such as
 //! `net-types` and `ieee80211` can implement [`Redactable`] directly and share
 //! a single process-global [`Redactor`] state machine.
 //!
 //! Responsibilities are split in two:
-//! - A [`Redactor`] only *obscures data*: it maps the 6 octets of a MAC/BSSID
-//!   to 6 octets safe to display, and an SSID to a fixed-size digest. It never
-//!   decides how those bytes are rendered.
+//! - A [`Redactor`] only *obscures data*: it maps plaintext data bytes into
+//!   obscured bytes that are safe to display. It never decides how those bytes
+//!   are rendered.
 //! - A [`Redactable`] type owns its string representation. It provides its
 //!   raw formatting in [`Redactable::fmt_unredacted`] and formats the bytes
 //!   returned by a [`Redactor`] in [`Redactable::fmt_redacted`]; its
@@ -25,12 +25,12 @@
 //!
 //! When initialized at component startup on `user` and `userdebug` builds:
 //! - [`set_masking_redactor`] synchronously installs [`MaskingRedactor`], which
-//!   preserves the first 3 OUI octets of a MAC and zeroes everything else,
-//!   before the per-boot salt arrives.
+//!   preserves non-sensitive prefixes (e.g. the 3 OUI octets of a MAC) and
+//!   zeroes everything else, before the per-boot salt arrives.
 //! - [`set_salted_redactor`] transitions the global redactor to
-//!   [`SaltedRedactor`], which preserves the first 3 OUI octets of a MAC/BSSID
-//!   and replaces the last 3 octets (and the SSID) with a salted SHA-256
-//!   digest keyed by a 32-byte per-boot random salt.
+//!   [`SaltedRedactor`], which preserves those non-sensitive prefixes and
+//!   replaces the remaining bytes with a salted SHA-256 digest keyed by a
+//!   32-byte per-boot random salt.
 
 #![deny(missing_docs)]
 #![cfg_attr(not(test), no_std)]
@@ -44,6 +44,9 @@ pub const SALT_LEN: usize = 32;
 
 /// Length in bytes of an IEEE 802.3 / 802.11 MAC address or BSSID.
 pub const MAC_LEN: usize = 6;
+
+/// Length in bytes of an IPv6 address.
+pub const IPV6_ADDR_LEN: usize = 16;
 
 /// Length in bytes of the digest a [`Redactor`] produces for an SSID.
 pub const SSID_DIGEST_LEN: usize = 8;
@@ -59,6 +62,9 @@ const MAC_DOMAIN_TAG: &[u8] = b"fuchsia-diagnostics-redact-mac-v1";
 
 /// Domain separation tag for SSID hashing.
 const SSID_DOMAIN_TAG: &[u8] = b"fuchsia-diagnostics-redact-ssid-v1";
+
+/// Domain separation tag for IPv6 address hashing.
+const IPV6_ADDR_DOMAIN_TAG: &[u8] = b"fuchsia-diagnostics-redact-ipv6-addr-v1";
 
 /// States of the global redactor state machine, modeled after
 /// `log::set_logger`.
@@ -126,7 +132,7 @@ fn maybe_change_redactor_state(expected: State, target: State) -> bool {
 /// mut` is needed.
 static GLOBAL_SALT: [AtomicU8; SALT_LEN] = [const { AtomicU8::new(0) }; SALT_LEN];
 
-/// Strategy for obscuring MAC addresses, BSSIDs, and SSIDs.
+/// Strategy for obscuring sensitive identifiers.
 ///
 /// A redactor transforms data; it does not format it. The [`Redactable`] type
 /// that owns the value decides how the returned bytes are rendered.
@@ -139,11 +145,17 @@ pub trait Redactor: Send + Sync {
 
     /// Returns a fixed-size digest that may be displayed in place of `ssid`.
     fn redact_ssid(&self, ssid: &[u8]) -> [u8; SSID_DIGEST_LEN];
+
+    /// Returns the 16 octets that may be displayed in place of `octets`.
+    ///
+    /// Implementations preserve special prefixes so the address category
+    /// remains identifiable after redaction.
+    fn redact_ipv6_addr(&self, octets: [u8; IPV6_ADDR_LEN]) -> [u8; IPV6_ADDR_LEN];
 }
 
-/// A [`Redactor`] that preserves the first 3 OUI vendor octets of a MAC and
-/// zeroes the remaining 3 octets, and zeroes SSID digests. Used in the window
-/// between component startup and the per-boot salt becoming available.
+/// A [`Redactor`] that preserves non-sensitive prefixes (e.g. the 3 OUI octets
+/// of a MAC) and zeroes the remaining bytes. Used in the window between
+/// component startup and the per-boot salt becoming available.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaskingRedactor;
 
@@ -155,13 +167,19 @@ impl Redactor for MaskingRedactor {
     fn redact_ssid(&self, _ssid: &[u8]) -> [u8; SSID_DIGEST_LEN] {
         [0; SSID_DIGEST_LEN]
     }
+
+    fn redact_ipv6_addr(&self, octets: [u8; IPV6_ADDR_LEN]) -> [u8; IPV6_ADDR_LEN] {
+        let prefix_len = ipv6_preserved_prefix_len(octets);
+        let mut out = [0; IPV6_ADDR_LEN];
+        out[..prefix_len].copy_from_slice(&octets[..prefix_len]);
+        out
+    }
 }
 
 /// A [`Redactor`] that hashes identifiers using a 32-byte per-boot secret salt.
 ///
-/// For MAC addresses and BSSIDs, the first 3 octets (hardware vendor OUI
-/// prefix) are preserved and the last 3 octets are replaced with the first
-/// 3 octets of the salted SHA-256 digest of the full 6-octet address.
+/// Non-sensitive prefixes are preserved and the remaining octets are replaced
+/// with leading octets of the salted SHA-256 digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaltedRedactor {
     salt: [u8; SALT_LEN],
@@ -199,11 +217,27 @@ impl Redactor for SaltedRedactor {
         out.copy_from_slice(&digest[..SSID_DIGEST_LEN]);
         out
     }
+
+    fn redact_ipv6_addr(&self, octets: [u8; IPV6_ADDR_LEN]) -> [u8; IPV6_ADDR_LEN] {
+        let prefix_len = ipv6_preserved_prefix_len(octets);
+        if prefix_len == IPV6_ADDR_LEN {
+            return octets;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(IPV6_ADDR_DOMAIN_TAG);
+        hasher.update(self.salt);
+        hasher.update(octets);
+        let digest = hasher.finalize();
+        let mut out = [0; IPV6_ADDR_LEN];
+        out[..prefix_len].copy_from_slice(&octets[..prefix_len]);
+        out[prefix_len..].copy_from_slice(&digest[..IPV6_ADDR_LEN - prefix_len]);
+        if prefix_len == 0 { avoid_special_ipv6_prefix(out) } else { out }
+    }
 }
 
-/// Trait implemented by identifier types (such as MAC addresses, BSSIDs, and
-/// SSIDs) whose `Display` and `Debug` representations support redaction via the
-/// global [`Redactor`].
+/// Trait implemented by identifier types (such as MAC addresses, BSSIDs,
+/// SSIDs, and IPv6 addresses) whose `Display` and `Debug` representations
+/// support redaction via the global [`Redactor`].
 ///
 /// Implementors provide the raw formatting in [`Redactable::fmt_unredacted`]
 /// and the redacted formatting in [`Redactable::fmt_redacted`]; their
@@ -218,10 +252,10 @@ pub trait Redactable {
 
     /// Formats `self` after obscuring it with the provided [`Redactor`].
     ///
-    /// Implementations should pass their data through [`Redactor::redact_mac`]
-    /// or [`Redactor::redact_ssid`], render the result the same way
-    /// [`Redactable::fmt_unredacted`] renders the raw data, and append
-    /// [`REDACTED_MARKER`].
+    /// Implementations should pass their data through [`Redactor::redact_mac`],
+    /// [`Redactor::redact_ssid`], or [`Redactor::redact_ipv6_addr`], render the
+    /// result the same way [`Redactable::fmt_unredacted`] renders the raw data,
+    /// and append [`REDACTED_MARKER`].
     fn fmt_redacted(&self, redactor: &dyn Redactor, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 
     /// Formats `self` through the active global [`Redactor`] if one has been
@@ -338,9 +372,44 @@ macro_rules! impl_debug_via_redactable {
     };
 }
 
+// Returns the number of leading octets that should be preserved by redaction
+// so that the IPv6 address category stays identifiable.
+//
+// Guaranteed to be less than or equal to `IPV6_ADDR_LEN`.
+const fn ipv6_preserved_prefix_len(octets: [u8; IPV6_ADDR_LEN]) -> usize {
+    match octets {
+        // Unspecified (`::`) and loopback (`::1`) carry no host-identifying
+        // bits and stay unredacted.
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 | 1] => IPV6_ADDR_LEN,
+        // Multicast (`ff00::/8`) preserves the 2-octet `ffXX` flags/scope
+        // prefix (including interface- and link-local multicast, since
+        // solicited-node multicast embeds low-order unicast/MAC bits).
+        [0xff, ..] => 2,
+        // Link-local unicast (`fe80::/10`, i.e. `fe80`..=`febf`) preserves the
+        // first 2 octets.
+        [0xfe, 0x80..=0xbf, ..] => 2,
+        // IPv4-mapped IPv6 (`::ffff:0:0/96`) preserves the 12-octet `::ffff:`
+        // prefix and redacts the 4 embedded IPv4 octets.
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ..] => 12,
+        // Everything else is fully redacted.
+        _ => 0,
+    }
+}
+
+// Adjusts `octets` if it begins with one of the preserved special IPv6
+// prefixes (`00`, `fe`, or `ff`) so that a general IPv6 address never hashes
+// into an address that looks special after redaction.
+const fn avoid_special_ipv6_prefix(mut octets: [u8; IPV6_ADDR_LEN]) -> [u8; IPV6_ADDR_LEN] {
+    if ipv6_preserved_prefix_len(octets) != 0 {
+        octets[0] ^= 0x80;
+    }
+    octets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
 
     const TEST_SALT_1: [u8; SALT_LEN] = [0x11; SALT_LEN];
     const TEST_SALT_2: [u8; SALT_LEN] = [0x22; SALT_LEN];
@@ -465,6 +534,73 @@ mod tests {
         assert_eq!(hashed_1, format_with_redactor(&ssid_1, &r1));
         assert_ne!(hashed_1, format_with_redactor(&ssid_2, &r1));
         assert_ne!(hashed_1, format_with_redactor(&ssid_1, &r2));
+    }
+
+    fn parse_ipv6(s: &str) -> [u8; IPV6_ADDR_LEN] {
+        s.parse::<std::net::Ipv6Addr>().unwrap().octets()
+    }
+
+    #[test_case("::", IPV6_ADDR_LEN; "unspecified_addr")]
+    #[test_case("::1", IPV6_ADDR_LEN; "loopback_addr")]
+    #[test_case("ff41::1234", 2; "interface_local_multicast")]
+    #[test_case("ffe2::1234", 2; "link_local_multicast")]
+    #[test_case("ff0e::1234", 2; "global_multicast")]
+    #[test_case("fe80::1234", 2; "link_local_unicast_fe80")]
+    #[test_case("feb2::1234", 2; "link_local_unicast_feb2")]
+    #[test_case("fe70::1234", 0; "below_link_local_unicast_range")]
+    #[test_case("fec0::1234", 0; "above_link_local_unicast_range")]
+    #[test_case("::ffff:192.168.0.1", 12; "ipv4_mapped")]
+    #[test_case("2001:db8::1", 0; "global_unicast")]
+    fn redact_ipv6_addr_preserves_special_prefixes(addr_str: &str, prefix_len: usize) {
+        let addr = parse_ipv6(addr_str);
+        assert_eq!(ipv6_preserved_prefix_len(addr), prefix_len);
+
+        let masked = MaskingRedactor.redact_ipv6_addr(addr);
+        assert_eq!(&masked[..prefix_len], &addr[..prefix_len]);
+        assert_eq!(&masked[prefix_len..], &[0; IPV6_ADDR_LEN][prefix_len..]);
+
+        let r1 = SaltedRedactor::new(TEST_SALT_1);
+        let r2 = SaltedRedactor::new(TEST_SALT_2);
+        let salted_1 = r1.redact_ipv6_addr(addr);
+        let salted_2 = r2.redact_ipv6_addr(addr);
+        // Deterministic for the same salt and address.
+        assert_eq!(salted_1, r1.redact_ipv6_addr(addr));
+        // Preserved prefix matches original bytes.
+        assert_eq!(&salted_1[..prefix_len], &addr[..prefix_len]);
+        assert_eq!(&salted_2[..prefix_len], &addr[..prefix_len]);
+        assert_eq!(ipv6_preserved_prefix_len(salted_1), prefix_len);
+        assert_eq!(ipv6_preserved_prefix_len(salted_2), prefix_len);
+        if prefix_len == IPV6_ADDR_LEN {
+            assert_eq!(salted_1, addr);
+            assert_eq!(salted_2, addr);
+        } else {
+            assert_ne!(&salted_1[prefix_len..], &addr[prefix_len..]);
+            assert_ne!(&salted_2[prefix_len..], &addr[prefix_len..]);
+            assert_ne!(&salted_1[prefix_len..], &salted_2[prefix_len..]);
+        }
+    }
+
+    #[test_case("2001:db8::1", "2001:db8::2"; "global_unicast")]
+    #[test_case("fe80::1", "fe80::2"; "link_local_unicast")]
+    #[test_case("ff02::1", "ff02::2"; "multicast")]
+    #[test_case("::ffff:192.168.0.1", "::ffff:192.168.0.2"; "ipv4_mapped")]
+    fn salted_redactor_ipv6_distinguishes_inputs(addr_1: &str, addr_2: &str) {
+        let r = SaltedRedactor::new(TEST_SALT_1);
+        assert_ne!(r.redact_ipv6_addr(parse_ipv6(addr_1)), r.redact_ipv6_addr(parse_ipv6(addr_2)));
+    }
+
+    #[test_case("::", "8000::"; "unspecified_addr")]
+    #[test_case("::1", "8000::1"; "loopback_addr")]
+    #[test_case("::ffff:12.34.56.78", "8000::ffff:c22:384e"; "ipv4_mapped")]
+    #[test_case("fe80::1", "7e80::1"; "link_local_unicast")]
+    #[test_case("ff02::1", "7f02::1"; "multicast")]
+    #[test_case("2001:db8::1", "2001:db8::1"; "global_unicast_unchanged")]
+    #[test_case("fe7f::1", "fe7f::1"; "non_link_local_fe_unchanged")]
+    #[test_case("::2", "::2"; "non_special_leading_zero_unchanged")]
+    fn avoid_special_ipv6_prefix_clears_special_prefixes(input: &str, expected: &str) {
+        let out = avoid_special_ipv6_prefix(parse_ipv6(input));
+        assert_eq!(out, parse_ipv6(expected));
+        assert_eq!(ipv6_preserved_prefix_len(out), 0);
     }
 
     // The redactor state is process-global and Rust runs tests in parallel in
