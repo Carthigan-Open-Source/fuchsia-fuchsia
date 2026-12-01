@@ -26,6 +26,7 @@ source_set("adb_client_lib") {
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/syslog/cpp",
+    "//sdk/lib/utf-utils",
     "//src/devices/usb/lib/usb",
   ]
 }

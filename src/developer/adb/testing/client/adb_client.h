@@ -10,11 +10,16 @@
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fidl/fuchsia.testing.adb/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
+#include <lib/fit/function.h>
+#include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,12 +38,17 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void Connect(ConnectCompleter::Sync& completer) override;
   void ExecuteCommand(ExecuteCommandRequest& request,
                       ExecuteCommandCompleter::Sync& completer) override;
+  void RunService(RunServiceRequest& request, RunServiceCompleter::Sync& completer) override;
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_testing_adb::Client> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override;
 
   void OnCompletion(
       fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override;
   void on_fidl_error(fidl::UnbindInfo error) override;
+
+  // Maximum bytes buffered for a FIDL reply (Connect banner, ExecuteCommand, or RunService output),
+  // leaving headroom for the FIDL transactional header and result envelope within 64 KiB.
+  static constexpr size_t kMaxReplyPayloadBytes = ZX_CHANNEL_MAX_MSG_BYTES - 1024;
 
   // Binds endpoint channels and the bulk IN/OUT VMOs directly for unit testing.
   void SetEndpointsForTesting(fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in,
@@ -47,6 +57,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void UnbindBulkOutForTesting() { bulk_out_ = {}; }
 
  private:
+  using StreamCallback = fit::callback<void(zx::result<std::string>)>;
+
   class BulkOutEventHandler
       : public fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
    public:
@@ -55,6 +67,18 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
     void OnCompletion(
         fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override;
     void on_fidl_error(fidl::UnbindInfo error) override;
+
+   private:
+    AdbClientImpl* parent_;
+  };
+
+  class UsbEventHandler : public fidl::AsyncEventHandler<fuchsia_hardware_usb::Usb> {
+   public:
+    explicit UsbEventHandler(AdbClientImpl* parent) : parent_(parent) {}
+
+    void on_fidl_error(fidl::UnbindInfo error) override;
+    void handle_unknown_event(
+        fidl::UnknownEventMetadata<fuchsia_hardware_usb::Usb> metadata) override {}
 
    private:
     AdbClientImpl* parent_;
@@ -69,6 +93,7 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   enum class PayloadMode : uint8_t {
     kNone,
     kConnect,
+    kAuth,
     kWrite,
     kDiscard,
   };
@@ -83,6 +108,17 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   zx_status_t SendOkay();
   zx_status_t QueueReadRequest();
   void ResetSessionState(zx_status_t status);
+  bool CompleteConnect();
+  void AppendBanner(const uint8_t* data, size_t len);
+  void AppendCommandOutput(const uint8_t* data, size_t len);
+
+  // Opens a stream to |destination|, writes |input| to it, and calls |done| with everything the
+  // device writes back once the device closes the stream.
+  void OpenStream(std::string_view destination, std::span<const uint8_t> input,
+                  StreamCallback done);
+  // Sends the next chunk of |pending_writes_| if the device acknowledged the previous one.
+  zx_status_t SendNextWrite();
+  void CompleteStream(zx::result<std::string> result);
 
   async_dispatcher_t* dispatcher_;
   bool usb_connected_ = false;
@@ -91,11 +127,28 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   uint8_t bulk_in_addr_ = 0;
   uint8_t bulk_out_addr_ = 0;
   BulkOutEventHandler bulk_out_handler_{this};
+  UsbEventHandler usb_handler_{this};
+  // Kept bound so device teardown on USB disconnect closes the channel even if no bulk transfer is
+  // in flight on usb-virtual-bus.
+  fidl::Client<fuchsia_hardware_usb::Usb> usb_;
   fidl::Client<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in_;
   fidl::Client<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out_;
 
-  std::optional<ExecuteCommandCompleter::Async> execute_completer_;
+  StreamCallback stream_done_;
   std::string command_output_;
+  bool command_output_overflow_ = false;
+  // Data still to be written to the open stream, split into packets.
+  std::deque<std::vector<uint8_t>> pending_writes_;
+  // Whether a WRTE was sent and the device has not acknowledged it with OKAY yet.
+  bool write_in_flight_ = false;
+  // Maximum payload size the device accepts, from its A_CNXN.
+  size_t max_payload_ = MAX_PAYLOAD_V1;
+  // Connection banner received in the device's A_CNXN payload.
+  std::string banner_;
+  bool banner_overflow_ = false;
+  // Partial ADB header bytes accumulated across short transfers.
+  std::array<uint8_t, sizeof(amessage)> header_bytes_{};
+  size_t header_bytes_len_ = 0;
   uint32_t local_id_ = 1;
   uint32_t remote_id_ = 0;
   PayloadMode payload_mode_ = PayloadMode::kNone;

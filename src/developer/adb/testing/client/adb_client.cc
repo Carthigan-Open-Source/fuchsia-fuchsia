@@ -9,6 +9,7 @@
 #include <lib/component/incoming/cpp/service.h>
 #include <lib/device-watcher/cpp/device-watcher.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/utf-utils/utf-utils.h>
 #include <unistd.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
@@ -32,6 +33,7 @@ void AdbClientImpl::ResetPacketState() {
   remote_id_ = 0;
   payload_mode_ = PayloadMode::kNone;
   remaining_payload_bytes_ = 0;
+  header_bytes_len_ = 0;
 }
 
 void AdbClientImpl::ClearWritePool() {
@@ -44,6 +46,7 @@ void AdbClientImpl::SetEndpointsForTesting(
     fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out, zx::vmo read_vmo,
     zx::vmo write_vmo) {
   ResetSessionState(ZX_ERR_CANCELED);
+  usb_ = {};
   read_request_pending_ = false;
   read_vmo_ = std::move(read_vmo);
   ClearWritePool();
@@ -62,6 +65,7 @@ void AdbClientImpl::Setup(AdbClientImpl::SetupCompleter::Sync& completer) {
   FX_LOGS(INFO) << "AdbClientImpl::Setup called.";
   ResetSessionState(ZX_ERR_CANCELED);
   usb_connected_ = false;
+  usb_ = {};
   bulk_in_ = {};
   bulk_out_ = {};
   bulk_in_addr_ = 0;
@@ -85,13 +89,21 @@ void AdbClientImpl::Connect(AdbClientImpl::ConnectCompleter::Sync& completer) {
     completer.Reply(fit::error(ZX_ERR_BAD_STATE));
     return;
   }
-  if (connect_completer_ || execute_completer_) {
+  if (connect_completer_ || stream_done_) {
     completer.Reply(fit::error(ZX_ERR_SHOULD_WAIT));
     return;
   }
-
   handshake_complete_ = false;
+  banner_.clear();
+  banner_overflow_ = false;
   ResetPacketState();
+
+  // Queue a read request for the handshake response before sending A_CNXN.
+  if (auto status = QueueReadRequest(); status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to queue read request: " << zx_status_get_string(status);
+    completer.Reply(fit::error(status));
+    return;
+  }
 
   // Construct A_CNXN packet
   apacket* p = get_apacket();
@@ -117,67 +129,179 @@ void AdbClientImpl::Connect(AdbClientImpl::ConnectCompleter::Sync& completer) {
 
   // Save the completer and wait for the response.
   connect_completer_ = completer.ToAsync();
-
-  // Queue a read request for the handshake response.
-  if (auto status = QueueReadRequest(); status != ZX_OK) {
-    FX_LOGS(ERROR) << "Failed to queue read request: " << zx_status_get_string(status);
-    connect_completer_->Reply(fit::error(status));
-    connect_completer_.reset();
-  }
 }
 
 void AdbClientImpl::ExecuteCommand(AdbClientImpl::ExecuteCommandRequest& request,
                                    AdbClientImpl::ExecuteCommandCompleter::Sync& completer) {
   FX_LOGS(INFO) << "AdbClientImpl::ExecuteCommand called with " << request.command();
+  OpenStream("shell:" + std::string(request.command()), {},
+             [completer = completer.ToAsync()](zx::result<std::string> result) mutable {
+               if (result.is_error()) {
+                 completer.Reply(fit::error(result.status_value()));
+                 return;
+               }
+               if (!utfutils_is_valid_utf8(result->data(), result->size())) {
+                 FX_LOGS(ERROR) << "ExecuteCommand output is not valid UTF-8";
+                 completer.Reply(fit::error(ZX_ERR_IO_DATA_INTEGRITY));
+                 return;
+               }
+               completer.Reply(fit::ok(std::move(result.value())));
+             });
+}
+
+void AdbClientImpl::RunService(AdbClientImpl::RunServiceRequest& request,
+                               AdbClientImpl::RunServiceCompleter::Sync& completer) {
+  FX_LOGS(INFO) << "AdbClientImpl::RunService called with " << request.service();
+  OpenStream(request.service(), request.input(),
+             [completer = completer.ToAsync()](zx::result<std::string> result) mutable {
+               if (result.is_error()) {
+                 completer.Reply(fit::error(result.status_value()));
+                 return;
+               }
+               completer.Reply(fit::ok(std::vector<uint8_t>(result->begin(), result->end())));
+             });
+}
+
+void AdbClientImpl::OpenStream(std::string_view destination, std::span<const uint8_t> input,
+                               StreamCallback done) {
   if (!usb_connected_ || !handshake_complete_) {
-    completer.Reply(fit::error(ZX_ERR_BAD_STATE));
+    done(zx::error(ZX_ERR_BAD_STATE));
     return;
   }
   // TODO(puneetha): Support multiple simultaneous commands.
-  if (execute_completer_) {
-    completer.Reply(fit::error(ZX_ERR_SHOULD_WAIT));
+  if (stream_done_) {
+    done(zx::error(ZX_ERR_SHOULD_WAIT));
     return;
   }
-  execute_completer_ = completer.ToAsync();
-  command_output_.clear();
 
-  // Open a shell stream for the command.
-  // Use a new local ID for each command session.
-  local_id_++;
-  remote_id_ = 0;
-  if (payload_mode_ == PayloadMode::kWrite) {
-    payload_mode_ = PayloadMode::kNone;
-    remaining_payload_bytes_ = 0;
+  const size_t max_write_payload = std::min(max_payload_, kBulkWriteSize - sizeof(amessage));
+  if (destination.length() >= max_write_payload) {
+    done(zx::error(ZX_ERR_OUT_OF_RANGE));
+    return;
   }
-  std::string cmd = "shell:" + std::string(request.command());
+
+  // Use a new non-zero local ID for each stream.
+  if (++local_id_ == 0) {
+    local_id_ = 1;
+  }
+  remote_id_ = 0;
+  command_output_.clear();
+  command_output_overflow_ = false;
+  pending_writes_.clear();
+  write_in_flight_ = false;
+  for (size_t offset = 0; offset < input.size(); offset += max_write_payload) {
+    size_t end = std::min(input.size(), offset + max_write_payload);
+    pending_writes_.emplace_back(input.begin() + static_cast<ptrdiff_t>(offset),
+                                 input.begin() + static_cast<ptrdiff_t>(end));
+  }
+
+  // Ensure we are listening for the response BEFORE we send the request.
+  if (auto status = QueueReadRequest(); status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to queue read request: " << zx_status_get_string(status);
+    pending_writes_.clear();
+    done(zx::error(status));
+    return;
+  }
 
   apacket* p = get_apacket();
   p->msg.command = A_OPEN;
   p->msg.arg0 = local_id_;
   p->msg.arg1 = 0;
-  p->msg.data_length = static_cast<uint32_t>(cmd.length() + 1);
+  p->msg.data_length = static_cast<uint32_t>(destination.length() + 1);
   p->payload.resize(p->msg.data_length);
-  memcpy(p->payload.data(), cmd.c_str(), cmd.length());
-  p->payload[cmd.length()] = '\0';
+  memcpy(p->payload.data(), destination.data(), destination.length());
+  p->payload[destination.length()] = '\0';
   p->msg.data_check = calculate_apacket_checksum(p);
   p->msg.magic = p->msg.command ^ 0xffffffff;
 
-  // Ensure we are listening for the response BEFORE we send the request.
-  if (auto status = QueueReadRequest(); status != ZX_OK) {
-    FX_LOGS(ERROR) << "Failed to queue read request: " << zx_status_get_string(status);
-    execute_completer_->Reply(fit::error(status));
-    execute_completer_.reset();
-    put_apacket(p);
-    return;
-  }
-
-  if (auto status = SendPacket(p); status != ZX_OK) {
-    execute_completer_->Reply(fit::error(status));
-    execute_completer_.reset();
-    put_apacket(p);
-    return;
-  }
+  zx_status_t status = SendPacket(p);
   put_apacket(p);
+  if (status != ZX_OK) {
+    pending_writes_.clear();
+    done(zx::error(status));
+    return;
+  }
+  stream_done_ = std::move(done);
+}
+
+zx_status_t AdbClientImpl::SendNextWrite() {
+  if (write_in_flight_ || pending_writes_.empty() || remote_id_ == 0) {
+    return ZX_OK;
+  }
+  std::vector<uint8_t> data = std::move(pending_writes_.front());
+  pending_writes_.pop_front();
+
+  apacket* p = get_apacket();
+  p->msg.command = A_WRTE;
+  p->msg.arg0 = local_id_;
+  p->msg.arg1 = remote_id_;
+  p->msg.data_length = static_cast<uint32_t>(data.size());
+  p->payload.assign(data.begin(), data.end());
+  p->msg.data_check = calculate_apacket_checksum(p);
+  p->msg.magic = p->msg.command ^ 0xffffffff;
+  zx_status_t status = SendPacket(p);
+  put_apacket(p);
+  if (status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to send A_WRTE: " << zx_status_get_string(status);
+    return status;
+  }
+  write_in_flight_ = true;
+  return ZX_OK;
+}
+
+void AdbClientImpl::CompleteStream(zx::result<std::string> result) {
+  pending_writes_.clear();
+  write_in_flight_ = false;
+  remote_id_ = 0;
+  command_output_.clear();
+  command_output_overflow_ = false;
+  if (StreamCallback done = std::move(stream_done_); done) {
+    done(std::move(result));
+  }
+}
+
+bool AdbClientImpl::CompleteConnect() {
+  if (banner_overflow_) {
+    FX_LOGS(ERROR) << "ADB A_CNXN banner exceeded FIDL reply limit";
+    ResetSessionState(ZX_ERR_BUFFER_TOO_SMALL);
+    return false;
+  }
+  if (!utfutils_is_valid_utf8(banner_.data(), banner_.size())) {
+    FX_LOGS(ERROR) << "ADB A_CNXN banner is not valid UTF-8";
+    ResetSessionState(ZX_ERR_IO_DATA_INTEGRITY);
+    return false;
+  }
+  FX_LOGS(INFO) << "ADB handshake complete, banner: " << banner_;
+  handshake_complete_ = true;
+  if (connect_completer_) {
+    connect_completer_->Reply(fit::ok(banner_));
+    connect_completer_.reset();
+  }
+  return true;
+}
+
+void AdbClientImpl::AppendBanner(const uint8_t* data, size_t len) {
+  if (banner_overflow_) {
+    return;
+  }
+  if (len > kMaxReplyPayloadBytes - banner_.size()) {
+    banner_overflow_ = true;
+    banner_.clear();
+    return;
+  }
+  banner_.append(reinterpret_cast<const char*>(data), len);
+}
+
+void AdbClientImpl::AppendCommandOutput(const uint8_t* data, size_t len) {
+  if (command_output_overflow_) {
+    return;
+  }
+  if (len > kMaxReplyPayloadBytes - command_output_.size()) {
+    command_output_overflow_ = true;
+    command_output_.clear();
+    return;
+  }
+  command_output_.append(reinterpret_cast<const char*>(data), len);
 }
 
 void AdbClientImpl::handle_unknown_method(
@@ -245,8 +369,10 @@ void AdbClientImpl::OnCompletion(
       if (remaining_payload_bytes_ > 0) {
         size_t to_consume = std::min(rem_len, remaining_payload_bytes_);
         const PayloadMode mode = payload_mode_;
-        if (mode == PayloadMode::kWrite) {
-          command_output_.append(reinterpret_cast<const char*>(cur_data), to_consume);
+        if (mode == PayloadMode::kConnect) {
+          AppendBanner(cur_data, to_consume);
+        } else if (mode == PayloadMode::kWrite && stream_done_) {
+          AppendCommandOutput(cur_data, to_consume);
         }
         remaining_payload_bytes_ -= to_consume;
         buf_offset += to_consume;
@@ -254,12 +380,15 @@ void AdbClientImpl::OnCompletion(
         if (remaining_payload_bytes_ == 0) {
           payload_mode_ = PayloadMode::kNone;
           if (mode == PayloadMode::kConnect) {
-            handshake_complete_ = true;
+            if (!CompleteConnect()) {
+              return;
+            }
+          } else if (mode == PayloadMode::kAuth) {
             if (connect_completer_) {
-              connect_completer_->Reply(fit::ok());
+              connect_completer_->Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
               connect_completer_.reset();
             }
-          } else if (mode == PayloadMode::kWrite) {
+          } else if (mode == PayloadMode::kWrite && stream_done_) {
             if (zx_status_t ack_status = SendOkay(); ack_status != ZX_OK) {
               FX_LOGS(ERROR) << "Failed to send A_OKAY: " << zx_status_get_string(ack_status);
               ResetSessionState(ack_status);
@@ -270,27 +399,31 @@ void AdbClientImpl::OnCompletion(
         continue;
       }
 
-      if (rem_len < sizeof(amessage)) {
-        FX_LOGS(ERROR) << "Received packet too small for ADB header: " << rem_len;
-        ResetSessionState(ZX_ERR_IO);
-        return;
+      size_t header_need = sizeof(amessage) - header_bytes_len_;
+      size_t header_copy = std::min(rem_len, header_need);
+      memcpy(header_bytes_.data() + header_bytes_len_, cur_data, header_copy);
+      header_bytes_len_ += header_copy;
+      buf_offset += header_copy;
+      if (header_bytes_len_ < sizeof(amessage)) {
+        continue;
       }
 
       amessage msg;
-      memcpy(&msg, cur_data, sizeof(amessage));
-      buf_offset += sizeof(amessage);
+      memcpy(&msg, header_bytes_.data(), sizeof(amessage));
+      header_bytes_len_ = 0;
 
       if (msg.magic != (msg.command ^ 0xffffffffu) || msg.data_length > MAX_PAYLOAD) {
         FX_LOGS(ERROR) << "Received invalid ADB packet header: cmd=0x" << std::hex << msg.command
                        << " magic=0x" << msg.magic << " len=" << std::dec << msg.data_length;
-        ResetSessionState(ZX_ERR_IO);
+        ResetSessionState(ZX_ERR_IO_DATA_INTEGRITY);
         return;
       }
 
       FX_LOGS(INFO) << "Received ADB packet: cmd=0x" << std::hex << msg.command << " arg0=0x"
                     << msg.arg0 << " arg1=0x" << msg.arg1 << " len=" << std::dec << msg.data_length;
 
-      size_t available_after_header = rem_len - sizeof(amessage);
+      const uint8_t* payload_data = data + buf_offset;
+      size_t available_after_header = len - buf_offset;
       size_t payload_in_packet =
           std::min(available_after_header, static_cast<size_t>(msg.data_length));
       size_t remaining_payload =
@@ -298,25 +431,31 @@ void AdbClientImpl::OnCompletion(
 
       if (msg.command == A_CNXN) {
         FX_LOGS(INFO) << "Received A_CNXN response";
+        if (msg.arg1 == 0) {
+          FX_LOGS(ERROR) << "Received A_CNXN with zero max_payload";
+          ResetSessionState(ZX_ERR_IO_DATA_INTEGRITY);
+          return;
+        }
+        max_payload_ = std::min<size_t>(msg.arg1, MAX_PAYLOAD);
+        banner_.clear();
+        banner_overflow_ = false;
+        if (payload_in_packet > 0) {
+          AppendBanner(payload_data, payload_in_packet);
+        }
         buf_offset += payload_in_packet;
         if (remaining_payload > 0) {
           payload_mode_ = PayloadMode::kConnect;
           remaining_payload_bytes_ = remaining_payload;
-        } else {
-          handshake_complete_ = true;
-          if (connect_completer_) {
-            connect_completer_->Reply(fit::ok());
-            connect_completer_.reset();
-          }
+        } else if (!CompleteConnect()) {
+          return;
         }
       } else if (msg.command == A_AUTH) {
         FX_LOGS(INFO) << "Received A_AUTH response - auth not supported yet";
         buf_offset += payload_in_packet;
         if (remaining_payload > 0) {
-          payload_mode_ = PayloadMode::kDiscard;
+          payload_mode_ = PayloadMode::kAuth;
           remaining_payload_bytes_ = remaining_payload;
-        }
-        if (connect_completer_) {
+        } else if (connect_completer_) {
           connect_completer_->Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
           connect_completer_.reset();
         }
@@ -326,24 +465,32 @@ void AdbClientImpl::OnCompletion(
           payload_mode_ = PayloadMode::kDiscard;
           remaining_payload_bytes_ = remaining_payload;
         }
-        if (msg.arg1 == local_id_) {
+        if (stream_done_ && msg.arg1 == local_id_ && msg.arg0 != 0) {
           if (remote_id_ == 0) {
             remote_id_ = msg.arg0;
             FX_LOGS(INFO) << "ADB Stream opened (local=" << local_id_ << ", remote=" << remote_id_
                           << ")";
-          } else {
+            if (zx_status_t write_status = SendNextWrite(); write_status != ZX_OK) {
+              ResetSessionState(write_status);
+              return;
+            }
+          } else if (msg.arg0 == remote_id_) {
             FX_LOGS(INFO) << "ADB Device acknowledged write (local=" << local_id_ << ")";
+            write_in_flight_ = false;
+            if (zx_status_t write_status = SendNextWrite(); write_status != ZX_OK) {
+              ResetSessionState(write_status);
+              return;
+            }
           }
         }
       } else if (msg.command == A_WRTE) {
-        if (execute_completer_ && msg.arg1 == local_id_ &&
+        if (stream_done_ && msg.arg1 == local_id_ && msg.arg0 != 0 &&
             (remote_id_ == 0 || msg.arg0 == remote_id_)) {
           if (remote_id_ == 0) {
             remote_id_ = msg.arg0;
           }
           if (payload_in_packet > 0) {
-            command_output_.append(reinterpret_cast<const char*>(cur_data + sizeof(amessage)),
-                                   payload_in_packet);
+            AppendCommandOutput(payload_data, payload_in_packet);
           }
           buf_offset += payload_in_packet;
           if (remaining_payload > 0) {
@@ -367,12 +514,23 @@ void AdbClientImpl::OnCompletion(
           payload_mode_ = PayloadMode::kDiscard;
           remaining_payload_bytes_ = remaining_payload;
         }
-        if (execute_completer_ && msg.arg1 == local_id_ &&
-            (remote_id_ == 0 || msg.arg0 == remote_id_)) {
-          FX_LOGS(INFO) << "ADB Stream closed. Output size: " << command_output_.length();
-          execute_completer_->Reply(fit::ok(std::move(command_output_)));
-          command_output_.clear();
-          execute_completer_.reset();
+        if (stream_done_ && msg.arg1 == local_id_) {
+          if (remote_id_ == 0 && msg.arg0 == 0) {
+            FX_LOGS(WARNING) << "ADB device rejected the stream";
+            CompleteStream(zx::error(ZX_ERR_NOT_SUPPORTED));
+          } else if (remote_id_ == 0 || msg.arg0 == remote_id_) {
+            if (command_output_overflow_) {
+              FX_LOGS(ERROR) << "ADB stream output exceeded FIDL reply limit";
+              CompleteStream(zx::error(ZX_ERR_BUFFER_TOO_SMALL));
+            } else {
+              FX_LOGS(INFO) << "ADB Stream closed. Output size: " << command_output_.length();
+              CompleteStream(zx::ok(std::move(command_output_)));
+            }
+          } else {
+            FX_LOGS(WARNING) << "ADB Stream closed with unexpected remote_id " << msg.arg0
+                             << " (expected " << remote_id_ << ")";
+            CompleteStream(zx::error(ZX_ERR_IO_DATA_INTEGRITY));
+          }
         }
       } else {
         FX_LOGS(INFO) << "Received unexpected command: " << std::hex << msg.command;
@@ -397,16 +555,15 @@ void AdbClientImpl::OnCompletion(
 
 void AdbClientImpl::ResetSessionState(zx_status_t status) {
   handshake_complete_ = false;
-  command_output_.clear();
+  max_payload_ = MAX_PAYLOAD_V1;
+  banner_.clear();
+  banner_overflow_ = false;
   ResetPacketState();
   if (connect_completer_) {
     connect_completer_->Reply(fit::error(status));
     connect_completer_.reset();
   }
-  if (execute_completer_) {
-    execute_completer_->Reply(fit::error(status));
-    execute_completer_.reset();
-  }
+  CompleteStream(zx::error(status));
 }
 
 void AdbClientImpl::BulkOutEventHandler::OnCompletion(
@@ -433,9 +590,14 @@ void AdbClientImpl::BulkOutEventHandler::on_fidl_error(fidl::UnbindInfo error) {
   parent_->on_fidl_error(error);
 }
 
+void AdbClientImpl::UsbEventHandler::on_fidl_error(fidl::UnbindInfo error) {
+  parent_->on_fidl_error(error);
+}
+
 void AdbClientImpl::on_fidl_error(fidl::UnbindInfo error) {
-  FX_LOGS(ERROR) << "Bulk endpoint FIDL error: " << error;
+  FX_LOGS(ERROR) << "USB FIDL error: " << error;
   usb_connected_ = false;
+  usb_ = {};
   bulk_in_ = {};
   bulk_out_ = {};
   read_request_pending_ = false;
@@ -544,6 +706,8 @@ zx_status_t AdbClientImpl::ProcessDevice(
 }
 
 zx_status_t AdbClientImpl::FindAdbInterface(const uint8_t* data, size_t len) {
+  bulk_in_addr_ = 0;
+  bulk_out_addr_ = 0;
   usb_desc_iter_t iter;
   if (usb_desc_iter_init_unowned(const_cast<uint8_t*>(data), len, &iter) != ZX_OK) {
     return ZX_ERR_INTERNAL;
@@ -694,6 +858,7 @@ zx_status_t AdbClientImpl::ConnectEndpoints() {
           write_reqs_->Add(std::move(req));
         }
 
+        usb_.Bind(usb.TakeClientEnd(), dispatcher_, &usb_handler_);
         bulk_in_.Bind(std::move(in_endpoints->client), dispatcher_, this);
         bulk_out_.Bind(std::move(out_endpoints->client), dispatcher_, &bulk_out_handler_);
 
@@ -750,6 +915,7 @@ zx_status_t AdbClientImpl::SendPacket(apacket* p) {
   std::vector<uint8_t> data(data_len);
   memcpy(data.data(), &p->msg, sizeof(amessage));
   if (p->msg.data_length > 0) {
+    ZX_ASSERT(p->payload.size() >= p->msg.data_length);
     memcpy(data.data() + sizeof(amessage), p->payload.data(), p->msg.data_length);
   }
   if (zx_status_t write_status = vmo_it->second.write(data.data(), 0, data_len);
@@ -768,13 +934,13 @@ zx_status_t AdbClientImpl::SendPacket(apacket* p) {
 
   (*req)->data()->at(0).offset(0).size(data_len);
   (*req)->defer_completion(false);
+  (*req)->short_(true);
 
   std::vector<fuchsia_hardware_usb_request::Request> requests;
   requests.emplace_back(req->take_request());
 
   fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest queue_request;
   queue_request.req(std::move(requests));
-
   auto result = bulk_out_->QueueRequests(std::move(queue_request));
   if (result.is_error()) {
     usb::FidlRequest recycle(usb::EndpointType::BULK);
