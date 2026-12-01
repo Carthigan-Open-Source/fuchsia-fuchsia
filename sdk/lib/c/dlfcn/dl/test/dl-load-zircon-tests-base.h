@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef LIB_DL_TEST_DL_LOAD_ZIRCON_TESTS_BASE_H_
-#define LIB_DL_TEST_DL_LOAD_ZIRCON_TESTS_BASE_H_
+#ifndef LIB_C_DLFCN_DL_TEST_DL_LOAD_ZIRCON_TESTS_BASE_H_
+#define LIB_C_DLFCN_DL_TEST_DL_LOAD_ZIRCON_TESTS_BASE_H_
 
 #include <lib/elfldltl/vmar-loader.h>
 #include <lib/elfldltl/vmo.h>
 #include <lib/ld/testing/mock-loader-service.h>
 
+#include "../runtime-dynamic-linker.h"
 #include "dl-load-tests-base.h"
 
 namespace dl::testing {
@@ -51,21 +52,27 @@ class DlLoadZirconTestsBase : public DlLoadTestsBase {
 
   void VerifyAndClearNeeded() { mock_.VerifyAndClearExpectations(); }
 
-  // Retrieve a VMO from the test package. If the file is not found, a
-  // fit::error{std::nullopt} is returned to the caller, otherwise a
-  // fit::error{ZirconError} is returned containing information about the
-  // encountered system error.
-  fit::result<std::optional<SystemError>, DlLoadZirconTestsBase::File> RetrieveFile(
-      Diagnostics& diag, std::string_view filename);
+  constexpr FetchRootApi<Loader> auto fetch_root_function() {
+    return [this](Diagnostics& diag, Soname name) { return FetchRoot(diag, name); };
+  }
+
+  constexpr auto prefetch_function() { return ld::NoPrefetch; }
+
+  constexpr auto fetch_function() {
+    return [this](Diagnostics& diag, Soname soname, auto& module) { return Fetch(diag, soname); };
+  }
 
  private:
-  // Calls Base::FileCheck and includes an additional check for Fuchsia-specific
-  // startup modules.
+  // Calls Base::FileCheck and includes an additional check for
+  // Fuchsia-specific startup modules.
   static void FileCheck(std::string_view filename);
+
+  fit::result<bool, File> FetchRoot(Diagnostics& diag, Soname name);
+  fit::result<bool, File> Fetch(Diagnostics& diag, Soname name);
 
   ld::testing::MockLoaderServiceForTest mock_;
 };
 
 }  // namespace dl::testing
 
-#endif  // LIB_DL_TEST_DL_LOAD_ZIRCON_TESTS_BASE_H_
+#endif  // LIB_C_DLFCN_DL_TEST_DL_LOAD_ZIRCON_TESTS_BASE_H_

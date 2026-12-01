@@ -58,16 +58,44 @@ void DlLoadTestsBase::FileCheck(std::string_view filename) {
   EXPECT_NE(filename, ld::abi::Abi<>::kSoname.str());
 }
 
-fit::result<std::optional<DlLoadTestsBase::SystemError>, DlLoadTestsBase::File>
-DlLoadTestsBase::RetrieveFile(Diagnostics& diag, std::string_view filename) {
-  FileCheck(filename);
-  const std::filesystem::path path = kTestDir / filename;
+fit::result<bool, DlLoadTestsBase::File> DlLoadTestsBase::FetchRoot(  //
+    Diagnostics& diag, Soname name) {
+  FileCheck(name.str());
+  const std::filesystem::path path = kTestDir / name.str();
   if (fbl::unique_fd fd{open(path.c_str(), O_RDONLY)}) {
     return fit::ok(File{std::move(fd), diag});
   }
-  // The only expected failure is a "not found" error.
-  EXPECT_EQ(errno, ENOENT);
-  return fit::error(std::nullopt);
+  if (errno == ENOENT) {
+    return fit::error(true);
+  }
+  return fit::error{
+      diag.SystemError("cannot open \"", std::string_view{path.string()},
+                       "\": ", elfldltl::PosixError{errno}),
+  };
+}
+
+bool DlLoadTestsBase::Prefetch(Diagnostics& diag, Soname name, ModuleFetchable& module, bool more) {
+  auto result = FetchRoot(diag, name);
+  if (result.is_error()) {
+    // Bail out immediately for an (impossible) unusual error.  For the
+    // expected "not found" error, keep going to report it in Fetch later.
+    return result.error_value();
+  }
+
+  // Store the result for Fetch to return.
+  module.set_file(*std::move(result));
+  return true;
+}
+
+fit::result<bool, DlLoadTestsBase::File> DlLoadTestsBase::Fetch(  //
+    Diagnostics& diag, Soname soname, DlLoadTestsBase::ModuleFetchable& module) {
+  // Prefetch did the real work already.  Just return its results.
+  if (auto file = module.take_file(); file) {
+    return fit::ok(*std::move(file));
+  }
+  // For an unusual error, Prefetch reported it already and we should never
+  // have been called.  Report the expected missing dependency.
+  return fit::error{diag.MissingDependency(soname.str())};
 }
 
 void DlLoadTestsBase::TearDown() {
@@ -91,8 +119,8 @@ void DlLoadTestsBase::TrackModule(void* module, const char* filename) {
   }
 }
 
-void DlLoadTestsBase::UntrackModule(void* file) {
-  auto it = opened_modules_.find(file);
+void DlLoadTestsBase::UntrackModule(void* module) {
+  auto it = opened_modules_.find(module);
   ASSERT_NE(it, opened_modules_.end());
   ASSERT_GT(it->second.refcnt, 0u);
   // Decrement the refcount of the file. If it reaches 0, then erase the entry

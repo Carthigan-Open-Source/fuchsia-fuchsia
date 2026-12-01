@@ -6,6 +6,7 @@
 #define LIB_C_DLFCN_DL_TEST_DL_IMPL_TESTS_H_
 
 #include <lib/fit/defer.h>
+#include <lib/ld/decoded-module-in-memory.h>
 #include <lib/ld/testing/startup-ld-abi.h>
 
 #include "../runtime-dynamic-linker.h"
@@ -51,10 +52,28 @@ class DlImplTestsTls {
   SizedDynamicTlsArray blocks_;
 };
 
+template <class Base>
+concept DlImplTestsBaseApi = requires(Base& base, void* handle, const char* filename) {
+  typename Base::Loader;
+  requires ld::LoaderApi<typename Base::Loader, Elf, Diagnostics, LoadInfo>;
+
+  { base.VerifyAndClearNeeded() };
+
+  { base.TrackModule(handle, filename) };
+  { base.UntrackModule(handle) };
+
+  { base.fetch_root_function() } -> FetchRootApi<typename Base::Loader>;
+
+  // The concepts for these require the private LinkingSession::SessionModule
+  // class.  They'll be checked at the RuntimeDynamicLinker::Open call site.
+  { base.prefetch_function() };
+  { base.fetch_function() };
+};
+
 // The Base class provides testing facilities and logic specific to the
 // platform the test is running on. DlImplTests invokes Base methods when
 // functions need to operate differently depending on the OS.
-template <class Base>
+template <DlImplTestsBaseApi Base>
 class DlImplTests : public Base {
  public:
   // Error messages in tests can be matched exactly with this test fixture,
@@ -117,7 +136,7 @@ class DlImplTests : public Base {
     // satisfied and then clear the expectation set.
     auto verify_expectations = fit::defer([&]() { Base::VerifyAndClearNeeded(); });
     auto result = dynamic_linker_->Open<typename Base::Loader>(
-        file, mode, std::bind_front(&Base::RetrieveFile, this));
+        file, mode, Base::fetch_root_function(), Base::prefetch_function(), Base::fetch_function());
     if (result.is_ok()) {
       // If RTLD_NOLOAD was passed and we have a NULL return value, there is no
       // module to track.

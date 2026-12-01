@@ -9,6 +9,7 @@
 #include <lib/elfldltl/resolve.h>
 #include <lib/fit/result.h>
 #include <lib/ld/decoded-module-in-memory.h>
+#include <lib/ld/fetch.h>
 #include <lib/ld/load-module.h>
 
 #include <algorithm>
@@ -22,6 +23,19 @@
 namespace dl {
 
 using size_type = Elf::size_type;
+
+using PhdrAllocator = ld::DecodedModuleInMemory<>::FixedPhdrAllocator;
+
+using LoadInfo = elfldltl::LoadInfo<Elf, elfldltl::StaticVector<ld::kMaxSegments>::Container>;
+
+// This is similar to ld::FetchApi, but used for the root module rather than a
+// dependency (and with no prefetch counterpart).  The error value is true for
+// a normal "not found" error, where the function does not emit a diagnostic.
+// For unusual failures, it emits its own diagnostics with false error values.
+template <typename T, class Loader>
+concept FetchRootApi = requires(T fetch_root, Diagnostics& diag, Soname soname) {
+  { fetch_root(diag, soname) } -> ld::LoaderFileResultApi<Elf, Loader, PhdrAllocator, bool>;
+};
 
 class RuntimeDynamicLinker;  // runtime-dynamic-linker.h
 
@@ -74,14 +88,26 @@ class LinkingSessionBase {
   LinkingResult result_;
 };
 
-template <class Loader>
+// This can be specialized to give LinkingSession<Loader> extra state and
+// methods on the Module objects passed to the prefetch and fetch functions.
+template <ld::LoaderApi<Elf, Diagnostics, LoadInfo> Loader>
+class Fetchable {};
+
+template <ld::LoaderApi<Elf, Diagnostics, LoadInfo> Loader>
 class LinkingSession : public LinkingSessionBase {
+ private:
+  class SessionModule;
+
  public:
   explicit LinkingSession(RuntimeDynamicLinker& linker) : LinkingSessionBase{linker} {}
 
-  template <typename RetrieveFile>
-  bool Link(Diagnostics& diag, Soname soname, RetrieveFile&& retrieve_file) {
-    if (!Load(diag, soname, std::forward<RetrieveFile>(retrieve_file))) {
+  template <FetchRootApi<Loader> FetchRoot,
+            ld::PrefetchApi<Elf, Diagnostics, SessionModule> Prefetch,
+            ld::FetchApi<Elf, Diagnostics, SessionModule, Loader, PhdrAllocator> Fetch>
+  bool Link(Diagnostics& diag, Soname soname, FetchRoot&& fetch_root, Prefetch&& prefetch,
+            Fetch&& fetch) {
+    if (!Load(diag, soname, std::forward<FetchRoot>(fetch_root), std::forward<Prefetch>(prefetch),
+              std::forward<Fetch>(fetch))) {
       return false;
     }
     // The root module for the dlopen-ed file is always the first module
@@ -91,87 +117,70 @@ class LinkingSession : public LinkingSessionBase {
   }
 
  private:
-  // Forward declaration; see definition below.
-  class SessionModule;
-
   using SessionModuleList = fbl::DoublyLinkedList<std::unique_ptr<SessionModule>>;
 
-  // Load the root module and all its dependencies. If a module for a dependency
-  // is already loaded (e.g. by a previous dlopen call), its reference is
-  // reused. The `retrieve_file` argument is a callable passed down from `Open`
-  // and is invoked to retrieve a new module's file from the file system for
-  // processing.
-  template <typename RetrieveFile>
-  bool Load(Diagnostics& diag, Soname soname, RetrieveFile&& retrieve_file) {
-    static_assert(std::is_invocable_v<RetrieveFile, Diagnostics&, std::string_view>);
+  // Load the root module and all its dependencies, reusing an
+  // existing reference if possible.
+  template <FetchRootApi<Loader> FetchRoot,
+            ld::PrefetchApi<Elf, Diagnostics, SessionModule> Prefetch,
+            ld::FetchApi<Elf, Diagnostics, SessionModule, Loader, PhdrAllocator> Fetch>
+    requires std::same_as<std::invoke_result_t<Fetch, Diagnostics&, Soname, SessionModule&>,
+                          std::invoke_result_t<FetchRoot, Diagnostics&, Soname>>
+  bool Load(Diagnostics& diag, Soname soname, FetchRoot&& fetch_root, Prefetch&& prefetch,
+            Fetch&& fetch) {
+    using FetchResult = std::invoke_result_t<Fetch, Diagnostics&, Soname, SessionModule&>;
+    using File = FetchResult::value_type;
 
-    // The root module will always be the first module in the LinkingSession's
-    // bookkeeping lists.
-    if (!EnqueueModule(diag, soname)) {
+    // Load the module into the system image, and then create new modules for
+    // each of its dependencies to enqueue onto session_modules_ for future
+    // processing.
+    auto load_and_enqueue_deps = [&](auto& module, File&& file) -> bool {
+      auto dep_names =
+          module.Load(diag, std::move(file), max_tls_modid() + result_.tls_modules.size());
+      if (!dep_names) [[unlikely]] {
+        return false;
+      }
+      if (module.tls_module()) {
+        if (!result_.tls_modules.push_back(diag, "TLS module vector", *module.tls_module())) {
+          return false;
+        }
+      }
+      // Create and enqueue a module for each dependency, skipping
+      // dependencies that have already been loaded or enqueued. The (parent)
+      // module that was just loaded will also store a reference to its
+      // dependencies' RuntimeModules in its direct_deps list.
+      auto enqueue_dep = [this, &diag, &prefetch, needed_count = dep_names->size(),
+                          &parent_list =
+                              module.runtime_module().direct_deps()](const Soname& name) mutable {
+        if (RuntimeModule* dep = EnqueueModule(diag, name, prefetch, --needed_count > 0)) {
+          return parent_list.push_back(diag, "direct dependency container", dep);
+        }
+        return false;
+      };
+      return std::ranges::all_of(*dep_names, enqueue_dep);
+    };
+
+    if (auto file = fetch_root(diag, soname); file.is_ok()) [[likely]] {
+      // The root module will always be the first module in the LinkingSession's
+      // bookkeeping lists.
+      if (!MakeModule(diag, soname, ld::NoPrefetch, false) ||
+          !load_and_enqueue_deps(session_modules_.front(), *std::move(file))) {
+        return false;
+      }
+    } else {
+      // If this was an unusual error, the fetch_root function diagnosed it.
+      // The true error value means it was a normal "not found" failure.
+      if (file.error_value()) {
+        diag.SystemError(soname.str(), " not found");
+      }
       return false;
     }
 
-    // This lambda will retrieve the module's file, load the module into the
-    // system image, and then create new modules for each of its dependencies
-    // to enqueue onto session_modules_ for future processing. A
-    // fit::result<bool> is returned to the caller where the boolean indicates
-    // if the file was found, so that the caller can handle the "not-found"
-    // error case.
-    auto load_and_enqueue_deps = [&](auto& module) -> fit::result<bool> {
-      auto file = retrieve_file(diag, module.name().str());
-      if (file.is_error()) [[unlikely]] {
-        // Check if the error is a not-found error or a system error.
-        if (auto error = file.error_value()) {
-          // If a general system error occurred, emit the error for the module.
-          diag.SystemError("cannot open ", module.name().str(), ": ", *error);
-          return fit::error(false);
-        }
-        // A "not-found" error occurred, and the caller is responsible for
-        // emitting the error message for the module.
-        return fit::error(true);
-      }
-
-      if (auto dep_names =
-              module.Load(diag, *std::move(file), max_tls_modid() + result_.tls_modules.size())) {
-        if (module.tls_module()) {
-          if (!result_.tls_modules.push_back(diag, "TLS module vector", *module.tls_module())) {
-            return fit::error(false);
-          }
-        }
-        // Create and enqueue a module for each dependency, skipping
-        // dependencies that have already been loaded or enqueued. The (parent)
-        // module that was just loaded will also store a reference to its
-        // dependencies' RuntimeModules in its direct_deps list.
-        auto enqueue_dep = [this, &diag, &parent_list = module.runtime_module().direct_deps()](
-                               const Soname& name) {
-          if (RuntimeModule* dep = EnqueueModule(diag, name)) {
-            return parent_list.push_back(diag, "direct dependency container", dep);
-          }
-          return false;
-        };
-        if (std::ranges::all_of(*dep_names, enqueue_dep)) {
-          return fit::ok();
-        }
-      }
-
-      return fit::error(false);
-    };
-
     // Proceed to load and enqueue the root module's dependencies and their
     // dependencies in a breadth-first order.
-    for (auto it = session_modules_.begin(); it != session_modules_.end(); ++it) {
-      if (auto result = load_and_enqueue_deps(*it); result.is_error()) {
-        // If fit::error{true} is returned, this is a not-found error.
-        if (result.error_value()) {
-          if (it == session_modules_.begin()) {
-            diag.SystemError(it->name().str(), " not found");
-          } else {
-            // TODO(https://fxbug.dev/336633049): harmonize this error message
-            // with musl, which appends a "(needed by <depending module>)" to the
-            // message.
-            diag.MissingDependency(it->name().str());
-          }
-        }
+    for (auto it = std::next(session_modules_.begin()); it != session_modules_.end(); ++it) {
+      auto file = fetch(diag, it->name(), *it);
+      if (file.is_error() || !load_and_enqueue_deps(*it, *std::move(file))) [[unlikely]] {
         return false;
       }
     }
@@ -183,7 +192,8 @@ class LinkingSession : public LinkingSessionBase {
   // this LinkingSession's bookkeeping lists. If a module with `soname` has
   // already been loaded or enqueued in this session, then a reference to that
   // module is returned instead.
-  RuntimeModule* EnqueueModule(Diagnostics& diag, Soname soname) {
+  template <ld::PrefetchApi<Elf, Diagnostics, SessionModule> Prefetch>
+  RuntimeModule* EnqueueModule(Diagnostics& diag, Soname soname, Prefetch&& prefetch, bool more) {
     if (auto it = std::ranges::find_if(session_modules_, soname.equal_to());
         it != session_modules_.end()) {
       return &it->runtime_module();
@@ -195,7 +205,12 @@ class LinkingSession : public LinkingSessionBase {
       // or by a LinkingSession from a previous dlopen() call.
       return &*it;
     }
+    return MakeModule(diag, soname, std::forward<Prefetch>(prefetch), more);
+  }
 
+  RuntimeModule* MakeModule(Diagnostics& diag, Soname soname,
+                            ld::PrefetchApi<Elf, Diagnostics, SessionModule> auto&& prefetch,
+                            bool more) {
     fbl::AllocChecker module_ac;
     auto module = RuntimeModule::Create(module_ac, soname);
     if (!module_ac.check()) [[unlikely]] {
@@ -206,6 +221,10 @@ class LinkingSession : public LinkingSessionBase {
     auto session_module = SessionModule::Create(session_module_ac, *module);
     if (!session_module_ac.check()) [[unlikely]] {
       diag.OutOfMemory("temporary module data structure", sizeof(SessionModule));
+      return nullptr;
+    }
+
+    if (!prefetch(diag, soname, *session_module, more)) [[unlikely]] {
       return nullptr;
     }
 
@@ -270,15 +289,15 @@ class LinkingSession : public LinkingSessionBase {
 // SessionModule is the temporary data structure created to load a file and
 // perform relocations for a new module. A SessionModule is managed by
 // session_modules_ and will get destroyed with the LinkingSession instance.
-template <class Loader>
+template <ld::LoaderApi<Elf, Diagnostics, LoadInfo> Loader>
 class LinkingSession<Loader>::SessionModule
     : public ld::LoadModule<ld::DecodedModuleInMemory<>>,
-      public fbl::DoublyLinkedListable<std::unique_ptr<SessionModule>> {
+      public fbl::DoublyLinkedListable<std::unique_ptr<SessionModule>>,
+      public Fetchable<Loader> {
  public:
-  using Relro = typename Loader::Relro;
+  using Relro = Loader::Relro;
   using Phdr = Elf::Phdr;
   using Dyn = Elf::Dyn;
-  using LoadInfo = elfldltl::LoadInfo<Elf, elfldltl::StaticVector<ld::kMaxSegments>::Container>;
 
   // The SessionModule::Create(...) takes a reference to the Module for the
   // file, setting information on it during the loading, decoding, and
@@ -305,7 +324,7 @@ class LinkingSession<Loader>::SessionModule
     // the image.  This fills in load_info() as well as the module vaddr bounds
     // and phdrs fields.
     Loader loader;
-    ld::DecodedModuleInMemory<>::FixedPhdrAllocator phdr_allocator;
+    PhdrAllocator phdr_allocator;
     auto headers = decoded().LoadFromFile(diag, loader, std::forward<File>(file), phdr_allocator);
     if (!headers) [[unlikely]] {
       return {};

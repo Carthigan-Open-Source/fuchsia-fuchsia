@@ -14,7 +14,7 @@
 
 #include "diagnostics.h"
 #include "error.h"
-#include "linking-session.h"
+#include "linking-session.h"  // IWYU pragma: export
 #include "runtime-module.h"
 
 // TODO(https://fxbug.dev/338239201): These flags should go into the new libc's
@@ -78,24 +78,39 @@ class RuntimeDynamicLinker {
   // or an error if not found (ie undefined symbol).
   fit::result<Error, void*> LookupSymbol(const RuntimeModule& root, const char* ref);
 
-  // - TODO(https://fxbug.dev/339037138): Add a test exercising the system error
-  // case and include it as an example for the fit::error{Error} description.
+  // TODO(https://fxbug.dev/339037138): Add a test exercising the system error
+  // case (when `fetch_root`, `prefetch`, or `fetch` diagnoses an error).
 
-  // Open `file` with the given `mode`, returning a pointer to the loaded module
-  // for the file. The `retrieve_file` argument is to the LinkingSession and
-  // is called as a `fit::result<std::optional<Error>, File>(Diagnostics&, std::string_view)`
-  // with the following semantics:
-  //   - fit::error{std::nullopt} is a not found error
-  //   - fit::error{Error} is an error type that can be passed to
-  //     Diagnostics::SystemError (see <lib/elfldltl/diagnostics.h>) to give
-  //     more context to the error message.
-  //   - fit::ok{File} is the found elfldltl File API type for the module
-  //     (see <lib/elfldltl/memory.h>).
-  // The Diagnostics reference passed to `retrieve_file` is not used by the
-  // function itself to report its errors, but is plumbed into the created File
-  // API object that will use it for reporting file read errors.
-  template <class Loader, typename RetrieveFile>
-  fit::result<Error, void*> Open(const char* file, int mode, RetrieveFile&& retrieve_file) {
+  // Open `file` with the given `mode`, returning a pointer to the loaded
+  // module for the file.
+  //
+  // The `Loader` template parameter must satisfy `ld::LoaderApi` and is used
+  // by `LinkingSession<Loader>` to map each module into memory.  Specializing
+  // `Fetchable<Loader>` adds state and methods to the module object passed to
+  // `prefetch` and `fetch`.
+  //
+  //   - `fetch_root` satisfies `FetchRootApi<Loader>` (see linking-session.h)
+  //     and fetches the File API object for the root module `file` itself
+  //     (never preceded by `prefetch`).  It returns `fit::error{true}` without
+  //     emitting a diagnostic for a normal "not found" error, or diagnoses any
+  //     other error itself and returns `fit::error{false}`.
+  //   - `prefetch` satisfies `ld::PrefetchApi` (see <lib/ld/fetch.h>) for
+  //     `LinkingSession<Loader>::SessionModule` (a subclass of
+  //     `Fetchable<Loader>`).  It is called as each DT_NEEDED dependency is
+  //     enqueued; callers without prefetching can pass `ld::NoPrefetch`.
+  //   - `fetch` satisfies `ld::FetchApi` (see <lib/ld/fetch.h>) for the same
+  //     `Loader` and module type, returning the same result type as
+  //     `fetch_root`.  It retrieves the File API object for a previously
+  //     prefetched dependency and reports any missing-dependency or system
+  //     errors directly via `Diagnostics`.
+  //
+  // (`Prefetch` and `Fetch` cannot be constrained directly here because
+  // `LinkingSession<Loader>::SessionModule` is private; their concepts are
+  // enforced by `LinkingSession<Loader>::Link`.)
+  template <ld::LoaderApi<Elf, Diagnostics, LoadInfo> Loader,  //
+            FetchRootApi<Loader> FetchRoot, typename Prefetch, typename Fetch>
+  fit::result<Error, void*> Open(const char* file, int mode,  //
+                                 FetchRoot&& fetch_root, Prefetch&& prefetch, Fetch&& fetch) {
     // `mode` must be a valid value.
     if (mode & ~(kOpenSymbolScopeMask | kOpenBindingModeMask | kOpenFlagsMask)) {
       return fit::error{Error{"invalid mode parameter"}};
@@ -136,7 +151,8 @@ class RuntimeDynamicLinker {
     // to perform the loading and linking of the file and all its dependencies.
     LinkingSession<Loader> linking_session{*this};
 
-    if (!linking_session.Link(diag, name, std::forward<RetrieveFile>(retrieve_file))) {
+    if (!linking_session.Link(diag, name, std::forward<FetchRoot>(fetch_root),
+                              std::forward<Prefetch>(prefetch), std::forward<Fetch>(fetch))) {
       return diag.take_error();
     }
 
