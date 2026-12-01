@@ -275,9 +275,8 @@ TEST_F(BindManagerTest, TryBindForParentSpecsSkipsNonMatchingOrphans) {
   uint32_t node_b_id = instance_ids()["node-b"];
   std::vector<fuchsia_driver_framework::ParentSpec2> matching_specs = {
       fuchsia_driver_framework::ParentSpec2{{
-          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID,
-                                                 node_b_id)},
-          .properties = {fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, node_b_id)},
+          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, node_b_id)},
+          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, node_b_id)},
       }},
   };
 
@@ -291,8 +290,8 @@ TEST_F(BindManagerTest, TryBindForParentSpecsSkipsNonMatchingOrphans) {
   // While node-b's bind is ongoing, queue a spec whose parent rules match no existing node.
   std::vector<fuchsia_driver_framework::ParentSpec2> non_matching_specs = {
       fuchsia_driver_framework::ParentSpec2{{
-          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, 99999u)},
-          .properties = {fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, 99999u)},
+          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, 99999u)},
+          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, 99999u)},
       }},
   };
   bind_manager()->TryBindForParentSpecs(non_matching_specs);
@@ -393,16 +392,14 @@ TEST_F(BindManagerTest, TryBindForParentSpecsCoalescesDuringOngoingBindAndYields
   uint32_t node_c_id = instance_ids()["node-c"];
   std::vector<fuchsia_driver_framework::ParentSpec2> spec_a = {
       fuchsia_driver_framework::ParentSpec2{{
-          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID,
-                                                 node_a_id)},
-          .properties = {fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, node_a_id)},
+          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, node_a_id)},
+          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, node_a_id)},
       }},
   };
   std::vector<fuchsia_driver_framework::ParentSpec2> spec_c = {
       fuchsia_driver_framework::ParentSpec2{{
-          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID,
-                                                 node_c_id)},
-          .properties = {fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, node_c_id)},
+          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, node_c_id)},
+          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, node_c_id)},
       }},
   };
   bind_manager()->TryBindForParentSpecs(spec_a);

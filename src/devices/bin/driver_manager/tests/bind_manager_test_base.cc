@@ -22,7 +22,7 @@ void TestDriverIndex::MatchDriver(MatchDriverRequestView request,
                                   MatchDriverCompleter::Sync& completer) {
   std::optional<uint32_t> id;
   for (auto& property : request->args.properties()) {
-    if (property.key.get() == bind_fuchsia::PLATFORM_DEV_INSTANCE_ID) {
+    if (property.key.get() == bind_fuchsia::ID) {
       id = property.value.int_value();
     }
   }
@@ -163,7 +163,7 @@ void BindManagerTestBase::AddAndBindNode(
   auto node = CreateNode(name, enable_multibind);
   auto instance_id = GetOrAddInstanceId(name);
   std::vector<fuchsia_driver_framework::NodeProperty2> node_properties = {
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id)};
+      fdf::MakeProperty2(bind_fuchsia::ID, instance_id)};
   for (auto& prop : extra_properties) {
     node_properties.push_back(std::move(prop));
   }
@@ -253,10 +253,9 @@ void BindManagerTestBase::AddCompositeNodeSpec(std::string composite,
   parent_specs.reserve(parents.size());
   for (auto& parent : parents) {
     auto instance_id = GetOrAddInstanceId(parent);
-    parent_specs.push_back(fdf::ParentSpec2{
-        {.bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID,
-                                                instance_id)},
-         .properties = {fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id)}}});
+    parent_specs.push_back(
+        fdf::ParentSpec2{{.bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, instance_id)},
+                          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, instance_id)}}});
   }
 
   auto spec = std::make_unique<driver_manager::CompositeNodeSpec>(
@@ -432,7 +431,7 @@ TEST_F(BindManagerTestBase, TestAddNode) {
   ASSERT_TRUE(test_node_1_properties.has_value());
   ASSERT_EQ(1u, test_node_1_properties->size());
   const auto& test_node_1_property_1 = test_node_1_properties.value()[0];
-  ASSERT_EQ(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, std::string(test_node_1_property_1.key()));
+  ASSERT_EQ(bind_fuchsia::ID, std::string(test_node_1_property_1.key()));
   ASSERT_EQ(static_cast<uint32_t>(0), test_node_1_property_1.value().int_value().value());
 
   AddAndBindNode("test-2");
@@ -446,7 +445,7 @@ TEST_F(BindManagerTestBase, TestAddNode) {
   ASSERT_TRUE(test_node_2_properties.has_value());
   ASSERT_EQ(1u, test_node_2_properties->size());
   const auto& test_node_2_property_1 = test_node_2_properties.value()[0];
-  ASSERT_EQ(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, std::string(test_node_2_property_1.key()));
+  ASSERT_EQ(bind_fuchsia::ID, std::string(test_node_2_property_1.key()));
   ASSERT_EQ(static_cast<uint32_t>(1), test_node_2_property_1.value().int_value().value());
 
   // Complete the outstanding request.

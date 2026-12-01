@@ -19,7 +19,7 @@ namespace {
 // Node a bind rules and properties.
 const ddk::BindRule kNodeARules[] = {
     ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
-    ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, static_cast<uint32_t>(1)),
+    ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(1)),
 };
 
 const device_bind_prop_t kNodeAProperties[] = {
@@ -29,7 +29,7 @@ const device_bind_prop_t kNodeAProperties[] = {
 // Node b bind rules and properties.
 const ddk::BindRule kNodeBRules[] = {
     ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
-    ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, static_cast<uint32_t>(2)),
+    ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(2)),
 };
 
 const device_bind_prop_t kNodeBProperties[] = {
@@ -39,7 +39,7 @@ const device_bind_prop_t kNodeBProperties[] = {
 // Node c bind rules and properties.
 const ddk::BindRule kNodeCRules[] = {
     ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
-    ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, static_cast<uint32_t>(3)),
+    ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(3)),
 };
 
 const device_bind_prop_t kNodeCProperties[] = {
@@ -49,7 +49,7 @@ const device_bind_prop_t kNodeCProperties[] = {
 // Node d bind rules and properties.
 const ddk::BindRule kNodeDRules[] = {
     ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
-    ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, static_cast<uint32_t>(4)),
+    ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(4)),
 };
 
 const device_bind_prop_t kNodeDProperties[] = {
@@ -66,11 +66,11 @@ zx_status_t RootDriver::Bind(void* ctx, zx_device_t* dev) {
   }
 
   const std::string kNodes[] = {"node_a", "node_b", "node_c", "node_d"};
-  uint32_t instance_id = 1;
+  uint32_t node_id = 1;
   for (auto& node : kNodes) {
     zx_device_str_prop_t node_props[] = {
         ddk::MakeStrProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_COMPAT_CHILD),
-        ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id++),
+        ddk::MakeStrProperty(bind_fuchsia::ID, node_id++),
     };
 
     auto node_dev = std::make_unique<RootDriver>(dev);
