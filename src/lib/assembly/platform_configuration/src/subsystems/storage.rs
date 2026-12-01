@@ -84,16 +84,15 @@ impl DefineSubsystemConfiguration<(&StorageConfig, &StorageToolsConfig, &Recover
         // The filename "zxcrypt" is used for legacy reasons.
         let data_encryption_config_path = gendir.join("zxcrypt");
 
-        // Use "null" encryption if:
-        // 1. The filesystem image runs entirely out of an ephemeral ramdisk (such as
-        //    recovery.zbi), where data only exists in volatile RAM and hardware keys
-        //    must not be allocated or sealed.
-        // 2. The feature set level is not Standard (e.g. Utility/Bootstrap/Embeddable),
-        //    because non-Standard builds do not include the userland KeyMint service
-        //    stack or TEE realm in `#core` (see `tee.rs`).
-        let policy = if storage_config.filesystems.image_mode == FilesystemImageMode::Ramdisk
-            || *context.feature_set_level != FeatureSetLevel::Standard
-        {
+        // Write the board's persistent-disk encryption policy on Standard systems and
+        // on Utility ramdisk (recovery) images. Ephemeral ramdisk containers ignore
+        // this file at runtime (`is_ramdisk`), while offline recovery operations (such
+        // as `ShredDataVolume`) consult it to wipe hardware-backed keys. Other
+        // non-Standard images lack `#core` or `SealingKeys` and must use "null".
+        let use_board_policy = *context.feature_set_level == FeatureSetLevel::Standard
+            || (*context.feature_set_level == FeatureSetLevel::Utility
+                && storage_config.filesystems.image_mode == FilesystemImageMode::Ramdisk);
+        let policy = if !use_board_policy {
             "null"
         } else if context.board_config.filesystems.keymint_enabled {
             ensure!(
@@ -441,50 +440,56 @@ mod tests {
     }
 
     #[test]
-    fn test_keymint_ramdisk_image_uses_null_encryption() {
+    fn test_keymint_ramdisk_image_uses_board_policy() {
         let board_config = BoardConfig {
             provided_features: vec![BoardFeature::Keymint.as_ref().to_string()],
             filesystems: BoardFilesystemConfig { keymint_enabled: true, ..Default::default() },
             ..Default::default()
         };
-        let gendir = tempdir().unwrap();
-        let gendir_path = Utf8Path::from_path(gendir.path()).unwrap();
-        let context = setup_test_context(&board_config, gendir_path);
         let mut storage_config = StorageConfig::default();
         storage_config.filesystems.image_mode = FilesystemImageMode::Ramdisk;
-        let mut builder: ConfigurationBuilderImpl = Default::default();
+        for level in [FeatureSetLevel::Standard, FeatureSetLevel::Utility] {
+            let gendir = tempdir().unwrap();
+            let gendir_path = Utf8Path::from_path(gendir.path()).unwrap();
+            let mut context = setup_test_context(&board_config, gendir_path);
+            context.feature_set_level = &level;
+            let mut builder: ConfigurationBuilderImpl = Default::default();
 
-        let result = StorageSubsystemConfig::define_configuration(
-            &context,
-            &(&storage_config, &StorageToolsConfig::default(), &RecoveryConfig::default()),
-            &mut builder,
-        );
-        assert!(result.is_ok());
-        let zxcrypt_content = std::fs::read_to_string(gendir_path.join("zxcrypt")).unwrap();
-        assert_eq!(zxcrypt_content, "null");
+            let result = StorageSubsystemConfig::define_configuration(
+                &context,
+                &(&storage_config, &StorageToolsConfig::default(), &RecoveryConfig::default()),
+                &mut builder,
+            );
+            assert!(result.is_ok());
+            let zxcrypt_content = std::fs::read_to_string(gendir_path.join("zxcrypt")).unwrap();
+            assert_eq!(zxcrypt_content, "keymint");
+        }
     }
 
     #[test]
-    fn test_tee_ramdisk_image_uses_null_encryption() {
+    fn test_tee_ramdisk_image_uses_board_policy() {
         let board_config = BoardConfig {
             provided_features: vec![BoardFeature::KeysafeTa.as_ref().to_string()],
             ..Default::default()
         };
-        let gendir = tempdir().unwrap();
-        let gendir_path = Utf8Path::from_path(gendir.path()).unwrap();
-        let context = setup_test_context(&board_config, gendir_path);
         let mut storage_config = StorageConfig::default();
         storage_config.filesystems.image_mode = FilesystemImageMode::Ramdisk;
-        let mut builder: ConfigurationBuilderImpl = Default::default();
+        for level in [FeatureSetLevel::Standard, FeatureSetLevel::Utility] {
+            let gendir = tempdir().unwrap();
+            let gendir_path = Utf8Path::from_path(gendir.path()).unwrap();
+            let mut context = setup_test_context(&board_config, gendir_path);
+            context.feature_set_level = &level;
+            let mut builder: ConfigurationBuilderImpl = Default::default();
 
-        let result = StorageSubsystemConfig::define_configuration(
-            &context,
-            &(&storage_config, &StorageToolsConfig::default(), &RecoveryConfig::default()),
-            &mut builder,
-        );
-        assert!(result.is_ok());
-        let zxcrypt_content = std::fs::read_to_string(gendir_path.join("zxcrypt")).unwrap();
-        assert_eq!(zxcrypt_content, "null");
+            let result = StorageSubsystemConfig::define_configuration(
+                &context,
+                &(&storage_config, &StorageToolsConfig::default(), &RecoveryConfig::default()),
+                &mut builder,
+            );
+            assert!(result.is_ok());
+            let zxcrypt_content = std::fs::read_to_string(gendir_path.join("zxcrypt")).unwrap();
+            assert_eq!(zxcrypt_content, "tee");
+        }
     }
 
     #[test]

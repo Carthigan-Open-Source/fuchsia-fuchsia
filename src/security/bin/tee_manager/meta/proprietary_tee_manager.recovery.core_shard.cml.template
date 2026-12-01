@@ -1,0 +1,53 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [
+        {
+            name: "tee_manager",
+            url: "{{COMPONENT_URL}}",
+            startup: "eager",
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.security.keymint.Admin",
+            from: "#tee_manager",
+        },
+        {
+            protocol: "fuchsia.security.keymint.SealingKeys",
+            from: "void",
+            availability: "optional",
+        },
+    ],
+    offer: [
+        {
+            service: "fuchsia.hardware.tee.proprietary.Service",
+            from: "parent",
+            to: "#tee_manager",
+            availability: "same_as_target",
+        },
+        {
+            service: "fuchsia.hardware.rpmb.Service",
+            from: "parent",
+            to: "#tee_manager",
+            availability: "same_as_target",
+        },
+        {
+            directory: "block",
+            from: "parent",
+            as: "tee_persist",
+            to: "#tee_manager",
+            subdir: "tee_persist",
+            availability: "same_as_target",
+        },
+        {
+            directory: "block",
+            from: "parent",
+            as: "tee_userdata",
+            to: "#tee_manager",
+            subdir: "tee_userdata",
+            availability: "same_as_target",
+        },
+    ],
+}

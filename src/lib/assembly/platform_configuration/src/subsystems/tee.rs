@@ -55,12 +55,13 @@ impl
             return Ok(());
         }
 
-        // The proprietary TEE realm URL is provided by the board config for Standard
-        // feature set level builds.
-        let board_tee_url = if *context.feature_set_level == FeatureSetLevel::Standard {
-            context.board_config.platform.security.tee_realm_url.as_deref()
-        } else {
-            None
+        // The proprietary TEE realm URL is provided by the board config for systems that have
+        // the core realm (Standard and Utility feature set levels).
+        let board_tee_url = match context.feature_set_level {
+            FeatureSetLevel::Standard | FeatureSetLevel::Utility => {
+                context.board_config.platform.security.tee_realm_url.as_deref()
+            }
+            FeatureSetLevel::Bootstrap | FeatureSetLevel::Embeddable => None,
         };
 
         if let Some(url) = board_tee_url {
@@ -474,7 +475,9 @@ fn define_proprietary_tee_configuration(
     session: &PlatformSessionConfig,
     builder: &mut dyn ConfigurationBuilder,
 ) -> anyhow::Result<()> {
-    let core_shard_template = if session.enabled {
+    let core_shard_template = if *context.feature_set_level == FeatureSetLevel::Utility {
+        "proprietary_tee_manager.recovery.core_shard.cml.template"
+    } else if session.enabled {
         "proprietary_tee_manager.session.core_shard.cml.template"
     } else {
         "proprietary_tee_manager.no_session.core_shard.cml.template"
@@ -497,6 +500,7 @@ mod tests {
     use crate::CompletedConfiguration;
     use crate::subsystems::ConfigurationBuilderImpl;
     use assembly_config_schema::BoardConfig;
+    use assembly_config_schema::platform_settings::recovery_config::SystemRecovery;
     use assembly_config_schema::product_settings::{TeeClientConfigData, TeeClientFeatures};
     use assembly_images_config::BoardFilesystemConfig;
     use camino::{Utf8Path, Utf8PathBuf};
@@ -1018,43 +1022,84 @@ mod tests {
         board_config.platform.security.tee_realm_url =
             Some("fuchsia-pkg://test.fuchsia.com/board_tee#meta/realm.cm".into());
 
-        let mut context = ConfigurationContext::default_for_tests();
-        context.board_config = &board_config;
-        context.resource_dir = Utf8Path::from_path(resource_dir.path()).unwrap().to_path_buf();
+        // 1. Board config URL selects the core shard template based on feature set level and
+        // session configuration, and includes `factory_reset_no_tee` when factory reset is enabled.
+        for (level, session_enabled, recovery_config, expected_template, expect_factory_reset) in [
+            (
+                FeatureSetLevel::Standard,
+                false,
+                RecoveryConfig::default(),
+                "proprietary_tee_manager.no_session.core_shard.cml.template",
+                true,
+            ),
+            (
+                FeatureSetLevel::Standard,
+                true,
+                RecoveryConfig::default(),
+                "proprietary_tee_manager.session.core_shard.cml.template",
+                true,
+            ),
+            (
+                FeatureSetLevel::Utility,
+                false,
+                RecoveryConfig::default(),
+                "proprietary_tee_manager.recovery.core_shard.cml.template",
+                false,
+            ),
+            (
+                FeatureSetLevel::Utility,
+                false,
+                RecoveryConfig { system_recovery: Some(SystemRecovery::Fdr), ..Default::default() },
+                "proprietary_tee_manager.recovery.core_shard.cml.template",
+                true,
+            ),
+        ] {
+            let mut case_context = ConfigurationContext::default_for_tests();
+            case_context.board_config = &board_config;
+            case_context.feature_set_level = &level;
+            case_context.resource_dir =
+                Utf8Path::from_path(resource_dir.path()).unwrap().to_path_buf();
+            let session = PlatformSessionConfig { enabled: session_enabled, ..Default::default() };
+            let mut builder = ConfigurationBuilderImpl::default();
+            TeeConfig::define_configuration(
+                &case_context,
+                &(&Tee::Undefined, &Default::default(), &recovery_config, &session),
+                &mut builder,
+            )
+            .expect("defining configuration with board tee_realm_url");
+            let completed = builder.build();
+            assert!(
+                completed.core_shards.iter().any(|path| path.as_str().contains(expected_template)),
+                "missing expected template {expected_template} for {level:?}"
+            );
+            assert!(
+                !completed.core_shards.iter().any(|path| {
+                    let s = path.as_str();
+                    s.contains("proprietary_tee_manager") && !s.contains(expected_template)
+                }),
+                "unexpected proprietary_tee_manager shard for {level:?}"
+            );
+            assert_eq!(
+                completed.bundles.contains("factory_reset_no_tee"),
+                expect_factory_reset,
+                "unexpected factory_reset_no_tee bundle presence for {level:?}"
+            );
+        }
 
-        // 1. Board config URL with Tee::Undefined in product config.
-        let mut builder = ConfigurationBuilderImpl::default();
-        TeeConfig::define_configuration(
-            &context,
-            &(&Tee::Undefined, &Default::default(), &Default::default(), &Default::default()),
-            &mut builder,
-        )
-        .expect("defining configuration with board tee_realm_url");
-        let completed = builder.build();
-        assert!(
-            completed
-                .core_shards
-                .iter()
-                .any(|path| path.as_str().contains("proprietary_tee_manager"))
-        );
-
-        // 2. Board config URL is ignored on non-Standard feature set levels
-        // (bringup, zedboot/recovery).
-        for level in
-            [FeatureSetLevel::Bootstrap, FeatureSetLevel::Utility, FeatureSetLevel::Embeddable]
-        {
-            let mut context_non_standard = ConfigurationContext::default_for_tests();
-            context_non_standard.board_config = &board_config;
-            context_non_standard.feature_set_level = &level;
-            context_non_standard.resource_dir =
+        // 2. Board config URL is ignored on non-core feature set levels (Bootstrap and Embeddable).
+        for level in [FeatureSetLevel::Bootstrap, FeatureSetLevel::Embeddable] {
+            let mut context_no_core = ConfigurationContext::default_for_tests();
+            context_no_core.board_config = &board_config;
+            context_no_core.feature_set_level = &level;
+            context_no_core.resource_dir =
                 Utf8Path::from_path(resource_dir.path()).unwrap().to_path_buf();
             let mut builder = ConfigurationBuilderImpl::default();
             TeeConfig::define_configuration(
-                &context_non_standard,
+                &context_no_core,
                 &(&Tee::Undefined, &Default::default(), &Default::default(), &Default::default()),
                 &mut builder,
             )
-            .expect("defining configuration on non-standard feature set level");
+            .expect("defining configuration on non-core feature set level");
             let completed = builder.build();
             assert!(
                 !completed
@@ -1064,13 +1109,11 @@ mod tests {
             );
         }
 
-        // 3. Product config TEE (e.g. GlobalPlatform) still processes on non-Standard
-        // feature set levels.
-        let mut context_utility = ConfigurationContext::default_for_tests();
-        context_utility.board_config = &board_config;
+        // 3. Product config TEE (e.g. GlobalPlatform) still processes on Utility
+        // feature set level when the board does not set `tee_realm_url`.
+        let mut context_utility =
+            context_with_global_platform_trusted_app_guids(resource_dir.path());
         context_utility.feature_set_level = &FeatureSetLevel::Utility;
-        context_utility.resource_dir =
-            Utf8Path::from_path(resource_dir.path()).unwrap().to_path_buf();
         let global_platform_tee =
             Tee::GlobalPlatform(GlobalPlatformTee { clients: non_empty_tee_clients() });
         let mut builder = ConfigurationBuilderImpl::default();
@@ -1081,12 +1124,7 @@ mod tests {
         )
         .expect("defining global platform TEE configuration on Utility level");
         let completed = builder.build();
-        assert!(
-            completed
-                .core_shards
-                .iter()
-                .any(|path| path.as_str().contains("tee_manager.core_shard.cml"))
-        );
+        assert!(completed.bundles.contains("tee_manager"));
     }
 
     #[test]
@@ -1342,6 +1380,10 @@ mod tests {
         std::fs::File::create(resource_dir.join("tee_manager.core_shard.cml")).unwrap();
         std::fs::File::create(
             resource_dir.join("proprietary_tee_manager.session.core_shard.cml.template"),
+        )
+        .unwrap();
+        std::fs::File::create(
+            resource_dir.join("proprietary_tee_manager.recovery.core_shard.cml.template"),
         )
         .unwrap();
         std::fs::File::create(
