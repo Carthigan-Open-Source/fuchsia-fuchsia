@@ -23,8 +23,8 @@ class Framebuffer : public Resource {
 
   Framebuffer(Escher* escher, uint32_t width, uint32_t height, std::vector<ImagePtr> images,
               vk::RenderPass render_pass);
-  Framebuffer(Escher* escher, ImagePtr color_image, vk::RenderPass render_pass);
-  Framebuffer(Escher* escher, ImagePtr color_image, ImagePtr depth_image,
+  Framebuffer(Escher* escher, const ImagePtr& color_image, vk::RenderPass render_pass);
+  Framebuffer(Escher* escher, const ImagePtr& color_image, ImagePtr depth_image,
               vk::RenderPass render_pass);
 
   ~Framebuffer() override;

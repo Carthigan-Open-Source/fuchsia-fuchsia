@@ -6,9 +6,13 @@
 
 #include <fidl/fuchsia.hardware.hidbus/cpp/wire_test_base.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/fit/defer.h>
 #include <lib/hid/ambient-light.h>
 #include <lib/hid/boot.h>
 #include <lib/hid/paradise.h>
+#include <lib/sync/cpp/completion.h>
+
+#include <array>
 
 #include <bind/fuchsia/hid/cpp/bind.h>
 #include <gtest/gtest.h>
@@ -66,6 +70,7 @@ class FakeHidbus : public fidl::testing::WireTestBase<fhidbus::Hidbus> {
     }
     if (request->len < last_set_report_.size()) {
       completer.ReplyError(ZX_ERR_BUFFER_TOO_SMALL);
+      return;
     }
 
     completer.ReplySuccess(
@@ -508,21 +513,25 @@ TEST_F(HidDeviceTest, ReadReportsBlockingWait) {
   SetupBootMouseDevice();
   ASSERT_TRUE(driver_test().StartDriver().is_ok());
 
-  uint8_t mouse_report[] = {0xDE, 0xAD, 0xBE};
+  std::array<uint8_t, 3> mouse_report = {0xDE, 0xAD, 0xBE};
 
+  libsync::Completion report_sent;
   auto dispatcher = driver_test().runtime().StartBackgroundDispatcher();
-  ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&]() {
-    sleep(1);
-    driver_test().RunInEnvironmentTypeContext([&mouse_report](HidDriverTestEnvironment& env) {
-      env.fake_hidbus().SendReport(mouse_report, sizeof(mouse_report));
-    });
-  }));
+  ASSERT_OK(
+      async::PostTask(dispatcher->async_dispatcher(), [this, mouse_report, &report_sent]() mutable {
+        sleep(1);
+        driver_test().RunInEnvironmentTypeContext([&mouse_report](HidDriverTestEnvironment& env) {
+          env.fake_hidbus().SendReport(mouse_report.data(), mouse_report.size());
+        });
+        report_sent.Signal();
+      }));
+  auto wait_report_sent = fit::defer([&] { report_sent.Wait(); });
 
   uint8_t returned_report[3] = {};
   size_t actual;
   auto client = fidl::WireSyncClient<finput::Device>(GetClient());
   ReadOneReport(client, returned_report, sizeof(returned_report), &actual);
-  ASSERT_EQ(sizeof(mouse_report), actual);
+  ASSERT_EQ(mouse_report.size(), actual);
   for (size_t i = 0; i < actual; i++) {
     EXPECT_EQ(mouse_report[i], returned_report[i]);
   }
@@ -966,7 +975,7 @@ TEST_F(HidDeviceTest, DeviceReportReaderHangingGet) {
   SetupBootMouseDevice();
   ASSERT_TRUE(driver_test().StartDriver().is_ok());
 
-  uint8_t mouse_report[] = {0xDE, 0xAD, 0xBE};
+  std::array<uint8_t, 3> mouse_report = {0xDE, 0xAD, 0xBE};
 
   auto client = fidl::WireSyncClient<finput::Device>(GetClient());
   fidl::WireSyncClient<finput::DeviceReportsReader> reader;
@@ -983,13 +992,17 @@ TEST_F(HidDeviceTest, DeviceReportReaderHangingGet) {
                     .is_ok());
   }
 
+  libsync::Completion report_sent;
   auto dispatcher = driver_test().runtime().StartBackgroundDispatcher();
-  ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&]() {
-    sleep(1);
-    driver_test().RunInEnvironmentTypeContext([&mouse_report](HidDriverTestEnvironment& env) {
-      env.fake_hidbus().SendReport(mouse_report, sizeof(mouse_report));
-    });
-  }));
+  ASSERT_OK(
+      async::PostTask(dispatcher->async_dispatcher(), [this, mouse_report, &report_sent]() mutable {
+        sleep(1);
+        driver_test().RunInEnvironmentTypeContext([&mouse_report](HidDriverTestEnvironment& env) {
+          env.fake_hidbus().SendReport(mouse_report.data(), mouse_report.size());
+        });
+        report_sent.Signal();
+      }));
+  auto wait_report_sent = fit::defer([&] { report_sent.Wait(); });
 
   EXPECT_TRUE(driver_test()
                   .RunOnBackgroundDispatcherSync([&]() {
@@ -998,7 +1011,7 @@ TEST_F(HidDeviceTest, DeviceReportReaderHangingGet) {
                     ASSERT_FALSE(response->is_error());
                     auto result = response->value();
                     ASSERT_EQ(result->reports.size(), 1UL);
-                    ASSERT_EQ(sizeof(mouse_report), result->reports[0].buf().size());
+                    ASSERT_EQ(mouse_report.size(), result->reports[0].buf().size());
                     for (size_t i = 0; i < result->reports[0].buf().size(); i++) {
                       EXPECT_EQ(mouse_report[i], result->reports[0].buf()[i]);
                     }
