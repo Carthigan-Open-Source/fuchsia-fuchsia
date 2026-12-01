@@ -9232,18 +9232,18 @@ rustc_library("figment-v0_10_19") {
   applicable_licenses = [ ":figment-v0_10_19.license" ]
 }
 
-license("filetime-v0_2_29.license") {
+license("filetime-v0_2_30.license") {
   public_package_name = "filetime"
   license_files = [
-    "//third_party/rust_crates/vendor/filetime-0.2.29/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/filetime-0.2.29/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/filetime-0.2.30/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/filetime-0.2.30/LICENSE-MIT",
   ]
 }
 
-rustc_library("filetime-v0_2_29") {
+rustc_library("filetime-v0_2_30") {
   crate_name = "filetime"
-  source_root = "//third_party/rust_crates/vendor/filetime-0.2.29/src/lib.rs"
-  output_name = "filetime-1c649fba5bb3444e"
+  source_root = "//third_party/rust_crates/vendor/filetime-0.2.30/src/lib.rs"
+  output_name = "filetime-c91a1a954ecc56e8"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -9259,13 +9259,14 @@ rustc_library("filetime-v0_2_29") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=1c649fba5bb3444e",
-    "-Cextra-filename=-1c649fba5bb3444e",
+    "-Cmetadata=c91a1a954ecc56e8",
+    "-Cextra-filename=-c91a1a954ecc56e8",
+    "--cfg=rust_199",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":filetime-v0_2_29.license" ]
+  applicable_licenses = [ ":filetime-v0_2_30.license" ]
 }
 
 license("fixedbitset-v0_5_9.license") {
@@ -22232,7 +22233,7 @@ rustc_library("tar-v0_4_46") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":filetime-v0_2_29" ]
+  deps += [ ":filetime-v0_2_30" ]
   if (true) {
     deps += [ ":libc-v0_2_191" ]
     deps += [ ":xattr-v1_7_0" ]

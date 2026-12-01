@@ -100,6 +100,14 @@ CRATE_ANNOTATIONS = {
             },
         ),
     ],
+    "filetime": [
+        crate.annotation(
+            version = "0.2.30",
+            rustc_flags = [
+                "--cfg=rust_199",
+            ],
+        ),
+    ],
     "generic-array": [
         crate.annotation(
             version = "0.14.9",
