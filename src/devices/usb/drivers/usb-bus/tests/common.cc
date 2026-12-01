@@ -44,8 +44,18 @@ zx_status_t FakeHci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
   if (auto hook = cancel_all_hook_.Load()) {
     return (*hook)(device_id, ep_address);
   }
+  if (zx_status_t status = cancel_all_status_.load(); status != ZX_OK) {
+    return status;
+  }
   auto requests = pending_requests();
-  requests.CompleteAll(ZX_ERR_CANCELED, 0);
+  for (auto req = requests.pop(); req; req = requests.pop()) {
+    if (req->request()->header.device_id == device_id &&
+        req->request()->header.ep_address == ep_address) {
+      req->Complete(ZX_ERR_CANCELED, 0);
+    } else {
+      pending_requests_.push(*std::move(req));
+    }
+  }
   return ZX_OK;
 }
 

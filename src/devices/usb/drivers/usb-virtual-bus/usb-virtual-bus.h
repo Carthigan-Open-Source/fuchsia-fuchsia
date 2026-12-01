@@ -112,7 +112,7 @@ class UsbVirtualBus : public fdf::DriverBase2,
 
   template <typename T>
   void FinishRemove() {
-    if (!removed_) {
+    if (!get<T>()) {
       return;
     }
 
@@ -127,6 +127,7 @@ class UsbVirtualBus : public fdf::DriverBase2,
       // Continue despite failure.
     }
     get<T>().reset();
+    MaybeCompleteDisable();
   }
 
  private:
@@ -164,11 +165,12 @@ class UsbVirtualBus : public fdf::DriverBase2,
 
   void Serve(fidl::ServerEnd<fuchsia_hardware_usb_virtual_bus::Bus> request);
   void Disable(fit::callback<void(zx_status_t)> callback);
+  void MaybeCompleteDisable();
 
   zx::result<std::unique_ptr<UsbVirtualHost>> CreateHost();
   zx::result<std::unique_ptr<UsbVirtualDevice>> CreateDevice();
   template <typename T>
-  zx::result<> RemoveChild(std::unique_ptr<T>& child);
+  zx::result<> RemoveChild();
 
   template <typename T>
   std::unique_ptr<T>& get();
@@ -199,9 +201,10 @@ class UsbVirtualBus : public fdf::DriverBase2,
 
   bool dci_connected_ = false;
   bool hci_connected_ = false;
+  bool removing_children_ = false;
+  zx_status_t disable_status_ = ZX_OK;
   std::shared_ptr<fdf::Namespace> incoming_;
   std::string node_name_;
-  std::atomic_bool removed_{false};
 };
 
 }  // namespace usb_virtual_bus

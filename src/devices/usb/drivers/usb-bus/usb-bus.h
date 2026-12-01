@@ -5,38 +5,43 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_BUS_USB_BUS_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_BUS_USB_BUS_H_
 
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
 #include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
-#include <lib/sync/cpp/completion.h>
+#include <lib/driver/component/cpp/driver_base2.h>
+#include <lib/driver/incoming/cpp/namespace.h>
 
 #include <map>
+#include <memory>
 #include <optional>
 
-#include <ddktl/device.h>
 #include <fbl/array.h>
+#include <fbl/macros.h>
 #include <fbl/ref_ptr.h>
 #include <usb/usb-request.h>
 #include <usb/usb.h>
 
 namespace usb_bus {
 
-class UsbBus;
 class UsbDevice;
-using UsbBusType = ddk::Device<UsbBus, ddk::Unbindable, ddk::ChildPreReleaseable>;
 
-class UsbBus : public UsbBusType,
+// The USB bus driver binds to a USB host controller (HCI) and publishes a child node for each USB
+// device the HCI reports, under a "usb-bus" node owned by this driver.
+class UsbBus : public fdf::DriverBase2,
                public ddk::UsbBusInterfaceProtocol<UsbBus>,
                public fidl::Server<fuchsia_hardware_usb_hci::UsbHciInterface> {
  public:
-  UsbBus(zx_device_t* parent) : UsbBusType(parent), hci_(parent) {}
+  static constexpr std::string_view kDriverName = "usb-bus";
+  static constexpr std::string_view kBusNodeName = "usb-bus";
 
-  static zx_status_t Create(void* ctx, zx_device_t* parent);
+  // Defined out of line because UsbDevice is incomplete here.
+  UsbBus();
+  ~UsbBus() override;
 
-  // Device protocol implementation.
-  void DdkChildPreRelease(void* child_ctx);
-  void DdkUnbind(ddk::UnbindTxn txn);
-  void DdkRelease();
+  // fdf::DriverBase2 implementation.
+  zx::result<> Start(fdf::DriverContext context) override;
+  void Stop(fdf::StopCompleter completer) override;
 
   // USB Bus interface implementation.
   zx_status_t UsbBusInterfaceAddDevice(uint32_t device_id, uint32_t hub_id, usb_speed_t speed);
@@ -52,16 +57,34 @@ class UsbBus : public UsbBusType,
                           ReinitializeDeviceCompleter::Sync& completer) override;
 
  private:
+  friend class BusTest;
+
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbBus);
 
-  zx_status_t Init();
+  // Called on the driver dispatcher once |device|'s child node has been removed. Releases the
+  // bus's reference to |device|, which may destroy it.
+  void OnDeviceRemoved(UsbDevice* device);
+
+  // Destroys all devices, which removes their child nodes and services. Must be called on the
+  // driver dispatcher.
+  void RemoveAllDevices();
+
+  // Runs |task| on the driver dispatcher and returns its result. Runs |task| inline if called on
+  // the driver dispatcher.
+  zx_status_t RunOnDispatcher(fit::function<zx_status_t()> task);
+
+  // The driver's incoming namespace.
+  std::shared_ptr<fdf::Namespace> incoming_;
 
   // Our parent's HCI protocol.
-  const ddk::UsbHciProtocolClient hci_;
+  ddk::UsbHciProtocolClient hci_;
   // Array of all our USB devices.
   fbl::Array<fbl::RefPtr<UsbDevice>> devices_;
 
-  async_dispatcher_t* dispatcher_;
+  // The "usb-bus" node that all USB device nodes are parented to.
+  fidl::ClientEnd<fuchsia_driver_framework::Node> bus_node_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> bus_node_controller_;
+
   std::map<uint32_t, RemoveDeviceCompleter::Async> remove_completers_;
 
   struct PendingReinitialize {
@@ -71,9 +94,10 @@ class UsbBus : public UsbBusType,
   };
   std::map<uint32_t, PendingReinitialize> pending_reinitializes_;
 
-  std::optional<ddk::UnbindTxn> unbind_txn_;
-
   fidl::ServerBindingGroup<fuchsia_hardware_usb_hci::UsbHciInterface> bindings_;
+
+  // Set by Stop(). Only accessed on the driver dispatcher.
+  bool stopping_ = false;
 };
 
 }  // namespace usb_bus

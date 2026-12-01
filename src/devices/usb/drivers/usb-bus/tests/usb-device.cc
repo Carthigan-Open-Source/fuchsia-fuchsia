@@ -7,8 +7,8 @@
 #include <fidl/fuchsia.hardware.usb.device/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
-#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/zx/clock.h>
@@ -17,15 +17,15 @@
 
 #include <string_view>
 #include <thread>
+#include <tuple>
 
+#include <fbl/auto_lock.h>
 #include <fbl/ref_counted.h>
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
 #include <zxtest/zxtest.h>
 
-#include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/devices/usb/drivers/usb-bus/tests/common.h"
-#include "src/devices/usb/drivers/usb-bus/usb-bus.h"
 #include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -33,6 +33,10 @@ namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace usb_bus {
 
 class DeviceTest : public zxtest::Test {
+ private:
+  // Declared first so that it outlives everything that uses its dispatchers.
+  fdf_testing::DriverRuntime runtime_;
+
  public:
   auto& get_fidl() { return fidl_; }
   auto& get_usb_fidl() { return usb_fidl_; }
@@ -40,26 +44,25 @@ class DeviceTest : public zxtest::Test {
   auto& get_device() { return *device_; }
 
   void SetUp() override {
-    auto runtime = fdf_testing::DriverRuntime::GetInstance();
     dispatcher_ =
-        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime->StartBackgroundDispatcher());
+        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime_.StartBackgroundDispatcher());
     hci_ = std::make_unique<FakeHci>((*dispatcher_)->async_dispatcher());
 
     timer_ = fbl::MakeRefCounted<FakeTimer>();
 
     auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
+    auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_device::Device>::Create();
     auto usb_endpoints = fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
     auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
-      auto device = fbl::MakeRefCounted<UsbDevice>(
-          root_.get(), ddk::UsbHciProtocolClient(hci_->proto()), std::move(hci_endpoints.client),
-          kDeviceId, kHubId, kDeviceSpeed, timer_, (*dispatcher_)->async_dispatcher());
-      ASSERT_OK(device->Init((*dispatcher_)->async_dispatcher()));
-      device->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
-      device_ = device.get();
+      device_ = fbl::MakeRefCounted<UsbDevice>(
+          ddk::UsbHciProtocolClient(hci_->proto()), std::move(hci_endpoints.client), kDeviceId,
+          kHubId, kDeviceSpeed, timer_, (*dispatcher_)->async_dispatcher());
+      ASSERT_OK(device_->Init());
+      // Connect the same way a devfs client would.
+      device_->ServeDevfs(std::move(endpoints.server));
+      device_->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
     });
     EXPECT_TRUE(result.is_ok());
-    auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_device::Device>::Create();
-    fidl::BindServer((*dispatcher_)->async_dispatcher(), std::move(endpoints.server), device_);
     fidl_.Bind(std::move(endpoints.client));
     usb_fidl_.Bind(std::move(usb_endpoints.client));
   }
@@ -67,31 +70,54 @@ class DeviceTest : public zxtest::Test {
   void TearDown() override {
     hci_->ClearHooks();
     timer_->set_timeout_handler(nullptr);
-    timer_->set_callback_wait_handler(nullptr);
-    auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                           [&] { device_->DdkAsyncRemove(); });
-    EXPECT_OK(result);
-    if (result.is_ok()) {
-      EXPECT_OK(mock_ddk::ReleaseFlaggedDevices(root_.get(), (*dispatcher_)->async_dispatcher()));
-    }
+    // The device must be destroyed on its dispatcher.
+    ResetDevice();
     hci_.reset();
     dispatcher_.reset();
+  }
+
+  void ResetDevice() {
+    auto result =
+        fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() { device_.reset(); });
+    EXPECT_TRUE(result.is_ok());
+  }
+
+  void StopCallbackDispatcher() {
+    auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
+                                           [&]() { device_->StopCallbackDispatcher(); });
+    EXPECT_TRUE(result.is_ok());
+  }
+
+  size_t GetEndpointPendingCount(uint8_t ep_address) {
+    auto* ep = device_->GetEndpoint(ep_address);
+    ZX_ASSERT(ep != nullptr);
+    fbl::AutoLock lock(&ep->lock);
+    return ep->pending_reqs.size();
   }
 
   void CancelAll() { ASSERT_OK(device_->UsbCancelAll(1)); }
 
   size_t get_parent_request_size() { return device_->UsbGetRequestSize(); }
 
-  ddk::UsbProtocolClient get_usb_protocol() {
-    usb_protocol_t usb;
-    device_->DdkGetProtocol(ZX_PROTOCOL_USB, &usb);
+  // Fetch the Banjo protocols the same way a child driver would, through the compat callbacks.
+  static ddk::UsbProtocolClient GetUsbProtocol(UsbDevice& device) {
+    compat::DeviceServer::GenericProtocol generic = device.usb_banjo_server_.callback()();
+    usb_protocol_t usb = {
+        .ops = static_cast<const usb_protocol_ops_t*>(generic.ops),
+        .ctx = generic.ctx,
+    };
     return ddk::UsbProtocolClient(&usb);
   }
 
+  ddk::UsbProtocolClient get_usb_protocol() { return GetUsbProtocol(*device_); }
+
   ddk::UsbBusProtocolClient get_usb_bus_protocol() {
-    usb_bus_protocol_t usb;
-    device_->DdkGetProtocol(ZX_PROTOCOL_USB_BUS, &usb);
-    return ddk::UsbBusProtocolClient(&usb);
+    compat::DeviceServer::GenericProtocol generic = device_->usb_bus_banjo_server_.callback()();
+    usb_bus_protocol_t usb_bus = {
+        .ops = static_cast<const usb_bus_protocol_ops_t*>(generic.ops),
+        .ctx = generic.ctx,
+    };
+    return ddk::UsbBusProtocolClient(&usb_bus);
   }
 
   void set_custom_control_handling(bool enabled) { hci_->set_custom_control_handling(enabled); }
@@ -116,17 +142,15 @@ class DeviceTest : public zxtest::Test {
   FakeHci& hci() { return *hci_; }
 
  protected:
-  std::shared_ptr<MockDevice> root_{MockDevice::FakeRootParent()};
-  fdf_testing::DriverRuntime* runtime() { return fdf_testing::DriverRuntime::GetInstance(); }
   std::unique_ptr<fdf::UnownedSynchronizedDispatcher> dispatcher_;
 
  private:
+  fdf_testing::ScopedGlobalLogger logger_;
   fbl::RefPtr<FakeTimer> timer_;
   fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> fidl_;
   fidl::WireSyncClient<fuchsia_hardware_usb::Usb> usb_fidl_;
   std::unique_ptr<FakeHci> hci_;
-  // UsbDevice context pointer owned by us through MockDdk
-  UsbDevice* device_;
+  fbl::RefPtr<UsbDevice> device_;
 };
 
 // CancelAll-specific test
@@ -219,6 +243,65 @@ TEST_F(DeviceTest, RequestQueue) {
   auto usb_request = requests.pop();
   usb_request->Complete(ZX_OK, 0);
   sync_completion_wait(&completion, ZX_TIME_INFINITE);
+}
+
+TEST_F(DeviceTest, DestructionCancelsPendingHciRequestsWithoutClientCallback) {
+  auto usb = get_usb_protocol();
+
+  std::optional<usb::Request<>> out_req;
+  std::optional<usb::Request<>> in_req;
+  ASSERT_OK(usb::Request<>::Alloc(&out_req, 0, 0x01, get_parent_request_size()));
+  ASSERT_OK(usb::Request<>::Alloc(&in_req, 0, 0x82, get_parent_request_size()));
+
+  bool callback_called = false;
+  usb_request_complete_callback_t complete_cb = {
+      .callback = [](void* ctx, usb_request_t*) { *static_cast<bool*>(ctx) = true; },
+      .ctx = &callback_called,
+  };
+  usb.RequestQueue(out_req->request(), &complete_cb);
+  usb.RequestQueue(in_req->request(), &complete_cb);
+
+  // Destroying the device must cancel both endpoints in the HCI without invoking client callbacks.
+  ResetDevice();
+
+  EXPECT_TRUE(get_pending_requests().is_empty());
+  EXPECT_FALSE(callback_called);
+}
+
+TEST_F(DeviceTest, StopCallbackDispatcherDrainsPendingRequestsWhenCancelAllFails) {
+  auto usb = get_usb_protocol();
+
+  std::optional<usb::Request<>> out_req;
+  std::optional<usb::Request<>> in_req;
+  ASSERT_OK(usb::Request<>::Alloc(&out_req, 0, 0x01, get_parent_request_size()));
+  ASSERT_OK(usb::Request<>::Alloc(&in_req, 0, 0x82, get_parent_request_size()));
+
+  bool callback_called = false;
+  usb_request_complete_callback_t complete_cb = {
+      .callback = [](void* ctx, usb_request_t*) { *static_cast<bool*>(ctx) = true; },
+      .ctx = &callback_called,
+  };
+  usb.RequestQueue(out_req->request(), &complete_cb);
+  usb.RequestQueue(in_req->request(), &complete_cb);
+  EXPECT_EQ(GetEndpointPendingCount(0x01), 1u);
+  EXPECT_EQ(GetEndpointPendingCount(0x82), 1u);
+
+  hci().set_cancel_all_status(ZX_ERR_IO_NOT_PRESENT);
+  StopCallbackDispatcher();
+
+  EXPECT_EQ(GetEndpointPendingCount(0x01), 0u);
+  EXPECT_EQ(GetEndpointPendingCount(0x82), 0u);
+  EXPECT_FALSE(callback_called);
+
+  // Drop the uncompleted requests from FakeHci and free the client requests before ~UsbDevice()
+  // runs to verify no dangling intrusive nodes remain in Endpoint::pending_reqs.
+  auto hci_reqs = get_pending_requests();
+  for (auto req = hci_reqs.pop(); req; req = hci_reqs.pop()) {
+    std::ignore = req->take();
+  }
+  out_req.reset();
+  in_req.reset();
+  ResetDevice();
 }
 
 TEST_F(DeviceTest, GetSpeed) {
@@ -985,21 +1068,19 @@ TEST_F(DeviceTest, UsbServiceEnableAndConnectToEndpoint) {
 
   auto timer = fbl::MakeRefCounted<FakeTimer>();
 
-  std::shared_ptr<MockDevice> custom_root = MockDevice::FakeRootParent();
   fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci> hci_endpoints =
       fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
   fidl::BindServer(hci_loop.dispatcher(), std::move(hci_endpoints.server), hci.get());
 
   fidl::Endpoints<fuchsia_hardware_usb::Usb> usb_endpoints =
       fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
-  UsbDevice* custom_dev = nullptr;
+  fbl::RefPtr<UsbDevice> custom_dev;
   zx::result init_res = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&] {
-    auto dev = fbl::MakeRefCounted<UsbDevice>(
-        custom_root.get(), ddk::UsbHciProtocolClient(hci->proto()), std::move(hci_endpoints.client),
-        kDeviceId, kHubId, kDeviceSpeed, timer, (*dispatcher_)->async_dispatcher());
-    ASSERT_OK(dev->Init((*dispatcher_)->async_dispatcher()));
-    dev->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
-    custom_dev = dev.get();
+    custom_dev = fbl::MakeRefCounted<UsbDevice>(
+        ddk::UsbHciProtocolClient(hci->proto()), std::move(hci_endpoints.client), kDeviceId, kHubId,
+        kDeviceSpeed, timer, (*dispatcher_)->async_dispatcher());
+    ASSERT_OK(custom_dev->Init());
+    custom_dev->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
   });
   ASSERT_TRUE(init_res.is_ok());
 
@@ -1090,10 +1171,10 @@ TEST_F(DeviceTest, UsbServiceEnableAndConnectToEndpoint) {
   EXPECT_EQ(fail_res->error_value(), ZX_ERR_IO_REFUSED);
   next_enable_status = ZX_OK;
 
-  zx::result tear_res = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                                 [&] { custom_dev->DdkAsyncRemove(); });
-  ASSERT_OK(tear_res);
-  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(custom_root.get(), (*dispatcher_)->async_dispatcher()));
+  // The device must be destroyed on its dispatcher.
+  zx::result tear_res =
+      fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&] { custom_dev.reset(); });
+  ASSERT_TRUE(tear_res.is_ok());
   hci_loop.Shutdown();
 }
 
@@ -1279,20 +1360,21 @@ class EvilFakeHci : public FakeHci {
 };
 
 class EvilDeviceTest : public zxtest::Test {
+ private:
+  fdf_testing::DriverRuntime runtime_;
+
  public:
   EvilDeviceTest() : hci_(nullptr) {}
 
   void SetUp() override {
-    auto runtime = fdf_testing::DriverRuntime::GetInstance();
     dispatcher_ =
-        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime->StartBackgroundDispatcher());
+        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime_.StartBackgroundDispatcher());
   }
 
   void TearDown() override { dispatcher_.reset(); }
 
  protected:
-  std::shared_ptr<MockDevice> root_{MockDevice::FakeRootParent()};
-  fdf_testing::DriverRuntime* runtime() { return fdf_testing::DriverRuntime::GetInstance(); }
+  fdf_testing::ScopedGlobalLogger logger_;
   std::unique_ptr<fdf::UnownedSynchronizedDispatcher> dispatcher_;
   std::unique_ptr<EvilFakeHci> hci_;
 };
@@ -1306,10 +1388,10 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorTooShortRejected) {
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
   auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
-  auto device = fbl::MakeRefCounted<UsbDevice>(
-      root_.get(), ddk::UsbHciProtocolClient(hci_->proto()), std::move(endpoints.client), kDeviceId,
-      kHubId, kDeviceSpeed, timer, loop.dispatcher());
-  auto result = device->Init(loop.dispatcher());
+  auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(hci_->proto()),
+                                               std::move(endpoints.client), kDeviceId, kHubId,
+                                               kDeviceSpeed, timer, loop.dispatcher());
+  auto result = device->Init();
   ASSERT_EQ(result, ZX_ERR_IO);
 }
 
@@ -1322,13 +1404,12 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorDifferentSizesAreRejected) {
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
-  std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
   auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
   ASSERT_OK(endpoints);
-  auto device = fbl::MakeRefCounted<UsbDevice>(root.get(), ddk::UsbHciProtocolClient(hci_->proto()),
+  auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(hci_->proto()),
                                                std::move(endpoints->client), kDeviceId, kHubId,
                                                kDeviceSpeed, timer, loop.dispatcher());
-  auto result = device->Init(loop.dispatcher());
+  auto result = device->Init();
   ASSERT_EQ(result, ZX_ERR_IO);
 }
 
@@ -1487,29 +1568,26 @@ TEST_F(EvilDeviceTest, InitRetriesTransientDescriptorFailures) {
                                                       /*set_config_failures=*/0);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
 
-  std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
   auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
   ASSERT_OK(endpoints);
-  UsbDevice* raw_device = nullptr;
+  fbl::RefPtr<UsbDevice> device;
   auto init_result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
-    auto device = fbl::MakeRefCounted<UsbDevice>(
-        root.get(), ddk::UsbHciProtocolClient(flaky_hci->proto()), std::move(endpoints->client),
-        kDeviceId, kHubId, kDeviceSpeed, timer, (*dispatcher_)->async_dispatcher());
-    ASSERT_OK(device->Init((*dispatcher_)->async_dispatcher()));
-    raw_device = device.get();
+    device = fbl::MakeRefCounted<UsbDevice>(
+        ddk::UsbHciProtocolClient(flaky_hci->proto()), std::move(endpoints->client), kDeviceId,
+        kHubId, kDeviceSpeed, timer, (*dispatcher_)->async_dispatcher());
+    ASSERT_OK(device->Init());
   });
   ASSERT_TRUE(init_result.is_ok());
-  ASSERT_NOT_NULL(raw_device);
+  ASSERT_NOT_NULL(device);
 
   EXPECT_EQ(flaky_hci->device_desc_attempts(), 3u);
   EXPECT_EQ(flaky_hci->config_header_attempts(), 3u);
   EXPECT_EQ(flaky_hci->config_full_attempts(), 3u);
   EXPECT_EQ(flaky_hci->set_config_attempts(), 1u);
 
-  auto remove_result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                                [&] { raw_device->DdkAsyncRemove(); });
-  ASSERT_OK(remove_result);
-  ASSERT_OK(mock_ddk::ReleaseFlaggedDevices(root.get(), (*dispatcher_)->async_dispatcher()));
+  auto remove_result =
+      fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() { device.reset(); });
+  ASSERT_TRUE(remove_result.is_ok());
 }
 
 TEST_F(EvilDeviceTest, InitDoesNotRetrySetConfigurationStall) {
@@ -1523,13 +1601,12 @@ TEST_F(EvilDeviceTest, InitDoesNotRetrySetConfigurationStall) {
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
-  std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
   auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
   ASSERT_OK(endpoints);
-  auto device = fbl::MakeRefCounted<UsbDevice>(
-      root.get(), ddk::UsbHciProtocolClient(flaky_hci->proto()), std::move(endpoints->client),
-      kDeviceId, kHubId, kDeviceSpeed, timer, loop.dispatcher());
-  ASSERT_EQ(device->Init(loop.dispatcher()), ZX_ERR_IO_REFUSED);
+  auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(flaky_hci->proto()),
+                                               std::move(endpoints->client), kDeviceId, kHubId,
+                                               kDeviceSpeed, timer, loop.dispatcher());
+  ASSERT_EQ(device->Init(), ZX_ERR_IO_REFUSED);
   EXPECT_EQ(flaky_hci->set_config_attempts(), 1u);
 }
 
@@ -1542,13 +1619,12 @@ TEST_F(EvilDeviceTest, InitFailsAfterExhaustingDescriptorRetries) {
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
-  std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
   auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
   ASSERT_OK(endpoints);
-  auto device = fbl::MakeRefCounted<UsbDevice>(
-      root.get(), ddk::UsbHciProtocolClient(flaky_hci->proto()), std::move(endpoints->client),
-      kDeviceId, kHubId, kDeviceSpeed, timer, loop.dispatcher());
-  ASSERT_EQ(device->Init(loop.dispatcher()), ZX_ERR_IO_REFUSED);
+  auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(flaky_hci->proto()),
+                                               std::move(endpoints->client), kDeviceId, kHubId,
+                                               kDeviceSpeed, timer, loop.dispatcher());
+  ASSERT_EQ(device->Init(), ZX_ERR_IO_REFUSED);
   EXPECT_EQ(flaky_hci->device_desc_attempts(), 3u);
 }
 
@@ -1588,13 +1664,12 @@ TEST_F(EvilDeviceTest, InitDoesNotRetryNonStallTransferErrors) {
     fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
 
     async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
-    std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
     auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
     ASSERT_OK(endpoints);
-    auto device = fbl::MakeRefCounted<UsbDevice>(
-        root.get(), ddk::UsbHciProtocolClient(error_hci->proto()), std::move(endpoints->client),
-        kDeviceId, kHubId, kDeviceSpeed, timer, loop.dispatcher());
-    ASSERT_EQ(device->Init(loop.dispatcher()), ZX_ERR_IO_INVALID);
+    auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(error_hci->proto()),
+                                                 std::move(endpoints->client), kDeviceId, kHubId,
+                                                 kDeviceSpeed, timer, loop.dispatcher());
+    ASSERT_EQ(device->Init(), ZX_ERR_IO_INVALID);
     EXPECT_EQ(error_hci->attempts(), 1u);
   }
 }
@@ -1866,11 +1941,12 @@ TEST(TestFakes, FakeHciTracksCancelAllHookAndCounter) {
       .ctx = &completed_status,
   };
   std::optional<usb::Request<void>> req;
-  ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, hci.UsbHciGetRequestSize()));
+  ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 0x02, hci.UsbHciGetRequestSize()));
   ASSERT_TRUE(req.has_value());
   if (!req.has_value()) {
     return;
   }
+  req->request()->header.device_id = kDeviceId;
   hci.UsbHciRequestQueue(req->take(), &record_cb);
 
   EXPECT_EQ(hci.last_cancel_all(), std::nullopt);
@@ -1998,11 +2074,12 @@ TEST(TestFakes, FakeHciClearHooksRestoresDefaultBehavior) {
       .ctx = &completed_status,
   };
   std::optional<usb::Request<void>> req;
-  ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 1, hci.UsbHciGetRequestSize()));
+  ASSERT_OK(usb::Request<void>::Alloc(&req, 0, 0x02, hci.UsbHciGetRequestSize()));
   ASSERT_TRUE(req.has_value());
   if (!req.has_value()) {
     return;
   }
+  req->request()->header.device_id = kDeviceId;
   hci.UsbHciRequestQueue(req->take(), &record_cb);
 
   hci.ClearHooks();
@@ -2045,8 +2122,7 @@ struct StandaloneUsbDevice {
   async_dispatcher_t* dispatcher = nullptr;
   std::unique_ptr<FakeHci> hci;
   fbl::RefPtr<FakeTimer> timer;
-  std::shared_ptr<MockDevice> root;
-  UsbDevice* dev = nullptr;
+  fbl::RefPtr<UsbDevice> dev;
   std::optional<fidl::ServerBinding<fuchsia_hardware_usb_device::Device>> dev_binding;
   fidl::ClientEnd<fuchsia_hardware_usb_device::Device> dev_client_end;
   bool released = false;
@@ -2055,24 +2131,24 @@ struct StandaloneUsbDevice {
     dispatcher = disp;
     hci = std::make_unique<FakeHci>(dispatcher);
     timer = fbl::MakeRefCounted<FakeTimer>();
-    root = MockDevice::FakeRootParent();
 
     auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
     auto dev_endpoints = fidl::Endpoints<fuchsia_hardware_usb_device::Device>::Create();
     dev_client_end = std::move(dev_endpoints.client);
 
     zx::result init_res = fdf::RunOnDispatcherSync(dispatcher, [&] {
-      auto device = fbl::MakeRefCounted<UsbDevice>(
-          root.get(), ddk::UsbHciProtocolClient(hci->proto()), std::move(hci_endpoints.client),
-          kDeviceId, kHubId, kDeviceSpeed, timer, dispatcher);
-      ASSERT_OK(device->Init(dispatcher));
-      dev = device.get();
-      dev_binding.emplace(dispatcher, std::move(dev_endpoints.server), dev,
+      dev = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(hci->proto()),
+                                           std::move(hci_endpoints.client), kDeviceId, kHubId,
+                                           kDeviceSpeed, timer, dispatcher);
+      ASSERT_OK(dev->Init());
+      dev_binding.emplace(dispatcher, std::move(dev_endpoints.server), dev.get(),
                           fidl::kIgnoreBindingClosure);
     });
     ASSERT_TRUE(init_res.is_ok());
-    ASSERT_NE(dev, nullptr);
+    ASSERT_NE(dev.get(), nullptr);
   }
+
+  ddk::UsbProtocolClient usb_protocol() { return DeviceTest::GetUsbProtocol(*dev); }
 
   void Release() {
     if (released || !dev) {
@@ -2081,27 +2157,25 @@ struct StandaloneUsbDevice {
     released = true;
     hci->ClearHooks();
     timer->set_timeout_handler(nullptr);
-    timer->set_callback_wait_handler(nullptr);
     zx::result res = fdf::RunOnDispatcherSync(dispatcher, [&] {
       dev_binding.reset();
-      dev->DdkAsyncRemove();
+      dev.reset();
     });
     EXPECT_OK(res);
-    if (res.is_ok()) {
-      EXPECT_OK(mock_ddk::ReleaseFlaggedDevices(root.get(), dispatcher));
-    }
-    dev = nullptr;
   }
 
   ~StandaloneUsbDevice() { Release(); }
 };
 
 class StandaloneDeviceTest : public zxtest::Test {
+ private:
+  // Declared first so that it outlives everything that uses its dispatchers.
+  fdf_testing::DriverRuntime runtime_;
+
  public:
   void SetUp() override {
-    auto* runtime = fdf_testing::DriverRuntime::GetInstance();
     dispatcher_ =
-        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime->StartBackgroundDispatcher());
+        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime_.StartBackgroundDispatcher());
   }
 
   void TearDown() override { dispatcher_.reset(); }
@@ -2109,8 +2183,7 @@ class StandaloneDeviceTest : public zxtest::Test {
   async_dispatcher_t* dispatcher() const { return (*dispatcher_)->async_dispatcher(); }
 
  private:
-  // Keeps the process-wide `DriverRuntime` initialized for `StartBackgroundDispatcher()`.
-  std::shared_ptr<MockDevice> root_{MockDevice::FakeRootParent()};
+  fdf_testing::ScopedGlobalLogger logger_;
   std::unique_ptr<fdf::UnownedSynchronizedDispatcher> dispatcher_;
 };
 
@@ -2399,9 +2472,6 @@ struct Ep0ResetGateState {
   std::atomic<size_t> reset_nonzero_calls = 0;
   std::atomic<size_t> active_ep0_ops = 0;
   std::atomic<size_t> max_concurrent_ep0_ops = 0;
-  fbl::Mutex thread_ids_lock;
-  std::optional<std::thread::id> reset0_thread_id __TA_GUARDED(thread_ids_lock);
-  std::optional<std::thread::id> reset1_thread_id __TA_GUARDED(thread_ids_lock);
 };
 
 struct ResetCbState {
@@ -2437,12 +2507,6 @@ std::shared_ptr<Ep0ResetGateState> InstallEp0ResetGateHook(FakeHci* hci) {
   auto state = std::make_shared<Ep0ResetGateState>();
   hci->set_reset_endpoint_hook([state](uint32_t, uint8_t ep_address) {
     if (ep_address == 1) {
-      {
-        fbl::AutoLock lock(&state->thread_ids_lock);
-        if (!state->reset1_thread_id.has_value()) {
-          state->reset1_thread_id = std::this_thread::get_id();
-        }
-      }
       state->reset_nonzero_calls.fetch_add(1);
       return ZX_OK;
     }
@@ -2451,12 +2515,6 @@ std::shared_ptr<Ep0ResetGateState> InstallEp0ResetGateHook(FakeHci* hci) {
     }
     if (ep_address != 0) {
       return ZX_OK;
-    }
-    {
-      fbl::AutoLock lock(&state->thread_ids_lock);
-      if (!state->reset0_thread_id.has_value()) {
-        state->reset0_thread_id = std::this_thread::get_id();
-      }
     }
     const size_t active = state->active_ep0_ops.fetch_add(1) + 1;
     size_t prev_max = state->max_concurrent_ep0_ops.load();
@@ -2504,9 +2562,7 @@ void AssertReset0ContenderBlocks(ddk::UsbProtocolClient usb_proto,
 TEST_F(StandaloneDeviceTest, UsbResetEndpointZeroSerializesAndAllowsNonZeroEndpoints) {
   StandaloneUsbDevice fixture;
   ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
-  usb_protocol_t raw_usb = {};
-  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
-  ddk::UsbProtocolClient usb_proto(&raw_usb);
+  ddk::UsbProtocolClient usb_proto = fixture.usb_protocol();
 
   std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
   std::atomic<zx_status_t> first_reset_status = ZX_ERR_INTERNAL;
@@ -2532,12 +2588,10 @@ TEST_F(StandaloneDeviceTest, UsbResetEndpointZeroSerializesAndAllowsNonZeroEndpo
   EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
 }
 
-TEST_F(StandaloneDeviceTest, CallbackThreadResetZeroSerializesUnderEp0ResetLock) {
+TEST_F(StandaloneDeviceTest, CallbackDispatcherResetZeroSerializesUnderEp0ResetLock) {
   StandaloneUsbDevice fixture;
   ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
-  usb_protocol_t raw_usb = {};
-  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
-  ddk::UsbProtocolClient usb_proto(&raw_usb);
+  ddk::UsbProtocolClient usb_proto = fixture.usb_protocol();
 
   std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
   std::shared_ptr<ResetCbState> cb_state;
@@ -2562,9 +2616,7 @@ TEST_F(StandaloneDeviceTest, CallbackThreadResetZeroSerializesUnderEp0ResetLock)
 TEST_F(StandaloneDeviceTest, ControlErrorRecoveryResetZeroSerializesUnderEp0ResetLock) {
   StandaloneUsbDevice fixture;
   ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
-  usb_protocol_t raw_usb = {};
-  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
-  ddk::UsbProtocolClient usb_proto(&raw_usb);
+  ddk::UsbProtocolClient usb_proto = fixture.usb_protocol();
 
   std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
   fixture.hci->SetErrorState(ZX_ERR_IO_REFUSED);
@@ -2601,9 +2653,7 @@ TEST_F(StandaloneDeviceTest, ControlErrorRecoveryResetZeroSerializesUnderEp0Rese
 TEST_F(StandaloneDeviceTest, UsbCancelAllDrainsResetRequestsUnderEp0ResetLock) {
   StandaloneUsbDevice fixture;
   ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
-  usb_protocol_t raw_usb = {};
-  ASSERT_OK(fixture.dev->DdkGetProtocol(ZX_PROTOCOL_USB, &raw_usb));
-  ddk::UsbProtocolClient usb_proto(&raw_usb);
+  ddk::UsbProtocolClient usb_proto = fixture.usb_protocol();
 
   std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
 
@@ -2625,59 +2675,6 @@ TEST_F(StandaloneDeviceTest, UsbCancelAllDrainsResetRequestsUnderEp0ResetLock) {
   }
   ProbeRequest& drain_reset1 = *drain_reset1_req;
 
-  // Queued once `StopCallbackThread()` wakes `CallbackThread()` after setting
-  // `callback_thread_stop_ = true`, so `CallbackThread()` runs `drain_trigger` on its final
-  // `done == true` iteration and leaves `drain_reset0`/`drain_reset1` for `UsbCancelAll()`.
-  std::optional<ProbeRequest> drain_trigger_req;
-  ASSERT_OK(ProbeRequest::Alloc(&drain_trigger_req, 0, 0, fixture.dev->UsbGetRequestSize(),
-                                [&](ProbeRequest) {
-                                  drain_reset0.Queue(usb_proto);
-                                  drain_reset1.Queue(usb_proto);
-                                }));
-  ASSERT_TRUE(drain_trigger_req.has_value());
-  if (!drain_trigger_req.has_value()) {
-    return;
-  }
-  ProbeRequest& drain_trigger = *drain_trigger_req;
-  drain_trigger.request()->reset = true;
-  drain_trigger.request()->reset_address = 2;
-
-  struct DrainWaitState {
-    fbl::RefPtr<FakeTimer> timer;
-    ddk::UsbProtocolClient usb_proto;
-    ProbeRequest* drain_trigger = nullptr;
-    sync_completion_t callback_parked;
-    std::atomic<bool> skip_or_done_drain{false};
-  };
-  auto drain_wait = std::make_shared<DrainWaitState>();
-  drain_wait->timer = fixture.timer;
-  drain_wait->usb_proto = usb_proto;
-  drain_wait->drain_trigger = &drain_trigger;
-
-  std::optional<ProbeRequest> kick_req;
-  ASSERT_OK(ProbeRequest::Alloc(
-      &kick_req, 0, 0, fixture.dev->UsbGetRequestSize(), [drain_wait](ProbeRequest) {
-        // Runs on `CallbackThread()` after `callback_thread_completion_` reset
-        // and before the next `WaitForCallback()` wait, ensuring no stale
-        // signal wakes `callback_wait_handler` early.
-        drain_wait->timer->set_callback_wait_handler(
-            [drain_wait](sync_completion_t* completion, zx_duration_t) {
-              sync_completion_signal(&drain_wait->callback_parked);
-              const zx_status_t wait_status = sync_completion_wait(completion, kTestTimeout.get());
-              if (wait_status == ZX_OK && !drain_wait->skip_or_done_drain.exchange(true)) {
-                drain_wait->drain_trigger->Queue(drain_wait->usb_proto);
-              }
-              return wait_status;
-            });
-      }));
-  ASSERT_TRUE(kick_req.has_value());
-  if (!kick_req.has_value()) {
-    return;
-  }
-  ProbeRequest& kick = *kick_req;
-  kick.request()->reset = true;
-  kick.request()->reset_address = 2;
-
   std::shared_ptr<ResetCbState> extra_reset_state;
   std::optional<ProbeRequest> extra_reset_req;
   ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 3, &extra_reset_req,
@@ -2690,37 +2687,37 @@ TEST_F(StandaloneDeviceTest, UsbCancelAllDrainsResetRequestsUnderEp0ResetLock) {
   std::atomic<zx_status_t> cancel_status = ZX_ERR_INTERNAL;
   std::thread t_cancel;
   // Declared before `join_cancel` (so destroyed after `join_cancel` joins `t_cancel`), ensuring
-  // `fixture.Release()` stops `CallbackThread()` before `kick`, `drain_reset*`, and `extra_reset`
+  // `fixture.Release()` shuts down `callback_dispatcher_` before `drain_reset*` and `extra_reset`
   // unwind even on early failure.
   auto release_fixture = fit::defer([&] { fixture.Release(); });
   auto join_cancel = fit::defer([&] {
-    drain_wait->skip_or_done_drain.store(true);
-    fixture.timer->set_callback_wait_handler(nullptr);
     sync_completion_signal(&state->release_reset0);
     if (t_cancel.joinable()) {
       t_cancel.join();
     }
   });
 
-  kick.Queue(usb_proto);
-  ASSERT_OK(sync_completion_wait(&drain_wait->callback_parked, kTestTimeout.get()));
-  // Clear now so the restarted `CallbackThread()` after `UsbCancelAll()` uses the default wait.
-  fixture.timer->set_callback_wait_handler(nullptr);
+  // Queue reset requests during `hci_.CancelAll()` so `UsbCancelAll()` must drain them on
+  // `callback_dispatcher_` before returning.
+  fixture.hci->set_cancel_all_hook([&](uint32_t, uint8_t) {
+    drain_reset0.Queue(usb_proto);
+    drain_reset1.Queue(usb_proto);
+    return ZX_OK;
+  });
 
   t_cancel = std::thread([&] { cancel_status.store(usb_proto.CancelAll(0)); });
-  const std::thread::id expected_tid = t_cancel.get_id();
 
   ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
 
-  // Verify `UsbCancelAll()` dropped `callback_lock_` before calling `CompleteCallbackRequest()`:
+  // Verify `CompleteQueuedRequests()` dropped `callback_lock_` before calling `UsbResetEndpoint()`:
   // `Queue(usb_proto)` acquires `callback_lock_` via `RequestComplete()` -> `QueueCallback()`.
   extra_reset.Queue(usb_proto);
 
   ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
   t_cancel.join();
   join_cancel.cancel();
-  ASSERT_OK(sync_completion_wait(&drain_reset0_state->done, kTestTimeout.get()));
-  ASSERT_OK(sync_completion_wait(&drain_reset1_state->done, kTestTimeout.get()));
+  EXPECT_TRUE(sync_completion_signaled(&drain_reset0_state->done));
+  EXPECT_TRUE(sync_completion_signaled(&drain_reset1_state->done));
   ASSERT_OK(sync_completion_wait(&extra_reset_state->done, kTestTimeout.get()));
   EXPECT_OK(cancel_status.load());
   EXPECT_OK(drain_reset0_state->status.load());
@@ -2729,12 +2726,6 @@ TEST_F(StandaloneDeviceTest, UsbCancelAllDrainsResetRequestsUnderEp0ResetLock) {
   EXPECT_EQ(state->reset0_calls.load(), 2u);
   EXPECT_EQ(state->reset_nonzero_calls.load(), 1u);
   EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
-
-  {
-    fbl::AutoLock lock(&state->thread_ids_lock);
-    EXPECT_EQ(state->reset0_thread_id, expected_tid);
-    EXPECT_EQ(state->reset1_thread_id, expected_tid);
-  }
 }
 
 TEST_F(DeviceTest, GetStringDescriptorLanguageTableNullBufferBounds) {

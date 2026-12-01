@@ -164,6 +164,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
 
   void SetEmptyState(bool should_return_empty) { should_return_empty_.store(should_return_empty); }
   void SetErrorState(zx_status_t error) { error_state_.store(error); }
+  void set_cancel_all_status(zx_status_t status) { cancel_all_status_.store(status); }
 
   const usb_hci_protocol_t* proto() { return &proto_; }
   uint8_t configuration() const { return selected_configuration_.load(); }
@@ -204,8 +205,8 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
     reset_endpoint_hook_.Set(std::move(hook));
   }
 
-  // Overrides default `pending_requests().CompleteAll(ZX_ERR_CANCELED, 0)`; an
-  // observer hook returning `ZX_OK` must complete pending requests itself.
+  // Overrides default per-(device_id, ep_address) cancellation with `ZX_ERR_CANCELED`; an
+  // observer hook returning `ZX_OK` must complete matching pending requests itself.
   void set_cancel_all_hook(
       fit::function<zx_status_t(uint32_t device_id, uint8_t ep_address)> hook) {
     cancel_all_hook_.Set(std::move(hook));
@@ -253,6 +254,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   async_dispatcher_t* dispatcher_;
   std::atomic<bool> should_return_empty_ = false;
   std::atomic<zx_status_t> error_state_ = ZX_OK;
+  std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
   std::atomic<bool> device_reset_ = false;
   std::atomic<bool> custom_control_ = false;
   std::atomic<bool> include_endpoints_in_config_ = false;
@@ -290,7 +292,6 @@ class FakeTimer : public UsbWaiterInterface {
       : destroyed_(std::move(destroyed)) {}
   ~FakeTimer() override {
     timeout_handler_.Set(nullptr);
-    callback_wait_handler_.Set(nullptr);
     if (destroyed_ != nullptr) {
       destroyed_->store(true);
     }
@@ -305,29 +306,14 @@ class FakeTimer : public UsbWaiterInterface {
     return (*handler)(completion, duration);
   }
 
-  zx_status_t WaitForCallback(sync_completion_t* completion, zx_duration_t duration) override {
-    auto handler = callback_wait_handler_.Load();
-    if (!handler) {
-      return sync_completion_wait(completion, duration);
-    }
-    return (*handler)(completion, duration);
-  }
-
   // Passing `nullptr` restores the default, real wait on the completion.
   void set_timeout_handler(fit::function<zx_status_t(sync_completion_t*, zx_duration_t)> handler) {
     timeout_handler_.Set(std::move(handler));
   }
 
-  // Passing `nullptr` restores the default wait in `CallbackThread()`.
-  void set_callback_wait_handler(
-      fit::function<zx_status_t(sync_completion_t*, zx_duration_t)> handler) {
-    callback_wait_handler_.Set(std::move(handler));
-  }
-
  private:
   const std::shared_ptr<std::atomic<bool>> destroyed_;
   ThreadSafeHook<zx_status_t(sync_completion_t*, zx_duration_t)> timeout_handler_;
-  ThreadSafeHook<zx_status_t(sync_completion_t*, zx_duration_t)> callback_wait_handler_;
 };
 
 }  // namespace usb_bus
