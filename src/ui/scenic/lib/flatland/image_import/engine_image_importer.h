@@ -19,8 +19,7 @@ namespace flatland {
 
 class ImportedImage;
 
-// Reason why a frame went direct to display or fell back to GPU composition,
-// ordered by the check sequence in `DisplayCompositor::RenderFrame()`
+// Reason why a frame went direct to display or fell back to GPU composition
 // (DESIGN.md#metrics).
 enum class FrameOutcome : uint8_t {
   kDirect = 0,

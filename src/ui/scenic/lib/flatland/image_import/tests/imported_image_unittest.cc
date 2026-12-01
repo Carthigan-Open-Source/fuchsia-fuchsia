@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -465,6 +466,34 @@ TEST(DeduplicateImagesDeathTest, OverlappingInputAndOutputBufferAborts) {
       MakeTestMetadata(1, 1), ImageReadinessPolicy::kWaitForImports, nullptr, nullptr);
   std::pmr::vector<ImportedImage*> vec = {img.get()};
   EXPECT_DEATH(DeduplicateImages(vec, vec), "overlap");
+}
+
+TEST(ImportedImageTest, GpuErrorAndClaimGpuOmissionLog) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  utils::ScopedThreadDispatcherSetter main_setter(loop.dispatcher(), loop.dispatcher());
+
+  auto img = std::make_shared<ImportedImage>(MakeTestMetadata(1, 1),
+                                             ImageReadinessPolicy::kOptimistic, nullptr, nullptr);
+
+  // `gpu_error()` is `std::nullopt` until `gpu_state() == ImportState::kFailed`.
+  EXPECT_EQ(img->gpu_error(), std::nullopt);
+
+  ImportWord ready_word{};
+  ready_word.gpu = ImportState::kReady;
+  ImageImportTestPeer::SetWord(*img, ready_word);
+  EXPECT_EQ(img->gpu_error(), std::nullopt);
+
+  ImageImportTestPeer::SetGpuFailed(*img, ImportImageError::kGpuImportFailed);
+  EXPECT_EQ(img->gpu_error(), ImportImageError::kGpuImportFailed);
+
+  // `ClaimGpuOmissionLog()` returns true only on the first call for an image.
+  EXPECT_TRUE(img->ClaimGpuOmissionLog());
+  EXPECT_FALSE(img->ClaimGpuOmissionLog());
+  EXPECT_FALSE(img->ClaimGpuOmissionLog());
+
+  // Leaving `kFailed` (via `kReleased` cleanup) hides any stored `gpu_error_`.
+  ImageImportTestPeer::ClearForDestruction(*img);
+  EXPECT_EQ(img->gpu_error(), std::nullopt);
 }
 
 }  // namespace

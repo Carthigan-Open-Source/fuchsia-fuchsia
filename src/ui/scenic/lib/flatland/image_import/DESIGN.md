@@ -39,9 +39,14 @@ rules that no single header can express.
   deadline to the holder through futex priority inheritance (`#lock-order`).
   `#lock-order` lists them.
 - A frame never shows a hole for an image that is still importing.
-- A failed GPU import closes the session for both Flatland1 and Flatland2. A
-  failed display import is not a client error: the image is composited on the
-  GPU instead.
+- Client-contract import errors (unknown/failed collection, out-of-bounds VMO
+  index, or invalid extents) close the session for both Flatland1 and Flatland2.
+  Backend GPU import failures (`kGpuImportFailed`) are non-fatal (`#readiness`):
+  valid clients using weak sysmem tokens may drop strong VMOs after
+  `present_fence` before deferred GPU import runs
+  ([fxb/590424391](https://fxbug.dev/590424391)), so direct-to-display scanout
+  continues and GPU fallback omits the layer instead. A failed display import is
+  also not a client error: the image is composited on the GPU instead.
 - `ReleaseImage()`, `ReleaseImage2()`, `ReleaseImageImmediately()`, and
   `ReleaseImageImmediately2()` are safe while either import is in flight.
 - Aside from keeping `reply_loop` running until `StopOnMain()` returns so
@@ -83,8 +88,9 @@ This one choice shapes the rest of the design:
 - Every allocated image gets a GPU import (`gpu: kNotStarted -> kQueued`).
   Only images in `kDisplayCapable` collections also get a display import; in
   `kGpuOnly` collections, display becomes `kUnsupported`.
-- A failed GPU import is a client error, but a failed or unsupported display
-  import only sends the frame down the GPU path (`#requirements`).
+- Client-contract import errors close the session, backend GPU import failures
+  are non-fatal (`#requirements`, `#readiness`), and a failed or unsupported
+  display import only sends the frame down the GPU path.
 
 ## Ownership and objects {#ownership}
 
@@ -330,12 +336,18 @@ Ties break by creation order.
   demand.
 - **Failure:** terminal failures (`kFailed`, `kReleased`) satisfy the wait
   like success, so a failed import never stalls a session's `FenceQueue`.
+  Client-contract errors close the session (`#requirements`), whereas
+  `kGpuImportFailed` is non-fatal for both trusted and untrusted sessions: the
+  image remains alive for direct-to-display scanout, and GPU composition omits
+  the layer.
 
 ## Dispatcher and configuration {#dispatcher}
 
 - **Reply loop:** `CoordinatorProxy` calls are made on main, but its FIDL
-  client is bound to `reply_loop`, which the owner keeps running through all
-  frame methods and `StopOnMain()`. Main can then wait for display replies
+  client is bound to `reply_loop`. The owner's `reply_loop` outlives the
+  proxy's FIDL client, because the client's teardown and any canceled reply run
+  on it, and keeps running through all frame methods and `StopOnMain()`
+  (`#cleanup-on-main`). Main can then wait for display replies
   inside a frame without running unrelated main-loop tasks, which is why
   reply-triggered cleanup is posted to main. Replies run either on main, which
   pumps `reply_loop` whenever the coordinator channel is readable, or, with

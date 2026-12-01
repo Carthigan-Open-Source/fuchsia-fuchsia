@@ -176,9 +176,18 @@ class alignas(kCacheLineBytes) ImportedImage final
   ImportWord word() const { return ImportWord::FromBits(word_.load(std::memory_order_acquire)); }
   ImportState display_state() const { return word().display; }
   ImportState gpu_state() const { return word().gpu; }
+  // Any thread. Returns the failure reason once `gpu_state() == ImportState::kFailed`
+  // (`gpu_error_` is written once before the release-CAS on `word_`); otherwise `std::nullopt`.
+  std::optional<ImportImageError> gpu_error() const {
+    return gpu_state() == ImportState::kFailed ? gpu_error_ : std::nullopt;
+  }
   // True once `ReleaseImage()` has been called (distinct from `ImportState::kReleased`).
   bool released() const { return word().released; }
   uint64_t frame_stamp() const { return frame_stamp_.load(std::memory_order_relaxed); }
+
+  // Main thread only. Returns true on the first call for this image so renderers
+  // log a single warning when GPU composition omits an image whose GPU import failed.
+  bool ClaimGpuOmissionLog();
 
   // Main thread only. `tiling_type()` requires `display_state() == ImportState::kReady`
   // on a `kDisplayCapable` collection; `gpu_image()` requires
@@ -212,6 +221,7 @@ class alignas(kCacheLineBytes) ImportedImage final
   uint32_t direct_frames_ = 0;
   // Number of frames that composited this image on the GPU.
   uint32_t gpu_frames_ = 0;
+  bool gpu_omission_logged_ = false;
   const ImageReadinessPolicy policy_;
 
   // Cross-thread state, worker mutex, and present signaling.

@@ -23,7 +23,12 @@ namespace flatland {
 
 class ImportedImage;
 
-// Reason why a client image import failed and closed its session.
+// Classifies why a client image import failed. Client-contract errors
+// (`kUnknownCollection`, `kInvalidVmoIndex`, `kImageTooLarge`,
+// `kCollectionFailed`) close the Flatland session; runtime/backend GPU import
+// failures (`kGpuImportFailed`) are non-fatal (the renderer omits the layer on
+// GPU fallback), and `kStopped` is a shutdown sentinel that does not invoke
+// `on_failure`.
 enum class ImportImageError : uint32_t {
   kUnknownCollection = 1,
   kInvalidVmoIndex = 2,

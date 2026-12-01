@@ -52,62 +52,13 @@
 #include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
 #include "src/ui/scenic/lib/display/tests/mock_display_coordinator.h"
 #include "src/ui/scenic/lib/flatland/image_import/testing/image_import_test_peer.h"
+#include "src/ui/scenic/lib/flatland/image_import/testing/image_importer_impl_test_peer.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/dispatcher_holder.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
 namespace flatland {
-
-class ImageImporterImplTestPeer {
- public:
-  static void SetPostDisplayDecrementHook(ImageImporterImpl& importer, std::function<void()> hook) {
-    std::scoped_lock lock(importer.pending_signal_mutex_);
-    importer.post_display_decrement_hook_for_test_ = std::move(hook);
-  }
-
-  static void SetStopDrainEnteredHook(ImageImporterImpl& importer, std::function<void()> hook) {
-    importer.stop_drain_entered_hook_for_test_ = std::move(hook);
-  }
-
-  static size_t LiveImagesCount(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.collections_mutex_);
-    return importer.live_images_by_id_.size();
-  }
-
-  static bool GpuJobsDeferred(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.gpu_jobs_deferred_;
-  }
-
-  static zx::duration DisplayImportDurationPrediction(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.display_import_duration_.GetPrediction();
-  }
-
-  static zx::duration FirstGpuImportDurationPrediction(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.first_gpu_import_duration_.GetPrediction();
-  }
-
-  static zx::duration LaterGpuImportDurationPrediction(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.later_gpu_import_duration_.GetPrediction();
-  }
-
-  static bool PredictedNextKindIsGpu(const ImageImporterImpl& importer) {
-    return importer.PredictedNextKind() == ImageImporterImpl::JobKind::kGpu;
-  }
-
-  static std::unique_lock<std::mutex> LockQueueMutex(ImageImporterImpl& importer)
-      FXL_NO_THREAD_SAFETY_ANALYSIS {
-    return std::unique_lock<std::mutex>(importer.queue_mutex_);
-  }
-
-  static uint64_t ReplyChannelReadableCalls(const ImageImporterImpl& importer) {
-    return importer.reply_channel_readable_calls_for_test_;
-  }
-};
 
 namespace {
 
@@ -1269,7 +1220,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   EXPECT_EQ(*post_fail_coll_err, ImportImageError::kCollectionFailed);
   EXPECT_EQ(post_fail_img->display_state(), ImportState::kFailed);
   EXPECT_EQ(post_fail_img->gpu_state(), ImportState::kFailed);
-  EXPECT_EQ(ImageImportTestPeer::GpuError(*post_fail_img), ImportImageError::kCollectionFailed);
+  EXPECT_EQ(post_fail_img->gpu_error(), ImportImageError::kCollectionFailed);
 
   {
     const auto root = ReadInspectRoot();
@@ -1314,7 +1265,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
         [&](allocation::GlobalImageId, ImportImageError e) { bounds_err = e; });
     RunLoopUntil([&] { return bounds_err.has_value(); });
     EXPECT_EQ(*bounds_err, ImportImageError::kImageTooLarge);
-    EXPECT_EQ(ImageImportTestPeer::GpuError(*bad_size_img), ImportImageError::kImageTooLarge);
+    EXPECT_EQ(bad_size_img->gpu_error(), ImportImageError::kImageTooLarge);
   }
 
   for (const auto& [w, h] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{16, 16}, {512, 512}}}) {
@@ -1342,7 +1293,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   fake_sysmem_->CompleteAllocation(pre_bounds_coll.sysmem_index);
   RunLoopUntil([&] { return pre_bounds_err.has_value(); });
   EXPECT_EQ(*pre_bounds_err, ImportImageError::kImageTooLarge);
-  EXPECT_EQ(ImageImportTestPeer::GpuError(*pre_bounds_img), ImportImageError::kImageTooLarge);
+  EXPECT_EQ(pre_bounds_img->gpu_error(), ImportImageError::kImageTooLarge);
 
   // Dimensions exceeding `INT32_MAX` are rejected with `kImageTooLarge` even when sysmem
   // `max_size` allows `UINT32_MAX`.
@@ -1358,7 +1309,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
       [&](allocation::GlobalImageId, ImportImageError e) { int32_overflow_err = e; });
   RunLoopUntil([&] { return int32_overflow_err.has_value(); });
   EXPECT_EQ(*int32_overflow_err, ImportImageError::kImageTooLarge);
-  EXPECT_EQ(ImageImportTestPeer::GpuError(*int32_overflow_img), ImportImageError::kImageTooLarge);
+  EXPECT_EQ(int32_overflow_img->gpu_error(), ImportImageError::kImageTooLarge);
   EXPECT_EQ(
       GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}), "image_imports_rejected"),
       12u);
@@ -1750,7 +1701,7 @@ TEST_F(ImageImporterImplTest, GpuImportFailureOnLiveImageFiresCallbackAndIncreme
   EXPECT_EQ(*wait_got_id, wait_img->id());
   EXPECT_EQ(*wait_err, ImportImageError::kGpuImportFailed);
   EXPECT_EQ(wait_img->gpu_state(), ImportState::kFailed);
-  EXPECT_EQ(ImageImportTestPeer::GpuError(*wait_img), ImportImageError::kGpuImportFailed);
+  EXPECT_EQ(wait_img->gpu_error(), ImportImageError::kGpuImportFailed);
   EXPECT_EQ(wait_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
   EXPECT_EQ(GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}), "gpu_imports_failed"),
             1u);
@@ -1767,7 +1718,7 @@ TEST_F(ImageImporterImplTest, GpuImportFailureOnLiveImageFiresCallbackAndIncreme
   EXPECT_TRUE(opt_cb_on_main);
   EXPECT_EQ(*opt_err, ImportImageError::kGpuImportFailed);
   EXPECT_EQ(opt_img->gpu_state(), ImportState::kFailed);
-  EXPECT_EQ(ImageImportTestPeer::GpuError(*opt_img), ImportImageError::kGpuImportFailed);
+  EXPECT_EQ(opt_img->gpu_error(), ImportImageError::kGpuImportFailed);
   EXPECT_EQ(GetInspectUint(*ReadInspectRoot().GetByPath({"image_import"}), "gpu_imports_failed"),
             2u);
 }
@@ -1795,7 +1746,7 @@ TEST_F(ImageImporterImplTest, ImportImageAfterStopOnMainReturnsStoppedWithoutLea
 
   EXPECT_EQ(img->display_state(), ImportState::kFailed);
   EXPECT_EQ(img->gpu_state(), ImportState::kFailed);
-  EXPECT_EQ(ImageImportTestPeer::GpuError(*img), ImportImageError::kStopped);
+  EXPECT_EQ(img->gpu_error(), ImportImageError::kStopped);
   EXPECT_FALSE(callback_called);
   const auto root_after = ReadInspectRoot();
   const auto* node_after = root_after.GetByPath({"image_import"});

@@ -42,6 +42,13 @@ ImportedImage::~ImportedImage() {
   FX_CHECK(pending_.empty());
 }
 
+bool ImportedImage::ClaimGpuOmissionLog() {
+  FX_DCHECK(utils::IsOnMainThread());
+  const bool first = !gpu_omission_logged_;
+  gpu_omission_logged_ = true;
+  return first;
+}
+
 uint32_t ImportedImage::tiling_type() const {
   FX_DCHECK(utils::IsOnMainThread());
   FX_CHECK(display_state() == ImportState::kReady);
