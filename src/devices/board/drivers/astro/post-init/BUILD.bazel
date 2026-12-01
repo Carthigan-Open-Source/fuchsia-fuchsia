@@ -28,7 +28,6 @@ driver_bind_bytecode(
     dml = ":post-init-dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.amlogic.platform.s905d2",
         "//src/devices/bind/fuchsia.google.platform",
         "//src/devices/bind/fuchsia.gpio",
     ],
@@ -62,7 +61,6 @@ cc_driver(
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/stdcompat",
         "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
-        "//src/devices/bind/fuchsia.amlogic.platform.s905d2:fuchsia.amlogic.platform.s905d2_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.gpio:fuchsia.gpio_cpp",
         "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",

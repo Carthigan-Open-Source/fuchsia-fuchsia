@@ -13,10 +13,10 @@
 #include <cinttypes>
 #include <string>
 
-#include <bind/fuchsia/amlogic/platform/s905d2/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
+#include <soc/aml-s905d2/s905d2-gpio.h>
 
 #include "src/devices/board/drivers/astro/post-init/post-init.h"
 namespace {
@@ -70,8 +70,7 @@ const std::vector kGoodixI2cProperties = std::vector{
 
 const std::vector kInterruptRules = std::vector{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                            bind_fuchsia_amlogic_platform_s905d2::GPIOZ_PIN_ID_PIN_4),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D2_GPIOZ(4))),
 };
 
 const std::vector kInterruptProperties = std::vector{
@@ -81,8 +80,7 @@ const std::vector kInterruptProperties = std::vector{
 
 const std::vector kResetRules = std::vector{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                            bind_fuchsia_amlogic_platform_s905d2::GPIOZ_PIN_ID_PIN_9),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D2_GPIOZ(9))),
 };
 
 const std::vector kResetProperties = std::vector{

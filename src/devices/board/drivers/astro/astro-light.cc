@@ -13,7 +13,6 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/s905d2/cpp/bind.h>
 #include <bind/fuchsia/ams/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
@@ -73,8 +72,7 @@ zx_status_t Astro::LightInit() {
 
   const auto kGpioLightInterruptRules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d2::GPIOAO_PIN_ID_PIN_5),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_LIGHT_INTERRUPT)),
   };
   const auto kGpioLightInterruptProperties = std::vector{
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
@@ -153,8 +151,7 @@ zx_status_t Astro::LightInit() {
 
   auto amber_led_gpio_bind_rules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d2::GPIOAO_PIN_ID_PIN_11),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_AMBER_LED)),
   };
 
   auto amber_led_gpio_properties = std::vector{
@@ -164,7 +161,7 @@ zx_status_t Astro::LightInit() {
 
   auto amber_led_pwm_bind_rules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pwm.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID, bind_fuchsia_amlogic_platform_s905d2::ID_PWM_AO_A),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D2_PWM_AO_A)),
   };
 
   auto amber_led_pwm_properties = std::vector{
