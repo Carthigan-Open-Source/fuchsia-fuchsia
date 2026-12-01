@@ -26,6 +26,9 @@
 #include <lib/fastboot/fastboot.h>
 #include <lib/fastboot/test/test-transport.h>
 #include <lib/fit/defer.h>
+#include <lib/zx/vmar.h>
+#include <lib/zx/vmo.h>
+#include <zircon/syscalls.h>
 
 #include <cstring>
 #include <future>
@@ -236,6 +239,71 @@ TEST(FastbootResponseTest, BadType) {
   EXPECT_EQ(ret.error_value(), kExpectedError);
   const std::vector<std::string>& sent_packets = transport.GetOutPackets();
   ASSERT_EQ(sent_packets.size(), 0ULL);
+}
+
+// Holds a copy of a string's characters, without a NUL terminator, at the very end of a mapped page
+// that is immediately followed by an unmapped guard page, so that reading past the end of view()
+// faults.
+class GuardPageString {
+ public:
+  explicit GuardPageString(std::string_view contents) {
+    const size_t page_size = zx_system_get_page_size();
+    ZX_ASSERT(contents.size() <= page_size);
+    uintptr_t vmar_addr;
+    ZX_ASSERT(zx::vmar::root_self()->allocate(
+                  ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE | ZX_VM_CAN_MAP_SPECIFIC, 0,
+                  2 * page_size, &vmar_, &vmar_addr) == ZX_OK);
+    zx::vmo vmo;
+    ZX_ASSERT(zx::vmo::create(page_size, 0, &vmo) == ZX_OK);
+    zx_vaddr_t page_addr;
+    ZX_ASSERT(vmar_.map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_SPECIFIC, 0, vmo, 0, page_size,
+                        &page_addr) == ZX_OK);
+    char* page_end = reinterpret_cast<char*>(page_addr + page_size);
+    memcpy(page_end - contents.size(), contents.data(), contents.size());
+    view_ = std::string_view(page_end - contents.size(), contents.size());
+  }
+
+  ~GuardPageString() { vmar_.destroy(); }
+
+  std::string_view view() const { return view_; }
+
+ private:
+  zx::vmar vmar_;
+  std::string_view view_;
+};
+
+// SendResponse() must not read past the end of |message|, which need not be NUL-terminated.
+TEST(FastbootResponseTest, MessageNotNulTerminated) {
+  GuardPageString message(kNewLineMessage);
+  TestTransport transport;
+
+  for (Fastboot::ResponseType type : {
+           Fastboot::ResponseType::kOkay,
+           Fastboot::ResponseType::kFail,
+           Fastboot::ResponseType::kInfo,
+       }) {
+    auto ret = Fastboot::SendResponse(type, message.view(), &transport, zx::ok());
+    ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  }
+  EXPECT_THAT(transport.GetOutPackets(),
+              testing::ElementsAre(std::string("OKAY") + kNewLineMessage,
+                                   std::string("FAIL") + kNewLineMessage, "INFOtest line 1",
+                                   "INFOtest line 2"));
+}
+
+// A default-constructed std::string_view has a null data() pointer.
+TEST(FastbootResponseTest, EmptyMessage) {
+  TestTransport transport;
+
+  for (Fastboot::ResponseType type : {
+           Fastboot::ResponseType::kOkay,
+           Fastboot::ResponseType::kFail,
+           Fastboot::ResponseType::kInfo,
+       }) {
+    auto ret = Fastboot::SendResponse(type, std::string_view(), &transport, zx::ok());
+    ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  }
+  EXPECT_THAT(transport.GetOutPackets(), testing::ElementsAre("OKAY", "FAIL", "INFO"));
 }
 
 }  // namespace

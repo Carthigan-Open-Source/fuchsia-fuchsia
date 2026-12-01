@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <span>
 #include <string>
 
@@ -61,7 +62,10 @@ zx::result<> FastbootBase::SendResponse(ResponseType resp_type, std::string_view
     msg_left.remove_prefix(std::min(line_left.size() + 1, msg_left.size()));
     do {
       auto print_len = std::min(buf.size(), line_left.size());
-      snprintf(buf.data(), print_len + 1, "%s", line_left.data());
+      // Copy rather than snprintf("%.*s"): Gigaboot's legacy snprintf() doesn't support precision.
+      // The terminator may land just past |buf|, on the last byte of |resp_buffer|.
+      char* chunk_end = std::copy_n(line_left.begin(), print_len, buf.data());
+      *chunk_end = '\0';
       line_left.remove_prefix(print_len);
 
       // If error status set then append it to the last message
