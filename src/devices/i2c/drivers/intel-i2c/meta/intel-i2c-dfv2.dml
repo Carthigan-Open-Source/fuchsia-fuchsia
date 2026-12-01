@@ -4,7 +4,6 @@
 {
     name: "intel_i2c_dfv2",
     composite_name: "inteli2c",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/intel-i2c.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "test-bind2-component",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/fake-driver2.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

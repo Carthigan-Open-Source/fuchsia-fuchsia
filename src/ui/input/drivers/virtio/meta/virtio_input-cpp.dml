@@ -4,7 +4,6 @@
 {
     name: "virtio_input_bind",
     composite_name: "virtio_input",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/virtio_input-cpp.so",
     },

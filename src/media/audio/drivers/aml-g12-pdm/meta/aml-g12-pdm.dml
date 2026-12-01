@@ -4,10 +4,7 @@
 {
     name: "aml-g12-pdm",
     composite_name: "aml_pdm",
-    include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-g12-pdm.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

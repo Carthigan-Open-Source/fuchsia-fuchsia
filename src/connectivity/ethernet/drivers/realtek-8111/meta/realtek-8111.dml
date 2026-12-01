@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "realtek-8111",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/realtek-8111.so",
     },

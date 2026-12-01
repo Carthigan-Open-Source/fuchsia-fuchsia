@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "rtl8211f_bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/realtek-8211f.so",

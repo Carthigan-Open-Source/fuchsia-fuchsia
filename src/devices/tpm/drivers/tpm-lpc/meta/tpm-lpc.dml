@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "tpm-lpc",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/tpm-lpc.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

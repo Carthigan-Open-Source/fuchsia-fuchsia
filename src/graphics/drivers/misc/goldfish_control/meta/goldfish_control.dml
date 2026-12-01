@@ -4,7 +4,6 @@
 {
     name: "goldfish_control_composite-bind",
     composite_name: "goldfish_control_2",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/goldfish_control.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

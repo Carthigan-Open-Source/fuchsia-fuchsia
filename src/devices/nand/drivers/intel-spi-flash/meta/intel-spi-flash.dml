@@ -4,7 +4,6 @@
 {
     name: "intel_spi_flash_bind",
     composite_name: "intel_spi_flash",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/intel-spi-flash.so",
     },

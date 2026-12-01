@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "intel-rtc",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/intel-rtc.so",
         colocate: "true",

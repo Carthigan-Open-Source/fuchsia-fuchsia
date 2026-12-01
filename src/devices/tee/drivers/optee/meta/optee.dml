@@ -4,10 +4,7 @@
 {
     name: "optee",
     composite_name: "tee",
-    include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/optee.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

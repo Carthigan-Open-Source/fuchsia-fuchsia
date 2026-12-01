@@ -4,7 +4,6 @@
 {
     name: "max98927_bind",
     composite_name: "max98927",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/max98927.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

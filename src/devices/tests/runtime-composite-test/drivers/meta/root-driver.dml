@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "root-driver",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/runtime-composite-root-driver.so",
         colocate: "true",

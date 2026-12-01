@@ -4,10 +4,7 @@
 {
     name: "aml-thermal-s905d2g-legacy",
     composite_name: "aml_thermal_pll",
-    include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-thermal-s905d2g-legacy.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

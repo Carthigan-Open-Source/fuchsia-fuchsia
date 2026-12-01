@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "parent-driver",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/bindlib-codegen-parent.so",

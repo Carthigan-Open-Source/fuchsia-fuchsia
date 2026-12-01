@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "ge2d",
-    include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "driver/platform-device.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/ge2d.so",

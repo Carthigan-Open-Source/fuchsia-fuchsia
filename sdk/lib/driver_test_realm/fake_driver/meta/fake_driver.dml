@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 {
     name: "fake_driver",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/driver-test-realm-fake-driver.so",
         colocate: "true",
+
         // This driver should not bind so we make it impossible here.
         bind: {
             protocol: "fuchsia.test.BIND_PROTOCOL.PARENT",

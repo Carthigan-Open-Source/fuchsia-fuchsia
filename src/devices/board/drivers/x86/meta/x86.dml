@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "platform-bus-x86",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/platform-bus-x86.so",

@@ -4,7 +4,6 @@
 {
     name: "alc5514_bind",
     composite_name: "alc5514",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/alc5514.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

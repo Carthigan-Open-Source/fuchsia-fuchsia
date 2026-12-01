@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "metadata_forwarder_test_driver",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/metadata_forwarder_test_driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

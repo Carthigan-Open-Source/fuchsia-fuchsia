@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "test-bti-board",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/test-bti-board.so",
         colocate: "true",

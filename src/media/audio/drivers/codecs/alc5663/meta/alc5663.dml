@@ -4,7 +4,6 @@
 {
     name: "alc5663_bind",
     composite_name: "alc5663",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/alc5663.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

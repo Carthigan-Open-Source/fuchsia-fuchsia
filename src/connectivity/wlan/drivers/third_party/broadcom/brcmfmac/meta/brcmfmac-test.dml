@@ -4,7 +4,6 @@
 {
     name: "brcmfmac",
     composite_name: "brcmfmac_sdio",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/brcmfmac-test.so",

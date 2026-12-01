@@ -4,7 +4,6 @@
 {
     name: "imx227",
     composite_name: "imx227_sensor",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/imx227.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

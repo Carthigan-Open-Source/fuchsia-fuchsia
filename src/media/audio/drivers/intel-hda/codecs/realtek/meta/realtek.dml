@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "ihda_codecs_realtek_bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/realtek-audio-codec.so",

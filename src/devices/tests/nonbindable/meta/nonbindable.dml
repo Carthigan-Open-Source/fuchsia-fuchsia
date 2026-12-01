@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "nonbindable",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/test-nonbindable.so",

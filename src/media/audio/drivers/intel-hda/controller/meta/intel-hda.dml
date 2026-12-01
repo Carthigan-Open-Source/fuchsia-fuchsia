@@ -4,7 +4,6 @@
 {
     name: "ihda_controller_bind",
     composite_name: "intel_hda",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/intel-hda.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

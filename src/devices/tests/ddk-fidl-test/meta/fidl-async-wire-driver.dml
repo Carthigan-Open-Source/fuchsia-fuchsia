@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "ddk-fidl-async-bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/fidl-async-wire-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

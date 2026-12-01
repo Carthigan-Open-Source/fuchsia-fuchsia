@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "child-driver",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/zircon_transport_child_v1.so",
         bind: { service: "fuchsia.examples.gizmo.Service" },

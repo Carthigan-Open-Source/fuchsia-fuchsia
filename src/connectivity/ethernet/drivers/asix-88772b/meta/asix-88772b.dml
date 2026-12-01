@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "asix-88772b",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/asix-88772b.so",

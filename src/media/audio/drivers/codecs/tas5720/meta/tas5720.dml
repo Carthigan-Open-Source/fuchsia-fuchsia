@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "tas5720",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/tas5720.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

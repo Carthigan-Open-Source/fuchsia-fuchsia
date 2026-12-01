@@ -4,7 +4,6 @@
 {
     name: "goodix-gt92xx",
     composite_name: "gt92xx_touch",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/goodix-gt92xx-cpp.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

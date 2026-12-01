@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "vim3-mcu",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/vim3-mcu.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "test-lifecycle-bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/ddk-lifecycle-test.so",

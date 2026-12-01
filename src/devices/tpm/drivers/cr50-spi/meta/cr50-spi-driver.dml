@@ -4,7 +4,6 @@
 {
     name: "cr50-spi",
     composite_name: "cr50_spi",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/cr50-spi-driver.so",
     },

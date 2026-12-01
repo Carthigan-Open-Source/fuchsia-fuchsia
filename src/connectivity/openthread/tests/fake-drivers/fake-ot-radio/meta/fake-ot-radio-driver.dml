@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "fake_ot_radio_bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/fake-ot-radio.so",

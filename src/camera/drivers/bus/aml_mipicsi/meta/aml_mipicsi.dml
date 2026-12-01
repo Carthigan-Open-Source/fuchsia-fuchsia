@@ -4,10 +4,7 @@
 {
     name: "aml_mipicsi",
     composite_name: "aml_mipi",
-    include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml_mipicsi.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

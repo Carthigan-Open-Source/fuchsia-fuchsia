@@ -5,10 +5,7 @@
     // The DML name determines the bind program path (meta/bind/aml-aml-thermistor.bindbc).
     name: "aml-aml-thermistor",
     composite_name: "thermistor",
-    include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-thermistor.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

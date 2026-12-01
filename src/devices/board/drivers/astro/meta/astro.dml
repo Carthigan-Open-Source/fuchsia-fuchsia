@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "astro",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/astro.so",

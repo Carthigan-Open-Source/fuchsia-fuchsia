@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "log-test-driver",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/log-test-driver.so",
         colocate: "true",

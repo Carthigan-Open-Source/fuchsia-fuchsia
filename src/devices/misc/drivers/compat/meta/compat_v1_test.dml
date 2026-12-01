@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "v1_test_bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/v1_test.so",
         colocate: "true",

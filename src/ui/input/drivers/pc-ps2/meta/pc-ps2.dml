@@ -4,7 +4,6 @@
 {
     name: "i8042_bind",
     composite_name: "pc_ps2",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/pc-ps2.so",

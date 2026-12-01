@@ -4,7 +4,6 @@
 {
     name: "test-composite-node-spec",
     include: [
-        "//sdk/lib/driver/compat/compat.shard.cml",
         "inspect/client.shard.cml",
         "syslog/client.shard.cml",
     ],

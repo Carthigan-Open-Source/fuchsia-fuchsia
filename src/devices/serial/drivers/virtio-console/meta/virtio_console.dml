@@ -4,7 +4,6 @@
 {
     name: "virtio_console_bind",
     composite_name: "virtio_console",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/virtio_console.so",
     },

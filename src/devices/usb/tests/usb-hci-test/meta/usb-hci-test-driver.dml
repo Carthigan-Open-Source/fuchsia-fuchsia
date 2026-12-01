@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "usb_hci_test_bind",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/usb-hci-test-driver.so",
         colocate: "true",

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "max98373",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/max98373.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

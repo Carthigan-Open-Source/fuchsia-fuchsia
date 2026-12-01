@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "intel-i2c",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         compat: "driver/intel-i2c.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
