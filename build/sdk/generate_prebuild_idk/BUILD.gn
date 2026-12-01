@@ -87,6 +87,7 @@ if (is_host) {
       "//third_party/pyyaml/src/lib/yaml/tokens.py",
     ]
     outputs = [ "$target_out_dir/$target_name.check" ]
+    depfile = "$target_gen_dir/$target_name.d"
 
     # LINT.IfChange(generate_prebuild_idk_integration_test_python_path)
     args = [
@@ -105,7 +106,10 @@ if (is_host) {
 
     # LINT.ThenChange(:idk_generator_lib_deps)
 
-    hermetic_inputs_file = "$target_out_dir/$target_name.hermetic_inputs"
+    args += [
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+    ]
   }
 
   host_test_data("areas_file_test_data") {

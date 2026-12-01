@@ -101,9 +101,9 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--hermetic-inputs-file",
+        "--depfile",
         type=Path,
-        help="Output file path to write the list of implicit inputs for this script.",
+        help="Output depfile path listing implicit validation_data inputs.",
     )
     parser.add_argument(
         "--quiet", action="store_true", help="Do not print anything on success."
@@ -119,20 +119,8 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    if args.hermetic_inputs_file:
-        # Generate a file containing the list of hermetic inputs. Results must
-        # be relative to the current working directory.
-
-        implicit_inputs = []
-        for root, subdirs, subfiles in os.walk(_test_data_dir):
-            for subfile in subfiles:
-                implicit_inputs.append(
-                    os.path.relpath(os.path.join(root, subfile))
-                )
-
-        args.hermetic_inputs_file.parent.mkdir(parents=True, exist_ok=True)
-        args.hermetic_inputs_file.write_text("\n".join(sorted(implicit_inputs)))
-        return 0
+    if args.depfile is not None and args.stamp_file is None:
+        parser.error("--depfile requires --stamp-file")
 
     temp_dir = tempfile.TemporaryDirectory(
         prefix="generate_idk_repository-integration-"
@@ -223,6 +211,18 @@ def main() -> int:
 
     if args.stamp_file:
         args.stamp_file.write_text("")
+
+    if args.depfile is not None:
+        assert args.stamp_file is not None
+        implicit_inputs = sorted(
+            os.path.relpath(os.path.join(root, subfile)).replace(" ", "\\ ")
+            for root, _subdirs, subfiles in os.walk(_test_data_dir)
+            for subfile in subfiles
+        )
+        args.depfile.parent.mkdir(parents=True, exist_ok=True)
+        args.depfile.write_text(
+            f"{args.stamp_file}: {' '.join(implicit_inputs)}\n"
+        )
 
     if not args.quiet:
         print("PASS")
