@@ -8,8 +8,8 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {
-            vid: "0x11",
-            pid: "0x18",
+            service: "fuchsia.hardware.platform.bus.Service",
+            compat: "fuchsia,devicetree-config",
         },
     },
     use: [

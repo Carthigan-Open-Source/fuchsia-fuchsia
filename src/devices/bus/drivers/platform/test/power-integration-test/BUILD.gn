@@ -26,11 +26,7 @@ fuchsia_driver_dml("test-power-parent-dml") {
 
 driver_bind_rules("test-power-integration-board-bind") {
   dml_label = ":test-power-integration-board-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 power_config("power-config") {

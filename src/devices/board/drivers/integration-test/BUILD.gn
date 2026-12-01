@@ -47,10 +47,7 @@ driver_bind_rules("test_bus_bind") {
   testonly = true
   bind_output = "test-bus-bind.bindbc"
   dml_label = ":integration_test_dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("integration_test_driver") {

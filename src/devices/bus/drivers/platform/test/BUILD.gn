@@ -87,12 +87,7 @@ driver_bind_rules("test-board-bind") {
   bind_output = "test-board.bindbc"
   testonly = true
   dml_label = ":test-board-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-board-driver") {
@@ -363,12 +358,7 @@ driver_bind_rules("test-bti-board-bind") {
   bind_output = "test-bti-board.bindbc"
   testonly = true
   dml_label = ":test-bti-board-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-bti-board-driver") {

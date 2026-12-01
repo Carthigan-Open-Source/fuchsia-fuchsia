@@ -13,10 +13,7 @@ fuchsia_driver_dml("fake-board-dml") {
 driver_bind_rules("fake-board-bind") {
   bind_output = "fake-board.bindbc"
   dml_label = ":fake-board-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("fake-board-driver") {

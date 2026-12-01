@@ -8,8 +8,7 @@
         colocate: "true",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: 9,
-            pid: 9,
+            compat: "fuchsia,generic-board",
         },
     },
     use: [

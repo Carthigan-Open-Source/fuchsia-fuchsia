@@ -39,7 +39,6 @@ driver_bind_bytecode(
     dml = ":integration_test_dml",
     deps = [
         "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.test.platform",
     ],
 )
 

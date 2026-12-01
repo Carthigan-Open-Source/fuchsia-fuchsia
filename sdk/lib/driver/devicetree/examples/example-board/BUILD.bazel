@@ -30,7 +30,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":example-board-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.test.platform",
     ],
 )
 
