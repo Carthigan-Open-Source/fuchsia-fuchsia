@@ -90,7 +90,7 @@ def gen_readme_and_toc(data: list[dict[str, str]], reference_root: str) -> None:
         del topic_map[topic]
         print(f"## {title}\n", file=readme)
         print(f'- title: "{title}"', file=toc)
-        print(f"  section:", file=toc)
+        print("  section:", file=toc)
 
         for entry in entries:
             label = entry["filename"][:-3]

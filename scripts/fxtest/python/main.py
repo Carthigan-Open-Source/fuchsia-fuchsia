@@ -666,7 +666,7 @@ class AsyncMain:
             if not self._replay_mode:
                 recorder.emit_end(f"Flags are invalid: {e}")
             else:
-                print(f"Failed to load real flags")
+                print("Failed to load real flags")
             return 1
 
         if not do_output_to_stdout:
@@ -763,7 +763,7 @@ class AsyncMain:
             and len(os.listdir(flags.artifact_output_directory)) > 0
         ):
             recorder.emit_end(
-                f"Your output directory already exists and is not empty.\nUse --timestamp-artifacts to create new subdirectories for each run, and use `fx test --prev artifact-path` to get the path from the previous run.",
+                "Your output directory already exists and is not empty.\nUse --timestamp-artifacts to create new subdirectories for each run, and use `fx test --prev artifact-path` to get the path from the previous run.",
             )
             return 1
 
@@ -906,7 +906,7 @@ class AsyncMain:
                 return 1
 
         if flags.updateifinbase and self._has_tests_in_base(selections):
-            recorder.emit_info_message(f"\nBuilding update package.")
+            recorder.emit_info_message("\nBuilding update package.")
             recorder.emit_instruction_message(
                 "Use --no-updateifinbase to skip updating base packages."
             )
@@ -2618,7 +2618,7 @@ class AsyncMain:
                         for dep in deps:
                             recorder.emit_verbatim_message(f"  {dep}")
                     else:
-                        recorder.emit_instruction_message(f"  File is empty")
+                        recorder.emit_instruction_message("  File is empty")
             else:
                 recorder.emit_verbatim_message(
                     "  No runtime deps found for this test"

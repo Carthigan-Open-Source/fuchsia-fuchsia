@@ -163,7 +163,7 @@ def _transform_toc_files(is_regular_docs: bool) -> None:
                 )
                 if is_regular_docs:
                     line, s1 = re.subn(
-                        f"(^\\s*-?\\s+(path|include)\\s*:\\s*)/docs((/.*)?\\s*$)",
+                        "(^\\s*-?\\s+(path|include)\\s*:\\s*)/docs((/.*)?\\s*$)",
                         r"\1/fuchsia-src\3",
                         line,
                     )

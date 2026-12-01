@@ -209,7 +209,7 @@ def try_convert_fidl_file(old_syntax_path_str):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         # print(' * ' + old_syntax_path_str + ' [ERRORED]')
         return None
 

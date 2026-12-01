@@ -66,7 +66,7 @@ def run(*command: str, failure_message: str, **kwargs: Any) -> None:
     str_command = shlex.join([str(part) for part in command])
     try:
         subprocess.check_call(str_command, shell=True, **kwargs)
-    except subprocess.SubprocessError as e:
+    except subprocess.SubprocessError:
         Terminal.error(f"Command failed: {str_command}")
         Terminal.fatal(failure_message)
 

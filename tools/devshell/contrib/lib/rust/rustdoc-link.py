@@ -589,7 +589,7 @@ def main(args: Namespace) -> None:
                 file=stderr,
             )
             print(
-                f"rustdoc-link: We attempted to run",
+                "rustdoc-link: We attempted to run",
                 *e.cmd,
                 f"and got code {e.returncode}. Check stdout and stderr above.",
                 file=stderr,

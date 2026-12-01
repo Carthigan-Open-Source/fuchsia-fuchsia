@@ -141,7 +141,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)

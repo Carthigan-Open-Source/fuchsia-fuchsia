@@ -278,7 +278,7 @@ def main() -> int:
     print(f"Found {len(file_groups)} folders...")
     with tempfile.NamedTemporaryFile("w") as tmp:
         tmp.write(
-            f"""
+            """
 # Consecutive lines will be combined into the same CL.
 # By default, files are grouped by their immediate parent folder.
 # When you are satisfied, save this file and close your editor.

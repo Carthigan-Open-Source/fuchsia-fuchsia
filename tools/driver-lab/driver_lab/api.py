@@ -732,7 +732,7 @@ class DriverLab:
                 expectations=exp,
                 allowlist=rules,
             )
-        except OpenSessionRejected as exc:
+        except OpenSessionRejected:
             if allowlist is not None:
                 raise
             # When no explicit allowlist was provided and the embedded driver's

@@ -153,7 +153,7 @@ def generate_owners_file(project_path, refs, owners, dry_run):
     try:
         maybe_run(dry_run, "git", "add", "OWNERS", "-v", cwd=project_path)
     except Exception as e:
-        print(f"Failed to `git add` OWNERS file.", file=sys.stderr)
+        print("Failed to `git add` OWNERS file.", file=sys.stderr)
         print(e.output, file=sys.stderr)
         os.remove(owners_path)
         return
@@ -173,7 +173,7 @@ Bug: 102810
             dry_run, "git", "commit", "-m", commit_message, cwd=project_path
         )
     except Exception as e:
-        print(f"Failed to commit OWNERS file.", file=sys.stderr)
+        print("Failed to commit OWNERS file.", file=sys.stderr)
         print(e.output, file=sys.stderr)
         maybe_run("git", "restore", "--staged", "OWNERS", cwd=project_path)
         os.remove(generate_owners_file)
@@ -203,7 +203,7 @@ Bug: 102810
         if upload_out:
             print(upload_out)
     except Exception as e:
-        print(f"Failed to upload CL for review.", file=sys.stderr)
+        print("Failed to upload CL for review.", file=sys.stderr)
         print(e.output, file=sys.stderr)
         maybe_run("git", "checkout", "origin/main", cwd=project_path)
 
@@ -314,7 +314,7 @@ def main():
         print(f"{project_path} suggested owners:")
         print("\n".join(sorted(owners)))
         print()
-        print(f"This is based on incoming references from:")
+        print("This is based on incoming references from:")
         print("\n".join(sorted(refs)))
         print()
         if args.csv:

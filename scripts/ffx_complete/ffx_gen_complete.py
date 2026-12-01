@@ -135,15 +135,15 @@ def print_flag(
         if isinstance(flag.kind, Kind) and flag.kind.option:
             key = (command.name, flag.kind.option.arg_name)
             if key in ARG_NAME_TO_EXPR:
-                out(f"  if (( word_index + 1 == COMP_CWORD)); then")
+                out("  if (( word_index + 1 == COMP_CWORD)); then")
                 out(
                     f"""    COMPREPLY=($(compgen -W "{ARG_NAME_TO_EXPR[key]}" -- "${{COMP_WORDS[$COMP_CWORD]}}"))"""
                 )
-                out(f"    return")
-                out(f"  fi")
+                out("    return")
+                out("  fi")
 
-        out(f"  ((word_index+=2))")
-        out(f"  ;;")
+        out("  ((word_index+=2))")
+        out("  ;;")
 
 
 def print_command(command: Command, indent: int, file: typing.TextIO) -> None:
@@ -157,9 +157,9 @@ def print_command(command: Command, indent: int, file: typing.TextIO) -> None:
 
     for sub_cmd in command.commands:
         out(f"    {sub_cmd.name})")
-        out(f"      ((word_index++))")
+        out("      ((word_index++))")
         print_command(sub_cmd.command, indent + 6, file)
-        out(f"      ;;")
+        out("      ;;")
 
     out("    *)")
     out("      ((word_index++))")
@@ -223,7 +223,7 @@ def load_help_json_from_golden(golden_dir_root: pathlib.Path) -> JSONObject:
 
     if len(command_jsons) != 1:
         raise ValueError(
-            f"more than one root command found which is unexpected."
+            "more than one root command found which is unexpected."
         )
     result = command_jsons[0]["command"]
     assert isinstance(result, dict)

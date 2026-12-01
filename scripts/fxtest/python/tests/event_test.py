@@ -219,7 +219,7 @@ class TestEvents(unittest.IsolatedAsyncioTestCase):
 
             if e.id is not None:
                 id_format = f"[{e.id:05}:"
-                self.assertTrue(id_format in string_output, f"Expected ")
+                self.assertTrue(id_format in string_output, "Expected ")
 
         round_trip_events = [
             event.Event.from_dict(e.to_dict()) for e in events  # type:ignore
