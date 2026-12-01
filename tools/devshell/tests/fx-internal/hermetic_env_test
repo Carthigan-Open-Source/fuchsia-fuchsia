@@ -7,8 +7,9 @@ BT_FILE_DEPS=("scripts/hermetic-env" "tools/devshell/lib/platform.sh")
 BT_SET_UP() { touch "${BT_TEMP_DIR}/.fx-root"; }
 
 _run_probe() {
-  local probe='if [[ -n "${FUCHSIA_ANALYTICS_DISABLED+x}" ]]; then printf "set:%s" "${FUCHSIA_ANALYTICS_DISABLED}"; else printf "unset"; fi'
-  (cd "${BT_TEMP_DIR}" && PATH="/usr/bin:/bin" "${BT_TEMP_DIR}/scripts/hermetic-env" /bin/bash -c "${probe}")
+  local var_name="${1:-FUCHSIA_ANALYTICS_DISABLED}"
+  local probe='var="$1"; if [[ -n "${!var+x}" ]]; then printf "set:%s" "${!var}"; else printf "unset"; fi'
+  (cd "${BT_TEMP_DIR}" && PATH="/usr/bin:/bin" "${BT_TEMP_DIR}/scripts/hermetic-env" /bin/bash -c "${probe}" _ "${var_name}")
 }
 
 TEST_hermetic_env_forwards_analytics_disabled() {
@@ -23,6 +24,22 @@ TEST_hermetic_env_forwards_analytics_disabled() {
 TEST_hermetic_env_omits_analytics_disabled_when_unset() {
   local out
   out="$(unset FUCHSIA_ANALYTICS_DISABLED && _run_probe)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "unset" "${out}"
+}
+
+TEST_hermetic_env_forwards_java_options() {
+  local val out
+  for val in "-XX:UseAVX=2" '-XX:UseAVX=2 -Dprop="a b"' ""; do
+    out="$(_JAVA_OPTIONS="${val}" _run_probe _JAVA_OPTIONS)"
+    BT_EXPECT_EQ 0 "$?"
+    BT_EXPECT_EQ "set:${val}" "${out}"
+  done
+}
+
+TEST_hermetic_env_omits_java_options_when_unset() {
+  local out
+  out="$(unset _JAVA_OPTIONS && _run_probe _JAVA_OPTIONS)"
   BT_EXPECT_EQ 0 "$?"
   BT_EXPECT_EQ "unset" "${out}"
 }

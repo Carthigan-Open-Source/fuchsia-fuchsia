@@ -1010,6 +1010,12 @@ class FuchsiaBuildContext(object):
             "CLICOLOR_FORCE",
             bazel_inv.ENV_BAZEL_DISK_CACHE,
             bazel_inv.ENV_BAZEL_DISK_CACHE_SIZE,
+            # Forward _JAVA_OPTIONS so generate_invocation_bazelrc.py can
+            # translate it into Bazel --host_jvm_args startup flags (Bazel's
+            # client strips _JAVA_OPTIONS before spawning the server JVM).
+            # Required to pass security-related options such as -XX:UseAVX=2
+            # to Bazel's embedded JRE. See https://fxbug.dev/590489784.
+            bazel_inv.ENV_JAVA_OPTIONS,
             "FUCHSIA_BAZEL_JOB_COUNT",
             "FUCHSIA_BAZEL_PRINT_COMMANDS",
             "FUCHSIA_DEBUG_BAZEL_SANDBOX",

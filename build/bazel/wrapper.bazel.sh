@@ -191,6 +191,11 @@ if [[ "${FX_BUILD_RBE_AUTH_TYPE:-}" == "loas" || "${FX_BUILD_RS_AUTH_TYPE:-}" ==
   unset GOOGLE_APPLICATION_CREDENTIALS
 fi
 
+# _JAVA_OPTIONS has been translated into --host_jvm_args startup flags in
+# _INVOCATION_BAZELRC; unset it so Bazel's client does not log a spurious
+# "WARNING: ignoring _JAVA_OPTIONS in environment." when starting the server.
+unset _JAVA_OPTIONS
+
 _BAZEL_PRE_COMMAND_ARGS+=(
 
   # Set a max idle duration of 10 minutes (default is 3 hours)

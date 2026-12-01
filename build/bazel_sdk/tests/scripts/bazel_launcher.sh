@@ -169,6 +169,11 @@ PYTHONPATH="${_FUCHSIA_SOURCE_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
 
 _BAZEL_STARTUP_ARGS+=("--bazelrc=${_INVOCATION_BAZELRC}")
 
+# _JAVA_OPTIONS has been translated into --host_jvm_args startup flags in
+# _INVOCATION_BAZELRC; unset it so Bazel's client does not log a spurious
+# "WARNING: ignoring _JAVA_OPTIONS in environment." when starting the server.
+unset _JAVA_OPTIONS
+
 if [[ "${_BAZEL_COMMAND}" == "vendor" ]]; then
   _DOWNLOADER_ARG="--downloader_config=/dev/null"
   _REGISTRY_ARG="--registry=https://bcr.bazel.build/"

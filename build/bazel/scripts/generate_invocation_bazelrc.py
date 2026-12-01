@@ -8,8 +8,9 @@
 import argparse
 import dataclasses
 import os
+import shlex
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 _DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
@@ -130,6 +131,45 @@ def _disk_cache_bazelrc(env: Mapping[str, str]) -> Iterable[str]:
         yield f"build --experimental_disk_cache_gc_max_size={cache_size}"
 
 
+def _quote_bazelrc_arg(arg: str) -> str:
+    """Quotes and escapes a single argument for Bazel's .bazelrc tokenizer.
+
+    Bazel's .bazelrc reader splits lines before tokenizing, treats unquoted
+    `#` as a comment delimiter, splits unquoted whitespace, and interprets
+    `\\` as an escape character even inside single quotes. Double-quoting and
+    escaping `\\` and `"` preserves arbitrary single-line arguments safely.
+    """
+    if "\n" in arg or "\r" in arg:
+        raise ValueError(f"Cannot encode newline in .bazelrc argument: {arg!r}")
+    if not arg or any(ch.isspace() or ch in "#\"'\\" for ch in arg):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return arg
+
+
+def _java_options_bazelrc(env: Mapping[str, str]) -> Iterator[str]:
+    """Translates _JAVA_OPTIONS into Bazel --host_jvm_args startup flags.
+
+    Bazel's client unsets _JAVA_OPTIONS (along with JDK_JAVA_OPTIONS and
+    JAVA_TOOL_OPTIONS) before spawning the server JVM, so options such as
+    -XX:UseAVX=2 would otherwise never reach Bazel's embedded JRE.
+    See https://fxbug.dev/590489784.
+    """
+    raw_options = env.get(bazel_inv.ENV_JAVA_OPTIONS, "")
+    if not raw_options.strip():
+        return
+    try:
+        tokens = shlex.split(raw_options)
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid {bazel_inv.ENV_JAVA_OPTIONS} value: {raw_options!r}: {e}"
+        ) from e
+    for token in tokens:
+        yield startup_config_option(
+            _quote_bazelrc_arg(f"--host_jvm_args={token}")
+        )
+
+
 def _log_options_bazelrc(log_dir: Path) -> Iterable[str]:
     """Generates options pointing Bazel invocation log outputs to log_dir."""
     workspace_log = log_dir / "workspace_events.log"
@@ -207,6 +247,7 @@ def generate_invocation(
     bazelrc_lines.extend(_disk_cache_bazelrc(env))
     bazelrc_lines.extend(_auth_bazelrc(env))
     bazelrc_lines.extend(_service_proxies_bazelrc(effective_env))
+    bazelrc_lines.extend(_java_options_bazelrc(env))
 
     if log_dir:
         bazelrc_lines.extend(_log_options_bazelrc(log_dir))

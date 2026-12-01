@@ -258,6 +258,150 @@ class DiskCacheBazelrcTest(unittest.TestCase):
         self.assertEqual(list(gen._disk_cache_bazelrc({})), [])
 
 
+class QuoteBazelrcArgTest(unittest.TestCase):
+    def test_plain_arg_unquoted(self) -> None:
+        self.assertEqual(
+            gen._quote_bazelrc_arg("--host_jvm_args=-XX:UseAVX=2"),
+            "--host_jvm_args=-XX:UseAVX=2",
+        )
+
+    def test_empty_arg_quoted(self) -> None:
+        self.assertEqual(gen._quote_bazelrc_arg(""), '""')
+
+    def test_whitespace_and_hash_quoted(self) -> None:
+        self.assertEqual(
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a b"),
+            '"--host_jvm_args=-Dprop=a b"',
+        )
+        self.assertEqual(
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\tb"),
+            '"--host_jvm_args=-Dprop=a\tb"',
+        )
+        self.assertEqual(
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a#b"),
+            '"--host_jvm_args=-Dprop=a#b"',
+        )
+
+    def test_quotes_and_backslashes_escaped(self) -> None:
+        self.assertEqual(
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\"b\\c'd"),
+            '"--host_jvm_args=-Dprop=a\\"b\\\\c\'d"',
+        )
+        self.assertEqual(
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=trailing\\"),
+            '"--host_jvm_args=-Dprop=trailing\\\\"',
+        )
+
+    def test_newline_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\nb")
+        with self.assertRaises(ValueError):
+            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\rb")
+
+
+class JavaOptionsBazelrcTest(unittest.TestCase):
+    def test_single_option(self) -> None:
+        self.assertSequenceEqual(
+            tuple(
+                gen._java_options_bazelrc(
+                    {bazel_inv.ENV_JAVA_OPTIONS: "-XX:UseAVX=2"}
+                )
+            ),
+            ("startup --host_jvm_args=-XX:UseAVX=2",),
+        )
+
+    def test_multiple_options_with_whitespace(self) -> None:
+        self.assertSequenceEqual(
+            tuple(
+                gen._java_options_bazelrc(
+                    {
+                        bazel_inv.ENV_JAVA_OPTIONS: "  -XX:UseAVX=2\t-Xmx4g  -Dfoo=bar\n"
+                    }
+                )
+            ),
+            (
+                "startup --host_jvm_args=-XX:UseAVX=2",
+                "startup --host_jvm_args=-Xmx4g",
+                "startup --host_jvm_args=-Dfoo=bar",
+            ),
+        )
+
+    def test_quoted_whitespace_options(self) -> None:
+        self.assertSequenceEqual(
+            tuple(
+                gen._java_options_bazelrc(
+                    {bazel_inv.ENV_JAVA_OPTIONS: '-Dprop="a b" -XX:UseAVX=2'}
+                )
+            ),
+            (
+                'startup "--host_jvm_args=-Dprop=a b"',
+                "startup --host_jvm_args=-XX:UseAVX=2",
+            ),
+        )
+        self.assertSequenceEqual(
+            tuple(
+                gen._java_options_bazelrc(
+                    {bazel_inv.ENV_JAVA_OPTIONS: "-Dprop='a b' -Dother='c\td'"}
+                )
+            ),
+            (
+                'startup "--host_jvm_args=-Dprop=a b"',
+                'startup "--host_jvm_args=-Dother=c\td"',
+            ),
+        )
+
+    def test_hash_and_special_characters_escaped(self) -> None:
+        self.assertSequenceEqual(
+            tuple(
+                gen._java_options_bazelrc(
+                    {
+                        bazel_inv.ENV_JAVA_OPTIONS: (
+                            '-Dhash=a#b -Dquote="a\\"b\\\\c" -Dsquote="it\'s"'
+                        )
+                    }
+                )
+            ),
+            (
+                'startup "--host_jvm_args=-Dhash=a#b"',
+                'startup "--host_jvm_args=-Dquote=a\\"b\\\\c"',
+                'startup "--host_jvm_args=-Dsquote=it\'s"',
+            ),
+        )
+
+    def test_unmatched_quote_raises(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            tuple(
+                gen._java_options_bazelrc(
+                    {bazel_inv.ENV_JAVA_OPTIONS: '-Dprop="a b'}
+                )
+            )
+        self.assertIn("Invalid _JAVA_OPTIONS", str(ctx.exception))
+
+    def test_embedded_newline_raises(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            tuple(
+                gen._java_options_bazelrc(
+                    {bazel_inv.ENV_JAVA_OPTIONS: '-Dprop="a\nb"'}
+                )
+            )
+        self.assertIn("newline", str(ctx.exception))
+
+    def test_empty_or_absent(self) -> None:
+        self.assertSequenceEqual(tuple(gen._java_options_bazelrc({})), ())
+        self.assertSequenceEqual(
+            tuple(gen._java_options_bazelrc({bazel_inv.ENV_JAVA_OPTIONS: ""})),
+            (),
+        )
+        self.assertSequenceEqual(
+            tuple(
+                gen._java_options_bazelrc(
+                    {bazel_inv.ENV_JAVA_OPTIONS: "   \t\n "}
+                )
+            ),
+            (),
+        )
+
+
 class ServiceProxiesBazelrcTest(unittest.TestCase):
     def test_proxy_sockets(self) -> None:
         env = {
@@ -402,6 +546,19 @@ class GenerateInvocationTest(unittest.TestCase):
         )
         self.assertIn(
             "vendor --config=_profiling",
+            config.bazelrc_lines,
+        )
+
+    def test_java_options_in_generated_bazelrc(self) -> None:
+        config = gen.generate_invocation(
+            {bazel_inv.ENV_JAVA_OPTIONS: "-XX:UseAVX=2 -Xmx4g"}
+        )
+        self.assertIn(
+            "startup --host_jvm_args=-XX:UseAVX=2",
+            config.bazelrc_lines,
+        )
+        self.assertIn(
+            "startup --host_jvm_args=-Xmx4g",
             config.bazelrc_lines,
         )
 

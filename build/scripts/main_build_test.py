@@ -1778,6 +1778,21 @@ class BuildInvocationTest(MainBuildTestBase):
             "my-host-tool",
         )
 
+    def test_configured_env_forwards_java_options(self) -> None:
+        """Verifies that _JAVA_OPTIONS is forwarded for bazelrc translation when present."""
+        context_absent = self.create_context()
+        self.assertNotIn(
+            bazel_inv.ENV_JAVA_OPTIONS, context_absent.configured_env
+        )
+
+        context_present = self.create_context(
+            env={bazel_inv.ENV_JAVA_OPTIONS: "-XX:UseAVX=2"}
+        )
+        self.assertEqual(
+            context_present.configured_env[bazel_inv.ENV_JAVA_OPTIONS],
+            "-XX:UseAVX=2",
+        )
+
     def test_ephemeral_env_ignores_empty_logdir(self) -> None:
         """Verifies that empty FX_BUILD_LOGDIR is ignored rather than resolving to CWD."""
         context = self.create_context()

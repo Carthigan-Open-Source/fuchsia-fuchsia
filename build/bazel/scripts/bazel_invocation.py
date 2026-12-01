@@ -38,6 +38,10 @@ ENV_RESULTSTORE_BAZEL = "FX_INTERNAL_RESULTSTORE_BAZEL"
 
 ENV_BAZEL_DISK_CACHE = "FUCHSIA_BAZEL_DISK_CACHE"
 ENV_BAZEL_DISK_CACHE_SIZE = "FUCHSIA_BAZEL_DISK_CACHE_SIZE"
+# JVM startup options set by the host environment (e.g. -XX:UseAVX=2 for
+# security mitigations). Forwarded through main_build.py and hermetic-env,
+# then translated into Bazel --host_jvm_args flags in invocation.bazelrc.
+ENV_JAVA_OPTIONS = "_JAVA_OPTIONS"
 
 # Directory name for per-invocation Bazel log directories under FX_BUILD_LOGDIR or ninja build dir.
 BAZEL_LOGS_DIRNAME = "bazel_logs"
