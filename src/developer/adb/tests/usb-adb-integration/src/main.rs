@@ -288,3 +288,23 @@ async fn unsupported_service_is_rejected() -> anyhow::Result<()> {
     harness.destroy().await?;
     Ok(())
 }
+
+/// Verifies that adb recovers across both a passive USB cable unplug/replug (where
+/// `usb-adb-function` stays bound) and a full peripheral function teardown/rebind.
+#[fuchsia::test]
+async fn usb_disconnect_reconnect() -> anyhow::Result<()> {
+    let harness = AdbE2eHarness::setup().await?;
+    let (client, _) = harness.connect().await;
+    usb_adb_testing::test_shell_commands(&client).await?;
+
+    let (client, banner) = harness.usb_adb.cycle_cable().await?;
+    assert_eq!(usb_adb_testing::system_type(&banner), "recovery");
+    usb_adb_testing::test_shell_commands(&client).await?;
+
+    let (client, banner) = harness.usb_adb.cycle_peripheral(async { Ok(()) }).await?;
+    assert_eq!(usb_adb_testing::system_type(&banner), "recovery");
+    usb_adb_testing::test_shell_commands(&client).await?;
+
+    harness.destroy().await?;
+    Ok(())
+}

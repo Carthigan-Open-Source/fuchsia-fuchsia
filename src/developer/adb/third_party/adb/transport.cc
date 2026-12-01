@@ -256,6 +256,14 @@ bool BlockingConnectionAdapter::Write(std::unique_ptr<apacket> packet) {
   return true;
 }
 
+void BlockingConnectionAdapter::ClearWriteQueue() {
+  std::deque<std::unique_ptr<apacket>> discarded;
+  {
+    std::lock_guard<std::mutex> lock(this->mutex_);
+    discarded.swap(write_queue_);
+  }
+}
+
 void* BlockingConnectionAdapter::adb() { return underlying_->adb(); }
 
 FdConnection::FdConnection(void* adb) : adb_(adb) {}

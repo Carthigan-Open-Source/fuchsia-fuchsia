@@ -7,6 +7,8 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
+#include <lib/component/incoming/cpp/directory.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -79,15 +81,14 @@ class FakeAdbDriver {
   }
   void ExpectDelayedAckOkay(uint32_t local_id, uint32_t remote_id, uint32_t ack_bytes) {
     ExpectQueueTx(0, {
-                         .msg =
-                             {
-                                 .command = A_OKAY,
-                                 .arg0 = local_id,
-                                 .arg1 = remote_id,
-                                 .data_length = sizeof(ack_bytes),
-                                 .data_check = 0,
-                                 .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
-                             },
+                         .msg = {
+                             .command = A_OKAY,
+                             .arg0 = local_id,
+                             .arg1 = remote_id,
+                             .data_length = sizeof(ack_bytes),
+                             .data_check = 0,
+                             .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
+                         },
                          .payload = {},
                      });
     std::vector<uint8_t> payload(sizeof(ack_bytes));
@@ -97,15 +98,14 @@ class FakeAdbDriver {
 
   void SendConnect(bool delayed_ack = false) {
     apacket packet{
-        .msg =
-            {
-                .command = A_CNXN,
-                .arg0 = A_VERSION,
-                .arg1 = MAX_PAYLOAD,
-                .data_length = 234,
-                .data_check = 0x5b44,
-                .magic = A_CNXN ^ 0xffffffff,
-            },
+        .msg = {
+            .command = A_CNXN,
+            .arg0 = A_VERSION,
+            .arg1 = MAX_PAYLOAD,
+            .data_length = 234,
+            .data_check = 0x5b44,
+            .magic = A_CNXN ^ 0xffffffff,
+        },
         .payload = {},
     };
     impl_.ExpectReceive(std::move(packet));
@@ -118,41 +118,38 @@ class FakeAdbDriver {
   }
 
   void SendOpen(std::vector<uint8_t> data, uint32_t arg1 = 0) {
-    impl_.ExpectReceive({.msg =
-                             {
-                                 .command = A_OPEN,
-                                 .arg0 = 1,  // local-id:1
-                                 .arg1 = arg1,
-                                 .data_length = static_cast<uint32_t>(data.size()),
-                                 .data_check = 0,
-                                 .magic = A_OPEN ^ 0xffffffff,
-                             },
+    impl_.ExpectReceive({.msg = {
+                             .command = A_OPEN,
+                             .arg0 = 1,  // local-id:1
+                             .arg1 = arg1,
+                             .data_length = static_cast<uint32_t>(data.size()),
+                             .data_check = 0,
+                             .magic = A_OPEN ^ 0xffffffff,
+                         },
                          .payload = {data.begin(), data.end()}});
   }
 
   void SendWrite(std::vector<uint8_t> data) {
-    impl_.ExpectReceive({.msg =
-                             {
-                                 .command = A_WRTE,
-                                 .arg0 = 1,  // local-id:1
-                                 .arg1 = 1,  // remote-id: 1
-                                 .data_length = static_cast<uint32_t>(data.size()),
-                                 .data_check = 0,
-                                 .magic = A_WRTE ^ 0xffffffff,
-                             },
+    impl_.ExpectReceive({.msg = {
+                             .command = A_WRTE,
+                             .arg0 = 1,  // local-id:1
+                             .arg1 = 1,  // remote-id: 1
+                             .data_length = static_cast<uint32_t>(data.size()),
+                             .data_check = 0,
+                             .magic = A_WRTE ^ 0xffffffff,
+                         },
                          .payload = {data.begin(), data.end()}});
   }
 
   void SendClose() {
-    impl_.ExpectReceive({.msg =
-                             {
-                                 .command = A_CLSE,
-                                 .arg0 = 1,  // local-id:1
-                                 .arg1 = 1,  // remote-id: 1
-                                 .data_length = 0,
-                                 .data_check = 0,
-                                 .magic = A_CLSE ^ 0xffffffff,
-                             },
+    impl_.ExpectReceive({.msg = {
+                             .command = A_CLSE,
+                             .arg0 = 1,  // local-id:1
+                             .arg1 = 1,  // remote-id: 1
+                             .data_length = 0,
+                             .data_check = 0,
+                             .magic = A_CLSE ^ 0xffffffff,
+                         },
                          .payload = {}});
   }
 
@@ -169,7 +166,6 @@ class FakeAdbDriver {
   //  private:
   friend class DeviceServer;
   friend class UsbAdbImplServer;
-  friend class TestDeviceConnector;
 
   class UsbAdbImplServer : public fidl::Server<fuchsia_hardware_adb::UsbAdbImpl> {
    public:
@@ -292,6 +288,18 @@ class FakeAdbDriver {
                 std::back_inserter(vec));
       ExpectReceive(std::move(vec));
     }
+    void FailPendingReceive(zx_status_t status) {
+      fbl::AutoLock _(&lock_);
+      ASSERT_TRUE(receive_completer_.has_value());
+      receive_completer_->Reply(fit::error(status));
+      receive_completer_.reset();
+      receive_armed_.Reset();
+    }
+    void SendStatusChanged(fuchsia_hardware_adb::StatusFlags status) {
+      fbl::AutoLock _(&lock_);
+      ASSERT_TRUE(binding_.has_value());
+      EXPECT_TRUE(fidl::SendEvent(*binding_)->OnStatusChanged({status}).is_ok());
+    }
 
     //  private:
     friend class FakeAdbDriver;
@@ -321,12 +329,35 @@ class FakeAdbDriver {
     }
 
     ~DeviceServer() override {
+      Close();
       // Shut down before member destructors run so safety does not depend on |loop_| being last.
       loop_.Shutdown();
     }
 
     void Bind(fidl::ServerEnd<fuchsia_hardware_adb::Device> server) {
-      binding_.emplace(fidl::BindServer(loop_.dispatcher(), std::move(server), this));
+      Close();
+      auto unbound = std::make_shared<libsync::Completion>();
+      fbl::AutoLock _(&lock_);
+      unbound_ = unbound;
+      binding_.emplace(fidl::BindServer(
+          loop_.dispatcher(), std::move(server), this,
+          [unbound](DeviceServer*, fidl::UnbindInfo,
+                    fidl::ServerEnd<fuchsia_hardware_adb::Device>) { unbound->Signal(); }));
+    }
+
+    void Close() {
+      std::shared_ptr<libsync::Completion> unbound;
+      {
+        fbl::AutoLock _(&lock_);
+        if (binding_.has_value()) {
+          binding_->Unbind();
+          binding_.reset();
+        }
+        unbound = std::move(unbound_);
+      }
+      if (unbound) {
+        unbound->Wait();
+      }
     }
 
     void StartAdb(StartAdbRequest& request, StartAdbCompleter::Sync& completer) override {
@@ -360,7 +391,10 @@ class FakeAdbDriver {
     UsbAdbImplServer* impl_;
 
     std::atomic_uint32_t expect_start_ = 0;
-    std::optional<fidl::ServerBindingRef<fuchsia_hardware_adb::Device>> binding_;
+    fbl::Mutex lock_;
+    std::shared_ptr<libsync::Completion> unbound_ __TA_GUARDED(lock_);
+    std::optional<fidl::ServerBindingRef<fuchsia_hardware_adb::Device>> binding_
+        __TA_GUARDED(lock_);
     async::Loop loop_;
   } device_;
 
@@ -386,6 +420,26 @@ class FakeAdb : public Adb, public component_testing::LocalComponentImpl {
     return zx::ok(std::move(client_));
   }
 
+  bool SendUsbPacket(uint8_t* buf, size_t len) override {
+    bool ok = Adb::SendUsbPacket(buf, len);
+    if (!ok) {
+      uint32_t count = failed_sends_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      uint32_t target = target_failed_sends_.load(std::memory_order_acquire);
+      if (target > 0 && count >= target) {
+        failed_sends_reached_.Signal();
+      }
+    }
+    return ok;
+  }
+
+  void ExpectFailedSends(uint32_t count) {
+    failed_sends_.store(0, std::memory_order_release);
+    failed_sends_reached_.Reset();
+    target_failed_sends_.store(count, std::memory_order_release);
+  }
+
+  void WaitForFailedSends() { failed_sends_reached_.Wait(); }
+
   void SetServiceSocket(zx::socket client) { client_ = std::move(client); }
 
  private:
@@ -393,6 +447,9 @@ class FakeAdb : public Adb, public component_testing::LocalComponentImpl {
 
   bool started_ = false;
   zx::socket client_;
+  std::atomic<uint32_t> failed_sends_ = 0;
+  std::atomic<uint32_t> target_failed_sends_ = 0;
+  libsync::Completion failed_sends_reached_;
 };
 
 class AdbTest : public testing::Test {
@@ -404,29 +461,15 @@ class AdbTest : public testing::Test {
   }
 
   void SetUp() override {
-    // The test device connector
-    class TestConnector : public DeviceConnector {
-     public:
-      explicit TestConnector(FakeAdbDriver* fake_driver) : fake_driver_(fake_driver) {}
-
-      zx::result<fidl::ClientEnd<fuchsia_hardware_adb::Device>> ConnectToFirstDevice() override {
-        zx::channel server, client;
-        EXPECT_EQ(zx::channel::create(0, &server, &client), ZX_OK);
-        fake_driver_->device_.Bind(
-            fidl::ServerEnd<fuchsia_hardware_adb::Device>(std::move(server)));
-        return zx::ok(fidl::ClientEnd<fuchsia_hardware_adb::Device>(std::move(client)));
-      }
-
-     private:
-      FakeAdbDriver* fake_driver_;
-    } test_connector(&fake_driver_);
+    auto [client, server] = fidl::Endpoints<fuchsia_hardware_adb::Device>::Create();
+    fake_driver_.device_.Bind(std::move(server));
     fake_driver_.ExpectStart();
-    EXPECT_EQ(dev_->Init(&test_connector), ZX_OK);
+    EXPECT_EQ(dev_->Init(std::move(client)), ZX_OK);
   }
   void TearDown() override {
     fake_driver_.WaitForExpectations();
-    fake_driver_.TearDown();
     dev_.reset();
+    fake_driver_.TearDown();
     fidl_loop_.Shutdown();
     set_system_type(kCsDevice);
   }
@@ -444,28 +487,35 @@ class AdbTest : public testing::Test {
     }
   }
   void QueueTransportPacket(apacket* packet) { send_packet(packet, &dev_->transport_); }
+  bool is_transport_online() const { return dev_->transport_.online.load(); }
+  static zx_status_t InitWatcher(Adb* adb, fidl::ClientEnd<fuchsia_io::Directory> svc_dir) {
+    return adb->InitWatcher(std::move(svc_dir));
+  }
 
-  void SendConnect(std::string_view system_type = "device", bool delayed_ack = false) {
+  void SendConnect(FakeAdbDriver* driver, std::string_view system_type = "device",
+                   bool delayed_ack = false) {
     std::string connection_string = std::string(system_type) +
                                     "::ro.product.name=zircon;ro.product.model=zircon;"
                                     "ro.product.device=zircon;";
-    fake_driver_.ExpectQueueTx(
-        0, {
-               .msg =
-                   {
-                       .command = A_CNXN,
-                       .arg0 = A_VERSION,
-                       .arg1 = MAX_PAYLOAD,
-                       .data_length = static_cast<uint32_t>(connection_string.size()),
-                       .data_check = 0,
-                       .magic = A_CNXN ^ 0xffffffff,
-                   },
-               .payload = {},
-           });
-    fake_driver_.ExpectQueueTx(
-        0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-    fake_driver_.SendConnect(delayed_ack);
-    fake_driver_.WaitForExpectations();
+    driver->ExpectQueueTx(0, {
+                                 .msg = {
+                                     .command = A_CNXN,
+                                     .arg0 = A_VERSION,
+                                     .arg1 = MAX_PAYLOAD,
+                                     .data_length = static_cast<uint32_t>(connection_string.size()),
+                                     .data_check = 0,
+                                     .magic = A_CNXN ^ 0xffffffff,
+                                 },
+                                 .payload = {},
+                             });
+    driver->ExpectQueueTx(0,
+                          std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
+    driver->SendConnect(delayed_ack);
+    driver->WaitForExpectations();
+  }
+
+  void SendConnect(std::string_view system_type = "device", bool delayed_ack = false) {
+    SendConnect(&fake_driver_, system_type, delayed_ack);
   }
 
   async::Loop fidl_loop_;
@@ -485,19 +535,18 @@ TEST_F(AdbTest, ConnectTest) { SendConnect(); }
 TEST_F(AdbTest, SplitHeaderConnectTest) {
   std::string connection_string =
       "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
-  fake_driver_.ExpectQueueTx(
-      0, {
-             .msg =
-                 {
-                     .command = A_CNXN,
-                     .arg0 = A_VERSION,
-                     .arg1 = MAX_PAYLOAD,
-                     .data_length = static_cast<uint32_t>(connection_string.size()),
-                     .data_check = 0,
-                     .magic = A_CNXN ^ 0xffffffff,
-                 },
-             .payload = {},
-         });
+  fake_driver_.ExpectQueueTx(0,
+                             {
+                                 .msg = {
+                                     .command = A_CNXN,
+                                     .arg0 = A_VERSION,
+                                     .arg1 = MAX_PAYLOAD,
+                                     .data_length = static_cast<uint32_t>(connection_string.size()),
+                                     .data_check = 0,
+                                     .magic = A_CNXN ^ 0xffffffff,
+                                 },
+                                 .payload = {},
+                             });
   fake_driver_.ExpectQueueTx(
       0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
 
@@ -534,15 +583,14 @@ TEST_F(AdbTest, OversizedPayloadHeaderRejectedTest) {
 
   // Header with untrusted data_length > MAX_PAYLOAD (0xffffffff).
   fake_driver_.impl_.ExpectReceive({
-      .msg =
-          {
-              .command = A_CNXN,
-              .arg0 = A_VERSION,
-              .arg1 = MAX_PAYLOAD,
-              .data_length = 0xffffffff,
-              .data_check = 0,
-              .magic = A_CNXN ^ 0xffffffff,
-          },
+      .msg = {
+          .command = A_CNXN,
+          .arg0 = A_VERSION,
+          .arg1 = MAX_PAYLOAD,
+          .data_length = 0xffffffff,
+          .data_check = 0,
+          .magic = A_CNXN ^ 0xffffffff,
+      },
       .payload = {},
   });
 
@@ -619,6 +667,135 @@ TEST_F(AdbTest, ResetWhenDriverClosesImplDuringStopTest) {
   EXPECT_TRUE(fake_driver_.expectations_empty());
 
   SendConnect();
+}
+
+TEST_F(AdbTest, UsbStatusOfflineAndOnlineReconnectsTest) {
+  SendConnect();
+  EXPECT_TRUE(is_transport_online());
+
+  // Deliver a partial ADB header before unplugging so reconnect verifies stale fragments are
+  // cleared.
+  fake_driver_.impl_.receive_armed_.Wait();
+  fake_driver_.impl_.ExpectReceive(std::vector<uint8_t>(10, 0xff));
+  fake_driver_.impl_.receive_armed_.Wait();
+  libsync::Completion fragment_processed;
+  ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&]() { fragment_processed.Signal(); }),
+            ZX_OK);
+  fragment_processed.Wait();
+
+  // Simulate outgoing packets racing with passive USB disconnect: the in-flight QueueTx is canceled
+  // and subsequent stale writes must be dropped rather than buffered across replug. Wait for the
+  // write thread to observe the failed QueueTx and drop the second packet before proceeding.
+  dev_->ExpectFailedSends(2);
+  fake_driver_.impl_.queue_tx_error_ = ZX_ERR_CANCELED;
+  for (int i = 0; i < 2; ++i) {
+    apacket* p = get_apacket();
+    p->msg.command = A_OKAY;
+    QueueTransportPacket(p);
+  }
+  fake_driver_.impl_.queue_tx_failed_.Wait();
+  dev_->WaitForFailedSends();
+
+  fake_driver_.impl_.FailPendingReceive(ZX_ERR_BAD_STATE);
+  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::StatusFlags{0});
+  for (int i = 0; i < 2; ++i) {
+    libsync::Completion step_done;
+    ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&]() { step_done.Signal(); }), ZX_OK);
+    step_done.Wait();
+  }
+  EXPECT_FALSE(is_transport_online());
+  EXPECT_EQ(fake_driver_.impl_.receive_armed_.Wait(zx::time::infinite_past()), ZX_ERR_TIMED_OUT);
+
+  uint8_t offline_byte = 0x55;
+  EXPECT_FALSE(dev_->SendUsbPacket(&offline_byte, sizeof(offline_byte)));
+
+  fake_driver_.impl_.SendStatusChanged(fuchsia_hardware_adb::StatusFlags::kOnline);
+  fake_driver_.impl_.receive_armed_.Wait();
+  SendConnect();
+}
+
+TEST_F(AdbTest, ImplPeerClosedReconnectsTest) {
+  SendConnect();
+
+  fake_driver_.ExpectStart();
+  fake_driver_.impl_.Close();
+  fake_driver_.WaitForExpectations();
+  fake_driver_.impl_.receive_armed_.Wait();
+
+  SendConnect();
+}
+
+TEST_F(AdbTest, ResetWhenUnboundReturnsOkTest) {
+  auto unbound_adb = std::make_unique<FakeAdb>(fidl_loop_.dispatcher());
+  EXPECT_EQ(unbound_adb->Reset(), ZX_OK);
+}
+
+TEST_F(AdbTest, WatcherRebindsAfterDeviceClosureTest) {
+  async::Loop svc_loop(&kAsyncLoopConfigNeverAttachToThread);
+  ASSERT_EQ(svc_loop.StartThread("adb-test-svc-thread"), ZX_OK);
+
+  auto run_on_svc = [&](fit::closure task) {
+    libsync::Completion done;
+    ASSERT_EQ(async::PostTask(svc_loop.dispatcher(),
+                              [task = std::move(task), &done]() mutable {
+                                task();
+                                done.Signal();
+                              }),
+              ZX_OK);
+    done.Wait();
+  };
+
+  std::optional<component::OutgoingDirectory> outgoing;
+  auto cleanup_outgoing = fit::defer([&] {
+    run_on_svc([&] { outgoing.reset(); });
+    svc_loop.Shutdown();
+  });
+  FakeAdbDriver watched_driver;
+
+  auto publish_instance = [&](std::string_view instance) {
+    fuchsia_hardware_adb::Service::InstanceHandler handler({
+        .adb = [&watched_driver](fidl::ServerEnd<fuchsia_hardware_adb::Device> server) {
+          watched_driver.device_.Bind(std::move(server));
+        },
+    });
+    ASSERT_TRUE(
+        outgoing->AddService<fuchsia_hardware_adb::Service>(std::move(handler), instance).is_ok());
+  };
+
+  auto [root_client, root_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  run_on_svc([&] {
+    outgoing.emplace(svc_loop.dispatcher());
+    publish_instance("000");
+    ASSERT_TRUE(outgoing->Serve(std::move(root_server)).is_ok());
+  });
+
+  zx::result svc_dir = component::OpenDirectoryAt(root_client, "svc");
+  ASSERT_TRUE(svc_dir.is_ok()) << svc_dir.status_string();
+
+  watched_driver.ExpectStart();
+  auto watched_adb = std::make_unique<FakeAdb>(fidl_loop_.dispatcher());
+  ASSERT_EQ(InitWatcher(watched_adb.get(), std::move(svc_dir.value())), ZX_OK);
+  watched_driver.WaitForExpectations();
+  watched_driver.impl_.receive_armed_.Wait();
+  SendConnect(&watched_driver);
+
+  // Simulate peripheral driver unbind: remove the old service instance before closing Device and
+  // UsbAdbImpl so the watcher fallback cannot re-open "000", then publish a new instance "001".
+  run_on_svc(
+      [&] { ASSERT_TRUE(outgoing->RemoveService<fuchsia_hardware_adb::Service>("000").is_ok()); });
+
+  watched_driver.device_.Close();
+  watched_driver.impl_.Close();
+  watched_driver.ExpectStart();
+
+  run_on_svc([&] { publish_instance("001"); });
+
+  watched_driver.WaitForExpectations();
+  watched_driver.impl_.receive_armed_.Wait();
+  SendConnect(&watched_driver);
+
+  watched_adb.reset();
+  watched_driver.TearDown();
 }
 
 TEST(StateControllerTest, SetSystemTypeHandlesResetError) {
@@ -821,15 +998,14 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
 
   // Send A_OPEN
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
@@ -838,15 +1014,14 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
 
   // Expect A_CLSE
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_CLSE,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_CLSE ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   service_provider_ptr_->socket().reset();
@@ -874,30 +1049,28 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
 
   // Open service
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
 
   // Test sending data to the service.
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendWrite(std::vector<uint8_t>(helloworld, helloworld + sizeof(helloworld)));
@@ -921,15 +1094,14 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
 
   // Test service sending data to the client.
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_WRTE,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = sizeof(helloworld),
-                                            .data_check = 0,
-                                            .magic = A_WRTE ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_WRTE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = sizeof(helloworld),
+                                        .data_check = 0,
+                                        .magic = A_WRTE ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   // Payload is sent in the next packet.
@@ -944,15 +1116,14 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
 
   // Expect A_CLSE
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_CLSE,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_CLSE ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   service_provider_ptr_->socket().reset();
@@ -974,30 +1145,28 @@ TEST_F(AdbRealmTest, ServiceRemoteCloseTest) {
   dev_ptr_->SetServiceSocket(std::move(client));
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
   fake_driver_.WaitForExpectations();
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_CLSE,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_CLSE ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendClose();
@@ -1037,15 +1206,14 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
   dev_ptr_->SetServiceSocket(std::move(client));
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'});
@@ -1065,15 +1233,14 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
   // Write "pong" before draining any input, proving local_socket_enqueue() returned without
   // blocking |dispatcher_| or emitting an early A_OKAY.
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_WRTE,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = static_cast<uint32_t>(reply_data.size()),
-                                            .data_check = 0,
-                                            .magic = A_WRTE ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_WRTE,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = static_cast<uint32_t>(reply_data.size()),
+                                        .data_check = 0,
+                                        .magic = A_WRTE ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.ExpectQueueTx(0, reply_data);
@@ -1087,15 +1254,14 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
   // Drain the full socket buffer so the async wait handler flushes the remaining 12 bytes and
   // emits the single A_OKAY for the completed A_WRTE.
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   std::vector<uint8_t> received(prefill.size() + write_data.size());
@@ -1113,15 +1279,14 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
   EXPECT_TRUE(std::equal(write_data.begin(), write_data.end(), received.begin() + prefill.size()));
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_CLSE,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_CLSE ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   service_provider_ptr_->socket().reset();
@@ -1154,15 +1319,14 @@ TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
   dev_ptr_->SetServiceSocket(std::move(client));
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = A_OKAY ^ 0xffffffff,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
@@ -1252,15 +1416,14 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   fake_driver_.WaitForExpectations();
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_CLSE,
-                                            .arg0 = 1,
-                                            .arg1 = 1,
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
-                                        },
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendClose();
@@ -1324,40 +1487,37 @@ TEST_F(AdbRealmTest, ServiceOutputBeforeCloseTest) {
   service_provider_ptr_->socket().reset();
 
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_OKAY,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
-                                        },
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_WRTE,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = sizeof(output),
-                                            .data_check = 0,
-                                            .magic = static_cast<uint32_t>(A_WRTE) ^ 0xffffffffu,
-                                        },
+                                    .msg = {
+                                        .command = A_WRTE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = sizeof(output),
+                                        .data_check = 0,
+                                        .magic = static_cast<uint32_t>(A_WRTE) ^ 0xffffffffu,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.ExpectQueueTx(0, std::vector<uint8_t>(output, output + sizeof(output)));
   fake_driver_.ExpectQueueTx(0, {
-                                    .msg =
-                                        {
-                                            .command = A_CLSE,
-                                            .arg0 = 1,  // local-id
-                                            .arg1 = 1,  // remote-id
-                                            .data_length = 0,
-                                            .data_check = 0,
-                                            .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
-                                        },
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
+                                    },
                                     .payload = {},
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});

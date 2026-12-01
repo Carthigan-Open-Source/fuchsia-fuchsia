@@ -299,7 +299,26 @@ impl UsbVirtualBus {
         }
 
         info!("Connecting usb-virtual-bus");
+        self.connect().await
+    }
+
+    /// Connects the virtual USB bus to trigger enumeration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if connecting the bus fails.
+    pub async fn connect(&self) -> anyhow::Result<()> {
         zx::Status::ok(self.bus.connect().await?)?;
+        Ok(())
+    }
+
+    /// Disconnects the virtual USB bus without clearing peripheral functions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if disconnecting the bus fails.
+    pub async fn disconnect(&self) -> anyhow::Result<()> {
+        zx::Status::ok(self.bus.disconnect().await?)?;
         Ok(())
     }
 
@@ -310,7 +329,7 @@ impl UsbVirtualBus {
     ///
     /// Returns an error if disconnecting the bus or clearing functions fails.
     pub async fn disconnect_and_clear_functions(&self) -> anyhow::Result<()> {
-        zx::Status::ok(self.bus.disconnect().await?)?;
+        self.disconnect().await?;
         self.peripheral.clear_functions().await?;
         Ok(())
     }
@@ -453,6 +472,20 @@ impl UsbAdbHarness {
         connect_to_protocol_at_dir_root::<fadb_test::ClientMarker>(&exposed_dir)
     }
 
+    async fn setup_and_connect(
+        client: &fadb_test::ClientProxy,
+        context: &str,
+    ) -> anyhow::Result<String> {
+        client
+            .setup()
+            .await?
+            .map_err(|s| anyhow!("ADB setup {context} failed: {}", zx::Status::err_from_raw(s)))?;
+        client
+            .connect()
+            .await?
+            .map_err(|s| anyhow!("ADB connect {context} failed: {}", zx::Status::err_from_raw(s)))
+    }
+
     /// Launches a fresh `adb_client` and runs `Setup()` followed by the `Connect()` ADB handshake,
     /// returning the connected client and the device's connection banner.
     ///
@@ -462,14 +495,7 @@ impl UsbAdbHarness {
     /// handshake fails.
     pub async fn try_connect(&self) -> anyhow::Result<(fadb_test::ClientProxy, String)> {
         let client = self.restart_adb_client().await?;
-        client
-            .setup()
-            .await?
-            .map_err(|s| anyhow!("Setup failed: {}", zx::Status::err_from_raw(s)))?;
-        let banner = client
-            .connect()
-            .await?
-            .map_err(|s| anyhow!("Connect failed: {}", zx::Status::err_from_raw(s)))?;
+        let banner = Self::setup_and_connect(&client, "during initial connect").await?;
         Ok((client, banner))
     }
 
@@ -493,6 +519,27 @@ impl UsbAdbHarness {
             }
             Timer::new(CONNECT_RETRY_DELAY).await;
         }
+    }
+
+    /// Simulates a passive USB cable unplug and replug without clearing peripheral functions,
+    /// keeping `usb-adb-function` bound across the bus disconnect and reconnecting a fresh
+    /// `adb_client`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if disconnecting or reconnecting the bus or reconnecting `adb_client`
+    /// fails.
+    pub async fn cycle_cable(&self) -> anyhow::Result<(fadb_test::ClientProxy, String)> {
+        info!("Disconnecting virtual bus without clearing peripheral functions");
+        self.bus.disconnect().await?;
+        UsbVirtualBus::wait_for_usb_device_unbound(&self.realm).await?;
+
+        let client = self.restart_adb_client().await?;
+        self.bus.connect().await?;
+
+        info!("Running ADB host Setup and Connect after cable cycle");
+        let banner = Self::setup_and_connect(&client, "after cable cycle").await?;
+        Ok((client, banner))
     }
 
     /// Simulates a USB cable unplug and replug by disconnecting the virtual bus, clearing
@@ -520,12 +567,7 @@ impl UsbAdbHarness {
         self.bus.setup_adb_peripheral().await?;
 
         info!("Running ADB host Setup and Connect after peripheral cycle");
-        client.setup().await?.map_err(|s| {
-            anyhow!("ADB setup after peripheral cycle failed: {}", zx::Status::err_from_raw(s))
-        })?;
-        let banner = client.connect().await?.map_err(|s| {
-            anyhow!("ADB connect after peripheral cycle failed: {}", zx::Status::err_from_raw(s))
-        })?;
+        let banner = Self::setup_and_connect(&client, "after peripheral cycle").await?;
         Ok((client, banner))
     }
 }

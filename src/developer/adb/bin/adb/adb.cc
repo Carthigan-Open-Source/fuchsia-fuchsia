@@ -19,28 +19,29 @@
 namespace adb {
 
 void Adb::ReceiveCallback(
+    uint64_t generation,
     fidl::WireUnownedResult<fuchsia_hardware_adb::UsbAdbImpl::Receive>& result) {
+  if (generation != impl_generation_) {
+    return;
+  }
+  receive_pending_ = false;
   if (!result.ok()) {
-    // TODO(https://fxbug.dev/42073024): improve the graceful shutdown story in tests and remove
-    // this.
+    // Peer-close and transport errors are handled by OnImplError().
     if (result.is_peer_closed() || result.is_canceled()) {
-      FX_PLOGS(WARNING, result.status()) << "Connection to underlying UsbAdbImpl failed. Quitting.";
+      FX_PLOGS(INFO, result.status()) << "Connection to underlying UsbAdbImpl closed.";
       return;
     }
-    FX_PLOGS(ERROR, result.status()) << "Connection to underlying UsbAdbImpl failed. Quitting.";
+    FX_PLOGS(ERROR, result.status()) << "Connection to underlying UsbAdbImpl failed.";
     return;
   }
   fit::result response = result.value();
   if (response.is_error() && response.error_value() == ZX_ERR_BAD_STATE) {
-    FX_PLOGS(INFO, response.error_value()) << "Connection to underlying UsbAdbImpl closed";
+    FX_PLOGS(INFO, response.error_value()) << "USB ADB interface offline; waiting for online event";
+    ResetTransportOnDispatcher();
     return;
   }
 
-  auto impl = GetImpl();
-  if (!impl.is_valid()) {
-    return;
-  }
-  impl->Receive().Then(fit::bind_member<&Adb::ReceiveCallback>(this));
+  QueueReceive();
   if (response.is_error()) {
     FX_PLOGS(ERROR, response.error_value()) << "Failed result";
     return;
@@ -119,6 +120,12 @@ void Adb::ReceiveCallback(
                      << copy_len << " write len " << write_len << " complete " << complete;
     }
     if (complete) {
+      if (packet->msg.command == A_CNXN) {
+        if (auto connection = transport_.connection()) {
+          connection->ClearWriteQueue();
+        }
+        AdvanceTxEpochOnline();
+      }
       transport_.HandleRead(std::move(packet));
       write_len = 0;
     } else {
@@ -136,11 +143,26 @@ void Adb::ReceiveCallback(
                  << copy_len << " write len " << write_len << " complete " << complete;
 }
 
+void Adb::AdvanceTxEpochOnline() {
+  uint64_t cur = tx_state_.load(std::memory_order_relaxed);
+  uint64_t next;
+  do {
+    next = (cur & ~kTxOfflineBit) + kTxEpochStep;
+  } while (!tx_state_.compare_exchange_weak(cur, next, std::memory_order_release,
+                                            std::memory_order_relaxed));
+}
+
 bool Adb::SendUsbPacket(uint8_t* buf, size_t len) {
   static std::atomic<uint32_t> payload_cnt = 0;
   static std::atomic<size_t> total_sent = 0;
 
   uint32_t count = payload_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+
+  const uint64_t tx_state = tx_state_.load(std::memory_order_acquire);
+  if (tx_state & kTxOfflineBit) {
+    FX_LOGS(DEBUG) << "Packet " << count << " dropped, USB ADB offline";
+    return false;
+  }
 
   auto impl = GetImpl();
   if (!impl.is_valid()) {
@@ -152,8 +174,13 @@ bool Adb::SendUsbPacket(uint8_t* buf, size_t len) {
   // TODO(https://fxbug.dev/584844411): Pipeline async QueueTx calls for bulk TX throughput.
   auto result = impl.sync()->QueueTx(fidl::VectorView<uint8_t>::FromExternal(buf, len));
   if (!result.ok() || result->is_error()) {
-    FX_LOGS(WARNING) << "Packet " << count << " send failed "
-                     << (result.ok() ? result->error_value() : result.status());
+    zx_status_t status = result.ok() ? result->error_value() : result.status();
+    if (!result.ok() || status == ZX_ERR_BAD_STATE || status == ZX_ERR_CANCELED) {
+      uint64_t expected = tx_state;
+      tx_state_.compare_exchange_strong(expected, tx_state | kTxOfflineBit,
+                                        std::memory_order_release, std::memory_order_relaxed);
+    }
+    FX_PLOGS(WARNING, status) << "Packet " << count << " send failed";
   } else {
     size_t sent = total_sent.fetch_add(len, std::memory_order_relaxed) + len;
     FX_LOGS(DEBUG) << "sent packet " << count << " of len " << len << " total " << sent;
@@ -187,30 +214,96 @@ zx::result<zx::socket> Adb::GetServiceSocket(std::string_view service_name, std:
   return zx::ok(std::move(client));
 }
 
-zx_status_t Adb::Init(DeviceConnector* connector) {
-  FX_LOGS(DEBUG) << "Only supports 1 adb device. Waiting for device to show up at /svc/"
-                 << fuchsia_hardware_adb::Service::Name;
-  auto dev = connector->ConnectToFirstDevice();
-  if (dev.is_error() || !dev->is_valid()) {
-    FX_LOGS(ERROR) << "Could not connect to device at /svc/" << fuchsia_hardware_adb::Service::Name
-                   << ": " << dev.error_value();
-    return dev.is_error() ? dev.error_value() : ZX_ERR_NOT_CONNECTED;
+bool Adb::RunOnDispatcherSync(fit::closure task) {
+  libsync::Completion done;
+  bool ran = false;
+  if (async::PostTask(dispatcher_, [task = std::move(task), &ran,
+                                    signal_done = fit::defer([&] { done.Signal(); })]() mutable {
+        task();
+        ran = true;
+      }) != ZX_OK) {
+    return false;
   }
-  device_client_ = std::move(dev.value());
+  done.Wait();
+  return ran;
+}
 
-  auto status = StartUsbAdbImpl();
+zx_status_t Adb::Init(fidl::ClientEnd<fuchsia_hardware_adb::Device> device) {
+  std::lock_guard reset_guard(reset_lock_);
+
+  if (!device.is_valid()) {
+    FX_PLOGS(ERROR, ZX_ERR_NOT_CONNECTED) << "Invalid adb device channel";
+    return ZX_ERR_NOT_CONNECTED;
+  }
+
+  zx_status_t status = service_manager_.Init();
   if (status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Could not initialize service manager";
     return status;
   }
 
-  status = service_manager_.Init();
-  if (status != ZX_OK) {
-    FX_LOGS(ERROR) << "Could not initialize service manager " << status;
-    return status;
+  zx_status_t start_status = ZX_ERR_BAD_STATE;
+  RunOnDispatcherSync([this, dev = std::move(device), &start_status]() mutable {
+    device_client_ = std::move(dev);
+    start_status = StartUsbAdbImplOnDispatcher();
+    if (start_status != ZX_OK) {
+      device_client_.reset();
+    }
+  });
+  if (start_status != ZX_OK) {
+    FX_PLOGS(ERROR, start_status) << "Could not start UsbAdbImpl";
+    return start_status;
   }
 
   FX_LOGS(DEBUG) << "Adb successfully created";
   return ZX_OK;
+}
+
+zx_status_t Adb::InitWatcher(fidl::ClientEnd<fuchsia_io::Directory> svc_dir) {
+  std::lock_guard reset_guard(reset_lock_);
+
+  zx_status_t status = service_manager_.Init();
+  if (status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Could not initialize service manager";
+    return status;
+  }
+
+  zx_status_t watch_status = ZX_ERR_BAD_STATE;
+  RunOnDispatcherSync([this, svc_dir = std::move(svc_dir), &watch_status]() mutable {
+    svc_dir_ = std::move(svc_dir);
+    watch_status = StartServiceWatcherOnDispatcher();
+    if (watch_status != ZX_OK) {
+      svc_dir_.reset();
+    }
+  });
+  return watch_status;
+}
+
+zx_status_t Adb::StartServiceWatcherOnDispatcher() {
+  service_watcher_.reset();
+  service_watcher_.emplace(svc_dir_.borrow());
+  zx::result result = service_watcher_->Begin(
+      dispatcher_, [this](fidl::ClientEnd<fuchsia_hardware_adb::Device> client) {
+        OnDeviceFound(std::move(client));
+      });
+  if (result.is_error()) {
+    service_watcher_.reset();
+    return result.error_value();
+  }
+  FX_LOGS(INFO) << "Watching " << fuchsia_hardware_adb::Service::Name << " for USB ADB device";
+  return ZX_OK;
+}
+
+void Adb::OnDeviceFound(fidl::ClientEnd<fuchsia_hardware_adb::Device> client) {
+  if (device_client_.is_valid() || !client.is_valid()) {
+    return;
+  }
+  device_client_ = std::move(client);
+  if (StartUsbAdbImplOnDispatcher() == ZX_OK) {
+    service_watcher_.reset();
+    return;
+  }
+  device_client_.reset();
 }
 
 fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> Adb::GetImpl() {
@@ -221,45 +314,136 @@ fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> Adb::GetImpl() {
   return impl_.Clone();
 }
 
-zx_status_t Adb::StartUsbAdbImpl() {
+void Adb::QueueReceive() {
+  if (receive_pending_) {
+    return;
+  }
+  auto impl = GetImpl();
+  if (!impl.is_valid()) {
+    return;
+  }
+  receive_pending_ = true;
+  const uint64_t generation = impl_generation_;
+  impl->Receive().Then(
+      [this,
+       generation](fidl::WireUnownedResult<fuchsia_hardware_adb::UsbAdbImpl::Receive>& result) {
+        ReceiveCallback(generation, result);
+      });
+}
+
+void Adb::ResetTransportOnDispatcher() {
+  tx_state_.fetch_or(kTxOfflineBit, std::memory_order_release);
+  pending_packet_.reset();
+  copied_len_ = 0;
+  handle_offline(&transport_);
+  close_all_sockets(&transport_);
+  if (auto connection = transport_.connection()) {
+    connection->ClearWriteQueue();
+  }
+}
+
+void Adb::OnStatusChanged(uint64_t generation, fuchsia_hardware_adb::wire::StatusFlags status) {
+  if (generation != impl_generation_) {
+    return;
+  }
+  if (status & fuchsia_hardware_adb::wire::StatusFlags::kOnline) {
+    FX_LOGS(INFO) << "USB ADB interface online";
+    QueueReceive();
+  } else {
+    FX_LOGS(INFO) << "USB ADB interface offline";
+    ResetTransportOnDispatcher();
+  }
+}
+
+void Adb::OnImplError(uint64_t generation, fidl::UnbindInfo info) {
+  if (info.reason() == fidl::Reason::kDispatcherError || generation != impl_generation_) {
+    return;
+  }
+  FX_LOGS(INFO) << "UsbAdbImpl disconnected (" << info.FormatDescription()
+                << "); waiting for reconnect";
+
+  ++impl_generation_;
+  receive_pending_ = false;
+  {
+    fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> old_impl;
+    {
+      std::lock_guard lock(impl_lock_);
+      old_impl = std::move(impl_);
+      impl_teardown_.reset();
+    }
+    if (old_impl.is_valid()) {
+      old_impl.AsyncTeardown();
+    }
+  }
+  (void)ReconnectOrWatchOnDispatcher();
+}
+
+zx_status_t Adb::ReconnectOrWatchOnDispatcher() {
+  ResetTransportOnDispatcher();
+  if (auto connection = transport_.connection()) {
+    connection->Stop();
+    transport_.SetConnection(nullptr);
+  }
+
+  // If the same Device instance is still alive (for example during Reset() or when
+  // usb-adb-function bounces USB mid-session), re-bind UsbAdbImpl on it directly; otherwise watch
+  // for a new service instance.
+  zx_status_t status = StartUsbAdbImplOnDispatcher();
+  if (status != ZX_OK) {
+    device_client_.reset();
+    if (svc_dir_.is_valid()) {
+      if (zx_status_t watch_status = StartServiceWatcherOnDispatcher(); watch_status != ZX_OK) {
+        FX_PLOGS(ERROR, watch_status) << "Failed to watch " << fuchsia_hardware_adb::Service::Name;
+      }
+    }
+  }
+  return status;
+}
+
+zx_status_t Adb::StartUsbAdbImplOnDispatcher() {
+  if (!device_client_.is_valid()) {
+    return ZX_ERR_NOT_CONNECTED;
+  }
   auto ends = fidl::CreateEndpoints<fuchsia_hardware_adb::UsbAdbImpl>();
   if (!ends.is_ok()) {
     return ends.status_value();
   }
 
+  auto result = fidl::WireCall(device_client_)->StartAdb(std::move(ends->server));
+  if (!result.ok() || result->is_error()) {
+    zx_status_t status = result.ok() ? result->error_value() : result.status();
+    // Log at INFO because OnImplError() and OnDeviceFound() probe instances that may be
+    // unbinding or stale; Init() and Reset() log at higher severity on failure.
+    FX_PLOGS(INFO, status) << "Could not call start for UsbAdbImpl";
+    return status;
+  }
+
+  AdvanceTxEpochOnline();
   pending_packet_.reset();
   copied_len_ = 0;
+  receive_pending_ = false;
 
   auto fd_connection =
       std::make_unique<BlockingConnectionAdapter>(std::make_unique<FdConnection>(this));
   transport_.SetConnection(std::move(fd_connection));
   transport_.connection()->Start();
 
+  const uint64_t generation = ++impl_generation_;
   auto teardown = std::make_shared<libsync::Completion>();
   fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> impl(
       std::move(ends->client), dispatcher_,
-      fidl::ObserveTeardown([teardown] { teardown->Signal(); }));
+      std::make_unique<ImplEventHandler>(this, generation, teardown));
   {
     std::lock_guard lock(impl_lock_);
-    impl_ = impl.Clone();
+    impl_ = std::move(impl);
     impl_teardown_ = std::move(teardown);
   }
-  impl->Receive().Then(fit::bind_member<&Adb::ReceiveCallback>(this));
-  impl = {};
-
-  auto result = fidl::WireCall(device_client_)->StartAdb(std::move(ends->server));
-  if (!result.ok() || result->is_error()) {
-    zx_status_t status = result.ok() ? result->error_value() : result.status();
-    // Callers report the failure: Init() fails adb startup and Reset() returns the error to
-    // StateController.SetSystemType().
-    FX_PLOGS(WARNING, status) << "Could not call start for UsbAdbImpl";
-    StopUsbAdbImpl();
-    return status;
-  }
+  FX_LOGS(INFO) << "Bound UsbAdbImpl (generation=" << generation << ")";
+  QueueReceive();
   return ZX_OK;
 }
 
-void Adb::StopUsbAdbImpl() {
+void Adb::TeardownImplClient() {
   std::shared_ptr<libsync::Completion> teardown;
   {
     fidl::WireSharedClient<fuchsia_hardware_adb::UsbAdbImpl> old_impl;
@@ -272,30 +456,10 @@ void Adb::StopUsbAdbImpl() {
       old_impl.AsyncTeardown();
     }
   }
+  tx_state_.fetch_or(kTxOfflineBit, std::memory_order_release);
   transport_.online = false;
   if (teardown) {
     teardown->Wait();
-  }
-  // Close transport sockets on |dispatcher_| because their async::WaitMethod objects and the
-  // socket lists are single-threaded on |dispatcher_|, falling back to the caller thread only if
-  // |dispatcher_| has already shut down.
-  libsync::Completion task_done;
-  bool closed_on_dispatcher = false;
-  if (async::PostTask(dispatcher_, [this, &closed_on_dispatcher,
-                                    signal_done = fit::defer([&] { task_done.Signal(); })] {
-        handle_offline(&transport_);
-        close_all_sockets(&transport_);
-        closed_on_dispatcher = true;
-      }) == ZX_OK) {
-    task_done.Wait();
-  }
-  if (!closed_on_dispatcher) {
-    handle_offline(&transport_);
-    close_all_sockets(&transport_);
-  }
-  if (auto connection = transport_.connection()) {
-    connection->Stop();
-    transport_.SetConnection(nullptr);
   }
 }
 
@@ -305,39 +469,77 @@ zx::result<std::unique_ptr<Adb>> Adb::Create(async_dispatcher_t* dispatcher) {
     return zx::error(ZX_ERR_NO_RESOURCES);
   }
 
-  // The default device connector that tries to connect to fuchsia_hardware_adb::Device
-  // implementations by looking for the first device that appears in
-  // /svc/fuchsia.hardware.adb.Service
-  class DefaultConnector : public DeviceConnector {
-   public:
-    explicit DefaultConnector() = default;
+  zx::result svc_dir = component::OpenServiceRoot();
+  if (svc_dir.is_error()) {
+    FX_PLOGS(ERROR, svc_dir.error_value()) << "Could not open /svc";
+    return svc_dir.take_error();
+  }
 
-    zx::result<fidl::ClientEnd<fuchsia_hardware_adb::Device>> ConnectToFirstDevice() override {
-      return component::SyncServiceMemberWatcher<fuchsia_hardware_adb::Service::Adb>()
-          .GetNextInstance(false);
-    }
-  } default_connector;
-
-  auto status = adb->Init(&default_connector);
-  if (status != ZX_OK) {
-    FX_LOGS(ERROR) << "Could not start adb " << status;
+  if (zx_status_t status = adb->InitWatcher(std::move(svc_dir.value())); status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Could not start adb";
     return zx::error(status);
   }
 
   return zx::ok(std::move(adb));
 }
 
-Adb::~Adb() { StopUsbAdbImpl(); }
+Adb::~Adb() {
+  bool dispatcher_running = RunOnDispatcherSync([this] {
+    service_watcher_.reset();
+    svc_dir_.reset();
+    ++impl_generation_;
+    receive_pending_ = false;
+    device_client_.reset();
+  });
+
+  TeardownImplClient();
+
+  // Close transport sockets on |dispatcher_| because their async::WaitMethod objects and the
+  // socket lists are single-threaded on |dispatcher_|, falling back to the caller thread only if
+  // |dispatcher_| has already shut down.
+  if (!dispatcher_running || !RunOnDispatcherSync([this] { ResetTransportOnDispatcher(); })) {
+    service_watcher_.reset();
+    svc_dir_.reset();
+    device_client_.reset();
+    ResetTransportOnDispatcher();
+  }
+
+  if (auto connection = transport_.connection()) {
+    connection->Stop();
+    transport_.SetConnection(nullptr);
+  }
+}
 
 zx_status_t Adb::Reset() {
-  auto result = fidl::WireCall(device_client_)->StopAdb();
+  std::lock_guard reset_guard(reset_lock_);
+
+  fidl::UnownedClientEnd<fuchsia_hardware_adb::Device> device(ZX_HANDLE_INVALID);
+  if (!RunOnDispatcherSync([this, &device] {
+        ++impl_generation_;
+        receive_pending_ = false;
+        device = device_client_.borrow();
+      })) {
+    return ZX_ERR_BAD_STATE;
+  }
+
+  if (!device.is_valid()) {
+    return ZX_OK;
+  }
+
+  auto result = fidl::WireCall(device)->StopAdb();
   if (!result.ok() || result->is_error()) {
     zx_status_t status = result.ok() ? result->error_value() : result.status();
     FX_PLOGS(WARNING, status) << "Failed to stop adb";
   }
 
-  StopUsbAdbImpl();
-  return StartUsbAdbImpl();
+  TeardownImplClient();
+
+  zx_status_t start_status = ZX_ERR_BAD_STATE;
+  RunOnDispatcherSync([this, &start_status] { start_status = ReconnectOrWatchOnDispatcher(); });
+  if (start_status != ZX_OK) {
+    FX_PLOGS(WARNING, start_status) << "Could not restart UsbAdbImpl";
+  }
+  return start_status;
 }
 
 }  // namespace adb

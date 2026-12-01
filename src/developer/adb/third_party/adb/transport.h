@@ -109,6 +109,7 @@ struct Connection {
 
   virtual void Start() = 0;
   virtual void Stop() = 0;
+  virtual void ClearWriteQueue() {}
 
   virtual bool DoTlsHandshake(/*RSA*/ char* key, std::string* auth_key = nullptr) = 0;
 
@@ -170,6 +171,7 @@ struct BlockingConnectionAdapter : public Connection {
 
   virtual void Start() override final;
   virtual void Stop() override final;
+  virtual void ClearWriteQueue() override final;
   virtual bool DoTlsHandshake(/*RSA*/ char* key, std::string* auth_key) override final;
 
   virtual void Reset() override final;
