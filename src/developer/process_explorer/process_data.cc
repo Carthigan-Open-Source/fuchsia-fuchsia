@@ -56,7 +56,7 @@ std::string WriteProcessesDataAsJson(std::vector<Process> processes_data) {
 }
 
 zx_status_t GetHandles(zx::unowned_process process, std::vector<zx_info_handle_extended_t>* out) {
-  size_t avail = 8;
+  size_t avail = 64;
 
   while (true) {
     out->resize(avail);
@@ -64,10 +64,11 @@ zx_status_t GetHandles(zx::unowned_process process, std::vector<zx_info_handle_e
     size_t actual = 0;
     if (auto status = process->get_info(ZX_INFO_HANDLE_TABLE, out->data(), size, &actual, &avail);
         status != ZX_OK) {
+      out->clear();
       return status;
     }
     if (actual < avail) {
-      avail *= 2u;
+      avail += 16u;
       continue;
     }
     out->resize(actual);

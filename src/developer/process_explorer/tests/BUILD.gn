@@ -86,6 +86,7 @@ cc_test_executable("process_explorer_unittest") {
   deps = [
     "//src/developer/process_explorer:lib",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false

@@ -110,6 +110,7 @@ fx_cc_test_binary(
     deps = [
         "//src/developer/process_explorer:lib",
         "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
     ],
 )
 

@@ -2,6 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/zx/event.h>
+#include <lib/zx/process.h>
+
+#include <unordered_set>
+
 #include <gtest/gtest.h>
 
 #include "src/developer/process_explorer/process_data.h"
@@ -120,6 +125,35 @@ TEST(Utils, PeerOwnerKoidFound) {
                 expected_processes_data[p].objects[o].peer_owner_koid);
     }
   }
+}
+
+TEST(Utils, GetHandlesResizesAboveInitialCapacity) {
+  std::vector<zx::event> created_events(80);
+  std::unordered_set<zx_koid_t> expected_koids;
+  for (auto& event : created_events) {
+    ASSERT_EQ(zx::event::create(0, &event), ZX_OK);
+    zx_info_handle_basic_t basic{};
+    ASSERT_EQ(event.get_info(ZX_INFO_HANDLE_BASIC, &basic, sizeof(basic), nullptr, nullptr), ZX_OK);
+    expected_koids.insert(basic.koid);
+  }
+
+  std::vector<zx_info_handle_extended_t> handles;
+  ASSERT_EQ(GetHandles(zx::process::self(), &handles), ZX_OK);
+  EXPECT_GT(handles.size(), 64u);
+
+  std::unordered_set<zx_koid_t> returned_koids;
+  for (const auto& handle : handles) {
+    returned_koids.insert(handle.koid);
+  }
+  for (zx_koid_t koid : expected_koids) {
+    EXPECT_NE(returned_koids.find(koid), returned_koids.end()) << "Missing event koid " << koid;
+  }
+}
+
+TEST(Utils, GetHandlesClearsOutputOnError) {
+  std::vector<zx_info_handle_extended_t> handles(4);
+  EXPECT_EQ(GetHandles(zx::unowned_process(), &handles), ZX_ERR_BAD_HANDLE);
+  EXPECT_TRUE(handles.empty());
 }
 
 }  // namespace
