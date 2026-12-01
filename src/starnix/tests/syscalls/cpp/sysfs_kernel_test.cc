@@ -140,6 +140,60 @@ TEST(SysfsHierarchyTest, DevicetreeNodes) {
     ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/memory@80000000/name",
                                         &memory_name));
     EXPECT_EQ(memory_name, std::string("memory\0", 7));
+
+    // Bootloader-forwarded `/chosen/plat` properties are exposed with `product` left-padded to
+    // 4 bytes, synthesized `name`, accurate `st_size`, and root-only `security-*` permissions;
+    // sibling `/platform@0` is distinct and keeps its raw `product`.
+    struct DevicetreePropCase {
+      const char* path;
+      std::string_view expected;
+    };
+    for (const auto& [path, expected] : {
+             DevicetreePropCase{
+                 .path = "/sys/firmware/devicetree/base/chosen/plat/name",
+                 .expected = std::string_view("plat\0", 5),
+             },
+             DevicetreePropCase{
+                 .path = "/sys/firmware/devicetree/base/chosen/plat/product",
+                 .expected = std::string_view("\x00\x00\x00\x80", 4),
+             },
+             DevicetreePropCase{
+                 .path = "/sys/firmware/devicetree/base/chosen/plat/stage",
+                 .expected = std::string_view("\x00\x00\x00\x07", 4),
+             },
+             DevicetreePropCase{
+                 .path = "/sys/firmware/devicetree/base/platform@0/product",
+                 .expected = std::string_view("\x99", 1),
+             },
+         }) {
+      SCOPED_TRACE(path);
+      struct stat st{};
+      ASSERT_THAT(stat(path, &st), SyscallSucceeds());
+      EXPECT_TRUE(S_ISREG(st.st_mode));
+      EXPECT_EQ(st.st_mode & 0777u, static_cast<mode_t>(0444));
+      EXPECT_EQ(st.st_size, static_cast<off_t>(expected.size()));
+
+      std::string content;
+      ASSERT_TRUE(files::ReadFileToString(path, &content));
+      EXPECT_EQ(content, expected);
+    }
+
+    std::string proc_product;
+    ASSERT_TRUE(files::ReadFileToString("/proc/device-tree/chosen/plat/product", &proc_product));
+    EXPECT_EQ(proc_product, std::string_view("\x00\x00\x00\x80", 4));
+
+    struct stat secret_st{};
+    ASSERT_THAT(stat("/sys/firmware/devicetree/base/chosen/plat/security-secret", &secret_st),
+                SyscallSucceeds());
+    EXPECT_TRUE(S_ISREG(secret_st.st_mode));
+    EXPECT_EQ(secret_st.st_mode & 0777u, static_cast<mode_t>(0400));
+    EXPECT_EQ(secret_st.st_size, 0);
+    if (geteuid() == 0) {
+      std::string secret;
+      ASSERT_TRUE(files::ReadFileToString(
+          "/sys/firmware/devicetree/base/chosen/plat/security-secret", &secret));
+      EXPECT_EQ(secret, "hidden");
+    }
   }
 }
 

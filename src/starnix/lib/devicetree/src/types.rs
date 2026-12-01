@@ -77,25 +77,37 @@ impl Node {
         Node { name, properties: vec![], children: vec![] }
     }
 
-    // Finds the first node with a name matching `prefix`, using a depth first search.
-    pub fn find(&self, prefix: &str) -> Option<&Node> {
-        if self.name.starts_with(prefix) {
-            return Some(self);
-        }
-
-        for child in &self.children {
-            let found_child = child.find(prefix);
-            if found_child.is_some() {
-                return found_child;
-            }
-        }
-
-        return None;
-    }
-
     pub fn get_property(&self, name: &str) -> Option<&Property> {
         self.properties.iter().find(|p| p.name == name)
     }
+
+    /// Returns the direct child whose name is exactly `name`.
+    pub fn child(&self, name: &str) -> Option<&Node> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    /// Returns a mutable reference to the direct child whose name is exactly `name`.
+    pub fn child_mut(&mut self, name: &str) -> Option<&mut Node> {
+        self.children.iter_mut().find(|c| c.name == name)
+    }
+
+    fn child_mut_or_insert(&mut self, name: &str) -> &mut Node {
+        let index = match self.children.iter().position(|c| c.name == name) {
+            Some(index) => index,
+            None => {
+                self.children.push(Node::new(name.to_string()));
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[index]
+    }
+}
+
+/// Splits an absolute devicetree path such as `/chosen/plat` into its node names.
+///
+/// Returns `None` if `path` does not start with `/`.
+fn path_components(path: &str) -> Option<impl Iterator<Item = &str>> {
+    Some(path.strip_prefix('/')?.split('/').filter(|c| !c.is_empty()))
 }
 
 #[derive(Debug, Default)]
@@ -105,43 +117,164 @@ pub struct Devicetree {
     pub root_node: Node,
 }
 
+impl Devicetree {
+    /// Returns the node at the absolute `path` (e.g. `/chosen/plat`), matching every path
+    /// component exactly. `/` is the root node.
+    pub fn find_path(&self, path: &str) -> Option<&Node> {
+        path_components(path)?.try_fold(&self.root_node, |node, name| node.child(name))
+    }
+
+    /// Returns a mutable reference to the node at the absolute `path` (e.g. `/chosen/plat`),
+    /// matching every path component exactly. `/` is the root node.
+    pub fn find_path_mut(&mut self, path: &str) -> Option<&mut Node> {
+        path_components(path)?.try_fold(&mut self.root_node, |node, name| node.child_mut(name))
+    }
+
+    /// Adds `node` as a child of the node at the absolute `parent_path`, creating any missing
+    /// ancestors.
+    ///
+    /// Existing nodes are never replaced: if `parent_path` is not absolute, `node.name` is empty
+    /// or contains `/`, or the parent already has a child named `node.name`, the tree is left
+    /// unchanged and `node` is returned as the error.
+    pub fn insert_node(&mut self, parent_path: &str, node: Node) -> Result<(), Node> {
+        if node.name.is_empty() || node.name.contains('/') {
+            return Err(node);
+        }
+        let Some(components) = path_components(parent_path) else {
+            return Err(node);
+        };
+        let parent =
+            components.fold(&mut self.root_node, |parent, name| parent.child_mut_or_insert(name));
+        if parent.child(&node.name).is_some() {
+            return Err(node);
+        }
+        parent.children.push(node);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
 
-    #[test]
-    fn test_node_find() {
-        let child1 = Node { name: "child1".to_string(), properties: vec![], children: vec![] };
-        let child2 = Node { name: "child2".to_string(), properties: vec![], children: vec![] };
-        let root = Node { name: "root".to_string(), properties: vec![], children: vec![child1, child2] };
-
-        assert_eq!(root.find("root").unwrap().name, "root");
-        assert_eq!(root.find("child1").unwrap().name, "child1");
-        assert_eq!(root.find("child2").unwrap().name, "child2");
-        assert!(root.find("nonexistent").is_none());
+    fn node(name: &str, children: Vec<Node>) -> Node {
+        Node { name: name.to_string(), properties: vec![], children }
     }
 
     #[test]
-    fn test_node_find_nested() {
-        let grandchild = Node { name: "grandchild".to_string(), properties: vec![], children: vec![] };
-        let child = Node { name: "child".to_string(), properties: vec![], children: vec![grandchild] };
-        let root = Node { name: "root".to_string(), properties: vec![], children: vec![child] };
+    fn test_find_path_matches_exact_names() {
+        let tree = Devicetree {
+            root_node: node(
+                "",
+                vec![
+                    node("platform@0", vec![]),
+                    node("chosen", vec![node("plat", vec![]), node("config", vec![])]),
+                ],
+            ),
+            ..Default::default()
+        };
 
-        assert_eq!(root.find("root").unwrap().name, "root");
-        assert_eq!(root.find("child").unwrap().name, "child");
-        assert_eq!(root.find("grandchild").unwrap().name, "grandchild");
-        assert!(root.find("nonexistent").is_none());
+        assert_eq!(tree.find_path("/").unwrap().name, "");
+        assert_eq!(tree.find_path("/chosen").unwrap().name, "chosen");
+        assert_eq!(tree.find_path("/chosen/plat").unwrap().name, "plat");
+        assert_eq!(tree.find_path("/platform@0").unwrap().name, "platform@0");
+        assert!(tree.find_path("/plat").is_none());
+        assert!(tree.find_path("/chosen/pla").is_none());
+        assert!(tree.find_path("/chosen/plat/product").is_none());
+        assert!(tree.find_path("").is_none());
+        assert!(tree.find_path("chosen").is_none());
+        assert!(tree.find_path("chosen/plat").is_none());
     }
 
     #[test]
-    fn test_node_find_duplicate() {
-        let property_value = vec![];
-        let property = Property { name: "p1".to_string(), value: property_value };
-        let child1 = Node { name: "child".to_string(), properties: vec![property], children: vec![] };
-        let child2 = Node { name: "child".to_string(), properties: vec![], children: vec![] };
-        let root = Node { name: "root".to_string(), properties: vec![], children: vec![child1, child2] };
+    fn test_find_path_mut_updates_matching_node() {
+        let mut tree = Devicetree {
+            root_node: node(
+                "",
+                vec![node(
+                    "chosen",
+                    vec![Node {
+                        name: "plat".to_string(),
+                        properties: vec![Property { name: "product".to_string(), value: vec![1] }],
+                        children: vec![],
+                    }],
+                )],
+            ),
+            ..Default::default()
+        };
 
-        assert_eq!(root.find("child").unwrap().name, "child");
-        assert!(root.find("child").unwrap().get_property("p1").is_some());
+        assert!(tree.find_path_mut("").is_none());
+        assert!(tree.find_path_mut("chosen/plat").is_none());
+        assert!(tree.find_path_mut("/chosen/missing").is_none());
+
+        let plat = tree.find_path_mut("/chosen/plat").unwrap();
+        plat.properties[0].value = vec![0, 0, 0, 1];
+
+        assert_eq!(
+            tree.find_path("/chosen/plat").unwrap().get_property("product").unwrap().value,
+            vec![0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn test_insert_node_creates_ancestors() {
+        let mut tree = Devicetree::default();
+        let plat = Node {
+            name: "plat".to_string(),
+            properties: vec![Property { name: "product".to_string(), value: vec![0, 0, 0, 0x80] }],
+            children: vec![],
+        };
+
+        assert!(tree.insert_node("/chosen", plat).is_ok());
+
+        let plat = tree.find_path("/chosen/plat").unwrap();
+        assert_eq!(plat.get_property("product").unwrap().value, vec![0, 0, 0, 0x80]);
+    }
+
+    #[test]
+    fn test_insert_node_reuses_existing_parent() {
+        let mut tree = Devicetree {
+            root_node: node("", vec![node("chosen", vec![node("config", vec![])])]),
+            ..Default::default()
+        };
+
+        assert!(tree.insert_node("/chosen", node("plat", vec![])).is_ok());
+
+        assert_eq!(tree.root_node.children.len(), 1);
+        let chosen = tree.find_path("/chosen").unwrap();
+        assert_eq!(chosen.children.len(), 2);
+        assert!(chosen.child("config").is_some());
+        assert!(chosen.child("plat").is_some());
+    }
+
+    #[test]
+    fn test_insert_node_keeps_existing_node() {
+        let existing = Node {
+            name: "plat".to_string(),
+            properties: vec![Property { name: "product".to_string(), value: vec![1] }],
+            children: vec![],
+        };
+        let mut tree = Devicetree {
+            root_node: node("", vec![node("chosen", vec![existing])]),
+            ..Default::default()
+        };
+
+        let rejected = tree.insert_node("/chosen", node("plat", vec![])).unwrap_err();
+
+        assert_eq!(rejected.name, "plat");
+        let chosen = tree.find_path("/chosen").unwrap();
+        assert_eq!(chosen.children.len(), 1);
+        assert_eq!(chosen.child("plat").unwrap().get_property("product").unwrap().value, vec![1]);
+    }
+
+    #[test]
+    fn test_insert_node_rejects_invalid_path_and_name() {
+        let mut tree = Devicetree::default();
+
+        assert_eq!(tree.insert_node("", node("plat", vec![])).unwrap_err().name, "plat");
+        assert_eq!(tree.insert_node("chosen", node("plat", vec![])).unwrap_err().name, "plat");
+        assert_eq!(tree.insert_node("/chosen", node("", vec![])).unwrap_err().name, "");
+        assert_eq!(tree.insert_node("/chosen", node("a/b", vec![])).unwrap_err().name, "a/b");
+        assert!(tree.root_node.children.is_empty());
     }
 }

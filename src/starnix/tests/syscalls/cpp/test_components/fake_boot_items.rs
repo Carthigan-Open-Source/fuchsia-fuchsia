@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Fake `fuchsia.boot.Items` provider serving a precompiled devicetree blob for Starnix syscall
-//! tests.
+//! Fake `fuchsia.boot.Items` provider serving a precompiled devicetree blob and bootloader files
+//! for Starnix syscall tests.
 
 use anyhow::Error;
 use fidl_fuchsia_boot as fboot;
@@ -12,10 +12,18 @@ use futures::{StreamExt as _, TryStreamExt as _};
 
 const TEST_DTB_PATH: &str = "/pkg/data/test_devicetree.dtb";
 
-fn create_devicetree_vmo(bytes: &[u8]) -> (zx::Vmo, u32) {
+const BOOTLOADER_FILES: &[(&str, &[u8])] = &[
+    ("devicetree/chosen/plat", b"product\0stage\0security-secret\0"),
+    ("devicetree/chosen/plat/product", &[0x80]),
+    ("devicetree/chosen/plat/stage", &[0, 0, 0, 7]),
+    ("devicetree/chosen/plat/security-secret", b"hidden"),
+];
+
+fn create_vmo(bytes: &[u8]) -> (zx::Vmo, u32) {
     let len = bytes.len() as u32;
-    let vmo = zx::Vmo::create(bytes.len() as u64).expect("failed to create devicetree VMO");
-    vmo.write(bytes, 0).expect("failed to write devicetree VMO");
+    let vmo = zx::Vmo::create(bytes.len() as u64).expect("failed to create VMO");
+    vmo.write(bytes, 0).expect("failed to write VMO");
+    vmo.set_content_size(&(bytes.len() as u64)).expect("failed to set VMO content size");
     (vmo, len)
 }
 
@@ -36,7 +44,7 @@ async fn main() -> Result<(), Error> {
                     match request {
                         fboot::ItemsRequest::Get { type_, extra: _, responder } => {
                             if type_ == devicetree_type {
-                                let (vmo, len) = create_devicetree_vmo(dtb_bytes);
+                                let (vmo, len) = create_vmo(dtb_bytes);
                                 responder.send(Some(vmo), len)?;
                             } else {
                                 responder.send(None, 0)?;
@@ -44,7 +52,7 @@ async fn main() -> Result<(), Error> {
                         }
                         fboot::ItemsRequest::Get2 { type_, extra: _, responder } => {
                             if type_ == devicetree_type {
-                                let (vmo, length) = create_devicetree_vmo(dtb_bytes);
+                                let (vmo, length) = create_vmo(dtb_bytes);
                                 responder.send(Ok(vec![fboot::RetrievedItems {
                                     payload: vmo,
                                     length,
@@ -54,8 +62,12 @@ async fn main() -> Result<(), Error> {
                                 responder.send(Ok(vec![]))?;
                             }
                         }
-                        fboot::ItemsRequest::GetBootloaderFile { responder, .. } => {
-                            responder.send(None)?;
+                        fboot::ItemsRequest::GetBootloaderFile { filename, responder } => {
+                            let vmo = BOOTLOADER_FILES
+                                .iter()
+                                .find(|(name, _)| *name == filename)
+                                .map(|(_, bytes)| create_vmo(bytes).0);
+                            responder.send(vmo)?;
                         }
                     }
                     Ok(())

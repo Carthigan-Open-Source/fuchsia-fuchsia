@@ -11,7 +11,7 @@ use anyhow::{Context, Error, anyhow, bail};
 use bootreason::{get_bootloader_file_bootreason, get_or_init_android_bootreason};
 use bstr::{BString, ByteSlice};
 use devicetree::parser::parse_devicetree;
-use devicetree::types::Devicetree;
+use devicetree::types::{Devicetree, Node, Property};
 use fidl::endpoints::{RequestStream, ServerEnd};
 use fidl_fuchsia_boot as fboot;
 use fidl_fuchsia_component as fcomponent;
@@ -63,6 +63,7 @@ use starnix_uapi::errors::{ENOENT, Errno, SourceContext};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::{errno, tid_t};
+use std::collections::HashSet;
 use std::ffi::CString;
 
 use std::sync::Arc;
@@ -728,8 +729,7 @@ pub async fn create_component_from_stream(
 
 async fn get_bootargs(device_tree: &Devicetree) -> Result<String, Error> {
     device_tree
-        .root_node
-        .find("chosen")
+        .find_path("/chosen")
         .and_then(|n| {
             n.get_property("bootargs").map(|p| {
                 let end =
@@ -746,10 +746,7 @@ async fn get_bootargs(device_tree: &Devicetree) -> Result<String, Error> {
         .context("Couldn't find bootargs")?
 }
 
-async fn get_bootitems() -> Result<std::vec::Vec<u8>, Error> {
-    let items =
-        connect_to_protocol::<fboot::ItemsMarker>().context("Failed to connect to boot items")?;
-
+async fn get_bootitems(items: &fboot::ItemsProxy) -> Result<std::vec::Vec<u8>, Error> {
     let items_response = items
         .get2(zbi::Type::DEVICETREE.into(), None)
         .await
@@ -780,23 +777,132 @@ async fn get_serial_number() -> Result<String, Error> {
 
 const ANDROID_HARDWARE_DDR_BOOTLOADER_FILE: &str = "androidboot.hardware.ddr";
 
-async fn get_bootloader_file_hardware_ddr() -> Result<Option<String>, Error> {
-    let items =
-        connect_to_protocol::<fboot::ItemsMarker>().context("Failed to connect to boot items")?;
+/// Name of the bootloader file listing the bootloader devicetree's `/chosen/plat` properties.
+///
+/// The boot shim forwards that node, which carries the device's CDT identity, because the
+/// bootloader devicetree itself does not reach Fuchsia. The file holds the property names, each
+/// terminated by a NUL byte; the value of property `<name>` is in the bootloader file
+/// `devicetree/chosen/plat/<name>`.
+const CHOSEN_PLAT_BOOTLOADER_FILE: &str = "devicetree/chosen/plat";
 
-    let Some(vmo) = items
-        .get_bootloader_file(ANDROID_HARDWARE_DDR_BOOTLOADER_FILE)
-        .await
-        .context("FIDL: Failed to get bootloader file")?
+async fn read_bootloader_file(
+    items: &fboot::ItemsProxy,
+    name: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(vmo) =
+        items.get_bootloader_file(name).await.context("FIDL: Failed to get bootloader file")?
     else {
         return Ok(None);
     };
 
     // `fuchsia.boot.Items` sets ZX_PROP_VMO_CONTENT_SIZE to the file's content size.
     let size = vmo.get_content_size().context("Failed to get bootloader file content size")?;
-    let bytes = vmo.read_to_vec(0, size).context("Failed to read bootloader file vmo")?;
+    Ok(Some(vmo.read_to_vec(0, size).context("Failed to read bootloader file vmo")?))
+}
+
+async fn get_bootloader_file_hardware_ddr(
+    items: &fboot::ItemsProxy,
+) -> Result<Option<String>, Error> {
+    let Some(bytes) = read_bootloader_file(items, ANDROID_HARDWARE_DDR_BOOTLOADER_FILE).await?
+    else {
+        return Ok(None);
+    };
 
     Ok(Some(String::from_utf8(bytes).context("Bootloader file is not valid UTF-8")?))
+}
+
+/// Returns the bootloader devicetree's `/chosen/plat` node, if the boot shim forwarded it.
+async fn get_bootloader_file_chosen_plat(items: &fboot::ItemsProxy) -> Result<Option<Node>, Error> {
+    let Some(index) = read_bootloader_file(items, CHOSEN_PLAT_BOOTLOADER_FILE).await? else {
+        return Ok(None);
+    };
+
+    let mut seen = HashSet::new();
+    let mut names = vec![];
+    for name in index.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+        let name = std::str::from_utf8(name).context("Property name is not valid UTF-8")?;
+        if name == "." || name == ".." || name.contains('/') {
+            bail!("Invalid /chosen/plat property name {name:?}");
+        }
+        if !seen.insert(name) {
+            bail!("Duplicate /chosen/plat property name {name:?}");
+        }
+        names.push(name);
+    }
+
+    let mut properties = Vec::with_capacity(names.len());
+    for name in names {
+        let value = read_bootloader_file(items, &format!("{CHOSEN_PLAT_BOOTLOADER_FILE}/{name}"))
+            .await?
+            .ok_or_else(|| anyhow!("No bootloader file for /chosen/plat property {name:?}"))?;
+        properties.push(Property { name: name.to_string(), value });
+    }
+
+    Ok(Some(Node { name: "plat".to_string(), properties, children: vec![] }))
+}
+
+/// Attaches the bootloader-forwarded `/chosen/plat` node onto `device_tree`, synthesizing an empty
+/// [`Devicetree`] first on pure-DML boards that do not carry a `ZBI_TYPE_DEVICETREE` item.
+fn insert_chosen_plat(device_tree: &mut Option<Devicetree>, plat: Node) {
+    let dt = device_tree.get_or_insert_with(Devicetree::default);
+    match dt.insert_node("/chosen", plat) {
+        Ok(()) => {
+            if let Some(inserted) = dt.find_path("/chosen/plat") {
+                let property_names: Vec<&str> =
+                    inserted.properties.iter().map(|p| p.name.as_str()).collect();
+                log_info!(
+                    "Added bootloader devicetree node /chosen/plat with properties: {property_names:?}"
+                );
+            }
+        }
+        Err(_) => {
+            log_warn!("Devicetree already has /chosen/plat; ignoring the bootloader's");
+        }
+    }
+}
+
+/// Left-pads a short `/chosen/plat/product` property value with zeros to a full 32-bit cell,
+/// matching the 4-byte format expected by userspace for both ZBI and bootloader-forwarded nodes.
+fn normalize_chosen_plat_product(device_tree: &mut Devicetree) {
+    const CELL_SIZE: usize = 4;
+    let Some(plat) = device_tree.find_path_mut("/chosen/plat") else {
+        return;
+    };
+    for property in &mut plat.properties {
+        if property.name == "product" && property.value.len() < CELL_SIZE {
+            let mut padded = vec![0; CELL_SIZE];
+            padded[CELL_SIZE - property.value.len()..].copy_from_slice(&property.value);
+            property.value = padded;
+        }
+    }
+}
+
+/// Loads the container's devicetree from `fuchsia.boot.Items`, attaching any bootloader-forwarded
+/// `/chosen/plat` node (synthesizing a minimal devicetree when `ZBI_TYPE_DEVICETREE` is absent)
+/// and normalizing `/chosen/plat/product` to a 4-byte cell.
+async fn load_devicetree(items: &fboot::ItemsProxy) -> Option<Devicetree> {
+    let mut device_tree = match get_bootitems(items).await {
+        Ok(dtb_bytes) => match parse_devicetree(&dtb_bytes) {
+            Ok(device_tree) => Some(device_tree),
+            Err(e) => {
+                log_warn!("Failed to parse devicetree: {e:?}");
+                None
+            }
+        },
+        Err(e) => {
+            log_warn!("Failed to get boot items for devicetree: {e:?}");
+            None
+        }
+    };
+    match get_bootloader_file_chosen_plat(items).await {
+        Ok(Some(plat)) => insert_chosen_plat(&mut device_tree, plat),
+        Ok(None) => {}
+        Err(e) => log_warn!("Failed to get bootloader devicetree node /chosen/plat: {e:?}"),
+    }
+    if let Some(device_tree) = &mut device_tree {
+        normalize_chosen_plat_product(device_tree);
+    }
+    device_tree
 }
 
 async fn create_container(
@@ -811,18 +917,16 @@ async fn create_container(
     let pkg_channel = start_info.container_namespace.get_namespace_channel("/pkg").unwrap();
     let pkg_dir_proxy = fio::DirectorySynchronousProxy::new(pkg_channel);
 
-    let device_tree: Option<Devicetree> = match get_bootitems().await {
-        Ok(items) => match parse_devicetree(&items) {
-            Ok(device_tree) => Some(device_tree),
-            Err(e) => {
-                log_warn!("Failed to parse devicetree: {e:?}");
-                None
-            }
-        },
+    let boot_items = match connect_to_protocol::<fboot::ItemsMarker>() {
+        Ok(items) => Some(items),
         Err(e) => {
-            log_warn!("Failed to get boot items for devicetree: {e:?}");
+            log_warn!("Failed to connect to boot items: {e:?}");
             None
         }
+    };
+    let device_tree = match &boot_items {
+        Some(items) => load_devicetree(items).await,
+        None => None,
     };
     let (mut features, modules) = parse_features(&start_info, kernel_extra_features)?;
     features.kernel.oom_watermarks_mb = Some(oom_watermarks_mb);
@@ -892,14 +996,16 @@ async fn create_container(
             kernel_cmdline.extend(b" androidboot.verifiedbootstate=orange");
         }
         if !bootargs_has_hardware_ddr {
-            match get_bootloader_file_hardware_ddr().await {
-                Ok(Some(ddr)) => {
-                    kernel_cmdline.extend(b" androidboot.hardware.ddr=");
-                    kernel_cmdline.extend(ddr.bytes());
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    log_warn!("Could not get androidboot.hardware.ddr boot item: {err:?}");
+            if let Some(items) = &boot_items {
+                match get_bootloader_file_hardware_ddr(items).await {
+                    Ok(Some(ddr)) => {
+                        kernel_cmdline.extend(b" androidboot.hardware.ddr=");
+                        kernel_cmdline.extend(ddr.bytes());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log_warn!("Could not get androidboot.hardware.ddr boot item: {err:?}");
+                    }
                 }
             }
         }
@@ -1381,15 +1487,22 @@ async fn serve_task_provider(mut job_requests: TaskProviderRequestStream) -> Res
 #[cfg(test)]
 mod test {
     use super::{
-        ContainerProgram, TaskSchedulerMapping, UclampRange, init_remote_block_devices,
-        parse_rlimits, wait_for_init_file,
+        CHOSEN_PLAT_BOOTLOADER_FILE, ContainerProgram, TaskSchedulerMapping, UclampRange,
+        get_bootargs, get_bootloader_file_chosen_plat, init_remote_block_devices,
+        insert_chosen_plat, load_devicetree, normalize_chosen_plat_product, parse_rlimits,
+        wait_for_init_file,
     };
-    use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _, ServerEnd};
+    use devicetree::types::{Devicetree, Node, Property};
+    use fidl::endpoints::{
+        DiscoverableProtocolMarker as _, RequestStream as _, ServerEnd, create_proxy_and_stream,
+    };
+    use fidl_fuchsia_boot as fboot;
     use fidl_fuchsia_data::{Dictionary, DictionaryEntry, DictionaryValue};
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_storage_block::{
         BlockInfo, BlockMarker, BlockRequest, BlockRequestStream, DeviceFlag, SessionRequest, VmoId,
     };
+    use fuchsia_async as fasync;
     use futures::channel::oneshot;
     use futures::{SinkExt, StreamExt, TryStreamExt as _};
     use starnix_core::fs::sysfs::BlockDeviceInfo as _;
@@ -1402,6 +1515,7 @@ mod test {
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::vfs::ResolveFlags;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     #[fuchsia::test]
@@ -2069,5 +2183,292 @@ mod test {
             })
             .await;
         }
+    }
+
+    /// Creates a page-sized VMO pre-filled with non-zero sentinel bytes, writes `bytes` at
+    /// offset 0, and sets `ZX_PROP_VMO_CONTENT_SIZE` to `bytes.len()`.
+    fn create_page_sized_vmo(bytes: &[u8]) -> zx::Vmo {
+        let page_size = zx::system_get_page_size() as usize;
+        let alloc_size = bytes.len().max(page_size);
+        let vmo = zx::Vmo::create(alloc_size as u64).expect("create VMO");
+        vmo.write(&vec![0xffu8; alloc_size], 0).expect("poison VMO");
+        if !bytes.is_empty() {
+            vmo.write(bytes, 0).expect("write VMO content");
+        }
+        vmo.set_content_size(&(bytes.len() as u64)).expect("set content size");
+        vmo
+    }
+
+    fn serve_fake_boot_items(
+        files: HashMap<&'static str, Vec<u8>>,
+    ) -> (fboot::ItemsProxy, fasync::Task<Vec<String>>) {
+        let (proxy, mut stream) = create_proxy_and_stream::<fboot::ItemsMarker>();
+        let task = fasync::Task::spawn(async move {
+            let mut queries = Vec::new();
+            while let Some(Ok(request)) = stream.next().await {
+                match request {
+                    fboot::ItemsRequest::GetBootloaderFile { filename, responder } => {
+                        queries.push(filename.clone());
+                        let vmo = files.get(filename.as_str()).map(|b| create_page_sized_vmo(b));
+                        let _ = responder.send(vmo);
+                    }
+                    fboot::ItemsRequest::Get { responder, .. } => {
+                        let _ = responder.send(None, 0);
+                    }
+                    fboot::ItemsRequest::Get2 { responder, .. } => {
+                        let _ = responder.send(Ok(vec![]));
+                    }
+                }
+            }
+            queries
+        });
+        (proxy, task)
+    }
+
+    #[fuchsia::test]
+    async fn get_bootargs_matches_exact_chosen_node() {
+        let tree = Devicetree {
+            root_node: Node {
+                name: String::new(),
+                properties: vec![],
+                children: vec![
+                    Node {
+                        name: "chosen_other".to_string(),
+                        properties: vec![Property {
+                            name: "bootargs".to_string(),
+                            value: b"wrong=1\0".to_vec(),
+                        }],
+                        children: vec![],
+                    },
+                    Node {
+                        name: "chosen".to_string(),
+                        properties: vec![Property {
+                            name: "bootargs".to_string(),
+                            value: b"console=ttyS0\0".to_vec(),
+                        }],
+                        children: vec![],
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(get_bootargs(&tree).await.expect("get_bootargs"), "console=ttyS0");
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_chosen_plat_returns_none_when_index_absent() {
+        let (items, server) = serve_fake_boot_items(HashMap::new());
+
+        let result = get_bootloader_file_chosen_plat(&items).await.expect("absent index is Ok");
+        assert!(result.is_none());
+        drop(items);
+        assert_eq!(server.await, vec![CHOSEN_PLAT_BOOTLOADER_FILE]);
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_chosen_plat_parses_index_and_content_size() {
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            (CHOSEN_PLAT_BOOTLOADER_FILE, b"product\0stage\0variant\0".to_vec()),
+            ("devicetree/chosen/plat/product", vec![0x80]),
+            ("devicetree/chosen/plat/stage", vec![0, 0, 0, 7]),
+            ("devicetree/chosen/plat/variant", vec![]),
+        ]));
+
+        let plat = get_bootloader_file_chosen_plat(&items)
+            .await
+            .expect("read chosen/plat")
+            .expect("node should be present");
+        drop(items);
+        let _ = server.await;
+        assert_eq!(plat.name, "plat");
+        assert!(plat.children.is_empty());
+        assert_eq!(plat.properties.len(), 3);
+        assert_eq!(plat.get_property("product").unwrap().value, vec![0x80]);
+        assert_eq!(plat.get_property("stage").unwrap().value, vec![0, 0, 0, 7]);
+        assert_eq!(plat.get_property("variant").unwrap().value, Vec::<u8>::new());
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_chosen_plat_errors_on_missing_property_file() {
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            (CHOSEN_PLAT_BOOTLOADER_FILE, b"product\0stage\0".to_vec()),
+            ("devicetree/chosen/plat/product", vec![0x80]),
+        ]));
+
+        let err = get_bootloader_file_chosen_plat(&items)
+            .await
+            .expect_err("missing property file must fail");
+        drop(items);
+        let _ = server.await;
+        assert!(format!("{err:#}").contains("stage"), "{err:#}");
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_chosen_plat_rejects_invalid_utf8_name() {
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            (CHOSEN_PLAT_BOOTLOADER_FILE, b"product\0\xff\0".to_vec()),
+            ("devicetree/chosen/plat/product", vec![0x80]),
+        ]));
+
+        assert!(get_bootloader_file_chosen_plat(&items).await.is_err());
+        drop(items);
+        assert_eq!(server.await, vec![CHOSEN_PLAT_BOOTLOADER_FILE]);
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_chosen_plat_rejects_invalid_and_duplicate_names() {
+        for bad_index in [
+            b".\0".as_slice(),
+            b"..\0".as_slice(),
+            b"sub/prop\0".as_slice(),
+            b"product\0product\0".as_slice(),
+        ] {
+            let (items, server) = serve_fake_boot_items(HashMap::from([
+                (CHOSEN_PLAT_BOOTLOADER_FILE, bad_index.to_vec()),
+                ("devicetree/chosen/plat/product", vec![0x80]),
+            ]));
+
+            assert!(
+                get_bootloader_file_chosen_plat(&items).await.is_err(),
+                "index {bad_index:?} should be rejected"
+            );
+            drop(items);
+            assert_eq!(
+                server.await,
+                vec![CHOSEN_PLAT_BOOTLOADER_FILE],
+                "index {bad_index:?} should not query per-property files"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn insert_chosen_plat_creates_devicetree_when_absent() {
+        let mut device_tree: Option<Devicetree> = None;
+        let plat = Node {
+            name: "plat".to_string(),
+            properties: vec![Property { name: "product".to_string(), value: vec![5] }],
+            children: vec![],
+        };
+
+        insert_chosen_plat(&mut device_tree, plat);
+
+        let dt = device_tree.expect("synthetic devicetree should be created");
+        let found = dt.find_path("/chosen/plat").expect("/chosen/plat should exist");
+        assert_eq!(found.get_property("product").unwrap().value, vec![5]);
+    }
+
+    #[fuchsia::test]
+    fn insert_chosen_plat_preserves_existing_chosen_plat() {
+        let mut dt = Devicetree::default();
+        dt.insert_node(
+            "/chosen",
+            Node {
+                name: "plat".to_string(),
+                properties: vec![Property { name: "product".to_string(), value: vec![1] }],
+                children: vec![],
+            },
+        )
+        .expect("initial insert");
+        let mut device_tree = Some(dt);
+
+        insert_chosen_plat(
+            &mut device_tree,
+            Node {
+                name: "plat".to_string(),
+                properties: vec![Property { name: "product".to_string(), value: vec![5] }],
+                children: vec![],
+            },
+        );
+
+        let found =
+            device_tree.as_ref().unwrap().find_path("/chosen/plat").expect("/chosen/plat exists");
+        assert_eq!(found.get_property("product").unwrap().value, vec![1]);
+    }
+
+    #[fuchsia::test]
+    fn normalize_chosen_plat_product_pads_short_values_only() {
+        let make_dt = |plat_props: Vec<Property>| Devicetree {
+            root_node: Node {
+                name: String::new(),
+                properties: vec![],
+                children: vec![
+                    Node {
+                        name: "platform@0".to_string(),
+                        properties: vec![Property {
+                            name: "product".to_string(),
+                            value: vec![0x99],
+                        }],
+                        children: vec![],
+                    },
+                    Node {
+                        name: "chosen".to_string(),
+                        properties: vec![],
+                        children: vec![Node {
+                            name: "plat".to_string(),
+                            properties: plat_props,
+                            children: vec![],
+                        }],
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+
+        for (raw, expected) in [
+            (vec![0x80], vec![0, 0, 0, 0x80]),
+            (vec![], vec![0, 0, 0, 0]),
+            (vec![0, 0, 0, 0x80], vec![0, 0, 0, 0x80]),
+            (vec![1, 2, 3, 4, 5], vec![1, 2, 3, 4, 5]),
+        ] {
+            let mut dt = make_dt(vec![
+                Property { name: "product".to_string(), value: raw },
+                Property { name: "stage".to_string(), value: vec![0, 0, 0, 7] },
+                Property { name: "variant".to_string(), value: vec![1] },
+                Property { name: "major".to_string(), value: vec![] },
+            ]);
+            normalize_chosen_plat_product(&mut dt);
+
+            let plat = dt.find_path("/chosen/plat").unwrap();
+            assert_eq!(plat.get_property("product").unwrap().value, expected);
+            assert_eq!(plat.get_property("stage").unwrap().value, vec![0, 0, 0, 7]);
+            assert_eq!(plat.get_property("variant").unwrap().value, vec![1]);
+            assert_eq!(plat.get_property("major").unwrap().value, Vec::<u8>::new());
+            assert_eq!(
+                dt.find_path("/platform@0").unwrap().get_property("product").unwrap().value,
+                vec![0x99]
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn load_devicetree_synthesizes_pure_dml_tree_with_padded_product() {
+        let (items, server) = serve_fake_boot_items(HashMap::from([
+            (CHOSEN_PLAT_BOOTLOADER_FILE, b"product\0stage\0security-secret\0".to_vec()),
+            ("devicetree/chosen/plat/product", vec![0x80]),
+            ("devicetree/chosen/plat/stage", vec![0, 0, 0, 7]),
+            ("devicetree/chosen/plat/security-secret", b"hidden".to_vec()),
+        ]));
+
+        let dt = load_devicetree(&items)
+            .await
+            .expect("synthesized devicetree should be returned when /chosen/plat is forwarded");
+        drop(items);
+        let _ = server.await;
+
+        let plat = dt.find_path("/chosen/plat").expect("/chosen/plat should exist");
+        assert_eq!(plat.get_property("product").unwrap().value, vec![0, 0, 0, 0x80]);
+        assert_eq!(plat.get_property("stage").unwrap().value, vec![0, 0, 0, 7]);
+        assert_eq!(plat.get_property("security-secret").unwrap().value, b"hidden");
+        assert!(get_bootargs(&dt).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn load_devicetree_returns_none_when_zbi_and_chosen_plat_absent() {
+        let (items, server) = serve_fake_boot_items(HashMap::new());
+
+        assert!(load_devicetree(&items).await.is_none());
+        drop(items);
+        assert_eq!(server.await, vec![CHOSEN_PLAT_BOOTLOADER_FILE]);
     }
 }
