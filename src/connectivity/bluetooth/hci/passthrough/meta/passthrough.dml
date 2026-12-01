@@ -9,7 +9,7 @@
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         fallback: "true",
-        bind: { protocol: "fuchsia.bluetooth.BIND_PROTOCOL.TRANSPORT" },
+        bind: { service: "fuchsia.hardware.bluetooth.HciService" },
     },
     capabilities: [
         { service: "fuchsia.hardware.bluetooth.Service" },

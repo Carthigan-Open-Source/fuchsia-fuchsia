@@ -9,7 +9,7 @@
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            protocol: "fuchsia.bluetooth.BIND_PROTOCOL.TRANSPORT",
+            service: "fuchsia.hardware.bluetooth.HciService",
             usb: {
                 vid: "fuchsia.usb.BIND_USB_VID.INTEL",
                 pid: [

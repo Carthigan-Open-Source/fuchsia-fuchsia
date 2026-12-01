@@ -21,7 +21,7 @@ driver_bind_rules("bt_hci_intel_bind") {
   bind_output = "intel.bindbc"
   tests = "meta/bind_tests.json"
   deps = [
-    "//src/devices/bind/fuchsia.bluetooth",
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.usb",
   ]
 }

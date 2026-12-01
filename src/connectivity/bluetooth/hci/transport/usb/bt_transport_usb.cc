@@ -22,7 +22,6 @@
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
-#include <bind/fuchsia/bluetooth/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb-request.h>
@@ -292,7 +291,6 @@ zx_status_t Device::Bind() {
   usb_device_descriptor_t dev_desc;
   usb_get_device_descriptor(&usb, &dev_desc);
   zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_bluetooth::BIND_PROTOCOL_TRANSPORT),
       ddk::MakeStrProperty(bind_fuchsia::USB_VID, static_cast<uint32_t>(dev_desc.id_vendor)),
       ddk::MakeStrProperty(bind_fuchsia::USB_PID, static_cast<uint32_t>(dev_desc.id_product)),
   };
@@ -348,7 +346,6 @@ zx_status_t Device::Bind() {
 
   status = DdkAdd(ddk::DeviceAddArgs("bt-transport-usb")
                       .set_str_props(props)
-                      .set_proto_id(ZX_PROTOCOL_BT_TRANSPORT)
                       .set_fidl_service_offers(offers)
                       .set_outgoing_dir(endpoints->client.TakeChannel()));
   if (status != ZX_OK) {

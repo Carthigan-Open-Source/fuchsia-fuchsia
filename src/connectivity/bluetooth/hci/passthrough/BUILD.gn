@@ -16,7 +16,7 @@ driver_bind_rules("bt_hci_passthrough_bind") {
   dml_label = ":passthrough-dml"
   bind_output = "passthrough.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.bluetooth" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("passthrough_sources") {
