@@ -7,7 +7,6 @@
 #include <fidl/fuchsia.hardware.platform.bus/cpp/driver/fidl.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/ddk/debug.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -20,9 +19,6 @@ namespace fpbus = fuchsia_hardware_platform_bus;
 zx_status_t TestBoard::TestInit() {
   fpbus::Node test_dev;
   test_dev.name() = "test-parent";
-  test_dev.vid() = PDEV_VID_TEST;
-  test_dev.pid() = PDEV_PID_PBUS_TEST;
-  test_dev.did() = PDEV_DID_TEST_PARENT;
   test_dev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-parent")}};
 
   fpbus::UserspaceIrq irq_spec{{
@@ -54,9 +50,6 @@ zx_status_t TestBoard::TestInit() {
 zx_status_t TestBoard::InterruptControllerInit() {
   fpbus::Node int_dev;
   int_dev.name() = "test-interrupt-controller";
-  int_dev.vid() = PDEV_VID_TEST;
-  int_dev.pid() = PDEV_PID_PBUS_TEST;
-  int_dev.did() = PDEV_DID_TEST_INTERRUPT_CONTROLLER;
   int_dev.properties() = {
       {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-interrupt-controller")}};
   int_dev.interrupt_controller_id() = 1;

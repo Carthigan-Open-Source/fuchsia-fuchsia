@@ -9,7 +9,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/platform/cpp/bind.h>
 
 class ParentDriver : public fdf::DriverBase2 {
  public:
@@ -44,13 +43,7 @@ class ParentDriver : public fdf::DriverBase2 {
     }
 
     auto child_1_properties =
-        std::vector{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-child-1"),
-                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                                       bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                                       bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_PBUS_TEST),
-                    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                                       bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_CHILD_1)};
+        std::vector{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-child-1")};
     zx::result result = AddChild("child-1", child_1_properties, {});
     if (result.is_error()) {
       return result.take_error();
@@ -58,12 +51,6 @@ class ParentDriver : public fdf::DriverBase2 {
 
     auto properties = std::vector{
         fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-parent-spec"),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_PBUS_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_PARENT_SPEC),
     };
     result = AddChild("node_a", properties, {});
     if (result.is_error()) {

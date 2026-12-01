@@ -44,7 +44,6 @@ fuchsia_cc_driver("test-power-integration-board-driver") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test.platform:fuchsia.test.platform_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//tools/power_config/lib/cpp",
     "//zircon/system/ulib/fbl",
@@ -77,7 +76,6 @@ fuchsia_cc_driver("test-power-parent-driver") {
     "//sdk/lib/driver/power/cpp",
     "//sdk/lib/sys/service/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.test.platform:fuchsia.test.platform_cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
 }

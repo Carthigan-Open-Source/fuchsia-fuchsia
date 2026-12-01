@@ -12,7 +12,6 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/test/cpp/bind.h>
-#include <bind/fuchsia/test/platform/cpp/bind.h>
 
 #include "test.h"
 
@@ -21,9 +20,6 @@ namespace board_test {
 zx_status_t TestBoard::CompositeNodeSpecInit() {
   fuchsia_hardware_platform_bus::Node dev;
   dev.name() = "node_a";
-  dev.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
-  dev.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_PBUS_TEST;
-  dev.did() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_COMPOSITE_NODE_SPEC;
   dev.properties() = {
       {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-composite-node-spec")}};
 

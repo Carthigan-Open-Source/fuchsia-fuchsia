@@ -12,7 +12,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/platform/cpp/bind.h>
 
 #include "tools/power_config/lib/cpp/power_config.h"
 
@@ -49,9 +48,6 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
 
     fuchsia_hardware_platform_bus::Node pdev;
     pdev.name() = "composite_fake_child";
-    pdev.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
-    pdev.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST;
-    pdev.did() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PLATFORM_DEVICE_CHILD;
     pdev.properties() = {
         {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-platform-device-child")}};
     pdev.power_config() = std::move(config.value().power_elements());
@@ -85,10 +81,6 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
   {
     fuchsia_hardware_platform_bus::Node parent_pdev;
     parent_pdev.name() = "pdev_parent";
-    parent_pdev.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
-    parent_pdev.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST;
-    parent_pdev.did() =
-        bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PLATFORM_DEVICE_PARENT;
     parent_pdev.properties() = {{fdf::MakeProperty2(bind_fuchsia::COMPATIBLE,
                                                     "fuchsia,test-power-platform-device-parent")}};
 
@@ -155,9 +147,6 @@ zx::result<> PowerIntegrationBoard::Start(fdf::DriverContext context) {
   {
     fuchsia_hardware_platform_bus::Node fake_parent_device;
     fake_parent_device.name() = "fake_parent";
-    fake_parent_device.vid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST;
-    fake_parent_device.pid() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST;
-    fake_parent_device.did() = bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_PARENT;
     fake_parent_device.properties() = {
         {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-parent")}};
 

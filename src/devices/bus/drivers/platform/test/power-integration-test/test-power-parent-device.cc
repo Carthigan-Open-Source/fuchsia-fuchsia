@@ -13,7 +13,6 @@
 #include <lib/driver/power/cpp/power-support.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/test/platform/cpp/bind.h>
 
 namespace fake_parent_device {
 
@@ -117,12 +116,6 @@ zx::result<> FakeParent::Start(fdf::DriverContext context) {
     node_args.name() = "fake-child";
     auto properties = std::vector{
         fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-power-child"),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_VID_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_PID_POWER_TEST),
-        fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                           bind_fuchsia_test_platform::BIND_PLATFORM_DEV_DID_FAKE_POWER_CHILD),
     };
     node_args.properties2() = properties;
 
