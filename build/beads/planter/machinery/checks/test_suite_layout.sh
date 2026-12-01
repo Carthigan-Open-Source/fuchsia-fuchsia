@@ -32,6 +32,9 @@ set -euo pipefail
 # 6. fuchsia_target_in_host_test_suite: a host-constrained or host-built
 #    test_suite() includes a target that is or transitively pulls in a
 #    Fuchsia-only target.
+# 7. unrelated_test_suite_entry_removed: a modified aggregation BUILD.bazel
+#    drops existing cross-package test_suite() entries belonging to untouched
+#    packages whose targets still exist (e.g. lost during rebase resolution).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -1392,6 +1395,121 @@ def check_host_compatible_test_suite(bz_rel):
             })
 
 
+# --- Check 7: unrelated_test_suite_entry_removed ---
+
+PACKAGE_SUITE_NAMES = {"tests", "host_tests", "target_tests"}
+
+
+def collect_added_cross_pkg_suite_refs(changed_bz_files):
+    """Return cross-package (pkg, target) refs and package suite pkgs added across changed files."""
+    added_members = set()
+    added_suite_pkgs = set()
+    for bz_rel in changed_bz_files:
+        pkg_dir = os.path.dirname(bz_rel).strip("/")
+        cur_suites = bazel_suites_of(pkg_dir)
+        base_suites = base_bazel_suites_of(pkg_dir)
+        for s_name, (_, members) in cur_suites.items():
+            old_norm = {
+                split_label(lbl, pkg_dir)
+                for lbl in ((base_suites.get(s_name) or (0, None))[1] or [])
+            }
+            for lbl in members or []:
+                sp = split_label(lbl, pkg_dir)
+                if not sp or sp[0] == pkg_dir or sp in old_norm:
+                    continue
+                added_members.add(sp)
+                if sp[1] in PACKAGE_SUITE_NAMES:
+                    added_suite_pkgs.add(sp[0])
+    return added_members, added_suite_pkgs
+
+
+def target_exists_in_pkg(pkg_dir, target_name):
+    """Return True if pkg_dir/BUILD.bazel defines target_name (including implicit _test targets)."""
+    info = bazel_info_of(pkg_dir)
+    if target_name in info["all_targets"]:
+        return True
+    if target_name.endswith("_test") and target_name[:-5] in info["all_targets"]:
+        return True
+    return False
+
+
+def check_unrelated_test_suite_entry_removed(
+    bz_rel, added_members, added_suite_pkgs, touched_pkgs
+):
+    """Flag aggregation test_suite() edits that drop entries for untouched existing packages."""
+    pkg_dir = os.path.dirname(bz_rel).strip("/")
+    base_suites = base_bazel_suites_of(pkg_dir)
+    if not base_suites:
+        return
+    cur_suites = bazel_suites_of(pkg_dir)
+    all_cur_norm = set()
+    cur_suite_pkgs = set()
+    for _, (_, members) in cur_suites.items():
+        for lbl in members or []:
+            sp = split_label(lbl, pkg_dir)
+            if not sp:
+                continue
+            all_cur_norm.add(sp)
+            if sp[1] in PACKAGE_SUITE_NAMES:
+                cur_suite_pkgs.add(sp[0])
+
+    for s_name, (_, old_members) in base_suites.items():
+        if not old_members:
+            continue
+        if s_name in cur_suites:
+            lineno, cur_members = cur_suites[s_name]
+            if cur_members is None:
+                continue
+        else:
+            lineno, cur_members = 1, []
+        cur_norm = {split_label(lbl, pkg_dir) for lbl in cur_members}
+        dropped = []
+        for lbl in old_members:
+            sp = split_label(lbl, pkg_dir)
+            if not sp:
+                continue
+            m_pkg, m_name = sp
+            if m_pkg == pkg_dir or m_pkg in touched_pkgs:
+                continue
+            if sp in cur_norm or sp in all_cur_norm or sp in added_members:
+                continue
+            if m_name not in PACKAGE_SUITE_NAMES and (
+                m_pkg in cur_suite_pkgs or m_pkg in added_suite_pkgs
+            ):
+                continue
+            if not target_exists_in_pkg(m_pkg, m_name):
+                continue
+            dropped.append(lbl)
+
+        if not dropped:
+            continue
+        dropped = sorted(set(dropped))
+        shown = ", ".join(f'`"{lbl}"`' for lbl in dropped[:8])
+        if len(dropped) > 8:
+            shown += f" (+{len(dropped) - 8} more)"
+        msg = (
+            f"Aggregation `test_suite(name = \"{s_name}\")` in '{bz_rel}' removes "
+            f"cross-package entry/entries {shown} belonging to untouched package(s) "
+            "whose targets still exist in the tree (likely lost during a rebase "
+            "conflict resolution or stale-file overwrite)."
+        )
+        rem = (
+            f"Restore the removed upstream entry/entries ({shown}) in "
+            f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' (check "
+            f"`git diff HEAD~1 -- {bz_rel}` or `origin/main`) while keeping this "
+            "change's added package `test_suite()` entries in sorted order."
+        )
+        findings.append({
+            "source": "test_suite_layout",
+            "category": "unrelated_test_suite_entry_removed",
+            "severity": "error",
+            "file": bz_rel,
+            "line": lineno,
+            "message": msg,
+            "remediation": rem,
+        })
+
+
 # --- Main execution over changed BUILD.gn and BUILD.bazel files ---
 
 
@@ -1417,6 +1535,14 @@ changed_bz = sorted(
     and os.path.isfile(os.path.join(workdir, f))
 )
 
+touched_pkgs = set(target_dirs)
+for rel_p in changed:
+    if os.path.basename(rel_p) in ("BUILD.bazel", "BUILD", "BUILD.gn"):
+        touched_pkgs.add(os.path.dirname(rel_p).strip("/"))
+added_cross_pkg_members, added_cross_pkg_suite_pkgs = (
+    collect_added_cross_pkg_suite_refs(changed_bz)
+)
+
 for gn_rel in changed_gn:
     check_per_package_bazel_test_suite(gn_rel)
     check_bazel_test_suite_only_build_gn(gn_rel)
@@ -1427,6 +1553,12 @@ for bz_rel in changed_bz:
     check_nested_test_suite_in_bazel(bz_rel)
     check_implicit_test_suite(bz_rel)
     check_host_compatible_test_suite(bz_rel)
+    check_unrelated_test_suite_entry_removed(
+        bz_rel,
+        added_cross_pkg_members,
+        added_cross_pkg_suite_pkgs,
+        touched_pkgs,
+    )
 
 print(json.dumps(findings, indent=2))
 PYEOF

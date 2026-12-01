@@ -106,7 +106,7 @@
         },
         {
             "name": "test_suite_layout",
-            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, upward aggregation flow, host-configuration test_suite() compatibility, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite, upward_bazel_test_suite_ref, fuchsia_target_in_host_test_suite).",
+            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, upward aggregation flow, host-configuration test_suite() compatibility, preservation of unrelated aggregation test_suite() entries across rebases, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite, upward_bazel_test_suite_ref, fuchsia_target_in_host_test_suite, unrelated_test_suite_entry_removed).",
             "script_file": "test_suite_layout.sh",
             "enabled": true
         },

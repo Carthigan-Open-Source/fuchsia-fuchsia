@@ -39,7 +39,10 @@ def _init_repo(tmpdir: str, files: dict[str, str], message: str) -> str:
 
 
 def _run_commit_message_format(
-    repo: str, base_sha: str, changed_files: list[str]
+    repo: str,
+    base_sha: str,
+    changed_files: list[str],
+    target_dirs: list[str] | None = None,
 ) -> list[dict]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")}
     env.update(
@@ -50,6 +53,8 @@ def _run_commit_message_format(
             "PLANTER_CHANGED_FILES": "\n".join(changed_files),
         }
     )
+    if target_dirs:
+        env["PLANTER_TARGET_DIRS"] = ",".join(target_dirs)
     git_dir = _git(repo, "rev-parse", "--absolute-git-dir")
     with open(os.path.join(git_dir, "FETCH_HEAD"), "w") as fh:
         fh.write(base_sha + "\n")
@@ -530,6 +535,126 @@ Change-Id: I1234567890
             findings_both, missing_both = run_missing()
             self.assertEqual(len(missing_both), 1, findings_both)
             self.assertIn("--config=host", missing_both[0]["remediation"])
+
+    def test_ancestor_target_suite_remediation_uses_fuchsia_platform(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/area/BUILD.bazel": (
+                        'test_suite(\n    name = "target_tests",\n    tests = [],\n)\n'
+                    ),
+                    "src/area/pkg/BUILD.gn": 'fuchsia_unittest_package("pkg_tests") {}\n',
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "src/area/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "test_suite(\n"
+                    '    name = "target_tests",\n'
+                    '    tests = ["//src/area/pkg:tests"],\n'
+                    ")\n"
+                )
+            with open(
+                os.path.join(tmpdir, "src/area/pkg/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "test_suite(\n"
+                    '    name = "tests",\n'
+                    '    tests = [":pkg_tests"],\n'
+                    ")\n"
+                    "fx_unittest_package(\n"
+                    '    name = "pkg_tests",\n'
+                    '    unit_tests = [":pkg_test"],\n'
+                    ")\n"
+                )
+            _git(
+                tmpdir,
+                "add",
+                "src/area/BUILD.bazel",
+                "src/area/pkg/BUILD.bazel",
+            )
+            msg = """[bazel_migration] //src/area/pkg
+
+Migrate pkg_tests to BUILD.bazel.
+
+Test: fx bazel build --config=fuchsia_platform @//src/area/pkg:pkg_tests
+Test: fx lint
+Bazel-Migration-Target: //src/area/pkg:pkg_tests
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            findings = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/area/BUILD.bazel", "src/area/pkg/BUILD.bazel"],
+                target_dirs=["src/area/pkg"],
+            )
+            info = [
+                f
+                for f in findings
+                if f["category"] == "test_footer_not_ancestor_suite"
+            ]
+            self.assertEqual(len(info), 1, findings)
+            rem = info[0]["remediation"]
+            self.assertIn("@//src/area:target_tests", rem)
+            self.assertIn("--config=fuchsia_platform", rem)
+            self.assertNotIn("--config=host", rem)
+
+            with open(
+                os.path.join(tmpdir, "src/area/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "test_suite(\n"
+                    '    name = "host_tests",\n'
+                    '    tests = ["//src/area/pkg:host_tests"],\n'
+                    ")\n"
+                )
+            with open(
+                os.path.join(tmpdir, "src/area/pkg/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "test_suite(\n"
+                    '    name = "host_tests",\n'
+                    '    tests = [":pkg_host_test"],\n'
+                    ")\n"
+                    "host_rustc_test(\n"
+                    '    name = "pkg_host_test",\n'
+                    '    srcs = ["src/lib.rs"],\n'
+                    ")\n"
+                )
+            _git(
+                tmpdir,
+                "add",
+                "src/area/BUILD.bazel",
+                "src/area/pkg/BUILD.bazel",
+            )
+            _git(tmpdir, "commit", "-q", "--amend", "-m", msg)
+            host_findings = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/area/BUILD.bazel", "src/area/pkg/BUILD.bazel"],
+                target_dirs=["src/area/pkg"],
+            )
+            host_info = [
+                f
+                for f in host_findings
+                if f["category"] == "test_footer_not_ancestor_suite"
+            ]
+            self.assertEqual(len(host_info), 1, host_findings)
+            host_rem = host_info[0]["remediation"]
+            self.assertIn("@//src/area:host_tests", host_rem)
+            self.assertIn("fx bazel test --config=host", host_rem)
 
 
 if __name__ == "__main__":

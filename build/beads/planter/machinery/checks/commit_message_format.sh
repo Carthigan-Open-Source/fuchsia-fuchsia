@@ -1413,15 +1413,33 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             for blk in re.findall(r"^test_suite\((.*?)^\)", text, re.M | re.S):
                 n = re.search(r'^\s*name\s*=\s*"([^"]+)"', blk, re.M)
                 if n and re.search(r'"@?//' + re.escape(d) + r'[:"]', blk):
-                    suites.append((anc, n.group(1)))
+                    is_host_suite = "host" in n.group(1) or bool(
+                        re.search(
+                            r"HOST_OS_CONSTRAINTS|HOST_CONSTRAINTS|@platforms//os:linux",
+                            blk,
+                        )
+                    )
+                    suites.append((anc, n.group(1), is_host_suite))
     def names_suite(l, a, n):
         return f"//{a}:{n}" in l or (n == a.rsplit("/", 1)[-1] and re.search(r"//" + re.escape(a) + r"(?![\w/:.-])", l))
-    if suites and test_lines and not any(names_suite(l, a, n) for _, l in test_lines for a, n in suites):
-        a, n = suites[-1]
-        add("test_footer_not_ancestor_suite", test_lines[0][0],
-            f"`Test:` footers run the migrated tests directly; the ancestor `test_suite()` //{a}:{n} also includes them.",
-            f"When all tests in `@{a}:{n}` pass, you may use `Test: fx bazel test --config=host @//{a}:{n}` (or keep `@//<dir>:<test>` when an unrelated test in `//{a}:{n}` fails on RBE).",
-            severity="info")
+    if suites and test_lines and not any(names_suite(l, a, n) for _, l in test_lines for a, n, _ in suites):
+        a, n, is_host_suite = suites[-1]
+        suite_cmd = (
+            f"fx bazel test --config=host @//{a}:{n}"
+            if is_host_suite
+            else f"fx bazel build --config=fuchsia_platform @//{a}:{n}"
+        )
+        add(
+            "test_footer_not_ancestor_suite",
+            test_lines[0][0],
+            f"`Test:` footers run the migrated tests directly; the ancestor "
+            f"`test_suite()` //{a}:{n} also includes them.",
+            f"When all targets in `@//{a}:{n}` pass, you may use "
+            f"`Test: {suite_cmd}` (or keep individual test footers when an "
+            f"unrelated target in `//{a}:{n}` fails or when verifying specific "
+            "`tests.json` targets with `fx test`).",
+            severity="info",
+        )
     if dirs and has_tests and not suites:
         add("migrated_tests_not_in_ancestor_suite", 1,
             "No ancestor BUILD.bazel `test_suite()` includes the migrated tests.",
