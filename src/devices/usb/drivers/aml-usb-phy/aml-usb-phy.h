@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.registers/cpp/wire.h>
 #include <lib/async/cpp/irq.h>
 #include <lib/async/cpp/task.h>
-#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/fit/function.h>
 #include <lib/zx/interrupt.h>
@@ -26,7 +25,7 @@ namespace aml_usb_phy {
 
 class AmlUsbPhyDevice;
 
-class AmlUsbPhy : public fidl::Server<fuchsia_hardware_usb_phy::UsbPhy> {
+class AmlUsbPhy {
  public:
   AmlUsbPhy(AmlUsbPhyDevice* controller, fuchsia_hardware_usb_phy::AmlogicPhyType type,
             fidl::ClientEnd<fuchsia_hardware_registers::Device> reset_register,
@@ -40,20 +39,15 @@ class AmlUsbPhy : public fidl::Server<fuchsia_hardware_usb_phy::UsbPhy> {
         usbphy3_(std::move(usbphy3)),
         irq_(std::move(irq)),
         needs_hack_(needs_hack) {}
-  ~AmlUsbPhy() override {
+  ~AmlUsbPhy() {
     irq_handler_.Cancel();
     irq_.destroy();
   }
 
   zx_status_t Init();
 
-  // fuchsia_hardware_usb_phy::UsbPhy required methods
-  void ConnectStatusChanged(ConnectStatusChangedRequest& request,
-                            ConnectStatusChangedCompleter::Sync& completer) override;
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_phy::UsbPhy> metadata,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    fdf::error("Unknown method {}", metadata.method_ordinal);
-  }
+  // Records peripheral-role connection state reported on the `"dwc2-phy"` instance.
+  void SetDwc2Connected(bool connected) { dwc2_connected_ = connected; }
 
   // For testing.
   bool dwc2_connected() const { return dwc2_connected_; }

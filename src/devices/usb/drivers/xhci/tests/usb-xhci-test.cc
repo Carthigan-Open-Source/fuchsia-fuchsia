@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
@@ -153,12 +154,17 @@ class FakeDevice {
     region()[kOffset2].SetReadCallback([=]() { return 0x700; });
 
     region()[kUsbCmd].SetReadCallback([=]() {
+      cmd_or_sts_reads_.fetch_add(1, std::memory_order_acq_rel);
       USBCMD cmd = USBCMD::Get(static_cast<uint8_t>(region()[0].Read())).FromValue(0);
-      cmd.set_ENABLE(controller_enabled_);
+      cmd.set_ENABLE(controller_enabled_.load(std::memory_order_acquire));
       cmd.set_EWE(event_wrap_enable_);
       cmd.set_HSEE(host_system_error_enable_);
       cmd.set_INTE(irq_enable_);
-      cmd.set_RESET(0);
+      const bool reset_in_progress = hold_reset_pending_.exchange(false, std::memory_order_acq_rel);
+      cmd.set_RESET(reset_in_progress ? 1 : 0);
+      if (!reset_in_progress && controller_was_reset_.load(std::memory_order_acquire)) {
+        reset_observed_clear_.store(true, std::memory_order_release);
+      }
       return cmd.reg_value();
     });
 
@@ -166,17 +172,29 @@ class FakeDevice {
       USBCMD cmd = USBCMD::Get(static_cast<uint8_t>(region()[0].Read()))
                        .FromValue(static_cast<uint32_t>(value));
       if (cmd.RESET()) {
-        controller_was_reset_ = true;
+        reset_observed_clear_.store(false, std::memory_order_release);
+        cnr_observed_clear_.store(false, std::memory_order_release);
+        if (hold_reset_and_cnr_once_.load(std::memory_order_acquire)) {
+          hold_reset_pending_.store(true, std::memory_order_release);
+          hold_cnr_pending_.store(true, std::memory_order_release);
+        }
+        controller_was_reset_.store(true, std::memory_order_release);
       }
-      controller_enabled_ = cmd.ENABLE();
+      controller_enabled_.store(cmd.ENABLE(), std::memory_order_release);
       event_wrap_enable_ = cmd.EWE();
       host_system_error_enable_ = cmd.HSEE();
       irq_enable_ = cmd.INTE();
     });
 
     region()[kUsbSts].SetReadCallback([=]() {
+      cmd_or_sts_reads_.fetch_add(1, std::memory_order_acq_rel);
       auto sts = USBSTS::Get(kCapLength).FromValue(0);
-      sts.set_HCHalted(!controller_enabled_);
+      sts.set_HCHalted(!controller_enabled_.load(std::memory_order_acquire));
+      const bool cnr_in_progress = hold_cnr_pending_.exchange(false, std::memory_order_acq_rel);
+      sts.set_CNR(cnr_in_progress ? 1 : 0);
+      if (!cnr_in_progress && controller_was_reset_.load(std::memory_order_acquire)) {
+        cnr_observed_clear_.store(true, std::memory_order_release);
+      }
       return sts.reg_value();
     });
 
@@ -201,7 +219,9 @@ class FakeDevice {
       crcr_reg_.value = reinterpret_cast<zx_paddr_t>(CRCR::Get(kCapLength).FromValue(full).PTR());
     });
     BindSplit64Reg(region(), kDcbaa, &dcbaa_reg_, [this](uint64_t full) {
-      dcbaa_reg_.value = DCBAAP::Get(kCapLength).FromValue(full).PTR();
+      const zx_paddr_t ptr = DCBAAP::Get(kCapLength).FromValue(full).PTR();
+      dcbaa_reg_.value = ptr;
+      dcbaa_.store(ptr, std::memory_order_release);
     });
     doorbell_callback_ = [](uint8_t doorbell, uint8_t target) {};
     for (size_t i = 0; i <= 64; i++) {
@@ -244,7 +264,17 @@ class FakeDevice {
 
   void set_max_slots(uint8_t max_slots) { max_slots_ = max_slots; }
 
-  zx_paddr_t dcbaa_phys() const { return dcbaa_reg_.value; }
+  zx_paddr_t dcbaa_phys() const { return dcbaa_.load(std::memory_order_acquire); }
+  bool controller_enabled() const { return controller_enabled_.load(std::memory_order_acquire); }
+  bool controller_was_reset() const {
+    return controller_was_reset_.load(std::memory_order_acquire);
+  }
+  void set_hold_reset_and_cnr_once(bool hold) {
+    hold_reset_and_cnr_once_.store(hold, std::memory_order_release);
+  }
+  bool reset_cleared() const { return reset_observed_clear_.load(std::memory_order_acquire); }
+  bool cnr_cleared() const { return cnr_observed_clear_.load(std::memory_order_acquire); }
+  size_t cmd_or_sts_reads() const { return cmd_or_sts_reads_.load(std::memory_order_acquire); }
   zx_paddr_t crcr_phys() const { return crcr_reg_.value; }
   uint32_t dcbaa_hi() const { return dcbaa_reg_.hi; }
   uint32_t crcr_hi() const { return crcr_reg_.hi; }
@@ -282,8 +312,14 @@ class FakeDevice {
   std::optional<fake_mmio::FakeMmioRegRegion> region_;
   zx::unowned_interrupt irq_signaller_;
   bool driver_owned_controller_ = false;
-  bool controller_enabled_ = false;
-  bool controller_was_reset_ = false;
+  std::atomic<bool> controller_enabled_ = false;
+  std::atomic<bool> controller_was_reset_ = false;
+  std::atomic<bool> hold_reset_and_cnr_once_ = false;
+  std::atomic<bool> hold_reset_pending_ = false;
+  std::atomic<bool> hold_cnr_pending_ = false;
+  std::atomic<bool> reset_observed_clear_ = false;
+  std::atomic<bool> cnr_observed_clear_ = false;
+  std::atomic<size_t> cmd_or_sts_reads_ = 0;
   bool event_wrap_enable_ = false;
   bool irq_enable_ = false;
   bool host_system_error_enable_ = false;
@@ -295,6 +331,7 @@ class FakeDevice {
   uint32_t slots_enabled_ = 0;
   Split64Reg crcr_reg_;
   Split64Reg dcbaa_reg_;
+  std::atomic<zx_paddr_t> dcbaa_ = 0;
   uint16_t imodi_;
   fit::function<void(uint8_t, uint8_t)> doorbell_callback_;
 };
@@ -432,6 +469,72 @@ class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
   usb_bus_interface_protocol_t proto_;
 };
 
+namespace {
+
+class FakeUsbPhy : public fidl::Server<fuchsia_hardware_usb_phy::UsbPhy> {
+ public:
+  struct Event {
+    bool connected = false;
+    bool has_wake_lease = false;
+    bool controller_was_reset = false;
+    bool reset_cleared = false;
+    bool cnr_cleared = false;
+    bool controller_enabled = false;
+    bool dcbaa_programmed = false;
+  };
+
+  explicit FakeUsbPhy(const FakeDevice* fake_device) : fake_device_(fake_device) {}
+
+  void ConnectStatusChanged(ConnectStatusChangedRequest& request,
+                            ConnectStatusChangedCompleter::Sync& completer) override {
+    events_.push_back(Event{
+        .connected = request.connected(),
+        .has_wake_lease = request.wake_lease().is_valid(),
+        .controller_was_reset = fake_device_->controller_was_reset(),
+        .reset_cleared = fake_device_->reset_cleared(),
+        .cnr_cleared = fake_device_->cnr_cleared(),
+        .controller_enabled = fake_device_->controller_enabled(),
+        .dcbaa_programmed = fake_device_->dcbaa_phys() != 0,
+    });
+    if (close_on_connect_status_.has_value()) {
+      completer.Close(*close_on_connect_status_);
+      return;
+    }
+    if (connect_status_result_ != ZX_OK) {
+      completer.Reply(fit::error(connect_status_result_));
+      return;
+    }
+    completer.Reply(fit::ok());
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_phy::UsbPhy> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  fuchsia_hardware_usb_phy::Service::InstanceHandler GetInstanceHandler(
+      async_dispatcher_t* dispatcher) {
+    bindings_.set_empty_set_handler([empty = bindings_empty_] { empty->Signal(); });
+    return fuchsia_hardware_usb_phy::Service::InstanceHandler({
+        .device = bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure),
+    });
+  }
+
+  void set_connect_status_result(zx_status_t status) { connect_status_result_ = status; }
+  void set_close_on_connect_status(zx_status_t epitaph) { close_on_connect_status_ = epitaph; }
+  const std::vector<Event>& events() const { return events_; }
+  size_t binding_count() const { return bindings_.size(); }
+  std::shared_ptr<libsync::Completion> bindings_empty() const { return bindings_empty_; }
+
+ private:
+  const FakeDevice* fake_device_;
+  zx_status_t connect_status_result_ = ZX_OK;
+  std::optional<zx_status_t> close_on_connect_status_;
+  std::vector<Event> events_;
+  std::shared_ptr<libsync::Completion> bindings_empty_ = std::make_shared<libsync::Completion>();
+  fidl::ServerBindingGroup<fuchsia_hardware_usb_phy::UsbPhy> bindings_;
+};
+
+}  // namespace
+
 class XhciTestEnvironment : fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
@@ -446,16 +549,25 @@ class XhciTestEnvironment : fdf_testing::Environment {
     fake_device_.set_irq_signaller(config.irqs[0].borrow());
     config.use_fake_bti = true;
     pdev_server_.SetConfig(std::move(config));
-    return to_driver_vfs.AddService<fuchsia_hardware_platform_device::Service>(
+    zx::result pdev_res = to_driver_vfs.AddService<fuchsia_hardware_platform_device::Service>(
         pdev_server_.GetInstanceHandler(fdf::Dispatcher::GetCurrent()->async_dispatcher()), "pdev");
+    if (pdev_res.is_error() || !serve_phy_) {
+      return pdev_res;
+    }
+    return to_driver_vfs.AddService<fuchsia_hardware_usb_phy::Service>(
+        fake_phy_.GetInstanceHandler(fdf::Dispatcher::GetCurrent()->async_dispatcher()), "xhci");
   }
 
+  void set_serve_phy(bool serve) { serve_phy_ = serve; }
   FakeDevice& fake_device() { return fake_device_; }
+  FakeUsbPhy& fake_phy() { return fake_phy_; }
 
  private:
+  bool serve_phy_ = true;
   compat::DeviceServer device_server_;
   fdf_fake::FakePDev pdev_server_;
   FakeDevice fake_device_;
+  FakeUsbPhy fake_phy_{&fake_device_};
 };
 
 class XhciTestConfig final {
@@ -698,6 +810,66 @@ class XhciMmioHarness : public XhciHarness {
       zx::nanosleep(zx::deadline_after(zx::msec(1)));
     }
     return predicate();
+  }
+
+  void VerifyPhyNotificationsAndStop() {
+    EXPECT_TRUE(driver_test().driver()->HasPhyClientForTesting());
+    EXPECT_NE(driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); }),
+              0u);
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [](XhciTestEnvironment& env) { return env.fake_device().controller_enabled(); }));
+    const auto events = driver_test().RunInEnvironmentTypeContext<std::vector<FakeUsbPhy::Event>>(
+        [](XhciTestEnvironment& env) { return env.fake_phy().events(); });
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].connected);
+    EXPECT_FALSE(events[0].has_wake_lease);
+    EXPECT_TRUE(events[0].controller_was_reset);
+    EXPECT_TRUE(events[0].reset_cleared);
+    EXPECT_TRUE(events[0].cnr_cleared);
+    EXPECT_FALSE(events[0].controller_enabled);
+    EXPECT_FALSE(events[0].dcbaa_programmed);
+
+    ASSERT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_phy().binding_count(); }),
+              1u);
+
+    std::shared_ptr<libsync::Completion> bindings_empty =
+        driver_test().RunInEnvironmentTypeContext<std::shared_ptr<libsync::Completion>>(
+            [](XhciTestEnvironment& env) { return env.fake_phy().bindings_empty(); });
+    stopped_ = true;
+    ASSERT_TRUE(driver_test().StopDriver().is_ok());
+    ASSERT_FALSE(driver_test().driver()->HasPhyClientForTesting());
+    // Unbounded so slow ASan/QEMU builders rely on the test framework timeout; the assertion above
+    // fails immediately if Stop() did not close phy_.
+    bindings_empty->Wait();
+    EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_phy().binding_count(); }),
+              0u);
+    EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_phy().events().size(); }),
+              1u);
+
+    // Once Stop() has closed phy_ to signal host teardown, ~UsbXhci() must not perform further
+    // USBCMD/USBSTS MMIO reads against a controller whose PHY clocks may already be gated.
+    const size_t mmio_reads_before_destroy = driver_test().RunInEnvironmentTypeContext<size_t>(
+        [](XhciTestEnvironment& env) { return env.fake_device().cmd_or_sts_reads(); });
+    driver_test().ShutdownAndDestroyDriver();
+    EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_device().cmd_or_sts_reads(); }),
+              mmio_reads_before_destroy);
+  }
+
+  void VerifyStartedWithoutPhy(size_t expected_events = 0) {
+    EXPECT_NE(driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); }),
+              0u);
+    EXPECT_TRUE(driver_test().RunInEnvironmentTypeContext<bool>(
+        [](XhciTestEnvironment& env) { return env.fake_device().controller_enabled(); }));
+    EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                  [](XhciTestEnvironment& env) { return env.fake_phy().events().size(); }),
+              expected_events);
+    EXPECT_FALSE(driver_test().driver()->HasPhyClientForTesting());
   }
 
   fit::deferred_callback InstallCommandDoorbellListener(
@@ -3889,10 +4061,27 @@ TEST_F(XhciMmioHarness, StopHaltTimeoutLeavesPendingTransfersAndRingsPinned) {
     EXPECT_TRUE(state->GetEndpoint(bulk_ep_index).transfer_ring().active());
   }
 
+  // While HCHalted == 0, phy_ must stay open so UsbPhy cannot power down clocks before ~UsbXhci().
+  EXPECT_TRUE(driver_test().driver()->HasPhyClientForTesting());
+  ASSERT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                [](XhciTestEnvironment& env) { return env.fake_phy().binding_count(); }),
+            1u);
+  std::shared_ptr<libsync::Completion> bindings_empty =
+      driver_test().RunInEnvironmentTypeContext<std::shared_ptr<libsync::Completion>>(
+          [](XhciTestEnvironment& env) { return env.fake_phy().bindings_empty(); });
+
   // Once hardware confirms HCHalted == 1 before destruction, ~UsbXhci() drains the pending
-  // transfers and tears down the rings cleanly.
+  // transfers, tears down the rings cleanly, and closes phy_ on destruction.
   allow_halt->store(true, std::memory_order_relaxed);
   driver_test().ShutdownAndDestroyDriver();
+  // Unbounded so slow ASan/QEMU builders rely on the test framework timeout.
+  bindings_empty->Wait();
+  EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                [](XhciTestEnvironment& env) { return env.fake_phy().binding_count(); }),
+            0u);
+  EXPECT_EQ(driver_test().RunInEnvironmentTypeContext<size_t>(
+                [](XhciTestEnvironment& env) { return env.fake_phy().events().size(); }),
+            1u);
 
   EXPECT_TRUE(transfer_state->ep0_done.signaled());
   EXPECT_TRUE(transfer_state->bulk_done.signaled());
@@ -5762,6 +5951,71 @@ TEST_F(XhciMmioHarness, HaltControllerSkipsRmwOnSurpriseRemovalAllOnesRead) {
   driver_test().driver()->Shutdown(ZX_ERR_IO_NOT_PRESENT);
   EXPECT_FALSE(driver_test().driver()->Running());
   EXPECT_FALSE(wrote_usbcmd->load(std::memory_order_acquire));
+}
+
+class XhciResetPollPhyMmioHarness : public XhciMmioHarness {
+ public:
+  void SetUp() override {
+    driver_test().RunInEnvironmentTypeContext(
+        [](XhciTestEnvironment& env) { env.fake_device().set_hold_reset_and_cnr_once(true); });
+    XhciMmioHarness::SetUp();
+  }
+};
+
+TEST_F(XhciResetPollPhyMmioHarness, NotifiesUsbPhyAfterResetOnly) {
+  ASSERT_NO_FATAL_FAILURE(VerifyPhyNotificationsAndStop());
+}
+
+class XhciNoPhyMmioHarness : public XhciMmioHarness {
+ public:
+  void SetUp() override {
+    driver_test().RunInEnvironmentTypeContext(
+        [](XhciTestEnvironment& env) { env.set_serve_phy(false); });
+    XhciMmioHarness::SetUp();
+  }
+};
+
+TEST_F(XhciNoPhyMmioHarness, StartsCleanlyWithoutOptionalUsbPhyService) {
+  VerifyStartedWithoutPhy();
+}
+
+class XhciServiceValidatedNoPhyMmioHarness : public XhciNoPhyMmioHarness {
+ public:
+  void SetUp() override {
+    driver_test().SetServiceValidator(true);
+    XhciNoPhyMmioHarness::SetUp();
+  }
+};
+
+TEST_F(XhciServiceValidatedNoPhyMmioHarness, StartsCleanlyWhenConnectRejectsAbsentUsbPhyService) {
+  VerifyStartedWithoutPhy();
+}
+
+class XhciClosingPhyMmioHarness : public XhciMmioHarness {
+ public:
+  void SetUp() override {
+    driver_test().RunInEnvironmentTypeContext(
+        [](XhciTestEnvironment& env) { env.fake_phy().set_close_on_connect_status(ZX_ERR_IO); });
+    XhciMmioHarness::SetUp();
+  }
+};
+
+TEST_F(XhciClosingPhyMmioHarness, ContinuesBringupAndClearsClientWhenUsbPhyClosesChannel) {
+  VerifyStartedWithoutPhy(/*expected_events=*/1u);
+}
+
+class XhciFailingPhyMmioHarness : public XhciMmioHarness {
+ public:
+  void SetUp() override {
+    driver_test().RunInEnvironmentTypeContext([](XhciTestEnvironment& env) {
+      env.fake_phy().set_connect_status_result(ZX_ERR_INTERNAL);
+    });
+    XhciMmioHarness::SetUp();
+  }
+};
+
+TEST_F(XhciFailingPhyMmioHarness, ContinuesBringupAndRetainsClientOnUsbPhyDomainError) {
+  ASSERT_NO_FATAL_FAILURE(VerifyPhyNotificationsAndStop());
 }
 }  // namespace
 

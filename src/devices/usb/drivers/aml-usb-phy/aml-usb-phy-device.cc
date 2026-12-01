@@ -370,7 +370,7 @@ zx::result<> AmlUsbPhyDevice::ChildNode::Publish() {
     auto result = parent_->outgoing()->AddService<fuchsia_hardware_usb_phy::Service>(
         fuchsia_hardware_usb_phy::Service::InstanceHandler({
             .device = parent_->bindings_.CreateHandler(
-                parent_->device_.get(), fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                 fidl::kIgnoreBindingClosure),
         }),
         name_);
@@ -437,6 +437,14 @@ void AmlUsbPhyDevice::ChildNode::UnPublish(UnPublishCompleter completer) {
       fdf::error("Failed to remove device service for {}:{}", name_.data(), result);
     }
   }
+}
+
+void AmlUsbPhyDevice::ChildNode::ConnectStatusChanged(
+    ConnectStatusChangedRequest& request, ConnectStatusChangedCompleter::Sync& completer) {
+  if (this == &parent_->dwc2_) {
+    parent_->device_->SetDwc2Connected(request.connected());
+  }
+  completer.Reply(fit::ok());
 }
 
 void AmlUsbPhyDevice::ChildNode::on_fidl_error(fidl::UnbindInfo info) {

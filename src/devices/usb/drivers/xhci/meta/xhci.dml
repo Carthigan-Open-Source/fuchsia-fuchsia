@@ -6,6 +6,7 @@
     include: [ "driver_component/driver.shard.cml" ],
     program: {
         allowed_scheduler_roles: [ "fuchsia.devices.usb.drivers.xhci.interrupter" ],
+        default_dispatcher_opts: [ "allow_sync_calls" ],
     },
     capabilities: [
         { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },

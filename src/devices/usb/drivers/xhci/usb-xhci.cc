@@ -1033,6 +1033,8 @@ void UsbXhci::Stop(fdf::StopCompleter completer) {
   if (IsControllerHalted()) {
     ResetAllDevices();
   }
+  stopped_cleanly_ = true;
+  phy_ = {};
   fdf::info("xhci: Stop() completed cleanly");
   completer(zx::ok());
 }
@@ -1118,6 +1120,15 @@ UsbXhci::~UsbXhci() {
   sync_completion_signal(&bringup_);
   if (!mmio_.has_value() || !HasDeviceState()) {
     ShutdownDdkInteractionDispatcher();
+    return;
+  }
+  if (stopped_cleanly_) {
+    // Stop() already halted the controller, drained pending work, and closed
+    // phy_ to signal host teardown; skip further MMIO accesses because the PHY
+    // may already have gated clocks or powered down the controller.
+    ShutdownDdkInteractionDispatcher();
+    (void)TakeAllDeviceStates();
+    interrupters_.reset();
     return;
   }
 
@@ -2096,6 +2107,15 @@ zx_status_t UsbXhci::InitMmio() {
     }
     interrupter(i).GetIrq() = std::move(interrupt.value());
   }
+  if (incoming_) {
+    // Optional service: absent on PCI and PHY-less MMIO platforms.
+    zx::result phy_client = incoming_->Connect<fuchsia_hardware_usb_phy::Service::Device>("xhci");
+    if (phy_client.is_ok() && phy_client->is_valid()) {
+      phy_.Bind(std::move(*phy_client));
+    } else if (phy_client.is_error() && phy_client.error_value() != ZX_ERR_NOT_FOUND) {
+      fdf::warn("xhci: Failed to connect to optional UsbPhy service: {}", phy_client);
+    }
+  }
   return ZX_OK;
 }
 
@@ -2162,6 +2182,32 @@ void UsbXhci::ResetController() {
   while (USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).CNR()) {
     zx::nanosleep(zx::deadline_after(zx::msec(1)));
   }
+  // Intel xHCI 1.2 §4.2, §5.4.1 Table 5-20 (R/S, HCRST), §5.4.2 Table 5-21
+  // (HCH, CNR): once HCRST and CNR clear while HCH == 1, notify the optional
+  // UsbPhy so platform PHY drivers can restore host-mode state before
+  // HciFinalize().
+  NotifyPhyConnectStatus();
+}
+
+void UsbXhci::NotifyPhyConnectStatus() {
+  if (!phy_.is_valid()) {
+    return;
+  }
+  auto res = phy_->ConnectStatusChanged({{.connected = true, .wake_lease = {}}});
+  if (res.is_ok()) {
+    return;
+  }
+  if (res.error_value().is_framework_error() &&
+      res.error_value().framework_error().is_peer_closed()) {
+    // Expected on platforms without an offered UsbPhy service or if the PHY
+    // disconnects during teardown. Clear the client so Stop() does not retain
+    // a closed channel.
+    fdf::debug("xhci: Optional UsbPhy channel closed after HCRST");
+    phy_ = {};
+    return;
+  }
+  fdf::warn("xhci: UsbPhy post-HCRST notification failed: {}",
+            res.error_value().FormatDescription());
 }
 
 zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_factory) {

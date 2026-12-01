@@ -6,6 +6,7 @@
 #define SRC_DEVICES_USB_DRIVERS_XHCI_USB_XHCI_H_
 
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
 #include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
@@ -504,6 +505,7 @@ class UsbXhci : public fdf::DriverBase2,
     fbl::AutoLock _(&ddk_interaction_lock_);
     return bus_.is_valid();
   }
+  bool HasPhyClientForTesting() const { return phy_.is_valid(); }
   void SetHubRemoveEnqueuedCompletionForTesting(std::shared_ptr<libsync::Completion> completion) {
     fbl::AutoLock _(&ddk_interaction_lock_);
     hub_remove_enqueued_for_testing_ = std::move(completion);
@@ -614,6 +616,15 @@ class UsbXhci : public fdf::DriverBase2,
 
   // PDev (if ARM)
   fdf::PDev pdev_;
+
+  // Declared before mmio_ and DMA members so non-clean teardown (~UsbXhci)
+  // closes phy_ only after hardware/DMA resources are released. Accessed only
+  // on the default driver dispatcher (InitMmio(), ResetController(), Stop());
+  // intentionally retained on halt-timeout Stop() until ~UsbXhci().
+  fidl::SyncClient<fuchsia_hardware_usb_phy::UsbPhy> phy_;
+  // Set on clean Stop() right before closing phy_ so ~UsbXhci() skips further
+  // MMIO reads once the PHY has been signaled that host teardown is complete.
+  bool stopped_cleanly_ = false;
 
   // MMIO buffer for communicating with the physical hardware
   // Must be optional to allow for asynchronous initialization,
@@ -728,6 +739,7 @@ class UsbXhci : public fdf::DriverBase2,
   // Init Helper Functions and Variables
   // Resets the xHCI controller. This should only be called during initialization.
   void ResetController();
+  void NotifyPhyConnectStatus();
   // Initializes PCI
   zx_status_t InitPci();
   // Initializes MMIO

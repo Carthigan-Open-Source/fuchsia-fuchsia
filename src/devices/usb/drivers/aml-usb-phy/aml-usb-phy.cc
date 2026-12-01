@@ -5,6 +5,7 @@
 #include "src/devices/usb/drivers/aml-usb-phy/aml-usb-phy.h"
 
 #include <fidl/fuchsia.hardware.usb.phy/cpp/common_types_format.h>
+#include <lib/driver/logging/cpp/logger.h>
 
 #include <soc/aml-common/aml-registers.h>
 
@@ -320,14 +321,6 @@ zx_status_t AmlUsbPhy::Init() {
   }
 
   return ZX_OK;
-}
-
-// PHY tuning based on connection state
-void AmlUsbPhy::ConnectStatusChanged(ConnectStatusChangedRequest& request,
-                                     ConnectStatusChangedCompleter::Sync& completer) {
-  // Handled by UTMI bus
-  dwc2_connected_ = request.connected();
-  completer.Reply(fit::ok());
 }
 
 }  // namespace aml_usb_phy

@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.driver.framework/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 
@@ -20,7 +21,8 @@ namespace aml_usb_phy {
 
 class AmlUsbPhyDevice : public fdf::DriverBase2 {
  public:
-  class ChildNode : public fidl::WireAsyncEventHandler<fuchsia_driver_framework::NodeController> {
+  class ChildNode : public fidl::WireAsyncEventHandler<fuchsia_driver_framework::NodeController>,
+                    public fidl::Server<fuchsia_hardware_usb_phy::UsbPhy> {
    public:
     explicit ChildNode(AmlUsbPhyDevice* parent, std::string_view name)
         : parent_(parent), name_(name) {}
@@ -41,6 +43,15 @@ class AmlUsbPhyDevice : public fdf::DriverBase2 {
     void on_fidl_error(fidl::UnbindInfo info) override;
     void handle_unknown_event(
         fidl::UnknownEventMetadata<fuchsia_driver_framework::NodeController> metadata) override {}
+
+    // fidl::Server<fuchsia_hardware_usb_phy::UsbPhy>
+    void ConnectStatusChanged(ConnectStatusChangedRequest& request,
+                              ConnectStatusChangedCompleter::Sync& completer) override;
+    void handle_unknown_method(
+        fidl::UnknownMethodMetadata<fuchsia_hardware_usb_phy::UsbPhy> metadata,
+        fidl::UnknownMethodCompleter::Sync& completer) override {
+      fdf::error("Unknown method {}", metadata.method_ordinal);
+    }
 
     UnPublishCompleter completer_ __TA_GUARDED(lock_);
 
@@ -79,6 +90,7 @@ class AmlUsbPhyDevice : public fdf::DriverBase2 {
 
   std::unique_ptr<AmlUsbPhy> device_;
 
+  // Declared after xhci_, dwc2_, and device_ so bindings close before they die.
   fidl::ServerBindingGroup<fuchsia_hardware_usb_phy::UsbPhy> bindings_;
   fidl::ClientEnd<fuchsia_driver_framework::Node> node_client_;
   fidl::WireClient<fuchsia_driver_framework::NodeController> controller_;

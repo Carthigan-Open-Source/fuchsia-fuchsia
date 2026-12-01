@@ -295,17 +295,45 @@ TEST_F(AmlUsbPhyTest, SetMode) {
 TEST_F(AmlUsbPhyTest, ConnectStatusChanged) {
   CheckDevices(std::vector<std::string>{"xhci"});
 
-  zx::result result = driver_test().Connect<fuchsia_hardware_usb_phy::Service::Device>("xhci");
-  ASSERT_OK(result);
+  zx::result xhci_phy = driver_test().Connect<fuchsia_hardware_usb_phy::Service::Device>("xhci");
+  ASSERT_OK(xhci_phy);
 
-  driver_test().runtime().PerformBlockingWork([usb_phy = std::move(result.value())]() {
-    fdf::Arena arena('TEST');
-    auto wire_result = fidl::WireCall(usb_phy).buffer(arena)->ConnectStatusChanged(true, {});
-    EXPECT_OK(wire_result.status());
-    ASSERT_TRUE(wire_result.value().is_ok());
-  });
+  auto call_connect_status = [this](fidl::UnownedClientEnd<fuchsia_hardware_usb_phy::UsbPhy> phy,
+                                    bool connected) -> zx::result<> {
+    return driver_test().runtime().PerformBlockingWork([phy, connected]() -> zx::result<> {
+      auto wire_result = fidl::WireCall(phy)->ConnectStatusChanged(connected, {});
+      if (!wire_result.ok()) {
+        return zx::error(wire_result.status());
+      }
+      if (wire_result.value().is_error()) {
+        return zx::error(wire_result.value().error_value());
+      }
+      return zx::ok();
+    });
+  };
 
+  ASSERT_OK(call_connect_status(xhci_phy->borrow(), true));
+  driver_test().RunInDriverContext([](auto& driver) { EXPECT_FALSE(driver.dwc2_connected()); });
+
+  TriggerInterruptAndCheckMode(fuchsia_hardware_usb_phy::Mode::kPeripheral);
+  CheckDevices(std::vector<std::string>{"xhci", "dwc2-phy"});
+
+  zx::result dwc2_phy =
+      driver_test().Connect<fuchsia_hardware_usb_phy::Service::Device>("dwc2-phy");
+  ASSERT_OK(dwc2_phy);
+
+  ASSERT_OK(call_connect_status(dwc2_phy->borrow(), true));
   driver_test().RunInDriverContext([](auto& driver) { EXPECT_TRUE(driver.dwc2_connected()); });
+
+  // Host-role "xhci" calls must not overwrite peripheral-role dwc2_connected_.
+  ASSERT_OK(call_connect_status(xhci_phy->borrow(), false));
+  driver_test().RunInDriverContext([](auto& driver) { EXPECT_TRUE(driver.dwc2_connected()); });
+
+  ASSERT_OK(call_connect_status(dwc2_phy->borrow(), false));
+  driver_test().RunInDriverContext([](auto& driver) { EXPECT_FALSE(driver.dwc2_connected()); });
+
+  ASSERT_OK(call_connect_status(xhci_phy->borrow(), true));
+  driver_test().RunInDriverContext([](auto& driver) { EXPECT_FALSE(driver.dwc2_connected()); });
 }
 
 // Returns the value of the `fuchsia.ID` property of `node`, if any.
