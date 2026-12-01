@@ -31,7 +31,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":vim3-devicetree-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.khadas.platform",
     ],
 )
 

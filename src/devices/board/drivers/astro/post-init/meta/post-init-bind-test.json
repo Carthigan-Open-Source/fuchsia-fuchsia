@@ -7,8 +7,15 @@
                 "name": "Match pbus",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\"",
-                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.POST_INIT"
+                    "fuchsia.COMPATIBLE": "\"google,astro-post-init\""
+                }
+            },
+            {
+                "expected": "abort",
+                "name": "Wrong compatible",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\"",
+                    "fuchsia.COMPATIBLE": "\"google,sherlock-post-init\""
                 }
             }
         ]

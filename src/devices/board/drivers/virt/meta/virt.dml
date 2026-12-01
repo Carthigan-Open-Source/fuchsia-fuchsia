@@ -10,8 +10,10 @@
         colocate: "true",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.QEMU",
-            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.QEMU",
+            compat: [
+                "qemu,arm64",
+                "qemu,riscv64",
+            ],
         },
     },
     use: [

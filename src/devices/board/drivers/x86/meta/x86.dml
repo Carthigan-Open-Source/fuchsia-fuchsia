@@ -9,8 +9,7 @@
         colocate: "true",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: "fuchsia.intel.platform.BIND_PLATFORM_DEV_VID.INTEL",
-            pid: "fuchsia.intel.platform.BIND_PLATFORM_DEV_PID.X86",
+            compat: "fuchsia,x64",
         },
     },
     capabilities: [

@@ -24,7 +24,7 @@ namespace {
 const zbi_platform_id_t kPlatformId = {
     .vid = PDEV_VID_KHADAS,
     .pid = PDEV_PID_VIM3,
-    .board_name = "vim3-dml",
+    .board_name = "vim3",
 };
 
 }  // namespace

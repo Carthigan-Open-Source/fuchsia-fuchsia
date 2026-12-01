@@ -15,10 +15,7 @@ fuchsia_driver_dml("virt-dml") {
 driver_bind_rules("virt_bind") {
   dml_label = ":virt-dml"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {

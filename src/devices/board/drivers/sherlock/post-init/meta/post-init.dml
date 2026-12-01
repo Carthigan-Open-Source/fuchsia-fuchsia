@@ -15,10 +15,7 @@
             name: "pbus",
             service: "fuchsia.hardware.platform.bus.Service",
             primary: true,
-            bind: {
-                vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                did: "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.POST_INIT",
-            },
+            bind: { compat: "google,sherlock-post-init" },
         },
         {
             name: "hw-id-0",

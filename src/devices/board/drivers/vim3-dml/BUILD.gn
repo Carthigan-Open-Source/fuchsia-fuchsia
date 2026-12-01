@@ -86,10 +86,7 @@ driver_bind_rules("vim3-dml-bind") {
   dml_label = ":gen-board-config"
   bind_output = "vim3-dml.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.khadas.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 resource("board-config") {

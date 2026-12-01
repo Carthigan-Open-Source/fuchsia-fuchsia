@@ -1,11 +1,18 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.platform.BIND_PLATFORM_DEV_PID.CROSVM",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.platform.BIND_PLATFORM_DEV_VID.CROSVM",
+            "fuchsia.COMPATIBLE": "\"google,crosvm\"",
             "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\""
         },
         "expected": "match",
-        "name": "Vendor"
+        "name": "Match"
+    },
+    {
+        "device": {
+            "fuchsia.COMPATIBLE": "\"qemu,arm64\"",
+            "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\""
+        },
+        "expected": "abort",
+        "name": "WrongPlatform"
     }
 ]

@@ -95,8 +95,7 @@
         ],
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS",
-            pid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3",
+            compat: "khadas,vim3",
         },
     },
     use: [

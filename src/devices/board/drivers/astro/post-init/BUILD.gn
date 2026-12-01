@@ -44,7 +44,6 @@ driver_bind_rules("astro-post-init-bind") {
   dml_label = ":post-init-dml"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.google.platform",
     "//src/devices/bind/fuchsia.gpio",
   ]
 }

@@ -1,6 +1,7 @@
 [
     {
         "device": {
+            "fuchsia.COMPATIBLE": "\"qemu,arm64\"",
             "fuchsia.Service": "\"fuchsia.hardware.i2c.Service\""
         },
         "expected": "abort",
@@ -8,11 +9,26 @@
     },
     {
         "device": {
-            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.platform.BIND_PLATFORM_DEV_PID.QEMU",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.platform.BIND_PLATFORM_DEV_VID.QEMU",
+            "fuchsia.COMPATIBLE": "\"qemu,arm64\"",
             "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\""
         },
         "expected": "match",
-        "name": "Vendor"
+        "name": "Arm64"
+    },
+    {
+        "device": {
+            "fuchsia.COMPATIBLE": "\"qemu,riscv64\"",
+            "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\""
+        },
+        "expected": "match",
+        "name": "Riscv64"
+    },
+    {
+        "device": {
+            "fuchsia.COMPATIBLE": "\"google,crosvm\"",
+            "fuchsia.Service": "\"fuchsia.hardware.platform.bus.Service\""
+        },
+        "expected": "abort",
+        "name": "WrongPlatform"
     }
 ]

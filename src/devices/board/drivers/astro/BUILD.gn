@@ -27,10 +27,7 @@ driver_bind_rules("astro-bind") {
   dml_label = ":astro-dml"
   bind_output = "astro.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.google.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("astro-driver") {

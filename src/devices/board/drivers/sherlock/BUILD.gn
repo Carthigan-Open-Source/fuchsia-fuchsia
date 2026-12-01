@@ -181,10 +181,7 @@ driver_bind_rules("sherlock-bind") {
   dml_label = ":sherlock-dml"
   bind_output = "sherlock.bindbc"
   tests = "meta/sherlock-bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.google.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 rustc_binary("driver-host-enumeration-test-sherlock-bin") {

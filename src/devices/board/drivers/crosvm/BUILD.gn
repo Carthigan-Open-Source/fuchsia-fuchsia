@@ -15,10 +15,7 @@ driver_bind_rules("crosvm-bind") {
   bind_output = "crosvm.bindbc"
   dml_label = ":crosvm-dml"
   tests = "meta/bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {

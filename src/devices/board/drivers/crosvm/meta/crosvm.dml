@@ -9,8 +9,7 @@
         colocate: "true",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.CROSVM",
-            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.CROSVM",
+            compat: "google,crosvm",
         },
     },
     capabilities: [

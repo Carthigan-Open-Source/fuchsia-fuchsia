@@ -11,8 +11,7 @@
         colocate: "true",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-            pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.SHERLOCK",
+            compat: "google,sherlock",
         },
     },
     use: [
