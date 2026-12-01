@@ -920,9 +920,22 @@ impl ComponentModelForAnalyzer {
         }
     }
 
-    pub fn collect_config_by_url(&self) -> anyhow::Result<BTreeMap<String, ConfigFields>> {
-        let mut configs = BTreeMap::new();
-        for instance in self.instances.values() {
+    /// Resolves the structured configuration of every component instance in the model, grouped
+    /// by component URL and then by moniker.
+    ///
+    /// A component URL can be instantiated at more than one moniker, and the values routed to an
+    /// instance by configuration capabilities depend on where it is in the topology, so instances
+    /// of the same URL can have different configuration. Every instance is returned separately so
+    /// that callers can check all of them.
+    pub fn collect_config_by_url(
+        &self,
+    ) -> anyhow::Result<BTreeMap<String, BTreeMap<Moniker, ConfigFields>>> {
+        // Visit instances in a stable order so that errors are reported deterministically.
+        let mut instances: Vec<_> = self.instances.iter().collect();
+        instances.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut configs: BTreeMap<String, BTreeMap<Moniker, ConfigFields>> = BTreeMap::new();
+        for (moniker, instance) in instances {
             let mut fields = match instance.config_fields() {
                 Some(f) => f.clone(),
                 None => {
@@ -954,7 +967,7 @@ impl ComponentModelForAnalyzer {
                     continue;
                 };
 
-                let new_field = config_encoder::ConfigField {
+                let mut new_field = config_encoder::ConfigField {
                     key: config.target_name.clone().into(),
                     value,
                     mutability: Default::default(),
@@ -969,11 +982,19 @@ impl ComponentModelForAnalyzer {
                     needs_key = false;
                 }
                 if needs_key {
+                    // Like component_manager, take the field's mutability from the component's
+                    // config schema instead of assuming that it can't be overridden at runtime.
+                    let decl_field = instance.decl.config.as_ref().and_then(|config_decl| {
+                        config_decl.fields.iter().find(|f| f.key == new_field.key)
+                    });
+                    if let Some(decl_field) = decl_field {
+                        new_field.mutability = decl_field.mutability;
+                    }
                     fields.fields.push(new_field);
                 }
             }
 
-            configs.insert(instance.url().to_string(), fields.clone());
+            configs.entry(instance.url().to_string()).or_default().insert(moniker.clone(), fields);
         }
         Ok(configs)
     }
@@ -1247,7 +1268,7 @@ mod tests {
         assert_eq!(model.len(), 1);
 
         let config = model.collect_config_by_url().unwrap();
-        let config = config.get(cm_url.as_str()).unwrap();
+        let config = config.get(cm_url.as_str()).unwrap().get(&Moniker::root()).unwrap();
         assert_eq!(config.fields.len(), 1);
         assert_eq!(config.fields[0].key.as_str(), "config");
         assert_eq!(config.fields[0].value, config_value);
@@ -1294,7 +1315,7 @@ mod tests {
         assert_eq!(model.len(), 1);
 
         let config = model.collect_config_by_url().unwrap();
-        let config = config.get(cm_url.as_str()).unwrap();
+        let config = config.get(cm_url.as_str()).unwrap().get(&Moniker::root()).unwrap();
         assert_eq!(config.fields.len(), 1);
         assert_eq!(config.fields[0].key.as_str(), "config");
         assert_eq!(config.fields[0].value, config_value);
@@ -1369,7 +1390,8 @@ mod tests {
         assert_eq!(model.len(), 2);
 
         let config = model.collect_config_by_url().unwrap();
-        let config = config.get(child_url.as_str()).unwrap();
+        let child_moniker = Moniker::parse_str("child").unwrap();
+        let config = config.get(child_url.as_str()).unwrap().get(&child_moniker).unwrap();
         assert_eq!(config.fields.len(), 1);
         assert_eq!(config.fields[0].key.as_str(), "config");
         assert_eq!(config.fields[0].value, package_value);
@@ -1409,6 +1431,135 @@ mod tests {
         assert_eq!(model.len(), 1);
 
         assert_matches!(model.collect_config_by_url(), Err(_));
+    }
+
+    // Builds a model with structure `root -- {first, second}` where both children have the same
+    // URL and are offered different values for the same configuration capability. Checks that the
+    // configuration of each instance is collected separately, rather than one instance's
+    // configuration replacing the other's.
+    #[fuchsia::test]
+    fn config_capability_differs_per_instance() {
+        let first_value: cm_rust::ConfigValue = cm_rust::ConfigSingleValue::Bool(false).into();
+        let second_value: cm_rust::ConfigValue = cm_rust::ConfigSingleValue::Bool(true).into();
+        let root_url = make_test_url("root");
+        let child_url = make_test_url("child");
+
+        let root_decl = ComponentDeclBuilder::new()
+            .child(ChildBuilder::new().name("first").url(child_url.as_str()))
+            .child(ChildBuilder::new().name("second").url(child_url.as_str()))
+            .capability(CapabilityBuilder::config().name("first_value").value(first_value.clone()))
+            .capability(
+                CapabilityBuilder::config().name("second_value").value(second_value.clone()),
+            )
+            .offer(
+                cm_rust_testing::OfferBuilder::config()
+                    .name("first_value")
+                    .target_name("my_config")
+                    .source(cm_rust::offer::OfferSource::Self_)
+                    .target_static_child("first"),
+            )
+            .offer(
+                cm_rust_testing::OfferBuilder::config()
+                    .name("second_value")
+                    .target_name("my_config")
+                    .source(cm_rust::offer::OfferSource::Self_)
+                    .target_static_child("second"),
+            )
+            .build();
+        let child_decl = ComponentDeclBuilder::new()
+            .use_(
+                UseBuilder::config()
+                    .name("my_config")
+                    .target_name("config")
+                    .source(cm_rust::UseSource::Parent)
+                    .config_type(cm_rust::ConfigValueType::Bool),
+            )
+            .config(cm_rust::ConfigDecl {
+                fields: Box::from([cm_rust::ConfigField {
+                    key: "config".into(),
+                    type_: cm_rust::ConfigValueType::Bool,
+                    mutability: Default::default(),
+                }]),
+                checksum: cm_rust::ConfigChecksum::Sha256([0; 32]),
+                value_source: cm_rust::ConfigValueSource::Capabilities(Default::default()),
+            })
+            .build();
+
+        let mut decl_map = HashMap::<Url, (ComponentDecl, Option<ConfigFields>)>::new();
+        decl_map.insert(root_url.clone(), (root_decl, None));
+        decl_map.insert(child_url.clone(), (child_decl, None));
+
+        let build_model_result = ModelBuilderForAnalyzer::new(root_url).build(
+            decl_map,
+            Arc::new(RuntimeConfig::default()),
+            Arc::new(component_id_index::Index::default()),
+        );
+        assert_eq!(build_model_result.errors.len(), 0);
+        assert!(build_model_result.model.is_some());
+        let model = build_model_result.model.unwrap();
+        assert_eq!(model.len(), 3);
+
+        let config = model.collect_config_by_url().unwrap();
+        let instances = config.get(child_url.as_str()).unwrap();
+        let values: Vec<_> = instances
+            .iter()
+            .map(|(moniker, config)| {
+                assert_eq!(config.fields.len(), 1);
+                assert_eq!(config.fields[0].key.as_str(), "config");
+                (moniker.to_string(), config.fields[0].value.clone())
+            })
+            .collect();
+        assert_eq!(
+            values,
+            vec![("first".to_string(), first_value), ("second".to_string(), second_value)]
+        );
+    }
+
+    // Checks that a field provided by a configuration capability has the mutability declared for
+    // it in the component's config schema.
+    #[fuchsia::test]
+    fn config_capability_uses_schema_mutability() {
+        let config_value: cm_rust::ConfigValue = cm_rust::ConfigSingleValue::Uint8(2).into();
+        let cm_url = make_test_url("root");
+
+        let decl = ComponentDeclBuilder::new()
+            .capability(CapabilityBuilder::config().name("my_config").value(config_value.clone()))
+            .use_(
+                UseBuilder::config()
+                    .name("my_config")
+                    .target_name("config")
+                    .source(cm_rust::UseSource::Self_)
+                    .config_type(cm_rust::ConfigValueType::Uint8),
+            )
+            .config(cm_rust::ConfigDecl {
+                fields: Box::from([cm_rust::ConfigField {
+                    key: "config".into(),
+                    type_: cm_rust::ConfigValueType::Uint8,
+                    mutability: cm_rust::ConfigMutability::PARENT,
+                }]),
+                checksum: cm_rust::ConfigChecksum::Sha256([0; 32]),
+                value_source: cm_rust::ConfigValueSource::Capabilities(Default::default()),
+            })
+            .build();
+
+        let mut decl_map = HashMap::<Url, (ComponentDecl, Option<ConfigFields>)>::new();
+        decl_map.insert(cm_url.clone(), (decl, None));
+
+        let build_model_result = ModelBuilderForAnalyzer::new(cm_url.clone()).build(
+            decl_map,
+            Arc::new(RuntimeConfig::default()),
+            Arc::new(component_id_index::Index::default()),
+        );
+        assert_eq!(build_model_result.errors.len(), 0);
+        assert!(build_model_result.model.is_some());
+        let model = build_model_result.model.unwrap();
+
+        let config = model.collect_config_by_url().unwrap();
+        let config = config.get(cm_url.as_str()).unwrap().get(&Moniker::root()).unwrap();
+        assert_eq!(config.fields.len(), 1);
+        assert_eq!(config.fields[0].key.as_str(), "config");
+        assert_eq!(config.fields[0].value, config_value);
+        assert_eq!(config.fields[0].mutability, cm_rust::ConfigMutability::PARENT);
     }
 
     // Builds a model with structure `root -- child` in which the child environment extends the root's.

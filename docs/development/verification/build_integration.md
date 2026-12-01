@@ -57,7 +57,8 @@ below). Any components or configuration values marked as transitional are only c
 found in the build, and are otherwise ignored. Components or values that are _not_ marked as
 transitional are required: non-transitional components must be present in the build output and
 each non-transitional configuration values must match the expected value denoted in the policy
-file.
+file. If a component URL is instantiated more than once in the component topology, the
+configuration of every instance must match the policy.
 
 For example, when adding a **new component** the policy file might look something like this:
 

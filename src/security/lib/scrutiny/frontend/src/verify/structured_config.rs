@@ -2,10 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use config_encoder::{ConfigField, ConfigFields};
 use config_value_file::field::config_value_from_json_value;
 use flyweights::FlyStr;
+use moniker::Moniker;
 use scrutiny_collection::model::DataModel;
 use scrutiny_collection::v2_component_model::V2ComponentModel;
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,41 @@ impl ExtractStructuredConfigController {
             .collect_config_by_url()
             .context("collecting configuration from model")?;
 
-        let components =
-            config_by_url.into_iter().map(|(url, fields)| (url, fields.into())).collect();
+        let mut components = BTreeMap::new();
+        for (url, instances) in config_by_url {
+            let fields = config_shared_by_instances(&url, instances)?;
+            components.insert(url, fields.into());
+        }
         Ok(ExtractStructuredConfigResponse { components, deps: deps.to_owned() })
     }
+}
+
+/// Returns the configuration of the component at `url`, which can only be represented by a single
+/// value if all of its instances have the same configuration.
+fn config_shared_by_instances(
+    url: &str,
+    instances: BTreeMap<Moniker, ConfigFields>,
+) -> Result<ConfigFields> {
+    let mut instances = instances.into_iter();
+    let Some((first_moniker, fields)) = instances.next() else {
+        bail!("no instances of `{url}` were found");
+    };
+    for (moniker, other_fields) in instances {
+        if other_fields != fields {
+            bail!(
+                "`{url}` has different configuration at `{first_moniker}` and `{moniker}`, so its \
+                configuration can't be extracted by URL"
+            );
+        }
+    }
+    Ok(fields)
 }
 
 /// Configuration extracted from a particular component topology.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ExtractStructuredConfigResponse {
-    /// A map from component URL to configuration values.
+    /// A map from component URL to configuration values, which are the same for every instance of
+    /// the component.
     pub components: BTreeMap<String, ComponentConfig>,
     /// Files read in the process of extracting configuration, for build integration.
     pub deps: HashSet<PathBuf>,
@@ -120,7 +146,7 @@ impl VerifyStructuredConfigController {
             .collect_config_by_url()
             .context("collecting configuration from model")?;
 
-        let errors = policy.verify(config_by_url);
+        let errors = policy.verify(&config_by_url);
 
         let mut deps = deps.clone();
         deps.insert(policy_path);
@@ -133,7 +159,7 @@ type ComponentUrl = String;
 
 /// Schema for a given product's structured configuration policy.
 ///
-/// Components are indexed by URL.
+/// Components are indexed by URL, and the policy for a component applies to every instance of it.
 ///
 /// Both components and their fields can be marked `transitional: true` which will allow
 /// verification to pass if the transitional component or field is not present. If the component or
@@ -150,19 +176,35 @@ pub struct StructuredConfigPolicy {
 }
 
 impl StructuredConfigPolicy {
-    /// Verify that the policy is correctly implemented by the provided components. Returns a map
-    /// from component URLs to verification errors.
+    /// Verify that the policy is correctly implemented by every instance of the provided
+    /// components. Returns a map from component URLs to verification errors.
     fn verify(
         &self,
-        config_by_url: BTreeMap<String, ConfigFields>,
-    ) -> BTreeMap<String, Vec<VerifyConfigError>> {
-        let mut errors: BTreeMap<String, Vec<VerifyConfigError>> = Default::default();
+        config_by_url: &BTreeMap<String, BTreeMap<Moniker, ConfigFields>>,
+    ) -> BTreeMap<ComponentUrl, ComponentErrors> {
+        let mut errors: BTreeMap<ComponentUrl, ComponentErrors> = Default::default();
 
         for (url, policy) in &self.components {
-            if let Some(config) = config_by_url.get(url) {
-                errors.entry(url.clone()).or_default().extend(policy.verify(config));
-            } else if !policy.transitional {
-                errors.entry(url.clone()).or_default().push(VerifyConfigError::ComponentNotFound);
+            match config_by_url.get(url).filter(|instances| !instances.is_empty()) {
+                Some(instances) => {
+                    // Instances of the same URL can be given different configuration values, so
+                    // each of them must be checked.
+                    let component_errors = errors.entry(url.clone()).or_default();
+                    for (moniker, config) in instances {
+                        let instance_errors = policy.verify(config);
+                        if !instance_errors.is_empty() {
+                            component_errors.instances.insert(moniker.to_string(), instance_errors);
+                        }
+                    }
+                }
+                None if !policy.transitional => {
+                    errors
+                        .entry(url.clone())
+                        .or_default()
+                        .component
+                        .push(VerifyConfigError::ComponentNotFound);
+                }
+                None => {}
             }
         }
 
@@ -267,7 +309,7 @@ impl FieldPolicy {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct VerifyStructuredConfigResponse {
     pub deps: HashSet<PathBuf>,
-    pub errors: BTreeMap<ComponentUrl, Vec<VerifyConfigError>>,
+    pub errors: BTreeMap<ComponentUrl, ComponentErrors>,
 }
 
 impl VerifyStructuredConfigResponse {
@@ -276,7 +318,22 @@ impl VerifyStructuredConfigResponse {
     }
 }
 
-fn aggregate_policy_errors(errors: &BTreeMap<String, Vec<VerifyConfigError>>) -> Result<()> {
+/// Errors found when verifying a component against the policy.
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ComponentErrors {
+    /// Errors which apply to the component as a whole, rather than to one of its instances.
+    pub component: Vec<VerifyConfigError>,
+    /// Errors in the configuration of each instance of the component, keyed by moniker.
+    pub instances: BTreeMap<String, Vec<VerifyConfigError>>,
+}
+
+impl ComponentErrors {
+    fn is_empty(&self) -> bool {
+        self.component.is_empty() && self.instances.values().all(|errors| errors.is_empty())
+    }
+}
+
+fn aggregate_policy_errors(errors: &BTreeMap<ComponentUrl, ComponentErrors>) -> Result<()> {
     let mut message = String::new();
 
     for (component, errors) in errors {
@@ -284,8 +341,17 @@ fn aggregate_policy_errors(errors: &BTreeMap<String, Vec<VerifyConfigError>>) ->
             continue;
         }
         writeln!(&mut message, "└── {component}")?;
-        for error in errors {
+        for error in &errors.component {
             writeln!(&mut message, "      └── {error}")?;
+        }
+        for (moniker, instance_errors) in &errors.instances {
+            if instance_errors.is_empty() {
+                continue;
+            }
+            writeln!(&mut message, "      └── instance `{moniker}`")?;
+            for error in instance_errors {
+                writeln!(&mut message, "            └── {error}")?;
+            }
         }
     }
 
@@ -323,6 +389,34 @@ mod tests {
     use maplit::btreemap;
     use serde_json::json;
 
+    /// The moniker of the instance created for each URL by `single_instances`.
+    const INSTANCE: &str = "core/foo";
+
+    /// Converts a map from component URL to configuration into the form returned by
+    /// `collect_config_by_url`, with a single instance of each URL at the moniker `INSTANCE`.
+    fn single_instances(
+        config_by_url: BTreeMap<String, ConfigFields>,
+    ) -> BTreeMap<String, BTreeMap<Moniker, ConfigFields>> {
+        config_by_url
+            .into_iter()
+            .map(|(url, fields)| {
+                (url, btreemap! { Moniker::parse_str(INSTANCE).unwrap() => fields })
+            })
+            .collect()
+    }
+
+    /// Returns configuration with a single `u8` field named "a".
+    fn config_with_a(value: u8) -> ConfigFields {
+        ConfigFields {
+            checksum: ConfigChecksum::Sha256([0u8; 32]),
+            fields: vec![ConfigField {
+                key: "a".into(),
+                value: ConfigValue::Single(ConfigSingleValue::Uint8(value)),
+                mutability: cm_rust::ConfigMutability::empty(),
+            }],
+        }
+    }
+
     #[test]
     fn basic_passing_policy() {
         let policy: StructuredConfigPolicy = serde_json::from_value(json! {{
@@ -348,7 +442,7 @@ mod tests {
             }
         };
 
-        aggregate_policy_errors(&policy.verify(config)).unwrap();
+        aggregate_policy_errors(&policy.verify(&single_instances(config))).unwrap();
     }
 
     #[test]
@@ -381,7 +475,7 @@ mod tests {
             }
         };
 
-        aggregate_policy_errors(&policy.verify(config)).unwrap();
+        aggregate_policy_errors(&policy.verify(&single_instances(config))).unwrap();
     }
 
     #[test]
@@ -409,9 +503,9 @@ mod tests {
             }
         };
 
-        let res = policy.verify(config);
+        let res = policy.verify(&single_instances(config));
         assert_eq!(
-            res["fuchsia-pkg://foo"][0],
+            res["fuchsia-pkg://foo"].instances[INSTANCE][0],
             VerifyConfigError::ValueMismatch {
                 field: "a".into(),
                 expected: ConfigValue::Single(ConfigSingleValue::Uint8(5)),
@@ -447,9 +541,9 @@ mod tests {
             }
         };
 
-        let res = policy.verify(config);
+        let res = policy.verify(&single_instances(config));
         assert_eq!(
-            res["fuchsia-pkg://foo"][0],
+            res["fuchsia-pkg://foo"].instances[INSTANCE][0],
             VerifyConfigError::ValueMismatch {
                 field: "a".into(),
                 expected: ConfigValue::Single(ConfigSingleValue::Uint8(5)),
@@ -487,9 +581,9 @@ mod tests {
             }
         };
 
-        let res = policy.verify(config);
+        let res = policy.verify(&single_instances(config));
         assert_eq!(
-            res["fuchsia-pkg://foo"][0],
+            res["fuchsia-pkg://foo"].instances[INSTANCE][0],
             VerifyConfigError::ValueMismatch {
                 field: "a".to_string(),
                 expected: ConfigValue::Single(ConfigSingleValue::Uint8(5)),
@@ -513,8 +607,8 @@ mod tests {
         .unwrap();
         let config = btreemap! {};
 
-        let res = policy.verify(config);
-        assert_eq!(res["fuchsia-pkg://foo"][0], VerifyConfigError::ComponentNotFound);
+        let res = policy.verify(&single_instances(config));
+        assert_eq!(res["fuchsia-pkg://foo"].component[0], VerifyConfigError::ComponentNotFound);
         aggregate_policy_errors(&res).unwrap_err();
     }
 
@@ -533,7 +627,7 @@ mod tests {
         .unwrap();
         let config = btreemap! {};
 
-        aggregate_policy_errors(&policy.verify(config)).unwrap();
+        aggregate_policy_errors(&policy.verify(&single_instances(config))).unwrap();
     }
 
     #[test]
@@ -557,9 +651,9 @@ mod tests {
             }
         };
 
-        let res = policy.verify(config);
+        let res = policy.verify(&single_instances(config));
         assert_eq!(
-            res["fuchsia-pkg://foo"][0],
+            res["fuchsia-pkg://foo"].instances[INSTANCE][0],
             VerifyConfigError::NoSuchField { field: "a".to_string() }
         );
         aggregate_policy_errors(&res).unwrap_err();
@@ -587,7 +681,7 @@ mod tests {
             }
         };
 
-        aggregate_policy_errors(&policy.verify(config)).unwrap();
+        aggregate_policy_errors(&policy.verify(&single_instances(config))).unwrap();
     }
 
     #[test]
@@ -615,10 +709,10 @@ mod tests {
             }
         };
 
-        let res = policy.verify(config);
+        let res = policy.verify(&single_instances(config));
         aggregate_policy_errors(&res).unwrap_err();
         assert_matches!(
-            &res["fuchsia-pkg://foo"][0],
+            &res["fuchsia-pkg://foo"].instances[INSTANCE][0],
             VerifyConfigError::TypeMismatch { field, .. } if field == "a"
         );
     }
@@ -648,13 +742,139 @@ mod tests {
             }
         };
 
-        let res = policy.verify(config);
+        let res = policy.verify(&single_instances(config));
         aggregate_policy_errors(&res).unwrap_err();
         assert_matches!(
-            &res["fuchsia-pkg://foo"][0],
+            &res["fuchsia-pkg://foo"].instances[INSTANCE][0],
             VerifyConfigError::MutableWithPolicy {
                 field, mutability
             } if field == "a" && mutability == &cm_rust::ConfigMutability::PARENT
         );
+    }
+
+    // When a component URL is instantiated more than once, routed configuration can give each
+    // instance different values, so every instance must be verified rather than just one of them.
+    #[test]
+    fn every_instance_is_verified() {
+        let policy: StructuredConfigPolicy = serde_json::from_value(json! {{
+            "components": {
+                "fuchsia-pkg://foo": {
+                    "fields": {
+                        "a": 5,
+                    },
+                },
+            },
+        }})
+        .unwrap();
+        let config = btreemap! {
+            "fuchsia-pkg://foo".to_string() => btreemap! {
+                Moniker::parse_str("compliant").unwrap() => config_with_a(5),
+                Moniker::parse_str("violating").unwrap() => config_with_a(10),
+            },
+        };
+
+        let res = policy.verify(&config);
+        assert_eq!(
+            res["fuchsia-pkg://foo"],
+            ComponentErrors {
+                component: vec![],
+                instances: btreemap! {
+                    "violating".to_string() => vec![VerifyConfigError::ValueMismatch {
+                        field: "a".to_string(),
+                        expected: ConfigValue::Single(ConfigSingleValue::Uint8(5)),
+                        observed: ConfigValue::Single(ConfigSingleValue::Uint8(10)),
+                    }],
+                },
+            }
+        );
+        aggregate_policy_errors(&res).unwrap_err();
+    }
+
+    #[test]
+    fn every_instance_passing_policy_passes() {
+        let policy: StructuredConfigPolicy = serde_json::from_value(json! {{
+            "components": {
+                "fuchsia-pkg://foo": {
+                    "fields": {
+                        "a": 5,
+                    },
+                },
+            },
+        }})
+        .unwrap();
+        let config = btreemap! {
+            "fuchsia-pkg://foo".to_string() => btreemap! {
+                Moniker::parse_str("first").unwrap() => config_with_a(5),
+                Moniker::parse_str("second").unwrap() => config_with_a(5),
+            },
+        };
+
+        aggregate_policy_errors(&policy.verify(&config)).unwrap();
+    }
+
+    #[test]
+    fn error_message_names_failing_instances() {
+        let policy: StructuredConfigPolicy = serde_json::from_value(json! {{
+            "components": {
+                "fuchsia-pkg://foo": {
+                    "fields": {
+                        "a": 5,
+                    },
+                },
+                "fuchsia-pkg://missing": {
+                    "fields": {
+                        "a": 5,
+                    },
+                },
+            },
+        }})
+        .unwrap();
+        let config = btreemap! {
+            "fuchsia-pkg://foo".to_string() => btreemap! {
+                Moniker::parse_str("compliant").unwrap() => config_with_a(5),
+                Moniker::parse_str("violating").unwrap() => config_with_a(10),
+            },
+        };
+
+        let message = aggregate_policy_errors(&policy.verify(&config)).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            concat!(
+                "Failed to validate config policy:\n",
+                "\n",
+                "└── fuchsia-pkg://foo\n",
+                "      └── instance `violating`\n",
+                "            └── `a` has a different value (10) than expected (5).\n",
+                "└── fuchsia-pkg://missing\n",
+                "      └── Component not found in the image.\n",
+            )
+        );
+    }
+
+    #[test]
+    fn extract_identical_instances() {
+        let instances = btreemap! {
+            Moniker::parse_str("first").unwrap() => config_with_a(5),
+            Moniker::parse_str("second").unwrap() => config_with_a(5),
+        };
+
+        assert_eq!(
+            config_shared_by_instances("fuchsia-pkg://foo", instances).unwrap(),
+            config_with_a(5)
+        );
+    }
+
+    #[test]
+    fn extract_divergent_instances_fails() {
+        let instances = btreemap! {
+            Moniker::parse_str("first").unwrap() => config_with_a(5),
+            Moniker::parse_str("second").unwrap() => config_with_a(10),
+        };
+
+        let err = config_shared_by_instances("fuchsia-pkg://foo", instances).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("fuchsia-pkg://foo"), "{message}");
+        assert!(message.contains("`first`"), "{message}");
+        assert!(message.contains("`second`"), "{message}");
     }
 }

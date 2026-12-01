@@ -91,10 +91,12 @@ def main() -> None:
     stderr = output.stderr.decode("UTF-8")
     expected_error = f"""
 └── fuchsia-pkg://fuchsia.com/{package_name}#meta/{component_name}.cm
-      └── `asserted_by_scrutiny_test` has a different value ("{expected_value_in_policy}") than expected ("not the string that was configured").
+      └── instance `core/{component_name}`
+            └── `asserted_by_scrutiny_test` has a different value ("{expected_value_in_policy}") than expected ("not the string that was configured").
 └── fuchsia-pkg://fuchsia.com/{packaged_config_package_name}#meta/{packaged_config_component_name}.cm
-      └── `immutable_packaged_config` has a different value ("{expected_value_in_policy}") than expected ("not the string that was packaged").
-      └── `mutable_by_parent_config` has an expected value in the policy which could be overridden at runtime by ConfigMutability(PARENT)."""
+      └── instance `core/{component_name}/scrutiny_test_collection:{packaged_config_component_name}`
+            └── `immutable_packaged_config` has a different value ("{expected_value_in_policy}") than expected ("not the string that was packaged").
+            └── `mutable_by_parent_config` has an expected value in the policy which could be overridden at runtime by ConfigMutability(PARENT)."""
     test.assertIn(
         expected_error, stderr, "error message must contain expected failures"
     )
