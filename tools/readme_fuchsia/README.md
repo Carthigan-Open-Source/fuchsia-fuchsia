@@ -8,7 +8,11 @@ and `//tools/check-licenses`.
 
 ## Using `readme_fuchsia`
 
--   **CLI User Guide**:
+-   **User Guides**:
+    -   [Overview & Presubmit Guide (`docs/users/overview.md`)](docs/users/overview.md):
+        How `readme_fuchsia` supports security reviews, freshness tracking, and
+        license compliance, and how `static_checks` / SHAC presubmit checks
+        work.
     -   [CLI Usage (`docs/users/cli.md`)](docs/users/cli.md): Building and
         running `fx readme_fuchsia` (`validate`, `format`, `get`, `set`, `add`),
         multi-block targeting (`--block`), SHAC JSON findings output, and
@@ -39,5 +43,7 @@ and `//tools/check-licenses`.
     boundaries, file-by-file internals, reflection-driven schema rules (adding
     or removing directives), SHAC/check-licenses integration, and concern
     ownership.
+-   [PRD (`docs/designs/0000_prd.md`)](docs/designs/0000_prd.md): Product
+    motivation, downstream consumers, goals, and non-goals.
 -   [Design Docs](docs/designs/README.md): Conceptual design documents
     explaining non-trivial evolutions (*what* and *why*).

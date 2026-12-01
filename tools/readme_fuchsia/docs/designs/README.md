@@ -1,6 +1,6 @@
 # `readme_fuchsia` Design Documents
 
-This directory holds sequential design documents (`NNNN-<slug>.md`) for
+This directory holds sequential design documents (`NNNN_<slug>.md`) for
 non-trivial changes to `//tools/readme_fuchsia/`.
 
 ## Authoring Rules

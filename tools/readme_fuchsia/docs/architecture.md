@@ -25,13 +25,26 @@ depends only on the Go standard library.
         `fx`.
     -   `//tools/devshell/contrib/readme_fuchsia`: Thin bash wrapper executing
         `$(get_host_tools_dir)/readme_fuchsia` via `fx readme_fuchsia`.
-    -   `//scripts/shac/readme_fuchsia.star`: SHAC presubmit check filtering
-        affected `README.fuchsia` files against `assets/allowlist.json` and
-        invoking `readme_fuchsia validate -findings_file <tmp> <file>`.
+    -   `//bundles/buildbot/static_checks`: Buildbot host-tool bundle including
+        `//tools/readme_fuchsia` so the compiled binary is available to SHAC in
+        presubmit.
+    -   `//scripts/shac/readme_fuchsia.star` (registered in
+        `//scripts/shac/main.star`): SHAC presubmit check
+        (`readme_fuchsia_required_fields`) filtering affected `README.fuchsia`
+        files against `assets/allowlist.json` and invoking
+        `readme_fuchsia validate -findings_file <tmp> <file>`.
+    -   `//scripts/shac/third_party_readme.star`: Companion SHAC check
+        (`third_party_readme_update`) requiring `README.fuchsia` updates
+        alongside `third_party/**` edits so `Revision` stays fresh, delegating
+        field validation to `readme_fuchsia_required_fields`.
     -   `//tools/check-licenses/readme`: Imports
         `go.fuchsia.dev/fuchsia/tools/readme_fuchsia` as a library, aliasing
         `Readme` and `UnknownField` and layering repository-wide discovery,
         policy config lookup, and language-specific generators on top.
+    -   `//build/licenses/python/readme_fuchsia.py`: Independent Python parser
+        used during GN SPDX generation (`Name` and repeated single-path
+        `License File` lines). Keep canonical formatting compatible with it
+        when changing file syntax.
 -   **Zero external Go dependencies**: Neither the library nor the CLI imports
     third-party Go modules, keeping host builds fast and hermetic.
 
@@ -127,19 +140,42 @@ or `formatter.go`.
 
 ## 4. Cross-Cutting Flows
 
-### 4.1 SHAC Static Analysis Integration
+### 4.1 Presubmit, Static-Checks & SHAC Integration
 
-1.  `//scripts/shac/readme_fuchsia.star` collects affected `README.fuchsia`
-    files and filters out paths matching `assets/allowlist.json`.
-2.  For each remaining file, SHAC executes
-    `readme_fuchsia validate -findings_file <tempfile> <file>`.
+1.  `//bundles/buildbot/static_checks/BUILD.gn` builds `//tools/readme_fuchsia`
+    as a host tool for presubmit static-checks builders.
+2.  `//scripts/shac/main.star` registers two complementary checks:
+    -   `third_party_readme_update` (`//scripts/shac/third_party_readme.star`)
+        ensures changes under `third_party/**` (excluding
+        `third_party/rust_crates/**`) also update their enclosing
+        `README.fuchsia` (unless waived via `Skip-Readme-Check: <reason>`),
+        keeping `Revision` current for freshness tracking.
+    -   `readme_fuchsia_required_fields` (`//scripts/shac/readme_fuchsia.star`)
+        collects affected `README.fuchsia` files, filters out paths matching
+        `assets/allowlist.json`, and executes
+        `readme_fuchsia validate -findings_file <tempfile> <file>`.
 3.  `cmd/validate_cmd.go` runs `ParseFile` -> `ValidateWithOptions` and
     serializes all returned `Finding` values as a JSON array to `<tempfile>`.
 4.  SHAC decodes each `Finding` (`code`, `filepath`, `line`, `end_line`, `col`,
     `end_col`, `level`, `message`, `replacements`) and emits inline Gerrit
     findings with optional auto-fix suggestions.
 
-### 4.2 Virtual README & Project Root Resolution
+### 4.2 Downstream Metadata Consumers
+
+Validated `README.fuchsia` directives feed external consumers beyond
+`//tools/check-licenses`:
+
+-   **Security reviews & vulnerability scanning**: `URL` + `Revision` or
+    `CPEPrefix` + `Version` enable upstream CVE/NVD scanning, and
+    `Security Critical` (`yes`/`no`) informs security impact assessment.
+-   **Third-party freshness dashboard**: Reads `Revision` (and optional
+    `Version` for release-based comparison) to monitor upstream drift.
+-   **GN SPDX generation (`//build/licenses/python/readme_fuchsia.py`)**:
+    Independently parses `Name:` and repeated single-path `License File:`
+    entries, which is why `formatter.go` prints each `License File` on its own
+    line rather than comma-separated.
+
+### 4.3 Virtual README & Project Root Resolution
 
 -   When `projectRoot` is empty, `ResolveProjectRoot` checks whether
     `readmePath` contains `tools/check-licenses/assets/readmes/`. If so, it
@@ -152,7 +188,7 @@ or `formatter.go`.
     containing `README.fuchsia` itself (plus `Location` when present on disk)
     so generated notices can live alongside Virtual READMEs.
 
-### 4.3 Missing-License Policy Exceptions
+### 4.4 Missing-License Policy Exceptions
 
 -   `ValidateWithOptions` evaluates missing `License` / `License File`
     exemptions on non-first-party blocks through `ValidateOptions`:
@@ -187,9 +223,13 @@ or `formatter.go`.
     -   Policy exception management (`fx check-licenses policy add`) and
         ecosystem-specific `README.fuchsia` generation (`rust.go`, `dart.go`,
         `golib.go`).
--   **`//scripts/shac/readme_fuchsia.star` owns**:
-    -   SCM affected-file discovery, allowlist filtering, and SHAC finding
-        emission.
+-   **`//scripts/shac/readme_fuchsia.star` & `third_party_readme.star` own**:
+    -   SCM affected-file discovery, `third_party/**` update enforcement
+        (`Skip-Readme-Check:` handling), allowlist filtering, and SHAC finding
+        emission (built via `//bundles/buildbot/static_checks`).
+-   **`//build/licenses/python/readme_fuchsia.py` owns**:
+    -   Lightweight Python parsing of `Name` and `License File` during GN SPDX
+        collection.
 -   **`//docs/development/source_code/third-party-metadata.md` owns**:
     -   Public Fuchsia contributor policy and prose documentation of directive
         meanings.

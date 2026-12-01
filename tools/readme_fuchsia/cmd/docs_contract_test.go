@@ -126,7 +126,7 @@ func TestDocsNoMarkdownTablesAndIndexed(t *testing.T) {
 			t.Errorf("AGENTS.md Documentation Index links %q, which is missing from test data (add new docs to docs_contract_test_data in BUILD.bazel or remove stale links): %v", target, err)
 		}
 	}
-	if wantMin := 7; seen < wantMin {
+	if wantMin := 9; seen < wantMin {
 		t.Errorf("inspected %d Markdown files, want >= %d", seen, wantMin)
 	}
 }

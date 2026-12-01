@@ -93,9 +93,11 @@ host_test_data_map(
             "README.md",
             "cmd/README.md",
             "docs/architecture.md",
+            "docs/designs/0000_prd.md",
             "docs/designs/README.md",
             "docs/ontology.md",
             "docs/users/cli.md",
+            "docs/users/overview.md",
         ]
     },
     target_compatible_with = HOST_OS_CONSTRAINTS,

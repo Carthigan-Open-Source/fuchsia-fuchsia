@@ -48,7 +48,7 @@ public `README.fuchsia` syntax reference see
     -   Keep end-user guides (`docs/users/`), conceptual and system docs
         (`docs/ontology.md`, `docs/architecture.md`, `docs/designs/`), and
         coding-agent instructions (`AGENTS.md`) strictly separate.
-    -   Design documents (`docs/designs/NNNN-<slug>.md`) explain **what** the
+    -   Design documents (`docs/designs/NNNN_<slug>.md`) explain **what** the
         tool does and **why** (context, goals, non-goals, conceptual model,
         invariants, trade-offs). Omit code snippets, struct definitions, and
         multi-CL plans.
@@ -83,7 +83,10 @@ public `README.fuchsia` syntax reference see
     ```
 
 -   **Verify downstream consumers** whenever changing exported Go types,
-    `Finding` JSON fields, `Parse`, `Validate`, or `Format`:
+    `Finding` JSON fields, `Parse`, `Validate`, `Format`, or CLI flags/exit
+    codes (note that `//bundles/buildbot/static_checks` builds this binary for
+    SHAC and `//build/licenses/python/readme_fuchsia.py` independently parses
+    `Name` and repeated `License File` lines):
 
     ```bash
     fx bazel test --config=host //tools/check-licenses:tests
@@ -117,12 +120,19 @@ Maintain this list of all documentation files under `//tools/readme_fuchsia/`
         `options`, `commandSpecs`, exit codes, and SHAC JSON findings wire
         contract).
 -   **User Guides (`docs/users/`)**:
+    -   [`docs/users/overview.md`](docs/users/overview.md): Contributor
+        overview covering security/freshness/licensing purpose, `static_checks`
+        and SHAC integration (`readme_fuchsia_required_fields` and
+        `third_party_readme_update`), and local presubmit remediation.
     -   [`docs/users/cli.md`](docs/users/cli.md): `fx readme_fuchsia`
         subcommands (`validate`, `format`, `get`, `set`, `add`), flags,
         multi-block targeting, and policy exception workflows.
 -   **Design Documents (`docs/designs/`)**:
     -   [`docs/designs/README.md`](docs/designs/README.md): Authoring rules and
-        naming convention (`NNNN-<slug>.md`) for design documents.
+        naming convention (`NNNN_<slug>.md`) for design documents.
+    -   [`docs/designs/0000_prd.md`](docs/designs/0000_prd.md): Product
+        requirements, downstream consumers (vulnerability scanning, security
+        reviews, freshness tracking, license compliance), goals, and non-goals.
 -   **Templates, Assets & External Touchpoints**:
     -   [`README.fuchsia.template`](README.fuchsia.template): Annotated
         canonical `README.fuchsia` template.
@@ -132,7 +142,19 @@ Maintain this list of all documentation files under `//tools/readme_fuchsia/`
         Public Fuchsia documentation for `README.fuchsia` syntax and policy.
     -   [`//tools/devshell/contrib/readme_fuchsia`](/tools/devshell/contrib/readme_fuchsia):
         `fx readme_fuchsia` wrapper script.
+    -   [`//bundles/buildbot/static_checks/BUILD.gn`](/bundles/buildbot/static_checks/BUILD.gn):
+        Buildbot static-checks bundle wiring `//tools/readme_fuchsia` into
+        presubmit.
+    -   [`//scripts/shac/main.star`](/scripts/shac/main.star): SHAC check
+        registration entry point.
     -   [`//scripts/shac/readme_fuchsia.star`](/scripts/shac/readme_fuchsia.star):
-        SHAC static analysis check invoking `readme_fuchsia validate`.
+        SHAC `readme_fuchsia_required_fields` check invoking
+        `readme_fuchsia validate`.
+    -   [`//scripts/shac/third_party_readme.star`](/scripts/shac/third_party_readme.star):
+        Companion SHAC `third_party_readme_update` check enforcing
+        `README.fuchsia` updates on `third_party/**` changes.
     -   [`//tools/check-licenses/readme/`](/tools/check-licenses/readme/):
         `check-licenses` adapter wrapping `readme_fuchsia`.
+    -   [`//build/licenses/python/readme_fuchsia.py`](/build/licenses/python/readme_fuchsia.py):
+        Independent Python `README.fuchsia` parser used during GN SPDX
+        generation.
