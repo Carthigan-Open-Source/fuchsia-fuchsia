@@ -4606,7 +4606,7 @@ completion_status: STATUS_CACHE_HIT
         with contextlib.redirect_stdout(f):
             remote_action._diagnose_reproxy_error_line(line)
         self.assertIn(
-            "You might not have permssion to access the RBE instance",
+            "You might not have permission to access the RBE instance",
             f.getvalue(),
         )
 
