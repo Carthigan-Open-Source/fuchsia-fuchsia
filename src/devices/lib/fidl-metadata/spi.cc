@@ -17,9 +17,6 @@ zx::result<std::vector<uint8_t>> SpiChannelsToFidl(const uint32_t bus_id,
     chan.Allocate(allocator);
 
     chan.set_cs(channels[i].cs);
-    chan.set_pid(channels[i].pid);
-    chan.set_did(channels[i].did);
-    chan.set_vid(channels[i].vid);
     if (channels[i].global_id.has_value()) {
       chan.set_global_id(*channels[i].global_id);
     }

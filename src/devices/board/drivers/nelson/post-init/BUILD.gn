@@ -66,7 +66,6 @@ fuchsia_cc_driver("post-init-driver") {
     "//sdk/lib/stdcompat",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.gpio:fuchsia.gpio_cpp",
-    "//src/devices/bind/fuchsia.infineon.platform:fuchsia.infineon.platform_cpp",
     "//src/devices/lib/amlogic",
     "//src/devices/lib/driver:driver_runtime",
     "//src/graphics/display/lib/device-protocol-display",

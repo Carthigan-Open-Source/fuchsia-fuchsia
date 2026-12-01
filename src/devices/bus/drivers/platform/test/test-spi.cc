@@ -21,11 +21,7 @@ namespace fpbus = fuchsia_hardware_platform_bus;
 namespace {
 using spi_channel_t = fidl_metadata::spi::Channel;
 
-static const spi_channel_t spi_channels[] = {{.cs = 0,
-                                              // VID/PID/DID unused.
-                                              .vid = 0,
-                                              .pid = 0,
-                                              .did = 0}};
+static const spi_channel_t spi_channels[] = {{.cs = 0}};
 
 }  // namespace
 

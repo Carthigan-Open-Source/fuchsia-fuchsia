@@ -15,7 +15,6 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
-#include <bind/fuchsia/infineon/platform/cpp/bind.h>
 #include <soc/aml-s905d3/s905d3-gpio.h>
 
 #include "sdk/lib/driver/component/cpp/composite_node_spec.h"
@@ -346,17 +345,9 @@ zx::result<> PostInit::AddSelinaCompositeNode(const fdf::Namespace& incoming) {
       fdf::MakeAcceptBindRule(bind_fuchsia::ID, kSelinaSpiGlobalId),
   };
 
-  // Dual-emit COMPATIBLE alongside legacy PLATFORM_DEV_{VID,PID,DID} so the vendor selina_radar
-  // driver can soft-transition off VID/PID/DID.
   const std::vector<fuchsia_driver_framework::NodeProperty2> spi_properties{
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.spi.Service"),
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "infineon,bgt60tr13c"),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                         bind_fuchsia_infineon_platform::BIND_PLATFORM_DEV_VID_INFINEON),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                         bind_fuchsia_infineon_platform::BIND_PLATFORM_DEV_PID_BGT60TR13C),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                         bind_fuchsia_infineon_platform::BIND_PLATFORM_DEV_DID_RADAR_SENSOR),
   };
 
   const std::vector<fuchsia_driver_framework::BindRule2> irq_gpio_rules{

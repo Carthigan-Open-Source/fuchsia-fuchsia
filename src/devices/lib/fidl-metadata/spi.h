@@ -16,11 +16,6 @@
 namespace fidl_metadata::spi {
 struct Channel {
   uint32_t cs;
-
-  uint32_t vid;
-  uint32_t pid;
-  uint32_t did;
-
   std::optional<uint32_t> global_id = std::nullopt;
 };
 

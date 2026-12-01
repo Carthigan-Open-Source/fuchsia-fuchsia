@@ -47,18 +47,6 @@
                                     type: "integer",
                                     fuchsia_type: "uint32",
                                 },
-                                vid: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                pid: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                did: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
                                 max_frequency_hz: {
                                     type: "integer",
                                     fuchsia_type: "uint32",

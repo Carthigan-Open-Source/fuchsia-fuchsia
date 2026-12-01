@@ -33,14 +33,6 @@ static void check_encodes(uint32_t bus_id,
   for (size_t i = 0; i < spi_channels.size(); i++) {
     ASSERT_TRUE(channels[i].has_cs());
     ASSERT_EQ(channels[i].cs(), spi_channels[i].cs);
-    if (spi_channels[i].did || spi_channels[i].vid || spi_channels[i].pid) {
-      ASSERT_TRUE(channels[i].has_vid());
-      ASSERT_EQ(channels[i].vid(), spi_channels[i].vid);
-      ASSERT_TRUE(channels[i].has_pid());
-      ASSERT_EQ(channels[i].pid(), spi_channels[i].pid);
-      ASSERT_TRUE(channels[i].has_did());
-      ASSERT_EQ(channels[i].did(), spi_channels[i].did);
-    }
     if (spi_channels[i].global_id.has_value()) {
       ASSERT_TRUE(channels[i].has_global_id());
       ASSERT_EQ(channels[i].global_id(), *spi_channels[i].global_id);
@@ -50,7 +42,7 @@ static void check_encodes(uint32_t bus_id,
   }
 }
 
-TEST(SpiMetadataTest, TestEncodeNoPlatformIDs) {
+TEST(SpiMetadataTest, TestEncodeOneChannel) {
   static constexpr fidl_metadata::spi::Channel kSpiChannels[] = {{
       .cs = 0,
       .global_id = 7,
@@ -63,24 +55,14 @@ TEST(SpiMetadataTest, TestEncodeManyChannels) {
   static constexpr fidl_metadata::spi::Channel kSpiChannels[] = {
       {
           .cs = 4,
-
-          .vid = 10,
-          .pid = 9,
-          .did = 8,
+          .global_id = 10,
       },
       {
           .cs = 2,
-
-          .vid = 8,
-          .pid = 9,
-          .did = 9,
+          .global_id = 8,
       },
       {
           .cs = 1,
-
-          .vid = 0,
-          .pid = 0,
-          .did = 0,
       },
   };
 

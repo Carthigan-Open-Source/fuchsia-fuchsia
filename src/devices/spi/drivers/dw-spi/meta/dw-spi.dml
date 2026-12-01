@@ -18,9 +18,6 @@
                     properties: {
                         cs: { type: "uint32" },
                         id: { type: "uint32" },
-                        vid: { type: "uint32" },
-                        pid: { type: "uint32" },
-                        did: { type: "uint32" },
                         max_frequency_hz: { type: "uint32" },
                         cs_polarity_high: { type: "bool" },
                         word_length_bits: { type: "uint8" },

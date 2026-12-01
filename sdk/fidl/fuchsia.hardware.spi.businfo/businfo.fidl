@@ -15,13 +15,6 @@ type SpiChannel = table {
     /// Chip select number for the device.
     1: cs uint32;
 
-    /// Vendor ID. Used when binding via platform bus device IDs.
-    2: vid uint32;
-    /// Product ID. Used when binding via platform bus device IDs.
-    3: pid uint32;
-    /// Device ID. Used when binding via platform bus device IDs.
-    4: did uint32;
-
     // Bus configuration.
     /// Chip select polarity: true == high, false == low.
     5: cs_polarity_high bool;

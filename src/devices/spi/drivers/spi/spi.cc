@@ -30,9 +30,6 @@ fuchsia_hardware_spi_businfo::SpiBusMetadata ConvertMetadata(
   for (const auto& c : generic.channels) {
     channels.push_back(fuchsia_hardware_spi_businfo::SpiChannel{{
         .cs = c.cs,
-        .vid = c.vid,
-        .pid = c.pid,
-        .did = c.did,
         .cs_polarity_high = c.cs_polarity_high,
         .word_length_bits = c.word_length_bits,
         .is_bus_controller = c.is_bus_controller,
@@ -184,9 +181,6 @@ zx::result<> SpiDriver::AddChildren(const fuchsia_hardware_spi_businfo::SpiBusMe
   bool has_siblings = channels.size() > 1;
   for (const auto& channel : channels) {
     const auto cs = channel.cs().value_or(0);
-    const auto vid = channel.vid().value_or(0);
-    const auto pid = channel.pid().value_or(0);
-    const auto did = channel.did().value_or(0);
 
     char name[20];
     snprintf(name, sizeof(name), "spi-%u-%u", bus_id_, cs);
@@ -247,11 +241,6 @@ zx::result<> SpiDriver::AddChildren(const fuchsia_hardware_spi_businfo::SpiBusMe
     };
     if (channel.global_id().has_value()) {
       props.push_back(fdf::MakeProperty2(arena, bind_fuchsia::ID, *channel.global_id()));
-    }
-    if (vid || pid || did) {
-      props.push_back(fdf::MakeProperty2(arena, bind_fuchsia::PLATFORM_DEV_VID, vid));
-      props.push_back(fdf::MakeProperty2(arena, bind_fuchsia::PLATFORM_DEV_PID, pid));
-      props.push_back(fdf::MakeProperty2(arena, bind_fuchsia::PLATFORM_DEV_DID, did));
     }
 
     auto connector = dev->BindDevfs();

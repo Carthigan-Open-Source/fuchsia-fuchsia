@@ -382,8 +382,7 @@ class TestEnvironment : public fdf_testing::Environment {
     std::vector<fuchsia_hardware_spi_businfo::SpiChannel> channels;
     channels.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
-      channels.emplace_back(
-          fuchsia_hardware_spi_businfo::SpiChannel{{.cs = i, .vid = 0, .pid = 0, .did = 0}});
+      channels.emplace_back(fuchsia_hardware_spi_businfo::SpiChannel{{.cs = i}});
     }
 
     spi_metadata_ = fuchsia_hardware_spi_businfo::SpiBusMetadata(
@@ -1022,9 +1021,6 @@ TEST_F(SpiDeviceTest, DictionaryMetadataTest) {
   constexpr uint32_t kCs1 = 1;
   constexpr uint32_t kGlobalId0 = 42;
   constexpr uint32_t kGlobalId1 = 99;
-  constexpr uint32_t kVid = 1;
-  constexpr uint32_t kPid = 2;
-  constexpr uint32_t kDid = 3;
 
   std::vector<fuchsia_driver_metadata::DictionaryEntry> entries;
   entries.emplace_back("provider", fuchsia_driver_metadata::DictionaryValue::WithInt64(kBusId));
@@ -1037,9 +1033,6 @@ TEST_F(SpiDeviceTest, DictionaryMetadataTest) {
   entries.emplace_back("channels.1.cs", fuchsia_driver_metadata::DictionaryValue::WithInt64(kCs1));
   entries.emplace_back("channels.1.id",
                        fuchsia_driver_metadata::DictionaryValue::WithInt64(kGlobalId1));
-  entries.emplace_back("channels.1.vid", fuchsia_driver_metadata::DictionaryValue::WithInt64(kVid));
-  entries.emplace_back("channels.1.pid", fuchsia_driver_metadata::DictionaryValue::WithInt64(kPid));
-  entries.emplace_back("channels.1.did", fuchsia_driver_metadata::DictionaryValue::WithInt64(kDid));
 
   fuchsia_driver_metadata::Dictionary dict{{.entries = std::move(entries)}};
 
@@ -1092,9 +1085,6 @@ TEST_F(SpiDeviceTest, DictionaryMetadataTest) {
         return it->value().int_value().value();
       };
       EXPECT_EQ(find_int_prop(bind_fuchsia::ID), kGlobalId1);
-      EXPECT_EQ(find_int_prop(bind_fuchsia::PLATFORM_DEV_VID), kVid);
-      EXPECT_EQ(find_int_prop(bind_fuchsia::PLATFORM_DEV_PID), kPid);
-      EXPECT_EQ(find_int_prop(bind_fuchsia::PLATFORM_DEV_DID), kDid);
     }
   });
 
