@@ -218,7 +218,8 @@ class AsyncBaseTestClass(_AsyncBaseTestClassMeta):
                 # from a synchronous context. Run the future on the global
                 # event loop.
                 if loop is None:
-                    return _run_until_complete(test_logic(*t_args, **t_kwargs))
+                    _run_until_complete(test_logic(*t_args, **t_kwargs))
+                    return
                 # This case indicates the test method was called from an async context,
                 # but only Mobly calls test methods, and Mobly always calls them
                 # from a synchronous context. Therefore, reaching this case indicates
@@ -228,10 +229,9 @@ class AsyncBaseTestClass(_AsyncBaseTestClassMeta):
                         "Test logic was called from an active coroutine context, implying it wasn't called by Mobly."
                     )
 
-            return super().generate_tests(
-                wrapper, name_func, arg_sets, uid_func
-            )
-        return super().generate_tests(test_logic, name_func, arg_sets, uid_func)
+            super().generate_tests(wrapper, name_func, arg_sets, uid_func)
+            return
+        super().generate_tests(test_logic, name_func, arg_sets, uid_func)
 
     async def register_controller(
         self, module: Any, required: bool = True, min_number: int = 1

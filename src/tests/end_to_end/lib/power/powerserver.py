@@ -36,12 +36,7 @@ _MEASUREPOWER_PATH_ENV_VARIABLE = "MEASUREPOWER_PATH"
 
 
 def weighted_average(arr: Iterable[float], weights: Iterable[int]) -> float:
-    return sum(
-        itertools.starmap(
-            operator.mul,
-            zip(arr, weights, strict=True),
-        )
-    ) / sum(weights)
+    return sum(a * w for a, w in zip(arr, weights, strict=True)) / sum(weights)
 
 
 def normalize(lst: Iterable[float]) -> list[float]:

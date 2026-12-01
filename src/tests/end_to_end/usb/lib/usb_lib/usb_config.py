@@ -20,7 +20,7 @@ import logging
 import re
 import shlex
 import time
-from typing import Any
+from typing import Any, TypeGuard
 
 from honeydew import errors as honeydew_errors
 from honeydew.fuchsia_device import fuchsia_device
@@ -73,9 +73,11 @@ def _strip_serial_noise(output: str) -> str:
     return cleaned
 
 
-def _is_valid_config_payload(value: Any) -> bool:
+def _is_valid_config_payload(value: Any) -> TypeGuard[dict[str, Any]]:
     """Return True if `value` matches the `usb-cli get-config` JSON schema."""
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not all(
+        isinstance(k, str) for k in value
+    ):
         return False
     if "configurations" in value:
         configs = value["configurations"]

@@ -173,6 +173,27 @@ class UsbConfigTest(unittest.TestCase):
                 with self.assertRaises(usb_config.UsbConfigParseError):
                     usb_config.parse_usb_config_functions(bad_input)
 
+    def test_is_valid_config_payload_rejects_non_string_keys(self) -> None:
+        """Verifies _is_valid_config_payload enforces str keys for TypeGuard."""
+        # pylint: disable-next=protected-access
+        self.assertFalse(
+            usb_config._is_valid_config_payload(
+                {"configurations": [["adb"]], 123: "bad_key"}
+            )
+        )
+        # pylint: disable-next=protected-access
+        self.assertFalse(
+            usb_config._is_valid_config_payload(
+                {"functions": ["adb"], 123: "bad_key"}
+            )
+        )
+        # pylint: disable-next=protected-access
+        self.assertTrue(
+            usb_config._is_valid_config_payload(
+                {"configurations": [["adb"]], "product": "CDC"}
+            )
+        )
+
     @mock.patch.object(time, "sleep")
     def test_read_usb_functions_over_serial_retries_until_valid(
         self, mock_sleep: mock.MagicMock
