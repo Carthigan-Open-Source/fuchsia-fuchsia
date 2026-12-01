@@ -18,11 +18,7 @@
             name: "pbus",
             service: "fuchsia.hardware.platform.bus.Service",
             primary: true,
-            bind: {
-                vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.NELSON",
-                rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 1 },
-            },
+            bind: { compat: "google,nelson-post-init" },
         },
         {
             name: "hw-id-0",

@@ -40,11 +40,7 @@ fuchsia_driver_dml("nelson-dml") {
 driver_bind_rules("nelson-bind") {
   dml_label = ":nelson-dml"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.google.platform",
-    "//src/devices/bind/fuchsia.power",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("nelson-module-driver") {

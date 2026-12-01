@@ -9,11 +9,7 @@
         colocate: "true",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-            pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.NELSON",
-
-            // Use the instance ID to distinguish between the board and post-init devices.
-            instance_id: { neq: 1 },
+            compat: "google,nelson",
         },
     },
     capabilities: [

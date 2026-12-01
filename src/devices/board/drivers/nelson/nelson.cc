@@ -22,7 +22,6 @@
 #include <array>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
@@ -212,11 +211,7 @@ zx_status_t Nelson::Create(void* ctx, zx_device_t* parent) {
   }
 
   const zx_device_str_prop_t kBoardDriverProps[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_VID,
-                           bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_PID,
-                           bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_NELSON),
-      ddk::MakeStrProperty(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, 1u),
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "google,nelson-post-init"),
   };
 
   const char* fidl_service_offers[] = {fuchsia_hardware_platform_bus::Service::Name};
@@ -258,19 +253,11 @@ zx_status_t Nelson::AddPostInitDevice() {
 
   const ddk::BindRule post_init_rules[] = {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.bus.Service"),
-      ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                              bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE),
-      ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                              bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_NELSON),
-      ddk::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, 1u),
+      ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "google,nelson-post-init"),
   };
   const device_bind_prop_t post_init_properties[] = {
       ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.bus.Service"),
-      ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_VID,
-                        bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE),
-      ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_PID,
-                        bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_NELSON),
-      ddk::MakeProperty(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, 1u),
+      ddk::MakeProperty(bind_fuchsia::COMPATIBLE, "google,nelson-post-init"),
   };
 
   auto spec = ddk::CompositeNodeSpec(post_init_rules, post_init_properties);
