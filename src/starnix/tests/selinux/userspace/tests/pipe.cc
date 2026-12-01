@@ -17,28 +17,28 @@ namespace {
 
 TEST(FifoTest, LabeledFromFilesystem) {
   auto scoped_current_task =
-      ScopedTaskAttrResetter::SetTaskAttr("current", "test_u:test_r:pipe_test_t:s0");
+      ScopedTaskAttrResetter::SetTaskAttr("current", "test_u:test_r:test_pipe_t:s0");
 
   constexpr char kFifoPath[] = "/tmp/fifo_label_test";
   ASSERT_THAT(mkfifo(kFifoPath, 0600), SyscallSucceeds());
 
-  EXPECT_THAT(GetLabel(kFifoPath), SyscallResultIsOk("test_u:object_r:test_fifo_file_t:s0"));
+  EXPECT_THAT(GetLabel(kFifoPath), SyscallResultIsOk("test_u:object_r:test_pipe_fifo_file_t:s0"));
 
   fbl::unique_fd fifo(open(kFifoPath, O_RDWR));
   ASSERT_TRUE(fifo.is_valid());
 
-  EXPECT_THAT(GetLabel(fifo.get()), SyscallResultIsOk("test_u:object_r:test_fifo_file_t:s0"));
+  EXPECT_THAT(GetLabel(fifo.get()), SyscallResultIsOk("test_u:object_r:test_pipe_fifo_file_t:s0"));
 }
 
 // Pipes receive the creating task's context, with no transitions applied.
 TEST(PipeTest, LabeledFromTask) {
   auto scoped_current_task =
-      ScopedTaskAttrResetter::SetTaskAttr("current", "test_u:test_r:pipe_test_t:s0");
+      ScopedTaskAttrResetter::SetTaskAttr("current", "test_u:test_r:test_pipe_t:s0");
 
   int pipe_after_policy[2];
   EXPECT_THAT(pipe(pipe_after_policy), SyscallSucceeds());
 
-  EXPECT_THAT(GetLabel(pipe_after_policy[0]), SyscallResultIsOk("test_u:test_r:pipe_test_t:s0"));
+  EXPECT_THAT(GetLabel(pipe_after_policy[0]), SyscallResultIsOk("test_u:test_r:test_pipe_t:s0"));
 }
 
 int g_before_policy_pipe = -1;
@@ -57,7 +57,7 @@ TEST(PipeTest, BeforePolicyReceivesKernelContext) {
 // `self:fifo_file { read write }` can create a pipe, but subsequent reads and writes are denied.
 TEST(PipeTest, ReadWriteDeniedWithoutSelfPermissions) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:pipe_test_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_pipe_t:s0", []() {
     int pipe_fds[2];
     ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
     fbl::unique_fd read_fd(pipe_fds[0]);
@@ -73,7 +73,7 @@ TEST(PipeTest, ReadWriteDeniedWithoutSelfPermissions) {
 // before consulting SELinux `fifo_file { read write }` permissions.
 TEST(PipeTest, WrongDirectionReturnsEbadfBeforePermissionCheck) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:pipe_test_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_pipe_t:s0", []() {
     int pipe_fds[2];
     ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
     fbl::unique_fd read_fd(pipe_fds[0]);

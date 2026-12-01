@@ -662,13 +662,13 @@
         {
             "name": "FifoTest.LabeledFromFilesystem",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"/\" dev=\"tmpfs\" ino=1 scontext=test_u:test_r:pipe_test_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=1",
-                "avc:  denied  { add_name } for name=\"fifo_label_test\" scontext=test_u:test_r:pipe_test_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=1",
-                "avc:  denied  { create } for name=\"fifo_label_test\" scontext=test_u:test_r:pipe_test_t:s0 tcontext=test_u:object_r:test_fifo_file_t:s0 tclass=fifo_file permissive=1",
-                "avc:  denied  { associate } for name=\"fifo_label_test\" scontext=test_u:object_r:test_fifo_file_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { getattr } for name=\"fifo_label_test\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:pipe_test_t:s0 tcontext=test_u:object_r:test_fifo_file_t:s0 tclass=fifo_file permissive=1",
-                "avc:  denied  { read write } for name=\"fifo_label_test\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:pipe_test_t:s0 tcontext=test_u:object_r:test_fifo_file_t:s0 tclass=fifo_file permissive=1",
-                "avc:  denied  { dyntransition } for scontext=test_u:test_r:pipe_test_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=process permissive=1"
+                "avc:  denied  { write } for name=\"/\" dev=\"tmpfs\" ino=1 scontext=test_u:test_r:test_pipe_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=1",
+                "avc:  denied  { add_name } for name=\"fifo_label_test\" scontext=test_u:test_r:test_pipe_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=1",
+                "avc:  denied  { create } for name=\"fifo_label_test\" scontext=test_u:test_r:test_pipe_t:s0 tcontext=test_u:object_r:test_pipe_fifo_file_t:s0 tclass=fifo_file permissive=1",
+                "avc:  denied  { associate } for name=\"fifo_label_test\" scontext=test_u:object_r:test_pipe_fifo_file_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=filesystem permissive=1",
+                "avc:  denied  { getattr } for name=\"fifo_label_test\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_pipe_t:s0 tcontext=test_u:object_r:test_pipe_fifo_file_t:s0 tclass=fifo_file permissive=1",
+                "avc:  denied  { read write } for name=\"fifo_label_test\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_pipe_t:s0 tcontext=test_u:object_r:test_pipe_fifo_file_t:s0 tclass=fifo_file permissive=1",
+                "avc:  denied  { dyntransition } for scontext=test_u:test_r:test_pipe_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=process permissive=1"
             ]
         },
         {
@@ -1043,7 +1043,7 @@
         {
             "name": "IoUringTest/IoUringPermissionTest.Cmd/Denied",
             "audit_expectations": [
-                "avc: denied { cmd } scontext=test_u:test_r:io_uring_test_no_cmd_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=io_uring permissive=0"
+                "avc: denied { cmd } scontext=test_u:test_r:test_io_uring_no_cmd_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=io_uring permissive=0"
             ]
         },
         {
@@ -1053,7 +1053,7 @@
         {
             "name": "IoUringTest/IoUringPermissionTest.OverrideCreds/Denied",
             "audit_expectations": [
-                "avc:  denied  { override_creds } for scontext=test_u:test_r:io_uring_test_no_override_t:s0 tcontext=test_u:test_r:io_uring_test_no_override_t:s0 tclass=io_uring permissive=0"
+                "avc:  denied  { override_creds } for scontext=test_u:test_r:test_io_uring_no_override_t:s0 tcontext=test_u:test_r:test_io_uring_no_override_t:s0 tclass=io_uring permissive=0"
             ]
         },
         {
@@ -1063,7 +1063,7 @@
         {
             "name": "IoUringTest/IoUringPermissionTest.Sqpoll/Denied",
             "audit_expectations": [
-                "avc:  denied  { sqpoll } for scontext=test_u:test_r:io_uring_test_no_sqpoll_t:s0 tcontext=test_u:test_r:io_uring_test_no_sqpoll_t:s0 tclass=io_uring permissive=0"
+                "avc:  denied  { sqpoll } for scontext=test_u:test_r:test_io_uring_no_sqpoll_t:s0 tcontext=test_u:test_r:test_io_uring_no_sqpoll_t:s0 tclass=io_uring permissive=0"
             ]
         },
         {
@@ -2241,14 +2241,14 @@
         {
             "name": "PipeTest.LabeledFromTask",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"\" dev=\"pipefs\" ino=879 scontext=test_u:test_r:pipe_test_t:s0 tcontext=test_u:test_r:pipe_test_t:s0 tclass=fifo_file permissive=1"
+                "avc:  denied  { getattr } for name=\"\" dev=\"pipefs\" ino=879 scontext=test_u:test_r:test_pipe_t:s0 tcontext=test_u:test_r:test_pipe_t:s0 tclass=fifo_file permissive=1"
             ]
         },
         {
             "name": "PipeTest.ReadWriteDeniedWithoutSelfPermissions",
             "audit_expectations": [
-                "avc:  denied  { write } for path=\"pipe:[890]\" dev=\"pipefs\" ino=890 scontext=test_u:test_r:pipe_test_t:s0 tcontext=test_u:test_r:pipe_test_t:s0 tclass=fifo_file permissive=0",
-                "avc:  denied  { read } for path=\"pipe:[890]\" dev=\"pipefs\" ino=890 scontext=test_u:test_r:pipe_test_t:s0 tcontext=test_u:test_r:pipe_test_t:s0 tclass=fifo_file permissive=0"
+                "avc:  denied  { write } for path=\"pipe:[890]\" dev=\"pipefs\" ino=890 scontext=test_u:test_r:test_pipe_t:s0 tcontext=test_u:test_r:test_pipe_t:s0 tclass=fifo_file permissive=0",
+                "avc:  denied  { read } for path=\"pipe:[890]\" dev=\"pipefs\" ino=890 scontext=test_u:test_r:test_pipe_t:s0 tcontext=test_u:test_r:test_pipe_t:s0 tclass=fifo_file permissive=0"
             ]
         },
         {
@@ -2402,7 +2402,7 @@
         {
             "name": "SeLinuxFsPolicy.ReadPolicyPermission",
             "audit_expectations": [
-                "avc:  denied  { read_policy } for scontext=system_u:unconfined_r:test_policy_read_denied_t:s0 tcontext=system_u:object_r:unconfined_t:s0 tclass=security permissive=0"
+                "avc:  denied  { read_policy } for scontext=system_u:unconfined_r:test_selinuxfs_policy_read_denied_t:s0 tcontext=system_u:object_r:unconfined_t:s0 tclass=security permissive=0"
             ]
         },
         {
@@ -2625,61 +2625,61 @@
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Read/0",
             "audit_expectations": [
-                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:timerslack_no_perms_t:s0 tcontext=test_u:test_r:timerslack_no_perms_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:test_timerslack_no_perms_t:s0 tcontext=test_u:test_r:test_timerslack_no_perms_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Read/2",
             "audit_expectations": [
-                "avc:  denied  { getsched } for scontext=test_u:test_r:timerslack_setsched_nice_perms_t:s0 tcontext=test_u:test_r:timerslack_target_t:s0 tclass=process permissive=0"
+                "avc:  denied  { getsched } for scontext=test_u:test_r:test_timerslack_setsched_nice_perms_t:s0 tcontext=test_u:test_r:test_timerslack_target_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Read/3",
             "audit_expectations": [
-                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:timerslack_getsched_perm_t:s0 tcontext=test_u:test_r:timerslack_getsched_perm_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:test_timerslack_getsched_perm_t:s0 tcontext=test_u:test_r:test_timerslack_getsched_perm_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Read/4",
             "audit_expectations": [
-                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:timerslack_setsched_perm_t:s0 tcontext=test_u:test_r:timerslack_setsched_perm_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:test_timerslack_setsched_perm_t:s0 tcontext=test_u:test_r:test_timerslack_setsched_perm_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Read/5",
             "audit_expectations": [
-                "avc:  denied  { getsched } for scontext=test_u:test_r:timerslack_nice_perm_t:s0 tcontext=test_u:test_r:timerslack_target_t:s0 tclass=process permissive=0"
+                "avc:  denied  { getsched } for scontext=test_u:test_r:test_timerslack_nice_perm_t:s0 tcontext=test_u:test_r:test_timerslack_target_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Write/0",
             "audit_expectations": [
-                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:timerslack_no_perms_t:s0 tcontext=test_u:test_r:timerslack_no_perms_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:test_timerslack_no_perms_t:s0 tcontext=test_u:test_r:test_timerslack_no_perms_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Write/1",
             "audit_expectations": [
-                "avc:  denied  { setsched } for scontext=test_u:test_r:timerslack_getsched_nice_perms_t:s0 tcontext=test_u:test_r:timerslack_target_t:s0 tclass=process permissive=0"
+                "avc:  denied  { setsched } for scontext=test_u:test_r:test_timerslack_getsched_nice_perms_t:s0 tcontext=test_u:test_r:test_timerslack_target_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Write/3",
             "audit_expectations": [
-                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:timerslack_getsched_perm_t:s0 tcontext=test_u:test_r:timerslack_getsched_perm_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:test_timerslack_getsched_perm_t:s0 tcontext=test_u:test_r:test_timerslack_getsched_perm_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Write/4",
             "audit_expectations": [
-                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:timerslack_setsched_perm_t:s0 tcontext=test_u:test_r:timerslack_setsched_perm_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { sys_nice } for capability=23  scontext=test_u:test_r:test_timerslack_setsched_perm_t:s0 tcontext=test_u:test_r:test_timerslack_setsched_perm_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "TimerslackNsPermsTest/TimerslackNsTestWithParam.Write/5",
             "audit_expectations": [
-                "avc:  denied  { setsched } for scontext=test_u:test_r:timerslack_nice_perm_t:s0 tcontext=test_u:test_r:timerslack_target_t:s0 tclass=process permissive=0"
+                "avc:  denied  { setsched } for scontext=test_u:test_r:test_timerslack_nice_perm_t:s0 tcontext=test_u:test_r:test_timerslack_target_t:s0 tclass=process permissive=0"
             ]
         },
         {

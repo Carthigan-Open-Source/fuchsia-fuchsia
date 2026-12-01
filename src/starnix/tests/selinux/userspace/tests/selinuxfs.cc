@@ -885,7 +885,7 @@ TEST(SeLinuxFsPolicy, ReadPolicyPermission) {
   }));
 
   // Verify that a domain without read_policy permission cannot read the policy.
-  ASSERT_TRUE(RunSubprocessAs("system_u:unconfined_r:test_policy_read_denied_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("system_u:unconfined_r:test_selinuxfs_policy_read_denied_t:s0", []() {
     fbl::unique_fd fd(open("/sys/fs/selinux/policy", O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));

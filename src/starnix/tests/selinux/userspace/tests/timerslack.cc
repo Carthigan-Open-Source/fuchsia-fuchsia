@@ -19,7 +19,7 @@ namespace {
 TEST(TimerslackNsTest, ReadWriteSelfNoPermRequired) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:timerslack_no_perms_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_timerslack_no_perms_t:s0", [&] {
     std::string contents;
     ASSERT_TRUE(files::ReadFileToString("/proc/self/timerslack_ns", &contents));
     ASSERT_TRUE(files::WriteFile("/proc/self/timerslack_ns", "0"));
@@ -36,7 +36,7 @@ class TimerslackNsTestWithParam : public ::testing::TestWithParam<TestCase> {};
 
 TEST_P(TimerslackNsTestWithParam, Read) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ScopedTargetProcess target_process("test_u:test_r:timerslack_target_t:s0");
+  ScopedTargetProcess target_process("test_u:test_r:test_timerslack_target_t:s0");
 
   ASSERT_TRUE(RunSubprocessAs(std::string("test_u:test_r:") + GetParam().label + ":s0", [&] {
     std::string path =
@@ -48,7 +48,7 @@ TEST_P(TimerslackNsTestWithParam, Read) {
 
 TEST_P(TimerslackNsTestWithParam, Write) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ScopedTargetProcess target_process("test_u:test_r:timerslack_target_t:s0");
+  ScopedTargetProcess target_process("test_u:test_r:test_timerslack_target_t:s0");
 
   ASSERT_TRUE(RunSubprocessAs(std::string("test_u:test_r:") + GetParam().label + ":s0", [&] {
     std::string path =
@@ -58,12 +58,16 @@ TEST_P(TimerslackNsTestWithParam, Write) {
 }
 
 constexpr TestCase kTests[] = {
-    {.label = "timerslack_no_perms_t", .read_succeeds = false, .write_succeeds = false},
-    {.label = "timerslack_getsched_nice_perms_t", .read_succeeds = true, .write_succeeds = false},
-    {.label = "timerslack_setsched_nice_perms_t", .read_succeeds = false, .write_succeeds = true},
-    {.label = "timerslack_getsched_perm_t", .read_succeeds = false, .write_succeeds = false},
-    {.label = "timerslack_setsched_perm_t", .read_succeeds = false, .write_succeeds = false},
-    {.label = "timerslack_nice_perm_t", .read_succeeds = false, .write_succeeds = false},
+    {.label = "test_timerslack_no_perms_t", .read_succeeds = false, .write_succeeds = false},
+    {.label = "test_timerslack_getsched_nice_perms_t",
+     .read_succeeds = true,
+     .write_succeeds = false},
+    {.label = "test_timerslack_setsched_nice_perms_t",
+     .read_succeeds = false,
+     .write_succeeds = true},
+    {.label = "test_timerslack_getsched_perm_t", .read_succeeds = false, .write_succeeds = false},
+    {.label = "test_timerslack_setsched_perm_t", .read_succeeds = false, .write_succeeds = false},
+    {.label = "test_timerslack_nice_perm_t", .read_succeeds = false, .write_succeeds = false},
 };
 
 INSTANTIATE_TEST_SUITE_P(TimerslackNsPermsTest, TimerslackNsTestWithParam,

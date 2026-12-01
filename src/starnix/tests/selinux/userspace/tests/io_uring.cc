@@ -32,7 +32,7 @@ using io_uring_helper::io_uring_setup;
 
 std::string TestSecurityContext(const char* permission, bool allowed) {
   return MakeTestSecurityContext(
-      fxl::StringPrintf("io_uring_test_%s_%s_t", allowed ? "yes" : "no", permission));
+      fxl::StringPrintf("test_io_uring_%s_%s_t", allowed ? "yes" : "no", permission));
 }
 
 fbl::unique_fd CreateIoUringSqpoll() {
