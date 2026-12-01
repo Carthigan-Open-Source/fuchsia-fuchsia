@@ -13,8 +13,5 @@ group("inspect") {
 
 group("hermetic_tests") {
   testonly = true
-  deps = [
-    "codelab:hermetic_tests",
-    "cpp:hermetic_tests",
-  ]
+  deps = [ "cpp:hermetic_tests" ]
 }

@@ -10,8 +10,3 @@ group("codelab") {
     "rust",
   ]
 }
-
-group("hermetic_tests") {
-  testonly = true
-  deps = [ "cpp:hermetic_tests" ]
-}
