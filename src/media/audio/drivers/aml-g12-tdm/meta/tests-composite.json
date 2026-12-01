@@ -3,13 +3,10 @@
         "parent": "pdev",
         "tests": [
             {
-                "name": "Invalid DID",
+                "name": "Invalid compatible",
                 "expected": "abort",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.TDM",
-                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                    "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D"
+                    "fuchsia.COMPATIBLE": "\"amlogic,other\""
                 }
             },
             {
