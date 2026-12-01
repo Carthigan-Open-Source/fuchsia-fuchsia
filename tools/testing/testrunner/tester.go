@@ -147,6 +147,7 @@ type SubprocessTester struct {
 	ffx               FFXInstance
 	powerCycleTimeout time.Duration
 	merger            *profileMerger
+	isBootTest        bool
 }
 
 type sandboxingProps struct {
@@ -166,6 +167,7 @@ type SubprocessTesterOptions struct {
 	LLVMProfdata string
 	Target       targets.FuchsiaTarget
 	Ffx          FFXInstance
+	IsBootTest   bool
 }
 
 // NewSubprocessTester returns a SubprocessTester that can execute tests
@@ -184,6 +186,7 @@ func NewSubprocessTester(opts SubprocessTesterOptions) (Tester, error) {
 		ffx:               opts.Ffx,
 		powerCycleTimeout: defaultPowerCycleTimeout,
 		merger:            merger,
+		isBootTest:        opts.IsBootTest,
 	}
 	// If the caller provided a path to NsJail, then intialize sandboxing properties.
 	if opts.NsjailPath != "" {

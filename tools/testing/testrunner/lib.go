@@ -62,6 +62,9 @@ type Options struct {
 	// Whether to use serial to run tests on the target.
 	UseSerial bool
 
+	// Whether the test run is for a boot test.
+	IsBootTest bool
+
 	// The ffx instance to use.
 	FFX *ffxutil.FFXInstance
 
@@ -272,6 +275,7 @@ func execute(
 		LLVMProfdata: opts.LLVMProfdataPath,
 		Target:       opts.FuchsiaTarget,
 		Ffx:          ffx,
+		IsBootTest:   opts.IsBootTest,
 	}
 	localTester, err = NewSubprocessTester(testerOpts)
 	if err != nil {
@@ -733,14 +737,17 @@ func runTestOnce(
 	multistdout := io.MultiWriter(stdout, stdio, stdoutForParsing)
 	multistderr := io.MultiWriter(stderr, stdio)
 
-	// In the case of running tests on QEMU over serial, we do not wish to
-	// forward test output to stdout, as QEMU is already redirecting serial
-	// output there: we do not want to double-print.
+	// In the case of running tests over serial or running boot tests on an
+	// emulator, we do not wish to forward test output to stdout, as the
+	// emulator is already redirecting serial output there: we do not want
+	// to double-print.
 	//
 	// This is a bit of a hack, but is a lesser evil than extending the
 	// testrunner CLI just to sidecar the information of 'is QEMU'.
 	againstQEMU := os.Getenv(botanistconstants.NodenameEnvKey) == targets.DefaultEmulatorNodename
-	if _, ok := t.(*FuchsiaSerialTester); ok && againstQEMU {
+	_, isSerialTester := t.(*FuchsiaSerialTester)
+	subprocessTester, isSubprocessTester := t.(*SubprocessTester)
+	if (isSerialTester || (isSubprocessTester && subprocessTester.isBootTest)) && againstQEMU {
 		multistdout = io.MultiWriter(stdio, stdoutForParsing)
 	}
 

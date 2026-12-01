@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/clock"
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
+	"go.fuchsia.dev/fuchsia/tools/lib/streams"
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
 	"go.fuchsia.dev/fuchsia/tools/testing/tap"
 	"go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
@@ -1795,6 +1797,89 @@ func TestExecuteTestPilotPackageResolution(t *testing.T) {
 				if diff := cmdRuns[0].remaining - hostTestTimeout; diff < -2*time.Second || diff > 2*time.Second {
 					t.Errorf("host test subprocess timeout remaining = %v, want ~%v", cmdRuns[0].remaining, hostTestTimeout)
 				}
+			}
+		})
+	}
+}
+
+func TestExecuteBootTestEmulatorStdout(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "boot_test.sh")
+	const testLine = "serial line from boot test\n"
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nprintf '"+testLine+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	testOS := "linux"
+	if runtime.GOOS == "darwin" {
+		testOS = "mac"
+	}
+
+	testCases := []struct {
+		name           string
+		nodename       string
+		isBootTest     bool
+		wantTaskStdout string
+	}{
+		{
+			name:           "boot test on emulator suppresses task stdout",
+			nodename:       targets.DefaultEmulatorNodename,
+			isBootTest:     true,
+			wantTaskStdout: "",
+		},
+		{
+			name:           "non-boot subprocess test on emulator forwards task stdout",
+			nodename:       targets.DefaultEmulatorNodename,
+			isBootTest:     false,
+			wantTaskStdout: "test0: " + testLine,
+		},
+		{
+			name:           "boot test on device forwards task stdout",
+			nodename:       "fuchsia-device-node",
+			isBootTest:     true,
+			wantTaskStdout: "test0: " + testLine,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(botanistconstants.NodenameEnvKey, tc.nodename)
+			o, err := CreateTestOutputs(tap.NewProducer(io.Discard), mkdtemp(t, "outputs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer o.Close()
+
+			var taskStdout strings.Builder
+			ctx := streams.ContextWithStdout(t.Context(), botanist.NewLockedWriter(&taskStdout))
+			test := testsharder.Test{
+				Test: build.Test{
+					Name: "boot_test",
+					Path: "boot_test.sh",
+					OS:   testOS,
+				},
+				Runs: 1,
+			}
+			err = execute(ctx, []testsharder.Test{test}, o, net.IPAddr{}, "", "", t.TempDir(), Options{
+				LocalWD:    tmpDir,
+				IsBootTest: tc.isBootTest,
+			})
+			if err != nil {
+				t.Fatalf("execute() error: %s", err)
+			}
+			if len(o.Summary.Tests) != 1 {
+				t.Fatalf("len(o.Summary.Tests) = %d, want 1", len(o.Summary.Tests))
+			}
+			stdioPath := filepath.Join(o.OutDir, o.Summary.Tests[0].OutputDir, runtests.TestOutputFilename)
+			stdioBytes, err := os.ReadFile(stdioPath)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) error: %s", stdioPath, err)
+			}
+			if string(stdioBytes) != testLine {
+				t.Errorf("recorded stdio = %q, want %q", string(stdioBytes), testLine)
+			}
+			if taskStdout.String() != tc.wantTaskStdout {
+				t.Errorf("taskStdout = %q, want %q", taskStdout.String(), tc.wantTaskStdout)
 			}
 		})
 	}

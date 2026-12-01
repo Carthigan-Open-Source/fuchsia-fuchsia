@@ -12,10 +12,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,21 +22,17 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/color"
 	"go.fuchsia.dev/fuchsia/tools/lib/iomisc"
 	"go.fuchsia.dev/fuchsia/tools/lib/logger"
-	"go.fuchsia.dev/fuchsia/tools/lib/osmisc"
 	"go.fuchsia.dev/fuchsia/tools/testing/testrunner"
-	testrunnerconstants "go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
 )
 
 var (
-	timeout        time.Duration
-	successString  string
-	failureString  string
-	redirectStdout bool
+	timeout       time.Duration
+	successString string
+	failureString string
 )
 
 func init() {
 	flag.DurationVar(&timeout, "timeout", 10*time.Minute, "amount of time to wait for success string")
-	flag.BoolVar(&redirectStdout, "stdout", false, "whether to redirect serial output to stdout")
 	flag.StringVar(&successString, "success-str", "", "string that - if read - indicates success")
 	flag.StringVar(&failureString, "failure-str", "", "string that - if read - indicates failure")
 }
@@ -67,14 +62,28 @@ func execute(ctx context.Context, serialLogPath string, stdout io.Writer) error 
 
 	// Print out a log periodically to give an estimate of the timestamp at which
 	// logs are getting read from the socket.
-	tickerSecs := math.Min(30, timeout.Seconds()/2)
-	ticker := time.NewTicker(time.Duration(tickerSecs) * time.Second)
-	defer ticker.Stop()
-	go func() {
-		for range ticker.C {
-			logger.Debugf(ctx, "still running test...")
-		}
-	}()
+	if tickerDuration := min(30*time.Second, timeout/2); tickerDuration > 0 {
+		ticker := time.NewTicker(tickerDuration)
+		tickerCtx, cancelTicker := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		defer func() {
+			cancelTicker()
+			ticker.Stop()
+			wg.Wait()
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-tickerCtx.Done():
+					return
+				case <-ticker.C:
+					logger.Debugf(tickerCtx, "still running test...")
+				}
+			}
+		}()
+	}
 
 	b := make([]byte, 1024)
 	n, err := 0, nil
@@ -113,35 +122,17 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
+	// Log seriallistener diagnostics to stderr so stdout only contains the
+	// target serial stream (for test output parsers like gtest_test_parser).
 	log := logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorAuto),
-		os.Stdout, os.Stderr, "seriallistener ")
+		os.Stderr, os.Stderr, "seriallistener ")
 	ctx = logger.WithLogger(ctx, log)
 
-	// Emulator serial is already wired up to stdout
-	// TODO(https://fxbug.dev/42067738): Temporarily write serial output
-	// to a file for debugging purposes.
-	stdout := io.Discard
-	if outDir := os.Getenv(testrunnerconstants.TestOutDirEnvKey); outDir != "" {
-		if serialOutput, err := osmisc.CreateFile(filepath.Join(outDir, "serial_output")); err != nil {
-			logger.Errorf(ctx, "%s", err)
-		} else {
-			stdout = serialOutput
-			// Have the logger write to the file as well to get a
-			// better sense of how much is read from the socket before
-			// the socket io or ticker timeouts are reached.
-			log := logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorAuto),
-				io.MultiWriter(os.Stdout, serialOutput), io.MultiWriter(os.Stderr, serialOutput), "seriallistener ")
-			ctx = logger.WithLogger(ctx, log)
-			defer serialOutput.Close()
-		}
-	}
-	deviceType := os.Getenv(constants.DeviceTypeEnvKey)
-	if deviceType != "QEMU" && deviceType != "AEMU" && deviceType != "crosvm" {
-		stdout = os.Stdout
-	}
-
+	// Always write serial output to stdout; for emulator boot tests, testrunner
+	// suppresses forwarding stdout to the task output to avoid duplicating the
+	// emulator's own serial stream while still capturing it per test.
 	serialLogPath := os.Getenv(constants.SerialLogEnvKey)
-	if err := execute(ctx, serialLogPath, stdout); err != nil {
+	if err := execute(ctx, serialLogPath, os.Stdout); err != nil {
 		logger.Fatalf(ctx, "%s", err)
 	}
 }

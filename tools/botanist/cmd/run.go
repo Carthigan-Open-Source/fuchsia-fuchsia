@@ -1013,6 +1013,7 @@ func (r *RunCommand) runAgainstTarget(ctx context.Context, t targets.FuchsiaTarg
 	r.testrunnerOptions.Experiments = botanist.GetExperiments(r.experiments)
 	r.testrunnerOptions.FuchsiaTarget = t
 	r.testrunnerOptions.TestbedConfig = testbedConfig
+	r.testrunnerOptions.IsBootTest = r.isBootTest
 
 	if err := testrunner.SetupAndExecute(ctx, r.testrunnerOptions, testsPath); err != nil {
 		logger.Debugf(ctx, "testrunner with flags: %v, with timeout: %s, failed: %s", r.testrunnerOptions, r.timeout, err)

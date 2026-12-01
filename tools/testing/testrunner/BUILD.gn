@@ -102,6 +102,7 @@ if (is_host) {
       "//tools/lib/iomisc",
       "//tools/lib/osmisc",
       "//tools/lib/retry",
+      "//tools/lib/streams",
       "//tools/lib/subprocess",
       "//tools/net/sshutil:constants",
       "//tools/testing/runtests",
