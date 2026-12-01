@@ -91,3 +91,7 @@ build:resultstore --config=_resultstore --config=_bes_user
 # This variant is suitable for infra.
 build:resultstore_infra --config=_resultstore --config=_bes_infra
 # LINT.ThenChange(//build/bazel/scripts/bazel_invocation.py:bazel_remote_services_configs)
+
+# RBE keeps CAS blobs far longer than Bazel's 3h default, after which Bazel
+# treats every remote output in its local action cache as expired.
+build:_remote_common --experimental_remote_cache_ttl=7d
