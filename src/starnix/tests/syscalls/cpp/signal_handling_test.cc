@@ -227,18 +227,6 @@ void raise_with_stack(int signal, uintptr_t stack) {
       : [pid] "r"(pid), [signal] "r"(signal), [new_rsp] "r"(new_rsp), [sys_kill] "i"(SYS_kill)
       : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
         "x14", "x15", "x16", "x17", "x19", "cc", "memory");
-#elif defined(__arm__)
-  __asm__ volatile(
-      "mov r4, sp\n"
-      "mov sp, %[new_rsp]\n"
-      "mov r0, %[pid]\n"
-      "mov r1, %[signal]\n"
-      "mov r7, %[sys_kill]\n"
-      "svc #0\n"
-      "mov sp, r4\n"
-      :
-      : [pid] "r"(pid), [signal] "r"(signal), [new_rsp] "r"(new_rsp), [sys_kill] "i"(SYS_kill)
-      : "r0", "r1", "r2", "r3", "r4", "r7", "cc", "memory");
 #elif defined(__riscv)
   __asm__ volatile(
       "mv s1, sp\n"
@@ -1402,13 +1390,6 @@ TEST(SignalHandling, Repro347063218) {
         :
         : "r"(value)
         : "x0");
-#elif __arm__
-    __asm__ volatile(
-        "mov r0, %0\n"
-        "udf #0\n"
-        :
-        : "r"(value)
-        : "r0");
 #elif __riscv
     __asm__ volatile(
         "mv a0, %0\n"
@@ -1464,14 +1445,6 @@ TEST(SignalHandling, Repro347756382) {
     register intptr_t x1 asm("x1") = SIGUSR1;                   \
     register intptr_t number asm("x8") = SYS_kill;              \
     __asm__ volatile("svc #0" ::"r"(x0), "r"(x1), "r"(number)); \
-  } while (0)
-#elif defined(__arm__)
-#define INLINE_RAISE_SIGUSR1(tid)                               \
-  do {                                                          \
-    register intptr_t r0 asm("r0") = tid;                       \
-    register intptr_t r1 asm("r1") = SIGUSR1;                   \
-    register intptr_t number asm("r7") = SYS_kill;              \
-    __asm__ volatile("svc #0" ::"r"(r0), "r"(r1), "r"(number)); \
   } while (0)
 #elif defined(__riscv)
 #define INLINE_RAISE_SIGUSR1(tid)                              \
@@ -1556,10 +1529,6 @@ TEST(SignalHandling, FlagsRestoredAfterSigsegv) {
       __asm__ volatile("mrs x0, nzcv; bic x0, x0, #0x20000000; msr nzcv, x0\n"  // unset carry flag
                        ::
                            : "x0", "x1", "cc");
-#elif defined(__arm__)
-      __asm__ volatile("mrs r0, apsr; bic r0, r0, #0x20000000; msr apsr, r0\n"  // unset carry flag
-                       ::
-                           : "r0", "r1", "cc");
 #endif
       ASSERT_EQ(noaccess_page, info->si_addr);
       SAFE_SYSCALL(mprotect(noaccess_page, page_size, PROT_READ | PROT_WRITE));
@@ -1584,19 +1553,6 @@ TEST(SignalHandling, FlagsRestoredAfterSigsegv) {
         : "=&r"(value_before_signal), "=r"(value_after_signal)
         : "r"(x1)
         : "x0", "cc", "memory");
-#elif defined(__arm__)
-    register uintptr_t r1 asm("r1") = reinterpret_cast<uintptr_t>(noaccess_page);
-    __asm__ volatile(
-        "mrs r0, apsr; orr r0, r0, #0x20000000; msr apsr, r0\n"  // set carry flag
-        "mrs %0, apsr\n"                                         // read all flags
-        "str r1, [r1]\n"  // access memory, triggering sigsegv
-        "mrs %1, apsr\n"  // read all flags again
-        : "=&r"(value_before_signal), "=r"(value_after_signal)
-        : "r"(r1)
-        : "r0", "cc", "memory");
-    // Only compare the part containing the condition flags.
-    value_before_signal &= 0xf0000000;
-    value_after_signal &= 0xf0000000;
 #endif
     // Check that the write above succeeded
     ASSERT_EQ(*reinterpret_cast<void **>(noaccess_page), noaccess_page);
@@ -1652,8 +1608,6 @@ TEST(SignalHandling, SigillAddress) {
       pc = ucontext->uc_mcontext.gregs[REG_RIP];
 #elif defined(__aarch64__)
       pc = ucontext->uc_mcontext.pc;
-#elif defined(__arm__)
-      pc = ucontext->uc_mcontext.arm_pc;
 #elif defined(__riscv)
       pc = ucontext->uc_mcontext.__gregs[0];
 #else
@@ -1671,7 +1625,7 @@ TEST(SignalHandling, SigillAddress) {
 
 #if defined(__x86_64__)
     __asm__("ud2");
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
     __asm__("udf #0");
 #elif defined(__riscv)
     __asm__("unimp");
@@ -1892,19 +1846,12 @@ TEST_P(HandlerEntryPointFaultTest, FaultAtEntryWithNodeferExhaustsAltStack) {
   EXPECT_TRUE(lower_half_written);
 }
 
-#if defined(__arm__)
-constexpr uintptr_t kHandlerEntryOffsets[] = {0U, 1U};
-#else
 constexpr uintptr_t kHandlerEntryOffsets[] = {0U};
-#endif
 
 INSTANTIATE_TEST_SUITE_P(SignalHandling, HandlerEntryPointFaultTest,
                          testing::ValuesIn(kHandlerEntryOffsets),
-                         [](const testing::TestParamInfo<uintptr_t> &info) {
-                           return info.param == 1 ? "ThumbEntry" : "AlignedEntry";
-                         });
+                         [](const testing::TestParamInfo<uintptr_t> &) { return "AlignedEntry"; });
 
-#ifdef __LP64__
 // Non-user address with both bit 63 (non-canonical on x86_64) and bit 55 (`VA[55]`, kernel range
 // on AArch64 with Top Byte Ignore enabled) set, rejected by Zircon's
 // `validate_state_pre_restricted_entry` (`BAD_STATE`). On x86_64 Linux, returning to user mode with
@@ -1912,10 +1859,6 @@ INSTANTIATE_TEST_SUITE_P(SignalHandling, HandlerEntryPointFaultTest,
 // and RISC-V Linux, the transition to user mode succeeds and the thread immediately faults on
 // instruction fetch with `SEGV_MAPERR`.
 constexpr uintptr_t kInvalidUserPc = 0x8080000000000000ULL;
-#elif defined(__arm__)
-// Unaligned A32 address (T=0, PC[1:0] != 0) rejected by `validate_state_pre_restricted_entry`.
-constexpr uintptr_t kInvalidUserPc = 0x2UL;
-#endif
 
 TEST(SignalHandling, InvalidUserPcDeliversSigsegv) {
   test_helper::ForkHelper helper;
@@ -1936,8 +1879,6 @@ TEST(SignalHandling, InvalidUserPcDeliversSigsegv) {
       pc = ucontext->uc_mcontext.gregs[REG_RIP];
 #elif defined(__aarch64__)
       pc = ucontext->uc_mcontext.pc;
-#elif defined(__arm__)
-      pc = ucontext->uc_mcontext.arm_pc;
 #elif defined(__riscv)
       pc = ucontext->uc_mcontext.__gregs[0];
 #endif
@@ -1989,11 +1930,6 @@ TEST(SignalHandling, InvalidSigreturnStateDeliversSigsegv) {
       // `rt_sigreturn` preserves the 64-bit execution mode and `reset_flags()` clears `0x20` when
       // entering the `SIGSEGV` handler.
       ucontext->uc_mcontext.pstate |= 0x10 | 0x20;
-#elif defined(__arm__)
-      ucontext->uc_mcontext.arm_pc = kInvalidUserPc;
-      // Clear both the AArch32 mode bit (0x10) and Thumb bit (0x20) in `arm_cpsr` to verify that
-      // `rt_sigreturn` preserves the 32-bit execution mode.
-      ucontext->uc_mcontext.arm_cpsr &= ~(0x10UL | 0x20UL);
 #elif defined(__riscv)
       ucontext->uc_mcontext.__gregs[0] = kInvalidUserPc;
 #endif

@@ -29,7 +29,7 @@ namespace {
 
 // As of this writing, our sysroot's syscall.h lacks the SYS_clone3 definition.
 #ifndef SYS_clone3
-#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv) || defined(__arm__)
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv)
 #define SYS_clone3 435
 #else
 #error SYS_clone3 needs a definition for this architecture.
@@ -37,7 +37,7 @@ namespace {
 #endif
 
 #ifndef SYS_pidfd_send_signal
-#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv) || defined(__arm__)
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv)
 #define SYS_pidfd_send_signal 424
 #else
 #error SYS_pidfd_send_signal needs a definition for this architecture.

@@ -398,9 +398,8 @@ INSTANTIATE_TEST_SUITE_P(
                                            SIGRTMIN, "SigwaitinfoThreadId"},
                       TimerOverrunTestCase{TimerDeliveryMode::kSignalfd, SIGEV_SIGNAL, SIGRTMIN,
                                            "SignalfdSignal"},
-                      // Use a standard signal (<= 32) so arch32 rt_sigreturn preserves the signal
-                      // mask across sigsuspend (https://fxbug.dev/486225910); this also covers
-                      // periodic overrun latching for standard signals.
+                      // Use a standard signal (<= 32) to also cover periodic overrun latching for
+                      // standard signals.
                       TimerOverrunTestCase{TimerDeliveryMode::kSignalHandler, SIGEV_SIGNAL, SIGUSR1,
                                            "SignalHandlerSignal"}),
     [](const ::testing::TestParamInfo<TimerOverrunTestCase>& info) { return info.param.name; });

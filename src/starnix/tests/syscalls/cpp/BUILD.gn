@@ -5,19 +5,18 @@
 import("//build/components.gni")
 import("//build/rust/rustc_binary.gni")
 import("//build/test.gni")
+import("//build/testing/environments.gni")
 import("//build/testing/host_test.gni")
 import("//build/testing/host_test_data.gni")
 import("//src/lib/testing/expectation/generated_expectations_file.gni")
 import("//src/starnix/build/args.gni")
 import("//src/starnix/kernel/starnix.gni")
 import("//src/starnix/tests/build/starnix_linux_test_component.gni")
-import("//src/starnix/tests/environments.gni")
 import("//src/starnix/tests/starnix_test_subpackages.gni")
 import("//src/starnix/tests/syscalls/cpp/syscall_test.gni")
 import("//src/storage/ext4/testing/test_ext4_server.gni")
 
-# The "vanilla" syscall tests, e.g. those that do not have deps to package and
-# can be run on both arch32 and arch64.
+# The "vanilla" syscall tests, e.g. those that do not have deps to package.
 syscall_tests_without_deps = [
   # go/keep-sorted start
 
@@ -28,7 +27,6 @@ syscall_tests_without_deps = [
   "aspace_test",
   "binder_test",
   "bpf_test",
-  "cache_flush_test",
   "cgroup_freezer_test",
   "cgroup_test",
   "cpuinfo_test",
@@ -412,12 +410,6 @@ group("tests") {
     ":starnix_syscalls_cpp_flaky_tests",
     ":starnix_syscalls_cpp_tests",
   ]
-  if (current_cpu == "arm64") {
-    deps += [
-      ":starnix_arch32_syscalls_cpp_flaky_tests",
-      ":starnix_arch32_syscalls_cpp_tests",
-    ]
-  }
   if (host_os == "linux" && host_cpu == "x64") {
     foreach(test_name, legacy_host_tests) {
       deps += [
@@ -658,9 +650,6 @@ generated_expectations_file("syscalls_cpp_test_expectations") {
     "expectations/syscalls_cpp_test.json5",
     "expectations/syscalls_cpp_test_${current_cpu}.json5",
   ]
-  if (current_toolchain == target_linux_arch32_toolchain) {
-    includes += [ "expectations/syscalls_cpp_test_arch32.json5" ]
-  }
 }
 
 generated_expectations_file("linux_cpp_test_expectations") {
@@ -809,88 +798,5 @@ fuchsia_test_package("starnix_syscalls_cpp_tests") {
     }
 
     package_resolution_timeout_secs = 660
-  }
-}
-
-if (current_cpu == "arm64") {
-  fuchsia_test_package("starnix_arch32_syscalls_cpp_tests") {
-    test_components = []
-    deps = [ "test_components:fake_boot_items" ]
-    foreach(test_name, all_test_names) {
-      test_components += [ ":${test_name}_arch32" ]
-      deps += [ ":${test_name}_config" ]
-    }
-
-    subpackages = starnix_test_subpackages
-    subpackages += [ "//src/starnix/containers/debian:debian_package" ]
-
-    if (target_cpu == "x64") {
-      # TODO(https://fxbug.dev/42059962): arm64 emulator does not have Vulkan support yet.
-      # Without Vulkan, test-ui-stack will stuck on Scenic startup.
-      subpackages += [ "//src/ui/testing/test_ui_stack:test-ui-stack" ]
-    }
-
-    deps += [ "//src/lib/testing/expectation:expectation_comparer" ]
-
-    test_specs = {
-      # TODO(https://fxbug.dev/319150842): GCE doesn't support Vulkan, so, for now, just disable all
-      # of these tests on GCE.
-      _env = arch32_envs
-      _env += [ gce_env ]
-      _env -= [ gce_env ]
-      if (_env == []) {
-        build_only = true
-      } else {
-        environments = _env
-      }
-
-      log_settings = {
-        # Tests exercise failure cases, so ERROR logs are expected.
-        max_severity = "ERROR"
-      }
-
-      package_resolution_timeout_secs = 660
-    }
-  }
-
-  # TODO: b/449149502 - Remove once diagnosed.
-  fuchsia_test_package("starnix_arch32_syscalls_cpp_flaky_tests") {
-    test_components = []
-    deps = []
-    foreach(test_name, all_flaky_test_names) {
-      test_components += [ ":${test_name}_arch32" ]
-      deps += [ ":${test_name}_config" ]
-    }
-
-    subpackages = starnix_test_subpackages
-    subpackages += [ "//src/starnix/containers/debian:debian_package" ]
-
-    if (target_cpu == "x64") {
-      # TODO(https://fxbug.dev/42059962): arm64 emulator does not have Vulkan support yet.
-      # Without Vulkan, test-ui-stack will stuck on Scenic startup.
-      subpackages += [ "//src/ui/testing/test_ui_stack:test-ui-stack" ]
-    }
-
-    deps += [ "//src/lib/testing/expectation:expectation_comparer" ]
-
-    test_specs = {
-      # TODO(https://fxbug.dev/319150842): GCE doesn't support Vulkan, so, for now, just disable all
-      # of these tests on GCE.
-      _env = arch32_envs
-      _env += [ gce_env ]
-      _env -= [ gce_env ]
-      if (_env == []) {
-        build_only = true
-      } else {
-        environments = _env
-      }
-
-      log_settings = {
-        # Tests exercise failure cases, so ERROR logs are expected.
-        max_severity = "ERROR"
-      }
-
-      package_resolution_timeout_secs = 660
-    }
   }
 }

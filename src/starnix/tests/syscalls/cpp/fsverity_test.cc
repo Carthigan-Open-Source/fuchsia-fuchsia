@@ -18,14 +18,11 @@
 
 constexpr uint32_t kMinfs = 0x6e694d21;
 
-#if !defined(__arm__)
-// fidl doesn't compile to arch32. Check that the previous constant has the
-// correct value
+// Check that the previous constant has the correct value.
 #include "fidl/fuchsia.fs/cpp/common_types.h"
 #include "fidl/fuchsia.fs/cpp/wire.h"
 
 static_assert(kMinfs == static_cast<uint32_t>(fuchsia_fs::VfsType::kMinfs));
-#endif
 
 #ifndef FS_VERITY_METADATA_TYPE_MERKLE_TREE
 

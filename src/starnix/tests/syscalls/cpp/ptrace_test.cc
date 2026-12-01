@@ -46,13 +46,6 @@ constexpr int kOriginalSigno = SIGUSR1;
 constexpr int kInjectedSigno = SIGUSR2;
 constexpr int kInjectedErrno = EIO;
 
-// user_regs_struct is not defined on __arm__
-#if defined(__arm__)
-struct user_regs_struct {
-  unsigned long regs[18];
-};
-#endif  // defined(__arm__)
-
 namespace {
 
 TEST(PtraceTest, SetSigInfo) {
@@ -435,7 +428,7 @@ void PokeScratchRegister(pid_t tracee_pid, unsigned long val) {
   ASSERT_THAT(ptrace(PTRACE_GETREGSET, tracee_pid, NT_PRSTATUS, &iov), SyscallSucceeds());
 #if defined(__x86_64__)
   regs.r10 = val;
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
   regs.regs[12] = val;
 #elif defined(__riscv)
   regs.t0 = val;
@@ -451,7 +444,7 @@ void AssertPokeLanded(pid_t tracee_pid, unsigned long expected) {
   ASSERT_THAT(ptrace(PTRACE_GETREGSET, tracee_pid, NT_PRSTATUS, &iov), SyscallSucceeds());
 #if defined(__x86_64__)
   ASSERT_EQ(expected, static_cast<unsigned long>(regs.r10));
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
   ASSERT_EQ(expected, static_cast<unsigned long>(regs.regs[12]));
 #elif defined(__riscv)
   ASSERT_EQ(expected, static_cast<unsigned long>(regs.t0));
@@ -521,9 +514,6 @@ class PtracePokePreservesRestartTest : public ::testing::Test {
     ASSERT_EQ(child_read_fd_, static_cast<int>(regs.rdi));
 #elif defined(__aarch64__)
     ASSERT_EQ(-kERESTARTSYS, static_cast<long>(regs.regs[0]));
-#elif defined(__arm__)
-    ASSERT_EQ(-kERESTARTSYS, static_cast<long>(regs.regs[0]));
-    ASSERT_EQ(static_cast<unsigned long>(child_read_fd_), regs.regs[17]);
 #elif defined(__riscv)
     ASSERT_EQ(-kERESTARTSYS, static_cast<long>(regs.a0));
 #else
@@ -674,7 +664,7 @@ TEST(PtraceTest, GetGeneralRegs) {
 
 #if defined(__x86_64__)
 #define __REG rsi
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
 #define __REG regs[1]
 #elif defined(__riscv)
 #define __REG a1
@@ -728,7 +718,7 @@ TEST(PtraceTest, GetGeneralRegs) {
 namespace {
 // As of this writing, our sysroot's syscall.h lacks the SYS_clone3 definition.
 #ifndef SYS_clone3
-#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__riscv)
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__riscv)
 constexpr int SYS_clone3 = 435;
 #else
 #error SYS_clone3 needs a definition for this architecture.
@@ -1583,11 +1573,7 @@ TEST(PtraceTest, PtraceAttachesToParentThread) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
-#if defined(__arm__)
-__attribute__((noinline, target("arm")))
-#else
 __attribute__((noinline))
-#endif
 void FunctionToBreak() {
   // Placeholder instruction to be replaced with a breakpoint by tracer.
   // Depending on the architecture, `nop` can be as small as 1 byte, so pad the function with
@@ -1621,9 +1607,6 @@ long PokeBreakpoint(pid_t child_pid, const void *breakpoint_addr) {
   long breakpoint_data = (original_data & ~0xFFL) | break_insn;
 #elif defined(__aarch64__)
   const long break_insn = 0xD4200000;
-  long breakpoint_data = (original_data & ~0xFFFFFFFFL) | break_insn;
-#elif defined(__arm__)
-  const long break_insn = 0xE1200070;
   long breakpoint_data = (original_data & ~0xFFFFFFFFL) | break_insn;
 #elif defined(__riscv)
   const long break_insn = 0x00100073;
@@ -1949,8 +1932,6 @@ class SingleStepTest : public ::testing::Test {
     return regs.rip;
 #elif defined(__aarch64__) || defined(__riscv)
     return regs.pc;
-#elif defined(__arm__)
-    return regs.regs[15];
 #else
 #error "Unsupported architecture"
 #endif
@@ -1997,21 +1978,14 @@ TEST_F(SingleStepTest, ConsecutiveSteps) {
   }
 }
 
-// On ARM32 Linux, the specific instruction `0xe7f001f0` is used as a breakpoint, and should report
-// SIGTRAP, instead of SIGILL. On other architectures, their architecture-specific breakpoint
-// instruction is used instead (e.g. `0xcc` on x86_64, and `brk` on AArch64).
+// Executing an undefined instruction (that is not the architecture's breakpoint instruction) should
+// report SIGILL.
 TEST(PtraceTest, UndefinedInstructionSignal) {
-  // This test verifies that specific undefined instructions generate SIGTRAP
-  // on ARM32 (even when not ptraced), and SIGILL on other architectures.
-
   test_helper::ForkHelper helper;
   helper.OnlyWaitForForkedChildren();
 
   pid_t child_pid = helper.RunInForkedProcess([] {
-#if defined(__arm__)
-    // Execute the specific undefined instruction used as breakpoint on ARM32
-    asm volatile(".inst 0xe7f001f0");
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
     // Execute a generic undefined instruction on ARM64 (not a breakpoint)
     asm volatile(".inst 0x00000000");
 #elif defined(__x86_64__)
@@ -2029,48 +2003,8 @@ TEST(PtraceTest, UndefinedInstructionSignal) {
 
   ASSERT_NE(child_pid, 0);
 
-#if defined(__arm__)
-  // We expect SIGTRAP for this specific instruction on ARM32
-  EXPECT_TRUE(
-      helper.WaitForChild(child_pid, /*expected_exit_status=*/0, SIGTRAP).determined_result);
-#else
-  // We expect SIGILL on other architectures
   EXPECT_TRUE(helper.WaitForChild(child_pid, /*expected_exit_status=*/0, SIGILL).determined_result);
-#endif
 }
-
-#if defined(__arm__)
-__attribute__((noinline, target("thumb"))) void ExecuteThumbBreak1() {
-  asm volatile(".inst.n 0xde01");
-}
-
-__attribute__((noinline, target("thumb"))) void ExecuteThumbBreak2() {
-  asm volatile(".inst.w 0xf7f0a000");
-}
-
-TEST(PtraceTest, ThumbUndefinedInstructionSignal) {
-  test_helper::ForkHelper helper;
-  helper.OnlyWaitForForkedChildren();
-
-  // Test Thumb-1 breakpoint (0xde01)
-  pid_t child_pid1 = helper.RunInForkedProcess([] {
-    ExecuteThumbBreak1();
-    _exit(1);
-  });
-
-  EXPECT_TRUE(
-      helper.WaitForChild(child_pid1, /*expected_exit_status=*/0, SIGTRAP).determined_result);
-
-  // Test Thumb-2 breakpoint (0xf7f0a000)
-  pid_t child_pid2 = helper.RunInForkedProcess([] {
-    ExecuteThumbBreak2();
-    _exit(1);
-  });
-
-  EXPECT_TRUE(
-      helper.WaitForChild(child_pid2, /*expected_exit_status=*/0, SIGTRAP).determined_result);
-}
-#endif
 
 // Create 2 memory mappings next to each other, and poke to a memory address that spans both
 // mappings. Use file-backed mapping so that they are guaranteed to be distinct VMOs.
@@ -3230,11 +3164,7 @@ TEST(PtraceTest, BlockedForcedSignalUnmasksAndResetsHandlerAtSendTime) {
 
 extern "C" void GetConstantFromCodeInsn();
 
-#if defined(__arm__)
-__attribute__((noinline, target("arm")))
-#else
 __attribute__((noinline))
-#endif
 int GetConstantFromCode() {
 #if defined(__x86_64__)
   int result = 0;
@@ -3253,15 +3183,6 @@ int GetConstantFromCode() {
       ".globl GetConstantFromCodeInsn\n"
       "GetConstantFromCodeInsn:\n"
       "mov w0, #1\n"
-      "nop\n"
-      : "=r"(result));
-  return result;
-#elif defined(__arm__)
-  register int result asm("r0") = 0;
-  asm volatile(
-      ".globl GetConstantFromCodeInsn\n"
-      "GetConstantFromCodeInsn:\n"
-      "mov r0, #1\n"
       "nop\n"
       : "=r"(result));
   return result;
@@ -3287,8 +3208,6 @@ long EncodeConstantInsn(long original_data, uint8_t value) {
   return (original_data & ~0xFF00L) | (static_cast<long>(value) << 8);
 #elif defined(__aarch64__)
   return (original_data & ~0x1FFFE0L) | (static_cast<long>(value) << 5);
-#elif defined(__arm__)
-  return (original_data & ~0xFFL) | static_cast<long>(value);
 #elif defined(__riscv)
   return (original_data & ~0xFFF00000L) | (static_cast<long>(value) << 20);
 #else
@@ -3377,7 +3296,7 @@ TEST(PtraceTest, ModifySyscallArgumentAtSyscallEnterStop) {
 #if defined(__x86_64__)
   ASSERT_EQ(regs.rdx, 5u);
   regs.rdx = 2;
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
   ASSERT_EQ(regs.regs[2], 5u);
   regs.regs[2] = 2;
 #elif defined(__riscv)
@@ -3432,9 +3351,6 @@ TEST(PtraceTest, ModifySyscallNumberAtSyscallEnterStop) {
 #elif defined(__aarch64__)
   ASSERT_EQ(regs.regs[8], static_cast<uint64_t>(__NR_getppid));
   regs.regs[8] = __NR_getpid;
-#elif defined(__arm__)
-  ASSERT_EQ(regs.regs[7], static_cast<unsigned long>(__NR_getppid));
-  regs.regs[7] = __NR_getpid;
 #elif defined(__riscv)
   ASSERT_EQ(regs.a7, static_cast<unsigned long>(__NR_getppid));
   regs.a7 = __NR_getpid;

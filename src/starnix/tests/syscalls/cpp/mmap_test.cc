@@ -3887,12 +3887,10 @@ TEST(MmapTest, MremapGrowAtTopOfAddressSpace) {
   void* top_page = reinterpret_cast<void*>(top_addr);
 
   // Confirm the page immediately above `top_addr` is outside the user address space.
-  // Starnix arch32 reports EINVAL from the underlying VMAR bounds check, while Linux and 64-bit
-  // Starnix report ENOMEM.
   ASSERT_EQ(mmap(reinterpret_cast<void*>(top_addr + page_size), page_size, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0),
             MAP_FAILED);
-  EXPECT_THAT(errno, testing::AnyOf(ENOMEM, EINVAL));
+  EXPECT_EQ(errno, ENOMEM);
 
   for (bool is_file : {false, true}) {
     SCOPED_TRACE(is_file ? "MAP_SHARED file" : "MAP_PRIVATE | MAP_ANONYMOUS");

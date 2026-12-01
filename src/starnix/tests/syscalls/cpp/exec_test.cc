@@ -46,8 +46,6 @@ constexpr uint16_t kElfMachine = EM_X86_64;
 constexpr uint16_t kElfMachine = EM_386;
 #elif defined(__aarch64__)
 constexpr uint16_t kElfMachine = EM_AARCH64;
-#elif defined(__arm__)
-constexpr uint16_t kElfMachine = EM_ARM;
 #elif defined(__riscv)
 constexpr uint16_t kElfMachine = EM_RISCV;
 #endif

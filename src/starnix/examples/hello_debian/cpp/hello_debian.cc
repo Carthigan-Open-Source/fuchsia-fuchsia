@@ -6,13 +6,7 @@
 
 #include <iostream>
 
-#ifdef __arm__
-#define SIZE_STRING "32"
-#else
-#define SIZE_STRING ""
-#endif
-
 int main(int argc, char** argv) {
-  std::cout << "hello debian" SIZE_STRING "\n";
+  std::cout << "hello debian\n";
   return 0;
 }

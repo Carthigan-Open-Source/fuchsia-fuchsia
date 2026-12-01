@@ -115,13 +115,7 @@ if (is_host && has_board) {
       "scripts/status.script",
     ]
 
-    if (target_cpu == "arm64") {
-      sources += [
-        # This test requires a 32 bit ARM binary which is only built when we're
-        # building for an arm target.
-        "scripts/starnix_proc_exception32.script",
-      ]
-    } else {
+    if (target_cpu != "arm64") {
       # TODO(https://fxbug.dev/42109154): Enable software breakpoint tests on ARM64
       # once they are stable.
       sources += [

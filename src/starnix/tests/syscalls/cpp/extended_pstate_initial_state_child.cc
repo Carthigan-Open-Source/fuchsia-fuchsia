@@ -22,17 +22,6 @@ intptr_t syscall4(intptr_t syscall_number, intptr_t arg1, intptr_t arg2, intptr_
                    : "=a"(ret)
                    : "a"(syscall_number), "D"(arg1), "S"(arg2), "d"(arg3), "r"(r10)
                    : "rcx", "r11", "memory");
-#elif defined(__arm__)
-  register intptr_t r0 asm("r0") = arg1;
-  register intptr_t r1 asm("r1") = arg2;
-  register intptr_t r2 asm("r2") = arg3;
-  register intptr_t r3 asm("r3") = arg4;
-  register intptr_t number asm("r7") = syscall_number;
-
-  __asm__ volatile("svc #0"
-                   : "=r"(ret)
-                   : "0"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(number)
-                   : "memory");
 #elif defined(__aarch64__)
   register intptr_t x0 asm("x0") = arg1;
   register intptr_t x1 asm("x1") = arg2;
@@ -114,59 +103,6 @@ extern "C" void _start() {
       message[3] = '0' + (register_number / 10) % 10;
       fail(message, static_cast<int>(i / kXmmRegisterWidth) + 1);
     }
-  }
-#elif defined(__arm__)
-  constexpr size_t kDRegisterWidth = 8;
-  std::byte d_register_buffer[32 * kDRegisterWidth];
-  uint32_t fpscr = 0;
-  __asm__ volatile(
-      "vstr       d0, [%1, #(0 * 8)]\n"
-      "vstr       d1, [%1, #(1 * 8)]\n"
-      "vstr       d2, [%1, #(2 * 8)]\n"
-      "vstr       d3, [%1, #(3 * 8)]\n"
-      "vstr       d4, [%1, #(4 * 8)]\n"
-      "vstr       d5, [%1, #(5 * 8)]\n"
-      "vstr       d6, [%1, #(6 * 8)]\n"
-      "vstr       d7, [%1, #(7 * 8)]\n"
-      "vstr       d8, [%1, #(8 * 8)]\n"
-      "vstr       d9, [%1, #(9 * 8)]\n"
-      "vstr      d10, [%1, #(10 * 8)]\n"
-      "vstr      d11, [%1, #(11 * 8)]\n"
-      "vstr      d12, [%1, #(12 * 8)]\n"
-      "vstr      d13, [%1, #(13 * 8)]\n"
-      "vstr      d14, [%1, #(14 * 8)]\n"
-      "vstr      d15, [%1, #(15 * 8)]\n"
-      "vstr      d16, [%1, #(16 * 8)]\n"
-      "vstr      d17, [%1, #(17 * 8)]\n"
-      "vstr      d18, [%1, #(18 * 8)]\n"
-      "vstr      d19, [%1, #(19 * 8)]\n"
-      "vstr      d20, [%1, #(20 * 8)]\n"
-      "vstr      d21, [%1, #(21 * 8)]\n"
-      "vstr      d22, [%1, #(22 * 8)]\n"
-      "vstr      d23, [%1, #(23 * 8)]\n"
-      "vstr      d24, [%1, #(24 * 8)]\n"
-      "vstr      d25, [%1, #(25 * 8)]\n"
-      "vstr      d26, [%1, #(26 * 8)]\n"
-      "vstr      d27, [%1, #(27 * 8)]\n"
-      "vstr      d28, [%1, #(28 * 8)]\n"
-      "vstr      d29, [%1, #(29 * 8)]\n"
-      "vstr      d30, [%1, #(30 * 8)]\n"
-      "vstr      d31, [%1, #(31 * 8)]\n"
-      "vmrs      %0, fpscr\n"
-      : "=r"(fpscr)
-      : "r"(d_register_buffer)
-      : "memory");
-  for (size_t i = 0; i < 32 * kDRegisterWidth; ++i) {
-    if (d_register_buffer[i] != std::byte{0}) {
-      int register_number = static_cast<int>(i / kDRegisterWidth);
-      char message[] = "D00\n";
-      message[2] = '0' + register_number % 10;
-      message[1] = '0' + (register_number / 10) % 10;
-      fail(message, register_number + 1);
-    }
-  }
-  if (fpscr != 0) {
-    fail("fpscr\n", 16);
   }
 #elif defined(__aarch64__)
   constexpr size_t kQRegisterWidth = 16;

@@ -58,8 +58,6 @@
 #define __NR_memfd_create 356
 #elif defined(__aarch64__)
 #define __NR_memfd_create 279
-#elif defined(__arm__)
-#define __NR_memfd_create 385
 #endif
 #endif  // !defined(__NR_memfd_create)
 

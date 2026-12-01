@@ -294,38 +294,4 @@ template("syscall_test") {
           "${invoker.custom_expectations}($target_linux_toolchain)"
     }
   }
-
-  if (current_cpu == "arm64" && !_is_machina) {
-    _resource_from_executables_target_name_arch32 =
-        "${target_name}_resource_from_executables_arch32"
-
-    resource_from_executables(_resource_from_executables_target_name_arch32) {
-      executables = _test_executables
-      toolchain = target_linux_arch32_toolchain
-    }
-
-    starnix_linux_test_component("${target_name}_arch32") {
-      test_toolchain = target_linux_arch32_toolchain
-      test_label = ":${_test_binary_name}"
-      test_binary = _test_binary_name
-      manifest = _manifest_file
-      deps = [
-        ":${_manifest_label}",
-        ":${_resource_from_executables_target_name_arch32}",
-        "//src/starnix/tests/syscalls/cpp:null_renderer_config",
-      ]
-      foreach(_resource, _test_resources) {
-        deps += [ "${_resource}($target_linux_arch32_toolchain)" ]
-      }
-      uses_expectations = true
-      generated_expectations =
-          ":syscalls_cpp_test_expectations($target_linux_arch32_toolchain)"
-      test_type = "starnix"
-
-      if (defined(invoker.custom_expectations)) {
-        generated_expectations =
-            "${invoker.custom_expectations}($target_linux_arch32_toolchain)"
-      }
-    }
-  }
 }

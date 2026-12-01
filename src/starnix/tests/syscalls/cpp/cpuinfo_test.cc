@@ -17,24 +17,7 @@
 
 namespace {
 
-#if defined(__arm__)
-// The Linux sysroot headers predate these 32-bit ARM AT_HWCAP capability bits
-// (`arch/arm/include/uapi/asm/hwcap.h`).
-constexpr unsigned long kArch32HwcapFphp = 1UL << 22;
-constexpr unsigned long kArch32HwcapAsimdhp = 1UL << 23;
-constexpr unsigned long kArch32HwcapAsimdfhm = 1UL << 25;
-
-constexpr std::array<std::string_view, 28> kHwcapStr = {
-    "swp",      "half", "thumb",   "26bit",   "fastmult", "fpa",       "vfp",
-    "edsp",     "java", "iwmmxt",  "crunch",  "thumbee",  "neon",      "vfpv3",
-    "vfpv3d16", "tls",  "vfpv4",   "idiva",   "idivt",    "vfpd32",    "lpae",
-    "evtstrm",  "fphp", "asimdhp", "asimddp", "asimdfhm", "asimdbf16", "i8mm",
-};
-
-constexpr std::array<std::string_view, 7> kHwcap2Str = {
-    "aes", "pmull", "sha1", "sha2", "crc32", "sb", "ssbs",
-};
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 // The Linux sysroot headers (`bits/hwcap.h`) predate these AArch64 AT_HWCAP/AT_HWCAP2 capability
 // bits (`arch/arm64/include/uapi/asm/hwcap.h`).
 constexpr unsigned long kHwcapFp = 1UL << 0;
@@ -132,7 +115,7 @@ TEST_F(CpuinfoTest, Cpuinfo) {
   }
   EXPECT_TRUE(cpuinfo.eof());
 
-#if defined(__arm__) || defined(__aarch64__)
+#if defined(__aarch64__)
   std::stringstream ss;
   ss << "Features\t:";
   for (size_t i = 0; i < kHwcapStr.size(); i++) {
@@ -152,36 +135,7 @@ TEST_F(CpuinfoTest, Cpuinfo) {
 #endif
 }
 
-#if defined(__arm__)
-TEST_F(CpuinfoTest, Arch32HwcapInvariants) {
-  const unsigned long hwcap = getauxval(AT_HWCAP);
-  const unsigned long hwcap2 = getauxval(AT_HWCAP2);
-
-  // SVE and SVE2 are AArch64-only (A64 ISA) extensions and do not exist in AArch32 execution state
-  // or 32-bit ARM AT_HWCAP/AT_HWCAP2. Verify 32-bit AT_HWCAP/AT_HWCAP2 invariants (including
-  // FEAT_FP16 HWCAP_FPHP/HWCAP_ASIMDHP when FEAT_FHM is present) and that /proc/cpuinfo does not
-  // expose AArch64-only SVE/SVE2 feature tokens to a 32-bit process.
-  EXPECT_EQ(hwcap & ~((1UL << kHwcapStr.size()) - 1), 0UL);
-  EXPECT_EQ(hwcap2 & ~((1UL << kHwcap2Str.size()) - 1), 0UL);
-  if ((hwcap & kArch32HwcapAsimdfhm) != 0) {
-    EXPECT_NE(hwcap & kArch32HwcapFphp, 0UL);
-    EXPECT_NE(hwcap & kArch32HwcapAsimdhp, 0UL);
-  }
-
-  std::ifstream cpuinfo("/proc/cpuinfo");
-  ASSERT_TRUE(cpuinfo.is_open());
-  std::string line;
-  while (std::getline(cpuinfo, line)) {
-    if (line.starts_with("Features\t:")) {
-      std::istringstream tokens(line.substr(sizeof("Features\t:") - 1));
-      std::string token;
-      while (tokens >> token) {
-        EXPECT_FALSE(token.starts_with("sve")) << "Unexpected SVE feature in arch32: " << token;
-      }
-    }
-  }
-}
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 TEST_F(CpuinfoTest, SveFunctionMultiVersioning) {
   const unsigned long hwcap = getauxval(AT_HWCAP);
   const unsigned long hwcap2 = getauxval(AT_HWCAP2);

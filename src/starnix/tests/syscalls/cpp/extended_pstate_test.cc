@@ -94,13 +94,6 @@ struct RegistersValue {
     return memcmp(this, &other, sizeof(RegistersValue)) == 0;
   }
 };
-#elif defined(__arm__)
-struct RegistersValue {
-  uint64_t d[32];
-  bool operator==(const RegistersValue& other) const {
-    return memcmp(this, &other, sizeof(RegistersValue)) == 0;
-  }
-};
 #elif defined(__aarch64__)
 // Must remain trivially default-constructible (no default member initializers) so that
 // `RegistersValue value;` in `GetTestRegisters()` does not emit a `memset` call (which would
@@ -149,42 +142,6 @@ __attribute__((noinline)) void SetTestRegisters(const RegistersValue* value) {
       "movups 208(%0), %%xmm13\n"
       "movups 224(%0), %%xmm14\n"
       "movups 240(%0), %%xmm15\n"
-      :
-      : "r"(value));
-#elif defined(__arm__)
-  asm volatile(
-      "vldr d0, [%0, #0]\n"
-      "vldr d1, [%0, #8]\n"
-      "vldr d2, [%0, #16]\n"
-      "vldr d3, [%0, #24]\n"
-      "vldr d4, [%0, #32]\n"
-      "vldr d5, [%0, #40]\n"
-      "vldr d6, [%0, #48]\n"
-      "vldr d7, [%0, #56]\n"
-      "vldr d8, [%0, #64]\n"
-      "vldr d9, [%0, #72]\n"
-      "vldr d10, [%0, #80]\n"
-      "vldr d11, [%0, #88]\n"
-      "vldr d12, [%0, #96]\n"
-      "vldr d13, [%0, #104]\n"
-      "vldr d14, [%0, #112]\n"
-      "vldr d15, [%0, #120]\n"
-      "vldr d16, [%0, #128]\n"
-      "vldr d17, [%0, #136]\n"
-      "vldr d18, [%0, #144]\n"
-      "vldr d19, [%0, #152]\n"
-      "vldr d20, [%0, #160]\n"
-      "vldr d21, [%0, #168]\n"
-      "vldr d22, [%0, #176]\n"
-      "vldr d23, [%0, #184]\n"
-      "vldr d24, [%0, #192]\n"
-      "vldr d25, [%0, #200]\n"
-      "vldr d26, [%0, #208]\n"
-      "vldr d27, [%0, #216]\n"
-      "vldr d28, [%0, #224]\n"
-      "vldr d29, [%0, #232]\n"
-      "vldr d30, [%0, #240]\n"
-      "vldr d31, [%0, #248]\n"
       :
       : "r"(value));
 #elif defined(__aarch64__)
@@ -328,42 +285,6 @@ __attribute__((noinline)) RegistersValue GetTestRegisters() {
       "movups %%xmm15, 240(%0)\n"
       :
       : "r"(&value));
-#elif defined(__arm__)
-  asm volatile(
-      "vstr d0, [%0, #0]\n"
-      "vstr d1, [%0, #8]\n"
-      "vstr d2, [%0, #16]\n"
-      "vstr d3, [%0, #24]\n"
-      "vstr d4, [%0, #32]\n"
-      "vstr d5, [%0, #40]\n"
-      "vstr d6, [%0, #48]\n"
-      "vstr d7, [%0, #56]\n"
-      "vstr d8, [%0, #64]\n"
-      "vstr d9, [%0, #72]\n"
-      "vstr d10, [%0, #80]\n"
-      "vstr d11, [%0, #88]\n"
-      "vstr d12, [%0, #96]\n"
-      "vstr d13, [%0, #104]\n"
-      "vstr d14, [%0, #112]\n"
-      "vstr d15, [%0, #120]\n"
-      "vstr d16, [%0, #128]\n"
-      "vstr d17, [%0, #136]\n"
-      "vstr d18, [%0, #144]\n"
-      "vstr d19, [%0, #152]\n"
-      "vstr d20, [%0, #160]\n"
-      "vstr d21, [%0, #168]\n"
-      "vstr d22, [%0, #176]\n"
-      "vstr d23, [%0, #184]\n"
-      "vstr d24, [%0, #192]\n"
-      "vstr d25, [%0, #200]\n"
-      "vstr d26, [%0, #208]\n"
-      "vstr d27, [%0, #216]\n"
-      "vstr d28, [%0, #224]\n"
-      "vstr d29, [%0, #232]\n"
-      "vstr d30, [%0, #240]\n"
-      "vstr d31, [%0, #248]\n"
-      :
-      : "r"(&value));
 #elif defined(__aarch64__)
   asm volatile(
       "str q0, [%0, #0]\n"
@@ -500,9 +421,6 @@ TEST(ExtendedPstate, InitialState) {
     for (int i = 0; i < 16; ++i)
       kTestData.xmm[i] =
           (static_cast<__uint128_t>(0x0102030405060708ULL + i) << 64) | (0x090a0b0c0d0e0f10ULL + i);
-#elif defined(__arm__)
-    for (int i = 0; i < 32; ++i)
-      kTestData.d[i] = 0x0102030405060708ULL + i;
 #elif defined(__aarch64__)
     for (int i = 0; i < 32; ++i)
       kTestData.q[i] =
@@ -538,9 +456,6 @@ TEST(ExtendedPstate, Syscall) {
   for (int i = 0; i < 16; ++i)
     kTestRegisters.xmm[i] =
         (static_cast<__uint128_t>(0x0102030405060708ULL + i) << 64) | (0x0901020304050607ULL + i);
-#elif defined(__arm__)
-  for (int i = 0; i < 32; ++i)
-    kTestRegisters.d[i] = 0x0102030405060708ULL + i;
 #elif defined(__aarch64__)
   for (int i = 0; i < 32; ++i)
     kTestRegisters.q[i] =
@@ -583,11 +498,6 @@ TEST(ExtendedPstate, ForkPreservesAllRegisters) {
       test_registers.xmm[i] = (static_cast<__uint128_t>(0x0102030405060708ULL + i) << 64u) |
                               (0x0901020304050607ULL + i);
     }
-#elifdef __arm__
-    for (size_t i = 0; i < 32; ++i) {
-      test_registers.d[i] = 0x0102030405060708ULL + i;
-    }
-    constexpr uint32_t kTestFpscr = 1u << 24u;  // FZ (Flush-to-zero) bit
 #elifdef __aarch64__
     for (size_t i = 0; i < 32; ++i) {
       test_registers.q[i] = (static_cast<__uint128_t>(0x0102030405060708ULL + i) << 64u) |
@@ -609,10 +519,7 @@ TEST(ExtendedPstate, ForkPreservesAllRegisters) {
 #endif
 
     SetTestRegisters(&test_registers);
-#ifdef __arm__
-    // Set the AArch32 Floating-Point Status and Control Register (FPSCR).
-    __asm__ volatile("vmsr fpscr, %0" : : "r"(kTestFpscr));
-#elifdef __aarch64__
+#ifdef __aarch64__
     // Set the AArch64 Floating-Point Control Register (FPCR).
     __asm__ volatile("msr fpcr, %0" : : "r"(kTestFpcr));
 #endif
@@ -624,19 +531,13 @@ TEST(ExtendedPstate, ForkPreservesAllRegisters) {
     pid_t pid = static_cast<pid_t>(syscall(SYS_clone, SIGCHLD, 0, nullptr, nullptr, 0));
     if (pid == 0) {
       RegistersValue child_registers = GetTestRegisters();
-#ifdef __arm__
-      // Read back the AArch32 Floating-Point Status and Control Register (FPSCR).
-      uint32_t fpscr = 0;
-      __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
-#elifdef __aarch64__
+#ifdef __aarch64__
       // Read back the AArch64 Floating-Point Control Register (FPCR).
       uint64_t fpcr = 0;
       __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
 #endif
       EXPECT_EQ(child_registers, test_registers);
-#ifdef __arm__
-      EXPECT_EQ(fpscr, kTestFpscr);
-#elifdef __aarch64__
+#ifdef __aarch64__
       EXPECT_EQ(fpcr, kTestFpcr);
 #endif
       _exit(testing::Test::HasFailure() ? 1 : 0);
@@ -658,13 +559,7 @@ struct SignalHandlerData {
   RegistersValue sigusr1_regs;
 };
 
-#if defined(__arm__)
-// Layout of the ucontext struct that allows access to the pstate
-struct __attribute__((__packed__)) ucontext_with_pstate {
-  char prefix[124];
-  RegistersValue pstate;
-};
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 _aarch64_ctx* FindArm64Context(ucontext_t* ucontext, uint32_t target_magic) {
   uint8_t* base = ucontext->uc_mcontext.__reserved;
   constexpr size_t kReservedSize = sizeof(ucontext->uc_mcontext.__reserved);
@@ -703,9 +598,6 @@ RegistersValue GetTestRegistersFromUcontext(ucontext_t* ucontext) {
   uint32_t* magic2_ptr =
       reinterpret_cast<uint32_t*>(fpstate_ptr + sw_bytes->extended_size - FP_XSTATE_MAGIC2_SIZE);
   EXPECT_EQ(*magic2_ptr, FP_XSTATE_MAGIC2);
-#elif defined(__arm__)
-  ucontext_with_pstate* fp_context = reinterpret_cast<ucontext_with_pstate*>(ucontext);
-  memcpy(&result, &fp_context->pstate, sizeof(result));
 #elif defined(__aarch64__)
   _aarch64_ctx* fp_hdr = FindArm64Context(ucontext, FPSIMD_MAGIC);
   EXPECT_NE(fp_hdr, nullptr);
@@ -808,9 +700,6 @@ TEST(ExtendedPstate, Signals) {
       for (int i = 0; i < 16; ++i)
         kNestedRegs.xmm[i] = (static_cast<__uint128_t>(0x191a1b1c1d1e1f20ULL + i) << 64) |
                              (0x1112131415161718ULL + i);
-#elif defined(__arm__)
-      for (int i = 0; i < 32; ++i)
-        kNestedRegs.d[i] = 0x191a1b1c1d1e1f20ULL + i;
 #elif defined(__aarch64__)
       for (int i = 0; i < 32; ++i)
         kNestedRegs.q[i] = (static_cast<__uint128_t>(0x191a1b1c1d1e1f20ULL + i) << 64) |
@@ -850,9 +739,6 @@ TEST(ExtendedPstate, Signals) {
     for (int i = 0; i < 16; ++i)
       kTestRegsValue.xmm[i] =
           (static_cast<__uint128_t>(0x0102030405060708ULL + i) << 64) | (0x090a0b0c0d0e0f10ULL + i);
-#elif defined(__arm__)
-    for (int i = 0; i < 32; ++i)
-      kTestRegsValue.d[i] = 0x0102030405060708ULL + i;
 #elif defined(__aarch64__)
     for (int i = 0; i < 32; ++i)
       kTestRegsValue.q[i] =
@@ -914,10 +800,6 @@ TEST(ExtendedPstate, StackGrowth) {
     for (int i = 0; i < 16; ++i) {
       kTestRegisters.xmm[i] =
           (static_cast<__uint128_t>(0x0102030405060708ULL + i) << 64) | (0x090a0b0c0d0e0f10ULL + i);
-    }
-#elif defined(__arm__)
-    for (int i = 0; i < 32; ++i) {
-      kTestRegisters.d[i] = 0x0102030405060708ULL + i;
     }
 #elif defined(__aarch64__)
     for (int i = 0; i < 32; ++i) {
@@ -981,80 +863,6 @@ TEST(ExtendedPstate, StackGrowth) {
         "movups %%xmm15, 240(%2)\n"
         :
         : "r"(trigger_addr), "r"(&kTestRegisters), "r"(&actual_registers)
-        : "memory");
-    EXPECT_EQ(actual_registers, kTestRegisters);
-#elif defined(__arm__)
-    RegistersValue actual_registers;
-    asm volatile(
-        "vldr d0, [%1, #0]\n"
-        "vldr d1, [%1, #8]\n"
-        "vldr d2, [%1, #16]\n"
-        "vldr d3, [%1, #24]\n"
-        "vldr d4, [%1, #32]\n"
-        "vldr d5, [%1, #40]\n"
-        "vldr d6, [%1, #48]\n"
-        "vldr d7, [%1, #56]\n"
-        "vldr d8, [%1, #64]\n"
-        "vldr d9, [%1, #72]\n"
-        "vldr d10, [%1, #80]\n"
-        "vldr d11, [%1, #88]\n"
-        "vldr d12, [%1, #96]\n"
-        "vldr d13, [%1, #104]\n"
-        "vldr d14, [%1, #112]\n"
-        "vldr d15, [%1, #120]\n"
-        "vldr d16, [%1, #128]\n"
-        "vldr d17, [%1, #136]\n"
-        "vldr d18, [%1, #144]\n"
-        "vldr d19, [%1, #152]\n"
-        "vldr d20, [%1, #160]\n"
-        "vldr d21, [%1, #168]\n"
-        "vldr d22, [%1, #176]\n"
-        "vldr d23, [%1, #184]\n"
-        "vldr d24, [%1, #192]\n"
-        "vldr d25, [%1, #200]\n"
-        "vldr d26, [%1, #208]\n"
-        "vldr d27, [%1, #216]\n"
-        "vldr d28, [%1, #224]\n"
-        "vldr d29, [%1, #232]\n"
-        "vldr d30, [%1, #240]\n"
-        "vldr d31, [%1, #248]\n"
-
-        "strb %[val], [%0]\n"
-
-        "vstr d0, [%2, #0]\n"
-        "vstr d1, [%2, #8]\n"
-        "vstr d2, [%2, #16]\n"
-        "vstr d3, [%2, #24]\n"
-        "vstr d4, [%2, #32]\n"
-        "vstr d5, [%2, #40]\n"
-        "vstr d6, [%2, #48]\n"
-        "vstr d7, [%2, #56]\n"
-        "vstr d8, [%2, #64]\n"
-        "vstr d9, [%2, #72]\n"
-        "vstr d10, [%2, #80]\n"
-        "vstr d11, [%2, #88]\n"
-        "vstr d12, [%2, #96]\n"
-        "vstr d13, [%2, #104]\n"
-        "vstr d14, [%2, #112]\n"
-        "vstr d15, [%2, #120]\n"
-        "vstr d16, [%2, #128]\n"
-        "vstr d17, [%2, #136]\n"
-        "vstr d18, [%2, #144]\n"
-        "vstr d19, [%2, #152]\n"
-        "vstr d20, [%2, #160]\n"
-        "vstr d21, [%2, #168]\n"
-        "vstr d22, [%2, #176]\n"
-        "vstr d23, [%2, #184]\n"
-        "vstr d24, [%2, #192]\n"
-        "vstr d25, [%2, #200]\n"
-        "vstr d26, [%2, #208]\n"
-        "vstr d27, [%2, #216]\n"
-        "vstr d28, [%2, #224]\n"
-        "vstr d29, [%2, #232]\n"
-        "vstr d30, [%2, #240]\n"
-        "vstr d31, [%2, #248]\n"
-        :
-        : "r"(trigger_addr), "r"(&kTestRegisters), "r"(&actual_registers), [val] "r"(42)
         : "memory");
     EXPECT_EQ(actual_registers, kTestRegisters);
 #elif defined(__aarch64__)

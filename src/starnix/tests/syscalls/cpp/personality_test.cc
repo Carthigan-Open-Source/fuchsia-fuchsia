@@ -35,7 +35,7 @@ TEST(PersonalityTest, UnameMachineName) {
   ASSERT_NE(prev, -1);
 
   ASSERT_EQ(uname(&name), 0);
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__)
   EXPECT_STREQ(name.machine, "aarch64");
 #elif defined(__x86_64__) || defined(__i386__)
   EXPECT_STREQ(name.machine, "x86_64");
@@ -48,7 +48,7 @@ TEST(PersonalityTest, UnameMachineName) {
   ASSERT_NE(prev, -1);
 
   ASSERT_EQ(uname(&name), 0);
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__)
   EXPECT_STREQ(name.machine, "armv8l");
 #elif defined(__x86_64__) || defined(__i386__)
   EXPECT_STREQ(name.machine, "i686");

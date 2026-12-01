@@ -1233,7 +1233,6 @@ TEST_F(OverlayFsAccessTest, SetgidWorkdirDoesNotPolluteOverlay) {
   for (const std::string& base : {overlay_, upper_}) {
     for (const char* rel : {"/new_file", "/new_dir", "/new_fifo", "/new_symlink"}) {
       struct stat st{};
-      // Use fstatat(..., AT_SYMLINK_NOFOLLOW) because arch32 does not implement lstat64.
       ASSERT_THAT(fstatat(AT_FDCWD, (base + rel).c_str(), &st, AT_SYMLINK_NOFOLLOW),
                   SyscallSucceeds())
           << base << rel;
@@ -1526,8 +1525,6 @@ TEST_F(OverlayFsAccessTest, CopyUpDirUnderSetgidParentDoesNotInheritSgid) {
 
 // Verify that copying up a lower symlink preserves its ownership on the upper layer.
 TEST_F(OverlayFsAccessTest, SymlinkCopyUpPreservesOwner) {
-  // Use fchownat/fstatat with AT_SYMLINK_NOFOLLOW because arch32 does not implement
-  // lchown32/lstat64.
   std::string lower_link = lower_ + "/lower_link";
   ASSERT_THAT(symlink("/target/path", lower_link.c_str()), SyscallSucceeds());
   ASSERT_THAT(fchownat(AT_FDCWD, lower_link.c_str(), kOtherUid, kOtherGid, AT_SYMLINK_NOFOLLOW),
