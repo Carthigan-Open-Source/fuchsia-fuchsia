@@ -113,11 +113,18 @@ def _fuchsia_clang_repository_impl(ctx):
         )
 
     elif ctx.attr.from_workspace:
-        # `$CWD` is `<output_base>/external/fuchsia_clang`, so make
-        # `local_clang_workspace`
-        # `<output_base>/external/fuchsia_clang/../../external/$from_workspace`
-        # to have the path resolve to `<output_base>/external/$from_workspace`.
-        local_clang_workspace = "../../%s" % ctx.attr.from_workspace.workspace_root
+        if not ctx.attr.from_workspace.repo_name:
+            fail(
+                "`from_workspace` must be a label in an external repository, got: %s" %
+                ctx.attr.from_workspace,
+            )
+
+        # Resolve a label at the root of the external repository so Skyframe
+        # materializes it first, and take `.dirname` so the path works under
+        # both standard (`external/<repo>`) and sibling repository layouts.
+        local_clang_workspace = ctx.path(
+            Label("@@%s//:_" % ctx.attr.from_workspace.repo_name),
+        ).dirname
         _instantiate_from_local_dir(ctx, local_clang_workspace)
     elif _LOCAL_FUCHSIA_PLATFORM_BUILD in ctx.os.environ:
         _instantiate_from_local_fuchsia_tree(ctx)

@@ -178,6 +178,8 @@ class BazelRepositoryMap(object):
             "rules_python++python+pythons_hub": self.IGNORED_REPO,
             "rules_shell+": self.IGNORED_REPO,
             "package_metadata+": self.IGNORED_REPO,
+            "test_clang_workspace": self.IGNORED_REPO,
+            "test_fuchsia_clang_from_workspace": self.IGNORED_REPO,
             "test_fuchsia_products": self.IGNORED_REPO,
         }
 

@@ -128,6 +128,26 @@ use_repo(fuchsia_clang_ext, "fuchsia_clang")
 
 register_toolchains("@fuchsia_clang//:all")
 
+mock_clang_workspace_repository = use_repo_rule(
+    "//fuchsia/workspace:mock_clang_workspace.bzl",
+    "mock_clang_workspace_repository",
+)
+
+mock_clang_workspace_repository(
+    name = "test_clang_workspace",
+    clang_dir = "@fuchsia_build_config//:host_prebuilts/clang",
+)
+
+fuchsia_clang_repository = use_repo_rule(
+    "@rules_fuchsia//fuchsia:clang.bzl",
+    "fuchsia_clang_repository",
+)
+
+fuchsia_clang_repository(
+    name = "test_fuchsia_clang_from_workspace",
+    from_workspace = "@test_clang_workspace//:sentinel",
+)
+
 compact_python_runtime_repository = use_repo_rule(
     "@rules_fuchsia//common:toolchains/python/repository_rule.bzl",
     "compact_python_runtime_repository",

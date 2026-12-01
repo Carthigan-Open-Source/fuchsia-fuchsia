@@ -20,6 +20,7 @@ test_suite(
         "//fuchsia/drivers:tests",
         "//fuchsia/packaging:tests",
         "//fuchsia/utils:tests",
+        "//fuchsia/workspace:tests",
     ],
 )
 

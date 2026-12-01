@@ -11,6 +11,15 @@ load("//common:toolchains/clang/providers.bzl", "ClangInfo")
 load("//common:toolchains/clang/sanitizer.bzl", "define_clang_sanitizer_config_settings")
 load("//common:toolchains/clang/toolchain_utils.bzl", "define_clang_runtime_filegroups")
 
+_BAZEL_METADATA_FILES = {
+    "BUILD": None,
+    "BUILD.bazel": None,
+    "MODULE.bazel": None,
+    "REPO.bazel": None,
+    "WORKSPACE": None,
+    "WORKSPACE.bazel": None,
+}
+
 def prepare_clang_repository(repo_ctx, clang_install_dir, needs_symlinks = True):
     """Prepare a repository directory for a clang toolchain creation.
 
@@ -57,8 +66,12 @@ def prepare_clang_repository(repo_ctx, clang_install_dir, needs_symlinks = True)
         clang_install_path = repo_ctx.path(workspace_dir + "/" + clang_install_dir)
 
     # We only need to symlink when the contents exist outside of the repository.
+    # Skip Bazel package/workspace metadata from the source directory and any
+    # entries already populated by the caller (e.g. `defs.bzl` or `common`).
     if needs_symlinks:
         for f in clang_install_path.readdir():
+            if f.basename in _BAZEL_METADATA_FILES or repo_ctx.path(f.basename).exists:
+                continue
             repo_ctx.symlink(f, f.basename)
 
     # Extract the builtin include paths by running the executable once.
