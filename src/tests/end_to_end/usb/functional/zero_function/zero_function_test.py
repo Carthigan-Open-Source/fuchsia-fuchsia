@@ -453,14 +453,19 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
                                 if worker_aborted is not None:
                                     worker_aborted.set()
                                 aborted_by_reset.set()
-                            elif (
-                                reset_initiated.is_set()
-                                and err.errno == errno.ETIMEDOUT
+                            elif reset_initiated.is_set() and err.errno in (
+                                errno.ETIMEDOUT,
+                                errno.EBUSY,
                             ):
                                 # Linux usbdevfs serializes ioctl(USBDEVFS_BULK)
                                 # behind USBDEVFS_RESET via usb_lock_device().
                                 # If the peer worker was aborted by the reset, a
                                 # serialized worker may time out waiting for it.
+                                # A worker that runs after the reset may instead
+                                # get EBUSY, because the reset unbinds usbfs
+                                # from the interface and drops its claim. The
+                                # post-reset checks below reopen and reclaim the
+                                # device.
                                 pass
                             else:
                                 worker_error.append(err)
