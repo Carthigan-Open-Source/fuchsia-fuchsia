@@ -70,11 +70,9 @@ impl Default for RouteRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TypeSpecificProperties {
     // storage and directory
-    DirectoryType(Box<DirectoryProperties>),
+    DirectoryType(DirectoryProperties),
     // event stream
-    EventStream(Box<EventStreamProperties>),
-    // everything else
-    None,
+    EventStream(EventStreamProperties),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,11 +96,6 @@ struct EventStreamProperties {
 
 /// A router that attempts to find a router to forward to in a source dictionary, validates (and
 /// potentially mutates) the route request, and then forwards the request to next router.
-///
-/// Because `component_manager` retains thousands of `IntermediateRouter` instances across the
-/// component topology, type-specific fields of `RouteRequest` are boxed in
-/// `TypeSpecificProperties` so that each `IntermediateRouter` occupies 88 bytes instead of 216
-/// bytes.
 pub struct IntermediateRouter {
     /// The dictionary (or router for a dictionary) which will hold the router that we forward to.
     source_dictionary: WeakDictionaryOrRouter,
@@ -119,9 +112,9 @@ pub struct IntermediateRouter {
 
     /// The source reference of the route.
     source: GenericRef,
-
-    /// Type-specific routing properties boxed for directory/storage and scoped event streams.
-    type_specific: TypeSpecificProperties,
+    // Stored as `Option<Box<TypeSpecificProperties>>`, avoiding any heap allocation on
+    // the common `None` path.
+    type_specific: Option<Box<TypeSpecificProperties>>,
 
     type_name: CapabilityTypeName,
     availability: Option<cm_rust::Availability>,
@@ -135,10 +128,12 @@ pub struct IntermediateRouter {
 
 // `component_manager` retains thousands of `IntermediateRouter` instances across the topology.
 // Guard against accidental struct size regressions; type-specific fields belong in
-// `TypeSpecificProperties`.
+// `TypeSpecificProperties` (which must stay <= 32 B to avoid growing its Scudo size class).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<IntermediateRouter>() == 88);
+    assert!(std::mem::size_of::<IntermediateRouter>() == 80);
+    assert!(std::mem::size_of::<Option<Box<TypeSpecificProperties>>>() == 8);
+    assert!(std::mem::size_of::<TypeSpecificProperties>() <= 32);
     assert!(std::mem::size_of::<RouteRequest>() <= 72);
 };
 
@@ -177,20 +172,20 @@ impl IntermediateRouter {
                     None => DirectoryRights::Inherit,
                 };
                 let subdir = sub_directory_path.unwrap_or_else(RelativePath::dot);
-                TypeSpecificProperties::DirectoryType(Box::new(DirectoryProperties {
+                Some(Box::new(TypeSpecificProperties::DirectoryType(DirectoryProperties {
                     rights,
                     subdir,
-                }))
+                })))
             }
             CapabilityTypeName::EventStream => {
                 match (event_stream_scope_moniker, event_stream_scope) {
                     (Some(moniker), Some(scope)) => {
-                        TypeSpecificProperties::EventStream(Box::new(EventStreamProperties {
+                        Some(Box::new(TypeSpecificProperties::EventStream(EventStreamProperties {
                             moniker,
                             scope,
-                        }))
+                        })))
                     }
-                    (None, None) => TypeSpecificProperties::None,
+                    (None, None) => None,
                     _ => panic!(
                         "event_stream_scope_moniker and event_stream_scope must both be Some or both be None"
                     ),
@@ -201,7 +196,7 @@ impl IntermediateRouter {
             | CapabilityTypeName::Config
             | CapabilityTypeName::Runner
             | CapabilityTypeName::Resolver
-            | CapabilityTypeName::Dictionary => TypeSpecificProperties::None,
+            | CapabilityTypeName::Dictionary => None,
         };
 
         let enable_tracing = route_verb == RouteVerb::Use;
@@ -234,8 +229,8 @@ impl IntermediateRouter {
     }
 
     fn default_directory_rights(&self) -> Option<fio::Flags> {
-        match &self.type_specific {
-            TypeSpecificProperties::DirectoryType(props) => match props.rights {
+        match self.type_specific.as_deref() {
+            Some(TypeSpecificProperties::DirectoryType(props)) => match props.rights {
                 DirectoryRights::Explicit(rights) => Some(rights),
                 DirectoryRights::Inherit => None,
             },
@@ -245,8 +240,8 @@ impl IntermediateRouter {
     }
 
     fn default_inherit_rights(&self) -> Option<bool> {
-        match &self.type_specific {
-            TypeSpecificProperties::DirectoryType(props) => match props.rights {
+        match self.type_specific.as_deref() {
+            Some(TypeSpecificProperties::DirectoryType(props)) => match props.rights {
                 DirectoryRights::Inherit => Some(true),
                 DirectoryRights::Explicit(_) => Some(false),
             },
@@ -256,8 +251,8 @@ impl IntermediateRouter {
     }
 
     fn default_sub_directory_path(&self) -> Option<RelativePath> {
-        match &self.type_specific {
-            TypeSpecificProperties::DirectoryType(props) => Some(props.subdir.clone()),
+        match self.type_specific.as_deref() {
+            Some(TypeSpecificProperties::DirectoryType(props)) => Some(props.subdir.clone()),
             _ => None,
         }
     }
@@ -285,8 +280,8 @@ impl IntermediateRouter {
     }
 
     fn default_request_to_fidl(&self) -> fruntime::RouteRequest {
-        let (event_stream_scope_moniker, event_stream_scope) = match &self.type_specific {
-            TypeSpecificProperties::EventStream(props) => (
+        let (event_stream_scope_moniker, event_stream_scope) = match self.type_specific.as_deref() {
+            Some(TypeSpecificProperties::EventStream(props)) => (
                 Some(props.moniker.clone().native_into_fidl()),
                 Some(props.scope.clone().native_into_fidl()),
             ),
@@ -561,7 +556,7 @@ impl IntermediateRouter {
             // these), so only set our scope if the request doesn't have one yet.
             return;
         }
-        if let TypeSpecificProperties::EventStream(props) = &self.type_specific {
+        if let Some(TypeSpecificProperties::EventStream(props)) = self.type_specific.as_deref() {
             request.event_stream_scope_moniker = Some(props.moniker.clone().native_into_fidl());
             request.event_stream_scope = Some(props.scope.clone().native_into_fidl());
         }
