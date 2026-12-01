@@ -533,9 +533,14 @@ template("fidl_cpp_family") {
     }
 
     if (is_fuchsia) {
-      # Testing target
+      # Testing target.
+      # Inherit `testonly` from the FIDL library (matching `_cpp`): `_testing`
+      # is a header-only test-support library, and `testonly` is reserved for
+      # actual tests (https://fxbug.dev/585048589) rather than test-support
+      # libraries (e.g. non-testonly Partner IDK libraries such as
+      # `//sdk/lib/driver/fake-*` that subclass `TestBase`).
       fidl_cpp_library("${_cpp_target}_testing") {
-        testonly = true
+        forward_variables_from(invoker, [ "testonly" ])
         forward_variables_from(invoker,
                                [
                                  "applicable_licenses",

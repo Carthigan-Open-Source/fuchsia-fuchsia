@@ -5,8 +5,20 @@
 """Tests for FIDL C++ bindings."""
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+# Partner IDK source libraries (e.g. `//sdk/lib/driver/fake-*`) are non-testonly
+# and subclass `TestBase` / `WireTestBase` from Partner FIDL `_cpp_testing`
+# targets. Verify a non-testonly library can depend on a Partner `_cpp_testing`
+# target on Fuchsia.
+fx_cc_library(
+    name = "non_testonly_partner_fidl_testing_user",
+    hdrs = ["partner_testing_user.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing"],
+)
 
 fx_cc_binary(
     name = "test_executable_using_fidl_cc",
@@ -21,7 +33,7 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
     ] + select(
         {
-            "@platforms//os:fuchsia": ["//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing"],
+            "@platforms//os:fuchsia": [":non_testonly_partner_fidl_testing_user"],
             "//conditions:default": [],
         },
     ),

@@ -11,13 +11,7 @@
 
 // The testing library only works on Fuchsia.
 #ifdef __Fuchsia__
-#include <fidl/fuchsia.sysmem2/cpp/test_base.h>
-
-class FakeSysmemAllocator : public fidl::testing::TestBase<fuchsia_sysmem2::Allocator> {
-  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {}
-  void handle_unknown_method(::fidl::UnknownMethodMetadata<fuchsia_sysmem2::Allocator> metadata,
-                             ::fidl::UnknownMethodCompleter::Sync& completer) override {}
-};
+#include "build/bazel/rules/fidl/tests/cc/partner_testing_user.h"
 #endif
 
 int main() {
@@ -27,9 +21,10 @@ int main() {
   assert(is_empty_cpp);
 
 #ifdef __Fuchsia__
-  // Use a type from the testing library. It only contains headers so this is
-  // sufficient.
+  // Use types from the non-testonly Partner testing library user. It only
+  // contains headers so this is sufficient.
   FakeSysmemAllocator fake_allocator;
+  FakeWireSysmemAllocator fake_wire_allocator;
 #endif
 
   // Use a type from the HLCPP conversion library. It only contains headers so
