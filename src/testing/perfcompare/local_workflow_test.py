@@ -14,12 +14,12 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import local_workflow
 import perfcompare
 
-InstanceDigestPair = Tuple[str, str]
+InstanceDigestPair = tuple[str, str]
 
 
 # Test case helper class for creating temporary directories that will
@@ -43,7 +43,7 @@ def _cas_digest(content: str) -> str:
     return f"{hashlib.sha256(content_bytes).hexdigest()}/{len(content_bytes)}"
 
 
-def _make_perf_dataset(values: List[float]) -> Dict[str, str]:
+def _make_perf_dataset(values: list[float]) -> dict[str, str]:
     return {
         f"by_boot/boot{idx:06d}/test.fuchsiaperf.json": json.dumps(
             [
@@ -63,13 +63,13 @@ class FakeInfra:
     """In-memory fake for LUCI Infra tools (bb and cas)."""
 
     def __init__(self) -> None:
-        self.builds: Dict[str, Dict[str, Any]] = {}
-        self.cas_dirs: Dict[
-            InstanceDigestPair, Dict[str, InstanceDigestPair]
+        self.builds: dict[str, dict[str, Any]] = {}
+        self.cas_dirs: dict[
+            InstanceDigestPair, dict[str, InstanceDigestPair]
         ] = {}
-        self.cas_files: Dict[InstanceDigestPair, str] = {}
+        self.cas_files: dict[InstanceDigestPair, str] = {}
         self._next_build_id = 5001
-        self.next_try_build_perf_dataset: Optional[Dict[str, str]] = None
+        self.next_try_build_perf_dataset: dict[str, str] | None = None
 
     def patch_subprocess_run(self) -> Any:
         return unittest.mock.patch.object(
@@ -79,11 +79,11 @@ class FakeInfra:
     def add_build(
         self,
         build_id: str,
-        perf_dataset: Optional[Dict[str, str]] = None,
-        properties: Optional[Dict[str, Any]] = None,
+        perf_dataset: dict[str, str] | None = None,
+        properties: dict[str, Any] | None = None,
         dataset_key: str = "perf_dataset_digest",
         status: str = "SUCCESS",
-        steps: Optional[List[Any]] = None,
+        steps: list[Any] | None = None,
     ) -> None:
         if steps is None:
             steps = []
@@ -94,7 +94,7 @@ class FakeInfra:
         if perf_dataset is not None:
             instance = properties["cas_instance"]
             digest = properties[dataset_key]
-            filenames_to_digests: Dict[str, InstanceDigestPair] = {}
+            filenames_to_digests: dict[str, InstanceDigestPair] = {}
             for rel_path, content in perf_dataset.items():
                 file_key = (instance, _cas_digest(content))
                 self.cas_files[file_key] = content
@@ -111,7 +111,7 @@ class FakeInfra:
         self,
         instance: str,
         digest: str,
-        filenames_to_digests: Dict[str, str],
+        filenames_to_digests: dict[str, str],
     ) -> None:
         self.cas_dirs[(instance, digest)] = {
             filename: (instance, file_digest)
@@ -123,7 +123,7 @@ class FakeInfra:
             ] = f"{instance}:{file_digest}"
 
     def _subprocess_run(
-        self, cmd: List[str], **kwargs: Any
+        self, cmd: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
         tool = os.path.basename(cmd[0])
         if tool.startswith("bb"):
@@ -141,7 +141,7 @@ class FakeInfra:
             )
         return result
 
-    def _handle_bb(self, argv: List[str]) -> subprocess.CompletedProcess[str]:
+    def _handle_bb(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
         if not argv:
             raise AssertionError("Missing bb subcommand")
         subcommand = argv[0]
@@ -158,7 +158,7 @@ class FakeInfra:
         raise AssertionError(f"Unexpected bb subcommand: {subcommand}")
 
     def _handle_bb_add(
-        self, argv: List[str]
+        self, argv: list[str]
     ) -> subprocess.CompletedProcess[str]:
         parser = argparse.ArgumentParser(
             exit_on_error=False, allow_abbrev=False
@@ -174,7 +174,7 @@ class FakeInfra:
             raise AssertionError(
                 f"Expected project/bucket/builder, got: {args.builder}"
             )
-        properties: Dict[str, Any] = {}
+        properties: dict[str, Any] = {}
         for prop in args.p:
             if "=" not in prop:
                 raise AssertionError(f"Expected key=value for -p, got: {prop}")
@@ -200,7 +200,7 @@ class FakeInfra:
         )
 
     def _handle_bb_collect(
-        self, argv: List[str]
+        self, argv: list[str]
     ) -> subprocess.CompletedProcess[str]:
         parser = argparse.ArgumentParser(
             exit_on_error=False, allow_abbrev=False
@@ -228,7 +228,7 @@ class FakeInfra:
         )
 
     def _handle_bb_get(
-        self, argv: List[str]
+        self, argv: list[str]
     ) -> subprocess.CompletedProcess[str]:
         parser = argparse.ArgumentParser(
             exit_on_error=False, allow_abbrev=False
@@ -254,7 +254,7 @@ class FakeInfra:
             argv, 0, stdout=json.dumps(output), stderr=""
         )
 
-    def _handle_cas(self, argv: List[str]) -> subprocess.CompletedProcess[str]:
+    def _handle_cas(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
         if not argv:
             raise AssertionError("Missing cas subcommand")
         subcommand = argv[0]
@@ -265,7 +265,7 @@ class FakeInfra:
         raise AssertionError(f"Unexpected cas subcommand: {subcommand}")
 
     def _handle_cas_tree(
-        self, argv: List[str]
+        self, argv: list[str]
     ) -> subprocess.CompletedProcess[str]:
         parser = argparse.ArgumentParser(
             exit_on_error=False, allow_abbrev=False
@@ -294,7 +294,7 @@ class FakeInfra:
         )
 
     def _handle_cas_download(
-        self, argv: List[str]
+        self, argv: list[str]
     ) -> subprocess.CompletedProcess[str]:
         parser = argparse.ArgumentParser(
             exit_on_error=False, allow_abbrev=False
@@ -385,7 +385,7 @@ class LocalWorkflowTest(TempDirTestCase):
         )
 
     @staticmethod
-    def _task_step(instance: str, digest: str) -> Dict[str, str]:
+    def _task_step(instance: str, digest: str) -> dict[str, str]:
         """Returns a build step that links to a task's CAS outputs."""
         return {
             "summaryMarkdown": (
@@ -395,7 +395,7 @@ class LocalWorkflowTest(TempDirTestCase):
         }
 
     @staticmethod
-    def _read_dir_tree(root_dir: str) -> Dict[str, str]:
+    def _read_dir_tree(root_dir: str) -> dict[str, str]:
         """Returns {relative_path: file_contents} for all files under root_dir."""
         files = {}
         for dirpath, _, filenames in os.walk(root_dir):
