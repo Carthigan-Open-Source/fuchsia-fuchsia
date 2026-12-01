@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "test-bti",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/test-bti.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -16,4 +15,7 @@
             },
         },
     },
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
 }

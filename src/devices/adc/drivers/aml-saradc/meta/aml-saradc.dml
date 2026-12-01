@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "aml-saradc",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -18,6 +15,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,meson-g12a-saradc" },
         },

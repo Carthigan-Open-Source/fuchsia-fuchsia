@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "dwc3",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         service_connect_validation: "true",
@@ -36,6 +35,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "snps,dwc3" },
         },

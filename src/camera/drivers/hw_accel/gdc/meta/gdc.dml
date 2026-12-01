@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "gdc",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/gdc.so",
@@ -20,5 +19,6 @@
             name: "pdev",
             bind: { compat: "arm,mali-gdc" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
 }

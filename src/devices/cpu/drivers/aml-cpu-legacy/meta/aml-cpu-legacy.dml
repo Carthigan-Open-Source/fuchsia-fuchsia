@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "aml-cpu-legacy",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/aml-cpu-legacy.so",
@@ -26,6 +25,7 @@
             name: "pdev",
             bind: { compat: "google,amlogic-cpu" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

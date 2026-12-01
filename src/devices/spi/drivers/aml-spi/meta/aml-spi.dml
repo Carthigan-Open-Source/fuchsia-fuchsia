@@ -4,7 +4,6 @@
 {
     name: "aml-spi",
     composite_name: "spi_0",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         colocate: "true",
     },
@@ -38,6 +37,7 @@
             name: "pdev",
             bind: { compat: "amlogic,g12a-spi" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

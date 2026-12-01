@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "aml-pwm-regulator",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -80,6 +77,7 @@
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

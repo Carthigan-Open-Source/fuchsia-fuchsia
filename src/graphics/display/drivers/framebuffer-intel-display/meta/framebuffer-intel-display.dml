@@ -13,10 +13,9 @@
     use: [
         {
             name: "pci",
+            service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                // The shard above uses the PCI service.
-                service: "fuchsia.hardware.pci.Service",
                 pci: {
                     vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
                     class: "fuchsia.pci.BIND_PCI_CLASS.DISPLAY",

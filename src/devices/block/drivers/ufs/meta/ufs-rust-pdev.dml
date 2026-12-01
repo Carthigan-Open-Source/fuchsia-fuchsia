@@ -4,15 +4,13 @@
 {
     // Shares the bind rules generated from `ufs-pdev.dml`.
     name: "ufs-pdev-bind",
-    include: [
-        "//src/devices/block/drivers/ufs/meta/ufs-rust.shard.cml",
-        "driver/platform-device.shard.cml",
-    ],
+    include: [ "//src/devices/block/drivers/ufs/meta/ufs-rust.shard.cml" ],
     program: {
         binary: "driver/ufs_rust.so",
     },
     use: [
         { service: "fuchsia.hardware.ufs.phy.Service" },
         { service: "fuchsia.hardware.interconnect.PathService" },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
 }

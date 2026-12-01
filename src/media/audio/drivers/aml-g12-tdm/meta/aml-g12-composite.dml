@@ -4,13 +4,13 @@
 {
     name: "aml-g12-composite",
     composite_name: "aml_tdm_composite",
-    include: [ "driver/platform-device.shard.cml" ],
     capabilities: [
         { service: "fuchsia.hardware.audio.CompositeService" },
     ],
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,audio-controller" },
         },
@@ -49,8 +49,8 @@
         },
         {
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
         },
         {
             name: "codec-01",

@@ -4,10 +4,7 @@
 {
     name: "focaltech",
     composite_name: "focaltech_touch",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         binary: "driver/focaltech-rust.so",
     },
@@ -49,6 +46,7 @@
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

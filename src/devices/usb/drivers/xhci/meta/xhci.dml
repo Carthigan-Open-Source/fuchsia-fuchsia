@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "xhci",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         allowed_scheduler_roles: [ "fuchsia.devices.usb.drivers.xhci.interrupter" ],
     },
@@ -17,6 +14,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: {
                 one_of: [
@@ -43,9 +41,9 @@
         { service: "fuchsia.hardware.usb.phy.Service" },
         {
             name: "xhci",
+            service: "fuchsia.hardware.usb.phy.Service",
             availability: "optional",
             bind: {
-                service: "fuchsia.hardware.usb.phy.Service",
                 rules: { "fuchsia.NAME": "xhci" },
             },
         },

@@ -4,7 +4,6 @@
 {
     name: "bind",
     composite_name: "mali_csf",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         binary: "driver/driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -12,6 +11,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "arm,mali-valhall" },
         },

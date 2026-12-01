@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "ge2d",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/ge2d.so",
@@ -24,5 +23,6 @@
             name: "pdev",
             bind: { compat: "amlogic,ge2d" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
 }

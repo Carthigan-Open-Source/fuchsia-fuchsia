@@ -4,10 +4,7 @@
 {
     name: "amlogic-display",
     composite_name: "display",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         allowed_scheduler_roles: [ "fuchsia.graphics.display.drivers.amlogic-display.vsync" ],
@@ -19,6 +16,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,display" },
         },

@@ -4,7 +4,6 @@
 {
     name: "amlogic_video_bind",
     composite_name: "aml_video",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/amlogic_video_decoder.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -21,6 +20,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: {
                 compat: [

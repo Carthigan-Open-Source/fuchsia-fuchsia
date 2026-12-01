@@ -4,7 +4,6 @@
 {
     name: "dwmac_bind",
     composite_name: "dwmac",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         colocate: "true",
         compat: "driver/dwmac.so",
@@ -24,6 +23,7 @@
             name: "pdev",
             bind: { compat: "amlogic,meson-g12a-dwmac" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

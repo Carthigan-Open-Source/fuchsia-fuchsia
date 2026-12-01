@@ -4,7 +4,6 @@
 {
     name: "aml-thermal-s905d2g-legacy",
     composite_name: "aml_thermal_pll",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-thermal-s905d2g-legacy.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -16,6 +15,7 @@
         { protocol: "fuchsia.kernel.MmioResource" },
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,t931-thermal-pll" },
         },
@@ -52,10 +52,9 @@
             availability: "optional",
         },
         {
-            // Bind-only parent; the driver does not use this service directly.
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
         },
     ],
     expose: [

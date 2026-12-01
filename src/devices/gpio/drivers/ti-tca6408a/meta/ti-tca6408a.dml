@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "ti-tca6408a",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -22,6 +21,7 @@
             name: "pdev",
             bind: { compat: "ti,tca6408a" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

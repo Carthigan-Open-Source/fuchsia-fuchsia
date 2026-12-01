@@ -4,7 +4,6 @@
 {
     name: "ams-light",
     composite_name: "tcs3400_light",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -31,11 +30,11 @@
             availability: "optional",
         },
         {
-            // Bind-only parent; the driver does not use this service directly.
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

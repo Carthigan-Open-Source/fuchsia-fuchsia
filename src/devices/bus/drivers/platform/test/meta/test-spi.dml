@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "test-spi",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -15,6 +12,9 @@
     capabilities: [
         { service: "fuchsia.hardware.spiimpl.Service" },
         { service: "fuchsia.hardware.spi.businfo.SpiBusMetadata" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

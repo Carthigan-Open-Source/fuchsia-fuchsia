@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "brcmfmac_sdio",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         binary: "driver/brcmfmac.so",
         colocate: "true",
@@ -24,9 +21,9 @@
     use: [
         {
             name: "sdio-function-1",
+            service: "fuchsia.hardware.sdio.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.sdio.Service",
                 one_of: [
                     {
                         rules: { "fuchsia.NAME": "sdio-function-1" },
@@ -46,8 +43,8 @@
         { service: "fuchsia.hardware.pci.Service" },
         {
             name: "sdio-function-2",
+            service: "fuchsia.hardware.sdio.Service",
             bind: {
-                service: "fuchsia.hardware.sdio.Service",
                 one_of: [
                     {
                         rules: { "fuchsia.NAME": "sdio-function-2" },
@@ -72,6 +69,7 @@
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

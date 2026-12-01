@@ -11,9 +11,9 @@
     use: [
         {
             name: "sdio-function-1",
+            service: "fuchsia.hardware.sdio.Service",
             primary: true,
             bind: {
-                service: "fuchsia.hardware.sdio.Service",
                 one_of: [
                     {
                         rules: { "fuchsia.NAME": "sdio-function-1" },
@@ -27,8 +27,8 @@
         { service: "fuchsia.hardware.pci.Service" },
         {
             name: "sdio-function-2",
+            service: "fuchsia.hardware.sdio.Service",
             bind: {
-                service: "fuchsia.hardware.sdio.Service",
                 one_of: [
                     {
                         rules: { "fuchsia.NAME": "sdio-function-2" },

@@ -4,10 +4,7 @@
 {
     name: "ti-lp8556",
     composite_name: "backlight",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -29,6 +26,7 @@
             name: "pdev",
             bind: { compat: "ti,lp8556" },
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

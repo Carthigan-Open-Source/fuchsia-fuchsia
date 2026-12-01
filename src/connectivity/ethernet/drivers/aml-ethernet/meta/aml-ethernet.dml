@@ -4,7 +4,6 @@
 {
     name: "aml_eth_bind",
     composite_name: "aml_eth",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-ethernet.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -48,6 +47,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,ethernet-phy" },
         },

@@ -3,13 +3,13 @@
 // found in the LICENSE file.
 {
     name: "aml-spinand",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { compat: "amlogic,spinand" },
     },
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
 }

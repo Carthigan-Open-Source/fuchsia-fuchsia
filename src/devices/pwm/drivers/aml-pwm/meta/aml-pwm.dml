@@ -4,10 +4,7 @@
 {
     name: "aml-pwm",
     composite_name: "amlogic_pwm",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -22,14 +19,14 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,meson-g12a-ee-pwm" },
         },
         {
-            // Bind-only parent; the driver does not use this service directly.
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
         },
     ],
     expose: [

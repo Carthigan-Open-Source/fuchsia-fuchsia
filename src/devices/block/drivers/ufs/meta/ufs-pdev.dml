@@ -4,10 +4,7 @@
 {
     name: "ufs-pdev-bind",
     composite_name: "ufs_pdev",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         binary: "driver/ufs-pdev.so",
         service_connect_validation: "true",
@@ -26,6 +23,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "google,ufshc" },
         },

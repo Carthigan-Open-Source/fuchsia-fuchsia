@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "aml-rawnand",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-rawnand.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],

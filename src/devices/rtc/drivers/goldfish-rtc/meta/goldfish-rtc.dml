@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "goldfish-rtc",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         bind: {
             vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
@@ -13,6 +12,9 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.rtc.Service" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

@@ -5,7 +5,6 @@
     name: "lab_proxy",
     include: [
         "//src/devices/driver-lab/meta/debug.shard.cml",
-        "driver/platform-device.shard.cml",
         "driver_component/driver.shard.cml",
     ],
     program: {
@@ -91,5 +90,6 @@
             availability: "transitional",
             default: 0,
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
 }

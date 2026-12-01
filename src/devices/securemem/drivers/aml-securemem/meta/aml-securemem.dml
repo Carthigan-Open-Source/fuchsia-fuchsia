@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "aml-securemem",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-securemem.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -12,6 +11,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,secure-mem" },
         },

@@ -8,7 +8,6 @@
     name: "generic-suspend-with-fake-syscall",
     include: [
         "//src/devices/suspend/drivers/generic-suspend/meta/generic-suspend-config.shard.cml",
-        "driver/platform-device.shard.cml",
         "driver_component/driver.shard.cml",
     ],
     program: {
@@ -27,6 +26,7 @@
     use: [
         { service: "fuchsia.hardware.platform.bus.Service" },
         { protocol: "fuchsia.kernel.CpuResource" },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

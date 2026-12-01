@@ -21,7 +21,7 @@
         },
         {
             name: "irq000",
-            bind: { service: "fuchsia.hardware.interrupt.Service" },
+            service: "fuchsia.hardware.interrupt.Service",
         },
         { service: "fuchsia.hardware.acpi.Service" },
         { service: "fuchsia.hardware.i2c.Service" },

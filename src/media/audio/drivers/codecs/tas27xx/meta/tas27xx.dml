@@ -32,8 +32,8 @@
         },
         {
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
         },
     ],
     expose: [

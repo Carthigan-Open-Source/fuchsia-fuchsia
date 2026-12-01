@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "platform-bus",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver_component/driver.shard.cml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -64,6 +61,7 @@
             protocol: [ "fuchsia.kernel.IommuResource" ],
             availability: "optional",
         },
+        { service: "fuchsia.hardware.platform.device.Service" },
     ],
     expose: [
         {

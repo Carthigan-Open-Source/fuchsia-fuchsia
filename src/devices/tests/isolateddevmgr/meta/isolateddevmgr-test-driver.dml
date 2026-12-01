@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "metadata-test-bind",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/isolateddevmgr-test-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -14,4 +13,7 @@
             ],
         },
     },
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
 }

@@ -4,7 +4,6 @@
 {
     name: "optee",
     composite_name: "tee",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/optee.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -16,6 +15,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,optee" },
         },

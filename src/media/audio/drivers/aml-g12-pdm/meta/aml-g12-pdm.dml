@@ -4,7 +4,6 @@
 {
     name: "aml-g12-pdm",
     composite_name: "aml_pdm",
-    include: [ "driver/platform-device.shard.cml" ],
     program: {
         compat: "driver/aml-g12-pdm.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -12,6 +11,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "amlogic,g12-audio-pdm" },
         },
@@ -25,8 +25,8 @@
             service: "fuchsia.clock.Init",
         },
 
-        // The parents below only constrain binding; the driver does not use their services
-        // through its namespace, so they produce no CML `use` entries.
+        // The clock parents below only constrain binding; the driver does not use their
+        // services through its namespace, so they produce no CML `use` entries.
         {
             name: "clock-gate",
             availability: "optional",
@@ -39,8 +39,8 @@
         },
         {
             name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
         },
     ],
 }

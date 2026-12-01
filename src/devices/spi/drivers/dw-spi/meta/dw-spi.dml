@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "dw-spi",
-    include: [
-        "driver/platform-device.shard.cml",
-        "driver_component/power_managed_dispatchers.shard.cml",
-    ],
+    include: [ "driver_component/power_managed_dispatchers.shard.cml" ],
     program: {
         default_dispatcher_scheduler_role: "fuchsia.devices.spi.drivers.spi.bus",
     },
@@ -47,6 +44,7 @@
     use: [
         {
             name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: { compat: "google,spi" },
         },
