@@ -78,7 +78,7 @@ impl Facet for TextGridFacet {
 
         let term = self.term.as_ref().map(|t| t.borrow());
         let status_tab_width = self.status_tab_width;
-        let columns = term.as_ref().map(|t| t.screen().size().1 as usize).unwrap_or(1);
+        let columns = term.as_ref().map(|t| t.screen().size().1.get() as usize).unwrap_or(1);
         let bg = make_rgb(&self.color_scheme.back);
         // First row is used for the status bar.
         let term_offset = Offset { column: 0, row: 1 };

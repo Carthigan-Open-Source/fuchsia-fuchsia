@@ -2764,11 +2764,11 @@ if (current_os == "fuchsia") {
 }
 
 group("vt100") {
-  public_deps = [ ":vt100-v0_16_2" ]
+  public_deps = [ ":vt100-v0_18_1" ]
 }
 
-group("vt100-0.16.2") {
-  public_deps = [ ":vt100-v0_16_2" ]
+group("vt100-0.18.1") {
+  public_deps = [ ":vt100-v0_18_1" ]
 }
 
 group("vte") {
@@ -25170,16 +25170,16 @@ rustc_library("vk-sys-v0_7_0") {
   applicable_licenses = [ ":vk-sys-v0_7_0.license" ]
 }
 
-license("vt100-v0_16_2.license") {
+license("vt100-v0_18_1.license") {
   public_package_name = "vt100"
-  license_files = [ "//third_party/rust_crates/forks/vt100-0.16.2/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/vt100-0.18.1/LICENSE" ]
 }
 
-rustc_library("vt100-v0_16_2") {
+rustc_library("vt100-v0_18_1") {
   crate_name = "vt100"
-  source_root = "//third_party/rust_crates/forks/vt100-0.16.2/src/lib.rs"
-  output_name = "vt100-378aadb0ad2d57d3"
-  edition = "2021"
+  source_root = "//third_party/rust_crates/vendor/vt100-0.18.1/src/lib.rs"
+  output_name = "vt100-1840c45cc947aa5"
+  edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
@@ -25193,13 +25193,15 @@ rustc_library("vt100-v0_16_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=378aadb0ad2d57d3",
-    "-Cextra-filename=-378aadb0ad2d57d3",
+    "-Cmetadata=1840c45cc947aa5",
+    "-Cextra-filename=-1840c45cc947aa5",
+    "--cfg=feature=\"default\"",
+    "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":vt100-v0_16_2.license" ]
+  applicable_licenses = [ ":vt100-v0_18_1.license" ]
 }
 
 license("vte-v0_15_0.license") {

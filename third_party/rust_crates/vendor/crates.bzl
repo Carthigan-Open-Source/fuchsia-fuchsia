@@ -531,7 +531,7 @@ _NORMAL_DEPENDENCIES = {
             "utf8parse": Label("//third_party/rust_crates/vendor/utf8parse-0.2.2:utf8parse"),
             "uuid": Label("//third_party/rust_crates/vendor/uuid-1.29.3:uuid"),
             "valico": Label("//third_party/rust_crates/vendor/valico-4.0.0:valico"),
-            "vt100": Label("//third_party/rust_crates/vendor/vt100-0.16.2:vt100"),
+            "vt100": Label("//third_party/rust_crates/vendor/vt100-0.18.1:vt100"),
             "vte": Label("//third_party/rust_crates/vendor/vte-0.15.0:vte"),
             "walkdir": Label("//third_party/rust_crates/vendor/walkdir-2.5.0:walkdir"),
             "which": Label("//third_party/rust_crates/vendor/which-8.0.6:which"),

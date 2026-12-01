@@ -3548,14 +3548,14 @@ alias(
 )
 
 alias(
-    name = "vt100-0.16.2",
-    actual = "//third_party/rust_crates/forks/vt100-0.16.2:vt100",
+    name = "vt100-0.18.1",
+    actual = "//third_party/rust_crates/vendor/vt100-0.18.1:vt100",
     tags = ["manual"],
 )
 
 alias(
     name = "vt100",
-    actual = "//third_party/rust_crates/forks/vt100-0.16.2:vt100",
+    actual = "//third_party/rust_crates/vendor/vt100-0.18.1:vt100",
     tags = ["manual"],
 )
 

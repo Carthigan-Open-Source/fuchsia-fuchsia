@@ -322,6 +322,19 @@ impl VirtualConsoleViewAssistant {
         } else {
             grid_size
         };
+        self.cell_size = cell_size;
+
+        // Skip resizing when fewer than 2 columns or fewer than 2 grid rows (row
+        // 0 is reserved for the status bar, leaving < 1 terminal row). vt100
+        // 0.18.1 requires non-zero dimensions and panics out-of-bounds on
+        // 1-column screens when `\u{FE0F}` widens a narrow character;
+        // TextGridFacet status-bar layers also collide with terminal cells when
+        // columns == 1, and subtracting the status row would underflow or send
+        // a 0-height PTY WindowSize.
+        if clamped_grid_size.width < 2.0 || clamped_grid_size.height < 2.0 {
+            return;
+        }
+
         let clamped_size = Size::new(
             clamped_grid_size.width * cell_size.width,
             clamped_grid_size.height * cell_size.height,
@@ -336,8 +349,6 @@ impl VirtualConsoleViewAssistant {
             padding_y: 0.0,
             dpr: 1.0,
         };
-
-        self.cell_size = cell_size;
 
         for (terminal, _) in self.terminals.values_mut() {
             terminal.resize(&size_info);
@@ -686,7 +697,7 @@ impl ViewAssistant for VirtualConsoleViewAssistant {
                 let status = self.get_status();
                 let columns = active_term
                     .as_ref()
-                    .map(|t| t.borrow().screen().size().1 as usize)
+                    .map(|t| t.borrow().screen().size().1.get() as usize)
                     .unwrap_or(1);
 
                 // Determine the status bar tab width based on the current number
@@ -1157,6 +1168,39 @@ mod tests {
         assistant.handle_pointer_event(&mut context, &dummy_input_event, &pointer_move)?;
         assistant.handle_pointer_event(&mut context, &dummy_input_event, &pointer_up)?;
         assert!(assistant.terminals.get(&0).unwrap().0.display_offset() > 0);
+
+        Ok(())
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_resize_terminals_skips_degenerate_sizes() -> Result<(), Error> {
+        let mut assistant = VirtualConsoleViewAssistant::new_assistant_for_test()?;
+        let term = Terminal::new("term".to_string(), ColorScheme::default(), 1024, None);
+        let initial_size = term.clone_term().borrow().screen().size();
+        let status = TerminalStatus { has_output: false, at_top: true, at_bottom: true };
+        assistant.terminals.insert(0, (term, status));
+
+        let cell_size = cell_size_from_cell_height(&assistant.font_set, 14.0);
+        // Zero size, 1-row-tall (0 terminal rows after status bar), and 1-column-wide
+        // viewports must not panic or resize the terminal below 2 columns / 1 row.
+        for size in [
+            Size::zero(),
+            Size::new(cell_size.width * 10.0, cell_size.height),
+            Size::new(cell_size.width, cell_size.height * 10.0),
+        ] {
+            assistant.resize_terminals(&size, 14.0);
+            assert_eq!(
+                assistant.terminals.get(&0).unwrap().0.clone_term().borrow().screen().size(),
+                initial_size
+            );
+        }
+
+        // A valid viewport (>= 2 cols, >= 2 total rows) resizes cleanly.
+        assistant
+            .resize_terminals(&Size::new(cell_size.width * 10.0, cell_size.height * 5.0), 14.0);
+        let (rows, cols) =
+            assistant.terminals.get(&0).unwrap().0.clone_term().borrow().screen().size();
+        assert_eq!((rows.get(), cols.get()), (4, 10));
 
         Ok(())
     }

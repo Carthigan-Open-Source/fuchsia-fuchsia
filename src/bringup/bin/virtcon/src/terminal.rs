@@ -4,11 +4,11 @@
 
 use crate::colors::ColorScheme;
 use anyhow::Error;
-use carnelian::Size;
 use pty::ServerPty;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use terminal::{Scroll, SizeInfo, TerminalCallbacks};
 use vt100::Parser;
@@ -29,22 +29,10 @@ impl Terminal {
         scrollback_rows: u32,
         pty: Option<ServerPty>,
     ) -> Self {
-        let cell_size = Size::new(8.0, 16.0);
-        let size_info = SizeInfo {
-            width: cell_size.width * 80.0,
-            height: cell_size.height * 24.0,
-            cell_width: cell_size.width,
-            cell_height: cell_size.height,
-            padding_x: 0.0,
-            padding_y: 0.0,
-            dpr: 1.0,
-        };
-        let columns = (size_info.width / size_info.cell_width) as u16;
-        let rows = (size_info.height / size_info.cell_height) as u16;
         let pty_fd = pty.as_ref().and_then(|p| p.try_clone_fd().ok());
         let term_inner = Parser::new_with_callbacks(
-            rows,
-            columns,
+            Parser::DEFAULT_ROWS,
+            Parser::DEFAULT_COLS,
             scrollback_rows as usize,
             TerminalCallbacks::new(pty_fd),
         );
@@ -71,9 +59,18 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, size_info: &SizeInfo) {
-        let mut term = self.term.borrow_mut();
         let columns = (size_info.width / size_info.cell_width) as u16;
         let rows = (size_info.height / size_info.cell_height) as u16;
+        // Skip resizing to fewer than 2 columns or 1 row: vt100 0.18.1 requires
+        // non-zero dimensions and panics out-of-bounds on 1-column screens when
+        // `\u{FE0F}` widens a narrow character; TextGridFacet status-bar layers
+        // also collide with terminal cells when columns == 1.
+        let (Some(rows), Some(columns)) =
+            (NonZeroU16::new(rows), NonZeroU16::new(columns).filter(|c| c.get() >= 2))
+        else {
+            return;
+        };
+        let mut term = self.term.borrow_mut();
         term.screen_mut().set_size(rows, columns);
     }
 
@@ -140,5 +137,25 @@ mod tests {
         let pty = ServerPty::new()?;
         let _ = Terminal::new_for_test(pty);
         Ok(())
+    }
+
+    #[test]
+    fn resize_skips_degenerate_sizes() {
+        let mut terminal = Terminal::new(String::new(), ColorScheme::default(), 1024, None);
+        let initial_size = terminal.clone_term().borrow().screen().size();
+        assert_eq!(initial_size, (Parser::DEFAULT_ROWS, Parser::DEFAULT_COLS));
+
+        for (width, height) in [(0.0, 160.0), (80.0, 0.0), (8.0, 160.0)] {
+            terminal.resize(&SizeInfo {
+                width,
+                height,
+                cell_width: 8.0,
+                cell_height: 16.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                dpr: 1.0,
+            });
+            assert_eq!(terminal.clone_term().borrow().screen().size(), initial_size);
+        }
     }
 }

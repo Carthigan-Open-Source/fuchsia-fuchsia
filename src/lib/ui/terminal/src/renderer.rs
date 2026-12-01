@@ -323,8 +323,8 @@ pub fn renderable_layers<'b>(
     default_fg: Rgb,
     offset: &'b Offset,
 ) -> impl Iterator<Item = RenderableLayer> + 'b {
-    let columns = screen.size().1 as usize;
-    let rows = screen.size().0 as usize;
+    let columns = screen.size().1.get() as usize;
+    let rows = screen.size().0.get() as usize;
     let stride = columns * 4;
 
     let resolve_color = move |vt100_color: vt100::Color, is_fg: bool| -> Rgb {

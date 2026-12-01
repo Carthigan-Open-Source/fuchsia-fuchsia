@@ -89,8 +89,8 @@ impl Facet for TerminalFacet {
         self.size = view_context.size;
 
         let term = self.term.borrow();
-        let cols = term.screen().size().1 as usize;
-        let rows = term.screen().size().0 as usize;
+        let cols = term.screen().size().1.get() as usize;
+        let rows = term.screen().size().0.get() as usize;
         let stride = cols * 4;
         let new_thumb_order =
             SceneOrder::try_from(stride * rows).unwrap_or_else(|e| panic!("{}", e));

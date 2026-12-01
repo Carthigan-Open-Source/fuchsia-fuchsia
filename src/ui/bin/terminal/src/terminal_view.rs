@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::prelude::*;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -236,8 +237,8 @@ impl TerminalViewAssistant {
 
         let callbacks_fd = Arc::new(Mutex::new(None));
         let parser = Parser::new_with_callbacks(
-            (size_info.height / size_info.cell_height) as u16,
-            (size_info.width / size_info.cell_width) as u16,
+            Parser::DEFAULT_ROWS,
+            Parser::DEFAULT_COLS,
             10000,
             TerminalCallbacks::new_with_shared(Arc::clone(&callbacks_fd)),
         );
@@ -307,6 +308,20 @@ impl TerminalViewAssistant {
             } else {
                 grid_size
             };
+            let cols = clamped_grid_size.width as u16;
+            let rows = clamped_grid_size.height as u16;
+            // Skip resizing to fewer than 2 columns or 1 row: vt100 0.18.1
+            // requires non-zero dimensions and panics out-of-bounds on 1-column
+            // screens when `\u{FE0F}` widens a narrow character, and clamping
+            // would diverge from PTY WindowSize and push visible rows into
+            // scrollback.
+            let (Some(rows), Some(cols)) =
+                (NonZeroU16::new(rows), NonZeroU16::new(cols).filter(|c| c.get() >= 2))
+            else {
+                self.last_known_size = *new_size;
+                return Ok(());
+            };
+
             let clamped_size = Size::new(
                 clamped_grid_size.width * cell_size.width,
                 clamped_grid_size.height * cell_size.height,
@@ -321,15 +336,10 @@ impl TerminalViewAssistant {
                 dpr: 1.0,
             };
 
-            let cols = (clamped_size.width / cell_size.width) as u16;
-            let rows = (clamped_size.height / cell_size.height) as u16;
             self.parser.borrow_mut().screen_mut().set_size(rows, cols);
 
             // PTY window size (in character cells).
-            let window_size = WindowSize {
-                width: clamped_grid_size.width as u32,
-                height: clamped_grid_size.height as u32,
-            };
+            let window_size = WindowSize { width: cols.get().into(), height: rows.get().into() };
 
             self.queue_resize_event(ResizeEvent { window_size })
                 .context("unable to queue outgoing pty message")?;
@@ -602,8 +612,8 @@ impl ViewAssistant for TerminalViewAssistant {
         let screen = parser.screen();
 
         let scroll_context = ScrollContext {
-            history: screen.scrollback_len().saturating_add(screen.size().0.into()),
-            visible_lines: screen.size().0.into(),
+            history: screen.scrollback_len().saturating_add(screen.size().0.get().into()),
+            visible_lines: screen.size().0.get().into(),
             display_offset: screen.scrollback(),
         };
         self.terminal_scene.update_scroll_context(scroll_context);
@@ -810,6 +820,44 @@ mod tests {
 
         assert!((event.window_size.width as i64 - 80).abs() < 10);
         assert!((event.window_size.height as i64 - 80).abs() < 10);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn resize_skips_degenerate_sizes() -> Result<(), Error> {
+        let pty = ServerPty::new()?;
+        let mut pty_context = PtyContext::from_pty(&pty)?;
+        let mut view = TerminalViewAssistant::new_for_test();
+        let mut receiver = pty_context.take_resize_receiver();
+        let initial_size = view.parser.borrow().screen().size();
+
+        view.pty_context = Some(pty_context);
+
+        let scale_factor = get_scale_factor(&DPI.iter().cloned().collect(), 160.0);
+        let cell_size = cell_size_from_cell_height(&view.font_set, view.font_size * scale_factor);
+
+        // Sub-cell, 0-row, and 1-column viewports must not resize vt100 or queue a PTY resize.
+        for size in [
+            Size::new(1.0, 1.0),
+            Size::new(cell_size.width * 5.0, cell_size.height * 0.5),
+            Size::new(cell_size.width, cell_size.height * 5.0),
+        ] {
+            view.resize_if_needed(&size, &unit_metrics()).expect("call to resize failed");
+            assert_eq!(view.parser.borrow().screen().size(), initial_size);
+            assert!(
+                matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "unexpected PTY resize event for {size:?}"
+            );
+        }
+
+        // A valid viewport (>= 2 cols, >= 1 row) resizes vt100 and queues a matching PTY resize.
+        let valid_size = Size::new(cell_size.width * 10.0, cell_size.height * 5.0);
+        view.resize_if_needed(&valid_size, &unit_metrics()).expect("call to resize failed");
+        let (rows, cols) = view.parser.borrow().screen().size();
+        assert_eq!((rows.get(), cols.get()), (5, 10));
+        let event = receiver.next().await.expect("expected PTY resize event");
+        assert_eq!(event.window_size, WindowSize { width: 10, height: 5 });
 
         Ok(())
     }

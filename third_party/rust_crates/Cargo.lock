@@ -6122,7 +6122,9 @@ checksum = "584003afc735800b0619a724332f37a28788f56fa9349874ee2f50874be0d239"
 
 [[package]]
 name = "vt100"
-version = "0.16.2"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
 dependencies = [
  "itoa",
  "unicode-width 0.2.3",

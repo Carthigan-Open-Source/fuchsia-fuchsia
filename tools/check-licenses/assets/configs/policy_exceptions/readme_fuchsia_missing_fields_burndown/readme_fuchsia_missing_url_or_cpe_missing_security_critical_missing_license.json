@@ -32,7 +32,6 @@
                     "third_party/rust_crates/forks/tracing-mutex-0.3.3",
                     "third_party/rust_crates/forks/trust-dns-proto-0.22.0",
                     "third_party/rust_crates/forks/trust-dns-resolver-0.22.0",
-                    "third_party/rust_crates/forks/vt100-0.16.2",
                     "third_party/rust_crates/forks/zeroize",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/material",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/noto-cjk",
