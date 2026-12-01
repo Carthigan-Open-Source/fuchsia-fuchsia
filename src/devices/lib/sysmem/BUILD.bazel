@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "sysmem",
+    srcs = ["sysmem.cc"],
+    hdrs = ["sysmem.h"],
+    visibility = [
+        "//src/camera/drivers/controller:__pkg__",
+        "//src/camera/drivers/hw_accel/ge2d:__pkg__",
+        "//src/camera/drivers/test_utils:__pkg__",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.sysmem:fuchsia.sysmem_banjo_c",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
+        "//zircon/system/ulib/sysmem-version",
+    ],
+    alwayslink = True,
+)
