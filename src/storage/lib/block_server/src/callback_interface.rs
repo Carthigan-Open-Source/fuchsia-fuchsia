@@ -13,12 +13,17 @@ use fidl_fuchsia_storage_block as fblock;
 use fuchsia_sync::oneshot::Oneshot;
 use fuchsia_sync::{Condvar, Mutex};
 use futures::TryStreamExt as _;
+use futures::future::BoxFuture;
 use futures::stream::{AbortHandle, Abortable};
 use mapping::reader::BlockService;
 use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, VecDeque};
 use std::mem::MaybeUninit;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll};
+use storage_device::buffer::OwnedBuffer;
 
 pub mod block_service;
 pub use block_service::DefaultCallbackBlockService;
@@ -91,8 +96,36 @@ struct InflightRequests {
     next_internal_id: usize,
 }
 
+enum OpenSession<I: Interface + ?Sized> {
+    Fifo(Weak<Session<I>>),
+    Mapper(Weak<MapperSession<I>>),
+}
+
+enum ActiveSession<I: Interface + ?Sized> {
+    Fifo(Arc<Session<I>>),
+    Mapper(Arc<MapperSession<I>>),
+}
+
+impl<I: Interface + ?Sized> OpenSession<I> {
+    fn upgrade(&self) -> Option<ActiveSession<I>> {
+        match self {
+            Self::Fifo(session) => session.upgrade().map(ActiveSession::Fifo),
+            Self::Mapper(session) => session.upgrade().map(ActiveSession::Mapper),
+        }
+    }
+}
+
+impl<I: Interface + ?Sized> ActiveSession<I> {
+    fn terminate_async(&self) {
+        match self {
+            Self::Fifo(session) => session.terminate_async(),
+            Self::Mapper(session) => session.terminate_async(),
+        }
+    }
+}
+
 struct SessionManagerInner<I: Interface + ?Sized> {
-    open_sessions: HashMap<usize, Weak<Session<I>>>,
+    open_sessions: HashMap<usize, OpenSession<I>>,
 }
 
 // The signals used on the session's FIFO.
@@ -158,7 +191,7 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         sm.inner
             .lock()
             .open_sessions
-            .insert(Arc::as_ptr(&session) as usize, Arc::downgrade(&session));
+            .insert(Arc::as_ptr(&session) as usize, OpenSession::Fifo(Arc::downgrade(&session)));
 
         sm.interface.spawn_session(session.clone());
 
@@ -194,9 +227,22 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         delivery_queue: Option<zx::Vmo>,
     ) -> Result<impl Future<Output = Result<(), Error>> + Send, zx::Status> {
         let sm: &SessionManager<I> = orchestrator.as_ref().borrow();
-        let service = sm.into_block_service(&orchestrator);
+        let (abort_handle, registration) = AbortHandle::new_pair();
+        let mapper_session = Arc::new(MapperSession {
+            orchestrator: orchestrator.clone(),
+            terminated: AtomicBool::new(false),
+            abort_handle,
+        });
+        sm.inner.lock().open_sessions.insert(
+            Arc::as_ptr(&mapper_session) as usize,
+            OpenSession::Mapper(Arc::downgrade(&mapper_session)),
+        );
+        let service = Arc::new(GuardedMapperService {
+            inner: sm.into_block_service(&orchestrator),
+            session: mapper_session.clone(),
+        });
         let interface = sm.interface.clone();
-        crate::mapper::serve_mapper_session(
+        let fut = crate::mapper::serve_mapper_session(
             Arc::new(move |mapping_vmo: &zx::Vmo, dq: zx::Vmo| {
                 interface.on_open_mapper_session(mapping_vmo, dq)
             }),
@@ -205,7 +251,8 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
             mapping_vmo,
             port,
             delivery_queue,
-        )
+        )?;
+        Ok(MapperSessionFuture { session: mapper_session, fut: Abortable::new(fut, registration) })
     }
 
     fn get_info(&self) -> Cow<'_, super::DeviceInfo> {
@@ -289,6 +336,17 @@ impl<I: Interface + ?Sized> SessionManager<I> {
             self.active_requests.complete_and_take_response(request_id, status)
         {
             session.send_response(response);
+        }
+    }
+
+    fn remove_session(&self, key: usize) {
+        let notify = {
+            let mut inner = self.inner.lock();
+            inner.open_sessions.remove(&key);
+            inner.open_sessions.is_empty()
+        };
+        if notify {
+            self.no_open_sessions_condvar.notify_all();
         }
     }
 
@@ -472,6 +530,9 @@ impl<I: Interface + ?Sized> Session<I> {
         };
         let mut done = std::pin::pin!(Oneshot::new());
         let (tx, rx) = done.as_mut().split();
+        // Retain `Arc<Session>` until after `tx.send(status)` returns so `Session::drop()`
+        // (and `SessionManager::terminate()`) cannot complete while this callback is running.
+        let session = self.clone();
         self.helper.session_manager().submit_internal_request(
             |internal_id| Request {
                 request_id: internal_id,
@@ -480,6 +541,7 @@ impl<I: Interface + ?Sized> Session<I> {
                 vmo: None,
             },
             Box::new(move |status| {
+                let _session = session;
                 let _ = tx.send(status);
             }),
         );
@@ -699,13 +761,91 @@ impl<I: Interface + ?Sized> Drop for Session<I> {
         if let Some(callback) = callback {
             callback();
         }
-        let notify = {
-            let mut inner = self.helper.session_manager().inner.lock();
-            inner.open_sessions.remove(&(self as *const _ as usize));
-            inner.open_sessions.is_empty()
-        };
-        if notify {
-            self.helper.session_manager().no_open_sessions_condvar.notify_all();
+        self.helper.session_manager().remove_session(self as *const _ as usize);
+    }
+}
+
+struct MapperSession<I: Interface + ?Sized> {
+    orchestrator: Arc<I::Orchestrator>,
+    terminated: AtomicBool,
+    abort_handle: AbortHandle,
+}
+
+impl<I: Interface + ?Sized> MapperSession<I> {
+    fn terminate_async(&self) {
+        self.terminated.store(true, Ordering::Release);
+        self.abort_handle.abort();
+    }
+}
+
+impl<I: Interface + ?Sized> Drop for MapperSession<I> {
+    fn drop(&mut self) {
+        let sm: &SessionManager<I> = self.orchestrator.as_ref().borrow();
+        sm.remove_session(self as *const _ as usize);
+    }
+}
+
+struct GuardedMapperService<I: Interface + ?Sized> {
+    inner: Arc<dyn BlockService>,
+    session: Arc<MapperSession<I>>,
+}
+
+impl<I: Interface + ?Sized> BlockService for GuardedMapperService<I> {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+        if self.session.terminated.load(Ordering::Acquire) {
+            return Err(zx::Status::CANCELED.into());
+        }
+        self.inner.allocate_buffer(max_len)
+    }
+
+    fn read_blocks(
+        &self,
+        device_offset: u64,
+        dest_buffer: OwnedBuffer,
+        on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+    ) -> Result<(), Error> {
+        if self.session.terminated.load(Ordering::Acquire) {
+            return Err(zx::Status::CANCELED.into());
+        }
+        // Keep `MapperSession` alive in `SessionManager::open_sessions` until the read completes
+        // and `on_complete` returns (or unwinds). Because `SessionManager::terminate()` blocks
+        // until `open_sessions` is empty, this ensures teardown waits for all in-flight mapper
+        // reads and their completion callbacks using the same mechanism as FIFO sessions.
+        let session = self.session.clone();
+        self.inner.read_blocks(
+            device_offset,
+            dest_buffer,
+            Box::new(move |res| {
+                // Bind `_session` before calling `on_complete` so the `Arc` is dropped only after
+                // `on_complete` finishes (or unwinds).
+                let _session = session;
+                on_complete(res);
+            }),
+        )
+    }
+}
+
+struct MapperSessionFuture<I: Interface + ?Sized> {
+    session: Arc<MapperSession<I>>,
+    fut: Abortable<BoxFuture<'static, Result<(), Error>>>,
+}
+
+impl<I: Interface + ?Sized> Drop for MapperSessionFuture<I> {
+    fn drop(&mut self) {
+        // Runs before `fut` drops and joins `PagerThread` / `MapperVmoThread`, so any
+        // remaining queued requests fail fast with `CANCELED` even if dropped before poll.
+        self.session.terminated.store(true, Ordering::Release);
+    }
+}
+
+impl<I: Interface + ?Sized> Future for MapperSessionFuture<I> {
+    type Output = Result<(), Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.fut).poll(cx) {
+            Poll::Ready(Ok(res)) => Poll::Ready(res),
+            Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -727,11 +867,15 @@ impl<I: Interface<Orchestrator = SessionManager<I>>> IntoOrchestrator for Arc<Se
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::MockInterface;
+    use crate::testing::{MockInterface, open_mapped_vmo};
     use block_protocol::{BlockFifoCommand, BlockFifoRequest, BlockFifoResponse};
-    use fidl::endpoints::create_proxy_and_stream;
+    use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_storage_block as fblock;
     use fuchsia_async as fasync;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+    use storage_units::BlockSize;
 
     const BLOCK_SIZE: u32 = 512;
 
@@ -1557,5 +1701,385 @@ mod tests {
         drop(proxy);
         fasync::unblock(move || session_manager.terminate()).await;
         server_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_waits_for_inflight_mapper_read() {
+        const PAGE_SIZE: usize = 4096;
+        let (tx, rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let scope = fasync::Scope::new();
+        let (mapper_proxy, mapper_stream) = create_proxy_and_stream::<fblock::MapperMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_mapper_requests(mapper_stream).await;
+        });
+
+        let (_mapper_session_proxy, paged_vmo) = open_mapped_vmo(&mapper_proxy).await;
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = vec![0u8; PAGE_SIZE];
+            let res = paged_vmo.read(&mut buf, 0);
+            (res, buf)
+        });
+
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(req.request_id.0 & INTERNAL_REQUEST_FLAG, 0);
+        assert!(matches!(req.operation, Operation::Read { .. }));
+
+        // Cancel the FIDL scope (mirroring `c_interface.rs`), then run `terminate()`.
+        scope.cancel().await;
+        let (term_done_tx, term_done_rx) = mpsc::channel();
+        let sm_for_term = session_manager.clone();
+        let term_thread = std::thread::spawn(move || {
+            sm_for_term.terminate();
+            let _ = term_done_tx.send(());
+        });
+
+        // `terminate()` must stay blocked while the mapper read is in flight.
+        assert!(term_done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        let expected = vec![0xABu8; PAGE_SIZE];
+        if let Operation::Read { vmo_offset, .. } = req.operation {
+            req.vmo.as_ref().unwrap().write(&expected, vmo_offset).unwrap();
+        }
+        session_manager.complete_request(req.request_id, Ok(()));
+
+        term_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        term_thread.join().unwrap();
+        let (read_res, read_buf) = reader_thread.join().unwrap();
+        assert_eq!(read_res, Ok(()));
+        assert_eq!(read_buf, expected);
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_aborts_mapper_session_and_waits_for_inflight_read() {
+        const PAGE_SIZE: usize = 4096;
+        let (tx, rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let (mapper_proxy, mapper_stream) = create_proxy_and_stream::<fblock::MapperMarker>();
+        let sm_clone = session_manager.clone();
+        let server_task = fasync::Task::spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            server.handle_mapper_requests(mapper_stream).await.unwrap();
+        });
+
+        let (_mapper_session_proxy, paged_vmo) = open_mapped_vmo(&mapper_proxy).await;
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = vec![0u8; PAGE_SIZE];
+            paged_vmo.read(&mut buf, 0)
+        });
+
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(req.request_id.0 & INTERNAL_REQUEST_FLAG, 0);
+
+        // Call `terminate()` directly without cancelling the FIDL scope first.
+        let (term_done_tx, term_done_rx) = mpsc::channel();
+        let sm_for_term = session_manager.clone();
+        let term_thread = std::thread::spawn(move || {
+            sm_for_term.terminate();
+            let _ = term_done_tx.send(());
+        });
+
+        assert!(term_done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        session_manager.complete_request(req.request_id, Err(zx::Status::IO));
+
+        fasync::unblock(move || {
+            term_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            term_thread.join().unwrap();
+        })
+        .await;
+        assert_eq!(reader_thread.join().unwrap(), Err(zx::Status::IO));
+
+        drop(mapper_proxy);
+        server_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_cancels_new_mapper_reads_while_fifo_barrier_and_fua_drain() {
+        const PAGE_SIZE: usize = 4096;
+        let (tx, rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let scope = fasync::Scope::new();
+        let (block_proxy, block_stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_requests(block_stream).await;
+        });
+
+        let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+        block_proxy.connect_mapper(mapper_server).await.unwrap().unwrap();
+        let (_mapper_session_proxy, paged_vmo) = open_mapped_vmo(&mapper_proxy).await;
+
+        let (session_proxy, session_server_end) = create_proxy::<fblock::SessionMarker>();
+        block_proxy.open_session(session_server_end).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(8192).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let write_1 = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Write.into_primitive(),
+                ..Default::default()
+            },
+            reqid: 1,
+            vmoid: vmo_id.id,
+            length: 1,
+            vmo_offset: 0,
+            dev_offset: 10,
+            ..Default::default()
+        };
+        let barrier_write_2 = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Write.into_primitive(),
+                flags: fblock::BlockIoFlag::PRE_BARRIER.bits(),
+                ..Default::default()
+            },
+            reqid: 2,
+            vmoid: vmo_id.id,
+            length: 1,
+            vmo_offset: 1,
+            dev_offset: 11,
+            ..Default::default()
+        };
+        let fua_write_3 = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Write.into_primitive(),
+                flags: fblock::BlockIoFlag::FORCE_ACCESS.bits(),
+                ..Default::default()
+            },
+            reqid: 3,
+            vmoid: vmo_id.id,
+            length: 1,
+            vmo_offset: 2,
+            dev_offset: 12,
+            ..Default::default()
+        };
+        fifo.write(&[write_1, barrier_write_2, fua_write_3]).unwrap();
+
+        let sub_write_1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(sub_write_1.operation, Operation::Write { device_block_offset: 10, .. }));
+        let sub_pre_flush_2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sub_pre_flush_2.operation, Operation::Flush);
+
+        // Cancel the FIDL scope while the FIFO batch is parked in `pre_flush`.
+        scope.cancel().await;
+
+        // A Mapper page-in read after scope cancellation must fail immediately without calling
+        // `on_requests`.
+        let mapper_read = std::thread::spawn(move || {
+            let mut buf = vec![0u8; PAGE_SIZE];
+            paged_vmo.read(&mut buf, 0)
+        })
+        .join()
+        .unwrap();
+        assert!(mapper_read.is_err());
+        assert!(rx.try_recv().is_err());
+
+        let (term_done_tx, term_done_rx) = mpsc::channel();
+        let sm_for_term = session_manager.clone();
+        let term_thread = std::thread::spawn(move || {
+            sm_for_term.terminate();
+            let _ = term_done_tx.send(());
+        });
+
+        // Complete the FIFO batch; `PRE_BARRIER` and `FORCE_ACCESS` must still finish cleanly.
+        session_manager.complete_request(sub_write_1.request_id, Ok(()));
+        session_manager.complete_request(sub_pre_flush_2.request_id, Ok(()));
+
+        let sub_barrier_write_2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            sub_barrier_write_2.operation,
+            Operation::Write { device_block_offset: 11, .. }
+        ));
+        let sub_fua_write_3 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            sub_fua_write_3.operation,
+            Operation::Write { device_block_offset: 12, .. }
+        ));
+
+        session_manager.complete_request(sub_barrier_write_2.request_id, Ok(()));
+        session_manager.complete_request(sub_fua_write_3.request_id, Ok(()));
+
+        let sub_post_flush_3 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sub_post_flush_3.operation, Operation::Flush);
+        session_manager.complete_request(sub_post_flush_3.request_id, Ok(()));
+
+        term_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        term_thread.join().unwrap();
+
+        let mut responses = Vec::new();
+        while responses.len() < 3 {
+            let signals = fifo
+                .wait_one(
+                    zx::Signals::FIFO_READABLE | zx::Signals::FIFO_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE,
+                )
+                .unwrap();
+            assert!(signals.contains(zx::Signals::FIFO_READABLE));
+            let mut resp = [BlockFifoResponse::default(); 3];
+            let count = fifo.read(&mut resp).unwrap();
+            responses.extend_from_slice(&resp[..count.get()]);
+        }
+        for resp in &responses {
+            assert_eq!(resp.status, zx::sys::ZX_OK, "unexpected failure on {resp:?}");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_guarded_mapper_service_waits_for_active_callback_and_cancels_chained_reads() {
+        type PendingRead = (OwnedBuffer, Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>);
+
+        struct ManualBlockService {
+            allocator: Arc<BufferAllocator>,
+            read_tx: mpsc::Sender<PendingRead>,
+        }
+
+        impl BlockService for ManualBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                Ok(self.allocator.allocate_buffer_sync_owned(max_len))
+            }
+
+            fn read_blocks(
+                &self,
+                _device_offset: u64,
+                dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                self.read_tx.send((dest_buffer, on_complete)).unwrap();
+                Ok(())
+            }
+        }
+
+        let (req_tx, _req_rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(req_tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let source = BufferSource::new(16384);
+        let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_4KIB, source));
+        let (read_tx, read_rx) = mpsc::channel();
+        let inner_service: Arc<dyn BlockService> =
+            Arc::new(ManualBlockService { allocator: allocator.clone(), read_tx });
+
+        let (abort_handle, _registration) = AbortHandle::new_pair();
+        let mapper_session = Arc::new(MapperSession {
+            orchestrator: session_manager.clone(),
+            terminated: AtomicBool::new(false),
+            abort_handle,
+        });
+        session_manager.inner.lock().open_sessions.insert(
+            Arc::as_ptr(&mapper_session) as usize,
+            OpenSession::Mapper(Arc::downgrade(&mapper_session)),
+        );
+        let guarded_service = Arc::new(GuardedMapperService {
+            inner: inner_service,
+            session: mapper_session.clone(),
+        });
+
+        let (cb_entered_tx, cb_entered_rx) = mpsc::channel();
+        let (allow_cb_return_tx, allow_cb_return_rx) = mpsc::channel();
+        let (chained_alloc_tx, chained_alloc_rx) = mpsc::channel();
+        let (chained_read_tx, chained_read_rx) = mpsc::channel();
+
+        let buf = guarded_service.allocate_buffer(4096).unwrap();
+        let service_for_cb = guarded_service.clone();
+        let allocator_for_cb = allocator.clone();
+        guarded_service
+            .read_blocks(
+                0,
+                buf,
+                Box::new(move |res| {
+                    assert!(res.is_ok());
+                    cb_entered_tx.send(()).unwrap();
+                    allow_cb_return_rx.recv().unwrap();
+
+                    // After termination, both `allocate_buffer` and `read_blocks` must fail with
+                    // `CANCELED` without calling the inner `BlockService`.
+                    let alloc_err = service_for_cb.allocate_buffer(4096).unwrap_err();
+                    chained_alloc_tx
+                        .send(alloc_err.root_cause().downcast_ref::<zx::Status>().copied())
+                        .unwrap();
+
+                    let extra_buf = allocator_for_cb.allocate_buffer_sync_owned(4096);
+                    let read_err =
+                        service_for_cb.read_blocks(0, extra_buf, Box::new(|_| {})).unwrap_err();
+                    chained_read_tx
+                        .send(read_err.root_cause().downcast_ref::<zx::Status>().copied())
+                        .unwrap();
+                }),
+            )
+            .unwrap();
+
+        let (pending_buf, pending_cb) = read_rx.recv().unwrap();
+        // Drop the local session & service refs so only the in-flight callback holds `MapperSession`
+        // (aside from `service_for_cb` inside the callback).
+        drop(guarded_service);
+        drop(mapper_session);
+
+        let (term_done_tx, term_done_rx) = mpsc::channel();
+        let sm_for_term = session_manager.clone();
+        let term_thread = std::thread::spawn(move || {
+            sm_for_term.terminate();
+            let _ = term_done_tx.send(());
+        });
+
+        // `terminate()` must block while the read is still in flight.
+        assert!(term_done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // Start executing the completion callback on another thread and pause inside it.
+        let complete_thread = std::thread::spawn(move || {
+            pending_cb(Ok(pending_buf));
+        });
+        cb_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // `terminate()` must still block while `on_complete` is running.
+        assert!(term_done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // Let the callback run its chained calls and return.
+        allow_cb_return_tx.send(()).unwrap();
+        complete_thread.join().unwrap();
+        term_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        term_thread.join().unwrap();
+
+        assert_eq!(chained_alloc_rx.recv().unwrap(), Some(zx::Status::CANCELED));
+        assert_eq!(chained_read_rx.recv().unwrap(), Some(zx::Status::CANCELED));
+        assert!(read_rx.try_recv().is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_drop_unpolled_mapper_session_future_cleans_up() {
+        let (tx, _rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let (_session_proxy, session_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let fut = <SessionManager<MockInterface> as crate::SessionManager>::open_mapper_session(
+            session_manager.clone(),
+            session_server,
+            mapping_vmo,
+            BLOCK_SIZE,
+            None,
+            None,
+        )
+        .unwrap();
+        drop(fut);
+
+        // Dropping the unpolled future must clean up its `open_sessions` entry so `terminate()`
+        // returns immediately.
+        fasync::unblock(move || session_manager.terminate()).await;
     }
 }

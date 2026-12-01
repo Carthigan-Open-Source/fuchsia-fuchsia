@@ -540,3 +540,278 @@ pub unsafe extern "C" fn block_server_revoke_key_slots_async(
     let ctx = CallbackCtx(callback, arg);
     block_server.server.revoke_key_slots_when_idle(slots, move || ctx.call());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidl::endpoints::create_proxy;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct SendConstPtr<T>(*const T);
+    // SAFETY: Used in tests to transfer opaque C callback pointers onto worker threads according to
+    // the C ABI contract (`block_server_thread`, `block_server_session_run`).
+    unsafe impl<T> Send for SendConstPtr<T> {}
+
+    struct SendMutPtr<T>(*mut T);
+    // SAFETY: Used in tests to guard `*mut BlockServer` behind a `Mutex` across threads, mirroring
+    // the C++ `BlockServer` wrapper.
+    unsafe impl<T> Send for SendMutPtr<T> {}
+
+    struct ReceivedRequest {
+        request_id: RequestId,
+        operation: Operation,
+        vmo_offset: u64,
+        vmo: Option<zx::Vmo>,
+    }
+
+    struct TestContext {
+        req_tx: mpsc::Sender<ReceivedRequest>,
+        server_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        session_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    }
+
+    unsafe extern "C" fn test_start_thread(context: *mut c_void, arg: *const c_void) {
+        // SAFETY: `context` points to a live `TestContext` until after `block_server_delete`.
+        let ctx = unsafe { &*(context as *const TestContext) };
+        let arg = SendConstPtr(arg);
+        let handle = std::thread::spawn(move || {
+            let arg = arg;
+            // SAFETY: `arg.0` is the orchestrator pointer passed by `block_server_new`.
+            unsafe {
+                block_server_thread(arg.0);
+                block_server_thread_release(arg.0);
+            }
+        });
+        *ctx.server_thread.lock() = Some(handle);
+    }
+
+    unsafe extern "C" fn test_on_new_session(context: *mut c_void, session: *const Session) {
+        // SAFETY: `context` points to a live `TestContext` until after `block_server_delete`.
+        let ctx = unsafe { &*(context as *const TestContext) };
+        let session = SendConstPtr(session);
+        let handle = std::thread::spawn(move || {
+            let session = session;
+            // SAFETY: `session.0` is valid until `block_server_session_release` consumes it.
+            unsafe {
+                block_server_session_run(&*session.0);
+                block_server_session_release(&*session.0);
+            }
+        });
+        ctx.session_threads.lock().push(handle);
+    }
+
+    unsafe extern "C" fn test_on_requests(
+        context: *mut c_void,
+        requests: *mut Request,
+        request_count: usize,
+    ) {
+        // SAFETY: `context` points to a live `TestContext` and `requests` has `request_count`
+        // valid elements for the duration of this call.
+        let (ctx, requests) = unsafe {
+            (&*(context as *const TestContext), std::slice::from_raw_parts(requests, request_count))
+        };
+        for req in requests {
+            let (vmo_offset, vmo) = match &req.operation {
+                Operation::Read { vmo_offset, .. } => {
+                    // SAFETY: `req.vmo.0` is a valid VMO handle owned by the server for the
+                    // duration of `on_requests`.
+                    let dup = unsafe {
+                        zx::Unowned::<zx::Vmo>::from_raw_handle(req.vmo.0)
+                            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                            .unwrap()
+                    };
+                    (*vmo_offset, Some(dup))
+                }
+                _ => (0, None),
+            };
+            let _ = ctx.req_tx.send(ReceivedRequest {
+                request_id: req.request_id,
+                operation: req.operation.clone(),
+                vmo_offset,
+                vmo,
+            });
+        }
+    }
+
+    unsafe extern "C" fn test_log(_context: *mut c_void, _message: *const c_char, _len: usize) {}
+
+    struct MapperReadHarness {
+        ctx: Arc<TestContext>,
+        ctx_raw: *const TestContext,
+        server_slot: Arc<Mutex<Option<SendMutPtr<BlockServer>>>>,
+        req_rx: mpsc::Receiver<ReceivedRequest>,
+        inflight_req: ReceivedRequest,
+        reader_thread: std::thread::JoinHandle<(Result<(), zx::Status>, Vec<u8>)>,
+        _mapper_proxy: fblock::MapperProxy,
+        _session_proxy: fblock::MapperSessionProxy,
+    }
+
+    impl MapperReadHarness {
+        async fn start() -> Self {
+            const BLOCK_SIZE: u32 = 512;
+            const PAGE_SIZE: u64 = 4096;
+
+            let (req_tx, req_rx) = mpsc::channel();
+            let ctx = Arc::new(TestContext {
+                req_tx,
+                server_thread: Mutex::new(None),
+                session_threads: Mutex::new(Vec::new()),
+            });
+            let ctx_raw = Arc::into_raw(ctx.clone());
+
+            let partition_info = PartitionInfo {
+                device_flags: 0,
+                start_block: 0,
+                block_count: 1024,
+                block_size: BLOCK_SIZE,
+                type_guid: [1; 16],
+                instance_guid: [2; 16],
+                name: std::ptr::null(),
+                flags: 0,
+                max_transfer_size: MAX_TRANSFER_UNBOUNDED,
+            };
+            let callbacks = Callbacks {
+                context: ctx_raw as *mut c_void,
+                start_thread: test_start_thread,
+                on_new_session: test_on_new_session,
+                on_requests: test_on_requests,
+                log: test_log,
+            };
+            // SAFETY: All callbacks in `callbacks` uphold the C ABI safety contract.
+            let server = unsafe { block_server_new(&partition_info, callbacks) };
+            assert!(!server.is_null());
+            let server_slot = Arc::new(Mutex::new(Some(SendMutPtr(server))));
+
+            let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+            // SAFETY: `server` is valid and `mapper_server` transfers ownership of the channel.
+            unsafe {
+                block_server_serve_mapper(server, mapper_server.into_channel().into_raw());
+            }
+
+            let (session_proxy, paged_vmo) = crate::testing::open_mapped_vmo(&mapper_proxy).await;
+
+            let reader_thread = std::thread::spawn(move || {
+                let mut buf = vec![0u8; PAGE_SIZE as usize];
+                let res = paged_vmo.read(&mut buf, 0);
+                (res, buf)
+            });
+
+            let inflight_req = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(inflight_req.request_id.0 & (1 << 63), 0);
+            assert!(matches!(inflight_req.operation, Operation::Read { .. }));
+
+            Self {
+                ctx,
+                ctx_raw,
+                server_slot,
+                req_rx,
+                inflight_req,
+                reader_thread,
+                _mapper_proxy: mapper_proxy,
+                _session_proxy: session_proxy,
+            }
+        }
+
+        fn send_reply(&self, request_id: RequestId, status: Result<(), zx::Status>) {
+            let raw_status = match status {
+                Ok(()) => zx::sys::ZX_OK,
+                Err(s) => s.into_raw(),
+            };
+            let guard = self.server_slot.lock();
+            if let Some(server) = guard.as_ref() {
+                // SAFETY: `server.0` remains live while `server_slot` is locked.
+                unsafe {
+                    block_server_send_reply(&*server.0, request_id, raw_status);
+                }
+            }
+        }
+
+        fn finish(self) -> (Result<(), zx::Status>, Vec<u8>) {
+            assert!(self.req_rx.try_recv().is_err());
+            if let Some(handle) = self.ctx.server_thread.lock().take() {
+                handle.join().unwrap();
+            }
+            let session_threads = std::mem::take(&mut *self.ctx.session_threads.lock());
+            for handle in session_threads {
+                handle.join().unwrap();
+            }
+            // SAFETY: `block_server_delete` has freed the server and all worker threads have
+            // joined, so this balances the `Arc::into_raw` passed to `Callbacks::context`.
+            let _ = unsafe { Arc::from_raw(self.ctx_raw) };
+            self.reader_thread.join().unwrap()
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_shutdown_async_waits_for_inflight_mapper_read() {
+        struct AsyncShutdownState {
+            server_slot: Arc<Mutex<Option<SendMutPtr<BlockServer>>>>,
+            done_tx: mpsc::Sender<()>,
+        }
+
+        unsafe extern "C" fn on_shutdown(arg: *mut c_void) {
+            // SAFETY: `arg` was allocated by `Box::into_raw` in this test and invoked once.
+            let state = unsafe { Box::from_raw(arg as *mut AsyncShutdownState) };
+            let _ = state.server_slot.lock().take();
+            let _ = state.done_tx.send(());
+        }
+
+        let harness = MapperReadHarness::start().await;
+        let (done_tx, done_rx) = mpsc::channel();
+        let state = Box::into_raw(Box::new(AsyncShutdownState {
+            server_slot: harness.server_slot.clone(),
+            done_tx,
+        }));
+        let server_ptr = harness.server_slot.lock().as_ref().unwrap().0;
+        // SAFETY: `server_ptr` is valid until `block_server_delete_async` completes.
+        unsafe {
+            block_server_delete_async(server_ptr, on_shutdown, state as *mut c_void);
+        }
+
+        // Shutdown must remain pending while the internal Mapper read is still in flight.
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        let expected = vec![0xABu8; 4096];
+        harness
+            .inflight_req
+            .vmo
+            .as_ref()
+            .unwrap()
+            .write(&expected, harness.inflight_req.vmo_offset)
+            .unwrap();
+        harness.send_reply(harness.inflight_req.request_id, Ok(()));
+
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (read_res, read_buf) = harness.finish();
+        assert_eq!(read_res, Ok(()));
+        assert_eq!(read_buf, expected);
+    }
+
+    #[fuchsia::test]
+    async fn test_shutdown_sync_waits_for_inflight_mapper_read() {
+        let harness = MapperReadHarness::start().await;
+        let (done_tx, done_rx) = mpsc::channel();
+        let server_slot = harness.server_slot.clone();
+
+        let shutdown_thread = std::thread::spawn(move || {
+            let server_ptr = server_slot.lock().as_ref().unwrap().0;
+            // SAFETY: `server_ptr` stays valid until `block_server_delete` finishes.
+            unsafe {
+                block_server_delete(server_ptr);
+            }
+            let _ = server_slot.lock().take();
+            let _ = done_tx.send(());
+        });
+
+        // Synchronous shutdown must block while the internal Mapper read is still in flight.
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        harness.send_reply(harness.inflight_req.request_id, Err(zx::Status::IO));
+
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        shutdown_thread.join().unwrap();
+        let (read_res, _) = harness.finish();
+        assert_eq!(read_res, Err(zx::Status::IO));
+    }
+}
