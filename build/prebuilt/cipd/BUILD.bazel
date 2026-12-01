@@ -12,7 +12,12 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Centralized Bazel targets for CIPD-managed host prebuilts under //prebuilt/.
+# Transitional shared Bazel targets for CIPD-managed host prebuilts under
+# //prebuilt/, pending migration into per-prebuilt mirrored packages under
+# //build/prebuilt/<path>/BUILD.bazel (for example,
+# //build/prebuilt/third_party/<tool>/BUILD.bazel). Reuse targets already
+# defined here until migrated, but add new prebuilts in mirrored packages with
+# narrow visibility instead.
 
 # Anneal capture toolchain (`cargo-anneal`, `anneal-rustc-capture`, and the
 # pinned nightly `rustc` runtime sysroot), built by

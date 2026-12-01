@@ -92,11 +92,16 @@ fx_script_host_tool(
 - `script` must end with `.py` or `.sh`. For `.py`, `fx_script_host_tool`
   synthesizes a private `py_binary` with `imports = ["."]`, `srcs`, `deps`, and
   `data`. For `.sh`, `srcs` and `deps` are bundled into `data` runfiles.
-- Declare CIPD dependencies using centralized targets in
-  `//build/prebuilt/cipd/BUILD.bazel` (such as `gn`, `jq`, `shac`, `clang`), or
-  add a new `cipd_prebuilt_file` / `cipd_prebuilt_directory` target there using
-  `//build/bazel/rules:cipd_prebuilt.bzl`. Never hardcode `//prebuilt/...` paths
-  in scripts or build files (enforced by SHAC `check_no_new_direct_prebuilts`).
+- Declare CIPD dependencies using centralized packages under `//build/prebuilt/`
+  mirroring `//prebuilt/...` (or reuse transitional targets still in
+  `//build/prebuilt/cipd/BUILD.bazel` such as `gn`, `jq`, `shac`, and `clang`
+  until they migrate). When adding a new CIPD prebuilt, create a mirrored
+  package under `//build/prebuilt/<path>/BUILD.bazel` (for example,
+  `//build/prebuilt/third_party/foo/BUILD.bazel`) using
+  `//build/bazel/rules:cipd_prebuilt.bzl` with narrow `visibility` rather than
+  adding targets to `//build/prebuilt/cipd/BUILD.bazel`. Never hardcode
+  `//prebuilt/...` paths in scripts or build files (enforced by SHAC
+  `check_no_new_direct_prebuilts`).
 
 For full `BUILD.bazel`, script, Python, and `host_py_test` templates, see the
 [templates and schema reference](references/templates_and_schema.md).

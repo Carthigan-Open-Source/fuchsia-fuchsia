@@ -1,0 +1,19 @@
+# proto-file: tools/metadata/proto/metadata.proto
+# proto-message: Metadata
+# https://fuchsia.dev/fuchsia-src/development/source_code/metadata
+
+name: "prebuilt"
+description: "On-demand CIPD prebuilt rules, centralized package definitions, and direct-prebuilt migration tooling."
+url: "https://fuchsia.googlesource.com/fuchsia/+/HEAD/build/prebuilt/README.md"
+
+last_reviewed_date: {
+  year: 2026
+  month: 11
+  day: 30
+}
+
+trackers: {
+  issue_tracker: {
+    component_id: 1477671
+  }
+}

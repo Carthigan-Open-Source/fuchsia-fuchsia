@@ -296,11 +296,18 @@ host_py_test(
 
 ## Template 4: Adding a centralized CIPD tool
 
-If your tool needs a CIPD prebuilt not yet exported in
-`//build/prebuilt/cipd/BUILD.bazel`, add a target there instead of referencing
-`//prebuilt/...` directly:
+If your tool needs a CIPD prebuilt not yet exported under `//build/prebuilt/`
+(including the transitional targets still in `//build/prebuilt/cipd/BUILD.bazel`),
+add a new mirrored package under `//build/prebuilt/<path>/BUILD.bazel` (for
+example, `//build/prebuilt/third_party/my_prebuilt/BUILD.bazel`) instead of
+adding to `//build/prebuilt/cipd/BUILD.bazel` or referencing `//prebuilt/...`
+directly:
 
 ```starlark
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
 load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load(
@@ -309,11 +316,13 @@ load(
     "cipd_prebuilt_file",
 )
 
+package(default_applicable_licenses = ["//:license"])
+
 cipd_prebuilt_file(
     name = "my_prebuilt",
     path = "//prebuilt/third_party/my_prebuilt/%s/bin/my_prebuilt" % build_config.host_tag,
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//:__subpackages__"],
+    visibility = ["//tools/my_tool:__pkg__"],
 )
 ```
 
