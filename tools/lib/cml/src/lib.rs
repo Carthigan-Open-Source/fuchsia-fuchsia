@@ -844,6 +844,7 @@ pub fn format_cml(buffer: &str, file: Option<&std::path::Path>) -> Result<Vec<u8
                     "name",
                     "composite_name",
                     "include",
+                    "constants",
                     "program",
                     "children",
                     "collections",
@@ -1051,6 +1052,95 @@ mod tests {
 }
 "#;
         assert_eq!(formatted_str, expected);
+    }
+
+    #[test]
+    fn test_format_dml_constants_ordering() {
+        let driver_input = r#"{
+    program: {
+        runner: "driver",
+        binary: "driver/example.so",
+    },
+    constants: {
+        VENDOR_ID: 0x1234,
+        DEVICE_ID: 0x5678,
+    },
+    include: [
+        "b.constants.dml",
+        "a.constants.dml",
+    ],
+    name: "example-driver",
+}"#;
+        let driver_expected = r#"{
+    name: "example-driver",
+    include: [
+        "a.constants.dml",
+        "b.constants.dml",
+    ],
+    constants: {
+        VENDOR_ID: 0x1234,
+        DEVICE_ID: 0x5678,
+    },
+    program: {
+        runner: "driver",
+        binary: "driver/example.so",
+    },
+}
+"#;
+        let formatted = format_cml(driver_input, Some(Path::new("example.dml")))
+            .expect("failed to format driver dml");
+        assert_eq!(std::str::from_utf8(&formatted).unwrap(), driver_expected);
+
+        let board_input = r##"{
+    offer: [
+        {
+            service: "fuchsia.example.Service",
+            from: "#self",
+            to: "#dev",
+        },
+    ],
+    children: [
+        {
+            name: "dev",
+            url: "fuchsia-boot:///dev#meta/dev.cm",
+        },
+    ],
+    constants: {
+        CLK_A: 1,
+        CLK_B: 2,
+    },
+    include: [
+        "b.shard.dml",
+        "a.shard.dml",
+    ],
+}"##;
+        let board_expected = r##"{
+    include: [
+        "a.shard.dml",
+        "b.shard.dml",
+    ],
+    constants: {
+        CLK_A: 1,
+        CLK_B: 2,
+    },
+    children: [
+        {
+            name: "dev",
+            url: "fuchsia-boot:///dev#meta/dev.cm",
+        },
+    ],
+    offer: [
+        {
+            service: "fuchsia.example.Service",
+            from: "#self",
+            to: "#dev",
+        },
+    ],
+}
+"##;
+        let formatted = format_cml(board_input, Some(Path::new("board.shard.dml")))
+            .expect("failed to format board shard dml");
+        assert_eq!(std::str::from_utf8(&formatted).unwrap(), board_expected);
     }
 
     #[test]
