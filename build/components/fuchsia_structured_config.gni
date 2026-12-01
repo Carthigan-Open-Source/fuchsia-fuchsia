@@ -781,7 +781,7 @@ template("fuchsia_structured_config_cpp_elf_lib") {
   }
 
   # generate the wrapper C++ library
-  source_set(target_name) {
+  static_library(target_name) {
     forward_variables_from(invoker,
                            [
                              "testonly",

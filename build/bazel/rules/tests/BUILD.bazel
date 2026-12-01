@@ -339,6 +339,7 @@ test_suite(
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/cc/tests:analysis_tests",
         "//build/bazel/rules/drivers/tests:analysis_tests",
+        "//build/bazel/rules/fidl/tests:analysis_tests",
         "//build/bazel/rules/fidl/tests/banjo:analysis_tests",
         "//build/bazel/rules/fuzzing/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",

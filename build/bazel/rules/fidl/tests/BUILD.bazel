@@ -12,6 +12,7 @@ load(
     "build_in_all_idk_api_level_and_cpu_combinations",
 )
 load("//build/bazel/rules/tests:rules.bzl", "build_for_host")
+load(":fidl_cc_linking_test.bzl", "fidl_cc_linking_test")
 load(":hlcpp_visibility_test.bzl", "hlcpp_visibility_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -46,6 +47,63 @@ filegroup(
 
 hlcpp_visibility_test(
     name = "hlcpp_visibility_test",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_cpp_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_under_test = "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_driver_cpp_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_hlcpp_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_under_test = "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_cpp_testing_header_only_test",
+    size = "small",
+    expect_archive = False,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_cpp_hlcpp_conversion_header_only_test",
+    size = "small",
+    expect_archive = False,
+    target_under_test = "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp_hlcpp_conversion",
+)
+
+fidl_cc_linking_test(
+    name = "fostr_fidl_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_under_test = "//src/lib/fostr/fidl/fuchsia.math",
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":fidl_cpp_hlcpp_conversion_header_only_test",
+        ":fidl_cpp_lazy_linking_test",
+        ":fidl_cpp_testing_header_only_test",
+        ":fidl_driver_cpp_lazy_linking_test",
+        ":fidl_hlcpp_lazy_linking_test",
+        ":fostr_fidl_lazy_linking_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
 # Exercises various FIDL library cases.

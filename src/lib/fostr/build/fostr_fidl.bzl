@@ -131,8 +131,6 @@ def _fostr_fidl_impl(
             hlcpp_dep,
             "//src/lib/fostr",
         ] + public_deps + deps,
-        # Like the GN `source_set()`.
-        alwayslink = True,
         testonly = testonly,
         visibility = visibility,
     )

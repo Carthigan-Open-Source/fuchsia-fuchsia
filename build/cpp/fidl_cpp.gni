@@ -158,7 +158,13 @@ template("_fidl_cpp_library_impl") {
     }
   }
 
-  source_set(target_name) {
+  if (defined(invoker.generated_sources) && invoker.generated_sources != []) {
+    library_target_type = "static_library"
+  } else {
+    library_target_type = "source_set"
+  }
+
+  target(library_target_type, target_name) {
     forward_variables_from(invoker,
                            [
                              "applicable_licenses",
@@ -228,7 +234,8 @@ template("_fidl_cpp_library_impl") {
   }
 }
 
-# Defines a C++ library target (source_set) generated from a FIDL library.
+# Defines a C++ library target (static_library when generated_sources is
+# non-empty, or header-only source_set otherwise) generated from a FIDL library.
 #
 # FIDL library dependencies under `public_deps` will manifest as corresponding
 # library target dependencies.
@@ -261,7 +268,7 @@ template("_fidl_cpp_library_impl") {
 #    If true, the generated library only has a source file.
 #
 #  additional_configs (optional)
-#    A list of config labels to add to the source_set for generated C++ bindings.
+#    A list of config labels to add to the library for generated C++ bindings.
 #
 template("fidl_cpp_library") {
   if (!is_fidl_toolchain) {

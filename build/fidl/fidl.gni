@@ -128,7 +128,7 @@ import("//build/testing/host_test_data.gni")
 #     May only be false when `sdk_category` is "partner".
 #
 #   additional_cpp_configs (optional list, default to empty)
-#     A list of config labels to add to the source_set for generated C++ bindings.
+#     A list of config labels to add to the library for generated C++ bindings.
 #     This won't be applied to HLCPP, Banjo or Zither bindings - just the standard C++ bindings.
 #     These will be private, not public configs so will affect the compilation of the generated
 #     bindings sources, not code that uses the bindings.

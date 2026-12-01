@@ -75,13 +75,13 @@ template("measure_tape") {
   if (invoker.target_binding == "hlcpp") {
     config_target_name = "${target_name}_config"
 
-    # source set configuration to support `#include <...>`
+    # static library configuration to support `#include <...>`
     config(config_target_name) {
       include_dirs = [ target_gen_dir ]
     }
 
-    # source set consisting of the two generated files
-    source_set(name) {
+    # static library consisting of the two generated files
+    static_library(name) {
       forward_variables_from(invoker,
                              [
                                "defines",

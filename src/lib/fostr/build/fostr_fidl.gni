@@ -30,7 +30,7 @@ import("//build/fidl/toolchain.gni")
 #     See the fidlmerge README for details.
 #
 #   deps, public_deps, test_only, visibility (optional)
-#     These parameters are forwarded to the source_set. This template lists
+#     These parameters are forwarded to the library target. This template lists
 #     //src/lib/fostr and the value of fidl_target as public_deps.
 #
 
