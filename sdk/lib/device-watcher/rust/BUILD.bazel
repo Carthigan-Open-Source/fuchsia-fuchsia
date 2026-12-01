@@ -23,6 +23,7 @@ rustc_library(
         "//examples/drivers:__subpackages__",
         "//sdk/lib/driver_test_realm/tests:__pkg__",
         "//src/connectivity:__subpackages__",
+        "//src/developer/adb/testing:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/diagnostics:__subpackages__",
         "//src/media:__subpackages__",

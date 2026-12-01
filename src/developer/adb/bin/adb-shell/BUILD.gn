@@ -71,7 +71,7 @@ fuchsia_component("adb-shell-component") {
   cm_label = ":manifest"
   visibility = [
     ":*",
-    "//src/developer/adb/bin:*",
+    "//src/developer/adb/*",
   ]
   deps = [ ":adb-shell" ]
 }

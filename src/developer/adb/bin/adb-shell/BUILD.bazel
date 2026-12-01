@@ -74,7 +74,7 @@ fuchsia_structured_config_cpp_elf_lib(
 fx_component(
     name = "adb-shell-component",
     compiled_manifest = ":manifest",
-    visibility = ["//src/developer/adb/bin:__pkg__"],
+    visibility = ["//src/developer/adb:__subpackages__"],
     deps = [":adb-shell-packaged"],
 )
 

@@ -15,6 +15,7 @@ rustc_library(
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = [
+        "//src/developer/adb:__subpackages__",
         "//src/recovery:__subpackages__",
         "//src/security:__subpackages__",
         "//src/starnix:__subpackages__",

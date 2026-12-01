@@ -17,5 +17,6 @@ group("tests") {
     "bin:tests",
     "drivers/usb-adb-function:tests",
     "testing/client:tests",
+    "tests/usb-adb-integration:tests",
   ]
 }

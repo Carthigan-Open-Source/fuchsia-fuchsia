@@ -41,6 +41,7 @@ rustc_library("rust") {
     "//examples/drivers/*",
     "//sdk/lib/driver_test_realm/tests:*",
     "//src/connectivity/*",
+    "//src/developer/adb/testing/*",
     "//src/devices/*",
     "//src/diagnostics/*",
     "//src/media/*",

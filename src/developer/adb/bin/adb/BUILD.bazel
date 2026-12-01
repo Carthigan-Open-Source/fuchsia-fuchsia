@@ -94,7 +94,7 @@ fx_packaged_binary(
 fx_component(
     name = "adb-component",
     compiled_manifest = ":manifest",
-    visibility = ["//src/developer/adb/bin:__pkg__"],
+    visibility = ["//src/developer/adb:__subpackages__"],
     deps = [":adb_packaged"],
 )
 

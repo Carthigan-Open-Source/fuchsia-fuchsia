@@ -33,6 +33,7 @@ fidl("fuchsia.testing.adb") {
   visibility = [
     ":*",
     "//src/developer/adb/testing/*",
+    "//src/developer/adb/tests/*",
     "//vendor/google/*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]

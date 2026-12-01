@@ -52,6 +52,7 @@ rustc_library("mock-reboot") {
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   visibility = [
     ":*",
+    "//src/developer/adb/*",
     "//src/recovery/*",
     "//src/security/*",
     "//src/starnix/*",

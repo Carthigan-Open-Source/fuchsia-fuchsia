@@ -12,6 +12,7 @@ fidl_library(
     srcs = ["client.fidl"],
     visibility = [
         "//src/developer/adb/testing:__subpackages__",
+        "//src/developer/adb/tests:__subpackages__",
         "//vendor/google:__subpackages__",
     ],
     deps = ["//zircon/vdso/zx"],
