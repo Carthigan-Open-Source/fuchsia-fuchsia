@@ -640,10 +640,10 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             "3 packets transmitted, 3 received, 0% packet loss, time 2008 ms\n"
             "RTT Min/Max/Avg = [ 19.075 / 42.994 / 28.149 ] ms\n"
         )
-        self.ffx_transport_obj.run_ssh_cmd.return_value = ping_output
+        self.ffx_transport_obj.run_shell_cmd.return_value = ping_output
 
         res = await self.netstack_obj.ping("8.8.8.8", count=3)
-        self.ffx_transport_obj.run_ssh_cmd.assert_called_once_with(
+        self.ffx_transport_obj.run_shell_cmd.assert_called_once_with(
             "ping -c 3 -i 1000 -t 1000 -s 25 8.8.8.8", capture_output=True
         )
         self.assertEqual(res.raw_output, ping_output)
@@ -667,7 +667,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             "2 packets transmitted, 2 received, 0% packet loss, time 1008 ms\n"
             "RTT Min/Max/Avg = [ 22.378 / 42.994 / 32.686 ] ms\n"
         )
-        self.ffx_transport_obj.run_ssh_cmd.return_value = ping_output
+        self.ffx_transport_obj.run_shell_cmd.return_value = ping_output
 
         res = await self.netstack_obj.ping(
             "8.8.8.8",
@@ -675,7 +675,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             interval=timedelta(milliseconds=500),
             timeout=timedelta(seconds=2),
         )
-        self.ffx_transport_obj.run_ssh_cmd.assert_called_once_with(
+        self.ffx_transport_obj.run_shell_cmd.assert_called_once_with(
             "ping -c 2 -i 500 -t 2000 -s 25 8.8.8.8", capture_output=True
         )
         self.assertEqual(res.raw_output, ping_output)
@@ -697,7 +697,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             "3 packets transmitted, 2 received, 33% packet loss, time 2008 ms\n"
             "RTT Min/Max/Avg = [ 19.075 / 42.994 / 31.034 ] ms\n"
         )
-        self.ffx_transport_obj.run_ssh_cmd.return_value = ping_output
+        self.ffx_transport_obj.run_shell_cmd.return_value = ping_output
 
         res = await self.netstack_obj.ping("8.8.8.8", count=3)
         self.assertEqual(res.raw_output, ping_output)
@@ -720,7 +720,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             "33 bytes from 8.8.8.8 : icmp_seq=3 rtt=19.075 ms\n"
             "ping: Could not send packet: Network unreachable\n"
         )
-        self.ffx_transport_obj.run_ssh_cmd.return_value = ping_output
+        self.ffx_transport_obj.run_shell_cmd.return_value = ping_output
 
         res = await self.netstack_obj.ping("8.8.8.8", count=3)
         self.assertEqual(res.raw_output, ping_output)
@@ -731,9 +731,9 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.transmitted, 4)
 
     async def test_ping_raises_on_unexpected_honeydew_error(self) -> None:
-        """Test ping wraps other Honeydew errors from the ssh command in
+        """Test ping wraps other Honeydew errors from the shell command in
         HoneydewNetstackError."""
-        self.ffx_transport_obj.run_ssh_cmd.side_effect = (
+        self.ffx_transport_obj.run_shell_cmd.side_effect = (
             honeydew_errors.DeviceNotConnectedError("not connected")
         )
 
@@ -742,8 +742,8 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ping_propagates_unexpected_exceptions(self) -> None:
         """Test ping propagates unexpected exceptions (e.g. Mobly signals)
-        raised by the ssh command."""
-        self.ffx_transport_obj.run_ssh_cmd.side_effect = signals.TestAbortAll(
+        raised by the shell command."""
+        self.ffx_transport_obj.run_shell_cmd.side_effect = signals.TestAbortAll(
             "abort"
         )
 
@@ -764,7 +764,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
 
         cpe = subprocess.CalledProcessError(
             returncode=1,
-            cmd=["ffx", "target", "ssh", "ping", "..."],
+            cmd=["ffx", "target", "shell", "ping", "..."],
             output=fail_output,
             stderr="some stderr",
         )
@@ -773,7 +773,7 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
         fce = ffx_errors.FfxCommandError(hce)
         fce.__cause__ = hce
 
-        self.ffx_transport_obj.run_ssh_cmd.side_effect = fce
+        self.ffx_transport_obj.run_shell_cmd.side_effect = fce
 
         with self.assertRaises(HoneydewNetstackError) as context:
             await self.netstack_obj.ping("8.8.8.8", count=3)

@@ -301,7 +301,7 @@ class WmmTransceiver:
                 cmd = self.wlan_device.ffx.generate_ffx_cmd(
                     cmd=[
                         "target",
-                        "ssh",
+                        "shell",
                         f"iperf3 -s -p {port} -1 --forceflush",
                     ],
                     machine=ffx_types.MachineFormat.RAW,
@@ -361,7 +361,7 @@ class WmmTransceiver:
         if not needs_sweep:
             return
         if self.wlan_device is not None:
-            self.wlan_device.ffx.run_ssh_cmd("killall iperf3 || true")
+            self.wlan_device.ffx.run_shell_cmd("killall iperf3 || true")
         else:
             assert self._ssh_server is not None
             self._ssh_server._ssh_session.run(
@@ -398,7 +398,7 @@ class WmmTransceiver:
 
         if self.wlan_device is not None:
             ffx_cmd = self.wlan_device.ffx.generate_ffx_cmd(
-                cmd=["target", "ssh", iperf_cmd],
+                cmd=["target", "shell", iperf_cmd],
                 machine=ffx_types.MachineFormat.RAW,
             )
             completed = subprocess.run(

@@ -99,7 +99,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Helper to power the display panel on or off."""
         state = "on" if power_on else "off"
         try:
-            self.dut.ffx.run_ssh_cmd(f"display-tweak panel --power {state}")
+            self.dut.ffx.run_shell_cmd(f"display-tweak panel --power {state}")
         except Exception as e:
             _LOGGER.warning(f"Failed to set display power {state}: {e}")
 
@@ -375,7 +375,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             # Run iperf3 Tx on the device (async to prevent blocking tracing loop)
             await asyncio.to_thread(
-                self.dut.ffx.run_ssh_cmd,
+                self.dut.ffx.run_shell_cmd,
                 f"iperf3 -c {iperf_server_addr} -u -b 50M -t {DURATION_WLAN_TX_SEC}",
             )
 
@@ -426,7 +426,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         finally:
             # Explicitly kill iperf3 on the device to avoid hanging tests
             try:
-                self.dut.ffx.run_ssh_cmd("pkill iperf3")
+                self.dut.ffx.run_shell_cmd("pkill iperf3")
             except Exception:
                 pass
 
@@ -463,7 +463,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             traffic_duration = DURATION_SUSPEND_SEC + 60
             traffic_task = asyncio.create_task(
                 asyncio.to_thread(
-                    self.dut.ffx.run_ssh_cmd,
+                    self.dut.ffx.run_shell_cmd,
                     f"iperf3 -c {iperf_server_addr} -u -b 50M -t {traffic_duration}",
                 )
             )
@@ -494,7 +494,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             if traffic_task is not None and not traffic_task.done():
                 traffic_task.cancel()
             try:
-                self.dut.ffx.run_ssh_cmd("pkill iperf3")
+                self.dut.ffx.run_shell_cmd("pkill iperf3")
             except Exception:
                 pass
             iperf_server.stop()

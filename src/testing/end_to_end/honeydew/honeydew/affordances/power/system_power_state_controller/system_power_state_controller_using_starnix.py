@@ -41,9 +41,9 @@ class _StarnixCmds:
 class _FuchsiaCmds:
     """Class to hold Fuchsia commands."""
 
-    SSH_PREFIX: list[str] = [
+    SHELL_PREFIX: list[str] = [
         "target",
-        "ssh",
+        "shell",
     ]
 
     @staticmethod
@@ -234,7 +234,7 @@ class SystemPowerStateControllerUsingStarnix(
                 self._device_name,
             )
             proc: subprocess.Popen[str] = self._ffx.popen(
-                cmd=_FuchsiaCmds.SSH_PREFIX
+                cmd=_FuchsiaCmds.SHELL_PREFIX
                 + [_FuchsiaCmds.set_timer_command(duration=duration)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,

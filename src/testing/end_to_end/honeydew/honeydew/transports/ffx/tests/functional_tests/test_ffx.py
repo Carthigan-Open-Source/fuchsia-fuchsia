@@ -6,7 +6,6 @@
 import logging
 
 import fuchsia_base_test
-from honeydew.transports.ffx import types as ffx_types
 from honeydew.typing import custom_types
 from mobly import asserts, test_runner
 
@@ -73,9 +72,8 @@ class FFXTransportTests(fuchsia_base_test.FuchsiaBaseTest):
 
     async def test_ffx_run(self) -> None:
         """Test case for FFX.run()."""
-        cmd: list[str] = ["target", "ssh", "ls"]
-        # `ffx target ssh` does support JSON
-        self.dut.ffx.run(cmd, machine=ffx_types.MachineFormat.RAW)
+        cmd: list[str] = ["target", "get-time"]
+        self.dut.ffx.run(cmd)
 
     async def test_ffx_run_subtool(self) -> None:
         """Test case for FFX.run() with a subtool.
@@ -102,10 +100,10 @@ class FFXTransportTests(fuchsia_base_test.FuchsiaBaseTest):
         )
         asserts.assert_in("PASSED", output)
 
-    async def test_ffx_run_ssh_cmd(self) -> None:
-        """Test case for FFX.run_ssh_cmd()."""
+    async def test_ffx_run_shell_cmd(self) -> None:
+        """Test case for FFX.run_shell_cmd()."""
         cmd: str = "ls"
-        self.dut.ffx.run_ssh_cmd(cmd)
+        self.dut.ffx.run_shell_cmd(cmd)
 
     async def test_get_target_status(self) -> None:
         """Test case for FFX.get_target_status()."""
