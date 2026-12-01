@@ -177,6 +177,13 @@ open protocol RemoteController {
         2: lutex_controller client_end:LutexController;
         3: container_power_controller client_end:ContainerPowerController;
     });
+
+    /// Request to gracefully shutdown the servers servicing any Start() calls on this protocol
+    /// instance. Reply once the shutdown is complete. Starnix will do its best to not close the
+    /// servers passed to Start until this returns.
+    ///
+    /// Called by Starnix when the process that requested Start() exits.
+    flexible Stop() -> ();
 };
 
 /// Protocol that allows a Fuchsia component to interact with the Linux futexes

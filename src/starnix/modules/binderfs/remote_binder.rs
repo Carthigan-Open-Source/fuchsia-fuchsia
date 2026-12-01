@@ -11,21 +11,19 @@ use crate::trace::{
 use anyhow::{Context, Error};
 use derivative::Derivative;
 use fidl::AsHandleRef;
-use fidl::endpoints::{ClientEnd, ControlHandle, RequestStream, ServerEnd};
+use fidl::endpoints::{ClientEnd, ControlHandle, RequestStream, ServerEnd, SynchronousProxy as _};
 use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_starnix_binder as fbinder;
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt as _};
 use futures::channel::oneshot;
-use futures::future::FutureExt;
-use futures::{Future, StreamExt, TryStreamExt, pin_mut, select};
+use futures::future::{self, FutureExt};
+use futures::{Future, StreamExt, TryStreamExt, select};
 use starnix_core::device::{DeviceMode, DeviceOps};
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::mm::{DesiredAddress, MappingOptions, MemoryAccessorExt, ProtectionFlags};
 use starnix_core::power::{ContainerWakingStream, OwnedMessageCounterHandle, WakeupSourceOrigin};
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
-use starnix_core::task::{
-    CurrentTask, Kernel, Pid, RunState, ThreadGroup, WaitQueue, Waiter, WaiterRef,
-};
+use starnix_core::task::{CurrentTask, Kernel, Pid, RunState, WaitQueue, Waiter, WaiterRef};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::{
     FileObject, FileObjectState, FileOps, FsString, NamespaceNode, fileops_impl_nonseekable,
@@ -45,12 +43,17 @@ use starnix_uapi::user_address::{UserAddress, UserCStringPtr, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{errno, errno_from_code, error, uapi};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use zx::{self, Peered};
 
 const EXECUTOR_THREAD_ROLE: &str = "fuchsia.starnix.remote_binder.executor";
+
+/// How long to wait for the remote components to stop once the remote binder process is gone,
+/// before closing their binder connections anyway.
+const REMOTE_STOP_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 
 const WAKE_LOCK_ACQUIRED_SIGNAL: zx::Signals = zx::Signals::USER_0;
 
@@ -125,15 +128,15 @@ impl DeviceOps for RemoteBinderDevice {
         _node: &NamespaceNode,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        Ok(RemoteBinderFileOps::new(current_task))
+        Ok(RemoteBinderFileOps::new(current_task.kernel()))
     }
 }
 
 struct RemoteBinderFileOps(Arc<RemoteBinderHandle<DefaultRemoteControllerConnector>>);
 
 impl RemoteBinderFileOps {
-    fn new(current_task: &CurrentTask) -> Box<Self> {
-        Box::new(Self(RemoteBinderHandle::<DefaultRemoteControllerConnector>::new(current_task)))
+    fn new(kernel: &Arc<Kernel>) -> Box<Self> {
+        Box::new(Self(RemoteBinderHandle::<DefaultRemoteControllerConnector>::new(kernel)))
     }
 }
 
@@ -365,9 +368,6 @@ impl PendingRequest {
 #[derive(Derivative)]
 #[derivative(Debug)]
 struct RemoteBinderHandleState {
-    /// The thread_group of the tasks that interact with this remote binder.
-    thread_group: Weak<ThreadGroup>,
-
     /// Mapping from the koid of the remote thread to the local task.
     koid_to_task: HashMap<u64, Pid>,
 
@@ -395,6 +395,12 @@ struct RemoteBinderHandleState {
 
     /// Channels that must receive an element at the time the handle exits.
     exit_notifiers: Vec<oneshot::Sender<()>>,
+
+    /// Channels that must receive an element when the handle is closed.
+    ///
+    /// In practice, each one belongs to a task spawned by RemoteBinderHandle::start, which stops
+    /// the spawned HAL components before closing the binder servers.
+    close_notifiers: Vec<oneshot::Sender<()>>,
 
     /// Signaled when the handle exits, for the worker tasks serving `BinderThread` channels.
     exit_event: Arc<ExitEvent>,
@@ -492,11 +498,10 @@ impl RemoteBinderHandleState {
 }
 
 impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
-    fn new(current_task: &CurrentTask) -> Arc<Self> {
+    fn new(kernel: &Arc<Kernel>) -> Arc<Self> {
         Arc::new(Self {
-            kernel: current_task.kernel().clone(),
+            kernel: kernel.clone(),
             state: RemoteBinderHandleState {
-                thread_group: Arc::downgrade(&current_task.thread_group()),
                 koid_to_task: Default::default(),
                 unassigned_tasks: Default::default(),
                 unassigned_requests: Default::default(),
@@ -504,6 +509,7 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
                 taskless_requests: Default::default(),
                 exit: Default::default(),
                 exit_notifiers: Default::default(),
+                close_notifiers: Default::default(),
                 exit_event: ExitEvent::new(),
             }
             .into(),
@@ -526,7 +532,13 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
     }
 
     fn close(self: &Arc<Self>) {
-        self.exit(Ok(()))
+        // When the linux-side mirror process ends and closes the device, this gets called.
+        // In practice, this notifies the task spawned by start().
+        let close_notifiers = std::mem::take(&mut self.lock().close_notifiers);
+        for notifier in close_notifiers {
+            // If this fails, the task that was waiting for the close already ended for some reason.
+            let _ = notifier.send(());
+        }
     }
 
     fn ioctl(
@@ -1377,10 +1389,8 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
         let service_address = current_task.read_multi_arch_ptr(service_address_ref)?;
         let service = current_task.read_path(service_address)?;
         let service_name = String::from_utf8(service.to_vec()).map_err(|_| errno!(EINVAL))?;
-        let remote_controller_client =
-            F::connect_to_remote_controller(current_task, &service_name)?;
         let remote_controller =
-            fbinder::RemoteControllerSynchronousProxy::new(remote_controller_client.into_channel());
+            F::connect_to_remote_controller(current_task, &service_name)?.into_sync_proxy();
         let (dev_binder_server_end, dev_binder_client_end) = zx::Channel::create();
 
         let (power_controller_server_end, power_controller_client_end) = zx::Channel::create();
@@ -1398,20 +1408,14 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
                 ..Default::default()
             })
             .map_err(|_| errno!(EINVAL))?;
-        let handle = self.clone();
-        let closure = async move |_current_task: &CurrentTask| {
-            // Retrieve the Kernel and a `DropWaiter` for the thread_group, taking care not
-            // to keep a strong reference to the thread_group itself.
-            let kernel_and_drop_waiter = handle
-                .state
-                .lock()
-                .thread_group
-                .upgrade()
-                .map(|tg| (tg.kernel.clone(), tg.drop_notifier.waiter()));
-            let Some((kernel, drop_waiter)) = kernel_and_drop_waiter else {
-                return;
-            };
 
+        let (close_sender, close_receiver) = oneshot::channel();
+        self.lock().close_notifiers.push(close_sender);
+
+        let drop_event = current_task.thread_group().drop_notifier.event();
+        let handle = self.clone();
+        let closure = async move |system_task: &CurrentTask| {
+            let kernel = system_task.kernel();
             let message_counter = kernel
                 .suspend_resume_manager
                 .add_message_counter(counter_name.as_str(), Some(counter));
@@ -1421,18 +1425,43 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
             let power_fut = Self::serve_container_power_controller(
                 power_controller_server_end.into(),
                 message_counter,
-                kernel,
+                kernel.clone(),
                 &service_name,
             );
-            // Wait until all are done, or the task exits.
-            let (binder_res, power_res) = futures::join!(
-                future_or_task_end(&drop_waiter, binder_fut),
-                future_or_task_end(&drop_waiter, power_fut),
-            );
-            let result = binder_res.and(power_res);
+
+            let mut servers_fut = pin!(future::join(binder_fut, power_fut).fuse());
+            let drop_waiter = DropWaiter::new(drop_event);
+            let thread_group_dropped = pin!(drop_waiter.on_closed().fuse());
+            let result = select! {
+                (binder_res, power_res) = servers_fut => binder_res.and(power_res),
+                _ = future::select(close_receiver, thread_group_dropped) => {
+                    // The Linux process side is gone. Ask the dispatcher to shut down the Fuchsia
+                    // side.
+                    let remote_controller = remote_controller.into_client_end().into_proxy();
+                    let stop = remote_controller.stop().on_timeout(
+                        fasync::MonotonicInstant::after(REMOTE_STOP_TIMEOUT),
+                        || {
+                            log_warn!("Timed out stopping the remote components of {service_name}");
+                            Ok(())
+                        },
+                    );
+                    match stop.await {
+                        Ok(()) => {}
+                        // Ignore PEER_CLOSED, from servers that don't know or care about Stop()
+                        Err(e) if e.is_closed() => {}
+                        Err(e) => {
+                            log_warn!(
+                                "Failed to stop the remote components of {service_name}: {e:?}"
+                            )
+                        }
+                    }
+                    Ok(())
+                }
+            };
             if let Err(e) = &result {
                 log_error!("Error when servicing the DevBinder protocol: {e:#}");
             }
+            // close() relies on close_notifiers triggering this
             handle.exit(result.map_err(|_| errno!(ENOENT)));
         };
         let req = SpawnRequestBuilder::new()
@@ -1542,24 +1571,6 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
     }
 }
 
-async fn future_or_task_end(
-    drop_waiter: &DropWaiter,
-    fut: impl Future<Output = Result<(), Error>>,
-) -> Result<(), Error> {
-    let on_task_end = drop_waiter.on_closed().map(|r| r.map(|_| ()).map_err(anyhow::Error::from));
-    select_first(fut, on_task_end).await
-}
-
-async fn select_first<O>(f1: impl Future<Output = O>, f2: impl Future<Output = O>) -> O {
-    let f1 = f1.fuse();
-    let f2 = f2.fuse();
-    pin_mut!(f1, f2);
-    select! {
-        f1 = f1 => f1,
-        f2 = f2 => f2,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,14 +1580,15 @@ mod tests {
     use fidl::endpoints::{Proxy, create_endpoints, create_proxy};
     use rand::distr::{Alphanumeric, SampleString};
     use starnix_core::execution::{TaskInfo, create_task};
-    use starnix_core::mm::MemoryAccessor;
+    use starnix_core::mm::{MemoryAccessor, MemoryManager};
     use starnix_core::power::{OwnedMessageCounter, WakeupSourceOrigin};
-    use starnix_core::task::{RunState, Task};
+    use starnix_core::task::{RunState, Task, ThreadGroup};
     use starnix_core::testing::*;
-    use starnix_core::vfs::{FileSystemOptions, WhatToMount};
+    use starnix_core::vfs::{FileSystemOptions, FsContext, WhatToMount};
     use starnix_sync::RemoteBinderControllerLock;
     use starnix_task_command::TaskCommand;
     use starnix_types::PAGE_SIZE;
+    use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::Credentials;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
@@ -1606,8 +1618,9 @@ mod tests {
 
     /// Runs the `REMOTE_BINDER_WAIT` loop for `current_task`, spawning worker threads in the same
     /// thread group whenever `wait_command.spawn_thread != 0` and joining them before exit. When
-    /// the thread group leader stops waiting, it closes `remote_binder_handle` so that the workers
-    /// stop too.
+    /// the thread group leader stops waiting, it closes `remote_binder_handle`, which makes the
+    /// handle exit once the remote controller answered `Stop` or closed its connection, so that the
+    /// workers stop too.
     fn run_wait_loop(
         current_task: CurrentTask,
         remote_binder_handle: Arc<RemoteBinderHandle<TestRemoteControllerConnector>>,
@@ -1652,8 +1665,8 @@ mod tests {
             );
         };
         if current_task.is_leader() {
-            // Make the workers stop waiting, even if the leader stopped because of an error that
-            // did not exit the handle.
+            // Make the handle exit so that the workers stop waiting, even if the leader stopped
+            // because of an error that did not exit the handle.
             remote_binder_handle.close();
         }
         let worker_results: Vec<_> =
@@ -1663,6 +1676,77 @@ mod tests {
             worker_result.expect("worker join").expect("worker result");
         }
         result
+    }
+
+    /// Creates the simulated remote binder process on the current thread, and makes it call
+    /// `REMOTE_BINDER_START` for `service_name`.
+    fn start_remote_process(
+        kernel: Arc<Kernel>,
+        fs: Arc<FsContext>,
+        memory_manager: Option<Arc<MemoryManager>>,
+        init_thread_group: Arc<ThreadGroup>,
+        service_name: &str,
+    ) -> (CurrentTask, Arc<RemoteBinderHandle<TestRemoteControllerConnector>>) {
+        let builder = create_task(
+            &kernel,
+            TaskCommand::new(b"kthreadd"),
+            fs,
+            |pid| {
+                let process = fuchsia_runtime::process_self()
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .expect("process");
+                let thread_group =
+                    ThreadGroup::for_test(kernel.clone(), process, init_thread_group.write(), pid);
+                Ok(TaskInfo { thread_group, memory_manager }.into())
+            },
+            Credentials::root(),
+        )
+        .expect("failed");
+        let current_task: CurrentTask = builder.into();
+        current_task
+            .fs()
+            .root()
+            .create_node(&current_task, "dev".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("mkdir dev");
+        let dev = current_task.lookup_path_from_root("/dev".into()).expect("lookup_path_from_root");
+        dev.mount(
+            WhatToMount::Fs(
+                BinderFs::new_fs(&current_task, FileSystemOptions::default()).expect("new_fs"),
+            ),
+            MountpointFlags::empty(),
+        )
+        .expect("mount");
+
+        let remote_binder_handle =
+            RemoteBinderHandle::<TestRemoteControllerConnector>::new(current_task.kernel());
+        let service_name_string = CString::new(service_name.as_bytes()).expect("CString::new");
+        let service_name_bytes = service_name_string.as_bytes_with_nul();
+        let base_address = UserAddress::from(RESTRICTED_ASPACE_RANGE.start as u64);
+        let service_name_address = map_memory(
+            &current_task,
+            (base_address + *PAGE_SIZE).expect("failed to compute address"),
+            service_name_bytes.len() as u64,
+        );
+        current_task.write_memory(service_name_address, service_name_bytes).expect("write_memory");
+
+        let start_command_address = map_memory(
+            &current_task,
+            (base_address + (*PAGE_SIZE * 2)).expect("failed to compute address"),
+            std::mem::size_of::<u64>() as u64,
+        );
+        current_task
+            .write_object(start_command_address.into(), &service_name_address.ptr())
+            .expect("write_object");
+
+        let start_result = remote_binder_handle.ioctl(
+            &current_task,
+            uapi::REMOTE_BINDER_START,
+            start_command_address.into(),
+        );
+        if must_interrupt(&start_result).is_none() {
+            panic!("Unexpected result for start ioctl: {start_result:?}");
+        }
+        (current_task, remote_binder_handle)
     }
 
     /// Setup and run a test against the remote binder. The closure that is passed to this function
@@ -1682,6 +1766,26 @@ mod tests {
         Fut: Future<Output = fbinder::BinderProxy>,
         F: FnOnce(fbinder::BinderProxy, Arc<ThreadGroup>) -> Fut + Sync + Send + 'static,
     {
+        // This closes the connection to the remote controller, as the remote controllers that do
+        // not keep track of the components they start do.
+        run_remote_binder_test_with_process(|binder, process| f(binder, process.thread_group)).await
+    }
+
+    /// The simulated remote binder process of a test, and the server end of its connection to the
+    /// remote controller, on which the `Start` request was already read.
+    struct TestRemoteProcess {
+        thread_group: Arc<ThreadGroup>,
+        handle: Arc<RemoteBinderHandle<TestRemoteControllerConnector>>,
+        remote_controller: fbinder::RemoteControllerRequestStream,
+    }
+
+    /// Same as `run_remote_binder_test`, but the closure is also given the simulated remote binder
+    /// process.
+    async fn run_remote_binder_test_with_process<F, Fut>(f: F)
+    where
+        Fut: Future<Output = fbinder::BinderProxy>,
+        F: FnOnce(fbinder::BinderProxy, TestRemoteProcess) -> Fut + Sync + Send + 'static,
+    {
         spawn_kernel_and_run(async |init_task| {
             let service_name = Alphanumeric.sample_string(&mut rand::rng(), 16);
             let (remote_controller_client, remote_controller_server) =
@@ -1691,89 +1795,21 @@ mod tests {
             let kernel = init_task.kernel().clone();
             let memory_manager = init_task.mm().ok().cloned();
             let init_thread_group = init_task.thread_group().clone();
-            let (thread_group_sender, thread_group_receiver) = oneshot::channel();
+            let (process_sender, process_receiver) = oneshot::channel();
 
             // Simulate the remote binder user process.
             let starnix_thread = std::thread::Builder::new()
                 .name("user-thread".to_string())
                 .spawn(move || {
-                    let builder = create_task(
-                        &kernel,
-                        TaskCommand::new(b"kthreadd"),
+                    let (current_task, remote_binder_handle) = start_remote_process(
+                        kernel,
                         fs,
-                        |pid| {
-                            let process = fuchsia_runtime::process_self()
-                                .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                                .expect("process");
-                            let thread_group = ThreadGroup::for_test(
-                                kernel.clone(),
-                                process,
-                                init_thread_group.write(),
-                                pid,
-                            );
-                            Ok(TaskInfo { thread_group, memory_manager }.into())
-                        },
-                        Credentials::root(),
-                    )
-                    .expect("failed");
-                    let current_task: CurrentTask = builder.into();
-                    let _ = thread_group_sender.send(current_task.thread_group().clone());
-
-                    current_task
-                        .fs()
-                        .root()
-                        .create_node(
-                            &current_task,
-                            "dev".into(),
-                            mode!(IFDIR, 0o755),
-                            DeviceId::NONE,
-                        )
-                        .expect("mkdir dev");
-                    let dev = current_task
-                        .lookup_path_from_root("/dev".into())
-                        .expect("lookup_path_from_root");
-                    dev.mount(
-                        WhatToMount::Fs(
-                            BinderFs::new_fs(&current_task, FileSystemOptions::default())
-                                .expect("new_fs"),
-                        ),
-                        MountpointFlags::empty(),
-                    )
-                    .expect("mount");
-
-                    let remote_binder_handle =
-                        RemoteBinderHandle::<TestRemoteControllerConnector>::new(&current_task);
-
-                    let service_name_string =
-                        CString::new(service_name.as_bytes()).expect("CString::new");
-                    let service_name_bytes = service_name_string.as_bytes_with_nul();
-                    let base_address = UserAddress::from(RESTRICTED_ASPACE_RANGE.start as u64);
-                    let service_name_address = map_memory(
-                        &current_task,
-                        (base_address + *PAGE_SIZE).expect("failed to compute address"),
-                        service_name_bytes.len() as u64,
+                        memory_manager,
+                        init_thread_group,
+                        &service_name,
                     );
-                    current_task
-                        .write_memory(service_name_address, service_name_bytes)
-                        .expect("write_memory");
-
-                    let start_command_address = map_memory(
-                        &current_task,
-                        (base_address + (*PAGE_SIZE * 2)).expect("failed to compute address"),
-                        std::mem::size_of::<u64>() as u64,
-                    );
-                    current_task
-                        .write_object(start_command_address.into(), &service_name_address.ptr())
-                        .expect("write_object");
-
-                    let start_result = remote_binder_handle.ioctl(
-                        &current_task,
-                        uapi::REMOTE_BINDER_START,
-                        start_command_address.into(),
-                    );
-                    if must_interrupt(&start_result).is_none() {
-                        panic!("Unexpected result for start ioctl: {start_result:?}");
-                    }
+                    let _ = process_sender
+                        .send((current_task.thread_group().clone(), remote_binder_handle.clone()));
                     run_wait_loop(current_task, remote_binder_handle)
                 })
                 .expect("Failed to create thread");
@@ -1812,18 +1848,25 @@ mod tests {
                 .expect("open");
 
             // Do the test.
-            let thread_group = thread_group_receiver.await.expect("thread group");
-            let binder = f(binder, thread_group).await;
+            let (thread_group, handle) = process_receiver.await.expect("process");
+            let process = TestRemoteProcess {
+                thread_group,
+                handle,
+                remote_controller: remote_controller_stream,
+            };
+            let binder = f(binder, process).await;
 
             // Notify of the close binder
-            dev_binder
-                .close(fbinder::DevBinderCloseRequest {
-                    binder: Some(
-                        binder.into_channel().expect("into_channel").into_zx_channel().into(),
-                    ),
-                    ..Default::default()
-                })
-                .expect("close");
+            let close_result = dev_binder.close(fbinder::DevBinderCloseRequest {
+                binder: Some(binder.into_channel().expect("into_channel").into_zx_channel().into()),
+                ..Default::default()
+            });
+            match close_result {
+                Ok(()) => (),
+                // The test made the handle exit, which stops serving `DevBinder`.
+                Err(e) if e.is_closed() => (),
+                Err(e) => panic!("close: {e:?}"),
+            }
 
             std::mem::drop(dev_binder);
             starnix_thread.join().expect("thread join").expect("thread result");
@@ -2411,6 +2454,116 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn close_stops_remote_components_before_exit() {
+        run_remote_binder_test_with_process(|binder, mut process| async move {
+            let mapped_vmo = MappedTestVmo::new();
+            map_vmo(&binder, &mapped_vmo).await;
+            let thread = register_thread_channel(&binder).await;
+            assert_eq!(
+                binder_version(&thread).await,
+                Ok(uapi::BINDER_CURRENT_PROTOCOL_VERSION as i32)
+            );
+
+            // The remote binder process closes the device while the remote component is running.
+            // The handle asks the remote controller to stop the component.
+            process.handle.close();
+            let responder = match process.remote_controller.try_next().await {
+                Ok(Some(fbinder::RemoteControllerRequest::Stop { responder })) => responder,
+                x => panic!("Expected a stop request, got: {x:?}"),
+            };
+
+            // Until the remote controller replies, the connections of the component stay open and
+            // served, so that it does not see a disconnection.
+            assert!(!binder.is_closed());
+            assert!(!thread.is_closed());
+            assert_eq!(
+                binder_version(&thread).await,
+                Ok(uapi::BINDER_CURRENT_PROTOCOL_VERSION as i32)
+            );
+
+            // Once the component is stopped, the handle exits and closes the connections.
+            responder.send().expect("send");
+            binder.on_closed().await.expect("on_closed");
+            thread.on_closed().await.expect("on_closed");
+            closed_binder()
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn close_exits_without_remote_controller() {
+        run_remote_binder_test_with_process(|binder, process| async move {
+            let mapped_vmo = MappedTestVmo::new();
+            map_vmo(&binder, &mapped_vmo).await;
+
+            // The remote controller closed its connection, so it cannot stop the component. The
+            // handle exits right away when the remote binder process closes the device.
+            std::mem::drop(process.remote_controller);
+            process.handle.close();
+            binder.on_closed().await.expect("on_closed");
+            closed_binder()
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn thread_group_drop_stops_remote_components_before_exit() {
+        spawn_kernel_and_run(async |init_task| {
+            let service_name = Alphanumeric.sample_string(&mut rand::rng(), 16);
+            let (remote_controller_client, remote_controller_server) =
+                create_endpoints::<fbinder::RemoteControllerMarker>();
+            REMOTE_CONTROLLER_CLIENT.lock().insert(service_name.clone(), remote_controller_client);
+            let fs = init_task.fs().fork();
+            let kernel = init_task.kernel().clone();
+            let memory_manager = init_task.mm().ok().cloned();
+            let init_thread_group = init_task.thread_group().clone();
+
+            // The remote binder process starts the remote component, then goes away without
+            // closing the device. Its thread group is dropped once its parent reaped it.
+            std::thread::Builder::new()
+                .name("user-thread".to_string())
+                .spawn(move || {
+                    let (current_task, _remote_binder_handle) = start_remote_process(
+                        kernel.clone(),
+                        fs,
+                        memory_manager,
+                        init_thread_group.clone(),
+                        &service_name,
+                    );
+                    current_task.release(());
+                    let mut pids = kernel.pids.lock();
+                    for zombie in init_thread_group.write().zombie_children.drain(..) {
+                        zombie.release(&mut pids);
+                    }
+                })
+                .expect("Failed to create thread")
+                .join()
+                .expect("thread join");
+
+            let mut remote_controller = fbinder::RemoteControllerRequestStream::from_channel(
+                fasync::Channel::from_channel(remote_controller_server.into_channel()),
+            );
+            let dev_binder = match remote_controller.try_next().await {
+                Ok(Some(fbinder::RemoteControllerRequest::Start { payload, .. })) => {
+                    payload.dev_binder.expect("dev_binder").into_proxy()
+                }
+                x => panic!("Expected a start request, got: {x:?}"),
+            };
+
+            // The handle asks the remote controller to stop the component, and keeps its
+            // connections open until the remote controller replies.
+            let responder = match remote_controller.try_next().await {
+                Ok(Some(fbinder::RemoteControllerRequest::Stop { responder })) => responder,
+                x => panic!("Expected a stop request, got: {x:?}"),
+            };
+            assert!(!dev_binder.is_closed());
+            responder.send().expect("send");
+            dev_binder.on_closed().await.expect("on_closed");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn thread_channel_closed_with_connection() {
         run_remote_binder_test_with_thread_group(|binder, thread_group| async move {
             let mapped_vmo = MappedTestVmo::new();
@@ -2701,7 +2854,7 @@ mod tests {
     async fn get_next_task_while_stopping_returns_eintr() {
         spawn_kernel_and_run(async move |current_task| {
             let remote_binder_handle =
-                RemoteBinderHandle::<TestRemoteControllerConnector>::new(current_task);
+                RemoteBinderHandle::<TestRemoteControllerConnector>::new(current_task.kernel());
             remote_binder_handle
                 .lock()
                 .taskless_requests
@@ -2745,7 +2898,7 @@ mod tests {
                 Some(PendingRequest::Some(_))
             );
 
-            remote_binder_handle.close();
+            remote_binder_handle.exit(Ok(()));
             assert_matches::assert_matches!(
                 remote_binder_handle.get_next_task(&worker_task),
                 Ok(TaskRequest::Return { spawn_thread: false })
