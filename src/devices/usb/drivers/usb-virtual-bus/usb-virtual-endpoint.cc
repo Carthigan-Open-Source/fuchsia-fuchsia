@@ -10,6 +10,7 @@
 #include <fbl/auto_lock.h>
 
 #include "src/devices/usb/drivers/usb-virtual-bus/usb-virtual-bus.h"
+#include "usb-endpoint/internal/vmo-validation.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
@@ -181,25 +182,62 @@ void UsbEpServer::CommonCancelAll() {
 void UsbEpServer::RegisterVmos(RegisterVmosRequest& request,
                                RegisterVmosCompleter::Sync& completer) {
   std::vector<fuchsia_hardware_usb_endpoint::VmoHandle> vmos;
+  const uint64_t max_vmo_size = usb::internal::MaxPinnableVmoSize(zx_system_get_page_size());
   {
     fbl::AutoLock lock(&lock_);
-    for (const auto& info : request.vmo_ids()) {
-      if (!info.id().has_value() || !info.size().has_value() || *info.size() == 0) {
+    for (auto& info : request.vmo_ids()) {
+      const auto& opt_id = info.id();
+      if (!opt_id.has_value()) {
+        fdf::error("VmoInfo missing required id");
         continue;
       }
-      auto id = *info.id();
-      auto size = *info.size();
+      auto id = *opt_id;
 
-      if (registered_vmos_.find(id) != registered_vmos_.end()) {
+      if (registered_vmos_.contains(id)) {
         fdf::error("VMO ID {} already registered", id);
         continue;
       }
 
-      zx::vmo vmo;
-      auto status = zx::vmo::create(size, 0, &vmo);
-      if (status != ZX_OK) {
-        fdf::error("Failed to pin registered VMO {}", zx_status_get_string(status));
+      auto validated = usb::internal::ValidateRegisterVmoInfo(info, max_vmo_size);
+      if (!validated.is_ok()) {
+        switch (validated.error) {
+          case usb::internal::VmoInfoError::kMissingOrBothSizeAndVmo:
+            fdf::error("VmoInfo ID {} must specify exactly one of size or vmo", id);
+            break;
+          case usb::internal::VmoInfoError::kInvalidHandle:
+            fdf::error("Invalid VMO handle for VMO ID {}", id);
+            break;
+          case usb::internal::VmoInfoError::kGetInfoFailed:
+            fdf::error("vmo.get_info(ZX_INFO_VMO) failed for VMO ID {}: {}", id,
+                       zx_status_get_string(validated.get_info_status));
+            break;
+          case usb::internal::VmoInfoError::kInvalidSuppliedVmoProperties:
+            fdf::error(
+                "Invalid supplied VMO (size={}, flags=0x{:x}, cache_policy={}, rights=0x{:x}) "
+                "for ID {}",
+                validated.vmo_info.size_bytes, validated.vmo_info.flags,
+                validated.vmo_info.cache_policy, validated.vmo_info.handle_rights, id);
+            break;
+          case usb::internal::VmoInfoError::kInvalidSize:
+            fdf::error("Invalid VMO size {} (max={}) for VMO ID {}", validated.size, max_vmo_size,
+                       id);
+            break;
+          case usb::internal::VmoInfoError::kNone:
+            break;
+        }
         continue;
+      }
+
+      zx::vmo vmo = std::move(validated.vmo);
+      const bool client_supplied = vmo.is_valid();
+      const uint64_t size = validated.size;
+      zx_status_t status = ZX_OK;
+      if (!client_supplied) {
+        status = zx::vmo::create(size, 0, &vmo);
+        if (status != ZX_OK) {
+          fdf::error("Failed to create registered VMO {}", zx_status_get_string(status));
+          continue;
+        }
       }
 
       // Map VMO.
@@ -209,6 +247,20 @@ void UsbEpServer::RegisterVmos(RegisterVmosRequest& request,
       if (status != ZX_OK) {
         fdf::error("Failed to map the vmo: {}", zx_status_get_string(status));
         continue;
+      }
+
+      // Once mapped, zx_vmo_set_cache_policy() cannot modify the VMO's cache policy; re-verify
+      // cached policy to close any pre-map race.
+      if (client_supplied) {
+        uint32_t post_map_cache_policy = 0;
+        status = usb::internal::VerifyPinnedVmoCached(vmo, &post_map_cache_policy);
+        if (status != ZX_OK) {
+          fdf::error("Supplied VMO ID {} cache policy changed before map (cache_policy={}): {}", id,
+                     post_map_cache_policy, zx_status_get_string(status));
+          zx_status_t unmap_status = zx::vmar::root_self()->unmap(mapped_addr, size);
+          ZX_DEBUG_ASSERT(unmap_status == ZX_OK);
+          continue;
+        }
       }
 
       // Save

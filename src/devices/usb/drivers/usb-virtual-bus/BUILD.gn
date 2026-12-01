@@ -48,6 +48,7 @@ source_set("common") {
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
   ]
+  deps = [ "//src/devices/usb/lib/usb-endpoint:vmo-validation" ]
 }
 
 fuchsia_cc_driver("usb-virtual-bus-driver") {

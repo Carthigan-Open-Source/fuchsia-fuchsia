@@ -77,7 +77,10 @@ fx_cc_library(
     includes = ["include"],
     public_configs = [":includes"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//src/devices/usb/lib/usb-endpoint:__pkg__"],
+    visibility = [
+        "//src/devices/usb/drivers/usb-virtual-bus:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint:__pkg__",
+    ],
     deps = select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",

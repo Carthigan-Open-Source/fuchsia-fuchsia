@@ -140,6 +140,7 @@ if (is_fuchsia) {
     public_configs = [ ":includes" ]
     visibility = [
       ":*",
+      "//src/devices/usb/drivers/usb-virtual-bus:*",
       "//src/devices/usb/lib/usb-endpoint:*",
     ]
     if (is_fuchsia) {

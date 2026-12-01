@@ -10,6 +10,7 @@ rustc_library("usb-function-fidl-test") {
   name = "usb_function_fidl_test"
   edition = "2024"
   testonly = true
+  with_unit_tests = true
   sources = [
     "src/endpoint.rs",
     "src/function.rs",
@@ -30,6 +31,11 @@ rustc_library("usb-function-fidl-test") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
+  test_deps = [ "//src/lib/fuchsia" ]
+}
+
+fuchsia_unittest_package("usb-function-fidl-test-unittests") {
+  deps = [ ":usb-function-fidl-test_test" ]
 }
 
 rustc_binary("usb_function_fidl_test_bin") {
@@ -212,6 +218,7 @@ group("tests") {
     ":usb-adb-function-fidl-test",
     ":usb-cdc-function-fidl-test",
     ":usb-fastboot-function-fidl-test",
+    ":usb-function-fidl-test-unittests",
     ":usb-rndis-function-fidl-test",
     ":usb-vsock-function-fidl-test",
     ":usb-zero-function-fidl-test",

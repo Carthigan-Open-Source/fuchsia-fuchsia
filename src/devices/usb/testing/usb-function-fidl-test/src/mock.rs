@@ -42,6 +42,96 @@ pub struct MockEndpointState {
     queue_requests_notifiers: Vec<oneshot::Sender<()>>,
 }
 
+const MAX_REGISTERED_VMO_SIZE: u64 = 4 * 1024 * 1024;
+
+fn register_vmo_entry(
+    ep_addr: u8,
+    state: &mut MockEndpointState,
+    info: fusb_endpoint::VmoInfo,
+) -> Option<fusb_endpoint::VmoHandle> {
+    let Some(id) = info.id else {
+        log::warn!("ep {ep_addr:#x}: VmoInfo missing required id");
+        return None;
+    };
+    if state.vmos.contains_key(&id) {
+        log::warn!("ep {ep_addr:#x}: VMO ID {id} already registered");
+        return None;
+    }
+
+    let required_rights = zx::Rights::TRANSFER
+        | zx::Rights::DUPLICATE
+        | zx::Rights::MAP
+        | zx::Rights::READ
+        | zx::Rights::WRITE;
+    let disallowed_flags = zx::VmoInfoFlags::RESIZABLE
+        | zx::VmoInfoFlags::PAGER_BACKED
+        | zx::VmoInfoFlags::DISCARDABLE;
+
+    let (vmo, size) = match (info.size, info.vmo) {
+        (None, Some(supplied)) => match supplied.info() {
+            Ok(vmo_info)
+                if vmo_info.size_bytes > 0
+                    && vmo_info.size_bytes <= MAX_REGISTERED_VMO_SIZE
+                    && vmo_info.flags.contains(zx::VmoInfoFlags::PAGED)
+                    && !vmo_info.flags.intersects(disallowed_flags)
+                    && vmo_info.cache_policy() == zx::CachePolicy::Cached
+                    && vmo_info.handle_rights.contains(required_rights) =>
+            {
+                (supplied, vmo_info.size_bytes)
+            }
+            Ok(vmo_info) => {
+                log::warn!(
+                    "ep {ep_addr:#x}: invalid supplied VMO ID {id} (size={}, flags={:?}, \
+                     cache_policy={:?}, rights={:?})",
+                    vmo_info.size_bytes,
+                    vmo_info.flags,
+                    vmo_info.cache_policy(),
+                    vmo_info.handle_rights
+                );
+                return None;
+            }
+            Err(status) => {
+                log::warn!("ep {ep_addr:#x}: VMO ID {id} info() failed: {status:?}");
+                return None;
+            }
+        },
+        (Some(size), None) if size > 0 && size <= MAX_REGISTERED_VMO_SIZE => {
+            match zx::Vmo::create(size) {
+                Ok(vmo) => (vmo, size),
+                Err(status) => {
+                    log::warn!(
+                        "ep {ep_addr:#x}: Vmo::create({size}) failed for ID {id}: {status:?}"
+                    );
+                    return None;
+                }
+            }
+        }
+        (Some(size), None) => {
+            log::warn!(
+                "ep {ep_addr:#x}: invalid VMO size {size} (max={MAX_REGISTERED_VMO_SIZE}) \
+                 for ID {id}"
+            );
+            return None;
+        }
+        _ => {
+            log::warn!("ep {ep_addr:#x}: VmoInfo ID {id} must specify exactly one of size or vmo");
+            return None;
+        }
+    };
+
+    let dup = match vmo.duplicate_handle(zx::Rights::SAME_RIGHTS) {
+        Ok(dup) => dup,
+        Err(status) => {
+            log::warn!("ep {ep_addr:#x}: duplicate_handle failed for ID {id}: {status:?}");
+            return None;
+        }
+    };
+
+    state.vmos.insert(id, vmo);
+    state.vmo_sizes.insert(id, size);
+    Some(fusb_endpoint::VmoHandle { id: Some(id), vmo: Some(dup), ..Default::default() })
+}
+
 #[derive(Debug)]
 pub struct MockEndpoint {
     pub addr: u8,
@@ -107,24 +197,16 @@ impl MockEndpoint {
                         let _ = responder.send(Err(Status::NOT_SUPPORTED.into_raw()));
                     }
                     fusb_endpoint::EndpointRequest::RegisterVmos { vmo_ids, responder } => {
-                        let mut vmos = Vec::new();
                         let count = vmo_ids.len();
-                        {
+                        let vmos = {
                             let mut state_lock = state.lock();
-                            for info in vmo_ids {
-                                let id = info.id.unwrap();
-                                let size = info.size.unwrap();
-                                let vmo = zx::Vmo::create(size).unwrap();
-                                let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-                                state_lock.vmos.insert(id, vmo);
-                                state_lock.vmo_sizes.insert(id, size);
-                                vmos.push(fusb_endpoint::VmoHandle {
-                                    id: Some(id),
-                                    vmo: Some(dup),
-                                    ..Default::default()
-                                });
-                            }
-                        }
+                            vmo_ids
+                                .into_iter()
+                                .filter_map(|info| {
+                                    register_vmo_entry(ep_addr, &mut state_lock, info)
+                                })
+                                .collect()
+                        };
                         if let Some(ref gs) = global_state {
                             gs.lock().events.push(MockEvent::RegisterVmos { ep_addr, count });
                         }
@@ -771,5 +853,164 @@ impl MockUsbFunction {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidl::endpoints::create_proxy;
+
+    #[fuchsia::test]
+    async fn register_vmos_validates_client_supplied_and_sized_entries() {
+        let page_size = u64::from(zx::system_get_page_size());
+        let mut ep = MockEndpoint::new(0x01, fusb_descriptor::EndpointDirection::Out);
+        let (proxy, server_end) = create_proxy::<fusb_endpoint::EndpointMarker>();
+        ep.start(server_end, None);
+
+        let shared_vmo = zx::Vmo::create(page_size).expect("create shared_vmo");
+        let orig_info = shared_vmo.info().expect("shared_vmo info");
+        let orig_koid = shared_vmo.koid().expect("shared_vmo koid");
+        let pattern = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+        shared_vmo.write(&pattern, 0).expect("write shared_vmo");
+
+        let dup_valid = shared_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup_valid");
+        let dup_duplicate_id = zx::Vmo::create(page_size).expect("create dup_duplicate_id");
+        let dup_both = shared_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup_both");
+
+        let resizable_vmo =
+            zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, page_size).expect("resizable");
+        let pager = zx::Pager::create(zx::PagerOptions::empty()).expect("pager");
+        let pager_port = zx::Port::create();
+        let pager_vmo = pager
+            .create_vmo(zx::VmoOptions::empty(), &pager_port, 0, page_size)
+            .expect("pager_vmo");
+        let discardable_vmo = zx::Vmo::create_with_opts(
+            zx::VmoOptions::from_bits_retain(zx::sys::ZX_VMO_DISCARDABLE),
+            page_size,
+        )
+        .expect("discardable");
+        let uncached_vmo = zx::Vmo::create(page_size).expect("uncached");
+        uncached_vmo.set_cache_policy(zx::CachePolicy::UnCached).expect("set uncached");
+        let zero_vmo = zx::Vmo::create(0).expect("zero_vmo");
+        let unbounded_vmo =
+            zx::Vmo::create_with_opts(zx::VmoOptions::UNBOUNDED, 0).expect("unbounded");
+
+        let no_dup_vmo = shared_vmo
+            .duplicate_handle(orig_info.handle_rights - zx::Rights::DUPLICATE)
+            .expect("no_dup");
+        let no_map_vmo =
+            shared_vmo.duplicate_handle(orig_info.handle_rights - zx::Rights::MAP).expect("no_map");
+        let no_read_vmo = shared_vmo
+            .duplicate_handle(orig_info.handle_rights - zx::Rights::READ)
+            .expect("no_read");
+        let no_write_vmo = shared_vmo
+            .duplicate_handle(orig_info.handle_rights - zx::Rights::WRITE)
+            .expect("no_write");
+
+        let exact_max_vmo = zx::Vmo::create(MAX_REGISTERED_VMO_SIZE).expect("create exact_max_vmo");
+        let exact_max_koid = exact_max_vmo.koid().expect("exact_max_koid");
+        let over_max_vmo =
+            zx::Vmo::create(MAX_REGISTERED_VMO_SIZE + page_size).expect("create over_max_vmo");
+
+        let vmo_infos = vec![
+            // Valid client-supplied VMO (`size` omitted).
+            fusb_endpoint::VmoInfo { id: Some(42), vmo: Some(dup_valid), ..Default::default() },
+            // Invalid: missing `id`.
+            fusb_endpoint::VmoInfo { size: Some(page_size), ..Default::default() },
+            // Invalid: duplicate `id` must be rejected without overwriting ID 42.
+            fusb_endpoint::VmoInfo {
+                id: Some(42),
+                vmo: Some(dup_duplicate_id),
+                ..Default::default()
+            },
+            // Invalid: `size == 0`.
+            fusb_endpoint::VmoInfo { id: Some(43), size: Some(0), ..Default::default() },
+            // Invalid: both `size` and `vmo` provided.
+            fusb_endpoint::VmoInfo {
+                id: Some(44),
+                size: Some(page_size),
+                vmo: Some(dup_both),
+                ..Default::default()
+            },
+            // Invalid: neither `size` nor `vmo` provided.
+            fusb_endpoint::VmoInfo { id: Some(45), ..Default::default() },
+            // Invalid: disallowed backing flags & cache policy.
+            fusb_endpoint::VmoInfo { id: Some(46), vmo: Some(resizable_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo { id: Some(47), vmo: Some(pager_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo {
+                id: Some(48),
+                vmo: Some(discardable_vmo),
+                ..Default::default()
+            },
+            fusb_endpoint::VmoInfo { id: Some(49), vmo: Some(uncached_vmo), ..Default::default() },
+            // Invalid: 0-byte and oversized client VMOs.
+            fusb_endpoint::VmoInfo { id: Some(50), vmo: Some(zero_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo { id: Some(51), vmo: Some(unbounded_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo { id: Some(52), vmo: Some(over_max_vmo), ..Default::default() },
+            // Invalid: oversized `size` (4 MiB + 1 and u64::MAX).
+            fusb_endpoint::VmoInfo {
+                id: Some(53),
+                size: Some(MAX_REGISTERED_VMO_SIZE + 1),
+                ..Default::default()
+            },
+            fusb_endpoint::VmoInfo { id: Some(54), size: Some(u64::MAX), ..Default::default() },
+            // Invalid: missing required handle rights.
+            fusb_endpoint::VmoInfo { id: Some(55), vmo: Some(no_dup_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo { id: Some(56), vmo: Some(no_map_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo { id: Some(57), vmo: Some(no_read_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo { id: Some(58), vmo: Some(no_write_vmo), ..Default::default() },
+            // Valid boundary: exact 4 MiB client VMO and server-allocated `size`.
+            fusb_endpoint::VmoInfo { id: Some(59), vmo: Some(exact_max_vmo), ..Default::default() },
+            fusb_endpoint::VmoInfo {
+                id: Some(60),
+                size: Some(MAX_REGISTERED_VMO_SIZE),
+                ..Default::default()
+            },
+        ];
+
+        let returned = proxy.register_vmos(vmo_infos).await.expect("register_vmos FIDL");
+        assert_eq!(returned.len(), 3);
+
+        assert_eq!(returned[0].id, Some(42));
+        let ret_vmo = returned[0].vmo.as_ref().expect("returned vmo 42");
+        assert_eq!(ret_vmo.koid().expect("ret_vmo koid"), orig_koid);
+
+        assert_eq!(returned[1].id, Some(59));
+        let ret_max_vmo = returned[1].vmo.as_ref().expect("returned vmo 59");
+        assert_eq!(ret_max_vmo.koid().expect("ret_max_vmo koid"), exact_max_koid);
+
+        assert_eq!(returned[2].id, Some(60));
+        let ret_alloc_max = returned[2].vmo.as_ref().expect("returned vmo 60");
+        assert_eq!(ret_alloc_max.get_size().expect("ret_alloc_max size"), MAX_REGISTERED_VMO_SIZE);
+
+        // Verify stored state reflects only the 3 valid entries, ID 42 was not overwritten by the
+        // duplicate-ID entry, and subsequent writes to `shared_vmo` are visible in the mock.
+        let updated = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        shared_vmo.write(&updated, 0).expect("write updated");
+        {
+            let state = ep.state.lock();
+            assert_eq!(state.vmos.len(), 3);
+            assert_eq!(state.vmo_sizes.get(&42), Some(&page_size));
+            assert_eq!(state.vmo_sizes.get(&59), Some(&MAX_REGISTERED_VMO_SIZE));
+            assert_eq!(state.vmo_sizes.get(&60), Some(&MAX_REGISTERED_VMO_SIZE));
+            let stored_42 = state.vmos.get(&42).expect("stored vmo 42");
+            assert_eq!(stored_42.koid().expect("stored 42 koid"), orig_koid);
+            let mut buf = [0u8; 6];
+            stored_42.read(&mut buf, 0).expect("read stored 42");
+            assert_eq!(buf, updated);
+        }
+
+        // Duplicate ID in a subsequent RegisterVmos call is also rejected.
+        let dup_later = shared_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup_later");
+        let second = proxy
+            .register_vmos(vec![fusb_endpoint::VmoInfo {
+                id: Some(42),
+                vmo: Some(dup_later),
+                ..Default::default()
+            }])
+            .await
+            .expect("second register_vmos");
+        assert!(second.is_empty());
     }
 }
