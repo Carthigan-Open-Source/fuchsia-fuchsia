@@ -58,6 +58,87 @@ Some text
         self.assertIsNone(readme.package_name)
         self.assertEqual(readme.license_files, tuple())
 
+    def test_readme_from_text_generated_notice_file(self) -> None:
+        readme = Readme.from_text(
+            readme_label=GnLabel.from_str("//third_party/foo/README.fuchsia"),
+            applicable_target=GnLabel.from_str("//third_party/foo"),
+            file_text="""
+Name: Foo
+License File: LICENSE
+Generated Notice File: NOTICE.fuchsia
+""",
+        )
+
+        self.assertEqual(readme.package_name, "Foo")
+        self.assertEqual(
+            readme.license_files,
+            (
+                GnLabel.from_str("//third_party/foo/LICENSE"),
+                GnLabel.from_str("//third_party/foo/NOTICE.fuchsia"),
+            ),
+        )
+
+    def test_readme_from_text_generated_notice_file_without_license_file(
+        self,
+    ) -> None:
+        # Policy-exempt projects (AllProjectsMustHaveALicense) may lack a
+        # standalone License File while still collecting embedded source
+        # licenses in a generated NOTICE.fuchsia.
+        readme = Readme.from_text(
+            readme_label=GnLabel.from_str("//third_party/foo/README.fuchsia"),
+            applicable_target=GnLabel.from_str("//third_party/foo"),
+            file_text="""
+Name: Foo
+Generated Notice File: NOTICE.fuchsia
+""",
+        )
+
+        self.assertEqual(readme.package_name, "Foo")
+        self.assertEqual(
+            readme.license_files,
+            (GnLabel.from_str("//third_party/foo/NOTICE.fuchsia"),),
+        )
+
+    def test_readme_from_text_generated_notice_file_virtual_and_comma_separated(
+        self,
+    ) -> None:
+        readme = Readme.from_text(
+            readme_label=GnLabel.from_str(
+                "//tools/check-licenses/assets/readmes/third_party/bar/README.fuchsia"
+            ),
+            applicable_target=GnLabel.from_str("//third_party/bar"),
+            file_text="""
+Name: Virtual Bar
+License File: LICENSE
+License File URL: https://example.com/LICENSE
+Generated Notice File: NOTICE.fuchsia, extra/NOTICE2.fuchsia
+Generated Notice File: NOTICE3.fuchsia
+""",
+        )
+
+        self.assertEqual(readme.package_name, "Virtual Bar")
+        self.assertEqual(
+            readme.license_files,
+            (
+                GnLabel.from_str(
+                    "//third_party/bar/LICENSE",
+                    url="https://example.com/LICENSE",
+                ),
+                GnLabel.from_str(
+                    "//tools/check-licenses/assets/readmes/third_party/bar/NOTICE.fuchsia"
+                ),
+                GnLabel.from_str(
+                    "//tools/check-licenses/assets/readmes/third_party/bar/extra/NOTICE2.fuchsia"
+                ),
+                GnLabel.from_str(
+                    "//tools/check-licenses/assets/readmes/third_party/bar/NOTICE3.fuchsia"
+                ),
+            ),
+        )
+        self.assertEqual(
+            readme.license_files[0].url_str, "https://example.com/LICENSE"
+        )
+
 
 @dataclasses.dataclass
 class MockFileAccess(FileAccess):

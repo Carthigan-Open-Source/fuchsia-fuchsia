@@ -25,6 +25,17 @@ class Readme:
         last_license_file_path = ""
         last_license_file_url = ""
         license_files: list[GnLabel] = []
+
+        def flush_license_file() -> None:
+            nonlocal last_license_file_path, last_license_file_url
+            if last_license_file_path:
+                license_file = applicable_target.create_child_from_str(
+                    last_license_file_path, url=last_license_file_url
+                )
+                license_files.append(license_file)
+                last_license_file_path = ""
+                last_license_file_url = ""
+
         lines = file_text.split("\n")
         for l in lines:
             if ":" in l:
@@ -36,22 +47,25 @@ class Readme:
                 if key == "NAME":
                     package_name = value
                 elif key == "LICENSE FILE":
-                    if last_license_file_path:
-                        license_file = applicable_target.create_child_from_str(
-                            last_license_file_path, url=last_license_file_url
-                        )
-                        license_files.append(license_file)
-                        last_license_file_path = ""
-                        last_license_file_url = ""
+                    flush_license_file()
                     last_license_file_path = value
                 elif key == "LICENSE FILE URL" and last_license_file_path:
                     last_license_file_url = value
+                elif key == "GENERATED NOTICE FILE":
+                    flush_license_file()
+                    notice_dir = (
+                        readme_label.parent_label()
+                        if readme_label.has_parent_label()
+                        else readme_label
+                    )
+                    for item in value.split(","):
+                        notice_path = item.strip()
+                        if notice_path:
+                            license_files.append(
+                                notice_dir.create_child_from_str(notice_path)
+                            )
 
-        if last_license_file_path:
-            license_file = applicable_target.create_child_from_str(
-                last_license_file_path, url=last_license_file_url
-            )
-            license_files.append(license_file)
+        flush_license_file()
 
         return Readme(
             readme_label=readme_label,
