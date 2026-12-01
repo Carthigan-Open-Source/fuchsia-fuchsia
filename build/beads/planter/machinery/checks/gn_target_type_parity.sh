@@ -49,7 +49,13 @@ set -euo pipefail
 #      `@gn_targets//.../<pkg>` references under `build/bazel/`, is an error).
 #      A pure single-target forwarding `group("<outer>")` whose sole
 #      same-package convertible target `:<inner>` has no external callers may
-#      also fold `:<inner>` directly into `<tmpl>("<outer>")`. A
+#      also fold `:<inner>` directly into `<tmpl>("<outer>")`. Conversely, when
+#      `BUILD.bazel` defines a `fuchsia_prebuilt_package` (or
+#      `fuchsia_prebuilt_test_package`) occupying `"<name>"`, a pre-migration
+#      `fuchsia_driver_component("<name>")` or `fuchsia_component("<name>")`
+#      may become a pure single-target forwarding `group("<name>")` above
+#      `## BAZEL2GN SENTINEL` pointing to the bazel2gn-generated target of the
+#      same GN type below the sentinel. A
 #      `fuchsia_test_component` without `test_type` and a `testonly`
 #      `fuchsia_component` may convert in either direction (helper components
 #      become `fuchsia_component` via `fx_component(testonly = True)`, while
@@ -1398,6 +1404,84 @@ def find_dropped_unbuildable_dead_targets(
     }
 
 
+PREBUILT_PACKAGE_RULE_RE = re.compile(
+    r"(?<![\w.])fuchsia_prebuilt_(?:test_)?package\s*\("
+)
+PREBUILT_COLLISION_COMPONENT_TEMPLATES = {
+    "fuchsia_driver_component",
+    "fuchsia_component",
+}
+
+
+# Collect target names occupied by `fuchsia_prebuilt_package` or
+# `fuchsia_prebuilt_test_package` in `bazel_text`.
+def bazel_prebuilt_package_names(bazel_text):
+    if not bazel_text:
+        return set()
+    code = blank_comments(bazel_text)
+    names = set()
+    for m in PREBUILT_PACKAGE_RULE_RE.finditer(code):
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        nm = BAZEL_NAME.search(body)
+        if nm:
+            names.add(nm.group(1))
+    return names
+
+
+# Check whether a pre-migration GN component target became a pure single-target
+# forwarding `group("<name>")` above `## BAZEL2GN SENTINEL` pointing to a
+# bazel2gn-generated target of the same GN type below the sentinel because
+# `<name>` in `BUILD.bazel` is occupied by a `fuchsia_prebuilt_package`.
+def is_prebuilt_collision_forwarding_group(
+    before_gn, after_gn, pkg, orig_name, name, old_types, new_types, prebuilt_names
+):
+    if (
+        not after_gn
+        or name not in prebuilt_names
+        or new_types != {"group"}
+        or not old_types
+        or not (old_types <= PREBUILT_COLLISION_COMPONENT_TEMPLATES)
+    ):
+        return False
+    m_sent = BAZEL2GN_SENTINEL_RE.search(after_gn)
+    if not m_sent:
+        return False
+    above_code = blank_comments(after_gn[: m_sent.start()])
+    below_types = gn_types("#" + after_gn[m_sent.end() :])
+    if name in below_types:
+        return False
+    allowed_attrs = {"public_deps", "deps", "visibility", "testonly"}
+    pat = re.compile(r'\bgroup\(\s*"' + re.escape(name) + r'"\s*\)\s*\{')
+    matches = list(pat.finditer(above_code))
+    if not matches:
+        return False
+    for m in matches:
+        body = above_code[m.end() - 1 : call_end(above_code, m.end() - 1)][1:-1]
+        attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", body))
+        if not attrs or not (attrs <= allowed_attrs):
+            return False
+        deps = []
+        for dm in re.finditer(
+            r"(?<![\w.])(?:public_deps|deps)\s*\+?=\s*\[([^\]]*)\]", body
+        ):
+            deps.extend(re.findall(r'"([^"]+)"', dm.group(1)))
+        if len(deps) != 1 or "(" in deps[0]:
+            return False
+        inner = resolve_same_pkg_gn_target(deps[0], pkg)
+        if not inner or inner == name:
+            return False
+        inner_types = below_types.get(inner, (set(), 0))[0]
+        if inner_types != old_types:
+            return False
+        old_testonly = is_testonly_target(before_gn, orig_name)
+        if (
+            is_testonly_target(after_gn, name) != old_testonly
+            or is_testonly_target(after_gn, inner) != old_testonly
+        ):
+            return False
+    return True
+
+
 findings = []
 for pkg in sorted(candidate_dirs):
     gn_rel, bazel_rel = f"{pkg}/BUILD.gn", f"{pkg}/BUILD.bazel"
@@ -1410,6 +1494,7 @@ for pkg in sorted(candidate_dirs):
     bazel_text = new_text(bazel_rel)
     old_bazel_text = old_text(bazel_rel)
     bazel_names = set(BAZEL_NAME.findall(blank_comments(bazel_text))) if bazel_text else set()
+    prebuilt_names = bazel_prebuilt_package_names(bazel_text)
     bazel_norm_names = {bn.replace("-", "_") for bn in bazel_names}
     cc_libs = bazel_cc_libraries(bazel_text) if bazel_text else {}
     old_cc_libs = bazel_cc_libraries(old_bazel_text) if old_bazel_text else {}
@@ -1723,6 +1808,13 @@ for pkg in sorted(candidate_dirs):
                 and old_types == {"source_set"}
                 and new_types == {"static_library"}
             )
+            # A pre-migration component target colliding with a pre-existing
+            # `fuchsia_prebuilt_package` in `BUILD.bazel` may stay above the sentinel
+            # as a pure forwarding `group` pointing to the bazel2gn-generated component
+            # of the same GN type below the sentinel.
+            is_prebuilt_collision_forwarding = is_prebuilt_collision_forwarding_group(
+                before, after, pkg, orig_name, name, old_types, new_types, prebuilt_names
+            )
             if new_types != old_types and not (
                 is_cc_test_executable_conversion
                 or is_test_to_cc_test_executable
@@ -1737,6 +1829,7 @@ for pkg in sorted(candidate_dirs):
                 or is_unittest_component_unwrap
                 or equiv_test_comp
                 or is_header_only_source_set
+                or is_prebuilt_collision_forwarding
             ):
                 findings.append(
                     type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types)

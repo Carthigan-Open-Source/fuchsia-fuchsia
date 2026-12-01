@@ -241,7 +241,7 @@ class BuildVerificationTest(unittest.TestCase):
             repo = pathlib.Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
             subprocess.run(
-                ["git", "config", "user.email", "test@example.com"],
+                ["git", "config", "user.email", "builder"],
                 cwd=repo,
                 check=True,
             )
@@ -422,6 +422,129 @@ class BuildVerificationTest(unittest.TestCase):
                     "//src/foo:device_test",
                 },
             )
+
+    def _run_golden_gn_failure(
+        self, comparisons: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
+        """Runs build_verification.sh when fx build fails on a verify_golden_files.py ACTION."""
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "builder"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            build_dir = repo / "out" / "default"
+            comp_rel = "gen/pkg/golden/check.json.comparisons.json"
+            (build_dir / "gen" / "pkg" / "golden").mkdir(parents=True)
+            (build_dir / comp_rel).write_text(
+                json.dumps(comparisons), encoding="utf-8"
+            )
+            (repo / ".fx-build-dir").write_text(
+                "out/default\n", encoding="utf-8"
+            )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == build ]]; then\n'
+                "  echo '[1/10] ACTION //pkg/golden:check(//build/toolchain/fuchsia:x64)'\n"
+                "  echo 'FAILED: [code=1] gen/pkg/golden/check.verified'\n"
+                '  echo "python3 ../../build/testing/verify_golden_files.py '
+                f"--comparisons {comp_rel} "
+                '--label //pkg/golden:check\\(//build/toolchain/fuchsia:x64\\)"\n'
+                "  echo 'Error: Golden file mismatch: ../../pkg/golden/expected.json'\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'source_set("foo") {}\n', encoding="utf-8"
+            )
+            (repo / "pkg" / "golden").mkdir(parents=True)
+            (repo / "pkg" / "golden" / "BUILD.gn").write_text(
+                'golden_files("check") {}\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            (repo / "src" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "foo", srcs = ["foo.cc"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "foo.cc").write_text(
+                "int main() { return 0; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src\n\n"
+                    "Bazel-Migration-Target: //src:foo\n"
+                    "Test: fx bazel build --config=fuchsia_platform @//src:foo\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345681\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_NO_REUSE": "1",
+            }
+            return json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+
+    def test_unrelated_golden_action_failure_is_preexisting(self) -> None:
+        out = self._run_golden_gn_failure(
+            [
+                {
+                    "candidate": "gen/pkg/golden/actual.json",
+                    "golden": "pkg/golden/expected.json",
+                }
+            ]
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("preexisting_failure_gn_build", cats, out)
+        self.assertNotIn("build_failure_gn_build", cats, out)
+
+    def test_related_golden_action_failure_stays_error(self) -> None:
+        out = self._run_golden_gn_failure(
+            [
+                {
+                    "candidate": "gen/src/actual.json",
+                    "golden": "pkg/golden/expected.json",
+                }
+            ]
+        )
+        cats = {f["category"] for f in out}
+        self.assertIn("build_failure_gn_build", cats, out)
+        self.assertNotIn("preexisting_failure_gn_build", cats, out)
 
 
 if __name__ == "__main__":

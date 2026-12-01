@@ -403,13 +403,85 @@ def module_exports_for_file(full_path):
     return MROOT_MODULE_EXPORTS
 
 
-# Verify imports and attribute lookups against shared `checks/*.py` helper modules.
+# Match a `hasattr(<name>, "<attr>")` call and return `(<name>, <attr>)`, or None.
+def extract_hasattr_guard(expr):
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "hasattr"
+        and len(expr.args) == 2
+        and not expr.keywords
+        and isinstance(expr.args[0], ast.Name)
+        and isinstance(expr.args[1], ast.Constant)
+        and isinstance(expr.args[1].value, str)
+    ):
+        return (expr.args[0].id, expr.args[1].value)
+    return None
+
+
+# Collect `(alias, attr)` pairs guaranteed present when `expr` evaluates truthy.
+def positive_hasattr_guards(expr):
+    direct = extract_hasattr_guard(expr)
+    if direct is not None:
+        return frozenset((direct,))
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return negative_hasattr_guards(expr.operand)
+    if isinstance(expr, ast.BoolOp):
+        if isinstance(expr.op, ast.And):
+            out = set()
+            for val in expr.values:
+                out.update(positive_hasattr_guards(val))
+            return frozenset(out)
+        if isinstance(expr.op, ast.Or) and expr.values:
+            out = set(positive_hasattr_guards(expr.values[0]))
+            for val in expr.values[1:]:
+                out.intersection_update(positive_hasattr_guards(val))
+            return frozenset(out)
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "bool"
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        return positive_hasattr_guards(expr.args[0])
+    return frozenset()
+
+
+# Collect `(alias, attr)` pairs guaranteed present when `expr` evaluates falsy.
+def negative_hasattr_guards(expr):
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return positive_hasattr_guards(expr.operand)
+    if isinstance(expr, ast.BoolOp):
+        if isinstance(expr.op, ast.Or):
+            out = set()
+            for val in expr.values:
+                out.update(negative_hasattr_guards(val))
+            return frozenset(out)
+        if isinstance(expr.op, ast.And) and expr.values:
+            out = set(negative_hasattr_guards(expr.values[0]))
+            for val in expr.values[1:]:
+                out.intersection_update(negative_hasattr_guards(val))
+            return frozenset(out)
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "bool"
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        return negative_hasattr_guards(expr.args[0])
+    return frozenset()
+
+
+# Verify imports and attribute lookups against shared `checks/*.py` helper modules,
+# respecting `hasattr(<alias>, "<attr>")` feature-detection guards.
 def check_local_module_refs(tree, rel_path, base_line, local_exports, findings):
     if not local_exports:
         return
     reported = set()
 
-    def walk_scope(scope_node, parent_aliases, parent_shadow):
+    def walk_scope(scope_node, parent_aliases, parent_shadow, parent_guarded):
         scope_aliases = dict(parent_aliases)
         local_shadow = set(parent_shadow)
         none_assign_nodes = set()
@@ -494,11 +566,47 @@ def check_local_module_refs(tree, rel_path, base_line, local_exports, findings):
                     if sub.kwarg:
                         local_shadow.add(sub.kwarg.arg)
 
-        def visit(node):
+        def visit_node(node, guarded):
             if node is not scope_node and isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
             ):
-                walk_scope(node, scope_aliases, local_shadow)
+                walk_scope(node, scope_aliases, local_shadow, guarded)
+                return
+            if isinstance(node, ast.BoolOp):
+                cur_guarded = set(guarded)
+                is_and = isinstance(node.op, ast.And)
+                for val in node.values:
+                    visit_node(val, cur_guarded)
+                    if "hasattr" not in local_shadow:
+                        if is_and:
+                            cur_guarded.update(positive_hasattr_guards(val))
+                        else:
+                            cur_guarded.update(negative_hasattr_guards(val))
+                return
+            if isinstance(node, ast.IfExp):
+                visit_node(node.test, guarded)
+                can_guard = "hasattr" not in local_shadow
+                pos = positive_hasattr_guards(node.test) if can_guard else frozenset()
+                neg = negative_hasattr_guards(node.test) if can_guard else frozenset()
+                visit_node(node.body, guarded | pos)
+                visit_node(node.orelse, guarded | neg)
+                return
+            if isinstance(
+                node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ):
+                cur_guarded = set(guarded)
+                for gen in node.generators:
+                    visit_node(gen.iter, cur_guarded)
+                    visit_node(gen.target, cur_guarded)
+                    for cond in gen.ifs:
+                        visit_node(cond, cur_guarded)
+                        if "hasattr" not in local_shadow:
+                            cur_guarded.update(positive_hasattr_guards(cond))
+                if isinstance(node, ast.DictComp):
+                    visit_node(node.key, cur_guarded)
+                    visit_node(node.value, cur_guarded)
+                else:
+                    visit_node(node.elt, cur_guarded)
                 return
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 if not (
@@ -514,7 +622,11 @@ def check_local_module_refs(tree, rel_path, base_line, local_exports, findings):
             ):
                 mod_name = scope_aliases[node.value.id]
                 valid = local_exports[mod_name]
-                if not node.attr.startswith("__") and node.attr not in valid:
+                if (
+                    not node.attr.startswith("__")
+                    and node.attr not in valid
+                    and (node.value.id, node.attr) not in guarded
+                ):
                     key = ("attr", mod_name, node.attr)
                     if key not in reported:
                         reported.add(key)
@@ -535,11 +647,121 @@ def check_local_module_refs(tree, rel_path, base_line, local_exports, findings):
                             ),
                         })
             for child in ast.iter_child_nodes(node):
-                visit(child)
+                visit_node(child, guarded)
 
-        visit(scope_node)
+        def visit_stmts(stmts, guarded):
+            cur_guarded = set(guarded)
+            exited = False
+            for stmt in stmts:
+                if isinstance(
+                    stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)
+                ):
+                    visit_node(stmt, cur_guarded)
+                    exited = True
+                    continue
+                if isinstance(stmt, ast.If):
+                    visit_node(stmt.test, cur_guarded)
+                    can_guard = "hasattr" not in local_shadow
+                    pos = (
+                        positive_hasattr_guards(stmt.test)
+                        if can_guard
+                        else frozenset()
+                    )
+                    neg = (
+                        negative_hasattr_guards(stmt.test)
+                        if can_guard
+                        else frozenset()
+                    )
+                    body_exits, body_out = visit_stmts(
+                        stmt.body, cur_guarded | pos
+                    )
+                    else_exits, else_out = visit_stmts(
+                        stmt.orelse, cur_guarded | neg
+                    )
+                    if body_exits and else_exits:
+                        exited = True
+                    elif body_exits:
+                        cur_guarded = else_out
+                    elif else_exits:
+                        cur_guarded = body_out
+                    else:
+                        cur_guarded = body_out & else_out
+                    continue
+                if isinstance(stmt, ast.While):
+                    visit_node(stmt.test, cur_guarded)
+                    can_guard = "hasattr" not in local_shadow
+                    pos = (
+                        positive_hasattr_guards(stmt.test)
+                        if can_guard
+                        else frozenset()
+                    )
+                    neg = (
+                        negative_hasattr_guards(stmt.test)
+                        if can_guard
+                        else frozenset()
+                    )
+                    visit_stmts(stmt.body, cur_guarded | pos)
+                    visit_stmts(stmt.orelse, cur_guarded | neg)
+                    continue
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    visit_node(stmt.target, cur_guarded)
+                    visit_node(stmt.iter, cur_guarded)
+                    visit_stmts(stmt.body, cur_guarded)
+                    visit_stmts(stmt.orelse, cur_guarded)
+                    continue
+                if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        visit_node(item, cur_guarded)
+                    visit_stmts(stmt.body, cur_guarded)
+                    continue
+                if isinstance(stmt, ast.Try) or (
+                    hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+                ):
+                    visit_stmts(stmt.body, cur_guarded)
+                    for handler in stmt.handlers:
+                        if handler.type is not None:
+                            visit_node(handler.type, cur_guarded)
+                        if handler.name:
+                            local_shadow.add(handler.name)
+                        visit_stmts(handler.body, cur_guarded)
+                    visit_stmts(stmt.orelse, cur_guarded)
+                    visit_stmts(stmt.finalbody, cur_guarded)
+                    continue
+                if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                    visit_node(stmt.subject, cur_guarded)
+                    for case in stmt.cases:
+                        visit_node(case.pattern, cur_guarded)
+                        if case.guard is not None:
+                            visit_node(case.guard, cur_guarded)
+                        can_guard = (
+                            case.guard is not None
+                            and "hasattr" not in local_shadow
+                        )
+                        pos = (
+                            positive_hasattr_guards(case.guard)
+                            if can_guard
+                            else frozenset()
+                        )
+                        visit_stmts(case.body, cur_guarded | pos)
+                    continue
+                visit_node(stmt, cur_guarded)
+            return exited, cur_guarded
 
-    walk_scope(tree, {}, set())
+        initial_guarded = frozenset(
+            pair for pair in parent_guarded if pair[0] not in local_shadow
+        )
+        for field, value in ast.iter_fields(scope_node):
+            if field == "body":
+                continue
+            if isinstance(value, ast.AST):
+                visit_node(value, initial_guarded)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        visit_node(item, initial_guarded)
+        visit_stmts(scope_node.body, initial_guarded)
+
+    walk_scope(tree, {}, set(), frozenset())
 
 
 # Check lexical scopes via `symtable` so undefined names in cold branches are caught.

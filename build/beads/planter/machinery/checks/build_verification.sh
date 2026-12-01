@@ -1281,9 +1281,204 @@ def has_non_suite_bazel_targets(d):
         return bool(calls - non_build_calls)
 
 
-def bazel_target_args(pkg_dirs):
+PREBUILT_PACKAGE_MACROS = {"fuchsia_prebuilt_package", "fuchsia_prebuilt_test_package"}
+GN_TARGETS_LABEL_RE = re.compile(r"^@@?gn_targets\+?//([^:]+?)(?::([^:]+))?$")
+
+
+# Return the on-disk path of the `@gn_targets` override repository used for `config`,
+# or `""` when no override directory exists.
+def gn_targets_repo_dir(config):
+    build_dir = (read(".fx-build-dir") or "").strip()
+    if build_dir:
+        tests_json_repo = os.path.join(
+            workdir, build_dir, "build", "bazel", "tests_json.gn_targets"
+        )
+        if os.path.isdir(tests_json_repo):
+            return tests_json_repo
+    if config == "host":
+        empty_repo = os.path.join(
+            workdir, "build", "bazel", "local_repositories", "empty_gn_targets"
+        )
+        if os.path.isdir(empty_repo):
+            return empty_repo
+    return ""
+
+
+# Check whether `@gn_targets//<gn_pkg>[:<gn_tgt>]` is exported in `repo_dir`.
+def _gn_targets_label_present(repo_dir, gn_pkg, gn_tgt):
+    pkg_dir = os.path.join(repo_dir, gn_pkg)
+    for bname in ("BUILD.bazel", "BUILD"):
+        bpath = os.path.join(pkg_dir, bname)
+        if not os.path.isfile(bpath):
+            continue
+        if not gn_tgt:
+            return True
+        try:
+            with open(bpath, encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except OSError:
+            return False
+        if re.search(r'\bname\s*=\s*"%s"' % re.escape(gn_tgt), content):
+            return True
+    return False
+
+
+# Check whether `<gn_pkg>/BUILD.gn` still defines the GN export behind `<gn_tgt>` so
+# we only skip board-unconfigured `@gn_targets` wrappers and never mask deleted exports.
+def _gn_export_still_declared(gn_pkg, gn_tgt, raw_ref, base_bazel_text, same_pkg):
+    gn_text = read(f"{gn_pkg}/BUILD.gn")
+    if not gn_text:
+        return False
+    code = gn_code(gn_text)
+    base_tgt = gn_tgt[:-8] if gn_tgt.endswith(".license") else gn_tgt
+    if not base_tgt:
+        return True
+    has_explicit_export = (
+        bool(re.search(r"\bexport_to_bazel\s*=\s*true\b", code))
+        and bool(
+            re.search(r'\b[A-Za-z_]\w*\(\s*"%s"\s*\)\s*\{' % re.escape(base_tgt), code)
+        )
+    ) or (
+        bool(re.search(r"\bbazel_input_(?:file|directory)\s*\(", code))
+        and (
+            bool(re.search(r'\bgn_targets_name\s*=\s*"%s"' % re.escape(base_tgt), code))
+            or bool(
+                re.search(
+                    r'\bgenerator\s*=\s*"(?://[^":]+:|:)%s"' % re.escape(base_tgt),
+                    code,
+                )
+            )
+        )
+    )
+    if has_explicit_export:
+        return True
+    if not (base_bazel_text and raw_ref in base_bazel_text):
+        return False
+    if not same_pkg:
+        return True
+    # Allow pre-existing `@gn_targets` refs backed by a custom GN wrapper template
+    # whose `export_to_bazel = true` lives in a `.gni`, provided the target still
+    # exists in `BUILD.gn` and `export_to_bazel = true` was not removed from it.
+    if not re.search(r'\b[A-Za-z_]\w*\(\s*"%s"\s*\)\s*\{' % re.escape(base_tgt), code):
+        return False
+    try:
+        base_gn = subprocess.check_output(
+            ["git", "-C", workdir, "show", f"{change_base}:{gn_pkg}/BUILD.gn"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        base_gn = ""
+    if base_gn and re.search(r"\bexport_to_bazel\s*=\s*true\b", gn_code(base_gn)):
+        return bool(re.search(r"\bexport_to_bazel\s*=\s*true\b", code))
+    return True
+
+
+# Collect `@gn_targets//...` string literals referenced inside a prebuilt package call.
+def _call_gn_targets_refs(call_node):
+    refs = []
+    for kw in call_node.keywords:
+        if kw.arg not in ("archive", "manifest", "files", "applicable_licenses"):
+            continue
+        for sub in ast.walk(kw.value):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                m = GN_TARGETS_LABEL_RE.match(sub.value.strip())
+                if m:
+                    gn_pkg = m.group(1).strip("/")
+                    gn_tgt = (m.group(2) or os.path.basename(gn_pkg)).strip()
+                    if gn_pkg:
+                        refs.append((sub.value.strip(), gn_pkg, gn_tgt))
+    return refs
+
+
+# Exclude `fuchsia_prebuilt_package` / `fuchsia_prebuilt_test_package` targets whose
+# `@gn_targets//...` inputs are absent from the active `@gn_targets` override
+# repository (e.g. board-specific driver packages not built in the local GN product
+# config). This lets `//<dir>:all` analyze and build all migrated Bazel targets.
+def unexported_prebuilt_package_exclusions(d, config):
+    if config == "host":
+        return []
+    repo_dir = gn_targets_repo_dir(config)
+    if not repo_dir:
+        return []
+    text = read(f"{d}/BUILD.bazel")
+    if not text or "fuchsia_prebuilt_" not in text or "gn_targets" not in text:
+        return []
+    try:
+        base_text = subprocess.check_output(
+            ["git", "-C", workdir, "show", f"{change_base}:{d}/BUILD.bazel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        base_text = ""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    out = []
+    seen = set()
+
+    def _add(target):
+        lbl = f"-//{d}:{target}"
+        if lbl not in seen:
+            seen.add(lbl)
+            out.append(lbl)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+        )
+        if fn not in PREBUILT_PACKAGE_MACROS:
+            continue
+        kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+        nm = kws.get("name")
+        if not (isinstance(nm, ast.Constant) and isinstance(nm.value, str)):
+            continue
+        tname = nm.value
+        refs = _call_gn_targets_refs(node)
+        if not refs:
+            continue
+        missing_refs = [
+            (raw, gn_pkg, gn_tgt)
+            for raw, gn_pkg, gn_tgt in refs
+            if not _gn_targets_label_present(repo_dir, gn_pkg, gn_tgt)
+        ]
+        if not missing_refs:
+            continue
+        if not all(
+            _gn_export_still_declared(gn_pkg, gn_tgt, raw, base_text, gn_pkg == d)
+            for raw, gn_pkg, gn_tgt in missing_refs
+        ):
+            continue
+        _add(tname)
+        _add(f"{tname}_fuchsia_package")
+        archive_val = kws.get("archive")
+        manifest_val = kws.get("manifest")
+        has_archive = archive_val is not None and not (
+            isinstance(archive_val, ast.Constant) and archive_val.value is None
+        )
+        has_manifest = manifest_val is not None and not (
+            isinstance(manifest_val, ast.Constant) and manifest_val.value is None
+        )
+        if has_manifest and not has_archive:
+            _add(f"{tname}.far")
+    return out
+
+
+def bazel_target_args(pkg_dirs, config=None):
     pos = [f"//{d}:all" for d in pkg_dirs]
-    neg = [lbl for d in pkg_dirs for lbl in validate_json_exclusions(d)]
+    neg = []
+    for d in pkg_dirs:
+        for lbl in validate_json_exclusions(d) + unexported_prebuilt_package_exclusions(
+            d, config
+        ):
+            if lbl not in neg:
+                neg.append(lbl)
     return (["--"] + pos + neg) if neg else pos
 
 
@@ -1292,20 +1487,8 @@ def bazel_target_args(pkg_dirs):
 # both target and host Bazel builds/tests can resolve exported `@gn_targets` inputs, falling
 # back to `empty_gn_targets` for host builds when `tests_json.gn_targets` is absent.
 def gn_targets_override(config):
-    build_dir = (read(".fx-build-dir") or "").strip()
-    if build_dir:
-        tests_json_repo = os.path.join(
-            workdir, build_dir, "build", "bazel", "tests_json.gn_targets"
-        )
-        if os.path.isdir(tests_json_repo):
-            return [f"--override_repository=gn_targets+={tests_json_repo}"]
-    if config == "host":
-        empty_repo = os.path.join(
-            workdir, "build", "bazel", "local_repositories", "empty_gn_targets"
-        )
-        if os.path.isdir(empty_repo):
-            return [f"--override_repository=gn_targets+={empty_repo}"]
-    return []
+    repo_dir = gn_targets_repo_dir(config)
+    return [f"--override_repository=gn_targets+={repo_dir}"] if repo_dir else []
 
 
 def fmt_cmd(cmd):
@@ -1357,13 +1540,13 @@ def build_bazel_step_cmd(step_name):
         return (
             [fx, "bazel", "build", "--config=fuchsia_platform", "--config=remote", "--noexpand_test_suites"]
             + gn_targets_override("fuchsia_platform")
-            + bazel_target_args(fuchsia_bazel_dirs)
+            + bazel_target_args(fuchsia_bazel_dirs, "fuchsia_platform")
         )
     if step_name == "bazel_build_host":
         return (
             [fx, "bazel", "build", "--config=host", "--config=remote"]
             + gn_targets_override("host")
-            + bazel_target_args(substantive_host_dirs)
+            + bazel_target_args(substantive_host_dirs, "host")
         )
     if step_name == "bazel_test_host":
         return (
@@ -2520,12 +2703,144 @@ def unrelated_ninja_missing_prebuilt(lines):
     )
 
 
+NINJA_GOLDEN_LABEL = re.compile(
+    r"--label\s+(//([A-Za-z0-9_./+-]+):([^\s(\\]+))"
+)
+_GOLDEN_COMPARISONS_ARG = re.compile(r"--comparisons\s+(\S+)")
+_FAILED_OUTPUT_PATH = re.compile(r"^FAILED:\s*(?:\[code=\d+\]\s+)?(\S+)")
+
+
+# Normalize a Ninja/golden path by stripping leading `../../` and `<tc>/gen/` or `<tc>/obj/` prefixes.
+def _norm_ninja_artifact_path(raw_path):
+    p = (raw_path or "").strip().strip("'\"`")
+    while p.startswith("../"):
+        p = p[3:]
+    p = os.path.normpath(p).strip("/")
+    parts = p.split("/")
+    for i, part in enumerate(parts):
+        if part in ("gen", "obj") and i <= 1 and i + 1 < len(parts):
+            return "/".join(parts[i + 1 :])
+    return p
+
+
+# Check whether a normalized path overlaps any migrated dir, rdep package, or changed file.
+def _path_overlaps_change(raw_path, extra_pkgs=()):
+    norm = _norm_ninja_artifact_path(raw_path)
+    if not norm or norm == ".":
+        return False
+    if raw_path.strip() in changed_set or norm in changed_set:
+        return True
+    for d in dirs:
+        if norm == d or norm.startswith(d + "/"):
+            return True
+    for p in extra_pkgs:
+        if p and (norm == p or norm.startswith(p + "/")):
+            return True
+    return False
+
+
+# Check whether the failure output block for a Ninja step mentions any changed dir or file.
+def _ninja_step_block_touches_changed(lines, idx):
+    end_idx = len(lines)
+    for j in range(idx + 1, len(lines)):
+        if (
+            lines[j].startswith(("FAILED:", "ninja:"))
+            or re.match(r"^\[\d+/\d+\]", lines[j])
+        ):
+            end_idx = j
+            break
+    block_text = "\n".join(lines[idx:end_idx])
+    for d in dirs:
+        if (
+            f"/{d}/" in block_text
+            or f"//{d}" in block_text
+            or f"../../{d}/" in block_text
+            or f"gen/{d}/" in block_text
+            or f"obj/{d}/" in block_text
+        ):
+            return True
+    for chg in changed_set:
+        if chg and chg in block_text:
+            return True
+    return False
+
+
+# Check whether a verify_golden_files.py `--comparisons` JSON file touches changed or dependent pkgs.
+def _golden_comparisons_touch_changed(cmd_line, build_dir, rdep_pkgs, changed_pkgs):
+    m_comp = _GOLDEN_COMPARISONS_ARG.search(cmd_line)
+    if not m_comp or not build_dir:
+        return False
+    comp_abs = os.path.join(workdir, build_dir, m_comp.group(1))
+    if not os.path.exists(comp_abs):
+        return False
+    try:
+        with open(comp_abs, encoding="utf-8") as cf:
+            comparisons = json.load(cf)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(comparisons, list):
+        return True
+    extra_pkgs = set(rdep_pkgs) | set(changed_pkgs)
+    for entry in comparisons:
+        if not isinstance(entry, dict):
+            return True
+        for key in ("candidate", "golden", "formatted_golden"):
+            val = entry.get(key)
+            if isinstance(val, str) and _path_overlaps_change(val, extra_pkgs):
+                return True
+    return False
+
+
+# Build the read-only `ninja -t inputs` command via PATH `ninja` or `fx --dir ... ninja` without touching `prebuilt/` directly.
+def _ninja_inputs_cmd(build_dir, abs_build_dir, failed_out):
+    ninja_bin = shutil.which("ninja")
+    if ninja_bin:
+        return [ninja_bin, "-C", abs_build_dir, "-t", "inputs", failed_out]
+    fx_bin = os.path.join(workdir, "scripts", "fx")
+    if os.path.isfile(fx_bin):
+        return [fx_bin, "--dir", build_dir, "ninja", "-t", "inputs", failed_out]
+    return None
+
+
+# Query `ninja -t inputs` (read-only) to test whether a failed output transitively depends on changes.
+# Returns None if Ninja/build.ninja is unavailable, True if related or query failed, False if disjoint.
+def _ninja_action_inputs_touch_changed(failed_out, build_dir, changed_pkgs):
+    if not failed_out or not build_dir:
+        return None
+    abs_build_dir = os.path.join(workdir, build_dir)
+    if not os.path.isfile(os.path.join(abs_build_dir, "build.ninja")):
+        return None
+    cmd = _ninja_inputs_cmd(build_dir, abs_build_dir, failed_out)
+    if not cmd:
+        return None
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return True
+    for raw_inp in proc.stdout.splitlines():
+        if _path_overlaps_change(raw_inp, changed_pkgs):
+            return True
+    return False
+
+
 # Check whether a single failed Ninja step is in an unrelated GN target with no dependency path
-# to any changed package (via Rust transdeps, Python library_infos, or C/C++ compile steps).
+# to any changed package (via C/C++ compile, Rust transdeps, Python library_infos, or actions).
 def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
-    pm = NINJA_FAILED_PYTHON_STAMP.match(lines[idx].strip())
-    cm = NINJA_FAILED_CC_OBJ.match(lines[idx].strip())
+    failed_line = lines[idx].strip()
+    pm = NINJA_FAILED_PYTHON_STAMP.match(failed_line)
+    cm = NINJA_FAILED_CC_OBJ.match(failed_line)
     sm = NINJA_STEP_TARGET.match(lines[idx - 1].strip()) if idx > 0 else None
+    cmd_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+    gm = NINJA_GOLDEN_LABEL.search(cmd_line) if "verify_golden_files.py" in cmd_line else None
     if pm:
         pkg = pm.group(1).strip("/")
         full_lbl = f"//{pkg}:{pm.group(2)}"
@@ -2534,13 +2849,15 @@ def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
         full_lbl = f"//{pkg}:{cm.group(2)}"
     elif sm:
         full_lbl, pkg = sm.group(1), sm.group(2).strip("/")
+    elif gm:
+        full_lbl, pkg = gm.group(1), gm.group(2).strip("/")
     else:
         return None
     if any(pkg == d or pkg.startswith(d + "/") or d.startswith(pkg + "/") for d in dirs):
         return None
-    if pkg in rdep_pkgs or git_lines(["diff", "--name-only", change_base, "--", pkg]):
+    changed_pkgs = {_owning_pkg_dir(f) for f in changed_set if _owning_pkg_dir(f)}
+    if pkg in rdep_pkgs or pkg in changed_pkgs or git_lines(["diff", "--name-only", change_base, "--", pkg]):
         return None
-    cmd_line = lines[idx + 1] if idx + 1 < len(lines) else ""
     if cm:
         if any(f"/{d}/" in cmd_line for d in dirs):
             return None
@@ -2559,6 +2876,20 @@ def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
             l_content = read(os.path.join(build_dir, lm.group(1)))
             if l_content is not None and any(f"/{d}/" in l_content for d in dirs):
                 return None
+        return full_lbl
+    # Check golden-file verification and general ACTION steps outside changed/dependent packages.
+    if _ninja_step_block_touches_changed(lines, idx):
+        return None
+    m_out = _FAILED_OUTPUT_PATH.match(failed_line)
+    failed_out = m_out.group(1) if m_out else ""
+    extra_pkgs = set(rdep_pkgs) | set(changed_pkgs)
+    if "verify_golden_files.py" in cmd_line:
+        if _golden_comparisons_touch_changed(cmd_line, build_dir, rdep_pkgs, changed_pkgs):
+            return None
+        if _ninja_action_inputs_touch_changed(failed_out, build_dir, extra_pkgs) is True:
+            return None
+        return full_lbl
+    if _ninja_action_inputs_touch_changed(failed_out, build_dir, extra_pkgs) is False:
         return full_lbl
     return None
 

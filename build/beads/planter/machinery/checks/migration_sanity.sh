@@ -7465,11 +7465,62 @@ for pkg_dir in sorted(candidate_dirs):
                     info_rem,
                 )
                 continue
+            bz_rule_by_name = {t["name"]: t["rule"] for t in btargets}
+            # Keep non-testonly fuchsia_driver_package in BUILD.gn when it packages a
+            # deprecated_do_not_use_legacy_dfv1_driver_component while
+            # //src/devices/misc/drivers/compat:driver is still built in GN: Bazel
+            # pulls in Bazel-built driver/compat.so with a different blob merkle than
+            # GN-built compat.so in bootfs, failing CQ `check size creep`.
+            legacy_dfv1_comps = [
+                d
+                for d in dep_locals
+                if bz_rule_by_name.get(d)
+                == "deprecated_do_not_use_legacy_dfv1_driver_component"
+            ]
+            if (
+                not is_testonly_pkg
+                and legacy_dfv1_comps
+                and os.path.isfile(
+                    os.path.join(workdir, "src/devices/misc/drivers/compat/BUILD.gn")
+                )
+            ):
+                comp_str = ", ".join(f"`{c}`" for c in legacy_dfv1_comps)
+                findings[:] = [
+                    f
+                    for f in findings
+                    if not (
+                        f.get("category") == "gn_package_kept_above_sentinel"
+                        and f.get("file") == grel
+                        and f.get("line") == gline
+                    )
+                ]
+                info_msg = (
+                    f'GN `{gtmpl}("{gname}")` in \'{grel}\' stays above '
+                    "`## BAZEL2GN SENTINEL` because it packages legacy DFv1 component "
+                    f"{comp_str} (`deprecated_do_not_use_legacy_dfv1_driver_component`), "
+                    "which pulls in Bazel-built `driver/compat.so` with a different blob "
+                    "merkle than GN-built `compat.so` in bootfs and fails CQ size creep."
+                )
+                info_rem = (
+                    f'Keep `{gtmpl}("{gname}")` above `## BAZEL2GN SENTINEL` in '
+                    f"'{grel}' bridged via `//bundles/assembly/bazel_inputs/{pdir}` "
+                    "(and omit `fx_package` from `BUILD.bazel`) while "
+                    "`//src/devices/misc/drivers/compat:driver` remains in GN."
+                )
+                _emit(
+                    findings,
+                    "gn_fuchsia_package_kept_for_legacy_dfv1_compat",
+                    "INFO",
+                    grel,
+                    gline,
+                    info_msg,
+                    info_rem,
+                )
+                continue
             pkg_attr = (
                 f'package_name = "{gn_pkg_name}", ' if gn_pkg_name != gname else ""
             )
             testonly_attr = "testonly = True, " if is_testonly_pkg else ""
-            bz_rule_by_name = {t["name"]: t["rule"] for t in btargets}
             comp_deps = [
                 d
                 for d in dep_locals
@@ -7785,14 +7836,102 @@ for pkg_dir in sorted(candidate_dirs):
                 )
             return found_unlicensed
 
+        # Reject assembled non-test fx_package targets packaging a legacy DFv1
+        # driver component while //src/devices/misc/drivers/compat:driver is
+        # still built in GN (Bazel-built driver/compat.so fails to deduplicate
+        # against GN bootfs compat.so and exceeds CQ size creep budgets).
+        def check_fx_package_legacy_dfv1_compat(f_pkgs, btargets, brel, grel, pdir):
+            if not os.path.isfile(
+                os.path.join(workdir, "src/devices/misc/drivers/compat/BUILD.gn")
+            ):
+                return False
+            bz_rule_by_name = {t["name"]: t["rule"] for t in btargets}
+            found_dfv1 = False
+            bridge_rel = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
+            has_pkg_bridge = os.path.isfile(os.path.join(workdir, bridge_rel)) or bool(
+                git_lines(["show", f"{change_base}:{bridge_rel}"])
+            )
+            for fpkg in f_pkgs:
+                if fpkg.get("testonly"):
+                    continue
+                vis = fpkg.get("vis_items") or []
+                is_assembled = has_pkg_bridge or any(
+                    v.startswith("//bundles/assembly") for v in vis
+                )
+                if not is_assembled:
+                    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
+                    if os.path.isfile(asm_bz):
+                        try:
+                            asm_txt = open(asm_bz, encoding="utf-8").read()
+                            is_assembled = f'"//{pdir}' in asm_txt
+                        except OSError:
+                            pass
+                if not is_assembled:
+                    continue
+                dep_locals = [
+                    r[1:]
+                    if r.startswith(":")
+                    else (r.split(":", 1)[1] if r.startswith(f"//{pdir}:") else "")
+                    for r in fpkg.get("dep_refs", ())
+                ]
+                dfv1_comps = [
+                    d
+                    for d in dep_locals
+                    if d
+                    and bz_rule_by_name.get(d)
+                    == "deprecated_do_not_use_legacy_dfv1_driver_component"
+                ]
+                if not dfv1_comps:
+                    continue
+                found_dfv1 = True
+                pname = fpkg["name"]
+                if is_unstaged_preexisting_fx_pkg(pname, pdir, gn_info):
+                    continue
+                prule = fpkg.get("rule", "fx_package")
+                comp_str = ", ".join(f"`{c}`" for c in dfv1_comps)
+                msg = (
+                    f'Assembled `{prule}(name = "{pname}")` in \'{brel}\' packages '
+                    f"legacy DFv1 component {comp_str}, which pulls in Bazel-built "
+                    "`//src/devices/misc/drivers/compat:driver` (`driver/compat.so`) "
+                    "with a different blob merkle than GN-built `compat.so` in bootfs "
+                    "and exceeds release size creep budgets in CQ."
+                )
+                rem = (
+                    f'Do NOT dispute this finding. Remove `{prule}(name = "{pname}")` '
+                    f"from '{brel}', keep the GN `fuchsia_driver_package` above "
+                    f"`## BAZEL2GN SENTINEL` in '{grel}' (while keeping DML, bind, "
+                    f"driver, component, and tests in '{brel}'), keep or restore the "
+                    f"`//bundles/assembly/bazel_inputs/{pdir}` bridge in "
+                    "`bundles/assembly/BUILD.bazel`, "
+                    "`bundles/assembly/bazel_inputs/BUILD.gn`, and "
+                    f"`bundles/assembly/bazel_inputs/{pdir}/BUILD.{{gn,bazel}}`, and "
+                    f"remove `Bazel-Migration-Target: //{pdir}:{pname}` from commit "
+                    "footers."
+                )
+                _emit(
+                    findings,
+                    "fx_package_legacy_dfv1_compat_duplication",
+                    "error",
+                    brel,
+                    fpkg["line"],
+                    msg,
+                    rem,
+                )
+            return found_dfv1
+
         has_uncollected_dylib_fx_pkg = check_fx_package_rust_dylib_debug_symbols(
             fx_pkgs, bazel_rel, gn_rel, pkg_dir
         )
         has_unlicensed_3p_fx_pkg = check_fx_package_unlicensed_3p_deps(
             fx_pkgs, bazel_rel, gn_rel, pkg_dir
         )
+        has_legacy_dfv1_compat_fx_pkg = check_fx_package_legacy_dfv1_compat(
+            fx_pkgs, bazel_targets, bazel_rel, gn_rel, pkg_dir
+        )
         has_blocked_assembled_fx_pkg = (
-            has_uncollected_dylib_fx_pkg or has_unlicensed_3p_fx_pkg
+            has_uncollected_dylib_fx_pkg
+            or has_unlicensed_3p_fx_pkg
+            or has_legacy_dfv1_compat_fx_pkg
         )
         bazel_text_raw = open(bazel_abs, encoding="utf-8").read()
         migrated_pkg_names = {t["name"] for t in bazel_targets} | {t["package_name"] for t in fx_pkgs}

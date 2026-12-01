@@ -1988,6 +1988,90 @@ def check_bazel_shared_to_static_substitutions(pkg, old_targets, reported_pairs)
                 )
 
 
+PREBUILT_PACKAGE_RULE_RE = re.compile(
+    r"(?<![\w.])fuchsia_prebuilt_(?:test_)?package\s*\("
+)
+PREBUILT_COLLISION_COMPONENT_TEMPLATES = {
+    "fuchsia_driver_component",
+    "fuchsia_component",
+}
+
+
+# Collect target names occupied by `fuchsia_prebuilt_package` or
+# `fuchsia_prebuilt_test_package` in `<pkg>/BUILD.bazel`.
+def bazel_prebuilt_package_names(pkg):
+    bz_text = new_text(f"{pkg}/BUILD.bazel")
+    if not bz_text:
+        return set()
+    code = gn_code(bz_text)
+    names = set()
+    for m in PREBUILT_PACKAGE_RULE_RE.finditer(code):
+        p_open = m.end() - 1
+        body = code[p_open + 1 : closing(code, p_open)]
+        nm = re.search(r'(?<![\w.])name\s*=\s*"([^"]+)"', body)
+        if nm:
+            names.add(nm.group(1))
+    return names
+
+
+# Identify pre-migration component targets (`fuchsia_driver_component` /
+# `fuchsia_component`) that became a pure single-target forwarding `group("<name>")`
+# above `## BAZEL2GN SENTINEL` pointing to a bazel2gn-generated target `:<inner>`
+# of the same GN type below the sentinel because `BUILD.bazel` defines a
+# `fuchsia_prebuilt_package(name = "<name>", ...)`.
+def find_unfolded_prebuilt_forwarding_groups(
+    pkg, after_text, old_targets, new_targets
+):
+    unfolded_to_inner = {}
+    if not after_text:
+        return unfolded_to_inner
+    m_sent = SENTINEL.search(after_text)
+    if not m_sent:
+        return unfolded_to_inner
+    prebuilt_names = bazel_prebuilt_package_names(pkg)
+    if not prebuilt_names:
+        return unfolded_to_inner
+    sent_pos = m_sent.start()
+    for name, old_t in sorted(old_targets.items()):
+        if (
+            name not in prebuilt_names
+            or old_t["tmpl"] not in PREBUILT_COLLISION_COMPONENT_TEMPLATES
+            or name not in new_targets
+        ):
+            continue
+        new_g = new_targets[name]
+        if (
+            new_g["tmpl"] != "group"
+            or new_g["start"] >= sent_pos
+            or len(new_g["bodies"]) != 1
+        ):
+            continue
+        g_body = new_g["bodies"][0]
+        g_attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", g_body))
+        if not g_attrs or not (g_attrs <= FORWARDING_ONLY_ATTRS):
+            continue
+        if any(re.search(r"(?<![\w.])%s\s*\+?=" % a, g_body) for a in LINK_ATTRS):
+            continue
+        raw_lists = gn_lists(g_body, ("public_deps", "deps"), new_g.get("vars"))
+        raw_deps = [s for items in raw_lists.values() for s in items]
+        if len(raw_deps) != 1 or "(" in raw_deps[0]:
+            continue
+        old_has_public = bool(gn_deps(old_t, pkg).get("public_deps"))
+        if old_has_public and not raw_lists.get("public_deps"):
+            continue
+        norm_dep = normalize(raw_deps[0], pkg)
+        if not norm_dep:
+            continue
+        dep_pkg, inner = split(norm_dep)
+        if dep_pkg != pkg or inner == name or inner not in new_targets:
+            continue
+        new_inner = new_targets[inner]
+        if new_inner["start"] <= sent_pos or new_inner["tmpl"] != old_t["tmpl"]:
+            continue
+        unfolded_to_inner[name] = inner
+    return unfolded_to_inner
+
+
 for pkg in sorted(candidate_dirs):
     gn_rel = f"{pkg}/BUILD.gn"
     before = old_text(gn_rel)
@@ -2005,6 +2089,7 @@ for pkg in sorted(candidate_dirs):
     new_targets = {
         n: {
             "line": t["line"],
+            "start": t["start"],
             "tmpl": t["tmpl"],
             "deps": gn_deps(t, pkg),
             "bodies": t["bodies"],
@@ -2045,15 +2130,24 @@ for pkg in sorted(candidate_dirs):
         folded_from_group[outer] = inner
         folded_into_group[inner] = outer
 
+    # Map pre-migration component targets replaced by a pure forwarding group above
+    # the sentinel (due to a `fuchsia_prebuilt_package` name collision in BUILD.bazel)
+    # to their bazel2gn-generated component target below the sentinel so dependency
+    # parity is checked against the actual migrated component target.
+    unfolded_to_inner = find_unfolded_prebuilt_forwarding_groups(
+        pkg, after, old_targets, new_targets
+    )
+
     for name, old_t in sorted(old_targets.items()):
         if name in folded_into_group:
             continue
         if name in folded_from_group:
             old_t = old_targets[folded_from_group[name]]
+        cmp_name = unfolded_to_inner.get(name, name)
         # Skip targets replaced by a Bazel host binary, ffx tool, test suite, or package bridge in GN.
         if (
-            name not in new_targets
-            or new_targets[name]["tmpl"]
+            cmp_name not in new_targets
+            or new_targets[cmp_name]["tmpl"]
             in (
                 "bazel_host_tool",
                 "bazel_py_host_tool",
@@ -2063,14 +2157,14 @@ for pkg in sorted(candidate_dirs):
             )
             or (
                 has_bazel_test_suite
-                and new_targets[name]["tmpl"] == "group"
+                and new_targets[cmp_name]["tmpl"] == "group"
                 and old_t["tmpl"] in ("fuchsia_unittest_package", "fuchsia_test_package")
             )
         ):
             continue
         tmpl = old_t["tmpl"]
         old_deps = gn_deps(old_t, pkg)
-        new_deps = new_targets[name]["deps"]
+        new_deps = new_targets[cmp_name]["deps"]
         old_all = set().union(*old_deps.values()) if old_deps else set()
         new_direct = set().union(*new_deps.values()) if new_deps else set()
         new_public = new_deps.get("public_deps", set())
@@ -2094,7 +2188,13 @@ for pkg in sorted(candidate_dirs):
             # Pure forwarding groups expanded to their forwarded target(s) are preserved.
             if label in expanded_groups:
                 continue
-            dep_pkg = split(label)[0]
+            dep_pkg, dep_name = split(label)
+            if (
+                dep_pkg == pkg
+                and dep_name in unfolded_to_inner
+                and f"//{pkg}:{unfolded_to_inner[dep_name]}" in new_all
+            ):
+                continue
             kinds = [a for a in GN_DEP_ATTRS if label in old_deps.get(a, ())]
             is_test_only_dep = bool(kinds) and set(kinds) <= {"test_deps", "args_test_deps"}
             if is_test_only_dep and (
@@ -2110,7 +2210,7 @@ for pkg in sorted(candidate_dirs):
             # of test-only entries.
             gn_unit_test_gone = is_test_only_dep and not any(
                 re.search(r"\b(?:with_unit_tests|args_with_unit_tests)\s*=\s*true\b", b)
-                for b in new_targets[name]["bodies"]
+                for b in new_targets[cmp_name]["bodies"]
             )
             info, exists_now = resolve(label)
             in_gn_now = (
@@ -2148,7 +2248,7 @@ for pkg in sorted(candidate_dirs):
             subs = non_test_substitutes(unaccounted_added, dep_pkg, info)
             public = "public_deps" in kinds
             file, line = locate(
-                pkg, with_hops(subs) or [label], new_file, new_targets[name]["line"]
+                pkg, with_hops(subs) or [label], new_file, new_targets[cmp_name]["line"]
             )
             # When a GN fuchsia_unittest_package/fuchsia_test_package("<name>") is migrated to
             # fx_package(name = "<name>-package", package_name = "<name>", test_components = ...) +
@@ -2233,7 +2333,7 @@ for pkg in sorted(candidate_dirs):
                     "dep_label_removed",
                     "INFO",
                     new_file,
-                    new_targets[name]["line"],
+                    new_targets[cmp_name]["line"],
                     f"{target_desc} no longer depends on `{label}` (was `{'`/`'.join(kinds)}`) "
                     f"and no other target of //{pkg} does. Make sure it was really unused "
                     "(e.g. an unused `test_deps` entry, or a `test_deps` entry moved to a "
@@ -2247,7 +2347,7 @@ for pkg in sorted(candidate_dirs):
             if not info or not info["public_configs"] or info["public_configs"] <= adc:
                 continue
             via = sorted({h for h, _ in reached.get(label, ())})
-            file, line = locate(pkg, with_hops([label]), new_file, new_targets[name]["line"])
+            file, line = locate(pkg, with_hops([label]), new_file, new_targets[cmp_name]["line"])
             _emit(
                 findings,
                 "public_dep_forwarding_lost",

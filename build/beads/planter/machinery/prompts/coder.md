@@ -268,9 +268,12 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
     `vendor/*` `board_input_bundle`s (often having `fuchsia_prebuilt_package` in `BUILD.bazel`)
     migrate Case 2 (`bazel2gn` dual-build of driver/DML/bind/component/tests, keeping
     `fuchsia_driver_package` above `## BAZEL2GN SENTINEL`, keeping `# @bazel2gn:skip`
-    `fuchsia_prebuilt_package` in `BUILD.bazel`, and removing `:..._bind_test` from `group("tests")`
-    since the area `bazel_test_suite()` pattern runs `driver_bind_bytecode_test` in Bazel). Drivers consumed at
-    component/bind granularity by GN packages also migrate Case 2 via `fx bazel2gn`.
+    `fuchsia_prebuilt_package` in `BUILD.bazel`, naming the component `<d>-component` with an
+    above-sentinel forwarding `group("<d>") { public_deps = [ ":<d>-component" ] }` when
+    `fuchsia_prebuilt_package(name = "<d>")` collides, and removing `:..._bind_test` from
+    `group("tests")` since the area `bazel_test_suite()` pattern runs `driver_bind_bytecode_test`
+    in Bazel). Drivers consumed at component/bind granularity by GN packages also migrate Case 2
+    via `fx bazel2gn`.
 - **Manifests & packaged binaries**: Set `component_name` on `fx_component_manifest` (or
   `fx_unittest_component`; never on `fx_component` or `fx_test_component`) matching GN (`<n>` for
   `fuchsia_component`, `package_name` for `fuchsia_package_with_single_component`) and list shards in
@@ -283,14 +286,14 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   Bazel-only packages (no `## BAZEL2GN SENTINEL` in `BUILD.gn`); never on dual-built binaries or
   package targets.
   Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
-- **`BUILD.gn`, assembly & size-creep fallback**: `bazel2gn` converts
-  `fx_component`/`fx_component_manifest` and resources, not non-test `fx_package`. Keep
-  `fuchsia_package` above `## BAZEL2GN SENTINEL` (and its `//bundles/assembly/bazel_inputs/<dir>`
-  bridge, omitting non-test `fx_package` and orphaned `fx_packaged_binary` from `BUILD.bazel` and
-  `Bazel-Migration-Target:`, syncing binaries/manifests/components/tests via `fx bazel2gn -d <dir>`,
-  listing `<pkg>-gn` in `group("tests")`, and explaining why in commit body) when non-assembly GN
-  callers cannot use `bazel_fuchsia_package`, it links dual-built `rustc_dylib`, or hits CQ
-  `check size creep`; else delete `fuchsia_package` (keeping `bazel_fuchsia_package` only for GN
+- **`BUILD.gn`, assembly & size-creep fallback**: `bazel2gn` skips non-test `fx_package`. Keep
+  `fuchsia_package`/`fuchsia_driver_package` above `## BAZEL2GN SENTINEL` (with its
+  `//bundles/assembly/bazel_inputs/<dir>` bridge, omitting non-test `fx_package`/orphaned
+  `fx_packaged_binary` from `BUILD.bazel` and `Bazel-Migration-Target:`, syncing
+  binaries/drivers/components/tests via `fx bazel2gn -d <dir>`, listing `<pkg>-gn` in
+  `group("tests")`, and explaining why in commit body) when non-assembly GN callers cannot use
+  `bazel_fuchsia_package`, it links dual-built `rustc_dylib`, or CQ hits `check size creep`
+  (do not request `Size-Review+1`); else delete it (keep `bazel_fuchsia_package` only for GN
   callers), wire `"//<dir>:<pkg>"` in `//bundles/assembly/BUILD.bazel`, delete `bazel_inputs`, and
   set `visibility = ["//bundles/assembly:__subpackages__"]`. Never mark `assembly_input_bundle`
   `testonly = True`: to cut over a `testonly` assembly package, drop `testonly` on the package,

@@ -265,10 +265,10 @@ emit findings to re-litigate rules owned by passing checks:
      points directly to `//<pkg>:<fx_pkg>` and the `bazel_inputs` bridge is deleted -- EXCEPT when
      `fx_package` assembly cutover is blocked by non-assembly GN callers, a packaged binary
      linking a dual-built `rustc_dylib`, or CQ binary size creep budgets (`check size creep`), in
-     which case retaining `fuchsia_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` with its
+     which case retaining `fuchsia_package`/`fuchsia_driver_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` with its
      `//bundles/assembly/bazel_inputs/<pkg>` bridge intact and omitting the non-test `fx_package`
      (and any unreferenced `fx_packaged_binary`) from `BUILD.bazel` while migrating binaries,
-     manifests, components, and tests in `BUILD.bazel` synced via `bazel2gn` is valid and must pass
+     drivers, manifests, components, and tests in `BUILD.bazel` synced via `bazel2gn` is valid and must pass
      (likewise, for drivers consumed by `boards/*` or `vendor/*` `board_input_bundle`s, retaining
      `fuchsia_driver_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` and `# @bazel2gn:skip`
      `fuchsia_prebuilt_package` in `BUILD.bazel` while syncing driver/DML/bind/component/tests via
