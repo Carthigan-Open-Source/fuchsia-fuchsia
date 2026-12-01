@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/smbios/smbios.h>
+#include "parser.h"
 
 #include <span>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <zxtest/zxtest.h>
 
 namespace {
 
@@ -142,7 +142,7 @@ TEST(SmbiosTestCase, WalkStructs) {
         break;
       }
       default:
-        ADD_FAILURE() << "Saw unexpected header type";
+        ADD_FAILURE("Saw unexpected header type");
     }
     return ZX_OK;
   };
@@ -171,7 +171,7 @@ TEST(SmbiosTestCase, WalkStructsV3) {
         break;
       }
       default:
-        ADD_FAILURE() << "Saw unexpected header type";
+        ADD_FAILURE("Saw unexpected header type");
     }
     return ZX_OK;
   };
@@ -193,11 +193,11 @@ TEST(SmbiosTestCase, WalkStructsEarlyStop) {
       case smbios::StructType::BiosInfo:
         return ZX_ERR_STOP;
       case smbios::StructType::SystemInfo: {
-        ADD_FAILURE() << "Iterator saw SystemInfo";
+        ADD_FAILURE("Iterator saw SystemInfo");
         break;
       }
       default:
-        ADD_FAILURE() << "Saw unexpected header type";
+        ADD_FAILURE("Saw unexpected header type");
     }
     return ZX_OK;
   };
@@ -237,7 +237,7 @@ TEST(SmbiosTestCase, GetString) {
         break;
       }
       default:
-        ADD_FAILURE() << "Saw unexpected header type";
+        ADD_FAILURE("Saw unexpected header type");
     }
     return ZX_OK;
   };

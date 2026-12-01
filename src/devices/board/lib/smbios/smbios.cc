@@ -8,7 +8,6 @@
 #include <lib/fdf/cpp/arena.h>
 #include <lib/fidl_driver/cpp/sync_call.h>
 #include <lib/fzl/owned-vmo-mapper.h>
-#include <lib/smbios/smbios.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
@@ -16,6 +15,8 @@
 #include <zircon/errors.h>
 
 #include <fbl/algorithm.h>
+
+#include "parser.h"
 namespace smbios {
 namespace {
 

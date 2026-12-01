@@ -8,12 +8,24 @@ load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
+    name = "parser",
+    srcs = ["parser.cc"],
+    hdrs = ["parser.h"],
+    # Explicit package visibility for bazel2gn intra-package deps.
+    visibility = [":__pkg__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_library(
     name = "smbios",
     srcs = ["smbios.cc"],
     hdrs = ["smbios.h"],
     implementation_deps = [
+        ":parser",
         "//src/lib/ddk",
-        "//zircon/kernel/lib/smbios",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
     ],
@@ -29,8 +41,12 @@ fx_cc_library(
 # @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/smbios-test", root_build_dir) destination = "test/smbios-test" label = get_label_info(":smbios-test", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "smbios-test",
-    srcs = ["smbios-test.cc"],
+    srcs = [
+        "parser-test.cc",
+        "smbios-test.cc",
+    ],
     deps = [
+        ":parser",
         ":smbios",
         "//zircon/system/ulib/zxtest",
     ],

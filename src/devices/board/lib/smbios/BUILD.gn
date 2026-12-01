@@ -35,12 +35,22 @@ bootfs_test("smbios-bootfs-test") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+static_library("parser") {
+  sources = [ "parser.cc" ]
+  public = [ "parser.h" ]
+  visibility = [ ":*" ]
+  public_deps = [
+    "//sdk/lib/fit",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
 source_set("smbios") {
   sources = [ "smbios.cc" ]
   public = [ "smbios.h" ]
   deps = [
+    ":parser",
     "//src/lib/ddk",
-    "//zircon/kernel/lib/smbios",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
   ]
@@ -55,8 +65,12 @@ source_set("smbios") {
 }
 
 cc_test_executable("smbios-test") {
-  sources = [ "smbios-test.cc" ]
+  sources = [
+    "parser-test.cc",
+    "smbios-test.cc",
+  ]
   deps = [
+    ":parser",
     ":smbios",
     "//zircon/system/ulib/zxtest",
   ]

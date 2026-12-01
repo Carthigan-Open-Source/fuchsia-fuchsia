@@ -1,8 +1,9 @@
 // Copyright 2017 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+#include "parser.h"
+
 #include <inttypes.h>
-#include <lib/smbios/smbios.h>
 #include <stdio.h>
 #include <string.h>
 #include <zircon/compiler.h>
@@ -10,8 +11,6 @@
 
 #include <algorithm>
 #include <iterator>
-
-#include <fbl/algorithm.h>
 
 namespace {
 
@@ -273,7 +272,6 @@ void SystemInformationStruct2_4::Dump(const StringTable& st) const {
   }
 }
 
-#ifndef _KERNEL
 void BaseboardInformationStruct::Dump(const StringTable& st) const {
   printf("SMBIOS Baseboard Information Struct:\n");
   printf("  manufacturer: %s\n", st.GetString(manufacturer_str_idx));
@@ -285,7 +283,6 @@ void BaseboardInformationStruct::Dump(const StringTable& st) const {
   printf("  board_type (%spresent): 0x%02x\n", board_type().has_value() ? "" : "not ",
          board_type().value_or(0));
 }
-#endif
 
 zx_status_t EntryPoint::WalkStructs(uintptr_t struct_table_virt, StructWalkCallback cb) const {
   size_t idx = 0;

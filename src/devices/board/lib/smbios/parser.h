@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_KERNEL_LIB_SMBIOS_INCLUDE_LIB_SMBIOS_SMBIOS_H_
-#define ZIRCON_KERNEL_LIB_SMBIOS_INCLUDE_LIB_SMBIOS_SMBIOS_H_
+#ifndef SRC_DEVICES_BOARD_LIB_SMBIOS_PARSER_H_
+#define SRC_DEVICES_BOARD_LIB_SMBIOS_PARSER_H_
 
 #include <lib/fit/function.h>
 #include <lib/zx/result.h>
@@ -11,6 +11,7 @@
 #include <zircon/assert.h>
 #include <zircon/types.h>
 
+#include <cstring>
 #include <optional>
 #include <variant>
 
@@ -329,8 +330,6 @@ struct SystemInformationStruct2_4 {
 } __PACKED;
 static_assert(sizeof(SystemInformationStruct2_4) == 0x1b, "");
 
-#ifndef _KERNEL
-
 // Safe accessor for fields which may be out of the bounds of a structure.
 // Some SMBIOS structures can be truncated at several different points, and
 // this allows users to safetly read them.
@@ -396,8 +395,6 @@ struct BaseboardInformationStruct {
 static_assert(sizeof(BaseboardInformationStruct) == 0xf);
 static_assert(std::is_standard_layout_v<BaseboardInformationStruct>);
 
-#endif
-
 }  // namespace smbios
 
-#endif  // ZIRCON_KERNEL_LIB_SMBIOS_INCLUDE_LIB_SMBIOS_SMBIOS_H_
+#endif  // SRC_DEVICES_BOARD_LIB_SMBIOS_PARSER_H_
