@@ -35,7 +35,6 @@ rustc_library("fidl_table_validation") {
   visibility = [
     ":*",
     "//src/connectivity/bluetooth/lib/fuchsia-bluetooth:*",
-    "//src/connectivity/bluetooth/profiles/bt-a2dp:*",
     "//src/connectivity/bluetooth/profiles/bt-avrcp-target:*",
     "//src/connectivity/lib/fidl_fuchsia_net_dhcpv6_ext:*",
     "//src/connectivity/lib/fidl_fuchsia_net_neighbor_ext:*",

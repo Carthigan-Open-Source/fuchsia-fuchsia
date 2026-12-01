@@ -10,7 +10,6 @@ use fidl::endpoints;
 use fidl_fuchsia_bluetooth_avrcp as avrcp;
 use fidl_fuchsia_media as media;
 use fidl_fuchsia_media_sessions2 as sessions2;
-use fidl_table_validation::ValidFidlTable;
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::types::PeerId;
 use fuchsia_inspect::{self as inspect, Property};
@@ -19,63 +18,46 @@ use fuchsia_inspect_contrib::nodes::BoundedListNode;
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::{StreamExt, select};
 use log::{debug, info, trace};
-use std::fmt::Debug;
+use mediasession_types::ValidPlayerStatus;
 use zx::MonotonicDuration;
 
 // Typically, AVRCP peer responds to requests within 0.2s.
 // We wait for ~2x longer to give ample time for peer to respond.
 const INITIAL_AVRCP_RESPONSE_WAIT_TIME: MonotonicDuration = MonotonicDuration::from_millis(500);
 
-#[derive(Debug, Clone, ValidFidlTable, PartialEq)]
-#[fidl_table_src(sessions2::PlayerStatus)]
-pub struct ValidPlayerStatus {
-    #[fidl_field_type(optional)]
-    pub duration: Option<i64>,
-    pub player_state: sessions2::PlayerState,
-    #[fidl_field_type(optional)]
-    pub timeline_function: Option<media::TimelineFunction>,
-    pub repeat_mode: sessions2::RepeatMode,
-    pub shuffle_on: bool,
-    pub content_type: sessions2::ContentType,
-    #[fidl_field_type(optional)]
-    pub error: Option<sessions2::Error>,
-}
-
 /// Interval to poll Get Play Status on the remote AVRCP peer.
 const AVRCP_GET_PLAY_STATUS_POLL_INTERVAL: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(2);
 
-impl ValidPlayerStatus {
-    /// Sets the `player_state` given a state from AVRCP.
-    fn set_state_from_avrcp(&mut self, avrcp_status: avrcp::PlaybackStatus) {
-        self.player_state = match avrcp_status {
-            avrcp::PlaybackStatus::Stopped => sessions2::PlayerState::Idle,
-            avrcp::PlaybackStatus::Playing => sessions2::PlayerState::Playing,
-            avrcp::PlaybackStatus::Paused => sessions2::PlayerState::Paused,
-            avrcp::PlaybackStatus::FwdSeek => sessions2::PlayerState::Playing,
-            avrcp::PlaybackStatus::RevSeek => sessions2::PlayerState::Playing,
-            avrcp::PlaybackStatus::Error => sessions2::PlayerState::Idle,
-        };
+/// Maps an AVRCP playback status to the corresponding MediaSession `PlayerState`.
+fn player_state_from_avrcp(avrcp_status: avrcp::PlaybackStatus) -> sessions2::PlayerState {
+    match avrcp_status {
+        avrcp::PlaybackStatus::Stopped => sessions2::PlayerState::Idle,
+        avrcp::PlaybackStatus::Playing => sessions2::PlayerState::Playing,
+        avrcp::PlaybackStatus::Paused => sessions2::PlayerState::Paused,
+        avrcp::PlaybackStatus::FwdSeek => sessions2::PlayerState::Playing,
+        avrcp::PlaybackStatus::RevSeek => sessions2::PlayerState::Playing,
+        avrcp::PlaybackStatus::Error => sessions2::PlayerState::Idle,
     }
+}
 
-    /// Sets the TimelineFunction relating the current state and position given.
-    /// Sets the function to None if there is no correlation.
-    fn set_position(&mut self, position_millis: i64) {
-        let subject_delta = match self.player_state {
-            sessions2::PlayerState::Playing => 1,
-            sessions2::PlayerState::Paused => 0,
-            _ => {
-                self.timeline_function = None;
-                return;
-            }
-        };
-        self.timeline_function = Some(media::TimelineFunction {
-            subject_time: zx::MonotonicDuration::from_millis(position_millis).into_nanos(),
-            reference_time: fasync::MonotonicInstant::now().into_nanos(),
-            subject_delta,
-            reference_delta: 1,
-        });
-    }
+/// Sets `status.timeline_function` relating the current state and position given.
+/// Clears the function to `None` if there is no correlation.
+fn set_position(status: &mut ValidPlayerStatus, position_millis: i64) {
+    let subject_delta = match status.player_state {
+        sessions2::PlayerState::Playing => 1,
+        sessions2::PlayerState::Paused => 0,
+        _ => {
+            status.timeline_function = None;
+            return;
+        }
+    };
+    status.timeline_function = Some(media::TimelineFunction {
+        subject_time: zx::MonotonicDuration::from_millis(position_millis).into_nanos(),
+        reference_time: fasync::MonotonicInstant::now().into_nanos(),
+        subject_delta,
+        reference_delta: 1,
+    });
 }
 
 pub(crate) struct AvrcpRelay {
@@ -115,20 +97,7 @@ impl Default for AvrcpRelay {
 impl AvrcpRelay {
     fn update_player_status_inspect(&mut self, latest: &ValidPlayerStatus) {
         self.player_status_node.clear_recorded();
-        self.player_status_node
-            .record_string("player_state", &format!("{:?}", latest.player_state));
-        self.player_status_node.record_string("repeat_mode", &format!("{:?}", latest.repeat_mode));
-        self.player_status_node.record_bool("shuffle_on", latest.shuffle_on);
-        self.player_status_node
-            .record_string("content_type", &format!("{:?}", latest.content_type));
-        self.player_status_node.record_int("duration", latest.duration.unwrap_or_default());
-        let Some(timeline_fn) = latest.timeline_function else { return };
-        self.player_status_node.record_child("timeline_function", |node| {
-            node.record_int("subject_time", timeline_fn.subject_time);
-            node.record_int("reference_time", timeline_fn.reference_time);
-            node.record_uint("subject_delta", timeline_fn.subject_delta.into());
-            node.record_uint("reference_delta", timeline_fn.reference_delta.into());
-        });
+        latest.record_inspect(&self.player_status_node);
     }
 
     fn record_recent_player_request(&mut self, request: &sessions2::PlayerRequest) {
@@ -187,12 +156,13 @@ impl AvrcpRelay {
         let mut hanging_watcher = None;
 
         let mut last_player_status = ValidPlayerStatus {
+            duration: None,
+            is_live: false,
             player_state: sessions2::PlayerState::Idle,
+            timeline_function: None,
             repeat_mode: sessions2::RepeatMode::Single,
             shuffle_on: false,
             content_type: sessions2::ContentType::Audio,
-            duration: None,
-            timeline_function: None,
             error: None,
         };
 
@@ -274,7 +244,7 @@ impl AvrcpRelay {
                     let mut player_status_updated = false;
 
                     if let Some(millis) = notification.pos {
-                        last_player_status.set_position(millis as i64);
+                        set_position(&mut last_player_status, millis as i64);
                         player_status_updated = true;
                     }
 
@@ -394,10 +364,12 @@ async fn update_status(
     let playback_status = avrcp_status
         .playback_status
         .ok_or_else(|| format_err!("PlayStatus must have playback status"))?;
-    status.set_state_from_avrcp(playback_status);
+    status.player_state = player_state_from_avrcp(playback_status);
     status.duration =
         avrcp_status.song_length.map(|m| zx::MonotonicDuration::from_millis(m as i64).into_nanos());
-    let _ = avrcp_status.song_position.map(|m| status.set_position(m as i64));
+    if let Some(m) = avrcp_status.song_position {
+        set_position(status, m as i64);
+    }
     Ok(())
 }
 
@@ -819,6 +791,7 @@ mod tests {
         assert_eq!(
             ValidPlayerStatus {
                 duration: Some(237000_000_000),
+                is_live: false,
                 player_state: sessions2::PlayerState::Playing,
                 timeline_function: Some(media::TimelineFunction {
                     subject_time: 1000_000_000,
@@ -932,6 +905,7 @@ mod tests {
         assert_eq!(
             ValidPlayerStatus {
                 duration: Some(189000_000_000),
+                is_live: false,
                 player_state: sessions2::PlayerState::Paused,
                 timeline_function: Some(media::TimelineFunction {
                     subject_time: 1000_000_000,
@@ -1035,6 +1009,7 @@ mod tests {
         assert_eq!(
             ValidPlayerStatus {
                 duration: Some(237000_000_000),
+                is_live: false,
                 player_state: sessions2::PlayerState::Playing,
                 timeline_function: Some(media::TimelineFunction {
                     subject_time: 3051_000_000,
@@ -1312,21 +1287,23 @@ mod tests {
             finish_relay_setup(&mut relay_fut, &mut exec, avrcp_requests);
         // After finishing the initial relay set up, the inspect data should be updated. This data
         // is populated by `expect_media_attributes_request` and `expect_play_status_request`.
+        let expected_timeline = media::TimelineFunction {
+            subject_time: 1_000_000_000,
+            reference_time: 7000,
+            subject_delta: 1,
+            reference_delta: 1,
+        };
         assert_data_tree!(@executor exec, inspector, root: {
             avrcp_relay: {
                 battery_watcher_active: false,
                 player_status: {
                     content_type: "Audio",
                     duration: 237000000000i64,
+                    is_live: false,
                     repeat_mode: "Single",
                     shuffle_on: false,
                     player_state: "Playing",
-                    timeline_function: {
-                        subject_time: 1000000000i64,
-                        reference_time: 7000i64,
-                        subject_delta: 1u64,
-                        reference_delta: 1u64,
-                    },
+                    timeline_function: format!("{expected_timeline:?}"),
                 },
                 recent_player_requests: {},
             }

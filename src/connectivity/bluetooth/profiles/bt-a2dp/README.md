@@ -88,6 +88,8 @@ To view the current state of the profile, use `ffx inspect show core/bt-a2dp`.
                   player_status
                     content_type
                     duration
+                    error
+                    is_live
                     repeat_mode
                     shuffle_on
                     player_state

@@ -15,7 +15,6 @@ rustc_library(
     ],
     visibility = [
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth:__pkg__",
-        "//src/connectivity/bluetooth/profiles/bt-a2dp:__pkg__",
         "//src/connectivity/bluetooth/profiles/bt-avrcp-target:__pkg__",
         "//src/connectivity/lib/fidl_fuchsia_net_dhcpv6_ext:__pkg__",
         "//src/connectivity/lib/fidl_fuchsia_net_neighbor_ext:__pkg__",
