@@ -2212,16 +2212,20 @@ impl NamespaceNode {
         PtrKey::from(&self.entry)
     }
 
-    pub fn apply_suid_and_sgid(&self, creds: &mut Credentials) {
+    pub fn apply_suid_and_sgid(
+        &self,
+        current_task: &CurrentTask,
+        creds: &mut Credentials,
+    ) -> Result<(), Errno> {
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
         //
         //   The aforementioned transformations of the effective IDs are not
         //   performed ... if ... the underlying filesystem is mounted nosuid
         //   (the MS_NOSUID flag for mount(2)).
         if self.entry.node.has_no_privileges() || self.mount.flags().contains(MountFlags::NOSUID) {
-            return;
+            return Ok(());
         }
-        self.entry.node.info().apply_suid_and_sgid(creds)
+        self.entry.node.apply_suid_and_sgid(current_task, creds)
     }
 
     pub fn update_atime(&self) {

@@ -1676,7 +1676,10 @@ pub fn bprm_creds_from_file(
         && !no_new_privs
         && (!is_unsafe_share_or_ptrace || is_task_capable_noaudit(current_task, CAP_SETUID));
     if enable_suid {
-        resolved_program.file.name().apply_suid_and_sgid(&mut resolved_program.creds);
+        resolved_program
+            .file
+            .name()
+            .apply_suid_and_sgid(current_task, &mut resolved_program.creds)?;
     }
 
     // On exec, the filesystem UIDs are always reset to the effective UIDs.
@@ -2628,16 +2631,20 @@ mod tests {
     use crate::security::selinux_hooks::testing::{
         self, spawn_kernel_with_selinux_hooks_test_policy_and_run,
     };
+    use crate::task::KernelFeatures;
     use crate::testing::{
         create_task, create_task_with_security_context, spawn_kernel_and_run,
-        spawn_kernel_with_selinux_and_run,
+        spawn_kernel_with_features_and_run, spawn_kernel_with_selinux_and_run,
     };
+    use crate::vfs::FdNumber;
     use linux_uapi::{XATTR_NAME_CAPS, XATTR_NAME_SELINUX};
     use selinux::InitialSid;
     use starnix_uapi::auth::{
         CAP_NET_RAW, CAP_SETPCAP, CAP_SYS_ADMIN, CAP_SYS_PTRACE, PTRACE_MODE_ATTACH,
         PTRACE_MODE_ATTACH_REALCREDS, PTRACE_MODE_NOAUDIT, PTRACE_MODE_READ_FSCREDS,
     };
+    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::gid_t;
     use starnix_uapi::signals::SIGTERM;
     use std::ffi::CString;
     use std::sync::atomic::Ordering;
@@ -4200,6 +4207,72 @@ mod tests {
                 );
             }
         })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn bprm_creds_from_file_rechecks_exec_access_on_suid_sgid() {
+        let features = KernelFeatures { enable_suid: true, ..Default::default() };
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let root = current_task.fs().root();
+                root.entry.node.update_info(|info| info.mode = mode!(IFDIR, 0o755));
+
+                let node = root
+                    .create_node(current_task, "bin".into(), mode!(IFREG, 0o001), DeviceId::NONE)
+                    .expect("create_node");
+
+                current_task.set_creds(Credentials::with_ids(1, 2));
+
+                // Open the executable while allowed (`0o001`), then mutate its `(gid, mode)`
+                // before running `bprm_creds_from_file()` to simulate a concurrent `chmod()`.
+                let try_exec_after_chmod = |gid: gid_t, perm: u32| {
+                    node.entry.node.update_info(|info| {
+                        info.uid = 0;
+                        info.gid = 0;
+                        info.mode = mode!(IFREG, 0o001);
+                    });
+                    let executable = current_task
+                        .open_file_for_exec(FdNumber::AT_FDCWD, "/bin".into(), OpenFlags::empty())
+                        .expect("open_file_for_exec");
+                    node.entry.node.update_info(|info| {
+                        info.gid = gid;
+                        info.mode = mode!(IFREG, perm);
+                    });
+                    let mut program = ResolvedProgram::new(
+                        current_task,
+                        executable,
+                        CString::new("/bin").unwrap(),
+                        vec![],
+                        vec![],
+                    );
+                    let res = bprm_creds_from_file(current_task, &mut program);
+                    (res, program.creds.euid, program.creds.egid)
+                };
+
+                // S_ISUID without execute permission -> EACCES, euid unchanged.
+                assert_eq!(try_exec_after_chmod(0, 0o4000), (error!(EACCES), 1, 2));
+
+                // S_ISGID | S_IXGRP for a non-member group (0 != 2) -> EACCES, egid unchanged.
+                assert_eq!(try_exec_after_chmod(0, 0o2010), (error!(EACCES), 1, 2));
+
+                // S_ISUID | S_IXOTH owned by caller's group (2): empty group bits block other exec.
+                assert_eq!(try_exec_after_chmod(2, 0o4001), (error!(EACCES), 1, 2));
+
+                // S_ISUID | S_IXOTH owned by 0:0 (executable by other) -> elevates euid to 0.
+                assert_eq!(try_exec_after_chmod(0, 0o4001), (Ok(()), 0, 2));
+
+                // S_ISGID | S_IXGRP | S_IXOTH owned by 0:0 (executable by other) -> elevates egid
+                // to 0.
+                assert_eq!(try_exec_after_chmod(0, 0o2011), (Ok(()), 1, 0));
+
+                // Mandatory-locking S_ISGID without S_IXGRP (with HAS_NO_PRIVILEGES already
+                // cleared) -> skips exec re-check and leaves creds unchanged.
+                assert!(!node.entry.node.has_no_privileges());
+                assert_eq!(try_exec_after_chmod(0, 0o2000), (Ok(()), 1, 2));
+            },
+            features,
+        )
         .await;
     }
 }

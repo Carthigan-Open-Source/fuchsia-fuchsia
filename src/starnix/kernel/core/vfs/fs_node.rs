@@ -358,23 +358,6 @@ impl FsNodeInfo {
     pub fn cred(&self) -> FsCred {
         FsCred { uid: self.uid, gid: self.gid }
     }
-
-    pub fn apply_suid_and_sgid(&self, creds: &mut Credentials) {
-        if self.mode.contains(FileMode::ISUID) {
-            creds.euid = self.uid;
-        }
-
-        // See <https://man7.org/linux/man-pages/man7/inode.7.html>:
-        //
-        //   For an executable file, the set-group-ID bit causes the
-        //   effective group ID of a process that executes the file to change
-        //   as described in execve(2).  For a file that does not have the
-        //   group execution bit (S_IXGRP) set, the set-group-ID bit indicates
-        //   mandatory file/record locking.
-        if self.mode.contains(FileMode::ISGID | FileMode::IXGRP) {
-            creds.egid = self.gid;
-        }
-    }
 }
 
 #[derive(Default)]
@@ -2037,6 +2020,41 @@ impl FsNode {
             reason,
             audit_context.into(),
         )
+    }
+
+    /// Applies `S_ISUID` and `S_ISGID` mode bits from a single `info` snapshot to `creds`.
+    ///
+    /// Re-checks discretionary execute permission under that same snapshot so a concurrent
+    /// `chmod()`/`chown()` between `open_file_for_exec()` and credential calculation cannot
+    /// elevate privileges on a file the caller cannot execute.
+    pub(super) fn apply_suid_and_sgid(
+        &self,
+        current_task: &CurrentTask,
+        creds: &mut Credentials,
+    ) -> Result<(), Errno> {
+        let (uid, gid, mode) = {
+            let info = self.info();
+            (info.uid, info.gid, info.mode)
+        };
+        let apply_uid = mode.contains(FileMode::ISUID);
+        // See <https://man7.org/linux/man-pages/man7/inode.7.html>:
+        //
+        //   For an executable file, the set-group-ID bit causes the
+        //   effective group ID of a process that executes the file to change
+        //   as described in execve(2).  For a file that does not have the
+        //   group execution bit (S_IXGRP) set, the set-group-ID bit indicates
+        //   mandatory file/record locking.
+        let apply_gid = mode.contains(FileMode::ISGID | FileMode::IXGRP);
+        if apply_uid || apply_gid {
+            check_access(self, current_task, PermissionFlags::EXEC, uid, gid, mode)?;
+            if apply_uid {
+                creds.euid = uid;
+            }
+            if apply_gid {
+                creds.egid = gid;
+            }
+        }
+        Ok(())
     }
 
     /// Check whether the stick bit, `S_ISVTX`, forbids the `current_task` from removing the given

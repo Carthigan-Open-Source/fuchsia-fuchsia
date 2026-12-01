@@ -39,8 +39,8 @@
                 "RouteNetlinkSocket/RouteNetlinkSocketNewAddr.AddSubnetRoute/v6_prefix_128",
                 "RouteNetlinkSocketTestWithInterface.CreateAndProbeNeighbor",
 
-                // TODO(https://fxbug.dev/357923861): The pinned Machina Debian guest kernel
-                // (6.6.13-amd64) predates the CVE-2024-43882 fix in Linux 6.6.47. Skipped rather
+                // TODO(https://fxbug.dev/590225086): The pinned Machina Debian guest kernel
+                // (6.6.13) predates the CVE-2024-43882 fix in Linux 6.6.47. Skipped rather
                 // than expect_failure because the race triggers probabilistically.
                 "SuidTestBase.ChmodRaceCond",
 
