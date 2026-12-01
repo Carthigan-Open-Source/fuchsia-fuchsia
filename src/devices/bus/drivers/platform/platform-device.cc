@@ -327,26 +327,17 @@ PlatformDevice::BoardInfo PlatformDevice::GetBoardInfo() const {
 }
 
 zx::result<> PlatformDevice::CreateNode() {
-  std::optional<fdf::DeviceAddress> address;
-  auto bus_type = fdf::BusType::kPlatform;
-
-  std::string name;
-  if (did_ == PDEV_DID_DEVICETREE_NODE) {
-    name = name_;
-    bus_type = fdf::BusType::kDeviceTree;
-    address = fdf::DeviceAddress::WithStringValue(name_);
-  } else {
-    name = name_;
-    address = fdf::DeviceAddress::WithStringValue(name_);
-  }
+  const fdf::BusType bus_type = node_.bus_type().value_or(
+      did_ == PDEV_DID_DEVICETREE_NODE ? fdf::BusType::kDeviceTree : fdf::BusType::kPlatform);
 
   auto bus_info = fdf::BusInfo{{
       .bus = bus_type,
-      .address = address,
+      .address = fdf::DeviceAddress::WithStringValue(name_),
       .address_stability = fdf::DeviceAddressStability::kStable,
   }};
 
   std::vector props{
+      fdf::MakeProperty2(bind_fuchsia::NAME, name_),
       fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, vid_),
       fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, pid_),
       fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, did_),
@@ -438,7 +429,7 @@ zx::result<> PlatformDevice::CreateNode() {
   auto [client, server] = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
 
   fuchsia_driver_framework::NodeAddArgs args{{
-      .name = {name},
+      .name = {name_},
       .offers2 = std::move(offers),
       .bus_info = std::move(bus_info),
       .properties2 = std::move(props),
@@ -449,7 +440,8 @@ zx::result<> PlatformDevice::CreateNode() {
   fidl::Result result = fidl::Call(parent)->AddChild({std::move(args), std::move(server), {}});
 
   if (result.is_error()) {
-    fdf::error("Failed to add child {}. Error: {}", name, result.error_value().FormatDescription());
+    fdf::error("Failed to add child {}. Error: {}", name_,
+               result.error_value().FormatDescription());
     return zx::error(result.error_value().is_framework_error()
                          ? result.error_value().framework_error().status()
                          : ZX_ERR_INTERNAL);

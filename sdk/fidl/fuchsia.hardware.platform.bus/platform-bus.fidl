@@ -178,6 +178,11 @@ type Node = table {
     /// specified, fuchsia.hardware.interrupt.ControllerRegistry will be served to this node. The
     /// value must match `UserspaceIrq`s to be provided by this controller.
     15: interrupt_controller_id InterruptControllerId;
+
+    /// Bus type reported in the created node's `BusInfo`. When omitted, defaults to
+    /// `BusType.PLATFORM` (or `BusType.DEVICE_TREE` for legacy `PDEV_DID_DEVICETREE_NODE` nodes
+    /// during transition).
+    16: bus_type fuchsia.driver.framework.BusType;
 };
 
 /// This is originally from the Banjo fuchsia.hardware.platform.device library,

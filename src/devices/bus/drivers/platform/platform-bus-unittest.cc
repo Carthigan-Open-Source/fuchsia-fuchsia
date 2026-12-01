@@ -805,14 +805,11 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
     ASSERT_EQ(specs[0].parents2()->size(), 1u);
 
     const auto& pdev_parent = specs[0].parents2()->at(0);
-    EXPECT_THAT(pdev_parent.bind_rules(),
-                ::testing::ElementsAre(
-                    fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                            bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-                    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID, kVid),
-                    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID, kPid),
-                    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID, kDid),
-                    fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, kInstanceId)));
+    EXPECT_THAT(
+        pdev_parent.bind_rules(),
+        ::testing::ElementsAre(fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
+                                                       bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+                               fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "test-composite-pdev")));
     EXPECT_THAT(
         pdev_parent.properties(),
         ::testing::ElementsAre(
@@ -824,6 +821,248 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
             fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat")));
   });
+
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& root) {
+    ASSERT_TRUE(root.children().contains("sys"));
+    auto& sys_node = root.children().at("sys");
+    ASSERT_TRUE(sys_node.children().contains("platform"));
+    auto& platform_node = sys_node.children().at("platform");
+    ASSERT_TRUE(platform_node.children().contains("test-composite-pdev"));
+    EXPECT_THAT(platform_node.children().at("test-composite-pdev").GetProperties(),
+                ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::NAME, "test-composite-pdev")));
+  });
+}
+
+TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
+  const fuchsia_hardware_platform_bus::Node kNode{{
+      .name = "test:colon:name",
+  }};
+  const fuchsia_driver_framework::CompositeNodeSpec kSpec{{
+      .name = "test-composite-colon",
+      .parents2 = std::vector<fuchsia_driver_framework::ParentSpec2>{},
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  fdf::WireUnownedResult result = pbus().buffer(arena)->AddCompositeNodeSpec(
+      fidl::ToWire(arena, kNode), fidl::ToWire(arena, kSpec));
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    const auto& specs = env.composite_node_manager().specs();
+    ASSERT_EQ(specs.size(), 1u);
+    ASSERT_TRUE(specs[0].parents2().has_value());
+    ASSERT_EQ(specs[0].parents2()->size(), 1u);
+
+    const auto& pdev_parent = specs[0].parents2()->at(0);
+    EXPECT_THAT(
+        pdev_parent.bind_rules(),
+        ::testing::ElementsAre(fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
+                                                       bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+                               fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "test_colon_name")));
+    for (const auto& prop : pdev_parent.properties()) {
+      EXPECT_NE(prop.key(), bind_fuchsia::NAME);
+    }
+  });
+
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& root) {
+    ASSERT_TRUE(root.children().contains("sys"));
+    auto& sys_node = root.children().at("sys");
+    ASSERT_TRUE(sys_node.children().contains("platform"));
+    auto& platform_node = sys_node.children().at("platform");
+    ASSERT_TRUE(platform_node.children().contains("test_colon_name"));
+    EXPECT_THAT(platform_node.children().at("test_colon_name").GetProperties(),
+                ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::NAME, "test_colon_name")));
+  });
+}
+
+TEST_F(PlatformBusTest, RejectsEmptyOrMissingNodeName) {
+  fdf::Arena arena{'PBUS'};
+
+  {
+    const fuchsia_hardware_platform_bus::Node kEmptyNameNode{{.name = ""}};
+    fdf::WireUnownedResult result =
+        pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kEmptyNameNode));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  {
+    const fuchsia_hardware_platform_bus::Node kEmptyNameNode{{.name = ""}};
+    const fuchsia_driver_framework::CompositeNodeSpec kSpec{{
+        .name = "empty-name-composite",
+        .parents2 = std::vector<fuchsia_driver_framework::ParentSpec2>{},
+    }};
+    fdf::WireUnownedResult result = pbus().buffer(arena)->AddCompositeNodeSpec(
+        fidl::ToWire(arena, kEmptyNameNode), fidl::ToWire(arena, kSpec));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  {
+    const fuchsia_hardware_platform_bus::Node kMissingNameNode{};
+    const fuchsia_driver_framework::CompositeNodeSpec kSpec{{
+        .name = "missing-name-composite",
+        .parents2 = std::vector<fuchsia_driver_framework::ParentSpec2>{},
+    }};
+    fdf::WireUnownedResult result = pbus().buffer(arena)->AddCompositeNodeSpec(
+        fidl::ToWire(arena, kMissingNameNode), fidl::ToWire(arena, kSpec));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { EXPECT_TRUE(env.composite_node_manager().specs().empty()); });
+}
+
+class CapturingNode final : public fidl::Server<fuchsia_driver_framework::Node>,
+                            public fidl::Server<fuchsia_driver_framework::NodeController> {
+ public:
+  void Bind(fidl::ServerEnd<fuchsia_driver_framework::Node> server_end) {
+    node_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                              std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  }
+
+  void BindController(fidl::ServerEnd<fuchsia_driver_framework::NodeController> server_end) {
+    controller_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                    std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  }
+
+  void AddChild(AddChildRequest& request, AddChildCompleter::Sync& completer) override {
+    std::string name = request.args().name().value_or("");
+    auto [it, inserted] = children_.try_emplace(name, std::make_unique<CapturingNode>());
+    if (!inserted) {
+      completer.Reply(fit::error(fuchsia_driver_framework::NodeError::kNameAlreadyExists));
+      return;
+    }
+    CapturingNode& child = *it->second;
+    child.bus_info_ = request.args().bus_info();
+    if (request.args().properties2().has_value()) {
+      child.properties_ = *request.args().properties2();
+    }
+    child.BindController(std::move(request.controller()));
+    if (request.node().is_valid()) {
+      child.Bind(std::move(request.node()));
+    }
+    completer.Reply(fit::ok());
+  }
+
+  void ProvideResource(ProvideResourceRequest& request,
+                       ProvideResourceCompleter::Sync& completer) override {
+    completer.Reply(fit::ok());
+  }
+
+  void Remove(RemoveCompleter::Sync& completer) override {}
+
+  void RequestBind(RequestBindRequest& request, RequestBindCompleter::Sync& completer) override {
+    completer.Reply(fit::ok());
+  }
+
+  void WaitForDriver(WaitForDriverCompleter::Sync& completer) override {
+    completer.Reply(
+        fit::ok(fuchsia_driver_framework::DriverResult::WithMatchError(ZX_ERR_NOT_FOUND)));
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_driver_framework::Node> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_driver_framework::NodeController> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  const std::unordered_map<std::string, std::unique_ptr<CapturingNode>>& children() const {
+    return children_;
+  }
+  const std::optional<fuchsia_driver_framework::BusInfo>& bus_info() const { return bus_info_; }
+  const std::vector<fuchsia_driver_framework::NodeProperty2>& properties() const {
+    return properties_;
+  }
+
+ private:
+  fidl::ServerBindingGroup<fuchsia_driver_framework::Node> node_bindings_;
+  fidl::ServerBindingGroup<fuchsia_driver_framework::NodeController> controller_bindings_;
+  std::optional<fuchsia_driver_framework::BusInfo> bus_info_;
+  std::vector<fuchsia_driver_framework::NodeProperty2> properties_;
+  std::unordered_map<std::string, std::unique_ptr<CapturingNode>> children_;
+};
+
+TEST(PlatformBusBusTypeTest, BusTypeSelection) {
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+  fdf::UnownedSynchronizedDispatcher node_dispatcher =
+      driver_test.runtime().StartBackgroundDispatcher();
+  async_patterns::TestDispatcherBound<CapturingNode> root_node(node_dispatcher->async_dispatcher(),
+                                                               std::in_place);
+
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+    platform_bus_config::Config config;
+    args.config(config.ToVmo());
+
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+    root_node.SyncCall(&CapturingNode::Bind, std::move(server_end));
+    args.node(std::move(client_end));
+  }));
+
+  zx::result pbus_client =
+      driver_test.Connect<fuchsia_hardware_platform_bus::Service::PlatformBus>("pt");
+  ASSERT_OK(pbus_client);
+  fdf::WireSyncClient<fuchsia_hardware_platform_bus::PlatformBus> pbus(
+      std::move(pbus_client.value()));
+
+  fdf::Arena arena{'PBUS'};
+
+  const std::array<fuchsia_hardware_platform_bus::Node, 4> kNodes = {{
+      fuchsia_hardware_platform_bus::Node{{
+          .name = "platform-default",
+      }},
+      fuchsia_hardware_platform_bus::Node{{
+          .name = "explicit-devicetree",
+          .did = 0,
+          .bus_type = fuchsia_driver_framework::BusType::kDeviceTree,
+      }},
+      fuchsia_hardware_platform_bus::Node{{
+          .name = "legacy-devicetree",
+          .did = static_cast<uint32_t>(PDEV_DID_DEVICETREE_NODE),
+      }},
+      fuchsia_hardware_platform_bus::Node{{
+          .name = "explicit-platform-overrides-did",
+          .did = static_cast<uint32_t>(PDEV_DID_DEVICETREE_NODE),
+          .bus_type = fuchsia_driver_framework::BusType::kPlatform,
+      }},
+  }};
+
+  for (const auto& node : kNodes) {
+    fdf::WireUnownedResult result = pbus.buffer(arena)->NodeAdd(fidl::ToWire(arena, node));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  root_node.SyncCall([](CapturingNode* root) {
+    ASSERT_TRUE(root->children().contains("sys"));
+    const auto& sys = *root->children().at("sys");
+    ASSERT_TRUE(sys.children().contains("platform"));
+    const auto& platform = *sys.children().at("platform");
+
+    auto check = [&](const std::string& name, fuchsia_driver_framework::BusType expected_bus) {
+      SCOPED_TRACE(name);
+      ASSERT_TRUE(platform.children().contains(name));
+      const auto& child = *platform.children().at(name);
+      ASSERT_TRUE(child.bus_info().has_value());
+      EXPECT_EQ(child.bus_info()->bus(), expected_bus);
+      EXPECT_THAT(child.properties(),
+                  ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::NAME, name)));
+    };
+
+    check("platform-default", fuchsia_driver_framework::BusType::kPlatform);
+    check("explicit-devicetree", fuchsia_driver_framework::BusType::kDeviceTree);
+    check("legacy-devicetree", fuchsia_driver_framework::BusType::kDeviceTree);
+    check("explicit-platform-overrides-did", fuchsia_driver_framework::BusType::kPlatform);
+  });
+
+  ASSERT_OK(driver_test.StopDriver());
+  driver_test.ShutdownAndDestroyDriver();
 }
 
 TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceIdsEmitCompatible) {

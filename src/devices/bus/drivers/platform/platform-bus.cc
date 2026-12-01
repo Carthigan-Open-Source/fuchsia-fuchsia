@@ -99,7 +99,7 @@ std::optional<std::string> BoardCompatibleString(uint32_t vid, std::string_view 
 }
 
 zx::result<> ValidateResources(fhpb::Node& node) {
-  if (node.name() == std::nullopt) {
+  if (!node.name().has_value() || node.name()->empty()) {
     fdf::error("Node has no name?");
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
@@ -467,6 +467,11 @@ void PlatformBus::RegisterSysSuspendCallback(RegisterSysSuspendCallbackRequestVi
 void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, fdf::Arena& arena,
                                        AddCompositeNodeSpecCompleter::Sync& completer) {
   auto natural = fidl::ToNatural(request->node);
+  if (zx::result valid = ValidateResources(natural); valid.is_error()) {
+    fdf::error("Failed to validate resources: {}", valid);
+    completer.buffer(arena).ReplyError(valid.error_value());
+    return;
+  }
 
   // Create the pdev fragments
   auto vid = natural.vid().value_or(0);
@@ -512,10 +517,7 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
                                       bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-              fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID, vid),
-              fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID, pid),
-              fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID, did),
-              fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id),
+              fdf::MakeAcceptBindRule(bind_fuchsia::NAME, *natural.name()),
           },
       .properties = std::move(pdev_properties),
   }});
@@ -539,13 +541,6 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
   }
 
   // Create a platform device for the node.
-  auto valid = ValidateResources(natural);
-  if (valid.is_error()) {
-    fdf::error("Failed to validate resources: {}", valid);
-    completer.buffer(arena).ReplyError(valid.error_value());
-    return;
-  }
-
   zx::result dev = PlatformDevice::Create(std::move(natural), this, *component_inspector_);
   if (dev.is_error()) {
     fdf::error("Failed to create platform device: {}", dev);
