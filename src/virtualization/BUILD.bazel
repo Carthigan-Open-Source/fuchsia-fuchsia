@@ -22,5 +22,6 @@ test_suite(
         "//src/virtualization/lib/machina-virtio-device:machina-virtio-device-tests",
         "//src/virtualization/lib/qcow:qcow_unittests",
         "//src/virtualization/lib/virtio-device:virtio-device-tests",
+        "//src/virtualization/tests/lib:tests",
     ],
 )
