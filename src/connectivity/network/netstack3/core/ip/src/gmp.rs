@@ -52,8 +52,8 @@ use net_types::ip::{Ip, IpAddress, IpVersionMarker};
 use netstack3_base::ref_counted_hash_map::{InsertResult, RefCountedHashMap, RemoveResult};
 use netstack3_base::{
     AnyDevice, CoreTimerContext, DeviceIdContext, InspectableValue, Inspector,
-    InstantBindingsTypes, LocalTimerHeap, RngContext, TimerBindingsTypes, TimerContext,
-    WeakDeviceIdentifier,
+    InstantBindingsTypes, LocalTimerHeap, MonotonicTimer, RngContext, TimerBindingsTypes,
+    TimerContext, WeakDeviceIdentifier,
 };
 use rand::{Rng, RngExt as _};
 
@@ -436,8 +436,11 @@ pub trait GmpBindingsTypes: InstantBindingsTypes + TimerBindingsTypes {}
 impl<BT> GmpBindingsTypes for BT where BT: InstantBindingsTypes + TimerBindingsTypes {}
 
 /// The bindings execution context for GMP.
-pub trait GmpBindingsContext: RngContext + TimerContext + GmpBindingsTypes {}
-impl<BC> GmpBindingsContext for BC where BC: RngContext + TimerContext + GmpBindingsTypes {}
+pub trait GmpBindingsContext: RngContext + TimerContext<MonotonicTimer> + GmpBindingsTypes {}
+impl<BC> GmpBindingsContext for BC where
+    BC: RngContext + TimerContext<MonotonicTimer> + GmpBindingsTypes
+{
+}
 
 /// An extension trait to [`Ip`].
 pub trait IpExt: Ip {
@@ -509,7 +512,9 @@ impl LastState {
 
 // NB: This block is not bound on GmpBindingsContext because we don't need
 // RngContext to construct GmpState.
-impl<I: Ip, T: GmpTypeLayout<I, BC>, BC: GmpBindingsTypes + TimerContext> GmpState<I, T, BC> {
+impl<I: Ip, T: GmpTypeLayout<I, BC>, BC: GmpBindingsTypes + TimerContext<MonotonicTimer>>
+    GmpState<I, T, BC>
+{
     /// Constructs a new `GmpState` for `device`.
     pub fn new<D: WeakDeviceIdentifier, CC: CoreTimerContext<GmpTimerId<I, D>, BC>>(
         bindings_ctx: &mut BC,

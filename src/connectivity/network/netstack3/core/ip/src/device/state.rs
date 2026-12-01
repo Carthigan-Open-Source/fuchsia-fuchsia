@@ -19,8 +19,8 @@ use netstack3_base::sync::{Mutex, PrimaryRc, RwLock, StrongRc, WeakRc};
 use netstack3_base::{
     AssignedAddrIpExt, BindingsSyncTypes, BroadcastIpExt, CoreTimerContext, ExistsError,
     Inspectable, InspectableValue, Inspector, Instant, InstantBindingsTypes, IpAddressId,
-    NestedIntoCoreTimerCtx, NotFoundError, ReferenceNotifiers, TimerBindingsTypes, TimerContext,
-    WeakDeviceIdentifier,
+    MonotonicTimer, NestedIntoCoreTimerCtx, NotFoundError, ReferenceNotifiers, TimerBindingsTypes,
+    TimerContext, WeakDeviceIdentifier,
 };
 use packet_formats::icmp::ndp::NonZeroNdpLifetime;
 use packet_formats::utils::NonZeroDuration;
@@ -337,7 +337,9 @@ impl<I: IpDeviceStateIpExt, BT: IpDeviceStateBindingsTypes> IpDeviceState<I, BT>
     }
 }
 
-impl<I: IpDeviceStateIpExt, BC: IpDeviceStateBindingsTypes + TimerContext> IpDeviceState<I, BC> {
+impl<I: IpDeviceStateIpExt, BC: IpDeviceStateBindingsTypes + TimerContext<MonotonicTimer>>
+    IpDeviceState<I, BC>
+{
     fn new<D: WeakDeviceIdentifier, CC: CoreTimerContext<I::GmpTimerId<D>, BC>>(
         bindings_ctx: &mut BC,
         device_id: D,
@@ -434,7 +436,7 @@ impl<BT: IpDeviceStateBindingsTypes> OrderedLockAccess<Ipv4DeviceConfiguration>
     }
 }
 
-impl<BC: IpDeviceStateBindingsTypes + TimerContext> Ipv4DeviceState<BC> {
+impl<BC: IpDeviceStateBindingsTypes + TimerContext<MonotonicTimer>> Ipv4DeviceState<BC> {
     fn new<D: WeakDeviceIdentifier, CC: CoreTimerContext<Ipv4DeviceTimerId<D, BC>, BC>>(
         bindings_ctx: &mut BC,
         device_id: D,
@@ -663,7 +665,7 @@ pub struct Ipv6DeviceState<BT: IpDeviceStateBindingsTypes> {
     mld_counters: MldCounters,
 }
 
-impl<BC: IpDeviceStateBindingsTypes + TimerContext> Ipv6DeviceState<BC> {
+impl<BC: IpDeviceStateBindingsTypes + TimerContext<MonotonicTimer>> Ipv6DeviceState<BC> {
     pub fn new<D: WeakDeviceIdentifier, CC: CoreTimerContext<Ipv6DeviceTimerId<D, BC>, BC>>(
         bindings_ctx: &mut BC,
         device_id: D,
@@ -733,7 +735,7 @@ pub struct DualStackIpDeviceState<BT: IpDeviceStateBindingsTypes> {
     metric: RawMetric,
 }
 
-impl<BC: IpDeviceStateBindingsTypes + TimerContext> DualStackIpDeviceState<BC> {
+impl<BC: IpDeviceStateBindingsTypes + TimerContext<MonotonicTimer>> DualStackIpDeviceState<BC> {
     /// Constructs a new `DualStackIpDeviceState` for `device_id`.
     ///
     /// `metric` is the default metric used by routes through this device.

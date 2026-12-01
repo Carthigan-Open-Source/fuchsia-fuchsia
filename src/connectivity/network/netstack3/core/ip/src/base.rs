@@ -31,10 +31,11 @@ use netstack3_base::{
     DeviceIdContext, DeviceIdentifier as _, ErrorAndSerializer, EventContext, GsoInfo,
     HandleableTimer, InstantContext, InterfaceProperties, IpAddressId, IpDeviceAddr,
     IpDeviceAddressIdContext, IpExt, Ipv4IdMode, LocalFrameDestination, MarkDomain, Marks,
-    Matcher as _, MatcherBindingsTypes, NestedIntoCoreTimerCtx, NetworkParsingContext,
-    NetworkSerializationContext, NotFoundError, PacketType, ResourceCounterContext, RngContext,
-    SendFrameErrorReason, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext, TimerHandler,
-    TxMetadata as _, TxMetadataBindingsTypes, WeakIpAddressId, WrapBroadcastMarker,
+    Matcher as _, MatcherBindingsTypes, MonotonicTimer, NestedIntoCoreTimerCtx,
+    NetworkParsingContext, NetworkSerializationContext, NotFoundError, PacketType,
+    ResourceCounterContext, RngContext, SendFrameErrorReason, StrongDeviceIdentifier,
+    TimerBindingsTypes, TimerContext, TimerHandler, TxMetadata as _, TxMetadataBindingsTypes,
+    WeakIpAddressId, WrapBroadcastMarker,
 };
 use netstack3_filter::{
     self as filter, ConnectionDirection, ConntrackConnection, FilterBindingsContext,
@@ -2040,7 +2041,7 @@ impl Ipv4StateBuilder {
     pub fn build<
         CC: CoreTimerContext<IpLayerTimerId, BC>,
         StrongDeviceId: StrongDeviceIdentifier,
-        BC: TimerContext + RngContext + IpLayerBindingsTypes,
+        BC: TimerContext<MonotonicTimer> + RngContext + IpLayerBindingsTypes,
     >(
         self,
         bindings_ctx: &mut BC,
@@ -2082,7 +2083,7 @@ impl Ipv6StateBuilder {
     pub fn build<
         CC: CoreTimerContext<IpLayerTimerId, BC>,
         StrongDeviceId: StrongDeviceIdentifier,
-        BC: TimerContext + RngContext + IpLayerBindingsTypes,
+        BC: TimerContext<MonotonicTimer> + RngContext + IpLayerBindingsTypes,
     >(
         self,
         bindings_ctx: &mut BC,
@@ -2436,7 +2437,7 @@ impl<I: IpLayerIpExt, D: StrongDeviceIdentifier, BT: IpStateBindingsTypes> IpSta
 impl<
     I: IpLayerIpExt,
     D: StrongDeviceIdentifier,
-    BC: TimerContext + RngContext + IpStateBindingsTypes + IpRoutingBindingsTypes,
+    BC: TimerContext<MonotonicTimer> + RngContext + IpStateBindingsTypes + IpRoutingBindingsTypes,
 > IpStateInner<I, D, BC>
 {
     /// Creates a new inner IP layer state.

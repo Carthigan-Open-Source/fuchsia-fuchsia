@@ -93,6 +93,7 @@ impl<TimerId, Event: Debug, State, FrameMeta> InstantBindingsTypes
 {
     type Instant = FakeInstant;
     type AtomicInstant = FakeAtomicInstant;
+    type BootInstant = FakeInstant;
 }
 
 impl<TimerId, Event: Debug, State, FrameMeta> InstantContext
@@ -101,41 +102,50 @@ impl<TimerId, Event: Debug, State, FrameMeta> InstantContext
     fn now(&self) -> Self::Instant {
         self.timers.now()
     }
+
+    fn boot_now(&self) -> Self::BootInstant {
+        self.timers.boot_now()
+    }
 }
 
 impl<Id: Debug + PartialEq + Clone + Send + Sync, Event: Debug, State, FrameMeta> TimerBindingsTypes
     for FakeBindingsCtx<Id, Event, State, FrameMeta>
 {
-    type Timer = <FakeTimerCtx<Id> as TimerBindingsTypes>::Timer;
+    type Timer<T: crate::TimerType> = <FakeTimerCtx<Id> as TimerBindingsTypes>::Timer<T>;
     type DispatchId = <FakeTimerCtx<Id> as TimerBindingsTypes>::DispatchId;
     type UniqueTimerId = <FakeTimerCtx<Id> as TimerBindingsTypes>::UniqueTimerId;
 }
 
-impl<Id: Debug + PartialEq + Clone + Send + Sync, Event: Debug, State, FrameMeta> TimerContext
+impl<Id, Event, State, FrameMeta, T> TimerContext<T>
     for FakeBindingsCtx<Id, Event, State, FrameMeta>
+where
+    Id: Debug + PartialEq + Clone + Send + Sync,
+    Event: Debug,
+    T: crate::TimerType<Instant<Self> = FakeInstant, Instant<FakeTimerCtx<Id>> = FakeInstant>,
+    FakeTimerCtx<Id>: TimerContext<T>,
 {
-    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
-        self.timers.new_timer(id)
+    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<T> {
+        TimerContext::<T>::new_timer(&mut self.timers, id)
     }
 
     fn schedule_timer_instant(
         &mut self,
-        time: Self::Instant,
-        timer: &mut Self::Timer,
-    ) -> Option<Self::Instant> {
-        self.timers.schedule_timer_instant(time, timer)
+        time: FakeInstant,
+        timer: &mut Self::Timer<T>,
+    ) -> Option<FakeInstant> {
+        TimerContext::<T>::schedule_timer_instant(&mut self.timers, time, timer)
     }
 
-    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.timers.cancel_timer(timer)
+    fn cancel_timer(&mut self, timer: &mut Self::Timer<T>) -> Option<FakeInstant> {
+        TimerContext::<T>::cancel_timer(&mut self.timers, timer)
     }
 
-    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.timers.scheduled_instant(timer)
+    fn scheduled_instant(&self, timer: &mut Self::Timer<T>) -> Option<FakeInstant> {
+        TimerContext::<T>::scheduled_instant(&self.timers, timer)
     }
 
-    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
-        self.timers.unique_timer_id(timer)
+    fn unique_timer_id(&self, timer: &Self::Timer<T>) -> Self::UniqueTimerId {
+        TimerContext::<T>::unique_timer_id(&self.timers, timer)
     }
 }
 

@@ -10,8 +10,8 @@ use net_types::ip::{IpVersion, Ipv4, Ipv6};
 pub use netstack3_base::socket::{EitherIpProto, SocketInfo};
 use netstack3_base::{
     BindingsSyncTypes, GsoInfo, InstantBindingsTypes, InterfaceProperties, IpDeviceAddr,
-    IpDeviceAddressIdContext, MatcherBindingsTypes, RngContext, TimerBindingsTypes, TimerContext,
-    TxMetadataBindingsTypes,
+    IpDeviceAddressIdContext, MatcherBindingsTypes, MonotonicTimer, RngContext, TimerBindingsTypes,
+    TimerContext, TxMetadataBindingsTypes,
 };
 pub use netstack3_base::{FrameDestination, LocalFrameDestination, Marks, PacketType};
 use packet::FragmentedByteSlice;
@@ -39,12 +39,14 @@ impl<BT> FilterBindingsTypes for BT where
 
 /// Trait aggregating functionality required from bindings.
 pub trait FilterBindingsContext<D>:
-    TimerContext + RngContext + FilterBindingsTypes<BindingsPacketMatcher: BindingsPacketMatcher<D>>
+    TimerContext<MonotonicTimer>
+    + RngContext
+    + FilterBindingsTypes<BindingsPacketMatcher: BindingsPacketMatcher<D>>
 {
 }
 impl<D, BC> FilterBindingsContext<D> for BC
 where
-    BC: TimerContext + RngContext + FilterBindingsTypes,
+    BC: TimerContext<MonotonicTimer> + RngContext + FilterBindingsTypes,
     BC::BindingsPacketMatcher: BindingsPacketMatcher<D>,
 {
 }
@@ -485,6 +487,7 @@ pub(crate) mod testutil {
     impl<I: Ip> InstantBindingsTypes for FakeBindingsCtx<I> {
         type Instant = FakeInstant;
         type AtomicInstant = FakeAtomicInstant;
+        type BootInstant = FakeInstant;
     }
 
     #[derive(Debug)]
@@ -530,36 +533,47 @@ pub(crate) mod testutil {
         fn now(&self) -> Self::Instant {
             self.timer_ctx.now()
         }
+
+        fn boot_now(&self) -> Self::BootInstant {
+            self.timer_ctx.boot_now()
+        }
     }
 
     impl<I: Ip> TimerBindingsTypes for FakeBindingsCtx<I> {
-        type Timer = <FakeTimerCtx<FilterTimerId<I>> as TimerBindingsTypes>::Timer;
+        type Timer<T: netstack3_base::TimerType> =
+            <FakeTimerCtx<FilterTimerId<I>> as TimerBindingsTypes>::Timer<T>;
         type DispatchId = <FakeTimerCtx<FilterTimerId<I>> as TimerBindingsTypes>::DispatchId;
         type UniqueTimerId = <FakeTimerCtx<FilterTimerId<I>> as TimerBindingsTypes>::UniqueTimerId;
     }
 
-    impl<I: Ip> TimerContext for FakeBindingsCtx<I> {
-        fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
+    impl<I: Ip> TimerContext<MonotonicTimer> for FakeBindingsCtx<I> {
+        fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<MonotonicTimer> {
             self.timer_ctx.new_timer(id)
         }
 
         fn schedule_timer_instant(
             &mut self,
             time: Self::Instant,
-            timer: &mut Self::Timer,
+            timer: &mut Self::Timer<MonotonicTimer>,
         ) -> Option<Self::Instant> {
             self.timer_ctx.schedule_timer_instant(time, timer)
         }
 
-        fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
+        fn cancel_timer(
+            &mut self,
+            timer: &mut Self::Timer<MonotonicTimer>,
+        ) -> Option<Self::Instant> {
             self.timer_ctx.cancel_timer(timer)
         }
 
-        fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
+        fn scheduled_instant(
+            &self,
+            timer: &mut Self::Timer<MonotonicTimer>,
+        ) -> Option<Self::Instant> {
             self.timer_ctx.scheduled_instant(timer)
         }
 
-        fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
+        fn unique_timer_id(&self, timer: &Self::Timer<MonotonicTimer>) -> Self::UniqueTimerId {
             self.timer_ctx.unique_timer_id(timer)
         }
     }

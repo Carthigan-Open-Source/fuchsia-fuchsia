@@ -23,7 +23,9 @@ use crate::context::FilterBindingsTypes;
 use crate::logic::FilterTimerId;
 use crate::packets::TransportPacketData;
 use netstack3_base::sync::Mutex;
-use netstack3_base::{CoreTimerContext, Inspectable, Inspector, Instant, TimerContext};
+use netstack3_base::{
+    CoreTimerContext, Inspectable, Inspector, Instant, MonotonicTimer, TimerContext,
+};
 
 /// The time from the end of one GC cycle to the beginning of the next.
 const GC_INTERVAL: Duration = Duration::from_secs(10);
@@ -60,7 +62,7 @@ struct TableInner<I: IpExt, E, BT: FilterBindingsTypes> {
     /// tuple, and once for the reply tuple.
     table: HashMap<Tuple<I>, Arc<ConnectionShared<I, E, BT>>>,
     /// A timer for triggering garbage collection events.
-    gc_timer: BT::Timer,
+    gc_timer: BT::Timer<MonotonicTimer>,
     /// The number of times the table size limit was hit.
     table_limit_hits: u32,
     /// Of the times the table limit was hit, the number of times we had to drop
@@ -129,9 +131,9 @@ impl<I: IpExt, E, BT: FilterBindingsTypes> Table<I, E, BT> {
     }
 }
 
-fn schedule_gc<BC>(bindings_ctx: &mut BC, timer: &mut BC::Timer)
+fn schedule_gc<BC>(bindings_ctx: &mut BC, timer: &mut BC::Timer<MonotonicTimer>)
 where
-    BC: TimerContext,
+    BC: TimerContext<MonotonicTimer>,
 {
     let _ = bindings_ctx.schedule_timer(GC_INTERVAL, timer);
 }
@@ -139,7 +141,7 @@ where
 impl<I, E, BC> Table<I, E, BC>
 where
     I: IpExt,
-    BC: FilterBindingsTypes + TimerContext,
+    BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
 {
     pub(crate) fn new<CC>(bindings_ctx: &mut BC) -> Self
     where
@@ -163,7 +165,7 @@ impl<I, E, BC> Table<I, E, BC>
 where
     I: IpExt,
     E: Debug + Default + Send + Sync + PartialEq + CompatibleWith + 'static,
-    BC: FilterBindingsTypes + TimerContext,
+    BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
 {
     /// Attempts to insert the `Connection` into the table.
     ///
@@ -343,7 +345,7 @@ impl<I, E, BC> Table<I, E, BC>
 where
     I: IpExt,
     E: Debug + Default,
-    BC: FilterBindingsTypes + TimerContext,
+    BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
 {
     /// Returns a [`Connection`] for the packet's flow. If a connection does not
     /// currently exist, a new one is created.
@@ -829,7 +831,7 @@ impl<I: IpExt, E, BT: FilterBindingsTypes> Connection<I, E, BT> {
 impl<I, E, BC> Connection<I, E, BC>
 where
     I: IpExt,
-    BC: FilterBindingsTypes + TimerContext,
+    BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
 {
     fn update(
         &mut self,
@@ -1057,7 +1059,7 @@ impl<I, E, BC> ConnectionExclusive<I, E, BC>
 where
     I: IpExt,
     E: Default,
-    BC: FilterBindingsTypes + TimerContext,
+    BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
 {
     pub(crate) fn from_deconstructed_packet(
         bindings_ctx: &BC,
@@ -1907,7 +1909,7 @@ mod tests {
     ) where
         I: IpExt + TestIpExt,
         E: Debug + Default + Send + Sync + PartialEq + CompatibleWith + 'static,
-        BC: FilterBindingsTypes + TimerContext,
+        BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
     {
         for i in entries {
             let (packet, reply_packet) = make_test_udp_packets(i);

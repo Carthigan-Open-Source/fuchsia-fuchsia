@@ -41,7 +41,7 @@ use assert_matches::assert_matches;
 use log::debug;
 use net_types::ip::{GenericOverIp, Ip, IpAddr, IpVersionMarker, Ipv4, Ipv6};
 use netstack3_base::{
-    CoreTimerContext, HandleableTimer, InstantBindingsTypes, IpExt, LocalTimerHeap,
+    CoreTimerContext, HandleableTimer, InstantBindingsTypes, IpExt, LocalTimerHeap, MonotonicTimer,
     TimerBindingsTypes, TimerContext, VecSet,
 };
 use netstack3_hashmap::hash_map::{Entry, HashMap};
@@ -144,8 +144,11 @@ pub trait FragmentBindingsTypes: TimerBindingsTypes + InstantBindingsTypes {}
 impl<BT> FragmentBindingsTypes for BT where BT: TimerBindingsTypes + InstantBindingsTypes {}
 
 /// The bindings execution context for IP packet fragment reassembly.
-pub trait FragmentBindingsContext: TimerContext + FragmentBindingsTypes {}
-impl<BC> FragmentBindingsContext for BC where BC: TimerContext + FragmentBindingsTypes {}
+pub trait FragmentBindingsContext: TimerContext<MonotonicTimer> + FragmentBindingsTypes {}
+impl<BC> FragmentBindingsContext for BC where
+    BC: TimerContext<MonotonicTimer> + FragmentBindingsTypes
+{
+}
 
 /// The timer ID for the fragment cache.
 #[derive(Hash, Eq, PartialEq, Default, Clone, Debug, GenericOverIp)]

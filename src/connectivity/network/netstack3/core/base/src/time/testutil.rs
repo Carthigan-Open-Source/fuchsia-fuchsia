@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
 use core::hash::Hash;
+use core::marker::PhantomData;
 use core::ops;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
@@ -21,8 +22,8 @@ use crate::context::CtxPair;
 use crate::ref_counted_hash_map::{RefCountedHashSet, RemoveResult};
 use crate::sync::{Mutex, lock_impl};
 use crate::time::{
-    AtomicInstant, Instant, InstantBindingsTypes, InstantContext, TimerBindingsTypes, TimerContext,
-    TimerHandler,
+    AtomicInstant, BootTimer, Instant, InstantBindingsTypes, InstantContext, MonotonicTimer,
+    TimerBindingsTypes, TimerContext, TimerHandler, TimerType, WakeTimer,
 };
 
 /// A fake implementation of `Instant` for use in testing.
@@ -155,10 +156,15 @@ impl FakeInstantCtx {
 impl InstantBindingsTypes for FakeInstantCtx {
     type Instant = FakeInstant;
     type AtomicInstant = FakeAtomicInstant;
+    type BootInstant = FakeInstant;
 }
 
 impl InstantContext for FakeInstantCtx {
     fn now(&self) -> FakeInstant {
+        self.time
+    }
+
+    fn boot_now(&self) -> FakeInstant {
         self.time
     }
 }
@@ -197,14 +203,44 @@ impl<D> PartialOrd for InstantAndData<D> {
     }
 }
 
-/// A fake timer vended by [`FakeTimerCtx`].
-#[derive(Debug, Clone)]
-pub struct FakeTimer<Id> {
-    timer_id: usize,
-    pub dispatch_id: Id,
+/// The type of a [`FakeTimer`] tracked by [`FakeTimerCtx`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum FakeTimerType {
+    /// A [`MonotonicTimer`].
+    Monotonic,
+    /// A [`BootTimer`].
+    Boot,
+    /// A [`WakeTimer`].
+    Wake,
 }
 
-impl<Id> FakeTimer<Id> {
+/// A fake timer vended by [`FakeTimerCtx`].
+pub struct FakeTimer<Id, T> {
+    timer_id: usize,
+    pub dispatch_id: Id,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<Id: Debug, T> Debug for FakeTimer<Id, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeTimer")
+            .field("timer_id", &self.timer_id)
+            .field("dispatch_id", &self.dispatch_id)
+            .finish()
+    }
+}
+
+impl<Id: Clone, T> Clone for FakeTimer<Id, T> {
+    fn clone(&self) -> Self {
+        Self {
+            timer_id: self.timer_id,
+            dispatch_id: self.dispatch_id.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<Id, T> FakeTimer<Id, T> {
     /// Gets the unique ID for this timer.
     pub fn timer_id(&self) -> FakeTimerId {
         FakeTimerId(Some(self.timer_id))
@@ -212,7 +248,30 @@ impl<Id> FakeTimer<Id> {
 
     /// Consumes this `FakeTimer` returning the dispatch id and the timer id.
     pub fn into_dispatch_and_timer_id(self) -> (Id, FakeTimerId) {
-        let Self { timer_id, dispatch_id } = self;
+        let Self { timer_id, dispatch_id, _marker: _ } = self;
+        (dispatch_id, FakeTimerId(Some(timer_id)))
+    }
+}
+
+/// A type-erased timer entry stored in [`FakeTimerCtx`]'s heap.
+#[derive(Debug, Clone)]
+pub struct FakeTimerEntry<Id> {
+    timer_id: usize,
+    /// The dispatch identifier for this timer.
+    pub dispatch_id: Id,
+    /// The type of timer (monotonic, boot, or wake).
+    pub timer_type: FakeTimerType,
+}
+
+impl<Id> FakeTimerEntry<Id> {
+    /// Gets the unique ID for this timer.
+    pub fn timer_id(&self) -> FakeTimerId {
+        FakeTimerId(Some(self.timer_id))
+    }
+
+    /// Consumes this `FakeTimerEntry` returning the dispatch id and the timer id.
+    pub fn into_dispatch_and_timer_id(self) -> (Id, FakeTimerId) {
+        let Self { timer_id, dispatch_id, timer_type: _ } = self;
         (dispatch_id, FakeTimerId(Some(timer_id)))
     }
 }
@@ -228,7 +287,7 @@ pub struct FakeTimerCtx<Id> {
     /// The instant context within this fake timer context.
     pub instant: FakeInstantCtx,
     /// The timer heap kept by the fake implementation.
-    pub timers: BinaryHeap<InstantAndData<FakeTimer<Id>>>,
+    pub timers: BinaryHeap<InstantAndData<FakeTimerEntry<Id>>>,
     /// Used to issue new [`FakeTimer`] ids.
     next_timer_id: usize,
 }
@@ -250,7 +309,22 @@ impl<Id: Clone> FakeTimerCtx<Id> {
             .clone()
             .into_sorted_vec()
             .into_iter()
-            .map(|InstantAndData(i, FakeTimer { timer_id: _, dispatch_id })| (i, dispatch_id))
+            .map(|InstantAndData(i, FakeTimerEntry { timer_id: _, dispatch_id, timer_type: _ })| {
+                (i, dispatch_id)
+            })
+            .collect()
+    }
+
+    /// Get an ordered list of all currently-scheduled timers along with their
+    /// [`FakeTimerType`].
+    pub fn timers_with_type(&self) -> Vec<(FakeInstant, Id, FakeTimerType)> {
+        self.timers
+            .clone()
+            .into_sorted_vec()
+            .into_iter()
+            .map(|InstantAndData(i, FakeTimerEntry { timer_id: _, dispatch_id, timer_type })| {
+                (i, dispatch_id, timer_type)
+            })
             .collect()
     }
 }
@@ -349,8 +423,10 @@ impl<Id: Debug + Clone + Hash + Eq> FakeTimerCtx<Id> {
 
         // Make sure that all installed timers were expected (present in
         // `timers`).
-        for InstantAndData(instant, FakeTimer { timer_id: _, dispatch_id: id }) in
-            self.timers.iter().cloned()
+        for InstantAndData(
+            instant,
+            FakeTimerEntry { timer_id: _, dispatch_id: id, timer_type: _ },
+        ) in self.timers.iter().cloned()
         {
             match timers.remove(&id) {
                 None => {
@@ -403,72 +479,110 @@ impl<Id> FakeTimerCtx<Id> {
 }
 
 impl<Id: PartialEq> FakeTimerCtx<Id> {
-    fn cancel_timer_inner(&mut self, timer: &FakeTimer<Id>) -> Option<FakeInstant> {
+    fn cancel_timer_inner<T>(&mut self, timer: &FakeTimer<Id, T>) -> Option<FakeInstant> {
         let mut r: Option<FakeInstant> = None;
-        // NB: Cancelling timers can be made faster than this if we keep two
+        // Cancelling timers can be made faster than this if we keep two
         // data structures and require that `Id: Hash`.
-        self.timers.retain(|InstantAndData(instant, FakeTimer { timer_id, dispatch_id: _ })| {
-            if timer.timer_id == *timer_id {
-                r = Some(*instant);
-                false
-            } else {
-                true
-            }
-        });
+        self.timers.retain(
+            |InstantAndData(
+                instant,
+                FakeTimerEntry { timer_id, dispatch_id: _, timer_type: _ },
+            )| {
+                if timer.timer_id == *timer_id {
+                    r = Some(*instant);
+                    false
+                } else {
+                    true
+                }
+            },
+        );
         r
+    }
+
+    fn scheduled_instant_inner<T>(&self, timer: &FakeTimer<Id, T>) -> Option<FakeInstant> {
+        self.timers.iter().find_map(
+            |InstantAndData(
+                instant,
+                FakeTimerEntry { timer_id, dispatch_id: _, timer_type: _ },
+            )| { (timer.timer_id == *timer_id).then_some(*instant) },
+        )
     }
 }
 
 impl<Id> InstantBindingsTypes for FakeTimerCtx<Id> {
     type Instant = FakeInstant;
     type AtomicInstant = FakeAtomicInstant;
+    type BootInstant = FakeInstant;
 }
 
 impl<Id> InstantContext for FakeTimerCtx<Id> {
     fn now(&self) -> FakeInstant {
         self.instant.now()
     }
+
+    fn boot_now(&self) -> FakeInstant {
+        self.instant.boot_now()
+    }
 }
 
 impl<Id: Debug + Clone + Send + Sync> TimerBindingsTypes for FakeTimerCtx<Id> {
-    type Timer = FakeTimer<Id>;
+    type Timer<T: TimerType> = FakeTimer<Id, T>;
     type DispatchId = Id;
     type UniqueTimerId = FakeTimerId;
 }
 
-impl<Id: PartialEq + Debug + Clone + Send + Sync> TimerContext for FakeTimerCtx<Id> {
-    fn new_timer(&mut self, dispatch_id: Self::DispatchId) -> Self::Timer {
-        let timer_id = self.next_timer_id;
-        self.next_timer_id += 1;
-        FakeTimer { timer_id, dispatch_id }
-    }
+macro_rules! impl_fake_timer_context {
+    ($timer_type:ty, $fake_type:expr) => {
+        impl<Id: PartialEq + Debug + Clone + Send + Sync> TimerContext<$timer_type>
+            for FakeTimerCtx<Id>
+        {
+            fn new_timer(&mut self, dispatch_id: Self::DispatchId) -> Self::Timer<$timer_type> {
+                let timer_id = self.next_timer_id;
+                self.next_timer_id += 1;
+                FakeTimer { timer_id, dispatch_id, _marker: PhantomData }
+            }
 
-    fn schedule_timer_instant(
-        &mut self,
-        time: Self::Instant,
-        timer: &mut Self::Timer,
-    ) -> Option<Self::Instant> {
-        let ret = self.cancel_timer_inner(timer);
-        self.timers.push(InstantAndData::new(time, timer.clone()));
-        ret
-    }
+            fn schedule_timer_instant(
+                &mut self,
+                time: FakeInstant,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                let ret = self.cancel_timer_inner(timer);
+                self.timers.push(InstantAndData::new(
+                    time,
+                    FakeTimerEntry {
+                        timer_id: timer.timer_id,
+                        dispatch_id: timer.dispatch_id.clone(),
+                        timer_type: $fake_type,
+                    },
+                ));
+                ret
+            }
 
-    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.cancel_timer_inner(timer)
-    }
+            fn cancel_timer(
+                &mut self,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                self.cancel_timer_inner(timer)
+            }
 
-    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.timers.iter().find_map(
-            |InstantAndData(instant, FakeTimer { timer_id, dispatch_id: _ })| {
-                (timer.timer_id == *timer_id).then_some(*instant)
-            },
-        )
-    }
+            fn scheduled_instant(
+                &self,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                self.scheduled_instant_inner(timer)
+            }
 
-    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
-        timer.timer_id()
-    }
+            fn unique_timer_id(&self, timer: &Self::Timer<$timer_type>) -> Self::UniqueTimerId {
+                timer.timer_id()
+            }
+        }
+    };
 }
+
+impl_fake_timer_context!(MonotonicTimer, FakeTimerType::Monotonic);
+impl_fake_timer_context!(BootTimer, FakeTimerType::Boot);
+impl_fake_timer_context!(WakeTimer, FakeTimerType::Wake);
 
 /// A trait abstracting access to a [`FakeTimerCtx`] instance.
 pub trait WithFakeTimerContext<TimerId> {
@@ -820,24 +934,36 @@ mod tests {
         assert_eq!(bindings_ctx.trigger_next_timer(&mut core_ctx), None);
         assert_eq!(core_ctx.take(), vec![]);
 
-        let mut timer0 = bindings_ctx.new_timer(TimerId(0));
-        let mut timer1 = bindings_ctx.new_timer(TimerId(1));
-        let mut timer2 = bindings_ctx.new_timer(TimerId(2));
+        let mut timer0 = TimerContext::<MonotonicTimer>::new_timer(&mut bindings_ctx, TimerId(0));
+        let mut timer1 = TimerContext::<MonotonicTimer>::new_timer(&mut bindings_ctx, TimerId(1));
+        let mut timer2 = TimerContext::<MonotonicTimer>::new_timer(&mut bindings_ctx, TimerId(2));
 
         // No timer with id `0` exists yet.
-        assert_eq!(bindings_ctx.scheduled_instant(&mut timer0), None);
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::scheduled_instant(&bindings_ctx, &mut timer0),
+            None
+        );
 
-        assert_eq!(bindings_ctx.schedule_timer(ONE_SEC, &mut timer0), None);
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(&mut bindings_ctx, ONE_SEC, &mut timer0),
+            None
+        );
 
         // Timer with id `0` scheduled to execute at `ONE_SEC_INSTANT`.
-        assert_eq!(bindings_ctx.scheduled_instant(&mut timer0).unwrap(), ONE_SEC_INSTANT);
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::scheduled_instant(&bindings_ctx, &mut timer0).unwrap(),
+            ONE_SEC_INSTANT
+        );
 
         assert_eq!(bindings_ctx.trigger_next_timer(&mut core_ctx), Some(TimerId(0)));
         assert_eq!(core_ctx.take(), vec![(TimerId(0), ONE_SEC_INSTANT)]);
 
         // After the timer fires, it should not still be scheduled at some
         // instant.
-        assert_eq!(bindings_ctx.scheduled_instant(&mut timer0), None);
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::scheduled_instant(&bindings_ctx, &mut timer0),
+            None
+        );
 
         // The time should have been advanced.
         assert_eq!(bindings_ctx.now(), ONE_SEC_INSTANT);
@@ -851,25 +977,62 @@ mod tests {
         bindings_ctx.instant.time = Default::default();
 
         // If we schedule a timer but then cancel it, it shouldn't fire.
-        assert_eq!(bindings_ctx.schedule_timer(ONE_SEC, &mut timer0), None);
-        assert_eq!(bindings_ctx.cancel_timer(&mut timer0), Some(ONE_SEC_INSTANT));
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(&mut bindings_ctx, ONE_SEC, &mut timer0),
+            None
+        );
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::cancel_timer(&mut bindings_ctx, &mut timer0),
+            Some(ONE_SEC_INSTANT)
+        );
         assert_eq!(bindings_ctx.trigger_next_timer(&mut core_ctx), None);
         assert_eq!(core_ctx.take(), vec![]);
 
         // If we schedule a timer but then schedule the same ID again, the
         // second timer should overwrite the first one.
-        assert_eq!(bindings_ctx.schedule_timer(Duration::from_secs(0), &mut timer0), None);
         assert_eq!(
-            bindings_ctx.schedule_timer(ONE_SEC, &mut timer0),
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(0),
+                &mut timer0
+            ),
+            None
+        );
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(&mut bindings_ctx, ONE_SEC, &mut timer0),
             Some(Duration::from_secs(0).into())
         );
-        assert_eq!(bindings_ctx.cancel_timer(&mut timer0), Some(ONE_SEC_INSTANT));
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::cancel_timer(&mut bindings_ctx, &mut timer0),
+            Some(ONE_SEC_INSTANT)
+        );
 
         // If we schedule three timers and then run `trigger_timers_until`
         // with the appropriate value, only two of them should fire.
-        assert_eq!(bindings_ctx.schedule_timer(Duration::from_secs(0), &mut timer0), None);
-        assert_eq!(bindings_ctx.schedule_timer(Duration::from_secs(1), &mut timer1), None);
-        assert_eq!(bindings_ctx.schedule_timer(Duration::from_secs(2), &mut timer2), None);
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(0),
+                &mut timer0
+            ),
+            None
+        );
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(1),
+                &mut timer1
+            ),
+            None
+        );
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(2),
+                &mut timer2
+            ),
+            None
+        );
         assert_eq!(
             bindings_ctx.trigger_timers_until_instant(ONE_SEC_INSTANT, &mut core_ctx),
             vec![TimerId(0), TimerId(1)],
@@ -885,15 +1048,21 @@ mod tests {
         );
 
         // They should be canceled now.
-        assert_eq!(bindings_ctx.cancel_timer(&mut timer0), None);
-        assert_eq!(bindings_ctx.cancel_timer(&mut timer1), None);
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::cancel_timer(&mut bindings_ctx, &mut timer0),
+            None
+        );
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::cancel_timer(&mut bindings_ctx, &mut timer1),
+            None
+        );
 
         // The clock should have been updated.
         assert_eq!(bindings_ctx.now(), ONE_SEC_INSTANT);
 
         // The last timer should not have fired.
         assert_eq!(
-            bindings_ctx.cancel_timer(&mut timer2),
+            TimerContext::<MonotonicTimer>::cancel_timer(&mut bindings_ctx, &mut timer2),
             Some(FakeInstant::from(Duration::from_secs(2)))
         );
     }
@@ -904,15 +1073,80 @@ mod tests {
         // point, the time should still be advanced.
         let mut core_ctx = CoreCtx::default();
         let mut bindings_ctx = FakeTimerCtx::default();
-        let mut timer0 = bindings_ctx.new_timer(TimerId(0));
-        let mut timer1 = bindings_ctx.new_timer(TimerId(1));
-        assert_eq!(bindings_ctx.schedule_timer(Duration::from_secs(0), &mut timer0), None);
-        assert_eq!(bindings_ctx.schedule_timer(Duration::from_secs(2), &mut timer1), None);
+        let mut timer0 = TimerContext::<MonotonicTimer>::new_timer(&mut bindings_ctx, TimerId(0));
+        let mut timer1 = TimerContext::<MonotonicTimer>::new_timer(&mut bindings_ctx, TimerId(1));
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(0),
+                &mut timer0
+            ),
+            None
+        );
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(2),
+                &mut timer1
+            ),
+            None
+        );
         bindings_ctx.trigger_timers_until_and_expect_unordered(
             ONE_SEC_INSTANT,
             vec![TimerId(0)],
             &mut core_ctx,
         );
         assert_eq!(bindings_ctx.now(), ONE_SEC_INSTANT);
+    }
+
+    #[test]
+    fn fake_timer_context_timer_types() {
+        let mut core_ctx = CoreCtx::default();
+        let mut bindings_ctx = FakeTimerCtx::<TimerId>::default();
+        assert_eq!(bindings_ctx.boot_now(), FakeInstant::default());
+
+        let mut mono = TimerContext::<MonotonicTimer>::new_timer(&mut bindings_ctx, TimerId(0));
+        let mut boot = TimerContext::<BootTimer>::new_timer(&mut bindings_ctx, TimerId(1));
+        let mut wake = TimerContext::<WakeTimer>::new_timer(&mut bindings_ctx, TimerId(2));
+
+        assert_eq!(
+            TimerContext::<MonotonicTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(1),
+                &mut mono
+            ),
+            None
+        );
+        assert_eq!(
+            TimerContext::<BootTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(2),
+                &mut boot
+            ),
+            None
+        );
+        assert_eq!(
+            TimerContext::<WakeTimer>::schedule_timer(
+                &mut bindings_ctx,
+                Duration::from_secs(3),
+                &mut wake
+            ),
+            None
+        );
+
+        assert_eq!(
+            bindings_ctx.timers_with_type(),
+            vec![
+                (FakeInstant::from(Duration::from_secs(3)), TimerId(2), FakeTimerType::Wake),
+                (FakeInstant::from(Duration::from_secs(2)), TimerId(1), FakeTimerType::Boot),
+                (FakeInstant::from(Duration::from_secs(1)), TimerId(0), FakeTimerType::Monotonic),
+            ]
+        );
+
+        assert_eq!(bindings_ctx.trigger_next_timer(&mut core_ctx), Some(TimerId(0)));
+        assert_eq!(bindings_ctx.trigger_next_timer(&mut core_ctx), Some(TimerId(1)));
+        assert_eq!(bindings_ctx.boot_now(), FakeInstant::from(Duration::from_secs(2)));
+        assert_eq!(bindings_ctx.trigger_next_timer(&mut core_ctx), Some(TimerId(2)));
+        assert_eq!(bindings_ctx.boot_now(), FakeInstant::from(Duration::from_secs(3)));
     }
 }

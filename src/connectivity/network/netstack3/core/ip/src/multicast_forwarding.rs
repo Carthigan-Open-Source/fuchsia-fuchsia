@@ -25,7 +25,7 @@ use net_types::ip::{GenericOverIp, Ip, IpVersionMarker};
 use netstack3_base::{
     AnyDevice, AtomicInstant, BindingsSyncTypes, CounterContext, DeviceIdContext, EventContext,
     HandleableTimer, InstantBindingsTypes, InstantContext, LocalFrameDestination, Marks,
-    TimerBindingsTypes, TimerContext, WeakDeviceIdentifier,
+    MonotonicTimer, TimerBindingsTypes, TimerContext, WeakDeviceIdentifier,
 };
 use packet_formats::ip::IpPacket;
 use zerocopy::SplitByteSlice;
@@ -54,7 +54,10 @@ impl<BT: InstantBindingsTypes + TimerBindingsTypes + BindingsSyncTypes>
 
 /// Required functionality for multicast forwarding provided by Bindings.
 pub trait MulticastForwardingBindingsContext<I: IpLayerIpExt, D>:
-    MulticastForwardingBindingsTypes + InstantContext + TimerContext + EventContext<IpLayerEvent<D, I>>
+    MulticastForwardingBindingsTypes
+    + InstantContext
+    + TimerContext<MonotonicTimer>
+    + EventContext<IpLayerEvent<D, I>>
 {
 }
 impl<
@@ -62,7 +65,7 @@ impl<
     D,
     BC: MulticastForwardingBindingsTypes
         + InstantContext
-        + TimerContext
+        + TimerContext<MonotonicTimer>
         + EventContext<IpLayerEvent<D, I>>,
 > MulticastForwardingBindingsContext<I, D> for BC
 {
