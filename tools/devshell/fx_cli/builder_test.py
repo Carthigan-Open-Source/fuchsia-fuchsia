@@ -4,6 +4,7 @@
 
 """Unit tests for fx_cli.builder."""
 
+import errno
 import hashlib
 import inspect
 import io
@@ -2168,6 +2169,607 @@ class BuilderHelpersTest(_BuilderTestBase):
             )
         self.assertEqual(completed.returncode, 0, msg=completed.stderr)
         self.assertIn("usage:", completed.stdout.lower())
+
+
+class SharedRuntimeFilePoolTest(_BuilderTestBase):
+    def _create_fake_bazel_runtime_tool(
+        self,
+        output_base: Path,
+        pkg_rel: str,
+        tool_name: str,
+        files: Mapping[str, tuple[bytes, int]],
+        symlinks: Mapping[str, Path] | None = None,
+    ) -> Path:
+        bin_dir = (
+            output_base / "execroot/_main/bazel-out/x86_64-opt/bin" / pkg_rel
+        )
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        built_bin = bin_dir / tool_name
+        built_bin.write_text(
+            f"#!/bin/bash\necho {tool_name}\n", encoding="utf-8"
+        )
+        built_bin.chmod(0o755)
+        rt_dir = bin_dir / f"{tool_name}{builder._RUNTIME_DIR_SUFFIX}"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        for rel_path, (content, mode) in files.items():
+            dst = rt_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+            dst.chmod(mode)
+        for rel_path, target in (symlinks or {}).items():
+            link = rt_dir / rel_path
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+        return built_bin
+
+    def test_stage_artifacts_atomically_deduplicates_large_runtime_files(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        bazel_top_dir = build_dir / "gen/build/bazel"
+        output_base = bazel_top_dir / "output_base"
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        py_bin_bytes = b"ELF_PY_BIN_" + (b"x" * min_size)
+        stdlib_zip_bytes = b"PK_STDLIB_" + (b"y" * min_size)
+        ext_target = self.fuchsia_dir / "out/default/external_large.bin"
+        ext_target.parent.mkdir(parents=True, exist_ok=True)
+        ext_large_bytes = b"EXT_LARGE_" + (b"z" * min_size)
+        ext_target.write_bytes(ext_large_bytes)
+        ext_target.chmod(0o755)
+
+        bin_a = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_a",
+            "tool-a",
+            {
+                "tool-a.runfiles/prebuilt_python/bin/python3.14": (
+                    py_bin_bytes,
+                    0o755,
+                ),
+                "tool-a.runfiles/prebuilt_python/lib/python314.zip": (
+                    stdlib_zip_bytes,
+                    0o644,
+                ),
+                "tool-a.runfiles/_main/tools/tool_a/main.py": (
+                    b"print('a')\n",
+                    0o644,
+                ),
+            },
+            symlinks={
+                "tool-a.runfiles/_main/tools/tool_a/ext.bin": ext_target,
+            },
+        )
+        bin_b = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_b",
+            "tool-b",
+            {
+                "tool-b.runfiles/prebuilt_python/bin/python3.14": (
+                    py_bin_bytes,
+                    0o755,
+                ),
+                "tool-b.runfiles/prebuilt_python/lib/python314.zip": (
+                    stdlib_zip_bytes,
+                    0o644,
+                ),
+                "tool-b.runfiles/_main/tools/tool_b/main.py": (
+                    b"print('b')\n",
+                    0o644,
+                ),
+            },
+        )
+        bin_vendor = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "vendor/example/tool_v",
+            "tool-v",
+            {
+                "tool-v.runfiles/prebuilt_python/bin/python3.14": (
+                    py_bin_bytes,
+                    0o755,
+                ),
+                "tool-v.runfiles/prebuilt_python/lib/python314.zip": (
+                    stdlib_zip_bytes,
+                    0o644,
+                ),
+            },
+        )
+
+        ctx = self._make_context(build_dir=build_dir)
+        core_install_dir = ctx.install_dir()
+        vendor_install_dir = ctx.install_dir(vendor="example")
+
+        rt_a = builder._stage_artifacts_atomically(
+            ctx, "tool-a", bin_a, core_install_dir, bazel_top_dir, build_dir
+        )
+        rt_b = builder._stage_artifacts_atomically(
+            ctx, "tool-b", bin_b, core_install_dir, bazel_top_dir, build_dir
+        )
+        rt_v = builder._stage_artifacts_atomically(
+            ctx,
+            "tool-v",
+            bin_vendor,
+            vendor_install_dir,
+            bazel_top_dir,
+            build_dir,
+        )
+
+        py_a = rt_a / "tool-a.runfiles/prebuilt_python/bin/python3.14"
+        py_b = rt_b / "tool-b.runfiles/prebuilt_python/bin/python3.14"
+        py_v = rt_v / "tool-v.runfiles/prebuilt_python/bin/python3.14"
+        zip_a = rt_a / "tool-a.runfiles/prebuilt_python/lib/python314.zip"
+        zip_b = rt_b / "tool-b.runfiles/prebuilt_python/lib/python314.zip"
+        zip_v = rt_v / "tool-v.runfiles/prebuilt_python/lib/python314.zip"
+        ext_a = rt_a / "tool-a.runfiles/_main/tools/tool_a/ext.bin"
+        small_a = rt_a / "tool-a.runfiles/_main/tools/tool_a/main.py"
+
+        for p in (py_a, py_b, py_v, zip_a, zip_b, zip_v, ext_a):
+            self.assertTrue(p.is_file())
+            self.assertFalse(p.is_symlink())
+
+        # Both core and vendor tools hardlink to the same shared pool inodes.
+        self.assertEqual(py_a.stat().st_ino, py_b.stat().st_ino)
+        self.assertEqual(py_a.stat().st_ino, py_v.stat().st_ino)
+        self.assertGreaterEqual(py_a.stat().st_nlink, 4)
+        self.assertTrue(bool(py_a.stat().st_mode & stat.S_IXUSR))
+        self.assertFalse(
+            bool(
+                py_a.stat().st_mode
+                & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            )
+        )
+
+        self.assertEqual(zip_a.stat().st_ino, zip_b.stat().st_ino)
+        self.assertEqual(zip_a.stat().st_ino, zip_v.stat().st_ino)
+        self.assertGreaterEqual(zip_a.stat().st_nlink, 4)
+        self.assertFalse(bool(zip_a.stat().st_mode & stat.S_IXUSR))
+        self.assertFalse(
+            bool(
+                zip_a.stat().st_mode
+                & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            )
+        )
+        self.assertEqual(zip_a.read_bytes(), stdlib_zip_bytes)
+
+        # External symlink materialized by materialize_ephemeral_symlinks is also pooled.
+        self.assertEqual(ext_a.read_bytes(), ext_large_bytes)
+        self.assertNotEqual(ext_a.stat().st_ino, ext_target.stat().st_ino)
+        self.assertEqual(ext_a.stat().st_nlink, 2)
+
+        # Small files remain unpooled.
+        self.assertEqual(small_a.stat().st_nlink, 1)
+
+        pool_dir = core_install_dir / builder._SHARED_RUNTIME_FILES_DIR_NAME
+        self.assertTrue(pool_dir.is_dir())
+        self.assertFalse(
+            (
+                vendor_install_dir / builder._SHARED_RUNTIME_FILES_DIR_NAME
+            ).exists()
+        )
+        self.assertTrue(
+            builder._staged_host_tool_is_intact(
+                "tool-a", core_install_dir / "tool-a"
+            )
+        )
+
+    def test_shared_runtime_file_pool_gc_and_rebuild_isolation(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        bazel_top_dir = build_dir / "gen/build/bazel"
+        output_base = bazel_top_dir / "output_base"
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        payload_v1 = b"V1_" + (b"a" * min_size)
+        payload_v2 = b"V2_" + (b"b" * min_size)
+
+        bin_a = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_a",
+            "tool-a",
+            {"lib/python314.zip": (payload_v1, 0o644)},
+        )
+        bin_b = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_b",
+            "tool-b",
+            {"lib/python314.zip": (payload_v1, 0o644)},
+        )
+
+        ctx = self._make_context(build_dir=build_dir)
+        install_dir = ctx.install_dir()
+        pool_dir = install_dir / builder._SHARED_RUNTIME_FILES_DIR_NAME
+
+        rt_a = builder._stage_artifacts_atomically(
+            ctx, "tool-a", bin_a, install_dir, bazel_top_dir, build_dir
+        )
+        rt_b = builder._stage_artifacts_atomically(
+            ctx, "tool-b", bin_b, install_dir, bazel_top_dir, build_dir
+        )
+
+        pool_entries_v1 = tuple(
+            p
+            for p in pool_dir.iterdir()
+            if p.name != builder._SHARED_RUNTIME_GC_LOCK_NAME
+        )
+        self.assertEqual(len(pool_entries_v1), 1)
+        pool_v1 = pool_entries_v1[0]
+        self.assertEqual(pool_v1.stat().st_nlink, 3)
+
+        # Create a stale temp file and a fresh temp file in pool_dir.
+        stale_tmp = pool_dir / ".stale.tmp.123"
+        stale_tmp.write_bytes(b"stale")
+        stale_mtime = 1.0
+        os.utime(stale_tmp, (stale_mtime, stale_mtime))
+        fresh_tmp = pool_dir / ".fresh.tmp.456"
+        fresh_tmp.write_bytes(b"fresh")
+
+        # Upgrade tool-a to payload_v2: tool-b keeps payload_v1 intact.
+        bin_a_v2 = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_a",
+            "tool-a",
+            {"lib/python314.zip": (payload_v2, 0o644)},
+        )
+        rt_a = builder._stage_artifacts_atomically(
+            ctx, "tool-a", bin_a_v2, install_dir, bazel_top_dir, build_dir
+        )
+        self.assertEqual((rt_a / "lib/python314.zip").read_bytes(), payload_v2)
+        self.assertEqual((rt_b / "lib/python314.zip").read_bytes(), payload_v1)
+        self.assertTrue(pool_v1.is_file())
+        self.assertEqual(pool_v1.stat().st_nlink, 2)
+        self.assertFalse(stale_tmp.exists())
+        self.assertTrue(fresh_tmp.is_file())
+
+        # Upgrade tool-b to payload_v2: pool_v1 has st_nlink == 1 and is GC'd.
+        bin_b_v2 = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_b",
+            "tool-b",
+            {"lib/python314.zip": (payload_v2, 0o644)},
+        )
+        rt_b = builder._stage_artifacts_atomically(
+            ctx, "tool-b", bin_b_v2, install_dir, bazel_top_dir, build_dir
+        )
+        self.assertFalse(pool_v1.exists())
+        pool_entries_v2 = tuple(
+            p
+            for p in pool_dir.iterdir()
+            if p.name != builder._SHARED_RUNTIME_GC_LOCK_NAME
+            and not p.name.startswith(".")
+        )
+        self.assertEqual(len(pool_entries_v2), 1)
+        self.assertEqual(pool_entries_v2[0].stat().st_nlink, 3)
+        self.assertEqual(
+            (rt_a / "lib/python314.zip").stat().st_ino,
+            (rt_b / "lib/python314.zip").stat().st_ino,
+        )
+
+    def test_shared_runtime_file_pool_modes_abfs_and_link_fallback(
+        self,
+    ) -> None:
+        pool_dir = self.fuchsia_dir / "out/_fx_host_tools/.shared"
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        identical_bytes = b"SAME_DATA_" + (b"m" * min_size)
+
+        # 1. Identical bytes with different executable bits get distinct pool entries.
+        src_ro = self.fuchsia_dir / "src_ro.zip"
+        src_ro.write_bytes(identical_bytes)
+        src_ro.chmod(0o644)
+        src_exec = self.fuchsia_dir / "src_exec.bin"
+        src_exec.write_bytes(identical_bytes)
+        src_exec.chmod(0o755)
+
+        dst_ro = self.fuchsia_dir / "dst_ro.zip"
+        dst_exec = self.fuchsia_dir / "dst_exec.bin"
+        builder._copy_file_abfs_aware(
+            src_ro, dst_ro, shared_files_root=pool_dir
+        )
+        builder._copy_file_abfs_aware(
+            src_exec, dst_exec, shared_files_root=pool_dir
+        )
+        self.assertNotEqual(dst_ro.stat().st_ino, dst_exec.stat().st_ino)
+        self.assertFalse(bool(dst_ro.stat().st_mode & stat.S_IXUSR))
+        self.assertTrue(bool(dst_exec.stat().st_mode & stat.S_IXUSR))
+
+        # 2. ABFS virtualized files are cloned via xattr without pooling/reading.
+        abfs_src = self.fuchsia_dir / "abfs_large.bin"
+        abfs_src.write_bytes(identical_bytes)
+        abfs_src.chmod(0o755)
+        abfs_dst = self.fuchsia_dir / "abfs_dst.bin"
+        xattr_calls: list[tuple[str, bytes]] = []
+
+        def fake_getxattr(path: object, attr: str) -> bytes:
+            if str(path) == str(abfs_src) and attr == "user.casfs.rbe_ari_hash":
+                return b"abcd" * 10 + b"\n"
+            raise OSError("No such attribute")
+
+        def fake_setxattr(path: object, attr: str, val: bytes) -> None:
+            xattr_calls.append((attr, val))
+
+        with mock.patch.object(
+            os, "getxattr", autospec=True, side_effect=fake_getxattr
+        ), mock.patch.object(
+            os, "setxattr", autospec=True, side_effect=fake_setxattr
+        ):
+            builder._copy_file_abfs_aware(
+                abfs_src, abfs_dst, shared_files_root=pool_dir
+            )
+        self.assertEqual(len(xattr_calls), 1)
+        self.assertEqual(xattr_calls[0][0], "casfs.ari_size")
+        self.assertEqual(abfs_dst.stat().st_nlink, 1)
+
+        # 3. os.link failure (e.g. EMLINK/EXDEV) falls back to copying cleanly.
+        dst_fallback = self.fuchsia_dir / "dst_fallback.zip"
+        with mock.patch.object(
+            os,
+            "link",
+            autospec=True,
+            side_effect=OSError(errno.EMLINK, "Too many links"),
+        ):
+            builder._copy_file_abfs_aware(
+                src_ro, dst_fallback, shared_files_root=pool_dir
+            )
+        self.assertTrue(dst_fallback.is_file())
+        self.assertEqual(dst_fallback.read_bytes(), identical_bytes)
+        self.assertEqual(dst_fallback.stat().st_nlink, 1)
+
+    def test_shared_runtime_file_pool_concurrent_race_and_gc_lock(self) -> None:
+        pool_dir = self.fuchsia_dir / "out/_fx_host_tools/.shared"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        payload = b"RACE_" + (b"r" * min_size)
+        src = self.fuchsia_dir / "src_race.zip"
+        src.write_bytes(payload)
+        src.chmod(0o644)
+
+        # 1. FileExistsError when publishing to pool links to winning pool inode.
+        real_link = os.link
+        winner_payload = b"WINNER_INODE_" + (b"r" * min_size)
+        dst = self.fuchsia_dir / "dst_race.zip"
+
+        def racing_link(
+            link_src: os.PathLike[str] | str,
+            link_dst: os.PathLike[str] | str,
+        ) -> None:
+            dst_path = Path(link_dst)
+            if (
+                dst_path.parent == pool_dir
+                and not dst_path.name.startswith(".")
+                and not dst_path.exists()
+            ):
+                dst_path.write_bytes(winner_payload)
+                dst_path.chmod(0o444)
+                raise FileExistsError(errno.EEXIST, "File exists")
+            real_link(link_src, link_dst)
+
+        with mock.patch.object(
+            os, "link", autospec=True, side_effect=racing_link
+        ):
+            builder._copy_file_abfs_aware(src, dst, shared_files_root=pool_dir)
+        self.assertEqual(dst.read_bytes(), winner_payload)
+        self.assertEqual(dst.stat().st_nlink, 2)
+        self.assertSequenceEqual(
+            tuple(
+                p
+                for p in pool_dir.iterdir()
+                if p.name.startswith(".")
+                and p.name != builder._SHARED_RUNTIME_GC_LOCK_NAME
+            ),
+            (),
+        )
+
+        # 2. Held LOCK_SH prevents _gc_shared_runtime_files from unlinking orphan entries.
+        orphan = pool_dir / ("f" * 64 + "-r")
+        orphan.write_bytes(b"orphan")
+        with builder._SharedFileReadLock() as read_lock:
+            read_lock.acquire(pool_dir)
+            builder._gc_shared_runtime_files(pool_dir)
+            self.assertTrue(orphan.is_file())
+
+        # Once LOCK_SH is released, orphan (st_nlink == 1) is unlinked.
+        builder._gc_shared_runtime_files(pool_dir)
+        self.assertFalse(orphan.exists())
+
+    def test_shared_runtime_file_pool_rejects_concurrent_src_modification(
+        self,
+    ) -> None:
+        pool_dir = self.fuchsia_dir / "out/_fx_host_tools/.shared"
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        payload_v1 = b"ORIG_V1_" + (b"a" * min_size)
+        payload_v2 = b"MUTATED_" + (b"b" * min_size)
+        digest_v1 = hashlib.sha256(payload_v1).hexdigest()
+
+        src = self.fuchsia_dir / "mutating.zip"
+        src.write_bytes(payload_v1)
+        src.chmod(0o644)
+        dst = self.fuchsia_dir / "dst_mutated.zip"
+
+        real_sha256_file = builder._sha256_file
+
+        def mutate_after_hash(path: Path) -> str:
+            digest = real_sha256_file(path)
+            if path == src:
+                path.write_bytes(payload_v2)
+            return digest
+
+        with mock.patch.object(
+            builder,
+            "_sha256_file",
+            autospec=True,
+            side_effect=mutate_after_hash,
+        ):
+            builder._copy_file_abfs_aware(src, dst, shared_files_root=pool_dir)
+
+        self.assertFalse((pool_dir / f"{digest_v1}-r").exists())
+        self.assertTrue(dst.is_file())
+        self.assertEqual(dst.read_bytes(), payload_v2)
+        self.assertEqual(dst.stat().st_nlink, 1)
+
+    def test_shared_runtime_file_pool_closes_tmp_fd_when_src_open_fails(
+        self,
+    ) -> None:
+        pool_dir = self.fuchsia_dir / "out/_fx_host_tools/.shared"
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        payload = b"VANISHING_" + (b"v" * min_size)
+        src = self.fuchsia_dir / "vanishing.zip"
+        src.write_bytes(payload)
+        src.chmod(0o644)
+        dst = self.fuchsia_dir / "dst_vanishing.zip"
+
+        real_sha256_file = builder._sha256_file
+        real_mkstemp = tempfile.mkstemp
+        captured_fds: list[int] = []
+
+        def unlink_after_hash(path: Path) -> str:
+            digest = real_sha256_file(path)
+            if path == src:
+                path.unlink()
+            return digest
+
+        def spy_mkstemp(
+            *, dir: str | None = None, prefix: str | None = None
+        ) -> tuple[int, str]:
+            fd, name = real_mkstemp(dir=dir, prefix=prefix)
+            captured_fds.append(fd)
+            return fd, name
+
+        try:
+            with mock.patch.object(
+                builder,
+                "_sha256_file",
+                autospec=True,
+                side_effect=unlink_after_hash,
+            ), mock.patch.object(
+                tempfile, "mkstemp", autospec=True, side_effect=spy_mkstemp
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    builder._copy_file_abfs_aware(
+                        src, dst, shared_files_root=pool_dir
+                    )
+            self.assertEqual(len(captured_fds), 1)
+            with self.assertRaises(OSError) as fd_exc:
+                os.fstat(captured_fds[0])
+            self.assertEqual(fd_exc.exception.errno, errno.EBADF)
+            self.assertSequenceEqual(
+                tuple(
+                    p
+                    for p in pool_dir.iterdir()
+                    if p.name != builder._SHARED_RUNTIME_GC_LOCK_NAME
+                ),
+                (),
+            )
+        finally:
+            for fd in captured_fds:
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    continue
+                os.close(fd)
+
+    def test_gc_shared_runtime_files_tolerates_unlink_oserror(self) -> None:
+        pool_dir = self.fuchsia_dir / "out/_fx_host_tools/.shared"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        orphan_locked = pool_dir / ("a" * 64 + "-r")
+        orphan_locked.write_bytes(b"locked")
+        orphan_removable = pool_dir / ("b" * 64 + "-r")
+        orphan_removable.write_bytes(b"removable")
+        stale_locked = pool_dir / ".locked.tmp.1"
+        stale_locked.write_bytes(b"stale-locked")
+        os.utime(stale_locked, (1.0, 1.0))
+
+        real_unlink = Path.unlink
+
+        def fail_some_unlinks(
+            self_path: Path, missing_ok: bool = False
+        ) -> None:
+            if self_path in (orphan_locked, stale_locked):
+                raise PermissionError(errno.EACCES, "Permission denied")
+            real_unlink(self_path, missing_ok=missing_ok)
+
+        with mock.patch.object(
+            Path, "unlink", autospec=True, side_effect=fail_some_unlinks
+        ):
+            builder._gc_shared_runtime_files(pool_dir)
+
+        self.assertTrue(orphan_locked.is_file())
+        self.assertTrue(stale_locked.is_file())
+        self.assertFalse(orphan_removable.exists())
+
+    def test_stage_artifacts_atomically_cleans_up_readonly_stage_dir_on_failure(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        bazel_top_dir = build_dir / "gen/build/bazel"
+        output_base = bazel_top_dir / "output_base"
+        min_size = builder._SHARED_RUNTIME_FILE_MIN_BYTES
+        large_bytes = b"RO_STAGE_" + (b"s" * min_size)
+
+        bin_a = self._create_fake_bazel_runtime_tool(
+            output_base,
+            "tools/tool_a",
+            "tool-a",
+            {
+                "ro_sub/a.bin": (large_bytes, 0o644),
+                "ro_sub/b.bin": (large_bytes, 0o644),
+            },
+        )
+        src_ro_sub = (
+            bin_a.parent / f"tool-a{builder._RUNTIME_DIR_SUFFIX}" / "ro_sub"
+        )
+        src_ro_sub.chmod(0o555)
+        ctx = self._make_context(build_dir=build_dir)
+        install_dir = ctx.install_dir()
+        pool_dir = install_dir / builder._SHARED_RUNTIME_FILES_DIR_NAME
+        digest = hashlib.sha256(large_bytes).hexdigest()
+
+        real_copy = builder._copy_file_abfs_aware
+        copy_calls = 0
+
+        def fail_on_second_copy(
+            src: os.PathLike[str] | str,
+            dst: os.PathLike[str] | str,
+            *,
+            follow_symlinks: bool = True,
+            shared_files_root: Path | None = None,
+            shared_read_lock: builder._SharedFileReadLock | None = None,
+        ) -> Path:
+            nonlocal copy_calls
+            if Path(src).name in ("a.bin", "b.bin"):
+                copy_calls += 1
+                if copy_calls == 2:
+                    raise PermissionError(
+                        errno.EACCES, "Simulated copy failure"
+                    )
+            return real_copy(
+                src,
+                dst,
+                follow_symlinks=follow_symlinks,
+                shared_files_root=shared_files_root,
+                shared_read_lock=shared_read_lock,
+            )
+
+        try:
+            with mock.patch.object(
+                builder,
+                "_copy_file_abfs_aware",
+                autospec=True,
+                side_effect=fail_on_second_copy,
+            ):
+                with self.assertRaises(builder.HostToolBuildError):
+                    builder._stage_artifacts_atomically(
+                        ctx,
+                        "tool-a",
+                        bin_a,
+                        install_dir,
+                        bazel_top_dir,
+                        build_dir,
+                    )
+
+            self.assertSequenceEqual(
+                tuple(p for p in install_dir.iterdir() if ".stage." in p.name),
+                (),
+            )
+            self.assertFalse((pool_dir / f"{digest}-r").exists())
+        finally:
+            src_ro_sub.chmod(0o755)
+            builder._make_dirs_writable(install_dir)
 
 
 if __name__ == "__main__":

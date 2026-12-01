@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
+import functools
 import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,7 +23,7 @@ import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, NoReturn, TextIO
+from typing import Any, NoReturn, Self, TextIO
 
 _LOCK_UTILS_REL_PATH = Path("build/scripts/lock_utils.py")
 
@@ -81,6 +84,11 @@ _DEFAULT_BAZEL_TOP_DIR_REL = Path("gen/build/bazel")
 _BAZEL_TOP_DIR_CFG_REL = Path("build/bazel/config/bazel_top_dir")
 _STAGED_HOST_TOOLS_DIR_NAME = "_fx_host_tools"
 _STAGED_HOST_TOOLS_REL_DIR = f"out/{_STAGED_HOST_TOOLS_DIR_NAME}"
+_SHARED_RUNTIME_FILES_DIR_NAME = ".shared"
+_SHARED_RUNTIME_FILE_MIN_BYTES = 1024 * 1024
+_SHARED_RUNTIME_GC_LOCK_NAME = ".gc.lock"
+_SHARED_RUNTIME_TMP_MAX_AGE_SECS = 3600
+_SHARED_RUNTIME_IO_CHUNK_BYTES = 1024 * 1024
 
 _RUNTIME_DIR_ALT_RE = re.compile(
     rb"/([A-Za-z0-9_.+-]+)" + re.escape(_RUNTIME_DIR_SUFFIX_BYTES)
@@ -524,32 +532,193 @@ def _prune_and_get_log_path(log_dir: Path, cmd_name: str) -> Path:
     return log_dir / f"{safe_name}.{ts}.{os.getpid()}.log"
 
 
+class _SharedFileReadLock:
+    """Lazy shared flock on `.shared/.gc.lock` held while staging a tool."""
+
+    def __init__(self) -> None:
+        self._file: TextIO | None = None
+
+    def acquire(self, shared_files_root: Path) -> None:
+        if self._file is not None:
+            return
+        shared_files_root.mkdir(parents=True, exist_ok=True)
+        lock_file = (shared_files_root / _SHARED_RUNTIME_GC_LOCK_NAME).open(
+            "a+", encoding="utf-8"
+        )
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+        except OSError:
+            lock_file.close()
+            raise
+        self._file = lock_file
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(_SHARED_RUNTIME_IO_CHUNK_BYTES):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _try_link_from_shared_pool(
+    src_path: Path,
+    src_stat: os.stat_result,
+    dst_path: Path,
+    shared_files_root: Path,
+    shared_read_lock: _SharedFileReadLock | None,
+) -> bool:
+    if shared_read_lock is not None:
+        shared_read_lock.acquire(shared_files_root)
+    else:
+        shared_files_root.mkdir(parents=True, exist_ok=True)
+
+    digest = _sha256_file(src_path)
+    is_exec = (src_stat.st_mode & 0o111) != 0
+    mode_tag = "x" if is_exec else "r"
+    pool_mode = 0o555 if is_exec else 0o444
+    pool_path = shared_files_root / f"{digest}-{mode_tag}"
+
+    if not (pool_path.is_file() and not pool_path.is_symlink()):
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(shared_files_root),
+            prefix=f".{digest}-{mode_tag}.tmp.",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            copy_hasher = hashlib.sha256()
+            with (
+                os.fdopen(tmp_fd, "wb") as tmp_f,
+                src_path.open("rb") as src_f,
+            ):
+                while chunk := src_f.read(_SHARED_RUNTIME_IO_CHUNK_BYTES):
+                    copy_hasher.update(chunk)
+                    tmp_f.write(chunk)
+            if copy_hasher.hexdigest() != digest:
+                return False
+            os.chmod(tmp_path, pool_mode)
+            try:
+                os.link(tmp_path, pool_path)
+            except FileExistsError:
+                if not (pool_path.is_file() and not pool_path.is_symlink()):
+                    return False
+            except OSError:
+                return False
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    if not (pool_path.is_file() and not pool_path.is_symlink()):
+        return False
+    try:
+        os.link(pool_path, dst_path)
+    except OSError:
+        return False
+    return True
+
+
+def _gc_shared_runtime_files(shared_files_root: Path) -> None:
+    if not shared_files_root.is_dir():
+        return
+    lock_path = shared_files_root / _SHARED_RUNTIME_GC_LOCK_NAME
+    try:
+        lock_file = lock_path.open("a+", encoding="utf-8")
+    except OSError:
+        return
+    with lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        now = time.time()
+        try:
+            entries = tuple(shared_files_root.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name == _SHARED_RUNTIME_GC_LOCK_NAME:
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if entry.name.startswith("."):
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and now - st.st_mtime >= _SHARED_RUNTIME_TMP_MAX_AGE_SECS
+                ):
+                    try:
+                        entry.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink <= 1:
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+
 def _copy_file_abfs_aware(
     src: str | os.PathLike[str],
     dst: str | os.PathLike[str],
     *,
     follow_symlinks: bool = True,
+    shared_files_root: Path | None = None,
+    shared_read_lock: _SharedFileReadLock | None = None,
 ) -> Path:
     src_path = Path(src)
     dst_path = Path(dst)
-    for prefix in ("user.casfs.", "casfs."):
-        try:
-            ari_hash = os.getxattr(src_path, f"{prefix}rbe_ari_hash")
-            if ari_hash:
-                fsize = src_path.stat().st_size
-                ari_str = f"rbe:{ari_hash.decode('utf-8', errors='ignore').strip()}:{fsize}:{fsize}"
+    if not follow_symlinks and src_path.is_symlink():
+        dst_path.unlink(missing_ok=True)
+        shutil.copy2(src_path, dst_path, follow_symlinks=False)
+        return dst_path
+
+    src_stat = src_path.stat()
+    is_regular = stat.S_ISREG(src_stat.st_mode)
+    if is_regular:
+        for prefix in ("user.casfs.", "casfs."):
+            try:
+                ari_hash = os.getxattr(src_path, f"{prefix}rbe_ari_hash")
+                if ari_hash:
+                    fsize = src_stat.st_size
+                    ari_str = f"rbe:{ari_hash.decode('utf-8', errors='ignore').strip()}:{fsize}:{fsize}"
+                    dst_path.unlink(missing_ok=True)
+                    dst_path.touch()
+                    shutil.copymode(
+                        src_path, dst_path, follow_symlinks=follow_symlinks
+                    )
+                    os.chmod(dst_path, os.stat(dst_path).st_mode | 0o200)
+                    os.setxattr(
+                        dst_path, "casfs.ari_size", ari_str.encode("utf-8")
+                    )
+                    return dst_path
+            except OSError:
                 dst_path.unlink(missing_ok=True)
-                dst_path.touch()
-                shutil.copymode(
-                    src_path, dst_path, follow_symlinks=follow_symlinks
-                )
-                os.chmod(dst_path, os.stat(dst_path).st_mode | 0o200)
-                os.setxattr(dst_path, "casfs.ari_size", ari_str.encode("utf-8"))
-                return dst_path
-        except OSError:
-            dst_path.unlink(missing_ok=True)
-            continue
+                continue
     dst_path.unlink(missing_ok=True)
+    if (
+        shared_files_root is not None
+        and is_regular
+        and src_stat.st_size >= _SHARED_RUNTIME_FILE_MIN_BYTES
+    ):
+        resolved_src = src_path.resolve() if follow_symlinks else src_path
+        if _try_link_from_shared_pool(
+            resolved_src,
+            src_stat,
+            dst_path,
+            shared_files_root,
+            shared_read_lock,
+        ):
+            return dst_path
+
     shutil.copy2(src_path, dst_path, follow_symlinks=follow_symlinks)
     try:
         os.chmod(dst_path, os.stat(dst_path).st_mode | 0o200)
@@ -627,6 +796,9 @@ def materialize_ephemeral_symlinks(
     build_dir: Path | None = None,
     depth: int = 0,
     root_rt_dir: Path | None = None,
+    *,
+    shared_files_root: Path | None = None,
+    shared_read_lock: _SharedFileReadLock | None = None,
 ) -> None:
     """Dereference symlinks pointing outside stage_rt_dir while keeping internal relative symlinks."""
     if not stage_rt_dir.is_dir() or depth > 8:
@@ -697,11 +869,16 @@ def materialize_ephemeral_symlinks(
 
         link.unlink()
         if resolved.is_dir():
+            copy_fn = functools.partial(
+                _copy_file_abfs_aware,
+                shared_files_root=shared_files_root,
+                shared_read_lock=shared_read_lock,
+            )
             shutil.copytree(
                 resolved,
                 link,
                 symlinks=True,
-                copy_function=_copy_file_abfs_aware,
+                copy_function=copy_fn,
             )
             _make_dirs_writable(link)
             materialize_ephemeral_symlinks(
@@ -712,9 +889,16 @@ def materialize_ephemeral_symlinks(
                 build_dir=build_dir,
                 depth=depth + 1,
                 root_rt_dir=real_root,
+                shared_files_root=shared_files_root,
+                shared_read_lock=shared_read_lock,
             )
         else:
-            _copy_file_abfs_aware(resolved, link)
+            _copy_file_abfs_aware(
+                resolved,
+                link,
+                shared_files_root=shared_files_root,
+                shared_read_lock=shared_read_lock,
+            )
 
 
 def _check_not_recursive_build(
@@ -1003,69 +1187,89 @@ def _stage_artifacts_atomically(
     src_runtime_dir = bazel_pkg_bin / rt_dir_name
     dst_runtime_dir = install_dir / rt_dir_name
 
+    shared_root_base = context.install_dir()
+    if install_dir == shared_root_base or install_dir.is_relative_to(
+        shared_root_base
+    ):
+        pool_base = shared_root_base
+    else:
+        pool_base = install_dir
+    shared_files_root = pool_base / _SHARED_RUNTIME_FILES_DIR_NAME
+
     install_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(
         tempfile.mkdtemp(dir=str(install_dir), prefix=f".{cmd_name}.stage.")
     )
     try:
-        try:
-            staged_bin = stage_dir / cmd_name
-            _copy_file_abfs_aware(built_bin_path, staged_bin)
-            os.chmod(staged_bin, 0o755)
+        with _SharedFileReadLock() as shared_read_lock:
+            try:
+                staged_bin = stage_dir / cmd_name
+                _copy_file_abfs_aware(built_bin_path, staged_bin)
+                os.chmod(staged_bin, 0o755)
 
-            has_rt = False
-            if src_runtime_dir.is_dir():
-                has_rt = True
-                stage_rt_dir = stage_dir / rt_dir_name
-                shutil.copytree(
-                    src_runtime_dir,
-                    stage_rt_dir,
-                    symlinks=True,
-                    copy_function=_copy_file_abfs_aware,
-                )
-                _make_dirs_writable(stage_rt_dir)
-                materialize_ephemeral_symlinks(
-                    stage_rt_dir,
-                    fuchsia_dir=context.fuchsia_dir,
-                    bazel_top_dir=bazel_top_dir,
-                    out_dir=context.out_dir,
-                    build_dir=build_dir,
-                )
+                has_rt = False
+                if src_runtime_dir.is_dir():
+                    has_rt = True
+                    stage_rt_dir = stage_dir / rt_dir_name
+                    copy_fn = functools.partial(
+                        _copy_file_abfs_aware,
+                        shared_files_root=shared_files_root,
+                        shared_read_lock=shared_read_lock,
+                    )
+                    shutil.copytree(
+                        src_runtime_dir,
+                        stage_rt_dir,
+                        symlinks=True,
+                        copy_function=copy_fn,
+                    )
+                    _make_dirs_writable(stage_rt_dir)
+                    materialize_ephemeral_symlinks(
+                        stage_rt_dir,
+                        fuchsia_dir=context.fuchsia_dir,
+                        bazel_top_dir=bazel_top_dir,
+                        out_dir=context.out_dir,
+                        build_dir=build_dir,
+                        shared_files_root=shared_files_root,
+                        shared_read_lock=shared_read_lock,
+                    )
 
-            # Atomic swap
-            old_rt: Path | None = None
-            if dst_runtime_dir.is_symlink():
-                dst_runtime_dir.unlink(missing_ok=True)
-            elif dst_runtime_dir.is_dir():
-                old_rt = install_dir / f".{rt_dir_name}.old.{os.getpid()}"
-                if old_rt.is_dir() and not old_rt.is_symlink():
-                    _make_dirs_writable(old_rt)
-                shutil.rmtree(old_rt, ignore_errors=True)
-                dst_runtime_dir.rename(old_rt)
+                # Atomic swap
+                old_rt: Path | None = None
+                if dst_runtime_dir.is_symlink():
+                    dst_runtime_dir.unlink(missing_ok=True)
+                elif dst_runtime_dir.is_dir():
+                    old_rt = install_dir / f".{rt_dir_name}.old.{os.getpid()}"
+                    if old_rt.is_dir() and not old_rt.is_symlink():
+                        _make_dirs_writable(old_rt)
+                    shutil.rmtree(old_rt, ignore_errors=True)
+                    dst_runtime_dir.rename(old_rt)
 
-            if has_rt:
-                (stage_dir / rt_dir_name).rename(dst_runtime_dir)
-
-            staged_bin.replace(tool_bin)
-            if old_rt is not None:
-                _make_dirs_writable(old_rt)
-                shutil.rmtree(old_rt, ignore_errors=True)
-
-            if rt_dir_name != cmd_rt_dir_name:
-                link = install_dir / cmd_rt_dir_name
-                if link.is_symlink() or link.is_file():
-                    link.unlink(missing_ok=True)
-                elif link.is_dir():
-                    _make_dirs_writable(link)
-                    shutil.rmtree(link, ignore_errors=True)
                 if has_rt:
-                    link.symlink_to(rt_dir_name)
-        except (OSError, shutil.Error) as exc:
-            raise HostToolBuildError(
-                f"Staging failed for '{cmd_name}': {exc}"
-            ) from exc
+                    (stage_dir / rt_dir_name).rename(dst_runtime_dir)
+
+                staged_bin.replace(tool_bin)
+                if old_rt is not None:
+                    _make_dirs_writable(old_rt)
+                    shutil.rmtree(old_rt, ignore_errors=True)
+
+                if rt_dir_name != cmd_rt_dir_name:
+                    link = install_dir / cmd_rt_dir_name
+                    if link.is_symlink() or link.is_file():
+                        link.unlink(missing_ok=True)
+                    elif link.is_dir():
+                        _make_dirs_writable(link)
+                        shutil.rmtree(link, ignore_errors=True)
+                    if has_rt:
+                        link.symlink_to(rt_dir_name)
+            except (OSError, shutil.Error) as exc:
+                raise HostToolBuildError(
+                    f"Staging failed for '{cmd_name}': {exc}"
+                ) from exc
     finally:
+        if stage_dir.is_dir() and not stage_dir.is_symlink():
+            _make_dirs_writable(stage_dir)
         shutil.rmtree(stage_dir, ignore_errors=True)
+        _gc_shared_runtime_files(shared_files_root)
     return dst_runtime_dir
 
 
