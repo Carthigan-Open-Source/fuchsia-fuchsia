@@ -113,7 +113,7 @@ mod tests {
     use crate::{ChangeCommitError, ChangeValidationError};
     use assert_matches::assert_matches;
 
-    #[fuchsia::test(threads = 2)]
+    #[fuchsia::test]
     async fn controller_push_changes_reports_invalid_change() {
         let (control_sync, request_stream) =
             fidl::endpoints::create_sync_proxy_and_stream::<fnet_filter::ControlMarker>();
@@ -131,22 +131,25 @@ mod tests {
             .await;
         });
 
-        let mut controller = Controller::new(
-            &control_sync,
-            &ControllerId(String::from("test")),
-            zx::MonotonicInstant::INFINITE,
-        )
-        .expect("create controller");
-        let result = controller.push_changes(
-            vec![
-                Change::Create(test_resource()),
-                // We fake the server response to say this is invalid even
-                // though it really isn't.
-                Change::Create(pretend_invalid_resource()),
-                Change::Remove(test_resource_id()),
-            ],
-            zx::MonotonicInstant::INFINITE,
-        );
+        let result = fuchsia_async::unblock(move || {
+            let mut controller = Controller::new(
+                &control_sync,
+                &ControllerId(String::from("test")),
+                zx::MonotonicInstant::INFINITE,
+            )
+            .expect("create controller");
+            controller.push_changes(
+                vec![
+                    Change::Create(test_resource()),
+                    // We fake the server response to say this is invalid even
+                    // though it really isn't.
+                    Change::Create(pretend_invalid_resource()),
+                    Change::Remove(test_resource_id()),
+                ],
+                zx::MonotonicInstant::INFINITE,
+            )
+        })
+        .await;
 
         assert_matches!(
             result,
@@ -159,7 +162,7 @@ mod tests {
         run_controller.await;
     }
 
-    #[fuchsia::test(threads = 2)]
+    #[fuchsia::test]
     async fn controller_commit_reports_invalid_change() {
         let (control_sync, request_stream) =
             fidl::endpoints::create_sync_proxy_and_stream::<fnet_filter::ControlMarker>();
@@ -182,24 +185,27 @@ mod tests {
             .await;
         });
 
-        let mut controller = Controller::new(
-            &control_sync,
-            &ControllerId(String::from("test")),
-            zx::MonotonicInstant::INFINITE,
-        )
-        .expect("create controller");
-        controller
-            .push_changes(
-                vec![
-                    Change::Create(test_resource()),
-                    Change::Remove(unknown_resource_id()),
-                    Change::Remove(test_resource_id()),
-                ],
+        let result = fuchsia_async::unblock(move || {
+            let mut controller = Controller::new(
+                &control_sync,
+                &ControllerId(String::from("test")),
                 zx::MonotonicInstant::INFINITE,
             )
-            .expect("push changes");
+            .expect("create controller");
+            controller
+                .push_changes(
+                    vec![
+                        Change::Create(test_resource()),
+                        Change::Remove(unknown_resource_id()),
+                        Change::Remove(test_resource_id()),
+                    ],
+                    zx::MonotonicInstant::INFINITE,
+                )
+                .expect("push changes");
 
-        let result = controller.commit(zx::MonotonicInstant::INFINITE);
+            controller.commit(zx::MonotonicInstant::INFINITE)
+        })
+        .await;
         assert_matches!(
             result,
             Err(CommitError::ErrorOnChange(errors)) if errors == vec![(
