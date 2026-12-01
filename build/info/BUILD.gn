@@ -7,21 +7,51 @@ import("//build/bazel/bazel_inputs.gni")
 import("//build/info/info.gni")
 
 if (current_toolchain == default_toolchain) {
+  # LINT.IfChange(build_info_config_json)
+  _build_info = read_file("$root_build_dir/build_info_config.json", "json")
+
+  generated_file("integration_commit_hash") {
+    visibility = [ ":*" ]
+    outputs = [ build_info_files.integration_commit_hash ]
+    contents = [ _build_info.integration_commit_hash ]
+  }
+
+  generated_file("integration_commit_stamp") {
+    visibility = [ ":*" ]
+    outputs = [ build_info_files.integration_commit_stamp ]
+    contents = [ _build_info.integration_commit_stamp ]
+  }
+
+  generated_file("integration_daily_commit_hash") {
+    visibility = [
+      ":*",
+      "//build/sdk/*",
+      "//sdk/*",
+    ]
+    outputs = [ build_info_files.integration_daily_commit_hash ]
+    contents = [ _build_info.integration_daily_commit_hash ]
+  }
+
+  generated_file("integration_daily_commit_stamp") {
+    visibility = [
+      ":*",
+      "//build/sdk/*",
+      "//sdk/*",
+    ]
+    outputs = [ build_info_files.integration_daily_commit_stamp ]
+    contents = [ _build_info.integration_daily_commit_stamp ]
+  }
+
+  # LINT.ThenChange(//build/regenerator.py:build_info_config_json)
+
   group("build_info_files") {
     public_deps = [
+      ":integration_daily_commit_hash",
+      ":integration_daily_commit_stamp",
       ":latest-commit-date-and-hash",
       ":version",
     ]
   }
-
-  # Ensure this action is invoked if integration HEAD moves
-  _inputs = [
-    # LINT.IfChange
-    "//build/info/jiri_generated/integration_commit_hash.txt",
-    "//build/info/jiri_generated/integration_commit_stamp.txt",
-
-    # LINT.ThenChange(//build/info/create_jiri_hook_files.sh)
-  ]
 
   # LINT.IfChange
   action("latest-commit-date-and-hash") {
@@ -30,7 +60,14 @@ if (current_toolchain == default_toolchain) {
       "bootfs/*",
     ]
 
-    inputs = _inputs
+    deps = [
+      ":integration_commit_hash",
+      ":integration_commit_stamp",
+    ]
+    inputs = [
+      build_info_files.integration_commit_hash,
+      build_info_files.integration_commit_stamp,
+    ]
     outputs = [
       build_info_files.latest_commit_date,
       build_info_files.minimum_utc_stamp,

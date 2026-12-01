@@ -33,6 +33,9 @@ if (build_info_product == "core_size_limits") {
   build_info_product = "core_with_minfs"
 }
 
+_default_build_info_gen_dir =
+    get_label_info("//build/info($default_toolchain)", "target_gen_dir")
+
 build_info_files = {
   product = "$root_build_dir/product.txt"
   board = "$root_build_dir/board.txt"
@@ -46,6 +49,15 @@ build_info_files = {
   latest_commit_hash = "$root_build_dir/latest-commit-hash.txt"
   latest_commit_date = "$root_build_dir/latest-commit-date.txt"
   minimum_utc_stamp = "$root_build_dir/minimum-utc-stamp.txt"
+
+  integration_commit_hash =
+      "$_default_build_info_gen_dir/integration_commit_hash.txt"
+  integration_commit_stamp =
+      "$_default_build_info_gen_dir/integration_commit_stamp.txt"
+  integration_daily_commit_hash =
+      "$_default_build_info_gen_dir/integration_daily_commit_hash.txt"
+  integration_daily_commit_stamp =
+      "$_default_build_info_gen_dir/integration_daily_commit_stamp.txt"
 }
 
 default_product_build_info = {

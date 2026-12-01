@@ -1143,7 +1143,7 @@ def write_build_info_config(
         build_dir / "build_info_config.json",
         json.dumps(build_info, indent=2) + "\n",
     )
-    # LINT.ThenChange(//build/subbuild.py:build_info_config_json)
+    # LINT.ThenChange(//build/info/BUILD.gn:build_info_config_json, //build/subbuild.py:build_info_config_json)
 
     return frozenset(watched_inputs)
 

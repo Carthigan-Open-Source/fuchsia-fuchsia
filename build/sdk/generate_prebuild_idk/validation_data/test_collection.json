@@ -835,8 +835,8 @@
     "atom_type": "version_history",
     "category": "partner",
     "prebuild_info": {
-      "daily_commit_hash_file": "../../build/info/jiri_generated/integration_daily_commit_hash.txt",
-      "daily_commit_timestamp_file": "../../build/info/jiri_generated/integration_daily_commit_stamp.txt",
+      "daily_commit_hash_file": "gen/build/info/integration_daily_commit_hash.txt",
+      "daily_commit_timestamp_file": "gen/build/info/integration_daily_commit_stamp.txt",
       "source": "../../sdk/version_history.json"
     }
   },
