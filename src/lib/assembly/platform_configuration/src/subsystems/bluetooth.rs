@@ -8,11 +8,32 @@ use assembly_constants::BoardFeature;
 use crate::subsystems::prelude::*;
 use assembly_config_capabilities::{Config, ConfigValueType};
 use assembly_config_schema::platform_settings::bluetooth_config::{
-    A2dpConfig, A2dpSinkAndSource, A2dpSinkAndSourceConfig, A2dpSinkAndSourceDefaultEnabled,
-    A2dpSourceOnly, AudioGatewayConfig, BluetoothConfig, BluetoothProfilesConfig, HandsFreeConfig,
-    HfpCodecId, Snoop,
+    A2dpConfig, A2dpConfigEnabled, A2dpSinkAndSource, A2dpSinkAndSourceConfig,
+    A2dpSinkAndSourceDefaultEnabled, A2dpSourceFlushTimeout, A2dpSourceOnly, AudioGatewayConfig,
+    BluetoothConfig, BluetoothProfilesConfig, HandsFreeConfig, HfpCodecId, Snoop,
 };
 use assembly_config_schema::platform_settings::media_config::{AudioConfig, PlatformMediaConfig};
+
+fn a2dp_source_flush_timeout_config(a2dp: &A2dpConfigEnabled) -> anyhow::Result<Config> {
+    // Matches MAX_SOURCE_FLUSH_TIMEOUT_MS in bt-a2dp/src/config.rs (Core Spec Vol 4, Part E,
+    // Sec 7.3.30).
+    const MAX_A2DP_SOURCE_FLUSH_TIMEOUT_MS: u16 = 1279;
+    if !a2dp.source_enabled() && a2dp.source_flush_timeout != A2dpSourceFlushTimeout::Default {
+        return Err(format_err!(
+            "a2dp.source_flush_timeout cannot be set when A2DP source is disabled"
+        ));
+    }
+    match a2dp.source_flush_timeout {
+        A2dpSourceFlushTimeout::Default => Ok(Config::new_void()),
+        A2dpSourceFlushTimeout::Disabled => Ok(Config::new(ConfigValueType::Uint32, 0u32.into())),
+        A2dpSourceFlushTimeout::Configured(ms) if ms.get() <= MAX_A2DP_SOURCE_FLUSH_TIMEOUT_MS => {
+            Ok(Config::new(ConfigValueType::Uint32, u32::from(ms.get()).into()))
+        }
+        A2dpSourceFlushTimeout::Configured(ms) => Err(format_err!(
+            "a2dp.source_flush_timeout ({ms} ms) exceeds HCI maximum ({MAX_A2DP_SOURCE_FLUSH_TIMEOUT_MS} ms)"
+        )),
+    }
+}
 
 fn get_source_type_str(sink_and_source: &A2dpSinkAndSourceConfig) -> String {
     match sink_and_source {
@@ -234,6 +255,10 @@ impl DefineSubsystemConfiguration<(&BluetoothConfig, &PlatformMediaConfig)>
                     get_source_type_str(&a2dp.sink_and_source).into(),
                 ),
             )?;
+            builder.set_config_capability(
+                "fuchsia.bluetooth.SourceFlushTimeout",
+                a2dp_source_flush_timeout_config(&a2dp)?,
+            )?;
         }
         if profiles.avrcp.enabled {
             builder.platform_bundle("bluetooth_avrcp")?;
@@ -336,6 +361,8 @@ impl DefineSubsystemConfiguration<(&BluetoothConfig, &PlatformMediaConfig)>
 mod tests {
     use super::*;
 
+    use std::num::NonZeroU16;
+
     use assembly_config_schema::platform_settings::bluetooth_config::{
         A2dpSinkAndSource, A2dpSinkAndSourceConfig, A2dpSinkAndSourceDefaultEnabled, A2dpSinkOnly,
         A2dpSinkType, A2dpSourceOnly, A2dpSourceType,
@@ -360,5 +387,66 @@ mod tests {
         let config =
             A2dpSinkAndSourceConfig::Sink(A2dpSinkOnly { sink: A2dpSinkType::MediaPlayer });
         assert_eq!(get_source_type_str(&config), "none");
+    }
+
+    #[test]
+    fn test_a2dp_source_flush_timeout_config() {
+        let with_source = |source_flush_timeout| A2dpConfigEnabled {
+            sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
+                source: A2dpSourceType::Offload,
+            }),
+            source_flush_timeout,
+        };
+        assert_eq!(
+            a2dp_source_flush_timeout_config(&with_source(A2dpSourceFlushTimeout::Default))
+                .unwrap(),
+            Config::new_void()
+        );
+        assert_eq!(
+            a2dp_source_flush_timeout_config(&with_source(A2dpSourceFlushTimeout::Disabled))
+                .unwrap(),
+            Config::new(ConfigValueType::Uint32, 0u32.into())
+        );
+        assert_eq!(
+            a2dp_source_flush_timeout_config(&with_source(A2dpSourceFlushTimeout::Configured(
+                NonZeroU16::new(500).unwrap(),
+            )))
+            .unwrap(),
+            Config::new(ConfigValueType::Uint32, 500u32.into())
+        );
+        assert_eq!(
+            a2dp_source_flush_timeout_config(&with_source(A2dpSourceFlushTimeout::Configured(
+                NonZeroU16::new(1279).unwrap(),
+            )))
+            .unwrap(),
+            Config::new(ConfigValueType::Uint32, 1279u32.into())
+        );
+        assert!(
+            a2dp_source_flush_timeout_config(&with_source(A2dpSourceFlushTimeout::Configured(
+                NonZeroU16::new(1280).unwrap(),
+            )))
+            .is_err()
+        );
+
+        // When A2DP source is disabled, Default is allowed, but explicit values are rejected.
+        let sink_only = |source_flush_timeout| A2dpConfigEnabled {
+            sink_and_source: A2dpSinkAndSourceConfig::Sink(A2dpSinkOnly {
+                sink: A2dpSinkType::MediaPlayer,
+            }),
+            source_flush_timeout,
+        };
+        assert_eq!(
+            a2dp_source_flush_timeout_config(&sink_only(A2dpSourceFlushTimeout::Default)).unwrap(),
+            Config::new_void()
+        );
+        assert!(
+            a2dp_source_flush_timeout_config(&sink_only(A2dpSourceFlushTimeout::Disabled)).is_err()
+        );
+        assert!(
+            a2dp_source_flush_timeout_config(&sink_only(A2dpSourceFlushTimeout::Configured(
+                NonZeroU16::new(500).unwrap(),
+            )))
+            .is_err()
+        );
     }
 }

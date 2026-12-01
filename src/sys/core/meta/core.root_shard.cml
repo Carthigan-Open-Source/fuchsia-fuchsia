@@ -83,6 +83,7 @@
                 "fuchsia.bluetooth.Rfcomm",
                 "fuchsia.bluetooth.ScoOffloadPathIndex",
                 "fuchsia.bluetooth.ServiceDescription",
+                "fuchsia.bluetooth.SourceFlushTimeout",
                 "fuchsia.bluetooth.SourceType",
                 "fuchsia.bluetooth.VendorId",
                 "fuchsia.bluetooth.Version",

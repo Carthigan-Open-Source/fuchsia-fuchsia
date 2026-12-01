@@ -4,6 +4,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
 
 /// Specifies the configuration for the Bluetooth Snoop component (`bt-snoop`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
@@ -42,16 +43,38 @@ impl A2dpConfig {
     }
 }
 
+/// Configuration for the automatic flush timeout on A2DP source L2CAP media transport channels.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum A2dpSourceFlushTimeout {
+    /// Use `bt-a2dp`'s built-in default (100 ms).
+    #[default]
+    Default,
+    /// Disable automatic flushing (packets are sent as non-flushable).
+    Disabled,
+    /// Set the automatic flush timeout in milliseconds (1..=1279, matching
+    /// `MAX_SOURCE_FLUSH_TIMEOUT_MS` in `bt-a2dp/src/config.rs` per Core Spec Vol 4, Part E,
+    /// Sec 7.3.30).
+    Configured(#[schemars(range(max = 1279))] NonZeroU16),
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 pub struct A2dpConfigEnabled {
     // TODO(https://fxbug.dev/434204218): remove this field in favor of following
     #[serde(flatten)]
     pub sink_and_source: A2dpSinkAndSourceConfig,
+    /// Automatic flush timeout configuration for A2DP source L2CAP media transport channels.
+    #[serde(default, skip_serializing_if = "crate::common::is_default")]
+    pub source_flush_timeout: A2dpSourceFlushTimeout,
 }
 
 impl A2dpConfigEnabled {
     pub fn sink_enabled(&self) -> bool {
         self.sink_and_source.sink_enabled()
+    }
+
+    pub fn source_enabled(&self) -> bool {
+        self.sink_and_source.source_enabled()
     }
 }
 
@@ -61,6 +84,7 @@ impl Default for A2dpConfigEnabled {
             sink_and_source: A2dpSinkAndSourceConfig::Enabled(A2dpSinkAndSourceDefaultEnabled {
                 enabled: false,
             }),
+            source_flush_timeout: A2dpSourceFlushTimeout::Default,
         }
     }
 }
@@ -81,6 +105,15 @@ impl A2dpSinkAndSourceConfig {
             self,
             Self::Enabled(A2dpSinkAndSourceDefaultEnabled { enabled: true })
                 | Self::Sink(_)
+                | Self::SinkAndSource(_)
+        )
+    }
+
+    pub fn source_enabled(&self) -> bool {
+        matches!(
+            self,
+            Self::Enabled(A2dpSinkAndSourceDefaultEnabled { enabled: true })
+                | Self::Source(_)
                 | Self::SinkAndSource(_)
         )
     }
@@ -666,6 +699,7 @@ mod tests {
                         sink: A2dpSinkType::MediaPlayer,
                         source: A2dpSourceType::AudioOut,
                     }),
+                    source_flush_timeout: A2dpSourceFlushTimeout::Default,
                 }),
                 rfcomm: RfcommConfig::Enabled(RfcommEnabledConfig::default()),
                 ..Default::default()
@@ -776,6 +810,7 @@ mod tests {
                 sink_and_source: A2dpSinkAndSourceConfig::Enabled(
                     A2dpSinkAndSourceDefaultEnabled { enabled: true },
                 ),
+                source_flush_timeout: A2dpSourceFlushTimeout::Default,
             }),
             avrcp: AvrcpConfig { enabled: true },
             did: DeviceIdConfig {
@@ -878,6 +913,7 @@ mod tests {
                 sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
                     source: A2dpSourceType::Offload,
                 }),
+                source_flush_timeout: A2dpSourceFlushTimeout::Default,
             }),
             rfcomm: RfcommConfig::Enabled(RfcommEnabledConfig::default()),
             ..Default::default()
@@ -1152,5 +1188,67 @@ mod tests {
             panic!("expected standard config");
         };
         assert_eq!(core.scan.batch_max_read_delay_seconds, 3);
+    }
+
+    #[test]
+    fn test_deserialize_a2dp_source_flush_timeout() {
+        let json_disabled = serde_json::json!({
+            "type": "standard",
+            "profiles": {
+                "a2dp": {
+                    "source": "offload",
+                    "source_flush_timeout": "disabled"
+                }
+            }
+        });
+        let parsed: BluetoothConfig = serde_json::from_value(json_disabled).unwrap();
+        let BluetoothConfig::Standard { profiles, .. } = parsed else {
+            panic!("expected standard config");
+        };
+        assert_eq!(
+            profiles.a2dp,
+            A2dpConfig::Enabled(A2dpConfigEnabled {
+                sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
+                    source: A2dpSourceType::Offload,
+                }),
+                source_flush_timeout: A2dpSourceFlushTimeout::Disabled,
+            })
+        );
+
+        let json_configured = serde_json::json!({
+            "type": "standard",
+            "profiles": {
+                "a2dp": {
+                    "source": "offload",
+                    "source_flush_timeout": { "configured": 500 }
+                }
+            }
+        });
+        let parsed: BluetoothConfig = serde_json::from_value(json_configured).unwrap();
+        let BluetoothConfig::Standard { profiles, .. } = parsed else {
+            panic!("expected standard config");
+        };
+        assert_eq!(
+            profiles.a2dp,
+            A2dpConfig::Enabled(A2dpConfigEnabled {
+                sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
+                    source: A2dpSourceType::Offload,
+                }),
+                source_flush_timeout: A2dpSourceFlushTimeout::Configured(
+                    NonZeroU16::new(500).unwrap()
+                ),
+            })
+        );
+
+        let json_zero = serde_json::json!({
+            "type": "standard",
+            "profiles": {
+                "a2dp": {
+                    "source": "offload",
+                    "source_flush_timeout": { "configured": 0 }
+                }
+            }
+        });
+        assert!(serde_json::from_value::<BluetoothConfig>(json_zero).is_err());
     }
 }

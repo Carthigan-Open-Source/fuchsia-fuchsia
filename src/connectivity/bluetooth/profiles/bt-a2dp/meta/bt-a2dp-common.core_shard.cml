@@ -81,6 +81,7 @@
         {
             config: [
                 "fuchsia.bluetooth.EnableSink",
+                "fuchsia.bluetooth.SourceFlushTimeout",
                 "fuchsia.bluetooth.SourceType",
             ],
             from: "parent",
@@ -94,7 +95,6 @@
                 "fuchsia.bluetooth.EnableAac",
                 "fuchsia.bluetooth.EnableAvrcpTarget",
                 "fuchsia.bluetooth.InitiatorDelay",
-                "fuchsia.bluetooth.SourceFlushTimeout",
             ],
             from: "void",
             to: "#bt-a2dp",
