@@ -13,7 +13,6 @@ import math
 import os
 import subprocess
 import sys
-import tarfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, TextIO
 
@@ -75,11 +74,6 @@ import stats
 #      <test-executable-name>_process<number>.fuchsiaperf.json - process dataset
 #      <test-executable-name>_process<number>.catapult_json - ignored here
 #      summary.json - ignored here
-#
-#    The code below can read a boot dataset from tar files as well as from
-#    directories.  Accepting tar files is a convenience for when doing
-#    local testing of the statistics.  The Swarming system used for the
-#    bots produces "out.tar" files as results.
 #
 #  * Multi-boot dataset: a directory containing a "by_boot" subdirectory,
 #    which contains boot dataset directories.
@@ -192,30 +186,18 @@ def IsResultsFilename(name: str) -> bool:
 
 
 class SingleBootDataset(object):
-    def __init__(self, filename: str):
-        self._filename = filename
+    def __init__(self, dir_path: str):
+        self._dir_path = dir_path
 
     def GetProcessDatasets(self) -> Iterator[Any]:
-        # Note that sorting the filename listing (from os.walk() or from
-        # tarfile) is not essential, but it helps to make any later processing
-        # more deterministic.
-        if os.path.isfile(self._filename):
-            # Read from tar file.
-            with tarfile.open(self._filename) as tar:
-                for member in sorted(
-                    tar.getmembers(), key=lambda member: member.name
-                ):
-                    if IsResultsFilename(member.name):
-                        member_file = tar.extractfile(member)
-                        # extractfile() returns None for non-regular files.
-                        assert member_file is not None, member.name
-                        yield json.load(member_file)
-        else:
-            # Read from directory.
-            for dir_path, _, file_names in sorted(os.walk(self._filename)):
-                for name in sorted(file_names):
-                    if IsResultsFilename(name):
-                        yield ReadJsonFile(os.path.join(dir_path, name))
+        assert os.path.isdir(self._dir_path), self._dir_path
+        # Note that sorting the filename listing from os.walk() is not
+        # essential, but it helps to make any later processing more
+        # deterministic.
+        for dir_path, _, file_names in sorted(os.walk(self._dir_path)):
+            for name in sorted(file_names):
+                if IsResultsFilename(name):
+                    yield ReadJsonFile(os.path.join(dir_path, name))
 
 
 class MultiBootDataset(object):

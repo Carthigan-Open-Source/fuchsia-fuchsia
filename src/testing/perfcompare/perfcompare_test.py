@@ -10,11 +10,10 @@ import re
 import shlex
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from collections.abc import Iterator, Sequence
-from typing import Any, Literal
+from typing import Any
 
 import perfcompare
 
@@ -341,33 +340,6 @@ class StatisticsTest(TempDirTestCase):
                 [self.ResultsDictForValues([7, 8])],
             ],
         )
-
-    def TarFileOfDir(
-        self, dir_path: str, write_mode: Literal["w", "w:gz"]
-    ) -> str:
-        tar_filename = os.path.join(self.MakeTempDir(), "out.tar")
-        with tarfile.open(tar_filename, write_mode) as tar:
-            for name in os.listdir(dir_path):
-                tar.add(os.path.join(dir_path, name), arcname=name)
-        return tar_filename
-
-    def test_readback_of_data_from_tar_file(self):
-        data = [[[1, 2], [3, 4]]]
-        dir_path = self.DirOfData(data)
-        self.assertEqual(len(os.listdir(os.path.join(dir_path, "by_boot"))), 1)
-        # Test the uncompressed and gzipped cases.
-        for write_mode in ("w", "w:gz"):
-            tar_filename = self.TarFileOfDir(
-                os.path.join(dir_path, "by_boot", "boot000000"), write_mode
-            )
-            boot_dataset = perfcompare.SingleBootDataset(tar_filename)
-            self.assertEqual(
-                list(boot_dataset.GetProcessDatasets()),
-                [
-                    [self.ResultsDictForValues([1, 2])],
-                    [self.ResultsDictForValues([3, 4])],
-                ],
-            )
 
     def CheckConfidenceInterval(
         self,
