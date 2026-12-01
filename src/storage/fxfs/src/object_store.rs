@@ -3231,6 +3231,26 @@ impl ObjectStore {
         }
     }
 
+    /// Returns `true` if updating `node_attributes` only modifies fields that unconditionally
+    /// exist on `ObjectAttributes` (`creation_time`, `modification_time`, `access_time`), so the
+    /// transaction may borrow metadata space instead of requiring a funded reservation.
+    ///
+    /// All other fields (such as POSIX attributes, `selinux_context`, `encryption_policy`,
+    /// `casefold`, or future fields) require a funded transaction because they may add new records
+    /// or grow existing ones.
+    pub fn can_borrow_for_update_attributes(node_attributes: &fio::MutableNodeAttributes) -> bool {
+        // Fail closed on any field other than the timestamp fields above (including future fields
+        // added to this non-exhaustive FIDL table) by requiring equality with a default-initialized
+        // `MutableNodeAttributes`.
+        *node_attributes
+            == fio::MutableNodeAttributes {
+                creation_time: node_attributes.creation_time,
+                modification_time: node_attributes.modification_time,
+                access_time: node_attributes.access_time,
+                ..Default::default()
+            }
+    }
+
     pub async fn update_attributes<'a>(
         &self,
         transaction: &mut Transaction<'a>,

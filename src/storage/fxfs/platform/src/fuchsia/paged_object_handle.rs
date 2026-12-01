@@ -1242,7 +1242,11 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             (attributes, Some(Timestamp::now()))
         };
 
-        let mut transaction = self.handle.new_transaction().await?;
+        let mut options = self.handle.default_transaction_options();
+        if ObjectStore::can_borrow_for_update_attributes(&attributes_with_pending_mtime) {
+            options.reservation = ReservationOptions::Borrowed;
+        }
+        let mut transaction = self.handle.new_transaction_with_options(options).await?;
         self.handle
             .update_attributes(&mut transaction, Some(&attributes_with_pending_mtime), ctime)
             .await

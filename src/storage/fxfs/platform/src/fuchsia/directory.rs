@@ -982,12 +982,17 @@ impl MutableDirectory for FxDirectory {
 
     async fn update_attributes(
         &self,
-        attributes: fio::MutableNodeAttributes,
+        mut attributes: fio::MutableNodeAttributes,
     ) -> Result<(), zx::Status> {
         // TODO(b/365630582): Reconsider doing this as part of the transaction below.
-        if let Some(casefold) = attributes.casefold {
+        if let Some(casefold) = attributes.casefold.take() {
             self.directory.set_casefold(casefold).await.map_err(map_to_status)?;
         }
+        let reservation = if ObjectStore::can_borrow_for_update_attributes(&attributes) {
+            ReservationOptions::Borrowed
+        } else {
+            ReservationOptions::New
+        };
         let transaction = self
             .store()
             .new_transaction(
@@ -995,7 +1000,7 @@ impl MutableDirectory for FxDirectory {
                     self.store().store_object_id(),
                     self.directory.object_id()
                 )],
-                Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+                Options { reservation, ..Default::default() },
             )
             .await
             .map_err(map_to_status)?;
@@ -6997,6 +7002,169 @@ mod tests {
         // Release the directory lock so the EXISTING task resumes; it must exit gracefully
         // without hitting a debug panic when sending to the disconnected controller.
         drop(write_guard);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_update_attributes_borrowing_on_full_disk() {
+        let fixture = TestFixture::new().await;
+        let crypt: Arc<CryptBase> = fixture.crypt().unwrap();
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).expect("Failed to add key");
+        let root = fixture.root();
+
+        let posix_create_options = fio::Options {
+            create_attributes: Some(fio::MutableNodeAttributes {
+                mode: Some(0o755),
+                uid: Some(1000),
+                gid: Some(1000),
+                rdev: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let dir_flags = fio::Flags::FLAG_MAYBE_CREATE
+            | fio::PERM_READABLE
+            | fio::PERM_WRITABLE
+            | fio::Flags::PROTOCOL_DIRECTORY;
+        let file_flags = fio::Flags::FLAG_MAYBE_CREATE
+            | fio::PERM_READABLE
+            | fio::PERM_WRITABLE
+            | fio::Flags::PROTOCOL_FILE;
+
+        let dir = open_dir_checked(&root, "dir", dir_flags, posix_create_options.clone()).await;
+        let file = open_file_checked(&root, "file", file_flags, &posix_create_options).await;
+
+        // Exhaust all free allocator space so funded transactions fail with NO_SPACE while
+        // borrowed transactions still succeed.
+        let free_space_hold = fixture.fs().allocator().reserve_with(None, |limit| limit);
+
+        let timestamp_attrs = fio::MutableNodeAttributes {
+            creation_time: Some(111),
+            modification_time: Some(222),
+            access_time: Some(333),
+            ..Default::default()
+        };
+        let posix_attrs = fio::MutableNodeAttributes {
+            mode: Some(0o700),
+            uid: Some(2000),
+            gid: Some(2000),
+            rdev: Some(2),
+            ..Default::default()
+        };
+        let selinux_attrs = fio::MutableNodeAttributes {
+            selinux_context: Some(fio::SelinuxContext::Data(vec![b'a'; 255])),
+            ..Default::default()
+        };
+        let encryption_attrs = fio::MutableNodeAttributes {
+            encryption_policy: Some(fio::FscryptPolicy {
+                key_identifier: WRAPPING_KEY_ID,
+                flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+            }),
+            ..Default::default()
+        };
+        let casefold_attrs =
+            fio::MutableNodeAttributes { casefold: Some(true), ..Default::default() };
+
+        // Updating unconditional timestamps must borrow and succeed on both dirs and files.
+        dir.update_attributes(&timestamp_attrs)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::ok)
+            .expect("timestamp update on dir should borrow and succeed");
+        file.update_attributes(&timestamp_attrs)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::ok)
+            .expect("timestamp update on file should borrow and succeed");
+
+        // Updating POSIX attributes, selinux_context, encryption_policy, or casefold must require
+        // a funded transaction (even when posix_attributes already exist on the object).
+        assert_eq!(
+            dir.update_attributes(&posix_attrs)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("posix update on dir must not borrow"),
+            zx::Status::NO_SPACE.into_raw(),
+        );
+        assert_eq!(
+            file.update_attributes(&posix_attrs)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("posix update on file must not borrow"),
+            zx::Status::NO_SPACE.into_raw(),
+        );
+        assert_eq!(
+            dir.update_attributes(&selinux_attrs)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("selinux_context update on dir must not borrow"),
+            zx::Status::NO_SPACE.into_raw(),
+        );
+        assert_eq!(
+            file.update_attributes(&selinux_attrs)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("selinux_context update on file must not borrow"),
+            zx::Status::NO_SPACE.into_raw(),
+        );
+        assert_eq!(
+            dir.update_attributes(&encryption_attrs)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("encryption_policy update on dir must not borrow"),
+            zx::Status::NO_SPACE.into_raw(),
+        );
+        assert_eq!(
+            dir.update_attributes(&casefold_attrs)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("casefold update on dir must not borrow"),
+            zx::Status::NO_SPACE.into_raw(),
+        );
+
+        // Verify the borrowed timestamp updates took effect.
+        let time_query = fio::NodeAttributesQuery::CREATION_TIME
+            | fio::NodeAttributesQuery::MODIFICATION_TIME
+            | fio::NodeAttributesQuery::ACCESS_TIME;
+        let (dir_mut, _) = dir
+            .get_attributes(time_query)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(dir_mut.creation_time, Some(111));
+        assert_eq!(dir_mut.modification_time, Some(222));
+        assert_eq!(dir_mut.access_time, Some(333));
+
+        let (file_mut, _) = file
+            .get_attributes(time_query)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(file_mut.creation_time, Some(111));
+        assert_eq!(file_mut.modification_time, Some(222));
+        assert_eq!(file_mut.access_time, Some(333));
+
+        // Release free space and confirm the funded updates now succeed.
+        drop(free_space_hold);
+        dir.update_attributes(&posix_attrs)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::ok)
+            .expect("posix update on dir should succeed with free space");
+        dir.update_attributes(&selinux_attrs)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::ok)
+            .expect("selinux_context update on dir should succeed with free space");
+        dir.update_attributes(&encryption_attrs)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::ok)
+            .expect("encryption_policy update on dir should succeed with free space");
+
+        close_dir_checked(dir).await;
+        close_file_checked(file).await;
         fixture.close().await;
     }
 }
