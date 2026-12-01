@@ -6,7 +6,7 @@
 
 use argh::{ArgsInfo, FromArgs};
 use ffx_core::ffx_command;
-use fidl_fuchsia_memorypressure::Level;
+use fidl_fuchsia_memorypressure_common::Level;
 
 /// Signals userspace clients with specified memory pressure
 /// level. Clients can use this command to test their response to
