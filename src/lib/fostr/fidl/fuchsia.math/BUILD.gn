@@ -35,7 +35,7 @@ fostr_fidl("fuchsia.math") {
   visibility = [ "//*" ]
 }
 
-source_set("amendments") {
+static_library("amendments") {
   sources = [
     "amendments.cc",
     "amendments.h",

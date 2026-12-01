@@ -11,6 +11,7 @@ idk_cc_source_library(
     srcs = ["transport.cc"],
     hdrs = ["include/lib/fidl_driver/cpp/transport.h"],
     api_area = "FIDL",
+    build_as_static = True,
     category = "partner",
     idk_name = "fidl_driver_transport",
     public_configs = [":include"],
@@ -52,6 +53,7 @@ idk_cc_source_library(
         "//conditions:default": [],
     }),
     api_area = "FIDL",
+    build_as_static = True,
     category = "partner",
     idk_name = "fidl_driver",
     public_configs = [":include"],
@@ -86,6 +88,7 @@ idk_cc_source_library(
         "//conditions:default": [],
     }),
     api_area = "FIDL",
+    build_as_static = True,
     category = "partner",
     deps = [
         ":fidl_driver",

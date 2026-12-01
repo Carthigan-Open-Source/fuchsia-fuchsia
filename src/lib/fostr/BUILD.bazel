@@ -53,8 +53,6 @@ fx_cc_library(
         ],
         "//conditions:default": ["//sdk/lib/fidl/hlcpp:hlcpp_base"],
     }),
-    # Keeps the GN target a `source_set` when synced via bazel2gn.
-    alwayslink = True,
 )
 
 # Bazel-only counterpart of the GN `shared_library("fostr_shared")`, which

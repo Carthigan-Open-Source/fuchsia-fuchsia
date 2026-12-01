@@ -140,6 +140,7 @@ if (is_fuchsia) {
       "include/lib/fidl/cpp/unknown_interactions_hlcpp.h",
     ]
     sdk_area = "FIDL"
+    build_as_static = true
     category = "partner"
     sdk_name = "fidl_cpp"
     public_configs = [ ":config" ]
@@ -170,6 +171,7 @@ if (is_fuchsia) {
       "include/lib/fidl/cpp/synchronous_interface_ptr.h",
     ]
     sdk_area = "FIDL"
+    build_as_static = true
     category = "partner"
     sdk_name = "fidl_cpp_sync"
     public_configs = [ ":config" ]
@@ -226,6 +228,7 @@ sdk_source_set("hlcpp_base") {
     ]
   }
   sdk_area = "FIDL"
+  build_as_static = true
   category = "partner"
   sdk_name = "fidl_cpp_base"
   public_configs = [ ":config" ]

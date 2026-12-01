@@ -109,6 +109,7 @@ idk_cc_source_library(
         "include/lib/fidl/cpp/unknown_interactions_hlcpp.h",
     ],
     api_area = "FIDL",
+    build_as_static = True,
     category = "partner",
     idk_name = "fidl_cpp",
     public_configs = [":config"],  # For bazel2gn.
@@ -141,6 +142,7 @@ idk_cc_source_library(
         "include/lib/fidl/cpp/synchronous_interface_ptr.h",
     ],
     api_area = "FIDL",
+    build_as_static = True,
     category = "partner",
     idk_name = "fidl_cpp_sync",
     public_configs = [":config"],  # For bazel2gn.
@@ -199,6 +201,7 @@ idk_cc_source_library(
         "//conditions:default": [],
     }),
     api_area = "FIDL",
+    build_as_static = True,
     category = "partner",
     idk_name = "fidl_cpp_base",
     public_configs = [":config"],  # For bazel2gn.

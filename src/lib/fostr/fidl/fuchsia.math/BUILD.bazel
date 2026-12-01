@@ -24,5 +24,4 @@ fx_cc_library(
     ],
     visibility = ["//visibility:private"],
     deps = ["//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp"],
-    alwayslink = True,
 )

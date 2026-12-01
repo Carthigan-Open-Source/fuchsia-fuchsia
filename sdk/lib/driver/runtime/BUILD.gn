@@ -85,6 +85,7 @@ sdk_source_set("driver_runtime_cpp") {
     "include/lib/fdf/cpp/wake_vector.h",
   ]
   sdk_area = "Driver SDK"
+  build_as_static = true
   category = "partner"
   sdk_name = "driver_runtime_cpp"
   public_configs = [ ":include" ]
@@ -136,6 +137,7 @@ sdk_source_set("driver_runtime_env_cpp") {
   sources = [ "env.cc" ]
   public = [ "include/lib/fdf/cpp/env.h" ]
   sdk_area = "Driver SDK"
+  build_as_static = true
   category = "partner"
   sdk_name = "driver_runtime_env_cpp"
   public_configs = [ ":include" ]
