@@ -31,7 +31,7 @@ std::string MakeContext(std::string_view user, std::string_view role, std::strin
 }
 
 // `constrain` with boolean operators (`not`, `and`, `or`) and nested parenthesized expressions:
-// `( ( u1 == u2 and r1 == r2 ) or ( t1 == test_constraints_bool_override_s and not ( u2 ==
+// `( ( u1 == u2 and r1 == r2 ) or ( t1 == test_constraints_bool_override_t and not ( u2 ==
 // test_constraints_u3 ) ) )`.
 TEST(ConstraintsTest, BooleanOperatorsAndNestedExpressions) {
   auto file_u1_r1 = ScopedTempFDWithLabel(
@@ -48,23 +48,23 @@ TEST(ConstraintsTest, BooleanOperatorsAndNestedExpressions) {
 
   // Left branch `(u1 == u2 and r1 == r2)` satisfied.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_bool_regular_s"),
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_bool_regular_t"),
       [&] {
         fbl::unique_fd fd(open(file_u1_r1.name().c_str(), O_RDONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
       }));
 
-  // Neither branch satisfied (`r1 != r2` for `regular_s`).
+  // Neither branch satisfied (`r1 != r2` for `regular_t`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_bool_regular_s"),
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_bool_regular_t"),
       [&] {
         EXPECT_THAT(open(file_u1_r1.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
       }));
 
-  // Right branch `(t1 == override_s and not (u2 == u3))` satisfied despite `u1 != u2` and
+  // Right branch `(t1 == override_t and not (u2 == u3))` satisfied despite `u1 != u2` and
   // `r1 != r2`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_bool_override_s"),
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_bool_override_t"),
       [&] {
         fbl::unique_fd fd(open(file_u2_r1.name().c_str(), O_RDONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
@@ -72,7 +72,7 @@ TEST(ConstraintsTest, BooleanOperatorsAndNestedExpressions) {
 
   // Right branch negated (`u2 == test_constraints_u3`) and left branch false (`u1 != u2`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_bool_override_s"),
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_bool_override_t"),
       [&] {
         EXPECT_THAT(open(file_u3_r2.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
       }));
@@ -97,7 +97,8 @@ TEST(ConstraintsTest, CommonVsClassSpecificAndUnconstrainedPermissions) {
   // (class-specific) succeed, while constrained `read` (inherited) and `rmdir` (class-specific)
   // fail with `EACCES` and emit AVC denials.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u2", "test_constraints_r2", "test_constraints_dir_s"), [&] {
+      MakeContext("test_constraints_u2", "test_constraints_r2", "test_constraints_dir_domain_t"),
+      [&] {
         struct stat st;
         EXPECT_THAT(stat(dir_template.c_str(), &st), SyscallSucceeds());
         EXPECT_THAT(access(dir_template.c_str(), X_OK), SyscallSucceeds());
@@ -109,7 +110,8 @@ TEST(ConstraintsTest, CommonVsClassSpecificAndUnconstrainedPermissions) {
   // When `u1 == u2` and `r1 != r2`: inherited `dir { read }` succeeds, while class-specific
   // `dir { rmdir }` is still denied.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_dir_s"), [&] {
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_dir_domain_t"),
+      [&] {
         fbl::unique_fd fd(open(dir_template.c_str(), O_RDONLY | O_DIRECTORY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
         EXPECT_THAT(rmdir(dir_template.c_str()), SyscallFailsWithErrno(EACCES));
@@ -117,7 +119,7 @@ TEST(ConstraintsTest, CommonVsClassSpecificAndUnconstrainedPermissions) {
 
   // When `r1 == r2`: class-specific `dir { rmdir }` succeeds even though `u1 != u2`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u2", "test_constraints_r1", "test_constraints_dir_s"),
+      MakeContext("test_constraints_u2", "test_constraints_r1", "test_constraints_dir_domain_t"),
       [&] { EXPECT_THAT(rmdir(dir_template.c_str()), SyscallSucceeds()); }));
 }
 
@@ -132,7 +134,7 @@ TEST(ConstraintsTest, MlsConstrainDominance) {
   // `s1:c0.c1` dominates `s1:c0` (`read` allowed via `l1 dom h2 and h1 dom h2`), but is not
   // dominated by `s1:c0` (`write` denied via `l1 domby l2`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_dom_s", "s1:c0.c1"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_dom_t", "s1:c0.c1"), [&] {
         fbl::unique_fd fd(open(file_s1c0.name().c_str(), O_RDONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
         EXPECT_THAT(open(file_s1c0.name().c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
@@ -142,7 +144,7 @@ TEST(ConstraintsTest, MlsConstrainDominance) {
   // while `l1 domby l2` (`s0:c0 domby s1:c0`), `h1 dom l2` (`s2:c0.c1 dom s1:c0`), and
   // `l1 domby h2` are all true so `write` succeeds.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_dom_s", "s0:c0-s2:c0.c1"),
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_dom_t", "s0:c0-s2:c0.c1"),
       [&] {
         EXPECT_THAT(open(file_s1c0.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
         fbl::unique_fd fd(open(file_s1c0.name().c_str(), O_WRONLY));
@@ -152,7 +154,7 @@ TEST(ConstraintsTest, MlsConstrainDominance) {
   // Range `s0:c0-s0:c0.c1`: `l1 domby l2` is true, but `h1` (`s0:c0.c1`) does not dominate `l2`
   // (`s1:c0`), so `write` is denied.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_dom_s", "s0:c0-s0:c0.c1"),
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_dom_t", "s0:c0-s0:c0.c1"),
       [&] {
         EXPECT_THAT(open(file_s1c0.name().c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
       }));
@@ -172,7 +174,7 @@ TEST(ConstraintsTest, MlsConstrainEqualityAndInequality) {
   // Single-level subject `s0:c0`: `l1 eq l2` succeeds for `read`, but `l1 != h1` fails for
   // `write`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_eq_s", "s0:c0"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_eq_t", "s0:c0"), [&] {
         fbl::unique_fd fd(open(single_level_file.name().c_str(), O_RDONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
         EXPECT_THAT(open(single_level_file.name().c_str(), O_WRONLY),
@@ -182,7 +184,7 @@ TEST(ConstraintsTest, MlsConstrainEqualityAndInequality) {
   // Ranged subject `s0:c0-s1:c0` (`l1 != h1`): `write` succeeds on single-level `single_level_file`
   // (`l2 == h2`), but fails on `ranged_file` (`l2 != h2`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_eq_s", "s0:c0-s1:c0"),
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_eq_t", "s0:c0-s1:c0"),
       [&] {
         fbl::unique_fd fd(open(single_level_file.name().c_str(), O_WRONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
@@ -191,7 +193,7 @@ TEST(ConstraintsTest, MlsConstrainEqualityAndInequality) {
 
   // Subject at `s0`: `read` fails `l1 eq l2`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_eq_s", "s0"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_eq_t", "s0"), [&] {
         EXPECT_THAT(open(single_level_file.name().c_str(), O_RDONLY),
                     SyscallFailsWithErrno(EACCES));
       }));
@@ -209,7 +211,7 @@ TEST(ConstraintsTest, MlsConstrainIncomparableLevels) {
   // `s0:c1` is incomparable with `s0:c0`: `read` (`not (l1 incomp l2)`) is denied, while `write`
   // (`l1 incomp l2 and h1 incomp h2`) succeeds.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_incomp_s", "s0:c1"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_incomp_t", "s0:c1"), [&] {
         EXPECT_THAT(open(file_s0c0.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
         fbl::unique_fd fd(open(file_s0c0.name().c_str(), O_WRONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
@@ -217,7 +219,7 @@ TEST(ConstraintsTest, MlsConstrainIncomparableLevels) {
 
   // `s0:c0.c1` dominates (is comparable with) `s0:c0`: `read` succeeds, while `write` is denied.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_incomp_s", "s0:c0.c1"),
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_incomp_t", "s0:c0.c1"),
       [&] {
         fbl::unique_fd fd(open(file_s0c0.name().c_str(), O_RDONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
@@ -227,7 +229,7 @@ TEST(ConstraintsTest, MlsConstrainIncomparableLevels) {
   // `s1:c1` vs `s0:c0` (higher sensitivity `s1 > s0`, but disjoint category `c1` vs `c0`) is also
   // incomparable: `read` is denied and `write` succeeds.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_incomp_s", "s1:c1"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_mls_incomp_t", "s1:c1"), [&] {
         EXPECT_THAT(open(file_s0c0.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
         fbl::unique_fd fd(open(file_s0c0.name().c_str(), O_WRONLY));
         EXPECT_THAT(fd.get(), SyscallSucceeds());
@@ -246,31 +248,31 @@ TEST(ConstraintsTest, MultipleConstraintsOnSamePermission) {
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  // Both constraints satisfied (`u1 == u2` and `t1 != test_constraints_multi_bad_type_s`).
+  // Both constraints satisfied (`u1 == u2` and `t1 != test_constraints_multi_bad_type_t`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_multi_ok_s"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_multi_ok_t"), [&] {
         ASSERT_THAT(link(target_file.name().c_str(), link_path.c_str()), SyscallSucceeds());
         EXPECT_THAT(unlink(link_path.c_str()), SyscallSucceeds());
       }));
 
-  // First constraint unsatisfied (`u1 != u2`), second satisfied (`t1 == multi_ok_s`).
+  // First constraint unsatisfied (`u1 != u2`), second satisfied (`t1 == multi_ok_t`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u2", "test_r", "test_constraints_multi_ok_s"), [&] {
+      MakeContext("test_constraints_u2", "test_r", "test_constraints_multi_ok_t"), [&] {
         EXPECT_THAT(link(target_file.name().c_str(), link_path.c_str()),
                     SyscallFailsWithErrno(EACCES));
       }));
 
-  // First constraint satisfied (`u1 == u2`), second unsatisfied (`t1 == multi_bad_type_s`).
+  // First constraint satisfied (`u1 == u2`), second unsatisfied (`t1 == multi_bad_type_t`).
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_multi_bad_type_s"), [&] {
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_multi_bad_type_t"), [&] {
         EXPECT_THAT(link(target_file.name().c_str(), link_path.c_str()),
                     SyscallFailsWithErrno(EACCES));
       }));
 
-  // `dontaudit` on `(test_constraints_multi_dontaudit_s, test_constraints_multi_file_t, file)`
+  // `dontaudit` on `(test_constraints_multi_dontaudit_t, test_constraints_multi_file_t, file)`
   // suppresses the AVC audit record when the `u1 == u2` constraint denies `link`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u2", "test_r", "test_constraints_multi_dontaudit_s"), [&] {
+      MakeContext("test_constraints_u2", "test_r", "test_constraints_multi_dontaudit_t"), [&] {
         EXPECT_THAT(link(target_file.name().c_str(), link_path.c_str()),
                     SyscallFailsWithErrno(EACCES));
       }));
@@ -289,14 +291,14 @@ TEST(ConstraintsTest, RoleAttributeEqualityAndInequality) {
 
   // Same role (`r1 == r2`): `setattr` on `eq_file` succeeds, while `read` on `ne_file` fails.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_role_s"), [&] {
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_role_t"), [&] {
         EXPECT_THAT(chmod(eq_file.name().c_str(), 0640), SyscallSucceeds());
         EXPECT_THAT(open(ne_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
       }));
 
   // Different role (`r1 != r2`): `setattr` on `eq_file` fails, while `read` on `ne_file` succeeds.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_role_s"), [&] {
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_role_t"), [&] {
         EXPECT_THAT(chmod(eq_file.name().c_str(), 0644), SyscallFailsWithErrno(EACCES));
         fbl::unique_fd ne_fd(open(ne_file.name().c_str(), O_RDONLY));
         EXPECT_THAT(ne_fd.get(), SyscallSucceeds());
@@ -322,7 +324,7 @@ TEST(ConstraintsTest, RoleNameSets) {
   // succeeds on `file_r1` (`r2 = r1`), fails `r2 != test_constraints_r2` on `file_r2`, and fails
   // `r2 == { object_r r1 r2 }` on `file_r3`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_role_set_s"),
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_role_set_t"),
       [&] {
         fbl::unique_fd r_fd(open(file_r1.name().c_str(), O_RDONLY));
         EXPECT_THAT(r_fd.get(), SyscallSucceeds());
@@ -334,12 +336,12 @@ TEST(ConstraintsTest, RoleNameSets) {
 
   // `r1 = test_constraints_r3` is in `{ r1 r2 r3 }` but rejected by `r1 != test_constraints_r3`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_constraints_r3", "test_constraints_role_set_s"),
+      MakeContext("test_constraints_u1", "test_constraints_r3", "test_constraints_role_set_t"),
       [&] { EXPECT_THAT(open(file_r1.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES)); }));
 
   // `r1 = test_r` satisfies `r1 != test_constraints_r3` but is rejected by `r1 == { r1 r2 r3 }`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u1", "test_r", "test_constraints_role_set_s"),
+      MakeContext("test_constraints_u1", "test_r", "test_constraints_role_set_t"),
       [&] { EXPECT_THAT(open(file_r1.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES)); }));
 }
 
@@ -354,22 +356,22 @@ TEST(ConstraintsTest, TypeAndAttributeNameSets) {
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  // `test_constraints_type_attr_s` matches `t1` via attribute `test_constraints_allowed_src_a`,
+  // `test_constraints_type_attr_t` matches `t1` via attribute `test_constraints_allowed_src_a`,
   // succeeding on `ok_file` and failing `t2 != test_constraints_denied_tgt_a` on `blocked_file`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_constraints_type_attr_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_constraints_type_attr_t"), [&] {
     fbl::unique_fd fd(open(ok_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
     EXPECT_THAT(open(blocked_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
   }));
 
-  // `test_constraints_type_listed_s` matches `t1` via concrete type in `{ ... }`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_constraints_type_listed_s"), [&] {
+  // `test_constraints_type_listed_t` matches `t1` via concrete type in `{ ... }`.
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_constraints_type_listed_t"), [&] {
     fbl::unique_fd fd(open(ok_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 
-  // `test_constraints_type_unlisted_s` is in neither the attribute nor the concrete type list.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_constraints_type_unlisted_s"), [&] {
+  // `test_constraints_type_unlisted_t` is in neither the attribute nor the concrete type list.
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_constraints_type_unlisted_t"), [&] {
     EXPECT_THAT(open(ok_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -412,7 +414,7 @@ TEST(ConstraintsTest, UserAttributeEqualityAndInequality) {
 
   // Same user (`u1 == u2`): `lock` on `eq_file` succeeds, while `read` on `ne_file` fails.
   EXPECT_TRUE(
-      RunSubprocessAs(MakeContext("test_constraints_u1", "test_r", "test_constraints_user_s"), [&] {
+      RunSubprocessAs(MakeContext("test_constraints_u1", "test_r", "test_constraints_user_t"), [&] {
         fbl::unique_fd eq_fd(open(eq_file.name().c_str(), O_RDONLY));
         ASSERT_THAT(eq_fd.get(), SyscallSucceeds());
         EXPECT_THAT(flock(eq_fd.get(), LOCK_SH | LOCK_NB), SyscallSucceeds());
@@ -423,7 +425,7 @@ TEST(ConstraintsTest, UserAttributeEqualityAndInequality) {
 
   // Different user (`u1 != u2`): `lock` on `eq_file` fails, while `read` on `ne_file` succeeds.
   EXPECT_TRUE(
-      RunSubprocessAs(MakeContext("test_constraints_u2", "test_r", "test_constraints_user_s"), [&] {
+      RunSubprocessAs(MakeContext("test_constraints_u2", "test_r", "test_constraints_user_t"), [&] {
         fbl::unique_fd eq_fd(open(eq_file.name().c_str(), O_RDONLY));
         ASSERT_THAT(eq_fd.get(), SyscallSucceeds());
         EXPECT_THAT(flock(eq_fd.get(), LOCK_SH | LOCK_NB), SyscallFailsWithErrno(EACCES));
@@ -452,7 +454,7 @@ TEST(ConstraintsTest, UserNameSets) {
   // on `file_u1` (`u2 = u1`), fails `u2 != test_constraints_u3` on `file_u3`, and fails
   // `u2 == { u1 u2 u3 }` on `file_test_u`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u2", "test_r", "test_constraints_user_set_s"), [&] {
+      MakeContext("test_constraints_u2", "test_r", "test_constraints_user_set_t"), [&] {
         fbl::unique_fd r_fd(open(file_u1.name().c_str(), O_RDONLY));
         EXPECT_THAT(r_fd.get(), SyscallSucceeds());
         fbl::unique_fd w_fd(open(file_u1.name().c_str(), O_WRONLY));
@@ -463,11 +465,11 @@ TEST(ConstraintsTest, UserNameSets) {
 
   // `u1 = test_constraints_u3` is in `{ u1 u2 u3 }` but rejected by `u1 != test_constraints_u3`.
   EXPECT_TRUE(RunSubprocessAs(
-      MakeContext("test_constraints_u3", "test_r", "test_constraints_user_set_s"),
+      MakeContext("test_constraints_u3", "test_r", "test_constraints_user_set_t"),
       [&] { EXPECT_THAT(open(file_u1.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES)); }));
 
   // `u1 = test_u` satisfies `u1 != test_constraints_u3` but is rejected by `u1 == { u1 u2 u3 }`.
-  EXPECT_TRUE(RunSubprocessAs(MakeContext("test_u", "test_r", "test_constraints_user_set_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeContext("test_u", "test_r", "test_constraints_user_set_t"), [&] {
     EXPECT_THAT(open(file_u1.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
   }));
 }

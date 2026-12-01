@@ -94,25 +94,26 @@ void RunWhileMultithreaded(Fn&& fn) {
   fn();
 }
 
-// Paired `(child_s, child_t)` is bounded against `(parent_s, parent_t)`, not `(parent_s, child_t)`.
+// Paired `(child_t, child_file_t)` is bounded against `(parent_t, parent_file_t)`, not
+// `(parent_t, child_file_t)`.
 TEST(BoundsTest, PairedSourceAndTargetBounds) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   auto child_file = ScopedTempFDWithLabel(MakeFileContext("test_bounds_child_file_t"));
   ASSERT_TRUE(child_file.is_valid());
 
   // Parent domain has no direct rule on `child_file_t`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_parent_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_parent_t"), [&] {
     EXPECT_THAT(open(child_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
   }));
 
-  // Child domain is allowed on `child_file_t` because `(parent_s, parent_file_t)` allows it.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_child_s"), [&] {
+  // Child domain is allowed on `child_file_t` because `(parent_t, parent_file_t)` allows it.
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_child_t"), [&] {
     fbl::unique_fd fd(open(child_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 }
 
-// Standalone `(unbounded_s, child_t)` is not bounded against `(unbounded_s, parent_t)`.
+// Standalone `(unbounded_t, child_file_t)` is not bounded against `(unbounded_t, parent_file_t)`.
 TEST(BoundsTest, StandaloneTargetBoundsNotEnforced) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   auto parent_file = ScopedTempFDWithLabel(MakeFileContext("test_bounds_parent_file_t"));
@@ -120,7 +121,7 @@ TEST(BoundsTest, StandaloneTargetBoundsNotEnforced) {
   auto child_file = ScopedTempFDWithLabel(MakeFileContext("test_bounds_child_file_t"));
   ASSERT_TRUE(child_file.is_valid());
 
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_unbounded_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_unbounded_t"), [&] {
     fbl::unique_fd child_fd(open(child_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(child_fd.get(), SyscallSucceeds());
     EXPECT_THAT(open(parent_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
@@ -137,16 +138,16 @@ TEST(BoundsTest, UnequalDepthPairedBounds) {
   auto deep_child_file = ScopedTempFDWithLabel(MakeFileContext("test_bounds_deep_child_file_t"));
   ASSERT_TRUE(deep_child_file.is_valid());
 
-  // Deeper source (`gp_s -> mid_s -> deep_child_s`), shallower target
+  // Deeper source (`gp_t -> mid_t -> deep_child_t`), shallower target
   // (`mid_file_t -> shallow_child_file_t`).
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_deep_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_deep_child_t"), [&] {
     fbl::unique_fd fd(open(shallow_child_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 
-  // Shallower source (`shallow_parent_s -> shallow_child_s`), deeper target
+  // Shallower source (`shallow_parent_t -> shallow_child_t`), deeper target
   // (`gp_file_t -> mid2_file_t -> deep_child_file_t`).
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_shallow_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_shallow_child_t"), [&] {
     fbl::unique_fd fd(open(deep_child_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
@@ -166,7 +167,7 @@ TEST(BoundsTest, MultiLevelMultithreadedDyntransition) {
       EXPECT_THAT(WriteTaskAttr("current", MakeTestSecurityContext("test_bounds_chain_0_t")),
                   SyscallResultIsErrno(EPERM));
       // Unrelated transition fails.
-      EXPECT_THAT(WriteTaskAttr("current", MakeTestSecurityContext("test_bounds_unbounded_s")),
+      EXPECT_THAT(WriteTaskAttr("current", MakeTestSecurityContext("test_bounds_unbounded_t")),
                   SyscallResultIsErrno(EPERM));
     });
   }));
@@ -188,13 +189,13 @@ TEST(BoundsTest, MultiLevelNoNewPrivsExecveTransition) {
 
   // Unbounded transition succeeds when NNP is not set.
   EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_chain_0_t"), [&] {
-    ExecExpectingDomain(bin_path.value(), MakeTestSecurityContext("test_bounds_unbounded_s"));
+    ExecExpectingDomain(bin_path.value(), MakeTestSecurityContext("test_bounds_unbounded_t"));
   }));
 
   // Unbounded transition fails with `EPERM` under `PR_SET_NO_NEW_PRIVS`.
   EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_chain_0_t"), [&] {
     ASSERT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), SyscallSucceeds());
-    ASSERT_THAT(WriteTaskAttr("exec", MakeTestSecurityContext("test_bounds_unbounded_s")),
+    ASSERT_THAT(WriteTaskAttr("exec", MakeTestSecurityContext("test_bounds_unbounded_t")),
                 SyscallResultIsOk());
     char* const argv[] = {const_cast<char*>(bin_path.value().c_str()),
                           const_cast<char*>("unexpected_exec"), nullptr};
@@ -227,7 +228,7 @@ TEST(BoundsTest, MultiLevelNosuidMountExecveTransition) {
 
   // Unbounded transition from an `MS_NOSUID` mount fails with `EACCES`.
   EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_chain_0_t"), [&] {
-    ASSERT_THAT(WriteTaskAttr("exec", MakeTestSecurityContext("test_bounds_unbounded_s")),
+    ASSERT_THAT(WriteTaskAttr("exec", MakeTestSecurityContext("test_bounds_unbounded_t")),
                 SyscallResultIsOk());
     char* const argv[] = {const_cast<char*>(bin_path.value().c_str()),
                           const_cast<char*>("unexpected_exec"), nullptr};
@@ -245,18 +246,18 @@ TEST(BoundsTest, SourceConstrainAppliedAcrossBounds) {
       ScopedTempFDWithLabel(MakeFileContext("test_bounds_constrain_deep_file_t"));
   ASSERT_TRUE(deep_constrain_file.is_valid());
 
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_constrain_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_constrain_child_t"), [&] {
     struct stat st;
     EXPECT_THAT(stat(constrain_file.name().c_str(), &st), SyscallSucceeds());
-    // Denied because parent fails `constrain file { read } ( t1 != constrain_parent_s )`.
+    // Denied because parent fails `constrain file { read } ( t1 != constrain_parent_t )`.
     EXPECT_THAT(open(constrain_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
     // Denied because parent lacks `constrain_child_only_a` for `constrain file { append }`.
     EXPECT_THAT(open(constrain_file.name().c_str(), O_WRONLY | O_APPEND),
                 SyscallFailsWithErrno(EACCES));
   }));
 
-  // Multi-level (`gp_s -> mid_s -> deep_s`): denied because grandparent fails `t1 != gp_s`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_constrain_deep_s"), [&] {
+  // Multi-level (`gp_t -> mid_t -> deep_t`): denied because grandparent fails `t1 != gp_t`.
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_constrain_deep_t"), [&] {
     struct stat st;
     EXPECT_THAT(stat(deep_constrain_file.name().c_str(), &st), SyscallSucceeds());
     EXPECT_THAT(open(deep_constrain_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
@@ -273,9 +274,9 @@ TEST(BoundsTest, TargetConstrainAppliedAcrossBounds) {
       ScopedTempFDWithLabel(MakeFileContext("test_bounds_constrain_target_child_t"));
   ASSERT_TRUE(target_child_file.is_valid());
 
-  // `t2_child_s` can read `constrain_file_t`, but is denied on `target_child_t` because paired
+  // `t2_child_t` can read `constrain_file_t`, but is denied on `target_child_t` because paired
   // `target_parent_t` fails `t2 != test_bounds_constrain_target_parent_t`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_constrain_t2_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_constrain_t2_child_t"), [&] {
     fbl::unique_fd allowed_fd(open(constrain_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(allowed_fd.get(), SyscallSucceeds());
 
@@ -286,7 +287,7 @@ TEST(BoundsTest, TargetConstrainAppliedAcrossBounds) {
 
   // Standalone unbounded source is not subject to `target_parent_t` constraint when accessing
   // `target_child_t`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_unbounded_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_unbounded_t"), [&] {
     fbl::unique_fd fd(open(target_child_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
@@ -301,21 +302,21 @@ TEST(BoundsTest, MlsConstrainAppliedAcrossBounds) {
 
   // Unbounded `mls_trusted_a` domain at `s0` writes `s1:c0` file via `t1 ==
   // test_bounds_mls_trusted_a`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_mls_unbounded_trusted_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_mls_unbounded_trusted_t"), [&] {
     fbl::unique_fd fd(open(mls_file.name().c_str(), O_WRONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 
-  // Bounded `mls_child_s` at `s0` fails because `mls_parent_s` lacks `test_bounds_mls_trusted_a`
+  // Bounded `mls_child_t` at `s0` fails because `mls_parent_t` lacks `test_bounds_mls_trusted_a`
   // and `s0` does not dominate `s1:c0`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_mls_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_mls_child_t"), [&] {
     struct stat st;
     EXPECT_THAT(stat(mls_file.name().c_str(), &st), SyscallSucceeds());
     EXPECT_THAT(open(mls_file.name().c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
   }));
 
-  // Bounded `mls_child_s` at `s1:c0` succeeds (`mls_range()` preserved during parent synthesis).
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_bounds_mls_child_s:s1:c0", [&] {
+  // Bounded `mls_child_t` at `s1:c0` succeeds (`mls_range()` preserved during parent synthesis).
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_bounds_mls_child_t:s1:c0", [&] {
     fbl::unique_fd fd(open(mls_file.name().c_str(), O_WRONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
@@ -328,7 +329,7 @@ TEST(BoundsTest, ExtendedPermissionsPerDomainNotBounded) {
   auto xperm_file = ScopedTempFDWithLabel(MakeFileContext("test_bounds_xperm_file_t"));
   ASSERT_TRUE(xperm_file.is_valid());
 
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_xperm_parent_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_xperm_parent_t"), [&] {
     fbl::unique_fd fd(open(xperm_file.name().c_str(), O_RDONLY));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
     size_t val = 0;
@@ -336,7 +337,7 @@ TEST(BoundsTest, ExtendedPermissionsPerDomainNotBounded) {
     EXPECT_THAT(ioctl(fd.get(), 0xabce, &val), SyscallFailsWithErrno(EACCES));
   }));
 
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_xperm_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_xperm_child_t"), [&] {
     fbl::unique_fd fd(open(xperm_file.name().c_str(), O_RDONLY));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
     size_t val = 0;
@@ -352,28 +353,28 @@ TEST(BoundsTest, AuditAndPermissiveFlagsNotBounded) {
   auto audit_file = ScopedTempFDWithLabel(MakeFileContext("test_bounds_audit_file_t"));
   ASSERT_TRUE(audit_file.is_valid());
 
-  // `audit_parent_s` is `permissive` and has `dontaudit { write }`, so `O_WRONLY` succeeds
+  // `audit_parent_t` is `permissive` and has `dontaudit { write }`, so `O_WRONLY` succeeds
   // without emitting an audit record.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_audit_parent_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_audit_parent_t"), [&] {
     fbl::unique_fd fd(open(audit_file.name().c_str(), O_WRONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
 
-  // Bounded `audit_child_s` inherits neither `permissive` nor `dontaudit { write }` from its
+  // Bounded `audit_child_t` inherits neither `permissive` nor `dontaudit { write }` from its
   // parent (`O_WRONLY` fails and is audited), while its own `dontaudit { append }` is not masked
   // by its parent (`O_WRONLY | O_APPEND` fails without emitting an audit record).
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_audit_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_audit_child_t"), [&] {
     EXPECT_THAT(open(audit_file.name().c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(open(audit_file.name().c_str(), O_WRONLY | O_APPEND),
                 SyscallFailsWithErrno(EACCES));
   }));
 
-  // Conversely, `permissive` on `permissive_child_s` is not masked by its enforcing parent
-  // `permissive_parent_s`.
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_permissive_parent_s"), [&] {
+  // Conversely, `permissive` on `permissive_child_t` is not masked by its enforcing parent
+  // `permissive_parent_t`.
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_permissive_parent_t"), [&] {
     EXPECT_THAT(open(audit_file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
   }));
-  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_permissive_child_s"), [&] {
+  EXPECT_TRUE(RunSubprocessAs(MakeTestSecurityContext("test_bounds_permissive_child_t"), [&] {
     fbl::unique_fd fd(open(audit_file.name().c_str(), O_RDONLY));
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   }));
