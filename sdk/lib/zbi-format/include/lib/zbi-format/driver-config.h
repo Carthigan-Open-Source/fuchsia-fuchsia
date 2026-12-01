@@ -78,6 +78,9 @@ typedef uint32_t zbi_kernel_driver_t;
 // 'IRSP'
 #define ZBI_KERNEL_DRIVER_IRIS_POWER ((zbi_kernel_driver_t)(0x49525350u))
 
+// 'PLMP'
+#define ZBI_KERNEL_DRIVER_PALOMINO_POWER ((zbi_kernel_driver_t)(0x504c4d50u))
+
 // 'IMXU'
 #define ZBI_KERNEL_DRIVER_IMX_UART ((zbi_kernel_driver_t)(0x55584d49u))
 
@@ -569,9 +572,10 @@ typedef struct {
 
 // Performance / Power Domain definition for CPU Energy Model.
 //
-// The ZBI_KERNEL_DRIVER_IRIS_POWER / ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL payload
-// consists of one or more `CpuEnergyModelDomain` entries. The length of the
-// item is `sizeof(zbi_cpu_energy_model_domain_t)` times the number of domains.
+// The ZBI_KERNEL_DRIVER_IRIS_POWER / ZBI_KERNEL_DRIVER_PALOMINO_POWER /
+// ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL payload consists of one or more
+// `CpuEnergyModelDomain` entries. The length of the item is
+// `sizeof(zbi_cpu_energy_model_domain_t)` times the number of domains.
 typedef struct {
   uint64_t cpu_mask;
   uint64_t max_rate;

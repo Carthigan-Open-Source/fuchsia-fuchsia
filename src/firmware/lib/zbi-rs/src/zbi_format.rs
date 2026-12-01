@@ -229,6 +229,7 @@ pub const ZBI_KERNEL_DRIVER_MOTMOT_POWER: zbi_kernel_driver_t = 1296913488;
 pub const ZBI_KERNEL_DRIVER_AS370_POWER: zbi_kernel_driver_t = 1345337139;
 pub const ZBI_KERNEL_DRIVER_MOONFLOWER_POWER: zbi_kernel_driver_t = 1296975440;
 pub const ZBI_KERNEL_DRIVER_IRIS_POWER: zbi_kernel_driver_t = 1230132048;
+pub const ZBI_KERNEL_DRIVER_PALOMINO_POWER: zbi_kernel_driver_t = 1347177808;
 pub const ZBI_KERNEL_DRIVER_IMX_UART: zbi_kernel_driver_t = 1431850313;
 pub const ZBI_KERNEL_DRIVER_RISCV_PLIC: zbi_kernel_driver_t = 1128877136;
 pub const ZBI_KERNEL_DRIVER_RISCV_GENERIC_TIMER: zbi_kernel_driver_t = 1296651346;
