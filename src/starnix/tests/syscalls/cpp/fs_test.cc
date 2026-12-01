@@ -28,10 +28,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -3016,6 +3018,62 @@ TEST(FsTest, OpenatUnterminatedPathAtUnreadableBoundary) {
   char *short_path = base + readable_size - 4;
   EXPECT_THAT(syscall(SYS_openat, AT_FDCWD, short_path, O_RDONLY, 0),
               SyscallFailsWithErrno(EFAULT));
+}
+
+// Regression test for https://fxbug.dev/591768365: concurrently overwriting a
+// NUL terminator inside an aligned 64-bit word of a path buffer while the
+// kernel copies it must not overflow the kernel's path buffer or crash.
+TEST(FsTest, FaccessatConcurrentPathNulOverwrite) {
+  constexpr size_t kToggleOffsets[] = {3, 7, 23};
+  constexpr size_t kIterations = 8192;
+
+  test_helper::ScopedTempDir temp_dir;
+  fbl::unique_fd dir_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // Map two readable pages (at least 2 * PATH_MAX) filled with `'a'` and no
+  // trailing NUL, followed by an unreadable guard page so an unbounded scan
+  // past PATH_MAX hits the guard page (producing EFAULT or overflowing) rather
+  // than stopping at a sentinel NUL.
+  const size_t readable_size = ((PATH_MAX + page_size - 1) / page_size) * page_size * 2;
+  auto pages = test_helper::ScopedMMap::MMapAnon(readable_size + page_size);
+  ASSERT_THAT(pages, SyscallResultIsOk());
+  char *base = pages->as<char>();
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(base) % 8, 0u);
+  ASSERT_THAT(mprotect(base + readable_size, page_size, PROT_NONE), SyscallSucceeds());
+
+  for (size_t toggle_offset : kToggleOffsets) {
+    ASSERT_LT(toggle_offset, static_cast<size_t>(PATH_MAX));
+    std::fill_n(base, readable_size, 'a');
+
+    std::atomic<bool> started = false;
+    std::atomic<bool> stop = false;
+    std::thread writer([&] {
+      std::atomic_ref<char> target(base[toggle_offset]);
+      started.store(true, std::memory_order_release);
+      while (!stop.load(std::memory_order_relaxed)) {
+        target.store('\0', std::memory_order_relaxed);
+        target.store('a', std::memory_order_relaxed);
+      }
+    });
+    auto stop_and_join = fit::defer([&] {
+      stop.store(true, std::memory_order_relaxed);
+      if (writer.joinable()) {
+        writer.join();
+      }
+    });
+
+    while (!started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    for (size_t i = 0; i < kIterations; ++i) {
+      ASSERT_THAT(syscall(SYS_faccessat, dir_fd.get(), base, F_OK),
+                  SyscallFailsWithErrno(testing::AnyOf(ENOENT, ENAMETOOLONG)))
+          << "toggle_offset=" << toggle_offset << ", iteration=" << i;
+    }
+  }
 }
 
 }  // namespace
