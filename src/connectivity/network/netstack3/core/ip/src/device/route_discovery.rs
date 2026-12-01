@@ -41,7 +41,7 @@ pub struct Ipv6RouteDiscoveryState<BT: Ipv6RouteDiscoveryBindingsTypes> {
     // Routes with a finite lifetime must have a timer set; routes with an
     // infinite lifetime must not.
     routes: HashMap<Ipv6DiscoveredRoute, Ipv6DiscoveredRouteProperties>,
-    timers: LocalTimerHeap<Ipv6DiscoveredRoute, (), BT>,
+    timers: LocalTimerHeap<Ipv6DiscoveredRoute, (), BT, MonotonicTimer>,
     // Rate limit the discovery of routes. Add and update operations are rate
     // limited whereas delete operations are not. Delete operations are self
     // rate limiting, since they require the entry be present in the table.
@@ -51,7 +51,7 @@ pub struct Ipv6RouteDiscoveryState<BT: Ipv6RouteDiscoveryBindingsTypes> {
 impl<BT: Ipv6RouteDiscoveryBindingsTypes> Ipv6RouteDiscoveryState<BT> {
     /// Gets the timer heap for route discovery.
     #[cfg(any(test, feature = "testutils"))]
-    pub fn timers(&self) -> &LocalTimerHeap<Ipv6DiscoveredRoute, (), BT> {
+    pub fn timers(&self) -> &LocalTimerHeap<Ipv6DiscoveredRoute, (), BT, MonotonicTimer> {
         &self.timers
     }
 }

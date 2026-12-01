@@ -15,7 +15,7 @@ use core::time::Duration;
 
 use net_types::ip::{Ip, IpAddress};
 use net_types::{MulticastAddr, Witness as _};
-use netstack3_base::{Instant as _, LocalTimerHeap};
+use netstack3_base::{Instant as _, LocalTimerHeap, MonotonicTimer};
 use netstack3_hashmap::{HashMap, HashSet};
 use packet_formats::gmp::{GmpReportGroupRecord, GroupRecordType};
 use packet_formats::utils::NonZeroDuration;
@@ -627,7 +627,7 @@ pub(super) fn leave_group<I: IpExt, CC: GmpTypeLayout<I, BC>, BC: GmpBindingsCon
 /// "immediate". See documentation on [`STATE_CHANGE_REPORT_DELAY`] for details.
 fn trigger_state_change_report<I: IpExt, BC: GmpBindingsContext>(
     bindings_ctx: &mut BC,
-    timers: &mut LocalTimerHeap<gmp::TimerIdInner<I>, (), BC>,
+    timers: &mut LocalTimerHeap<gmp::TimerIdInner<I>, (), BC, MonotonicTimer>,
 ) {
     let now = bindings_ctx.now();
     let timer_id = TimerId::StateChange.into();

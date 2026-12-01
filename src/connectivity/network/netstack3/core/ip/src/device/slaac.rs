@@ -77,7 +77,7 @@ pub enum InnerSlaacTimerId {
 
 /// Global Slaac state on a device.
 pub struct SlaacState<BT: SlaacBindingsTypes> {
-    timers: LocalTimerHeap<InnerSlaacTimerId, (), BT>,
+    timers: LocalTimerHeap<InnerSlaacTimerId, (), BT, MonotonicTimer>,
 }
 
 impl<BC: SlaacBindingsTypes + TimerContext<MonotonicTimer>> SlaacState<BC> {
@@ -96,7 +96,7 @@ impl<BC: SlaacBindingsTypes + TimerContext<MonotonicTimer>> SlaacState<BC> {
 
     /// Provides direct access to the internal timer heap.
     #[cfg(any(test, feature = "testutils"))]
-    pub fn timers(&self) -> &LocalTimerHeap<InnerSlaacTimerId, (), BC> {
+    pub fn timers(&self) -> &LocalTimerHeap<InnerSlaacTimerId, (), BC, MonotonicTimer> {
         &self.timers
     }
 }
