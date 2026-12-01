@@ -419,16 +419,14 @@ pub(in crate::security) fn sb_statfs(
     )
 }
 
-/// Checks if `current_task` has the permission to unmount the filesystem mounted on
-/// `node` using the unmount flags `_flags`.
+/// Checks if `current_task` has the permission to unmount `mount` using the unmount flags `_flags`.
 pub(in crate::security) fn sb_umount(
     permission_check: &PermissionCheck<'_>,
     current_task: &CurrentTask,
-    node: &NamespaceNode,
+    mount: &Mount,
     _flags: UnmountFlags,
 ) -> Result<(), Errno> {
     let source_sid = current_task_state(current_task).current_sid;
-    let mount = node.mount_if_root()?;
     let fs = mount.fs();
     let target_sid = fs_sid(fs)?;
     let audit_context = [current_task.into(), fs.as_ref().into()];

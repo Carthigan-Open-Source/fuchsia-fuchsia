@@ -22,11 +22,6 @@
                 "IoUringTest.IoUringSetupMemlockLimitCumulative",
                 "IoUringTest.IoUringSetupMemlockLimit",
 
-                // TODO: https://fxbug.dev/591939155 - Enter stacked mounts before checking
-                // `sb_umount` in `sys_umount2`.
-                "MountTest.UnmountOvermountDeniedViaDot",
-                "MountTest.UnmountOvermountedNonRootCwdAllowed",
-
                 // TODO: https://fxbug.dev/334094811 - Reject SELinux mount options before a
                 // policy is loaded.
                 "MountTests/MountOptionValidationTest.RejectedBeforePolicyLoad/*",

@@ -2117,25 +2117,19 @@ pub fn sb_statfs(current_task: &CurrentTask, fs: &FileSystem) -> Result<(), Errn
     })
 }
 
-/// Checks if `current_task` has the permission to unmount the filesystem mounted on
-/// `node` using the unmount flags `flags`.
+/// Checks if `current_task` has the permission to unmount `mount` using the unmount flags `flags`.
 /// Corresponds to the `sb_umount()` LSM hook.
 pub fn sb_umount(
     current_task: &CurrentTask,
-    node: &NamespaceNode,
+    mount: &Mount,
     flags: UnmountFlags,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.sb_umount");
-    if NonPrivateFsNode::new(&node.entry.node).is_none() {
-        // Userspace may pass a path to an anonymous private file (e.g. via `/proc/self/fd/<N>`) to
-        // `umount2()`. Allow the LSM check to succeed and let the VFS reject the unmount.
-        return Ok(());
-    }
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::superblock::sb_umount(
             &selinux_hooks::build_permission_check(current_task, security_server),
             current_task,
-            node,
+            mount,
             flags,
         )
     })

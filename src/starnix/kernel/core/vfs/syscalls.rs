@@ -1962,11 +1962,19 @@ pub fn sys_umount2(
     } else {
         LookupFlags::default()
     };
-    let target = lookup_at(current_task, FdNumber::AT_FDCWD, target_addr, lookup_flags)?;
+    // Enter any stacked mounts on `target` before resolving the concrete `Mount` and evaluating
+    // `sb_umount`, because components such as `.`, `..`, and `/` do not enter overmounts during
+    // `lookup_at()`. Unmount that exact `Mount` afterward rather than calling
+    // `NamespaceNode::unmount()`, which re-runs `enter_mount_locked()` and could switch to a mount
+    // stacked concurrently after the LSM check.
+    let target =
+        lookup_at(current_task, FdNumber::AT_FDCWD, target_addr, lookup_flags)?.enter_mount();
+    let mount = target.mount_if_root()?;
 
-    security::sb_umount(current_task, &target, unmount_flags)?;
+    security::sb_umount(current_task, mount, unmount_flags)?;
 
-    target.unmount(unmount_flags)
+    let mounts_guard = current_task.kernel().mounts_lock();
+    mount.unmount(&mounts_guard, unmount_flags)
 }
 
 pub fn sys_pivot_root(

@@ -1967,7 +1967,7 @@ impl NamespaceNode {
     ///
     /// This function traverses multiple mounts if there are mounts layered on top of each other.
     /// It handles its own synchronization by acquiring the mounts sequence lock for reading.
-    fn enter_mount(self) -> NamespaceNode {
+    pub fn enter_mount(self) -> NamespaceNode {
         // `Mounts::register_mount()` sets `HAS_MOUNTS` before a submount is published and
         // `Mounts::unregister_mount()` clears it only after the last mount on this `DirEntry` is
         // removed, so we can skip the slow path when it is clear. `DirEntry::destroy()` also lowers
