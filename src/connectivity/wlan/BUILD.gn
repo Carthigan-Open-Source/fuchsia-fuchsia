@@ -37,7 +37,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "drivers/lib/components/cpp/test:tests",
-    "drivers/lib/log:tests",
     "drivers/testing/lib/sim-env/test:wlan-sim-env-test",
     "drivers/testing/lib/sim-fake-ap/test:wlan-sim-fake-ap-test",
     "drivers/third_party/broadcom/brcmfmac:brcmfmac_host_tests",

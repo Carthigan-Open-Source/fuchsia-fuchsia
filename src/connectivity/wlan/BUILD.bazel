@@ -10,6 +10,7 @@ test_suite(
         "//src/connectivity/wlan/drivers/lib/components/cpp/test:tests",
         "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp/test:tests",
         "//src/connectivity/wlan/drivers/lib/fuzzing/cpp/test:tests",
+        "//src/connectivity/wlan/drivers/lib/log/cpp/test:tests",
         "//src/connectivity/wlan/drivers/testing/lib/sim-env/test:wlan-sim-env-test",
         "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap/test:wlan-sim-fake-ap-test",
         "//src/connectivity/wlan/drivers/wlansoftmac/rust_driver:tests",
