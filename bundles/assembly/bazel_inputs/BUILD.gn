@@ -391,9 +391,7 @@ group("sdmmc_driver") {
 }
 
 group("sdhci_driver") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/devices/block/drivers/sdhci:package",
-  ]
+  deps = []
 }
 
 group("cqhci_driver") {
