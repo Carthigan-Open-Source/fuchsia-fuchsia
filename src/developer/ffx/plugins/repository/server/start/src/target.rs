@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::RemoteControlProxyHolder;
 use timeout::timeout;
 
@@ -121,7 +121,7 @@ async fn inner_connect_loop(
     connect_timeout: Duration,
     repo_manager: &Arc<RepositoryManager>,
     target_spec: &TargetInfoQuery,
-    rcs_proxy: &Connector<RemoteControlProxyHolder>,
+    rcs_proxy: &RetryConnector<RemoteControlProxyHolder>,
     knocker: &impl RcsKnocker,
     tx: &mut mpsc::UnboundedSender<ConnectEvent>,
     host_address: Option<String>,
@@ -280,7 +280,7 @@ pub(crate) async fn main_connect_loop(
     repo_manager: Arc<RepositoryManager>,
     mut loop_stop_rx: futures::channel::mpsc::Receiver<()>,
     target_spec: &TargetInfoQuery,
-    rcs_proxy: Connector<RemoteControlProxyHolder>,
+    rcs_proxy: RetryConnector<RemoteControlProxyHolder>,
     knocker: &impl RcsKnocker,
     tx: &mut UnboundedSender<ConnectEvent>,
     host_address: Option<String>,

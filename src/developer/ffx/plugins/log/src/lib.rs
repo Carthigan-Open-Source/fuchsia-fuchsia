@@ -25,7 +25,7 @@ use log_command_fdomain::{
 };
 use std::io::Write;
 use std::pin::pin;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::RemoteControlProxyHolder;
 use tokio::signal::ctrl_c;
 use transactional_symbolizer::{RealSymbolizerProcess, TransactionalSymbolizer};
@@ -55,7 +55,7 @@ const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub struct LogTool {
     #[command]
     cmd: LogCommand,
-    rcs_connector: Connector<RemoteControlProxyHolder>,
+    rcs_connector: RetryConnector<RemoteControlProxyHolder>,
     context: EnvironmentContext,
 }
 
@@ -77,7 +77,7 @@ pub async fn log_impl(
     writer: impl ToolIO<OutputItem = LogEntry> + Write + 'static,
     ctx: &EnvironmentContext,
     mut cmd: LogCommand,
-    rcs_connector: Connector<RemoteControlProxyHolder>,
+    rcs_connector: RetryConnector<RemoteControlProxyHolder>,
     include_timestamp: bool,
 ) -> Result<(), LogError> {
     // TODO(b/333908164): We have 3 different flags that all do the same thing.
@@ -113,7 +113,7 @@ async fn log_main<W, C, E>(
     writer: W,
     cmd: LogCommand,
     symbolizer: Option<impl Symbolize>,
-    rcs_connector: Connector<RemoteControlProxyHolder>,
+    rcs_connector: RetryConnector<RemoteControlProxyHolder>,
     include_timestamp: bool,
     clock: C,
     env: E,
@@ -142,7 +142,7 @@ struct DeviceConnection {
 }
 
 async fn connect_to_rcs(
-    rcs_connector: &Connector<RemoteControlProxyHolder>,
+    rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
 ) -> fho::Result<RemoteControlProxyHolder> {
     rcs_connector.try_connect_indefinitely(|_target, _err| Ok(())).await
 }
@@ -190,7 +190,7 @@ async fn connect_and_stream<P: ArchiveAccessorConnector>(
 async fn connect_to_target(
     stream_mode: &mut fdomain_fuchsia_diagnostics::StreamMode,
     prev_boot_id: Option<u64>,
-    rcs_connector: &Connector<RemoteControlProxyHolder>,
+    rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
 ) -> Result<DeviceConnection, LogError> {
     // Connect to device
     let rcs_client = connect_to_rcs(rcs_connector).await?;
@@ -276,7 +276,7 @@ async fn log_loop<W, C, E>(
     mut cmd: LogCommand,
     mut formatter: DefaultLogFormatter<W>,
     symbolizer: Option<impl Symbolize>,
-    rcs_connector: Connector<RemoteControlProxyHolder>,
+    rcs_connector: RetryConnector<RemoteControlProxyHolder>,
     include_timestamp: bool,
     clock: C,
     env: E,
@@ -1641,7 +1641,7 @@ ffx log --force-set-severity.
             ffx_target::TargetConnector::from_resolution_for_test(resolution),
         );
         let rcs_connector =
-            <Connector<RemoteControlProxyHolder> as fho::TryFromEnv>::try_from_env(&fho_env)
+            <RetryConnector<RemoteControlProxyHolder> as fho::TryFromEnv>::try_from_env(&fho_env)
                 .await
                 .unwrap();
 

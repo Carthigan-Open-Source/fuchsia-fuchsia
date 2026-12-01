@@ -23,7 +23,7 @@ use log::{error, info};
 use schemars::JsonSchema;
 use serde::Serialize;
 use speedtest_fdomain::{BytesFormatter, Throughput};
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::RemoteControlProxyHolder;
 
 use termion as _;
@@ -32,7 +32,7 @@ const CONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(FfxTool)]
 pub struct ForwardTool {
-    remote_control_connector: Connector<RemoteControlProxyHolder>,
+    remote_control_connector: RetryConnector<RemoteControlProxyHolder>,
     #[command]
     cmd: ForwardCommand,
 }
@@ -188,7 +188,7 @@ impl FfxMain for ForwardTool {
 }
 
 async fn new_port_forwarder(
-    connector: &Connector<RemoteControlProxyHolder>,
+    connector: &RetryConnector<RemoteControlProxyHolder>,
 ) -> fho::Result<PortForwarder> {
     let rcs_proxy = connector
         .try_connect(|target, err| {
@@ -221,7 +221,7 @@ struct Forwarder {
 impl Forwarder {
     async fn new(
         spec: &Vec<ForwardSpec>,
-        connector: &Connector<RemoteControlProxyHolder>,
+        connector: &RetryConnector<RemoteControlProxyHolder>,
     ) -> fho::Result<Self> {
         let forwarder = new_port_forwarder(connector).await?;
         Self::new_with_forwarder(spec, forwarder).await

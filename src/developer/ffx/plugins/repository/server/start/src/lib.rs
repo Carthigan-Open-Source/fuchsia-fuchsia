@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{HostAddrHolder, RemoteControlProxyHolder, TargetInfoQueryHolder};
 
 pub mod server;
@@ -115,7 +115,7 @@ pub struct ServerStartTool {
     pub cmd: StartCommand,
     pub context: EnvironmentContext,
     pub target_spec: Deferred<TargetInfoQueryHolder>,
-    pub rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    pub rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     pub host_address: Deferred<HostAddrHolder>,
 }
 
@@ -311,7 +311,7 @@ mod tests {
             target_spec: Deferred::from_output(Ok(TargetInfoQueryHolder::from(
                 discovery::query::TargetInfoQuery::try_from("".to_string()).unwrap(),
             ))),
-            rcs_proxy_connector: Connector::try_from_env(&fho_env).await.unwrap(),
+            rcs_proxy_connector: RetryConnector::try_from_env(&fho_env).await.unwrap(),
             host_address: Deferred::from_output(Ok(HostAddrHolder::from("1.2.3.4".to_string()))),
         };
         let buffers = TestBuffers::default();

@@ -28,7 +28,7 @@ use futures::future::{FusedFuture as _, FutureExt as _};
 use futures::{StreamExt as _, TryStreamExt as _, pin_mut, select};
 use pkg::PkgServerInstanceInfo as _;
 use std::time::Duration;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{HostAddrHolder, RemoteControlProxyHolder, TargetInfoQueryHolder, moniker};
 
 mod server;
@@ -154,7 +154,7 @@ pub struct UpdateTool {
     #[with(deferred(moniker("/core/build-info")))]
     build_info_proxy: Deferred<BuildInfoProviderProxy>,
     target_spec: Deferred<TargetInfoQueryHolder>,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     host_address: Deferred<HostAddrHolder>,
 }
 

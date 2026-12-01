@@ -643,7 +643,7 @@ mod tests {
         *connector.0.resolver.lock().await = DefaultTargetResolver::new(discovery2);
 
         // 3. Re-resolution fails with `TargetNotFound`, but `has_resolved_target()` stays `true`
-        // so `Connector::try_connect` continues waiting for the target to come back.
+        // so `RetryConnector::try_connect` continues waiting for the target to come back.
         let err = connector.connect(&env.context).await.unwrap_err();
         assert!(matches!(err, TargetConnectError::Resolution(_)), "got {err:?}");
         assert!(connector.has_resolved_target().await);

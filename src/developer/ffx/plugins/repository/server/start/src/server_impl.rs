@@ -32,7 +32,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::fs;
 use std::sync::Arc;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_errors::FfxTargetError;
 use target_holders::{HostAddrHolder, RemoteControlProxyHolder, TargetInfoQueryHolder};
 use tuf::metadata::RawSignedMetadata;
@@ -273,7 +273,7 @@ impl From<anyhow::Error> for ServeError {
 
 pub async fn serve_impl_validate_args(
     cmd: &StartCommand,
-    rcs_proxy_connector: &Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: &RetryConnector<RemoteControlProxyHolder>,
     context: &EnvironmentContext,
 ) -> std::result::Result<Option<PkgServerInfo>, ServerValidationError> {
     // Check that there is a target device identified, it is OK if it is not online.
@@ -468,7 +468,7 @@ pub(crate) enum ServeStarted {
 
 pub async fn serve_impl(
     target_spec: Deferred<TargetInfoQueryHolder>,
-    rcs_proxy: Connector<RemoteControlProxyHolder>,
+    rcs_proxy: RetryConnector<RemoteControlProxyHolder>,
     host_address: Deferred<HostAddrHolder>,
     cmd: StartCommand,
     context: EnvironmentContext,
@@ -782,7 +782,7 @@ mod test {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time;
-    use target_connector::Connector;
+    use target_connector::RetryConnector;
     use target_holders::target_interface;
     use test_case::test_case;
     use timeout::timeout;
@@ -1091,7 +1091,7 @@ mod test {
 
     async fn make_fake_rcs_proxy_connector(
         test_env: &TestEnv,
-    ) -> Connector<RemoteControlProxyHolder> {
+    ) -> RetryConnector<RemoteControlProxyHolder> {
         let (fake_repo, _) = FakeRepositoryManager::new();
         let (fake_engine, _content) = FakeEngine::new();
         let (fdomain_client, _) = setup_fake_target(fake_repo, fake_engine);
@@ -1103,10 +1103,12 @@ mod test {
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(connector);
 
-        Connector::try_from_env(&env).await.expect("Could not make RCS test connector")
+        RetryConnector::try_from_env(&env).await.expect("Could not make RCS test connector")
     }
 
-    async fn make_no_target_connector(test_env: &TestEnv) -> Connector<RemoteControlProxyHolder> {
+    async fn make_no_target_connector(
+        test_env: &TestEnv,
+    ) -> RetryConnector<RemoteControlProxyHolder> {
         let err = FfxTargetError::OpenTargetError {
             err: fidl_fuchsia_developer_ffx::OpenTargetError::TargetNotFound,
             target: None,
@@ -1121,10 +1123,12 @@ mod test {
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(connector);
 
-        Connector::try_from_env(&env).await.expect("Could not make RCS test connector")
+        RetryConnector::try_from_env(&env).await.expect("Could not make RCS test connector")
     }
 
-    async fn make_ambiguous_connector(test_env: &TestEnv) -> Connector<RemoteControlProxyHolder> {
+    async fn make_ambiguous_connector(
+        test_env: &TestEnv,
+    ) -> RetryConnector<RemoteControlProxyHolder> {
         let err = FfxTargetError::OpenTargetError {
             err: fidl_fuchsia_developer_ffx::OpenTargetError::QueryAmbiguous,
             target: None,
@@ -1139,7 +1143,7 @@ mod test {
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(connector);
 
-        Connector::try_from_env(&env).await.expect("Could not make RCS test connector")
+        RetryConnector::try_from_env(&env).await.expect("Could not make RCS test connector")
     }
 
     #[fuchsia::test]
@@ -1690,7 +1694,7 @@ mod test {
                 disconnected: false,
             },
             context: env.environment_context().clone(),
-            rcs_proxy_connector: Connector::try_from_env(&env)
+            rcs_proxy_connector: RetryConnector::try_from_env(&env)
                 .await
                 .expect("Could not make RCS test connector"),
             host_address: Deferred::from_output(Ok(HostAddrHolder::from("1.2.3.4".to_string()))),
@@ -1826,7 +1830,9 @@ mod test {
                 Deferred::from_output(Ok(TargetInfoQueryHolder::from(
                     TargetInfoQuery::try_from("".to_string()).unwrap(),
                 ))),
-                Connector::try_from_env(&env).await.expect("Could not make RCS test connector"),
+                RetryConnector::try_from_env(&env)
+                    .await
+                    .expect("Could not make RCS test connector"),
                 Deferred::from_output(Ok(HostAddrHolder::from("1.2.3.4".to_string()))),
                 StartCommand {
                     repository: Some(REPO_NAME.to_string()),
@@ -1981,7 +1987,9 @@ mod test {
             test_utils::make_empty_pm_repo_dir(tmp_repo_path);
             Box::pin(serve_impl(
                 Deferred::from_output(Err(bug!("no target_spec"))),
-                Connector::try_from_env(&env).await.expect("Could not make RCS test connector"),
+                RetryConnector::try_from_env(&env)
+                    .await
+                    .expect("Could not make RCS test connector"),
                 Deferred::from_output(Err(bug!("no host address"))),
                 StartCommand {
                     repository: Some(REPO_NAME.to_string()),
@@ -2123,7 +2131,9 @@ mod test {
                 Deferred::from_output(Ok(TargetInfoQueryHolder::from(
                     TargetInfoQuery::try_from("".to_string()).unwrap(),
                 ))),
-                Connector::try_from_env(&env).await.expect("Could not make RCS test connector"),
+                RetryConnector::try_from_env(&env)
+                    .await
+                    .expect("Could not make RCS test connector"),
                 Deferred::from_output(Ok(HostAddrHolder::from("1.2.3.4".to_string()))),
                 StartCommand {
                     repository: None,
@@ -2335,7 +2345,9 @@ mod test {
                 Deferred::from_output(Ok(TargetInfoQueryHolder::from(
                     TargetInfoQuery::try_from("127.0.1.1".to_string()).unwrap()
                 ))),
-                Connector::try_from_env(&env).await.expect("Could not make RCS test connector"),
+                RetryConnector::try_from_env(&env)
+                    .await
+                    .expect("Could not make RCS test connector"),
                 Deferred::from_output(Ok(HostAddrHolder::from("127.0.0.1".to_string()))),
                 serve_cmd_without_root,
                 test_env.context.clone(),
@@ -2397,7 +2409,7 @@ mod test {
         let (mut tx, mut rx) = futures::channel::mpsc::unbounded();
 
         let connector =
-            Connector::try_from_env(&env).await.expect("Could not make RCS test connector");
+            RetryConnector::try_from_env(&env).await.expect("Could not make RCS test connector");
 
         // Run main in background
         let _task = fasync::Task::local(async move {

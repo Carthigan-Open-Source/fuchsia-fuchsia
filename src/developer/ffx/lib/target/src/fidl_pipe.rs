@@ -79,7 +79,7 @@ pub fn create_overnet_socket(
 impl FidlPipe {
     /// This is the main internal constructor for FIDL pipe. This will take a connector and attempt
     /// to connect to it once, returning `TargetConnectionError` on failure so that higher-level
-    /// callers (such as `Connector` and `Resolution`) can invalidate stale resolutions and
+    /// callers (such as `RetryConnector` and `Resolution`) can invalidate stale resolutions and
     /// re-resolve the target address before retrying.
     pub(crate) async fn start_internal<C>(
         mut connector: C,

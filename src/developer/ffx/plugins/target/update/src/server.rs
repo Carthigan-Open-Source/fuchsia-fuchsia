@@ -15,7 +15,7 @@ use std::io::{Error, ErrorKind};
 use std::net::Ipv6Addr;
 use std::process;
 use std::time::Duration;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{HostAddrHolder, RemoteControlProxyHolder, TargetInfoQueryHolder};
 use timeout::timeout;
 use zx_status::Status;
@@ -56,7 +56,7 @@ pub(crate) struct PackageServerTask {
 
 pub(crate) async fn package_server_task(
     target_spec: Deferred<TargetInfoQueryHolder>,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     host_address: Deferred<HostAddrHolder>,
     context: EnvironmentContext,
     product_bundle: camino::Utf8PathBuf,
@@ -135,7 +135,7 @@ pub(crate) async fn package_server_task(
 
 pub(crate) async fn wait_for_device_task(
     repo_name: &str,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
 ) -> Result<()> {
     // Once the server task is running, wait until the registration appears on the device.
     let registered = timeout::<_, fho::Result<()>>(Duration::from_secs(30), async {
@@ -158,12 +158,12 @@ pub(crate) async fn wait_for_device_task(
 }
 
 /// unregisters all servers that have the given prefix.
-/// This uses the Connector for the rcs_proxy to potentially
+/// This uses the RetryConnector for the rcs_proxy to potentially
 /// reconnect to the device since post-update the device may
 /// be rebooting.
 pub(crate) async fn unregister_pb_repo_server(
     repo_name_prefix: &str,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
 ) -> Result<()> {
     let mut retry = true;
 
@@ -247,7 +247,7 @@ pub(crate) async fn unregister_pb_repo_server(
 /// server that has the given prefix.
 async fn is_server_registered(
     repo_name: &str,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     time_to_wait: Duration,
 ) -> Result<bool> {
     let repo_manager_proxy: fdomain_fuchsia_pkg::RepositoryManagerProxy =
@@ -276,7 +276,7 @@ async fn is_server_registered(
 
 async fn deregister_standalone(
     repo_name: &str,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     time_to_wait: Duration,
 ) -> Result<()> {
     let repo_url = if repo_name.starts_with("fuchsia-pkg://") {
@@ -381,7 +381,7 @@ async fn remove_aliases(repo_url: &str, rewrite_proxy: EngineProxy) -> Result<()
 
 // Returns a boxed future to avoid `clippy::large_futures` at call sites.
 fn connect_to_capability<T: DiscoverableProtocolMarker>(
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     time_to_wait: Duration,
 ) -> ffx_futures::LocalBoxFuture<'static, Result<T::Proxy>> {
     Box::pin(async move {
@@ -407,7 +407,7 @@ fn connect_to_capability<T: DiscoverableProtocolMarker>(
 }
 
 async fn try_rcs_proxy_connection(
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     time_to_wait: Duration,
 ) -> Result<RemoteControlProxyHolder> {
     let rcs_proxy = timeout(
@@ -484,7 +484,7 @@ pub(crate) mod tests {
 
     pub(crate) struct FakeTestEnv {
         pub context: EnvironmentContext,
-        pub rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+        pub rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
         pub host_address: Deferred<HostAddrHolder>,
         pub target_spec: Deferred<TargetInfoQueryHolder>,
         pub _client: Arc<fdomain_client::Client>,
@@ -498,8 +498,9 @@ pub(crate) mod tests {
             let connector = TargetConnector::fake_with_fdomain_client(fdomain_client.clone()).await;
             target_env.set_connector_for_test(connector);
 
-            let rcs_proxy_connector =
-                Connector::try_from_env(&fho_env).await.expect("Could not make RCS test connector");
+            let rcs_proxy_connector = RetryConnector::try_from_env(&fho_env)
+                .await
+                .expect("Could not make RCS test connector");
             let host_address =
                 Deferred::from_output(Ok(HostAddrHolder::from("127.0.0.1".to_string())));
             let target_spec = Deferred::from_output(Ok(TargetInfoQueryHolder::from(

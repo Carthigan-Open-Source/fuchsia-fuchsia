@@ -15,7 +15,7 @@ use pkg::{PkgServerInstanceInfo, PkgServerInstances, ServerMode};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::time::Duration;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{HostAddrHolder, RemoteControlProxyHolder, TargetInfoQueryHolder};
 use thiserror::Error;
 use timeout::TimeoutError;
@@ -95,7 +95,7 @@ pub async fn run_foreground_server(
     start_cmd: StartCommand,
     context: EnvironmentContext,
     target_spec: Deferred<TargetInfoQueryHolder>,
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     host_addr: Deferred<HostAddrHolder>,
     mut w: VerifiedMachineWriter<CommandStatus>,
     mode: ServerMode,

@@ -20,7 +20,7 @@ use fho::{AvailabilityFlag, Deferred, FfxMain, FfxTool, Result};
 use package_tool::{RepoCreateCommand, RepoPublishCommand, cmd_repo_create, cmd_repo_publish};
 use std::future::Future;
 use std::marker::PhantomData;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{HostAddrHolder, RemoteControlProxyHolder, TargetInfoQueryHolder};
 use tempfile::TempDir;
 
@@ -29,7 +29,7 @@ pub trait ServeArchiveTools {
         cmd: ServeArchiveCommand,
         context: EnvironmentContext,
         target_spec: Deferred<TargetInfoQueryHolder>,
-        rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+        rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
         host_address: Deferred<HostAddrHolder>,
         writer: VerifiedMachineWriter<CommandStatus>,
     ) -> impl Future<Output = Result<()>>;
@@ -42,7 +42,7 @@ impl ServeArchiveTools for DefaultServeArchiveTools {
         cmd: ServeArchiveCommand,
         context: EnvironmentContext,
         target_spec: Deferred<TargetInfoQueryHolder>,
-        rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+        rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
         host_address: Deferred<HostAddrHolder>,
         writer: VerifiedMachineWriter<CommandStatus>,
     ) -> Result<()> {
@@ -132,7 +132,7 @@ pub struct ServeArchiveTool<T: ServeArchiveTools> {
     pub cmd: ServeArchiveCommand,
     pub context: EnvironmentContext,
     pub target_spec: Deferred<TargetInfoQueryHolder>,
-    pub rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    pub rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     pub host_address: Deferred<HostAddrHolder>,
     _phantom: PhantomData<T>,
 }

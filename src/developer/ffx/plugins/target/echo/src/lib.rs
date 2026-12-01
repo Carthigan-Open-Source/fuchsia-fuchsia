@@ -7,7 +7,7 @@ use ffx_writer::VerifiedMachineWriter;
 use fho::{FfxMain, FfxTool};
 use schemars::JsonSchema;
 use serde::Serialize;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::RemoteControlProxyHolder;
 use thiserror::Error;
 use traceable_error::TraceableBox;
@@ -66,7 +66,7 @@ pub enum EchoMessage {
 pub struct EchoTool {
     #[command]
     cmd: EchoCommand,
-    rcs_proxy: Connector<RemoteControlProxyHolder>,
+    rcs_proxy: RetryConnector<RemoteControlProxyHolder>,
 }
 
 fho::embedded_plugin!(EchoTool, EchoError);
@@ -88,7 +88,7 @@ impl FfxMain for EchoTool {
 }
 
 async fn echo_impl(
-    rcs_proxy_connector: Connector<RemoteControlProxyHolder>,
+    rcs_proxy_connector: RetryConnector<RemoteControlProxyHolder>,
     cmd: EchoCommand,
     writer: &mut VerifiedMachineWriter<EchoMessage>,
 ) -> Result<(), EchoError> {
@@ -220,7 +220,8 @@ mod test {
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(TargetConnector::fake_with_fdomain_client(client).await);
 
-        let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
+        let connector =
+            RetryConnector::try_from_env(&env).await.expect("Could not make test connector");
         let tool = EchoTool { cmd, rcs_proxy: connector };
         let buffers = TestBuffers::default();
         let writer = VerifiedMachineWriter::<EchoMessage>::new_test(None, &buffers);
@@ -269,7 +270,8 @@ mod test {
         );
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(TargetConnector::fake_with_fdomain_client(client).await);
-        let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
+        let connector =
+            RetryConnector::try_from_env(&env).await.expect("Could not make test connector");
         let cmd = EchoCommand { text: Some("test".to_string()), repeat: false };
         let tool = EchoTool { cmd, rcs_proxy: connector };
         let buffers = TestBuffers::default();
@@ -307,7 +309,8 @@ mod test {
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(TargetConnector::fake_with_fdomain_client(client).await);
 
-        let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
+        let connector =
+            RetryConnector::try_from_env(&env).await.expect("Could not make test connector");
         let tool = EchoTool { cmd, rcs_proxy: connector };
         let buffers = TestBuffers::default();
         let writer = VerifiedMachineWriter::<EchoMessage>::new_test(None, &buffers);
@@ -347,7 +350,8 @@ mod test {
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(TargetConnector::fake_with_fdomain_client(client).await);
 
-        let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
+        let connector =
+            RetryConnector::try_from_env(&env).await.expect("Could not make test connector");
         let tool = EchoTool { cmd, rcs_proxy: connector };
         let buffers = TestBuffers::default();
         let writer = VerifiedMachineWriter::<EchoMessage>::new_test(None, &buffers);

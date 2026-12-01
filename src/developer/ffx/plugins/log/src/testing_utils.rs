@@ -27,7 +27,7 @@ use moniker::Moniker;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{RemoteControlProxyHolder, target_interface};
 
 const NODENAME: &str = "Rust";
@@ -262,8 +262,8 @@ impl TestEnvironment {
         self.event_rcv.take()
     }
 
-    pub async fn rcs_connector(&self) -> Connector<RemoteControlProxyHolder> {
-        Connector::try_from_env(&self.fho_env).await.expect("Could not make test connector")
+    pub async fn rcs_connector(&self) -> RetryConnector<RemoteControlProxyHolder> {
+        RetryConnector::try_from_env(&self.fho_env).await.expect("Could not make test connector")
     }
 
     pub fn reboot_target(&mut self, new_boot_id: Option<u64>) {

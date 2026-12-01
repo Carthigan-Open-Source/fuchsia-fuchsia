@@ -30,7 +30,7 @@ async fn cmd_impl(
     rcs_proxy: RemoteControlProxyHolder,
     args: RunComponentCommand,
     mut writer: MachineWriter<LogEntry>,
-    connector: target_connector::Connector<RemoteControlProxyHolder>,
+    connector: target_connector::RetryConnector<RemoteControlProxyHolder>,
 ) -> Result<(), anyhow::Error> {
     let process_dir: Option<std::path::PathBuf> = ctx.get("repository.process_dir").ok();
     let _guard = if let Some(process_dir) = process_dir {
@@ -111,7 +111,7 @@ pub struct RunTool {
     #[command]
     cmd: RunComponentCommand,
     rcs: RemoteControlProxyHolder,
-    connector: target_connector::Connector<RemoteControlProxyHolder>,
+    connector: target_connector::RetryConnector<RemoteControlProxyHolder>,
     context: EnvironmentContext,
 }
 

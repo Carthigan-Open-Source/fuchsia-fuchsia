@@ -8,7 +8,7 @@ use component_debug_fdomain as component_debug;
 use fdomain_fuchsia_developer_remotecontrol as rc;
 use fdomain_fuchsia_starnix_container::{ControllerMarker, ControllerProxy};
 use rcs;
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::RemoteControlProxyHolder;
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -43,7 +43,7 @@ async fn find_moniker(
 }
 
 pub async fn connect_to_rcs(
-    rcs_connector: &Connector<RemoteControlProxyHolder>,
+    rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
 ) -> Result<RemoteControlProxyHolder> {
     rcs_connector
         .try_connect(|target, _err| {

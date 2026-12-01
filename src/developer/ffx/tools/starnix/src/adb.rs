@@ -27,7 +27,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as SyncTcpListene
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{NodenameHolder, RemoteControlProxyHolder, SshAddrHolder};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -80,7 +80,7 @@ impl StarnixAdbCommand {
     pub async fn run(
         self,
         context: &EnvironmentContext,
-        rcs_connector: &Connector<RemoteControlProxyHolder>,
+        rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
         socket_addr: Deferred<SshAddrHolder>,
         nodename: Deferred<NodenameHolder>,
     ) -> Result<AdbCommandOutput> {
@@ -299,7 +299,7 @@ struct AdbProxyArgs {
 
 impl AdbProxyArgs {
     async fn reconnect(
-        rcs_connector: &Connector<RemoteControlProxyHolder>,
+        rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
         moniker: &Option<String>,
     ) -> anyhow::Result<(ControllerProxy, Arc<AtomicBool>)> {
         let rcs_proxy = connect_to_rcs(rcs_connector).await?;
@@ -311,7 +311,7 @@ impl AdbProxyArgs {
     async fn run_proxy(
         &self,
         adb: &str,
-        rcs_connector: &Connector<RemoteControlProxyHolder>,
+        rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
     ) -> Result<()> {
         let mut controller_proxy = AdbProxyArgs::reconnect(rcs_connector, &self.moniker).await?;
         let mut signals = Signals::new(&[SIGINT]).unwrap();
@@ -375,7 +375,7 @@ impl AdbProxyArgs {
 
     async fn handle_stream_next(
         listener: &mut TcpListenerStream,
-        rcs_connector: &Connector<RemoteControlProxyHolder>,
+        rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
         moniker: &Option<String>,
         controller_proxy: &mut (ControllerProxy, Arc<AtomicBool>),
     ) -> Result<bool> {

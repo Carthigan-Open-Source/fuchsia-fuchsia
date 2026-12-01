@@ -9,7 +9,7 @@ use ffx_writer::VerifiedMachineWriter;
 use fho::{Deferred, FfxContext, FfxMain, FfxTool, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use target_connector::Connector;
+use target_connector::RetryConnector;
 use target_holders::{NodenameHolder, RemoteControlProxyHolder, SshAddrHolder};
 
 pub mod common;
@@ -60,7 +60,7 @@ pub struct StarnixCommand {
 pub struct StarnixTool {
     #[command]
     cmd: StarnixCommand,
-    rcs_connector: Connector<RemoteControlProxyHolder>,
+    rcs_connector: RetryConnector<RemoteControlProxyHolder>,
     ssh_addr: Deferred<SshAddrHolder>,
     nodename: Deferred<NodenameHolder>,
     context: EnvironmentContext,

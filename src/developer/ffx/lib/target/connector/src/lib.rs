@@ -35,16 +35,16 @@ fn is_target_not_found(err: &ffx_command_error::Error) -> bool {
     )
 }
 
-/// A connector lets a tool make multiple attempts to connect to an object. It
-/// retains the environment in the tool body to allow this.
+/// A `RetryConnector` lets a tool make multiple attempts to connect to an object.
+/// It retains the environment in the tool body to allow this.
 #[derive(Clone)]
-pub struct Connector<T: TryFromEnv> {
+pub struct RetryConnector<T: TryFromEnv> {
     env: FhoEnvironment,
     target_env: FhoTargetEnvironment,
     _connects_to: std::marker::PhantomData<T>,
 }
 
-impl<T> Connector<T>
+impl<T> RetryConnector<T>
 where
     T: TryFromEnv<Error = ffx_command_error::Error>,
 {
@@ -89,7 +89,7 @@ where
     }
 }
 
-impl<T> TryFromEnv for Connector<T>
+impl<T> TryFromEnv for RetryConnector<T>
 where
     T: TryFromEnv<Error = ffx_command_error::Error>,
 {
@@ -97,7 +97,7 @@ where
     type Error = ffx_command_error::Error;
     async fn try_from_env(env: &FhoEnvironment) -> Result<Self, Self::Error> {
         let target_env = target_interface(env);
-        Ok(Connector { env: env.clone(), target_env, _connects_to: Default::default() })
+        Ok(RetryConnector { env: env.clone(), target_env, _connects_to: Default::default() })
     }
 }
 
@@ -202,11 +202,11 @@ mod tests {
         }
     }
 
-    // Tests that `Connector<T>` can successfully connect via `try_connect` (using default
+    // Tests that `RetryConnector<T>` can successfully connect via `try_connect` (using default
     // discovery timeout) and `try_connect_indefinitely` (using indefinite discovery timeout)
     // without errors when a valid target connector and target environment are configured.
     #[fuchsia::test]
-    async fn test_connector_try_connect_and_try_connect_indefinitely() {
+    async fn test_retry_connector_try_connect_and_try_connect_indefinitely() {
         let env = test_env().build().unwrap();
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_interface(&fho_env);
@@ -218,7 +218,7 @@ mod tests {
         target_env.set_connector_for_test(connector);
 
         let connector =
-            Connector::<DummyHolder>::try_from_env(&fho_env).await.expect("create connector");
+            RetryConnector::<DummyHolder>::try_from_env(&fho_env).await.expect("create connector");
 
         let res = connector.try_connect(|_, _| Ok(())).await;
         assert!(res.is_ok());
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_connector_try_connect_target_not_found_fails_immediately() {
+    async fn test_retry_connector_try_connect_target_not_found_fails_immediately() {
         let env_failure = test_env()
             .user_config(NETWORK_ENABLED, serde_json::json!(false))
             .user_config(USB_ENABLED, serde_json::json!(false))
@@ -239,7 +239,7 @@ mod tests {
         let fho_env_failure =
             FhoEnvironment::new_with_args(&env_failure.context, &["some", "test"]);
         let connector_failure =
-            Connector::<DummyHolder>::try_from_env(&fho_env_failure).await.unwrap();
+            RetryConnector::<DummyHolder>::try_from_env(&fho_env_failure).await.unwrap();
 
         let log_target_wait_called = RefCell::new(false);
         let res_failure = connector_failure
@@ -275,7 +275,7 @@ mod tests {
     // Tests that a fatal error returned during `Resolution::get_connection()` (simulated via
     // `Resolution::mock`) fails immediately without retrying.
     #[fuchsia::test]
-    async fn test_connector_try_connect_mock_connection_fatal_error_fails_immediately() {
+    async fn test_retry_connector_try_connect_mock_connection_fatal_error_fails_immediately() {
         let env = test_env().build().unwrap();
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_interface(&fho_env);
@@ -292,7 +292,7 @@ mod tests {
         let connector = TargetConnector::from_resolution_for_test(resolution);
         target_env.set_connector_for_test(connector);
 
-        let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
+        let connector = RetryConnector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
         let log_target_wait_called = RefCell::new(false);
         let res = connector
             .try_connect(|_, _| {
@@ -309,8 +309,8 @@ mod tests {
     // a missing UART device path) fails immediately even under `try_connect_indefinitely`, which
     // only retries `TargetNotFound` from resolution.
     #[fuchsia::test]
-    async fn test_connector_try_connect_indefinitely_connection_target_not_found_fails_immediately()
-    {
+    async fn test_retry_connector_try_connect_indefinitely_connection_target_not_found_fails_immediately()
+     {
         let env = test_env().build().unwrap();
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_interface(&fho_env);
@@ -327,7 +327,7 @@ mod tests {
         let connector = TargetConnector::from_resolution_for_test(resolution);
         target_env.set_connector_for_test(connector);
 
-        let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
+        let connector = RetryConnector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
         let log_target_wait_called = RefCell::new(false);
         let res = connector
             .try_connect_indefinitely(|_, _| {
@@ -344,13 +344,13 @@ mod tests {
     // a non-`TargetNotFound` resolution error (such as missing `-t` in strict mode) fails
     // immediately without retrying.
     #[fuchsia::test]
-    async fn test_connector_try_connect_indefinitely_non_target_not_found_resolution_error_fails_immediately()
+    async fn test_retry_connector_try_connect_indefinitely_non_target_not_found_resolution_error_fails_immediately()
      {
         let strict_ctx =
             ffx_config::EnvironmentContext::strict(ExecutableKind::Test, Default::default())
                 .unwrap();
         let fho_env = FhoEnvironment::new_with_args(&strict_ctx, &["some", "test"]);
-        let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
+        let connector = RetryConnector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
 
         let log_target_wait_called = RefCell::new(false);
         let res = connector
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_connector_try_connect_explicit_ip_succeeds() {
+    async fn test_retry_connector_try_connect_explicit_ip_succeeds() {
         let mut env_success = test_env().build().unwrap();
         env_success.context.override_target_specifier(&Some("127.0.0.1:8022".to_string()));
         let fho_env_success =
@@ -380,7 +380,7 @@ mod tests {
         resolution.set_connection_for_test(Some(conn)).await;
 
         let connector_success =
-            Connector::<DummyHolder>::try_from_env(&fho_env_success).await.unwrap();
+            RetryConnector::<DummyHolder>::try_from_env(&fho_env_success).await.unwrap();
         let log_target_wait_called_success = RefCell::new(false);
         let res_success = connector_success
             .try_connect(|_, _| {
@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_connector_retries_non_fatal_and_re_resolves_from_strict_targets_json() {
+    async fn test_retry_connector_retries_non_fatal_and_re_resolves_from_strict_targets_json() {
         let mut builder = test_env();
         let temp_dir = builder.isolate_root();
         let fake_key = temp_dir.join("fake_ssh_key");
@@ -423,7 +423,7 @@ mod tests {
         ffx_target::register_targets(&strict_ctx, &[target_v1]).unwrap();
 
         let fho_env = FhoEnvironment::new_with_args(&strict_ctx, &["some", "test"]);
-        let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
+        let connector = RetryConnector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
         let wait_specs = RefCell::new(Vec::<Option<String>>::new());
 
         let res = connector
