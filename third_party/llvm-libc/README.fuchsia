@@ -5,8 +5,8 @@ Upstream Git: https://github.com/llvm/llvm-project
 Revision: 5565704827b13039aed8036fe9b12279168d2b82
 Security Critical: yes
 
+License: Apache-2.0-with-LLVM-Exception, NCSA
 License File: src/LICENSE.TXT
-  License: Apache-2.0-with-LLVM-Exception, NCSA
 
 Description:
   llvm-libc is a retargetable implementation of the C standard library.

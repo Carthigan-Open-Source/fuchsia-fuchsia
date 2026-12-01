@@ -6,8 +6,8 @@ Revision: 3061454d980de7d53608f594194cfac722721d2a
 Security Critical: yes
 License Android Compatible: yes
 
+License: Libpng
 License File: src/LICENSE
-  License: Libpng
 
 Description:
   Updated to 1.6.58, stripped all unneeded files.
@@ -25,24 +25,24 @@ Description:
   Revision is from `git merge-base JIRI_HEAD v1.6.58`.
 
 Local Modifications:
-See https://fxbug.dev/526720299 for details.
+  See https://fxbug.dev/526720299 for details.
 
-The dependency is a fork of a large library, reduced to just two files - a
-header and a .cc file, which has then been adapted to work on Fuchsia.
+  The dependency is a fork of a large library, reduced to just two files - a
+  header and a .cc file, which has then been adapted to work on Fuchsia.
 
-The full library is present and regularly maintained at //third_party/icu.
-However, it is not appropriate for the fxl library to take on this large
-dependency for the very limited piece of functionality it actually uses.
+  The full library is present and regularly maintained at //third_party/icu.
+  However, it is not appropriate for the fxl library to take on this large
+  dependency for the very limited piece of functionality it actually uses.
 
-As a result of adaptation, and almost total strip-down,
-//src/lib/fxl/third_party/icu has taken on a new life as a fuchsia-specific
-library, with adequate functionality which effectively did not need to be
-modified in the last ~10 years.
+  As a result of adaptation, and almost total strip-down,
+  //src/lib/fxl/third_party/icu has taken on a new life as a fuchsia-specific
+  library, with adequate functionality which effectively did not need to be
+  modified in the last ~10 years.
 
-With that in mind, the library should be exempted for freshness because it is a
-stand-alone library which has not had new commits since it was placed in
-service. Yes, it is unusual for a piece of software to stop changing, but this
-library is "complete".
+  With that in mind, the library should be exempted for freshness because it is a
+  stand-alone library which has not had new commits since it was placed in
+  service. Yes, it is unusual for a piece of software to stop changing, but this
+  library is "complete".
 
   git diff $(git merge-base JIRI_HEAD v1.6.58) JIRI_HEAD --name-status
   D	.appveyor.yml

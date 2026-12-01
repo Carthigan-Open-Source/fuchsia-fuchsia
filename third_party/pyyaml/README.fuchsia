@@ -6,8 +6,8 @@ Upstream Git: https://github.com/yaml/pyyaml
 Revision: 49790e73684bebad1df05ef8d828fa12f685bffb
 Security Critical: no
 
+License: MIT
 License File: src/LICENSE
-  License: MIT
 
 Description:
   YAML (Yet Another Markup Language) parser and emitter for Python.
