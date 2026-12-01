@@ -12,6 +12,7 @@
 #include "__llvm-libc-common.h"
 #include "llvm-libc-macros/malloc-macros.h"
 #include "llvm-libc-types/size_t.h"
+#include "llvm-libc-types/struct_mallinfo2.h"
 
 __BEGIN_C_DECLS
 
@@ -24,6 +25,8 @@ void free(void *) __NOEXCEPT;
 void free_aligned_sized(void *, size_t, size_t) __NOEXCEPT;
 
 void free_sized(void *, size_t) __NOEXCEPT;
+
+struct mallinfo2 mallinfo2(void) __NOEXCEPT;
 
 void *malloc(size_t) __NOEXCEPT;
 

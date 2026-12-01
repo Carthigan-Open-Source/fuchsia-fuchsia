@@ -29,7 +29,8 @@
     "includes": [
       "__llvm-libc-common.h",
       "llvm-libc-macros/malloc-macros.h",
-      "llvm-libc-types/size_t.h"
+      "llvm-libc-types/size_t.h",
+      "llvm-libc-types/struct_mallinfo2.h"
     ]
   }
 ]
