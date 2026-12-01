@@ -102,6 +102,9 @@ typedef uint32_t zbi_kernel_driver_t;
 // 'CPEM'
 #define ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL ((zbi_kernel_driver_t)(0x4d455043u))
 
+// 'SSTT'
+#define ZBI_KERNEL_DRIVER_SST_TIMER ((zbi_kernel_driver_t)(0x54545353u))
+
 // Kernel driver struct that can be used for simple drivers.
 // Used by ZBI_KERNEL_DRIVER_PL011_UART, ZBI_KERNEL_DRIVER_AMLOGIC_UART, and
 // ZBI_KERNEL_DRIVER_GENI_UART, ZBI_KERNEL_DRIVER_I8250_MMIO_UART.
@@ -221,6 +224,31 @@ typedef struct {
   // Inactive frames must be zero-filled.
   zbi_dcfg_arm_generic_timer_mmio_frame_t frames[8];
 } zbi_dcfg_arm_generic_timer_mmio_driver_t;
+
+// for ZBI_KERNEL_DRIVER_SST_TIMER
+//
+// Always-on Subsystem Timer (SST), an external wakeup timer block that keeps
+// counting across deep cluster idle states when per-CPU architectural timers
+// stop.
+typedef struct {
+  // Base physical address of the SST register block (4 KiB global CSR frame at +0x0000,
+  // followed by 4 KiB timer channel frames at +0x1000 * (channel + 1)).
+  uint64_t mmio_phys;
+
+  // GIC Shared Peripheral Interrupt (SPI) INTID for `channel` (32..=1019).
+  uint32_t irq;
+
+  // `ZBI_KERNEL_DRIVER_IRQ_FLAGS_*` trigger mode and polarity bits for `irq`. Must be
+  // `LEVEL_TRIGGERED | POLARITY_HIGH`; the channel output is level-high while a comparator
+  // trip is latched.
+  zbi_kernel_driver_irq_flags_t irq_flags;
+
+  // Counter clock frequency in Hz.
+  uint32_t frequency_hz;
+
+  // Hardware timer channel index (`>= 1`; channel 0 is read-only).
+  uint32_t channel;
+} zbi_dcfg_sst_timer_driver_t;
 
 // for ZBI_KERNEL_DRIVER_AMLOGIC_HDCP
 typedef struct {

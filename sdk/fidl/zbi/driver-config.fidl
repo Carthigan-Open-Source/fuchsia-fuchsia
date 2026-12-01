@@ -91,6 +91,9 @@ type KernelDriver = enum : uint32 {
 
     /// 'CPEM'
     CpuEnergyModel = 0x4d455043;
+
+    /// 'SSTT'
+    SstTimer = 0x54545353;
 };
 
 /// Kernel driver struct that can be used for simple drivers.
@@ -203,6 +206,27 @@ type DcfgArmGenericTimerMmioDriver = struct {
     /// Information for each individual frame.
     /// Inactive frames must be zero-filled.
     frames array<DcfgArmGenericTimerMmioFrame, 8>;
+};
+
+/// for ZBI_KERNEL_DRIVER_SST_TIMER
+///
+/// Always-on Subsystem Timer (SST), an external wakeup timer block that keeps
+/// counting across deep cluster idle states when per-CPU architectural timers
+/// stop.
+type DcfgSstTimerDriver = struct {
+    /// Base physical address of the SST register block (4 KiB global CSR frame at +0x0000,
+    /// followed by 4 KiB timer channel frames at +0x1000 * (channel + 1)).
+    mmio_phys uint64;
+    /// GIC Shared Peripheral Interrupt (SPI) INTID for `channel` (32..=1019).
+    irq uint32;
+    /// `ZBI_KERNEL_DRIVER_IRQ_FLAGS_*` trigger mode and polarity bits for `irq`. Must be
+    /// `LEVEL_TRIGGERED | POLARITY_HIGH`; the channel output is level-high while a comparator
+    /// trip is latched.
+    irq_flags KernelDriverIrqFlags;
+    /// Counter clock frequency in Hz.
+    frequency_hz uint32;
+    /// Hardware timer channel index (`>= 1`; channel 0 is read-only).
+    channel uint32;
 };
 
 /// for ZBI_KERNEL_DRIVER_AMLOGIC_HDCP
