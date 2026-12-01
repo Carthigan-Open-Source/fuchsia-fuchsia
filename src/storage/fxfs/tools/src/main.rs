@@ -10,6 +10,7 @@ use anyhow::Error;
 use argh::FromArgs;
 use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, mkfs_with_volume};
 use fxfs::fsck;
+use fxfs::object_store::volume::root_volume;
 use fxfs_crypto::Crypt;
 use fxfs_insecure_crypto::new_insecure_crypt;
 use std::io::Read;
@@ -63,6 +64,10 @@ struct ImageEditCommand {
     #[argh(switch)]
     insecure_crypt: bool,
 
+    /// unwrap keys from /unencrypted/keys/fxfs-data using the NullKeySource key
+    #[argh(switch)]
+    null_keybag: bool,
+
     #[argh(subcommand)]
     subcommand: ImageSubCommand,
 }
@@ -73,6 +78,7 @@ enum ImageSubCommand {
     Format(FormatSubCommand),
     Fsck(FsckSubCommand),
     Get(GetSubCommand),
+    InstallVolume(InstallVolumeSubCommand),
     Ls(LsSubCommand),
     Mkdir(MkdirSubCommand),
     Put(PutSubCommand),
@@ -91,6 +97,18 @@ struct GetSubCommand {
     #[argh(positional)]
     dst: String,
 }
+#[derive(FromArgs, PartialEq, Debug)]
+/// replaces a volume in the image in-place from another Fxfs image (raw or sparse).
+#[argh(subcommand, name = "install_volume")]
+struct InstallVolumeSubCommand {
+    /// source Fxfs image file on host filesystem containing the replacement volume.
+    #[argh(positional)]
+    src: String,
+    /// destination volume name to replace (default: "blob").
+    #[argh(option, default = "String::from(\"blob\")")]
+    dst: String,
+}
+
 #[derive(FromArgs, PartialEq, Debug)]
 /// copies files from the host filesystem to the image, overwriting existing files.
 #[argh(subcommand, name = "put")]
@@ -199,15 +217,27 @@ async fn main() -> Result<(), Error> {
     let args: TopLevel = argh::from_env();
     match args.subcommand {
         SubCommand::ImageEdit(cmd) => {
-            // TODO(https://fxbug.dev/42177406): Add support for side-loaded encryption keys.
-            let crypt: Option<Arc<dyn Crypt>> =
-                if cmd.insecure_crypt { Some(Arc::new(new_insecure_crypt())) } else { None };
+            let resolve_crypt = |fs: &fxfs::filesystem::OpenFxFilesystem| {
+                let insecure = cmd.insecure_crypt;
+                let null_keybag = cmd.null_keybag;
+                let fs = fs.deref().clone();
+                async move {
+                    if insecure {
+                        Ok::<Option<Arc<dyn Crypt>>, Error>(Some(Arc::new(new_insecure_crypt())))
+                    } else if null_keybag {
+                        Ok(Some(ops::load_null_keybag_crypt(&fs).await?))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            };
             match cmd.subcommand {
                 ImageSubCommand::Rm(rmargs) => {
                     let (device, temp_file) = ops::open_device(&cmd.file, false).await?;
                     {
                         let fs = FxFilesystem::open(device).await?;
-                        let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                        let crypt = resolve_crypt(&fs).await?;
+                        let vol = ops::open_volume(&fs, &cmd.volume, crypt).await?;
                         ops::unlink(&fs, &vol, &Path::new(&rmargs.path)).await?;
                         fs.close().await?;
                         let result = ops::fsck(&fs, args.verbose).await?;
@@ -221,7 +251,8 @@ async fn main() -> Result<(), Error> {
                 ImageSubCommand::Get(getargs) => {
                     let (device, _temp_file) = ops::open_device(&cmd.file, true).await?;
                     let fs = FxFilesystemBuilder::new().read_only(true).open(device).await?;
-                    let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                    let crypt = resolve_crypt(&fs).await?;
+                    let vol = ops::open_volume(&fs, &cmd.volume, crypt).await?;
                     let data = ops::get(&vol, &Path::new(&getargs.src)).await?;
                     let mut reader = std::io::Cursor::new(&data);
                     let parent = std::path::Path::new(&getargs.dst)
@@ -237,7 +268,8 @@ async fn main() -> Result<(), Error> {
                     let (device, temp_file) = ops::open_device(&cmd.file, false).await?;
                     {
                         let fs = FxFilesystem::open(device).await?;
-                        let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                        let crypt = resolve_crypt(&fs).await?;
+                        let vol = ops::open_volume(&fs, &cmd.volume, crypt).await?;
                         let mut data = Vec::new();
                         std::fs::File::open(&putargs.src)?.read_to_end(&mut data)?;
                         ops::put(&fs, &vol, &Path::new(&putargs.dst), data).await?;
@@ -249,9 +281,73 @@ async fn main() -> Result<(), Error> {
                     }
                     Ok(())
                 }
+                ImageSubCommand::InstallVolume(install_args) => {
+                    let (device, temp_file) = ops::open_device(&cmd.file, false).await?;
+                    {
+                        let fs = FxFilesystem::open(device).await?;
+                        let _ = ops::fsck(&fs, args.verbose).await?;
+                        ops::install_volume(&fs, Path::new(&install_args.src), &install_args.dst)
+                            .await?;
+                        fs.journal().force_compact().await?;
+                        fs.close().await?;
+                    }
+
+                    // Verify the modified image (unsparsed temp file for sparse targets) before
+                    // saving back to `&cmd.file`.
+                    let verify_path = temp_file
+                        .as_ref()
+                        .map(|t| t.to_str().expect("UTF-8 temp path"))
+                        .unwrap_or(&cmd.file);
+                    {
+                        let (device, _) = ops::open_device(verify_path, true).await?;
+                        let fs = FxFilesystemBuilder::new().read_only(true).open(device).await?;
+                        let options = fsck::FsckOptions {
+                            on_error: Box::new(|err| eprintln!("{:?}", err.to_string())),
+                            verbose: args.verbose,
+                            ..Default::default()
+                        };
+                        fsck::fsck_with_options(fs.deref().clone(), &options).await?;
+                        let dst_vol = ops::open_volume(&fs, &install_args.dst, None).await?;
+                        fsck::fsck_volume_with_options(
+                            fs.deref(),
+                            &options,
+                            dst_vol.store_object_id(),
+                            None,
+                        )
+                        .await?;
+                        if cmd.null_keybag {
+                            let root = root_volume(fs.deref().clone()).await?;
+                            let verify_vol =
+                                if cmd.volume == "default" { "data" } else { &cmd.volume };
+                            if verify_vol != install_args.dst
+                                && root.volume_directory().lookup(verify_vol).await?.is_some()
+                            {
+                                let crypt = resolve_crypt(&fs).await?;
+                                let vol = ops::open_volume(&fs, verify_vol, crypt.clone()).await?;
+                                fsck::fsck_volume_with_options(
+                                    fs.deref(),
+                                    &options,
+                                    vol.store_object_id(),
+                                    crypt,
+                                )
+                                .await?;
+                            }
+                        }
+                        fs.close().await?;
+                    }
+                    if let Some(temp) = temp_file {
+                        ops::sparsify_and_save(&*temp, &cmd.file)?;
+                    }
+                    Ok(())
+                }
                 ImageSubCommand::Format(_) => {
                     let (device, temp_file) = ops::open_device(&cmd.file, false).await?;
-                    mkfs_with_volume(device, &cmd.volume, crypt.clone()).await?;
+                    let crypt: Option<Arc<dyn Crypt>> = if cmd.insecure_crypt {
+                        Some(Arc::new(new_insecure_crypt()))
+                    } else {
+                        None
+                    };
+                    mkfs_with_volume(device, &cmd.volume, crypt).await?;
                     if let Some(temp) = temp_file {
                         ops::sparsify_and_save(&*temp, &cmd.file)?;
                     }
@@ -266,12 +362,24 @@ async fn main() -> Result<(), Error> {
                         ..Default::default()
                     };
                     fsck::fsck_with_options(fs.deref().clone(), &options).await?;
+                    if cmd.insecure_crypt || cmd.null_keybag {
+                        let crypt = resolve_crypt(&fs).await?;
+                        let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                        fsck::fsck_volume_with_options(
+                            fs.deref(),
+                            &options,
+                            vol.store_object_id(),
+                            crypt,
+                        )
+                        .await?;
+                    }
                     Ok(())
                 }
                 ImageSubCommand::Ls(lsargs) => {
                     let (device, _temp_file) = ops::open_device(&cmd.file, true).await?;
                     let fs = FxFilesystemBuilder::new().read_only(true).open(device).await?;
-                    let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                    let crypt = resolve_crypt(&fs).await?;
+                    let vol = ops::open_volume(&fs, &cmd.volume, crypt).await?;
                     let dir = ops::walk_dir(&vol, &Path::new(&lsargs.path)).await?;
                     ops::print_ls(&dir).await?;
                     Ok(())
@@ -280,7 +388,8 @@ async fn main() -> Result<(), Error> {
                     let (device, temp_file) = ops::open_device(&cmd.file, false).await?;
                     {
                         let fs = FxFilesystem::open(device).await?;
-                        let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                        let crypt = resolve_crypt(&fs).await?;
+                        let vol = ops::open_volume(&fs, &cmd.volume, crypt).await?;
                         ops::mkdir(&fs, &vol, &Path::new(&mkdirargs.path)).await?;
                         fs.close().await?;
                         ops::fsck(&fs, args.verbose).await?;
@@ -294,7 +403,8 @@ async fn main() -> Result<(), Error> {
                     let (device, temp_file) = ops::open_device(&cmd.file, false).await?;
                     {
                         let fs = FxFilesystem::open(device).await?;
-                        let vol = ops::open_volume(&fs, &cmd.volume, crypt.clone()).await?;
+                        let crypt = resolve_crypt(&fs).await?;
+                        let vol = ops::open_volume(&fs, &cmd.volume, crypt).await?;
                         ops::unlink(&fs, &vol, &Path::new(&rmdirargs.path)).await?;
                         fs.close().await?;
                         ops::fsck(&fs, args.verbose).await?;
