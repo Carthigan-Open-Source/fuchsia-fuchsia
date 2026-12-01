@@ -259,7 +259,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/i2c/drivers/i2c:package",
+            "package_target": "//src/devices/i2c/drivers/i2c:package",
             "driver_components": ["meta/i2c.cm"],
         },
         {
