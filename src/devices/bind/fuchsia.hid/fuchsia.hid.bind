@@ -4,11 +4,6 @@
 
 library fuchsia.hid;
 
-extend uint fuchsia.BIND_PROTOCOL {
-  BUS = 0x16,
-  DEVICE = 0x17,
-};
-
 /// TODO(https://fxbug.dev/42054485): Until bind language can handle lists/vectors better.
 /// Incomplete list of Page + Usage pairs corresponding to HID spec in the format
 /// of PAGE__USAGE. New values can be added on demand.

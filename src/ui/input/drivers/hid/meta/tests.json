@@ -1,17 +1,16 @@
 [
-  {
-    "name": "Protocol",
-    "expected": "abort",
-    "device": {
-      "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE"
+    {
+        "name": "Wrong service",
+        "expected": "abort",
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.input.Service\""
+        }
+    },
+    {
+        "name": "Hidbus service",
+        "expected": "match",
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.hidbus.Service\""
+        }
     }
-  },
-
-  {
-    "name": "Hid device",
-    "expected": "match",
-    "device": {
-      "fuchsia.BIND_PROTOCOL": "fuchsia.hid.BIND_PROTOCOL.BUS"
-    }
-  }
 ]

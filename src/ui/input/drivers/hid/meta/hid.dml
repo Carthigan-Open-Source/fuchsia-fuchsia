@@ -7,7 +7,7 @@
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: { banjo: "fuchsia.hid.BIND_PROTOCOL.BUS" },
+        bind: { service: "fuchsia.hardware.hidbus.Service" },
     },
     capabilities: [
         { service: "fuchsia.hardware.input.Service" },

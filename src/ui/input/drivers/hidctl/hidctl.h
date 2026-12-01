@@ -17,7 +17,6 @@
 #include <optional>
 
 #include <ddktl/device.h>
-#include <ddktl/protocol/empty-protocol.h>
 #include <fbl/array.h>
 #include <fbl/mutex.h>
 
@@ -36,7 +35,6 @@ class HidCtl : public DeviceType {
 };
 
 class HidDevice : public ddk::Device<HidDevice, ddk::Initializable, ddk::Unbindable>,
-                  public ddk::EmptyProtocol<ZX_PROTOCOL_HIDBUS>,
                   public fidl::WireServer<fuchsia_hardware_hidbus::Hidbus> {
  public:
   HidDevice(zx_device_t* device, const fuchsia_hardware_hidctl::wire::HidCtlConfig& config,

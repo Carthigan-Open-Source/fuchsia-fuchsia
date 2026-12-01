@@ -616,9 +616,7 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
   }
 
   std::vector offers = {fdf::MakeOffer2<fhidbus::Service>()};
-  std::vector properties = {
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, static_cast<uint32_t>(ZX_PROTOCOL_HIDBUS))};
-  zx::result child = AddChild(kChildNodeName, properties, offers);
+  zx::result child = AddChild(kChildNodeName, {}, offers);
   if (child.is_error()) {
     fdf::error("Failed to add child: {}", child);
     return child.take_error();
