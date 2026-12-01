@@ -242,9 +242,6 @@ The following files are covered by this license:
 The following files are covered by this license:
   - src/gencode.h
 --------------------------------------------------------------------------------
-/*
- * ATM support:
- *
  * Copyright (c) 1997 Yen Yen Lim and North Dakota State University
  * All rights reserved.
  *
@@ -415,9 +412,6 @@ The following files are covered by this license:
 The following files are covered by this license:
   - src/pcap/pcap.h
 --------------------------------------------------------------------------------
-/*
- * Remote packet capture mechanisms and extensions from WinPcap:
- *
  * Copyright (c) 2002 - 2003
  * NetGroup, Politecnico di Torino (Italy)
  * All rights reserved.

@@ -231,6 +231,99 @@ func TestExpandNoticeStartLine(t *testing.T) {
 			minLine:        1,
 			wantStartLine:  1,
 		},
+		{
+			name: "C block comment trims preceding prose paragraphs before copyright",
+			content: `/*
+ * This module implements decoding of OpenFlow protocol version 1.0.
+ *
+ * Most functions in this file take the following arguments...
+ *
+ * Copyright (c) 2013 The TCPDUMP project
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms...
+ */`,
+			matchStartLine: 9,
+			minLine:        1,
+			wantStartLine:  6,
+		},
+		{
+			name: "C block comment keeps authorship line in same paragraph as copyright",
+			content: `/*
+ * Module overview prose.
+ *
+ * Written by Jane Doe
+ * Copyright (c) 2020 Jane Doe
+ *
+ * Redistribution and use in source and binary forms...
+ */`,
+			matchStartLine: 7,
+			minLine:        1,
+			wantStartLine:  4,
+		},
+		{
+			name: "C block comment trims preceding prose when no copyright precedes match",
+			content: `/*
+ * Module overview prose.
+ *
+ * Redistribution and use in source and binary forms...
+ */`,
+			matchStartLine: 4,
+			minLine:        1,
+			wantStartLine:  4,
+		},
+		{
+			name: "Single-line // comment trims preceding prose before copyright",
+			content: `// cmd/7c/7.out.h from Vita Nuova.
+// https://example.com/7.out.h
+//
+// Copyright (c) 1994-1999 Lucent Technologies Inc.
+//
+// Permission is hereby granted, free of charge...`,
+			matchStartLine: 6,
+			minLine:        1,
+			wantStartLine:  4,
+		},
+		{
+			name: "Rust //! doc comment trims preceding prose before copyright",
+			content: `//! A priority inheriting mutex for Fuchsia.
+//!
+//! This is a port of the mutex in Fuchsia's libsync.
+//!
+//! Copyright 2016 The Fuchsia Authors.
+//!
+//! Redistribution and use in source and binary forms...`,
+			matchStartLine: 7,
+			minLine:        1,
+			wantStartLine:  5,
+		},
+		{
+			name: "Single-line # comment trims preceding changelog before copyright",
+			content: `# ElementTree
+#
+# history:
+# 2003-05-23 fl created
+#
+# Copyright (c) 2003-2009 by Fredrik Lundh.
+#
+# Permission to use, copy, modify, and distribute...`,
+			matchStartLine: 8,
+			minLine:        1,
+			wantStartLine:  6,
+		},
+		{
+			name: "C block comment trims prose separated by horizontal divider before copyright",
+			content: `/*
+ * Module description.
+ * --------------------------------------------------------------------
+ * Copyright (c) 2020 Author
+ *
+ * Permission is hereby granted...
+ */`,
+			matchStartLine: 6,
+			minLine:        1,
+			wantStartLine:  4,
+		},
 	}
 
 	for _, tc := range tests {

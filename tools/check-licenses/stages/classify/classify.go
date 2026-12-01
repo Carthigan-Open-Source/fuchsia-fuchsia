@@ -415,15 +415,94 @@ func isCPreprocessorOrShebang(trimmed string) bool {
 	return false
 }
 
+// lineContainsCopyright returns true if line contains a copyright indicator.
+func lineContainsCopyright(line []byte) bool {
+	lower := strings.ToLower(string(line))
+	return strings.Contains(lower, "copyright") || strings.Contains(lower, "(c)") || strings.Contains(lower, "©")
+}
+
 // linesContainCopyright returns true if any line in slice contains a copyright indicator.
 func linesContainCopyright(slice [][]byte) bool {
 	for _, line := range slice {
-		lower := strings.ToLower(string(line))
-		if strings.Contains(lower, "copyright") || strings.Contains(lower, "(c)") || strings.Contains(lower, "©") {
+		if lineContainsCopyright(line) {
 			return true
 		}
 	}
 	return false
+}
+
+// isCommentParagraphBreak returns true if line contains only whitespace, comment
+// delimiters ("/*", "*", "*/", "//", "///", "//!", "#"), and optional horizontal
+// divider punctuation ("-", "=", "*", "_", "~").
+func isCommentParagraphBreak(line []byte) bool {
+	trimmed := strings.TrimSpace(string(line))
+	switch {
+	case strings.HasPrefix(trimmed, "/*"):
+		trimmed = strings.TrimPrefix(trimmed, "/*")
+		trimmed = strings.TrimSuffix(trimmed, "*/")
+	case strings.HasPrefix(trimmed, "*"):
+		trimmed = strings.TrimPrefix(trimmed, "*")
+	case strings.HasPrefix(trimmed, "//!"):
+		trimmed = strings.TrimPrefix(trimmed, "//!")
+	case strings.HasPrefix(trimmed, "///"):
+		trimmed = strings.TrimPrefix(trimmed, "///")
+	case strings.HasPrefix(trimmed, "//"):
+		trimmed = strings.TrimPrefix(trimmed, "//")
+	case strings.HasPrefix(trimmed, "#"):
+		trimmed = strings.TrimPrefix(trimmed, "#")
+	}
+	return strings.Trim(trimmed, "-=*_~ \t") == ""
+}
+
+// trimLeadingNonCopyrightParagraphs trims leading documentation or changelog paragraphs
+// separated by blank/divider comment lines before the copyright header in [blockStart, matchStartLine).
+// This avoids pulling unrelated file-level prose into NOTICE.fuchsia blocks, which causes
+// downstream classifiers (such as identify_license) to flag the prose as unidentified.
+func trimLeadingNonCopyrightParagraphs(lines [][]byte, blockStart int, matchStartLine int) int {
+	if blockStart >= matchStartLine {
+		return blockStart
+	}
+
+	// Find the first line containing a copyright indicator before matchStartLine.
+	anchorLine := 0
+	for lineNum := blockStart; lineNum < matchStartLine; lineNum++ {
+		if lineContainsCopyright(lines[lineNum-1]) {
+			anchorLine = lineNum
+			break
+		}
+	}
+
+	var paraStart int
+	if anchorLine > 0 {
+		// Walk backwards from the first copyright line to the start of its paragraph.
+		paraStart = anchorLine
+		for lineNum := anchorLine - 1; lineNum >= blockStart; lineNum-- {
+			if isCommentParagraphBreak(lines[lineNum-1]) {
+				break
+			}
+			paraStart = lineNum
+		}
+	} else {
+		// No copyright indicator before matchStartLine: keep only an immediately
+		// attached non-blank paragraph directly above matchStartLine.
+		paraStart = matchStartLine
+		for lineNum := matchStartLine - 1; lineNum >= blockStart; lineNum-- {
+			if isCommentParagraphBreak(lines[lineNum-1]) {
+				break
+			}
+			paraStart = lineNum
+		}
+	}
+
+	// If nothing non-blank preceded paraStart inside this comment block (for example,
+	// an opening "/*" line directly above the copyright notice), keep blockStart so
+	// the comment opener remains attached.
+	for lineNum := blockStart; lineNum < paraStart; lineNum++ {
+		if !isCommentParagraphBreak(lines[lineNum-1]) {
+			return paraStart
+		}
+	}
+	return blockStart
 }
 
 // expandPrecedingCopyrightBlockComment checks whether a C-style block comment starting at
@@ -478,7 +557,7 @@ func expandNoticeStartLine(lines [][]byte, matchStartLine int, minLine int) int 
 	case strings.HasPrefix(firstLine, "/*"):
 		// The match already begins on the opening line of a C-style block comment.
 		// Check if an immediately adjacent preceding /* ... */ block holds the copyright line.
-		return expandPrecedingCopyrightBlockComment(lines, startLine, matchStartLine, minLine)
+		startLine = expandPrecedingCopyrightBlockComment(lines, startLine, matchStartLine, minLine)
 
 	case strings.HasPrefix(firstLine, "*"):
 		// Inside a C-style /* ... */ block comment. Walk backwards to the opening /*.
@@ -524,8 +603,7 @@ func expandNoticeStartLine(lines [][]byte, matchStartLine int, minLine int) int 
 			break
 		}
 		for startLine < matchStartLine {
-			trimmed := strings.TrimSpace(string(lines[startLine-1]))
-			if trimmed == "//" {
+			if isCommentParagraphBreak(lines[startLine-1]) {
 				startLine++
 				continue
 			}
@@ -543,8 +621,7 @@ func expandNoticeStartLine(lines [][]byte, matchStartLine int, minLine int) int 
 			break
 		}
 		for startLine < matchStartLine {
-			trimmed := strings.TrimSpace(string(lines[startLine-1]))
-			if trimmed == "#" {
+			if isCommentParagraphBreak(lines[startLine-1]) {
 				startLine++
 				continue
 			}
@@ -552,5 +629,5 @@ func expandNoticeStartLine(lines [][]byte, matchStartLine int, minLine int) int 
 		}
 	}
 
-	return startLine
+	return trimLeadingNonCopyrightParagraphs(lines, startLine, matchStartLine)
 }
