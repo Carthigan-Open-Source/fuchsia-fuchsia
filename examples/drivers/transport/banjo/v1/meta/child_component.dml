@@ -7,6 +7,6 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         compat: "driver/banjo_transport_child_v1.so",
         colocate: "true",
-        bind: { protocol: "fuchsia.platform.BIND_PROTOCOL.MISC" },
+        bind: { protocol: "gizmo.example.BIND_PROTOCOL.MISC" },
     },
 }

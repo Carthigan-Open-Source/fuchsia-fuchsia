@@ -4,4 +4,8 @@
 
 library gizmo.example;
 
+extend uint fuchsia.BIND_PROTOCOL {
+  MISC = 0x1C,
+};
+
 string TEST_NODE_ID;

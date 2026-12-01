@@ -48,7 +48,7 @@ fuchsia_driver_component("parent_component") {
 driver_bind_rules("child_bind") {
   dml_label = ":child_component-dml"
   bind_output = "child-driver.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.platform" ]
+  deps = [ "//examples/drivers/bind/bindlib:gizmo.example" ]
 }
 
 fuchsia_cc_driver("child_driver") {
