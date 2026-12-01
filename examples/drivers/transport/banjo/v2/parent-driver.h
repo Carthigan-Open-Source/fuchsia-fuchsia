@@ -9,7 +9,7 @@
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
+#include <bind/gizmo/example/cpp/bind.h>
 
 namespace banjo_transport {
 
@@ -27,14 +27,14 @@ class ParentBanjoTransportDriver : public fdf::DriverBase2,
 
  private:
   compat::DeviceServer::BanjoConfig get_banjo_config() {
-    compat::DeviceServer::BanjoConfig config{bind_fuchsia_platform::BIND_PROTOCOL_MISC};
-    config.callbacks[bind_fuchsia_platform::BIND_PROTOCOL_MISC] = banjo_server_.callback();
+    compat::DeviceServer::BanjoConfig config{bind_gizmo_example::BIND_PROTOCOL_MISC};
+    config.callbacks[bind_gizmo_example::BIND_PROTOCOL_MISC] = banjo_server_.callback();
     return config;
   }
 
   fidl::Client<fuchsia_driver_framework::NodeController> controller_;
 
-  compat::BanjoServer banjo_server_{bind_fuchsia_platform::BIND_PROTOCOL_MISC, this,
+  compat::BanjoServer banjo_server_{bind_gizmo_example::BIND_PROTOCOL_MISC, this,
                                     &misc_protocol_ops_};
   compat::SyncInitializedDeviceServer child_;
 };

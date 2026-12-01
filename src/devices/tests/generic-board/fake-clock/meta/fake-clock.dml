@@ -15,10 +15,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            requirements: {
-                protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                compat: "fake,clock",
-            },
+            requirements: { compat: "fake,clock" },
         },
         { service: "fuchsia.hardware.interrupt.ControllerRegistryService" },
     ],

@@ -14,10 +14,7 @@ fuchsia_driver_dml("fake-clock-dml") {
 driver_bind_rules("fake-clock-bind") {
   dml_label = ":fake-clock-dml"
   bind_output = "fake-clock.bindbc"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("fake-clock-driver") {

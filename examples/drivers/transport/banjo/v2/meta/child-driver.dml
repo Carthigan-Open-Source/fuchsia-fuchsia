@@ -8,7 +8,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {
-            protocol: "fuchsia.platform.BIND_PROTOCOL.MISC",
+            protocol: "gizmo.example.BIND_PROTOCOL.MISC",
             rules: { "gizmo.example.TEST_NODE_ID": "banjo_child" },
         },
     },
