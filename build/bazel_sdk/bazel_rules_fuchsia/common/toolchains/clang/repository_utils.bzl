@@ -96,6 +96,27 @@ def prepare_clang_repository(repo_ctx, clang_install_dir, needs_symlinks = True)
     short_version, long_version, builtin_include_paths = \
         process_clang_builtins_output(result.stderr)
 
+    # The probe prints absolute paths under the real clang install directory,
+    # i.e. under the checkout. They end up in every CppCompile action key
+    # (cxx_builtin_include_directories), which makes all C++ compile actions
+    # depend on the workspace path. Rewrite paths under the install directory
+    # as %package(@@<this repo>//)%/<relative path>, which Bazel resolves to the
+    # exec-root-relative external/<repo>/<relative path>. Clang is invoked with
+    # -no-canonical-prefixes through this repository, so those are also the
+    # paths it reports for these headers.
+    install_prefix = str(clang_install_path.realpath) + "/"
+    relocatable_include_paths = []
+    for path in builtin_include_paths:
+        normalized = paths.normalize(path)
+        if normalized.startswith(install_prefix):
+            relocatable_include_paths.append("%%package(@@%s//)%%/%s" % (
+                repo_ctx.name,
+                normalized[len(install_prefix):],
+            ))
+        else:
+            relocatable_include_paths.append(path)
+    builtin_include_paths = relocatable_include_paths
+
     # Clang places a number of built-in headers (e.g. <mmintrin.h>) and
     # runtime libraries (e.g. libclang_rt.builtins.a) under a directory
     # whose location has changed over time.
