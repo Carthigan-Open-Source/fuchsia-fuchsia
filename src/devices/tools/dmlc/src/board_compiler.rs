@@ -44,6 +44,17 @@ pub fn compute_global_id(provider: &str, to_name: &str, name: &str) -> u32 {
     if hash == 0 { 1 } else { hash }
 }
 
+/// Computes a deterministic non-zero 32-bit FNV-1a interrupt controller ID from a device's
+/// name so adding, removing, or reordering devices in board DML shards does not shift IDs.
+fn compute_interrupt_controller_id(name: &str) -> u32 {
+    let mut hash: u32 = 2166136261;
+    for byte in name.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    hash.max(1)
+}
+
 /// Returns the index of the device with the given name in the `devices` vector,
 /// creating a new entry if it doesn't exist.
 ///
@@ -684,7 +695,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
                     )
                 })?;
             if devices[dev_idx].interrupt_controller_id.is_none() {
-                let allocated = fbdc::parser::compute_instance_id(&to_name);
+                let allocated = compute_interrupt_controller_id(&to_name);
                 if let Some(existing) = allocated_controller_ids.insert(allocated, to_name.clone())
                 {
                     anyhow::bail!(
@@ -1391,7 +1402,7 @@ mod tests {
         let fidl_bytes = fs::read(&fidl_out).unwrap();
         let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
         let devices = board_config.devices.as_ref().unwrap();
-        let expected_id = fbdc::parser::compute_instance_id("gia_node");
+        let expected_id = compute_interrupt_controller_id("gia_node");
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].name.as_deref(), Some("gia_node"));
         assert_eq!(devices[0].interrupt_controller_id, Some(expected_id));
@@ -1523,9 +1534,9 @@ mod tests {
 
         let find_dev =
             |name: &str| devices.iter().find(|d| d.name.as_deref() == Some(name)).unwrap();
-        let id_1 = fbdc::parser::compute_instance_id("auto_gia_1");
-        let id_2 = fbdc::parser::compute_instance_id("auto_gia_2");
-        let id_3 = fbdc::parser::compute_instance_id("auto_gia_3");
+        let id_1 = compute_interrupt_controller_id("auto_gia_1");
+        let id_2 = compute_interrupt_controller_id("auto_gia_2");
+        let id_3 = compute_interrupt_controller_id("auto_gia_3");
         assert_eq!(find_dev("auto_gia_1").interrupt_controller_id, Some(id_1));
         assert_eq!(find_dev("auto_gia_2").interrupt_controller_id, Some(id_2));
         assert_eq!(find_dev("auto_gia_3").interrupt_controller_id, Some(id_3));
@@ -1915,7 +1926,7 @@ mod tests {
         let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
         let devices = board_config.devices.as_ref().unwrap();
 
-        let expected_id = fbdc::parser::compute_instance_id("ctrl_node");
+        let expected_id = compute_interrupt_controller_id("ctrl_node");
         let ctrl = devices.iter().find(|d| d.name.as_deref() == Some("ctrl_node")).unwrap();
         assert_eq!(ctrl.interrupt_controller_id, Some(expected_id));
 
@@ -2007,8 +2018,8 @@ mod tests {
 
         let find_dev =
             |name: &str| devices.iter().find(|d| d.name.as_deref() == Some(name)).unwrap();
-        let id_x = fbdc::parser::compute_instance_id("controller_x");
-        let id_y = fbdc::parser::compute_instance_id("controller_y");
+        let id_x = compute_interrupt_controller_id("controller_x");
+        let id_y = compute_interrupt_controller_id("controller_y");
         assert_eq!(find_dev("controller_x").interrupt_controller_id, Some(id_x));
         assert_eq!(find_dev("controller_y").interrupt_controller_id, Some(id_y));
 
@@ -2132,7 +2143,7 @@ mod tests {
             .find(|d| d.name.as_deref() == Some("active_ctrl"))
             .unwrap()
             .interrupt_controller_id;
-        assert_eq!(id_before, Some(fbdc::parser::compute_instance_id("active_ctrl")));
+        assert_eq!(id_before, Some(compute_interrupt_controller_id("active_ctrl")));
         assert_eq!(id_before, id_after);
 
         let irq_before =
