@@ -7,6 +7,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/performance/fxtdump:host_tests",
         "//src/performance/lib/fxt/rust:host_tests",
         "//src/performance/lib/fxt/rust/tests/goldens:host_tests",
         "//src/performance/lib/perf_publish/tests:host_tests",

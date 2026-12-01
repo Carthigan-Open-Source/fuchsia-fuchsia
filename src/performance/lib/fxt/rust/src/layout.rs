@@ -307,6 +307,52 @@ layout!({
 });
 
 layout!({
+    /// Header word for an FXT Metadata record (RecordType = 0), with only the
+    /// fields that are common to all metadata types.
+    pub struct MetadataRecordHeader(u64);
+    {
+        let metadata_type @ 19..16: MetadataType;
+        let record_size @ 15..4;
+        let record_type @ 3..0: RecordType = RecordType::Metadata;
+    }
+});
+
+layout!({
+    /// Header word for an FXT Provider Info metadata record (RecordType = 0, MetadataType = 1).
+    pub struct ProviderInfoMetadataRecordHeader(u64);
+    {
+        let name_len @ 59..52;
+        let provider_id @ 51..20;
+        let metadata_type @ 19..16: MetadataType = MetadataType::ProviderInfo;
+        let record_size @ 15..4;
+        let record_type @ 3..0: RecordType = RecordType::Metadata;
+    }
+});
+
+layout!({
+    /// Header word for an FXT Provider Section metadata record (RecordType = 0, MetadataType = 2).
+    pub struct ProviderSectionMetadataRecordHeader(u64);
+    {
+        let provider_id @ 51..20;
+        let metadata_type @ 19..16: MetadataType = MetadataType::ProviderSection;
+        let record_size @ 15..4;
+        let record_type @ 3..0: RecordType = RecordType::Metadata;
+    }
+});
+
+layout!({
+    /// Header word for an FXT Provider Event metadata record (RecordType = 0, MetadataType = 3).
+    pub struct ProviderEventMetadataRecordHeader(u64);
+    {
+        let event_type @ 55..52: ProviderEventType;
+        let provider_id @ 51..20;
+        let metadata_type @ 19..16: MetadataType = MetadataType::ProviderEvent;
+        let record_size @ 15..4;
+        let record_type @ 3..0: RecordType = RecordType::Metadata;
+    }
+});
+
+layout!({
     /// Header word for an FXT Log record (RecordType = 9).
     pub struct LogRecordHeader(u64);
     {
@@ -502,5 +548,72 @@ mod tests {
         assert_eq!((raw >> 16) & 0xf, 1);
         assert_eq!((raw >> 20) & 0xffff, 0x5678);
         assert_eq!((raw >> 60) & 0xf, 2);
+    }
+
+    #[test]
+    fn test_metadata_record_header() {
+        // Provider section record for provider 7, as written by trace_manager.
+        let raw: u64 = 0x0000_0000_0070_0010 | (2 << 16);
+        let header = MetadataRecordHeader::from(raw);
+        assert_eq!(header.try_record_type().ok(), Some(RecordType::Metadata));
+        assert_eq!(header.try_metadata_type().ok(), Some(MetadataType::ProviderSection));
+        assert_eq!(header.record_size(), 1);
+
+        // Metadata types beyond the known ones are reported as invalid bits.
+        let unknown = MetadataRecordHeader::from(0xf << 16);
+        assert_eq!(unknown.try_metadata_type().map_err(|e| e.0), Err(0xf));
+    }
+
+    #[test]
+    fn test_provider_info_metadata_record_header() {
+        let mut info = ProviderInfoMetadataRecordHeader::default();
+        info.set_record_size(4).set_provider_id(0xfedc_ba98).set_name_len(17);
+        assert_eq!(info.record_type(), RecordType::Metadata);
+        assert_eq!(info.metadata_type(), MetadataType::ProviderInfo);
+        assert_eq!(info.record_size(), 4);
+        assert_eq!(info.provider_id(), 0xfedc_ba98);
+        assert_eq!(info.name_len(), 17);
+        let raw = info.bits();
+        assert_eq!(raw & 0xf, 0);
+        assert_eq!((raw >> 4) & 0xfff, 4);
+        assert_eq!((raw >> 16) & 0xf, 1);
+        assert_eq!((raw >> 20) & 0xffff_ffff, 0xfedc_ba98);
+        assert_eq!((raw >> 52) & 0xff, 17);
+    }
+
+    #[test]
+    fn test_provider_section_metadata_record_header() {
+        let mut section = ProviderSectionMetadataRecordHeader::default();
+        section.set_record_size(1).set_provider_id(42);
+        assert_eq!(section.record_type(), RecordType::Metadata);
+        assert_eq!(section.metadata_type(), MetadataType::ProviderSection);
+        assert_eq!(section.provider_id(), 42);
+        let raw = section.bits();
+        assert_eq!(raw & 0xf, 0);
+        assert_eq!((raw >> 4) & 0xfff, 1);
+        assert_eq!((raw >> 16) & 0xf, 2);
+        assert_eq!((raw >> 20) & 0xffff_ffff, 42);
+    }
+
+    #[test]
+    fn test_provider_event_metadata_record_header() {
+        let mut event = ProviderEventMetadataRecordHeader::default();
+        event
+            .set_record_size(1)
+            .set_provider_id(3)
+            .set_event_type(ProviderEventType::BufferOverflow);
+        assert_eq!(event.record_type(), RecordType::Metadata);
+        assert_eq!(event.metadata_type(), MetadataType::ProviderEvent);
+        assert_eq!(event.event_type(), ProviderEventType::BufferOverflow);
+        assert_eq!(event.provider_id(), 3);
+        let raw = event.bits();
+        assert_eq!(raw & 0xf, 0);
+        assert_eq!((raw >> 4) & 0xfff, 1);
+        assert_eq!((raw >> 16) & 0xf, 3);
+        assert_eq!((raw >> 20) & 0xffff_ffff, 3);
+        assert_eq!((raw >> 52) & 0xf, 0);
+
+        let other_event = ProviderEventMetadataRecordHeader::from(raw | (1 << 52));
+        assert_eq!(other_event.try_event_type().map_err(|e| e.0), Err(1));
     }
 }
