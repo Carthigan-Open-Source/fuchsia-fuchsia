@@ -13,10 +13,8 @@
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/arm/platform/cpp/bind.h>
-#include <bind/fuchsia/camera/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
-#include <bind/fuchsia/isp/cpp/bind.h>
 #include <bind/fuchsia/sony/platform/cpp/bind.h>
 #include <soc/aml-common/aml-registers.h>
 #include <soc/aml-meson/g12b-clk.h>
@@ -379,13 +377,11 @@ zx_status_t Sherlock::CameraInit() {
   }
 
   auto bind_rules = std::vector{
-      fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                              bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
+      fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
   };
 
   auto properties = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
-                         bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
   };
 
   auto parents = std::vector{
@@ -414,13 +410,11 @@ zx_status_t Sherlock::CameraInit() {
   auto ge2d_sensor_node = fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
-              fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                      bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
+              fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
           },
       .properties =
           {
-              fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
-                                 bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
           },
   }};
 
@@ -457,13 +451,10 @@ zx_status_t Sherlock::CameraInit() {
   auto isp_sensor_node = fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
-              fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL,
-                                      bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
+              fdf::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
           },
       .properties =
           {
-              fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
-                                 bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
               fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
           },
   }};
@@ -500,29 +491,27 @@ zx_status_t Sherlock::CameraInit() {
   }
 
   const ddk::BindRule kIspRules[] = {
-      ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_isp::BIND_PROTOCOL_DEVICE),
-
+      ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,isp"),
   };
 
   const ddk::BindRule kGdcRules[] = {
-      ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_camera::BIND_PROTOCOL_GDC),
+      ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,gdc"),
   };
 
   const ddk::BindRule kGe2dRules[] = {
-      ddk::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, bind_fuchsia_camera::BIND_PROTOCOL_GE2D),
-
+      ddk::MakeAcceptBindRule(bind_fuchsia::COMPATIBLE, "fuchsia,ge2d"),
   };
 
   const device_bind_prop_t kIspProperties[] = {
-      ddk::MakeProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_isp::BIND_PROTOCOL_DEVICE),
+      ddk::MakeProperty(bind_fuchsia::COMPATIBLE, "fuchsia,isp"),
   };
 
   const device_bind_prop_t kGdcProperties[] = {
-      ddk::MakeProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_camera::BIND_PROTOCOL_GDC),
+      ddk::MakeProperty(bind_fuchsia::COMPATIBLE, "fuchsia,gdc"),
   };
 
   const device_bind_prop_t kGe2dProperties[] = {
-      ddk::MakeProperty(bind_fuchsia::PROTOCOL, bind_fuchsia_camera::BIND_PROTOCOL_GE2D),
+      ddk::MakeProperty(bind_fuchsia::COMPATIBLE, "fuchsia,ge2d"),
   };
 
   auto node_group = ddk::CompositeNodeSpec(kIspRules, kIspProperties)

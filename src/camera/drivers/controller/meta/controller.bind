@@ -6,13 +6,13 @@ composite camera_controller;
 
 
 primary parent "isp" {
-  fuchsia.BIND_PROTOCOL == fuchsia.isp.BIND_PROTOCOL.DEVICE;
+  fuchsia.COMPATIBLE == "fuchsia,isp";
 }
 
 parent "gdc" {
-  fuchsia.BIND_PROTOCOL == fuchsia.camera.BIND_PROTOCOL.GDC;
+  fuchsia.COMPATIBLE == "fuchsia,gdc";
 }
 
 parent "ge2d" {
-  fuchsia.BIND_PROTOCOL == fuchsia.camera.BIND_PROTOCOL.GE2D;
+  fuchsia.COMPATIBLE == "fuchsia,ge2d";
 }

@@ -64,8 +64,8 @@ Check if bind rules specify `fuchsia.BIND_PROTOCOL`.
 
 * Find the `uint` value in `.bind` (search for `extend uint
   fuchsia.BIND_PROTOCOL`).
-* Map to `src/lib/ddk/include/lib/ddk/protodefs.h` (e.g. `0x43` = 67 ->
-  `ZX_PROTOCOL_CAMERA_SENSOR2`).
+* Map to `src/lib/ddk/include/lib/ddk/protodefs.h` (e.g. `0x5E` = 94 ->
+  `ZX_PROTOCOL_NAND`).
 * Check how added:
     * **DFv1**: `proto_id` in `device_add_args`, or `ddk::base_protocol` mixin.
     * **DFv2**: Manual bind rules using `bind_fuchsia::PROTOCOL` constants.

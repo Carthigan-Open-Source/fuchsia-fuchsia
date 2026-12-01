@@ -11,9 +11,8 @@
     use: [
         {
             name: "camera-sensor",
-            banjo: "fuchsia.camera.BIND_PROTOCOL.CAMERA_SENSOR_2",
             primary: true,
-            bind: { protocol: "fuchsia.camera.BIND_PROTOCOL.CAMERA_SENSOR_2" },
+            bind: { compat: "fuchsia,camera-sensor2" },
         },
         {
             name: "canvas",

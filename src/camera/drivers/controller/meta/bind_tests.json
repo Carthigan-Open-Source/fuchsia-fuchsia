@@ -6,7 +6,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.isp.BIND_PROTOCOL.DEVICE"
+                    "fuchsia.COMPATIBLE": "\"fuchsia,isp\""
                 }
             }
         ]
@@ -18,7 +18,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.camera.BIND_PROTOCOL.GDC"
+                    "fuchsia.COMPATIBLE": "\"fuchsia,gdc\""
                 }
             }
         ]
@@ -30,7 +30,7 @@
                 "name": "Match",
                 "expected": "match",
                 "device": {
-                    "fuchsia.BIND_PROTOCOL": "fuchsia.camera.BIND_PROTOCOL.GE2D"
+                    "fuchsia.COMPATIBLE": "\"fuchsia,ge2d\""
                 }
             }
         ]

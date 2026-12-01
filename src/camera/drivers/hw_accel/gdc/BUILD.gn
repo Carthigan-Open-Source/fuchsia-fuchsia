@@ -28,7 +28,6 @@ driver_bind_rules("gdc_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.arm.platform",
-    "//src/devices/bind/fuchsia.camera",
     "//src/devices/bind/fuchsia.platform",
   ]
 }

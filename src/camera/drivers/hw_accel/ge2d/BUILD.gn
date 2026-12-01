@@ -27,7 +27,6 @@ driver_bind_rules("ge2d_bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.amlogic.platform",
-    "//src/devices/bind/fuchsia.camera",
     "//src/devices/bind/fuchsia.platform",
   ]
 }
