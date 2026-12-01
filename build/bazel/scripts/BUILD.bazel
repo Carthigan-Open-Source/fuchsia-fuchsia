@@ -18,6 +18,11 @@ exports_files([
     "strip_host_tool.py",
 ])
 
+exports_files(
+    ["compile_fx_python_stdlib_zip.py"],
+    visibility = ["//build/bazel/rules/host:__pkg__"],
+)
+
 py_library(
     name = "bazel_compdb_utils",
     srcs = ["bazel_compdb_utils.py"],
@@ -104,6 +109,20 @@ host_py_test(
     srcs = ["bazel_build_events_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":bazel_build_events"],
+)
+
+py_library(
+    name = "compile_fx_python_stdlib_zip",
+    srcs = ["compile_fx_python_stdlib_zip.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "compile_fx_python_stdlib_zip_test",
+    srcs = ["compile_fx_python_stdlib_zip_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__subpackages__"],
+    deps = [":compile_fx_python_stdlib_zip"],
 )
 
 py_library(

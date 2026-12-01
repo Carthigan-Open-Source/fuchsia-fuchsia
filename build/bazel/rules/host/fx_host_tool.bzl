@@ -34,6 +34,65 @@ _FxHostToolSourcesInfo = provider(
     },
 )
 
+_FxPythonStdlibZipInfo = provider(
+    doc = "Precompiled compact Python stdlib zip shared by Python `fx_host_tool` targets.",
+    fields = {
+        "zip": "Precompiled stdlib zip File, or None if the toolchain has no compact stdlib zip.",
+        "python_version": "Python `<major>.<minor>` version string matching `lib_python<ver>.zip`.",
+    },
+)
+
+def _fx_python_stdlib_zip_impl(ctx):
+    toolchain_info = ctx.attr._py_toolchain[platform_common.ToolchainInfo]
+    if not toolchain_info.py3_runtime:
+        fail("A Bazel python3 runtime is required, and none was configured!")
+
+    stdlib_zip = None
+    for f in toolchain_info.py3_runtime.files.to_list():
+        if f.basename.startswith("lib_python") and f.basename.endswith(".zip"):
+            stdlib_zip = f
+            break
+
+    if stdlib_zip == None:
+        return [
+            DefaultInfo(files = depset()),
+            _FxPythonStdlibZipInfo(zip = None, python_version = ""),
+        ]
+
+    python_version = stdlib_zip.basename.removeprefix("lib_python").removesuffix(".zip")
+    out_zip = ctx.actions.declare_file(ctx.attr.name + ".zip")
+    generate_python_build_action(
+        ctx = ctx,
+        py_script = ctx.file._compiler_script,
+        arguments = [
+            "--input-zip=%s" % stdlib_zip.path,
+            "--output-zip=%s" % out_zip.path,
+        ],
+        inputs = [stdlib_zip],
+        outputs = [out_zip],
+        mnemonic = "CompileFxPythonStdlibZip",
+        progress_message = "Precompiling Python %s stdlib zip for fx_host_tool" % python_version,
+        # Avoid shipping the ~90 MB input and ~26 MB output zip over RBE, while
+        # still allowing Bazel's local --disk_cache to reuse the output across
+        # clean builds until the prebuilt Python toolchain changes.
+        execution_requirements = {"no-remote": "1"},
+    )
+    return [
+        DefaultInfo(files = depset([out_zip])),
+        _FxPythonStdlibZipInfo(zip = out_zip, python_version = python_version),
+    ]
+
+fx_python_stdlib_zip = rule(
+    implementation = _fx_python_stdlib_zip_impl,
+    doc = "Precompiles the compact Python stdlib zip with deterministic .pyc files for fx_host_tool targets.",
+    attrs = {
+        "_compiler_script": attr.label(
+            default = "//build/bazel/scripts:compile_fx_python_stdlib_zip.py",
+            allow_single_file = True,
+        ),
+    } | PY_TOOLCHAIN_ATTRS,
+)
+
 # Attributes to skip when walking the dependency graph (see //build/bazel/aspects:utils.bzl).
 _IGNORED_ATTR_NAMES = ("disable_build_flags",)
 
@@ -285,9 +344,23 @@ def _fx_host_tool_bundle_impl(ctx):
     args.extend(runtime_tool_args)
 
     python_module_files = {f: True for f in ctx.files._python_modules}
+    has_compact_python_stdlib = False
     for f in inputs:
+        if f.basename.startswith("lib_python") and f.basename.endswith(".zip"):
+            has_compact_python_stdlib = True
         if f not in python_module_files and _is_main_repo_source_file(f):
             args.append("--source-file=%s=%s" % (f.short_path, f.path))
+
+    if has_compact_python_stdlib:
+        stdlib_info = ctx.attr._fx_python_stdlib_zip[_FxPythonStdlibZipInfo]
+        if stdlib_info.zip != None:
+            inputs = inputs + [stdlib_info.zip]
+            args.append(
+                "--precompiled-python-stdlib-zip=%s=%s" % (
+                    stdlib_info.python_version,
+                    stdlib_info.zip.path,
+                ),
+            )
 
     generate_python_build_action(
         ctx = ctx,
@@ -356,6 +429,10 @@ fx_host_tool_bundle = rule(
             default = [
                 "//build/bazel/scripts:runfiles_utils.py",
             ],
+        ),
+        "_fx_python_stdlib_zip": attr.label(
+            default = "//build/bazel/rules/host:fx_python_stdlib_zip",
+            providers = [_FxPythonStdlibZipInfo],
         ),
     } | PY_TOOLCHAIN_ATTRS,
 )

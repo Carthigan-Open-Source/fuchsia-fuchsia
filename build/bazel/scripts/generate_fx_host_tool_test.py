@@ -2203,6 +2203,90 @@ class GenerateFxHostToolTest(unittest.TestCase):
                     'exec "${_FX_RUNTIME_DIR}"/my_py_bin "$@"', launcher_text
                 )
 
+    def test_precompiled_python_stdlib_zip_replaces_matching_version(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            execroot = tmp_path / "execroot"
+            bin_dir = execroot / "bazel-out" / "k8-opt" / "bin" / "pkg"
+            bin_dir.mkdir(parents=True)
+
+            _, py_entries = _stage_fake_compact_python_repo(execroot)
+            entry_point = bin_dir / "my_py_bin"
+            entry_point.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            entry_point.chmod(0o755)
+            manifest_file = bin_dir / "my_py_bin.runfiles_manifest"
+            manifest_file.write_text(
+                "\n".join(f"{rloc} {target}" for rloc, target in py_entries)
+                + "\n",
+                encoding="utf-8",
+            )
+
+            precompiled_zip = (
+                execroot
+                / "bazel-out"
+                / "k8-opt"
+                / "bin"
+                / "build"
+                / "bazel"
+                / "rules"
+                / "host"
+                / "fx_python_stdlib_zip.zip"
+            )
+            precompiled_zip.parent.mkdir(parents=True, exist_ok=True)
+            precompiled_bytes = b"PRECOMPILED_STDLIB_ZIP_MARKER"
+            precompiled_zip.write_bytes(precompiled_bytes)
+
+            out_launcher = bin_dir / "my-py-tool"
+            out_runtime = bin_dir / "my-py-tool.runtime_dir"
+            rc = generate_fx_host_tool.main(
+                (
+                    f"--entry-point={entry_point.relative_to(execroot)}",
+                    f"--entry-runfiles-manifest={manifest_file.relative_to(execroot)}",
+                    f"--output-launcher={out_launcher}",
+                    f"--output-runtime-dir={out_runtime}",
+                    f"--bazel-execroot={execroot}",
+                    f"--precompiled-python-stdlib-zip={_FAKE_PYTHON_VERSION}={precompiled_zip.relative_to(execroot)}",
+                )
+            )
+            self.assertEqual(rc, 0)
+
+            staged_repo = (
+                out_runtime / "my_py_bin.runfiles" / _FAKE_PYTHON_REPO_NAME
+            )
+            staged_zip = staged_repo / "lib" / "python314.zip"
+            self.assertTrue(staged_zip.is_file())
+            self.assertEqual(staged_zip.read_bytes(), precompiled_bytes)
+            self.assertFalse(
+                (staged_repo / f"lib_python{_FAKE_PYTHON_VERSION}.zip").exists()
+            )
+
+            # A mismatched version leaves the original compact zip untouched.
+            out_launcher_mismatch = bin_dir / "my-py-tool-mismatch"
+            out_runtime_mismatch = bin_dir / "my-py-tool-mismatch.runtime_dir"
+            rc_mismatch = generate_fx_host_tool.main(
+                (
+                    f"--entry-point={entry_point.relative_to(execroot)}",
+                    f"--entry-runfiles-manifest={manifest_file.relative_to(execroot)}",
+                    f"--output-launcher={out_launcher_mismatch}",
+                    f"--output-runtime-dir={out_runtime_mismatch}",
+                    f"--bazel-execroot={execroot}",
+                    f"--precompiled-python-stdlib-zip=3.13={precompiled_zip.relative_to(execroot)}",
+                )
+            )
+            self.assertEqual(rc_mismatch, 0)
+            staged_zip_mismatch = (
+                out_runtime_mismatch
+                / "my_py_bin.runfiles"
+                / _FAKE_PYTHON_REPO_NAME
+                / "lib"
+                / "python314.zip"
+            )
+            self.assertEqual(
+                staged_zip_mismatch.read_bytes(), b"PK\x05\x06" + b"\x00" * 18
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

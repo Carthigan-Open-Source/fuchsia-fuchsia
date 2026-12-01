@@ -72,6 +72,11 @@ if (is_host) {
     deps = [ ":bazel_build_events" ]
   }
 
+  python_build_time_tests("compile_fx_python_stdlib_zip_test") {
+    tests = [ "compile_fx_python_stdlib_zip_test.py" ]
+    deps = [ ":compile_fx_python_stdlib_zip" ]
+  }
+
   python_build_time_tests("generate_fx_host_tool_test") {
     tests = [ "generate_fx_host_tool_test.py" ]
     deps = [ ":generate_fx_host_tool" ]
@@ -343,6 +348,7 @@ bazel_test_suite("bazel_tests") {
     "//build/bazel/scripts:bazel_repository_utils_test",
     "//build/bazel/scripts:bazel_rust_analyzer_utils_test",
     "//build/bazel/scripts:bazel_source_path_mapper_test",
+    "//build/bazel/scripts:compile_fx_python_stdlib_zip_test",
     "//build/bazel/scripts:fetch_cipd_prebuilt_test",
     "//build/bazel/scripts:generate_fx_host_tool_test",
     "//build/bazel/scripts:generate_host_test_wrapper_test",
@@ -373,6 +379,7 @@ group("tests") {
     ":bazel_tests",
     ":bazel_tests_utils_test($host_toolchain)",
     ":build_utils_test($host_toolchain)",
+    ":compile_fx_python_stdlib_zip_test($host_toolchain)",
     ":compute_content_hash_test($host_toolchain)",
     ":copy_bazel_debug_symbols_test($host_toolchain)",
     ":export_rules_fuchsia_test($host_toolchain)",
@@ -512,6 +519,12 @@ if (is_host) {
 if (is_host) {
   python_library("bazel_build_events") {
     sources = [ "bazel_build_events.py" ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("compile_fx_python_stdlib_zip") {
+    sources = [ "compile_fx_python_stdlib_zip.py" ]
     enable_mypy = false
   }
 }

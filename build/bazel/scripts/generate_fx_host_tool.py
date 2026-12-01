@@ -278,6 +278,7 @@ def _file_git_sha1(path: Path) -> str:
 
 def _normalize_compact_python_runtimes(
     output_runfiles_dir: Path,
+    precompiled_stdlib_zips: Mapping[str, Path],
 ) -> Mapping[str, str]:
     """Relayout staged compact Python runtimes to CPython's native prefix layout.
 
@@ -334,7 +335,12 @@ def _normalize_compact_python_runtimes(
         zip_rel = f"lib/python{major}{minor}.zip"
         zip_dst = repo_dir / zip_rel
         zip_dst.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(zip_src, zip_dst)
+        precompiled_zip = precompiled_stdlib_zips.get(version)
+        if precompiled_zip is not None and precompiled_zip.is_file():
+            _link_or_copy_file(precompiled_zip, zip_dst)
+            zip_src.unlink()
+        else:
+            os.replace(zip_src, zip_dst)
 
         # Unlink before writing so we never overwrite a hardlinked file in
         # Bazel's external repository cache.
@@ -480,6 +486,7 @@ def generate_fx_host_tool(
     always_build: bool = False,
     source_files: Sequence[str] | None = None,
     source_packages: Sequence[str] | None = None,
+    precompiled_python_stdlib_zips: Mapping[str, Path] | None = None,
 ) -> int:
     execroot = bazel_execroot.resolve()
     effective_fuchsia_dir = _infer_fuchsia_dir(fuchsia_dir, execroot)
@@ -633,8 +640,23 @@ def generate_fx_host_tool(
             _stage_artifact(
                 resolved_target, dest_path, execroot, effective_fuchsia_dir
             )
+        resolved_precompiled_zips: dict[str, Path] = {}
+        if precompiled_python_stdlib_zips is not None:
+            for py_ver, raw_zip in precompiled_python_stdlib_zips.items():
+                zip_path = (
+                    raw_zip if raw_zip.is_absolute() else execroot / raw_zip
+                )
+                if not zip_path.is_file():
+                    print(
+                        "ERROR: Missing precompiled Python stdlib zip for "
+                        f"{py_ver}: {zip_path}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                resolved_precompiled_zips[py_ver] = zip_path
         compact_python_bins = _normalize_compact_python_runtimes(
-            output_runfiles_dir
+            output_runfiles_dir,
+            precompiled_stdlib_zips=resolved_precompiled_zips,
         )
         entry_uses_compact_python = _entry_uses_compact_python(
             output_entry, compact_python_bins
@@ -901,6 +923,29 @@ def generate_fx_host_tool(
     return 0
 
 
+def _parse_key_path_args(
+    specs: Sequence[str], flag: str, expected_format: str
+) -> dict[str, Path] | None:
+    parsed: dict[str, Path] = {}
+    for spec in specs:
+        key, sep, raw_path = spec.partition("=")
+        if sep != "=" or not key or not raw_path:
+            print(
+                f"ERROR: Invalid {flag}='{spec}', expected {expected_format}",
+                file=sys.stderr,
+            )
+            return None
+        if key in parsed:
+            print(
+                f"ERROR: Duplicate {flag} for '{key}': "
+                f"{parsed[key]} vs {raw_path}",
+                file=sys.stderr,
+            )
+            return None
+        parsed[key] = Path(raw_path)
+    return parsed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--entry-point", type=Path, required=True)
@@ -960,43 +1005,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest="source_packages",
         help="Transitive Bazel package path containing a BUILD.bazel file.",
     )
+    parser.add_argument(
+        "--precompiled-python-stdlib-zip",
+        action="append",
+        default=[],
+        type=str,
+        help="Mapping of <major>.<minor>=<zip_path> for precompiled Python stdlib zips.",
+    )
     args = parser.parse_args(argv)
 
-    runtime_tools: dict[str, Path] = {}
-    for spec in args.runtime_tool:
-        alias, sep, raw_path = spec.partition("=")
-        if sep != "=" or not alias or not raw_path:
-            print(
-                f"ERROR: Invalid --runtime-tool='{spec}', expected <name>=<path>",
-                file=sys.stderr,
-            )
-            return 1
-        if alias in runtime_tools:
-            print(
-                f"ERROR: Duplicate --runtime-tool command '{alias}': "
-                f"{runtime_tools[alias]} vs {raw_path}",
-                file=sys.stderr,
-            )
-            return 1
-        runtime_tools[alias] = Path(raw_path)
+    runtime_tools = _parse_key_path_args(
+        args.runtime_tool, "--runtime-tool", "<name>=<path>"
+    )
+    if runtime_tools is None:
+        return 1
 
-    runtime_tool_manifests: dict[str, Path] = {}
-    for spec in args.runtime_tool_manifest:
-        alias, sep, raw_path = spec.partition("=")
-        if sep != "=" or not alias or not raw_path:
-            print(
-                f"ERROR: Invalid --runtime-tool-manifest='{spec}', expected <name>=<manifest_path>",
-                file=sys.stderr,
-            )
-            return 1
-        if alias in runtime_tool_manifests:
-            print(
-                f"ERROR: Duplicate --runtime-tool-manifest for '{alias}': "
-                f"{runtime_tool_manifests[alias]} vs {raw_path}",
-                file=sys.stderr,
-            )
-            return 1
-        runtime_tool_manifests[alias] = Path(raw_path)
+    runtime_tool_manifests = _parse_key_path_args(
+        args.runtime_tool_manifest,
+        "--runtime-tool-manifest",
+        "<name>=<manifest_path>",
+    )
+    if runtime_tool_manifests is None:
+        return 1
 
     runtime_cipd_dirs: dict[str, tuple[Path, str]] = {}
     for spec in args.runtime_cipd_dir:
@@ -1046,6 +1076,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         runtime_fx_tools[alias] = (Path(launcher_raw), Path(runtime_raw))
 
+    precompiled_python_stdlib_zips = _parse_key_path_args(
+        args.precompiled_python_stdlib_zip,
+        "--precompiled-python-stdlib-zip",
+        "<major>.<minor>=<zip_path>",
+    )
+    if precompiled_python_stdlib_zips is None:
+        return 1
+
     return generate_fx_host_tool(
         entry_point=args.entry_point,
         entry_runfiles_manifest=args.entry_runfiles_manifest,
@@ -1061,6 +1099,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         always_build=args.always_build,
         source_files=args.source_file,
         source_packages=args.source_packages,
+        precompiled_python_stdlib_zips=precompiled_python_stdlib_zips,
     )
 
 
