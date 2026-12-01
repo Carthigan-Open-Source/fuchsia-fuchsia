@@ -114,9 +114,11 @@ elif [[ -n "${FX_BUILD_LOGDIR:-}" && -n "${FX_BUILD_UUID:-}" ]]; then
   # Sub-build under fx build (e.g. Ninja action): FX_BUILD_UUID is the parent build ID.
   export RESULTSTORE_PARENT_BUILD_ID="${FX_BUILD_UUID}"
   readonly RESULTSTORE_invocation_id="$("${_PREBUILT_PYTHON3}" -S -c 'import uuid; print(uuid.uuid4())')"
+# LINT.IfChange(fx_build_uuid)
 elif [[ -n "${FX_BUILD_UUID:-}" ]]; then
   # Top-level standalone fx bazel build.
   readonly RESULTSTORE_invocation_id="${FX_BUILD_UUID}"
+# LINT.ThenChange(//build/scripts/main_build.py:fx_build_uuid)
 else
   readonly RESULTSTORE_invocation_id="$("${_PREBUILT_PYTHON3}" -S -c 'import uuid; print(uuid.uuid4())')"
 fi
@@ -138,8 +140,10 @@ fi
 readonly _BAZEL_INVOCATION_DATE="$(date +%Y%m%d-%H%M%S)"
 readonly _BAZEL_INVOCATION_LOG_DIR_NAME="invocation-${_BAZEL_INVOCATION_DATE}--${RESULTSTORE_invocation_id}"
 
+# LINT.IfChange(fx_build_logdir)
 if [[ -n "$FX_BUILD_LOGDIR" ]]; then
   readonly _BAZEL_INVOCATION_LOG_PARENT="$FX_BUILD_LOGDIR/${_BAZEL_LOGS_DIRNAME}"
+# LINT.ThenChange(//build/scripts/main_build.py:fx_build_logdir)
 else
   # This can happen if this script is run outside of `fx build`.
   readonly _BAZEL_INVOCATION_LOG_PARENT="${_NINJA_BUILD_DIR}/${_BAZEL_LOGS_DIRNAME}"

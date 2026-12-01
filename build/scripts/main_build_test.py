@@ -1401,7 +1401,7 @@ class BuildInvocationTest(MainBuildTestBase):
         with self.mock_invocation_context():
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
-            self.assertEqual(env["FX_BUILD_UUID"], "uuid-123")
+            self.assertEqual(env[main_build._ENV_FX_BUILD_UUID], "uuid-123")
             self.assertEqual(env["TERM"], "xterm")
             self.assertEqual(env["USER"], "fuchsia-user")
             self.assertNotIn("EXTRA", env)
@@ -1731,8 +1731,8 @@ class BuildInvocationTest(MainBuildTestBase):
         self.assertEqual(
             auth_env.rs_auth_type(configured), auth_env.AuthType.NONE
         )
-        self.assertNotIn("FX_BUILD_UUID", configured)
-        self.assertNotIn("FX_BUILD_LOGDIR", configured)
+        self.assertNotIn(main_build._ENV_FX_BUILD_UUID, configured)
+        self.assertNotIn(main_build._ENV_FX_BUILD_LOGDIR, configured)
         self.assertNotIn("HOME", configured)
 
     def test_configured_env_pythonpath_defaults_to_source_dir(self) -> None:
@@ -1783,16 +1783,18 @@ class BuildInvocationTest(MainBuildTestBase):
         context = self.create_context()
         context.env = {
             "USER": "test-user",
-            "FX_BUILD_LOGDIR": "",
+            main_build._ENV_FX_BUILD_LOGDIR: "",
         }
         with self.mock_invocation_context("new-uuid", "new-ts"):
             invocation = main_build.BuildInvocation(context)
             ephemeral = invocation.ephemeral_env
             self.assertNotEqual(
-                ephemeral["FX_BUILD_LOGDIR"],
+                ephemeral[main_build._ENV_FX_BUILD_LOGDIR],
                 str(pathlib.Path("").resolve()),
             )
-            self.assertIn("_build_logs", ephemeral["FX_BUILD_LOGDIR"])
+            self.assertIn(
+                "_build_logs", ephemeral[main_build._ENV_FX_BUILD_LOGDIR]
+            )
 
     def test_ephemeral_env_generation_and_inheritance(self) -> None:
         """Verifies ephemeral_env generates fresh UUID/logdir or inherits existing parent values."""
@@ -1801,8 +1803,12 @@ class BuildInvocationTest(MainBuildTestBase):
         with self.mock_invocation_context("new-uuid", "new-ts"):
             invocation = main_build.BuildInvocation(context)
             ephemeral = invocation.ephemeral_env
-            self.assertEqual(ephemeral["FX_BUILD_UUID"], "new-uuid")
-            self.assertIn("_build_logs", ephemeral["FX_BUILD_LOGDIR"])
+            self.assertEqual(
+                ephemeral[main_build._ENV_FX_BUILD_UUID], "new-uuid"
+            )
+            self.assertIn(
+                "_build_logs", ephemeral[main_build._ENV_FX_BUILD_LOGDIR]
+            )
             self.assertEqual(ephemeral["HOME"], str(invocation.temp_home))
 
         # Test inheritance when already in environment
@@ -1810,16 +1816,16 @@ class BuildInvocationTest(MainBuildTestBase):
         context_inherited.env = {
             "USER": "test-user",
             "HOME": "/existing/home",
-            "FX_BUILD_UUID": "parent-uuid-999",
-            "FX_BUILD_LOGDIR": "/tmp/parent_logs",
+            main_build._ENV_FX_BUILD_UUID: "parent-uuid-999",
+            main_build._ENV_FX_BUILD_LOGDIR: "/tmp/parent_logs",
         }
         invocation_inherited = main_build.BuildInvocation(context_inherited)
         self.assertEqual(
-            invocation_inherited.ephemeral_env["FX_BUILD_UUID"],
+            invocation_inherited.ephemeral_env[main_build._ENV_FX_BUILD_UUID],
             "parent-uuid-999",
         )
         self.assertEqual(
-            invocation_inherited.ephemeral_env["FX_BUILD_LOGDIR"],
+            invocation_inherited.ephemeral_env[main_build._ENV_FX_BUILD_LOGDIR],
             str(pathlib.Path("/tmp/parent_logs").resolve()),
         )
         self.assertNotIn("HOME", invocation_inherited.ephemeral_env)
@@ -1897,7 +1903,7 @@ class EnvSubcommandTest(MainBuildTestBase):
         self.assertEqual(result.return_code, 0)
         parsed = json.loads(buf.getvalue())
         self.assertIn("NINJA_STATUS", parsed)
-        self.assertNotIn("FX_BUILD_UUID", parsed)
+        self.assertNotIn(main_build._ENV_FX_BUILD_UUID, parsed)
 
     def test_new_env_command_execution_run_mode(self) -> None:
         context = self.create_context()
@@ -1908,8 +1914,8 @@ class EnvSubcommandTest(MainBuildTestBase):
         self.assertIsInstance(exec_info, main_build.BuildCommandExecution)
         self.assertFalse(exec_info.is_build)
         self.assertEqual(exec_info.full_command, ["ninja", "-t", "compdb"])
-        self.assertIn("FX_BUILD_UUID", exec_info.env)
-        self.assertIn("FX_BUILD_LOGDIR", exec_info.env)
+        self.assertIn(main_build._ENV_FX_BUILD_UUID, exec_info.env)
+        self.assertIn(main_build._ENV_FX_BUILD_LOGDIR, exec_info.env)
         self.assertFalse(exec_info.invocation._create_log_dir)
 
     def test_new_env_command_execution_no_disk_litter(
@@ -2645,7 +2651,9 @@ class NewBuildCommandExecutionTest(MainBuildTestBase):
                         exec_info.full_command[0],
                         "ninja",
                     )
-                    self.assertEqual(exec_info.env["FX_BUILD_UUID"], "uuid-123")
+                    self.assertEqual(
+                        exec_info.env[main_build._ENV_FX_BUILD_UUID], "uuid-123"
+                    )
 
     def test_new_build_command_execution_ninja_resultstore(self) -> None:
         context = self.create_context(rbe=False, resultstore="ninja")

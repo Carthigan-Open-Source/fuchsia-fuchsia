@@ -15,7 +15,9 @@ ENV_PARENT_BUILD_LINK = "RESULTSTORE_PARENT_BUILD_LINK"
 ENV_SIBLING_BUILDS_LINK = "RESULTSTORE_SIBLING_BUILDS_LINK"
 
 # Set by main_build.py (or inherited from developer environment).
+# LINT.IfChange(fx_build_uuid)
 ENV_FX_BUILD_UUID = "FX_BUILD_UUID"
+# LINT.ThenChange(//build/scripts/main_build.py:fx_build_uuid)
 
 # Propagated in infra environments (LUCI/Buildbucket) to tag ResultStore/BES uploads.
 ENV_BUILDBUCKET_ID = "BUILDBUCKET_ID"

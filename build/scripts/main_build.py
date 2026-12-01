@@ -166,6 +166,16 @@ NINJA_BUILD_TRACE_GZ = "ninja_build_trace.json.gz"
 # LINT.IfChange(host_tool_building_env)
 _HOST_TOOL_BUILDING_ENV = "_FX_HOST_TOOL_BUILDING"
 # LINT.ThenChange(//tools/devshell/fx_cli/builder.py:host_tool_building_env)
+
+# LINT.IfChange(fx_build_uuid)
+# Ephemeral invocation identifier propagated to child build tools and telemetry.
+_ENV_FX_BUILD_UUID = "FX_BUILD_UUID"
+# LINT.ThenChange(//build/resultstore/related_invocations.py:fx_build_uuid, //build/bazel/wrapper.bazel.sh:fx_build_uuid)
+
+# LINT.IfChange(fx_build_logdir)
+# Ephemeral build log directory propagated to child build tools and telemetry.
+_ENV_FX_BUILD_LOGDIR = "FX_BUILD_LOGDIR"
+# LINT.ThenChange(//build/bazel/wrapper.bazel.sh:fx_build_logdir)
 NINJA_LOGS_DIR = "ninja_logs"
 NINJA_ACTION_METRICS_JSON = "ninja_action_metrics.json"
 NINJA_ERRORS_JSON = "ninja_errors.json"
@@ -1554,7 +1564,7 @@ class BuildInvocation(object):
     @functools.cached_property
     def build_uuid(self) -> str:
         """Generates a unique ID for this build or inherits an existing outer UUID."""
-        return self.context.env.get("FX_BUILD_UUID") or str(uuid.uuid4())
+        return self.context.env.get(_ENV_FX_BUILD_UUID) or str(uuid.uuid4())
 
     @functools.cached_property
     def timestamp(self) -> str:
@@ -1571,9 +1581,9 @@ class BuildInvocation(object):
         """
         if self.context.config.log_dir:
             log_dir = self.context.config.log_dir.resolve()
-        elif self.context.env.get("FX_BUILD_LOGDIR"):
+        elif self.context.env.get(_ENV_FX_BUILD_LOGDIR):
             log_dir = pathlib.Path(
-                self.context.env["FX_BUILD_LOGDIR"]
+                self.context.env[_ENV_FX_BUILD_LOGDIR]
             ).resolve()
         else:
             logs_root = self.context.out_dir / "_build_logs"
@@ -1615,8 +1625,8 @@ class BuildInvocation(object):
     def ephemeral_env(self) -> dict[str, str]:
         """Returns single-use environment variables specific to this invocation instance."""
         env = {
-            "FX_BUILD_UUID": self.build_uuid,
-            "FX_BUILD_LOGDIR": str(self.log_dir),
+            _ENV_FX_BUILD_UUID: self.build_uuid,
+            _ENV_FX_BUILD_LOGDIR: str(self.log_dir),
         }
         if not self.context.env.get("HOME"):
             env["HOME"] = str(self.temp_home)
