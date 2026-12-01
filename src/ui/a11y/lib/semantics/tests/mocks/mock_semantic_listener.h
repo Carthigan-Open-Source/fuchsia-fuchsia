@@ -15,7 +15,6 @@
 #include <optional>
 
 #include "src/lib/fxl/macros.h"
-#include "zircon/kernel/arch/x86/include/arch/x86/interrupts.h"
 
 namespace accessibility_test {
 
