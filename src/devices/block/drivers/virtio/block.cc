@@ -114,6 +114,23 @@ void BlockDevice::CompleteTxn(block_txn_t* transaction, zx_status_t status) {
       default:
         break;
     }
+  } else if (block_server::IsBlockIoError(status)) {
+    switch (transaction->operation.tag) {
+      case block_server::Operation::Tag::Read:
+        read_errors_.Add(1);
+        break;
+      case block_server::Operation::Tag::Write:
+        write_errors_.Add(1);
+        break;
+      case block_server::Operation::Tag::Flush:
+        flush_errors_.Add(1);
+        break;
+      case block_server::Operation::Tag::Trim:
+        trim_errors_.Add(1);
+        break;
+      default:
+        break;
+    }
   }
   {
     fbl::AutoLock lock(&txn_lock_);
@@ -300,6 +317,10 @@ void BlockDevice::InitInspect(inspect::Node inspect_node) {
   write_kib_ = inspect_node_.CreateUint("block.write.kib", 0);
   flush_kib_ = inspect_node_.CreateUint("block.flush.kib", 0);
   trim_kib_ = inspect_node_.CreateUint("block.trim.kib", 0);
+  read_errors_ = inspect_node_.CreateUint("block.read.errors", 0);
+  write_errors_ = inspect_node_.CreateUint("block.write.errors", 0);
+  flush_errors_ = inspect_node_.CreateUint("block.flush.errors", 0);
+  trim_errors_ = inspect_node_.CreateUint("block.trim.errors", 0);
 }
 
 void BlockDevice::Release() {

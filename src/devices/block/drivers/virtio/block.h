@@ -258,6 +258,10 @@ class BlockDevice : public virtio::Device, public block_server::DriverInterface 
   inspect::UintProperty write_kib_;
   inspect::UintProperty flush_kib_;
   inspect::UintProperty trim_kib_;
+  inspect::UintProperty read_errors_;
+  inspect::UintProperty write_errors_;
+  inspect::UintProperty flush_errors_;
+  inspect::UintProperty trim_errors_;
   std::atomic<uint64_t> total_read_bytes_ = 0;
   std::atomic<uint64_t> total_write_bytes_ = 0;
   std::atomic<uint64_t> total_trim_bytes_ = 0;

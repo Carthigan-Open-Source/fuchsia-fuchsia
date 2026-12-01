@@ -264,6 +264,64 @@ class BlockDriverTest : public ::testing::Test {
     return block_client::RemoteBlockDevice::Create(std::move(volume_client));
   }
 
+  struct ExpectedInspectCounters {
+    uint64_t read_ops = 0;
+    uint64_t write_ops = 0;
+    uint64_t flush_ops = 0;
+    uint64_t trim_ops = 0;
+    uint64_t read_kib = 0;
+    uint64_t write_kib = 0;
+    uint64_t flush_kib = 0;
+    uint64_t trim_kib = 0;
+    uint64_t read_errors = 0;
+    uint64_t write_errors = 0;
+    uint64_t flush_errors = 0;
+    uint64_t trim_errors = 0;
+  };
+
+  void CheckInspectCounters(const ExpectedInspectCounters& expected) {
+    driver_test().RunInDriverContext([&](TestBlockDriver& driver) {
+      fpromise::result<inspect::Hierarchy> hierarchy =
+          fpromise::run_single_threaded(inspect::ReadFromInspector(driver.inspector()));
+      ASSERT_TRUE(hierarchy.is_ok());
+      const auto* node = hierarchy.value().GetByPath({"virtio_block"});
+      ASSERT_NE(node, nullptr);
+
+      auto get_uint = [&](const char* name) -> uint64_t {
+        const auto* prop = node->node().get_property<inspect::UintPropertyValue>(name);
+        EXPECT_NE(prop, nullptr);
+        return prop ? prop->value() : UINT64_MAX;
+      };
+
+      EXPECT_EQ(get_uint("block.read.count"), expected.read_ops);
+      EXPECT_EQ(get_uint("block.write.count"), expected.write_ops);
+      EXPECT_EQ(get_uint("block.flush.count"), expected.flush_ops);
+      EXPECT_EQ(get_uint("block.trim.count"), expected.trim_ops);
+      EXPECT_EQ(get_uint("block.read.kib"), expected.read_kib);
+      EXPECT_EQ(get_uint("block.write.kib"), expected.write_kib);
+      EXPECT_EQ(get_uint("block.flush.kib"), expected.flush_kib);
+      EXPECT_EQ(get_uint("block.trim.kib"), expected.trim_kib);
+      EXPECT_EQ(get_uint("block.read.errors"), expected.read_errors);
+      EXPECT_EQ(get_uint("block.write.errors"), expected.write_errors);
+      EXPECT_EQ(get_uint("block.flush.errors"), expected.flush_errors);
+      EXPECT_EQ(get_uint("block.trim.errors"), expected.trim_errors);
+    });
+  }
+
+  void IssueAllOpTypes(block_client::RemoteBlockDevice& client, vmoid_t vmoid,
+                       zx_status_t expected_status, uint32_t read_len = 1, uint32_t write_len = 1,
+                       uint32_t trim_len = 1) {
+    BlockFifoRequest reqs[] = {
+        {.command = {.opcode = BLOCK_OPCODE_WRITE}, .vmoid = vmoid, .length = write_len},
+        {.command = {.opcode = BLOCK_OPCODE_READ}, .vmoid = vmoid, .length = read_len},
+        {.command = {.opcode = BLOCK_OPCODE_FLUSH}},
+        {.command = {.opcode = BLOCK_OPCODE_TRIM}, .length = trim_len},
+    };
+    for (BlockFifoRequest& req : reqs) {
+      EXPECT_EQ(client.FifoTransaction(&req, 1), expected_status);
+    }
+  }
+
  private:
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
 };
@@ -627,56 +685,62 @@ TEST_F(BlockDriverTest, InspectIoCounters) {
   ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
   vmoid_t vmoid = owned_vmoid.TakeId();
 
-  BlockFifoRequest write_req = {.command = {.opcode = BLOCK_OPCODE_WRITE},
-                                .vmoid = vmoid,
-                                .length = 2,
-                                .vmo_offset = 0,
-                                .dev_offset = 0};
-  EXPECT_OK(client.value()->FifoTransaction(&write_req, 1));
+  IssueAllOpTypes(*client.value(), vmoid, ZX_OK, /*read_len=*/1, /*write_len=*/2, /*trim_len=*/3);
 
-  BlockFifoRequest read_req = {.command = {.opcode = BLOCK_OPCODE_READ},
-                               .vmoid = vmoid,
-                               .length = 1,
-                               .vmo_offset = 0,
-                               .dev_offset = 0};
-  EXPECT_OK(client.value()->FifoTransaction(&read_req, 1));
+  ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({
+      .read_ops = 1,
+      .write_ops = 1,
+      .flush_ops = 1,
+      .trim_ops = 1,
+      .read_kib = kBlkSize / 1024,
+      .write_kib = (2 * kBlkSize) / 1024,
+      .trim_kib = (3 * kBlkSize) / 1024,
+  }));
+}
 
-  BlockFifoRequest flush_req = {.command = {.opcode = BLOCK_OPCODE_FLUSH},
-                                .vmoid = 0,
-                                .length = 0,
-                                .vmo_offset = 0,
-                                .dev_offset = 0};
-  EXPECT_OK(client.value()->FifoTransaction(&flush_req, 1));
+TEST_F(BlockDriverTest, InspectIoErrorCounters) {
+  StartDriver(VIRTIO_BLK_S_IOERR);
 
-  BlockFifoRequest trim_req = {.command = {.opcode = BLOCK_OPCODE_TRIM},
-                               .vmoid = 0,
-                               .length = 3,
-                               .vmo_offset = 0,
-                               .dev_offset = 0};
-  EXPECT_OK(client.value()->FifoTransaction(&trim_req, 1));
+  zx::result client = CreateClient();
+  ASSERT_OK(client);
 
-  driver_test().RunInDriverContext([&](TestBlockDriver& driver) {
-    fpromise::result<inspect::Hierarchy> hierarchy =
-        fpromise::run_single_threaded(inspect::ReadFromInspector(driver.inspector()));
-    ASSERT_TRUE(hierarchy.is_ok());
-    const auto* node = hierarchy.value().GetByPath({"virtio_block"});
-    ASSERT_NE(node, nullptr);
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size() * 2, 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+  vmoid_t vmoid = owned_vmoid.TakeId();
 
-    auto get_uint = [&](const char* name) -> uint64_t {
-      const auto* prop = node->node().get_property<inspect::UintPropertyValue>(name);
-      EXPECT_NE(prop, nullptr);
-      return prop ? prop->value() : UINT64_MAX;
-    };
+  IssueAllOpTypes(*client.value(), vmoid, ZX_ERR_IO);
 
-    EXPECT_EQ(get_uint("block.read.count"), 1u);
-    EXPECT_EQ(get_uint("block.write.count"), 1u);
-    EXPECT_EQ(get_uint("block.flush.count"), 1u);
-    EXPECT_EQ(get_uint("block.trim.count"), 1u);
-    EXPECT_EQ(get_uint("block.read.kib"), kBlkSize / 1024);
-    EXPECT_EQ(get_uint("block.write.kib"), (2 * kBlkSize) / 1024);
-    EXPECT_EQ(get_uint("block.flush.kib"), 0u);
-    EXPECT_EQ(get_uint("block.trim.kib"), (3 * kBlkSize) / 1024);
-  });
+  ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({
+      .read_errors = 1,
+      .write_errors = 1,
+      .flush_errors = 1,
+      .trim_errors = 1,
+  }));
+}
+
+TEST_F(BlockDriverTest, InspectExcludedErrorsNotCounted) {
+  StartDriver(VIRTIO_BLK_S_UNSUPP);
+
+  zx::result client = CreateClient();
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size() * 2, 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+  vmoid_t vmoid = owned_vmoid.TakeId();
+
+  IssueAllOpTypes(*client.value(), vmoid, ZX_ERR_NOT_SUPPORTED);
+
+  BlockFifoRequest oob_read_req = {.command = {.opcode = BLOCK_OPCODE_READ},
+                                   .vmoid = vmoid,
+                                   .length = 1,
+                                   .dev_offset = kCapacity};
+  EXPECT_EQ(client.value()->FifoTransaction(&oob_read_req, 1), ZX_ERR_OUT_OF_RANGE);
+
+  ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({}));
 }
 
 FUCHSIA_DRIVER_EXPORT2(TestBlockDriver);
