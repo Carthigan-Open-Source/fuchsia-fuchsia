@@ -9,5 +9,6 @@ test_suite(
     tests = [
         "//src/recovery/factory_reset:tests",
         "//src/recovery/integration/system:tests",
+        "//src/recovery/system/android:tests",
     ],
 )
