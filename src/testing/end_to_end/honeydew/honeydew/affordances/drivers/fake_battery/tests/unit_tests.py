@@ -7,9 +7,7 @@ import unittest
 from unittest import mock
 
 from honeydew import errors
-from honeydew.affordances.drivers.battery_manager.utils import (
-    types as battery_types,
-)
+from honeydew.affordances.drivers.battery import types as battery_types
 from honeydew.affordances.drivers.fake_battery import (
     errors as fake_battery_errors,
 )

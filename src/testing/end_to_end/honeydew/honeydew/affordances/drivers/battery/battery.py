@@ -13,12 +13,13 @@ from honeydew.affordances.affordance import (
     AsyncLazyReady,
     ensure_ready,
 )
-from honeydew.affordances.drivers.battery_manager.utils.errors import (
+from honeydew.affordances.component import component as component_affordance
+from honeydew.affordances.drivers.battery.errors import (
     BatteryDeviceNotFoundError,
     BatteryRequestError,
     HoneydewBatteryError,
 )
-from honeydew.affordances.drivers.battery_manager.utils.types import (
+from honeydew.affordances.drivers.battery.types import (
     BatterySpec,
     BatteryStatus,
     HealthStatus,
@@ -27,8 +28,6 @@ from honeydew.affordances.drivers.battery_manager.utils.types import (
     PowerSourceType,
     WatchOptions,
 )
-from honeydew.transports.ffx import ffx as ffx_transport
-from honeydew.transports.ffx import types as ffx_types
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
@@ -36,12 +35,11 @@ from honeydew.typing.custom_types import FidlEndpoint
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
-# Capability or moniker definition
-_BATTERY_MONIKER = "bootstrap/base-drivers:fake-battery"
-_BATTERY_CAPABILITY = "fuchsia.hardware.power.battery.Service/default/battery"
-_REQUIRED_CAPABILITIES = ["fuchsia.hardware.power.battery.Service"]
+BATTERY_SERVICE = "fuchsia.hardware.power.battery.Service"
+_BATTERY_CAPABILITY = f"{BATTERY_SERVICE}/default/battery"
 
 __all__ = [
+    "BATTERY_SERVICE",
     "Battery",
     "BatteryDeviceNotFoundError",
     "BatteryRequestError",
@@ -56,32 +54,44 @@ __all__ = [
 ]
 
 
+def _first_capability_moniker(
+    component: component_affordance.Component, capability: str
+) -> str | None:
+    for moniker in component.find_capability_monikers(capability):
+        if "devfs_driver" not in moniker:
+            return moniker
+    return None
+
+
 class Battery(Affordance, AsyncLazyReady):
     """Battery affordance implemented with Fuchsia Controller."""
 
     def __init__(
         self,
         device_name: str,
-        ffx: ffx_transport.FFX,
+        component: component_affordance.Component,
         fuchsia_controller: fc_transport.FuchsiaController,
         reboot_affordance: affordances_capable.RebootCapableDevice,
         fuchsia_device_close: affordances_capable.FuchsiaDeviceClose,
+        moniker: str | None = None,
     ) -> None:
         """Initialize Battery affordance.
 
         Args:
             device_name: Target device name.
-            ffx: FFX transport instance.
+            component: Component affordance instance.
             fuchsia_controller: Fuchsia Controller transport instance.
             reboot_affordance: Callback registry for reboot events.
             fuchsia_device_close: Callback registry for close events.
+            moniker: Optional explicit component moniker serving `BATTERY_SERVICE`.
         """
         super().__init__()
         self._device_name: str = device_name
-        self._ffx: ffx_transport.FFX = ffx
+        self._component: component_affordance.Component = component
         self._fc_transport: fc_transport.FuchsiaController = fuchsia_controller
         self._reboot_affordance = reboot_affordance
         self._fuchsia_device_close = fuchsia_device_close
+        self._moniker: str | None = moniker
         self._proxy: f_battery.BatteryClient | None = None
 
         self.verify_supported()
@@ -91,55 +101,41 @@ class Battery(Affordance, AsyncLazyReady):
 
     def verify_supported(self) -> None:
         """Verifies that the Battery affordance is supported on the target device."""
-        for capability in _REQUIRED_CAPABILITIES:
-            output = self._ffx.run(
-                ["component", "capability", capability],
-                machine=ffx_types.MachineFormat.RAW,
+        if self._moniker is not None:
+            return
+        try:
+            resolved_moniker = _first_capability_moniker(
+                self._component, BATTERY_SERVICE
             )
-            if capability not in output:
-                raise errors.NotSupportedError(
-                    f"Capability '{capability}' not supported on {self._device_name}"
-                )
-
-    def _get_battery_moniker(self) -> str:
-        """Determines the active battery driver moniker on the target."""
-        output = self._ffx.run(
-            [
-                "component",
-                "capability",
-                "fuchsia.hardware.power.battery.Service",
-            ],
-            machine=ffx_types.MachineFormat.RAW,
-        )
-        for line in output.splitlines():
-            line = line.strip()
-            if (
-                "declared capability `fuchsia.hardware.power.battery.Service`"
-                in line
-                and "devfs_driver" not in line
-            ):
-                parts = line.split("`")
-                if len(parts) >= 2:
-                    return parts[1]
-            if (
-                "exposed capability `fuchsia.hardware.power.battery.Service` from self to parent"
-                in line
-            ):
-                parts = line.split("`")
-                if len(parts) >= 2:
-                    return parts[1]
-        return _BATTERY_MONIKER
+        except errors.HoneydewError as err:
+            raise errors.NotSupportedError(
+                f"Failed to query capability '{BATTERY_SERVICE}' on {self._device_name}"
+            ) from err
+        if resolved_moniker is None:
+            raise errors.NotSupportedError(
+                f"Capability '{BATTERY_SERVICE}' not supported on {self._device_name}"
+            )
 
     async def make_ready(self) -> None:
         """Establishes connection to the Battery FIDL service."""
         await super().make_ready()
         try:
-            moniker = self._get_battery_moniker()
+            moniker = (
+                self._moniker
+                if self._moniker is not None
+                else _first_capability_moniker(self._component, BATTERY_SERVICE)
+            )
+            if moniker is None:
+                raise BatteryDeviceNotFoundError(
+                    f"No component providing '{BATTERY_SERVICE}' found on {self._device_name}"
+                )
             endpoint = FidlEndpoint(moniker, _BATTERY_CAPABILITY)
             channel = self._fc_transport.connect_device_proxy(endpoint)
             self._proxy = f_battery.BatteryClient(channel)
         except errors.HoneydewError as err:
-            # Errors from `ffx` while looking up the moniker, or
+            if isinstance(err, BatteryDeviceNotFoundError):
+                raise
+            # Errors from `component` while looking up the moniker, or
             # `FuchsiaControllerError` from `connect_device_proxy()`.
             raise BatteryDeviceNotFoundError(
                 f"Failed to connect to Battery proxy at {_BATTERY_CAPABILITY}"

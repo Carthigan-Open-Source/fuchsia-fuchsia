@@ -10,9 +10,7 @@ from collections.abc import Mapping
 
 import fidl_fuchsia_hardware_power_charger as f_charger
 from honeydew import errors as honeydew_errors
-from honeydew.affordances.drivers.battery_manager.utils import (
-    types as battery_types,
-)
+from honeydew.affordances.drivers.battery import types as battery_types
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.typing.custom_types import FidlEndpoint

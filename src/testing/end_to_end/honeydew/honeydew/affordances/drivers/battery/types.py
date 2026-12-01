@@ -107,6 +107,13 @@ class BatteryStatus:
     time_remaining: timedelta | None = None
 
     @property
+    def soc_percent(self) -> int | None:
+        """State of charge rounded to a whole percent, if known."""
+        if self.level_percent is None:
+            return None
+        return round(self.level_percent)
+
+    @property
     def temperature_mc(self) -> int | None:
         """Battery temperature in millidegrees Celsius for backwards compatibility."""
         if self.temp_celsius is None:

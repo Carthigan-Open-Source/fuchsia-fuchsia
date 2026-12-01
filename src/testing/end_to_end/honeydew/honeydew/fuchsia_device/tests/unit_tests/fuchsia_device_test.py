@@ -27,6 +27,7 @@ from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
+from honeydew.affordances.drivers.battery import battery as battery_affordance
 from honeydew.affordances.drivers.fake_battery import fake_battery
 from honeydew.affordances.hello_fuchsia import (
     hello_fuchsia_using_fc,
@@ -788,6 +789,23 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(
             self.fd_fc_obj.component,
             component.Component,
+        )
+
+    @mock.patch.object(
+        component.Component,
+        "find_capability_monikers",
+        return_value=("bootstrap/base-drivers:fake-battery",),
+        autospec=True,
+    )
+    def test_battery(self, mock_find_capability_monikers: mock.Mock) -> None:
+        """Test case to make sure fuchsia_device supports battery affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.battery,
+            battery_affordance.Battery,
+        )
+        mock_find_capability_monikers.assert_called_once_with(
+            self.fd_fc_obj.component,
+            battery_affordance.BATTERY_SERVICE,
         )
 
     @mock.patch.object(

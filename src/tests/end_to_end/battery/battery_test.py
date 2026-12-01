@@ -10,9 +10,7 @@ from datetime import timedelta
 import fuchsia_base_test
 import utils
 from honeydew import errors as honeydew_errors
-from honeydew.affordances.drivers.battery_manager.utils import (
-    types as battery_types,
-)
+from honeydew.affordances.drivers.battery import types as battery_types
 from honeydew.utils import control_flows
 from honeydew.utils.deadline import Deadline
 from mobly import asserts, test_runner

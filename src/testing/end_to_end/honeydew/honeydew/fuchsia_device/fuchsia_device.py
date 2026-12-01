@@ -32,7 +32,7 @@ from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.connectivity.wlan.wlan_policy_ap import wlan_policy_ap
-from honeydew.affordances.drivers.battery_manager import battery_manager
+from honeydew.affordances.drivers.battery import battery as battery_affordance
 from honeydew.affordances.drivers.fake_battery import (
     fake_battery as fake_battery_affordance,
 )
@@ -690,28 +690,19 @@ class FuchsiaDevice(
         )
 
     @properties.Affordance
-    def battery(self) -> battery_manager.Battery:
+    def battery(self) -> battery_affordance.Battery:
         """Returns a battery affordance object.
 
         Returns:
-            battery_manager.Battery object
+            battery_affordance.Battery object
         """
-        return battery_manager.Battery(
+        return battery_affordance.Battery(
             device_name=self.device_name,
-            ffx=self.ffx,
+            component=self.component,
             fuchsia_controller=self.fuchsia_controller,
             reboot_affordance=self,
             fuchsia_device_close=self,
         )
-
-    @properties.Affordance
-    def battery_manager(self) -> battery_manager.Battery:
-        """Returns a battery_manager affordance object.
-
-        Returns:
-            battery_manager.Battery object
-        """
-        return self.battery
 
     @properties.Affordance
     def fake_battery(self) -> fake_battery_affordance.FakeBattery:

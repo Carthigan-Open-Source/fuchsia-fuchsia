@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 """Errors raised by Battery affordance."""
 
-import fidl_fuchsia_hardware_power_source as f_power_source
+import fidl_fuchsia_hardware_power_battery as f_battery
 from honeydew import errors
 
 
@@ -14,16 +14,17 @@ class HoneydewBatteryError(errors.HoneydewError):
 class BatteryRequestError(HoneydewBatteryError):
     """Raised when the battery service or driver returns an error code."""
 
-    def __init__(self, method: str, error: f_power_source.Error | int) -> None:
-        err: f_power_source.Error | int
+    def __init__(self, method: str, error: f_battery.Error | int) -> None:
+        resolved_error: f_battery.Error | int
         try:
-            err = f_power_source.Error(error)
-            err_str = f"{err.name} ({err.value})"
+            known_error = f_battery.Error(error)
+            resolved_error = known_error
+            error_text = f"{known_error.name} ({known_error.value})"
         except ValueError:
-            err = error
-            err_str = str(error)
-        super().__init__(f"{method} failed with error {err_str}")
-        self.error = err
+            resolved_error = error
+            error_text = str(error)
+        super().__init__(f"{method} failed with error {error_text}")
+        self.error = resolved_error
 
 
 class BatteryDeviceNotFoundError(HoneydewBatteryError):
