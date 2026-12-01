@@ -3703,3 +3703,400 @@ class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
             c for c in mock_run_command.call_args_list if "resolve" in c.args
         )
         self.assertEqual(len(resolve_calls), 2)
+
+
+def _make_device_test(path: str | None = None) -> test_list_file.Test:
+    """Create a component (device) test for profiler tests."""
+    return test_list_file.Test(
+        tests_json_file.TestEntry(
+            tests_json_file.TestSection(
+                "foo",
+                "//foo",
+                "fuchsia",
+                package_url="fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                path=path,
+            )
+        ),
+        test_list_file.TestListEntry(
+            "foo",
+            [],
+            test_list_file.TestListExecutionEntry(
+                "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                realm="foo_tests",
+            ),
+        ),
+    )
+
+
+class TestProfiler(unittest.IsolatedAsyncioTestCase):
+    """Tests for `fx test --profiler` in TestExecution.run."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {}, clear=False)
+        patch.start()
+        os.environ.pop("FUCHSIA_NODENAME", None)
+        self.addCleanup(patch.stop)
+        self.exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        self.recorder = event.EventRecorder()
+        self.recorder.emit_init()
+
+    def tearDown(self) -> None:
+        self.recorder.emit_end()
+        super().tearDown()
+
+    def _mock_run_command(
+        self,
+        custom: typing.Callable[[list[str]], command.CommandOutput]
+        | None = None,
+    ) -> list[list[str]]:
+        """Mock run_command and record its calls, except package pre-resolution."""
+        calls: list[list[str]] = []
+
+        async def handler(
+            *cmd_args: str, **_kwargs: typing.Any
+        ) -> command.CommandOutput:
+            argv = list(cmd_args)
+            if "resolve" in argv:
+                return command.CommandOutput("", "", 0, 0.0, None)
+            calls.append(argv)
+            if custom is not None:
+                return custom(argv)
+            return command.CommandOutput("", "", 0, 0.0, None)
+
+        patch = mock.patch("execution.run_command", side_effect=handler)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
+
+    @staticmethod
+    def _ffx_args(call_args: list[str]) -> list[str]:
+        return (
+            call_args[call_args.index("ffx") + 1 :]
+            if "ffx" in call_args
+            else call_args
+        )
+
+    async def test_profiler_wraps_device_and_e2e_tests(self) -> None:
+        """--profiler wraps device tests by URL and e2e tests with --system-wide."""
+        with tempfile.TemporaryDirectory() as tmp:
+            output_path = os.path.join(tmp, "my_profile.pftrace")
+            config_path = os.path.join(tmp, "profiler.json")
+            with open(config_path, "w") as f:
+                json.dump(
+                    {
+                        "attach": ["--sample-period-us", "1000"],
+                        "stop": [
+                            "--output-format",
+                            "perfetto",
+                            "--output",
+                            output_path,
+                        ],
+                    },
+                    f,
+                )
+            calls = self._mock_run_command()
+            flags = args.parse_args(
+                [
+                    "--profiler",
+                    "--no-use-package-hash",
+                    "--profiler-config",
+                    config_path,
+                ]
+            )
+            flags.validate()
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(self.recorder, flags, event.GLOBAL_RUN_ID)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("test", self._ffx_args(calls[1]))
+            self.assertEqual(
+                [self._ffx_args(c) for c in (calls[0], calls[2])],
+                [
+                    [
+                        "profiler",
+                        "attach",
+                        "--url",
+                        "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                        "--background",
+                        "--sample-period-us",
+                        "1000",
+                    ],
+                    [
+                        "profiler",
+                        "stop",
+                        "--output-format",
+                        "perfetto",
+                        "--output",
+                        output_path,
+                        "--print-stats",
+                    ],
+                ],
+            )
+
+            # test_pilot launches components without a merkle hash, so attach uses unhashed URL.
+            calls.clear()
+            pilot_flags = args.parse_args(["--profiler"])
+            await execution.TestExecution(
+                _make_device_test(path="host_x64/test_pilot"),
+                self.exec_env,
+                pilot_flags,
+            ).run(self.recorder, pilot_flags, event.GLOBAL_RUN_ID)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(calls[1][0].endswith("test_pilot"))
+            self.assertEqual(
+                [self._ffx_args(c) for c in (calls[0], calls[2])],
+                [
+                    [
+                        "profiler",
+                        "attach",
+                        "--url",
+                        "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                        "--background",
+                    ],
+                    ["profiler", "stop", "--print-stats"],
+                ],
+            )
+
+            calls.clear()
+            e2e_flags = args.parse_args(["--profiler", "--e2e"])
+            await execution.TestExecution(
+                _make_host_test("ls", is_e2e=True), self.exec_env, e2e_flags
+            ).run(self.recorder, e2e_flags, event.GLOBAL_RUN_ID)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(calls[1][0].endswith("ls"))
+            self.assertEqual(
+                [self._ffx_args(c) for c in (calls[0], calls[2])],
+                [
+                    ["profiler", "attach", "--system-wide", "--background"],
+                    ["profiler", "stop", "--print-stats"],
+                ],
+            )
+
+            # Explicit target flag in attach args suppresses default --url / --system-wide.
+            calls.clear()
+            target_flags = args.parse_args(
+                ["--profiler", "--no-use-package-hash"]
+            )
+            target_flags.profiler_attach_args = ["--moniker=/core/foo"]
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, target_flags
+            ).run(self.recorder, target_flags, event.GLOBAL_RUN_ID)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("test", self._ffx_args(calls[1]))
+            self.assertEqual(
+                [self._ffx_args(c) for c in (calls[0], calls[2])],
+                [
+                    [
+                        "profiler",
+                        "attach",
+                        "--background",
+                        "--moniker=/core/foo",
+                    ],
+                    ["profiler", "stop", "--print-stats"],
+                ],
+            )
+
+    async def test_profiler_aborts_on_abort_signal(self) -> None:
+        """An aborted test run skips attach if pre-aborted or aborts the session mid-run."""
+        # An e2e test has no package to pre-resolve, so the profiler session is
+        # the first step to see the abort.
+        e2e_flags = args.parse_args(["--profiler", "--e2e"])
+        pre_aborted = asyncio.Event()
+        pre_aborted.set()
+        calls = self._mock_run_command()
+        with self.assertRaisesRegex(
+            execution.TestAborted, r"Aborted before starting profiler session"
+        ):
+            await execution.TestExecution(
+                _make_host_test("ls", is_e2e=True), self.exec_env, e2e_flags
+            ).run(
+                self.recorder,
+                e2e_flags,
+                event.GLOBAL_RUN_ID,
+                abort_signal=pre_aborted,
+            )
+        self.assertEqual(calls, [])
+
+        flags = args.parse_args(["--profiler", "--no-use-package-hash"])
+        attach_aborted = asyncio.Event()
+
+        def abort_on_attach(argv: list[str]) -> command.CommandOutput:
+            if "profiler" in argv and "attach" in argv:
+                attach_aborted.set()
+                return command.CommandOutput("", "", -15, 0.0, None)
+            return command.CommandOutput("", "", 0, 0.0, None)
+
+        calls = self._mock_run_command(abort_on_attach)
+        with self.assertRaisesRegex(
+            execution.TestAborted, r"Aborted while starting profiler session"
+        ):
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(
+                self.recorder,
+                flags,
+                event.GLOBAL_RUN_ID,
+                abort_signal=attach_aborted,
+            )
+        self.assertEqual(
+            [self._ffx_args(c) for c in calls],
+            [
+                [
+                    "profiler",
+                    "attach",
+                    "--url",
+                    "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                    "--background",
+                ],
+                ["profiler", "stop", "--abort"],
+            ],
+        )
+
+        mid_aborted = asyncio.Event()
+
+        def abort_on_test(argv: list[str]) -> command.CommandOutput:
+            if "test" in argv and "run" in argv:
+                mid_aborted.set()
+                return command.CommandOutput("", "", -15, 0.0, None)
+            return command.CommandOutput("", "", 0, 0.0, None)
+
+        calls = self._mock_run_command(abort_on_test)
+        with self.assertRaises(execution.TestFailed):
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(
+                self.recorder,
+                flags,
+                event.GLOBAL_RUN_ID,
+                abort_signal=mid_aborted,
+            )
+        self.assertEqual(
+            [self._ffx_args(c) for c in calls if "profiler" in c],
+            [
+                [
+                    "profiler",
+                    "attach",
+                    "--url",
+                    "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                    "--background",
+                ],
+                ["profiler", "stop", "--abort"],
+            ],
+        )
+
+    async def test_profiler_session_recovery_and_error_precedence(self) -> None:
+        """TooManySessions aborts + retries once; test failure precedes stop failure."""
+        attach_attempts = 0
+
+        def handler(argv: list[str]) -> command.CommandOutput:
+            nonlocal attach_attempts
+            if "profiler" in argv and "attach" in argv:
+                attach_attempts += 1
+                if attach_attempts == 1:
+                    return command.CommandOutput(
+                        "", "TooManySessions", 1, 0.0, None
+                    )
+                return command.CommandOutput("", "", 0, 0.0, None)
+            if "test" in argv and "run" in argv:
+                return command.CommandOutput(
+                    "", "assertion failed\n", 1, 0.0, None
+                )
+            if "profiler" in argv and "stop" in argv and "--abort" not in argv:
+                return command.CommandOutput("", "stop failed", 1, 0.0, None)
+            return command.CommandOutput("", "", 0, 0.0, None)
+
+        calls = self._mock_run_command(handler)
+        flags = args.parse_args(["--profiler", "--no-use-package-hash"])
+        with (
+            mock.patch.object(
+                self.recorder, "emit_warning_message", autospec=True
+            ) as emit_warning,
+            self.assertRaises(execution.TestFailed) as ctx,
+        ):
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(self.recorder, flags, event.GLOBAL_RUN_ID)
+        self.assertEqual(str(ctx.exception), "Test reported failure")
+        self.assertIsNotNone(ctx.exception.command_output)
+        self.assertEqual(
+            ctx.exception.command_output.stderr, "assertion failed\n"
+        )
+        # The stop failure is still reported when the test failure takes precedence.
+        emit_warning.assert_any_call(
+            "Failed to stop profiler session and write profile: stop failed"
+        )
+        self.assertEqual(
+            [self._ffx_args(c) for c in calls if "profiler" in c],
+            [
+                [
+                    "profiler",
+                    "attach",
+                    "--url",
+                    "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                    "--background",
+                ],
+                ["profiler", "stop", "--abort"],
+                [
+                    "profiler",
+                    "attach",
+                    "--url",
+                    "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                    "--background",
+                ],
+                ["profiler", "stop", "--print-stats"],
+                ["profiler", "stop", "--abort"],
+            ],
+        )
+
+        # Passing test + failing `ffx profiler stop` raises TestProfilerStopFailed with stop_error.
+        self._mock_run_command(
+            lambda argv: (
+                command.CommandOutput("stop failed", "  \n", 1, 0.0, None)
+                if "profiler" in argv
+                and "stop" in argv
+                and "--abort" not in argv
+                else command.CommandOutput("", "", 0, 0.0, None)
+            )
+        )
+        with self.assertRaisesRegex(
+            execution.TestProfilerStopFailed, r"stop failed"
+        ):
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(self.recorder, flags, event.GLOBAL_RUN_ID)
+
+        # Test timeout takes precedence over a subsequent `ffx profiler stop` failure.
+        self._mock_run_command(
+            lambda argv: (
+                command.CommandOutput("", "stop failed", 1, 0.0, None)
+                if "profiler" in argv
+                and "stop" in argv
+                and "--abort" not in argv
+                else command.CommandOutput(
+                    "", "timed out", 1, 305.0, None, was_timeout=True
+                )
+                if "test" in argv and "run" in argv
+                else command.CommandOutput("", "", 0, 0.0, None)
+            )
+        )
+        with self.assertRaises(execution.TestTimeout):
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(self.recorder, flags, event.GLOBAL_RUN_ID)
+
+        # Unrecoverable `ffx profiler attach` failure raises TestCouldNotRun without running test.
+        calls = self._mock_run_command(
+            lambda argv: (
+                command.CommandOutput("attach failed", " \n", 1, 0.0, None)
+                if "profiler" in argv and "attach" in argv
+                else command.CommandOutput("", "", 0, 0.0, None)
+            )
+        )
+        with self.assertRaisesRegex(
+            execution.TestCouldNotRun, r"attach failed"
+        ):
+            await execution.TestExecution(
+                _make_device_test(), self.exec_env, flags
+            ).run(self.recorder, flags, event.GLOBAL_RUN_ID)
+        self.assertFalse(any("test" in c and "run" in c for c in calls))

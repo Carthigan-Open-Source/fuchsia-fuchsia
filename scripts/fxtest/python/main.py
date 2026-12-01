@@ -2479,7 +2479,13 @@ class AsyncMain:
                         message = "Test suite aborted due to user interrupt."
                     else:
                         status = event.TestSuiteStatus.FAILED
-                        if isinstance(e, execution.TestPackageResolutionFailed):
+                        if isinstance(
+                            e,
+                            (
+                                execution.TestPackageResolutionFailed,
+                                execution.TestProfilerStopFailed,
+                            ),
+                        ):
                             message = str(e)
                         test_failure_observed = True
 

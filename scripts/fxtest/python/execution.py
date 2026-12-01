@@ -4,6 +4,7 @@
 
 import asyncio
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 import ipaddress
 import math
@@ -98,6 +99,10 @@ class TestFailed(TestExecutionError):
 
 class TestPackageResolutionFailed(TestFailed):
     """Pre-resolving the test's package failed before the test ran."""
+
+
+class TestProfilerStopFailed(TestFailed):
+    """The test passed, but `ffx profiler stop` failed to write the profile."""
 
 
 class TestAborted(TestExecutionError):
@@ -282,6 +287,25 @@ class PackageResolutionCache:
 
 # Unique number suffix for output subdirectories.
 UNIQUE_OUTPUT_SUFFIX = 0
+
+_PROFILER_ATTACH_TIMEOUT_SECONDS = 60.0
+_PROFILER_STOP_TIMEOUT_SECONDS = 300.0
+_PROFILER_ABORT_TIMEOUT_SECONDS = 15.0
+_PROFILER_TARGET_FLAGS = frozenset(
+    {
+        "--url",
+        "--moniker",
+        "--pids",
+        "--tids",
+        "--job-ids",
+        "--system-wide",
+    }
+)
+
+
+@dataclasses.dataclass
+class _ProfileSessionResult:
+    stop_error: str | None = None
 
 
 class TestExecution:
@@ -1055,16 +1079,19 @@ class TestExecution:
         )
 
         try:
-            output = await run_command(
-                *command,
-                recorder=recorder,
-                parent=parent,
-                print_verbatim=flags.output,
-                symbolizer_args=symbolizer_args,
-                env=env,
-                timeout=timeout,
-                abort_signal=abort_signal,
-            )
+            async with self._profile_session(
+                recorder, parent, abort_signal
+            ) as profile_result:
+                output = await run_command(
+                    *command,
+                    recorder=recorder,
+                    parent=parent,
+                    print_verbatim=flags.output,
+                    symbolizer_args=symbolizer_args,
+                    env=env,
+                    timeout=timeout,
+                    abort_signal=abort_signal,
+                )
         finally:
             if maybe_temp_dir is not None:
                 files: list[str] = []
@@ -1177,6 +1204,10 @@ class TestExecution:
                 )
             else:
                 raise TestFailed("Test reported failure", command_output=output)
+        elif profile_result.stop_error:
+            raise TestProfilerStopFailed(
+                profile_result.stop_error, command_output=output
+            )
         return output
 
     def _get_component_url(self) -> str | None:
@@ -1248,6 +1279,139 @@ class TestExecution:
         if configured_timeout is not None and configured_timeout > 0:
             return configured_timeout
         return DEFAULT_PACKAGE_RESOLUTION_TIMEOUT
+
+    def _ffx_profiler(self, *ffx_args: str) -> list[str]:
+        return self._exec_env.fx_cmd_line("ffx", "profiler", *ffx_args)
+
+    @contextlib.asynccontextmanager
+    async def _profile_session(
+        self,
+        recorder: event.EventRecorder,
+        parent: event.Id,
+        abort_signal: asyncio.Event | None,
+    ) -> typing.AsyncIterator[_ProfileSessionResult]:
+        """Wrap a test execution in a background `ffx profiler attach` session."""
+        result = _ProfileSessionResult()
+        if not self._flags.profiler:
+            yield result
+            return
+
+        def is_aborted() -> bool:
+            return abort_signal is not None and abort_signal.is_set()
+
+        if is_aborted():
+            raise TestAborted("Aborted before starting profiler session.")
+
+        async def abort_session(signal: asyncio.Event | None = None) -> None:
+            await run_command(
+                *self._ffx_profiler("stop", "--abort"),
+                recorder=recorder,
+                parent=parent,
+                quiet_mode=True,
+                timeout=_PROFILER_ABORT_TIMEOUT_SECONDS,
+                abort_signal=signal,
+            )
+
+        attach_args = self._flags.profiler_attach_args
+        stop_args = [*self._flags.profiler_stop_args]
+        if "--print-stats" not in stop_args:
+            stop_args.append("--print-stats")
+        if any(
+            arg.split("=", 1)[0] in _PROFILER_TARGET_FLAGS
+            for arg in attach_args
+        ):
+            profile_target_args = []
+        else:
+            # test_pilot (a pure device test with a host path) launches the
+            # component by its unhashed URL.
+            url = (
+                (
+                    self._test.info.execution.component_url
+                    if self._test.info.execution is not None
+                    else None
+                )
+                if self._is_pure_device_test() and self._test.build.test.path
+                else self._get_component_url()
+            )
+            profile_target_args = (
+                ["--url", url] if url is not None else ["--system-wide"]
+            )
+
+        attach_cmd = self._ffx_profiler(
+            "attach", *profile_target_args, "--background", *attach_args
+        )
+
+        async def run_attach() -> command.CommandOutput | None:
+            return await run_command(
+                *attach_cmd,
+                recorder=recorder,
+                parent=parent,
+                timeout=_PROFILER_ATTACH_TIMEOUT_SECONDS,
+                abort_signal=abort_signal,
+            )
+
+        start_out = await run_attach()
+        if (
+            start_out
+            and start_out.return_code != 0
+            and (
+                "TooManySessions" in start_out.stderr
+                or "TooManySessions" in start_out.stdout
+            )
+            and not is_aborted()
+        ):
+            recorder.emit_warning_message(
+                "Aborting existing profiler session on device before retrying."
+            )
+            await abort_session(abort_signal)
+            start_out = await run_attach()
+        if not is_aborted() and (not start_out or start_out.return_code != 0):
+            detail = (
+                (start_out.stderr.strip() or start_out.stdout.strip())
+                if start_out
+                else ""
+            )
+            suffix = f":\n{detail}" if detail else "."
+            raise TestCouldNotRun(
+                f"Failed to start background `ffx profiler attach` session{suffix}"
+            )
+
+        stopped = False
+        try:
+            if is_aborted():
+                raise TestAborted("Aborted while starting profiler session.")
+            yield result
+            if is_aborted():
+                recorder.emit_warning_message(
+                    "Aborted test run; discarding profiler session."
+                )
+            else:
+                stop_out = await run_command(
+                    *self._ffx_profiler("stop", *stop_args),
+                    recorder=recorder,
+                    parent=parent,
+                    print_verbatim=True,
+                    timeout=_PROFILER_STOP_TIMEOUT_SECONDS,
+                    abort_signal=abort_signal,
+                )
+                if (
+                    stop_out
+                    and stop_out.return_code == 0
+                    and not stop_out.was_timeout
+                ):
+                    stopped = True
+                else:
+                    detail = (
+                        (stop_out.stderr.strip() or stop_out.stdout.strip())
+                        if stop_out
+                        else ""
+                    )
+                    suffix = f": {detail}" if detail else "."
+                    result.stop_error = f"Failed to stop profiler session and write profile{suffix}"
+                    recorder.emit_warning_message(result.stop_error)
+        finally:
+            if not stopped:
+                await abort_session()
 
 
 class DeviceConfigError(Exception):

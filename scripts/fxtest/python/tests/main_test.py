@@ -3192,6 +3192,44 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(ret, 0)
 
+    async def test_profiler_stop_failure_records_message(self) -> None:
+        """A passing test whose `ffx profiler stop` fails reports the reason."""
+
+        async def handler(
+            *cmd_args: typing.Any, **_kwargs: typing.Any
+        ) -> command.CommandOutput:
+            if (
+                "profiler" in cmd_args
+                and "stop" in cmd_args
+                and "--abort" not in cmd_args
+            ):
+                return command.CommandOutput("", "stop failed", 1, 0.1, None)
+            return command.CommandOutput("", "", 0, 0.1, None)
+
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+        recorder = event.EventRecorder()
+        ret = await main.async_main_wrapper(
+            args.parse_args(
+                ["--simple", "--no-build"]
+                + ["--profiler", "--offset", "0", "--limit", "1"]
+            ),
+            recorder=recorder,
+        )
+        self.assertEqual(ret, 1)
+        ended_events = [
+            e.payload.test_suite_ended
+            async for e in recorder.iter()
+            if e.payload is not None and e.payload.test_suite_ended is not None
+        ]
+        self.assertEqual(len(ended_events), 1)
+        self.assertEqual(ended_events[0].status, event.TestSuiteStatus.FAILED)
+        self.assertEqual(
+            ended_events[0].message,
+            "Failed to stop profiler session and write profile: stop failed",
+        )
+
     def test_main_previous_rejects_profiler(self) -> None:
         """main() rejects --profiler with --previous before processing the previous run."""
         stdout = io.StringIO()
