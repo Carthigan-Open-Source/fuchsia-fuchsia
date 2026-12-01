@@ -19,7 +19,6 @@ driver_bind_rules("ti_tas58xx-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.gpio",
-    "//src/devices/bind/fuchsia.ti.platform",
   ]
 }
 
