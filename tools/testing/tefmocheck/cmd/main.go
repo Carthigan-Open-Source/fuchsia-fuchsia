@@ -134,21 +134,7 @@ func main() {
 		checks = append(checks, checksFromFile...)
 	}
 
-	checks = append(checks, &tefmocheck.CdcEthernetStateCheck{
-		RequiredTags: map[string]string{
-			"device_type": "Sorrel",
-			"product":     "vendor/google/products/fuchsia_internal.gni",
-		},
-	})
-	checks = append(checks, tefmocheck.NearbyStringsChecks()...)
-	checks = append(checks, tefmocheck.FailureReasonChecks()...)
-	checks = append(checks, tefmocheck.MassTestFailureCheck{MaxFailed: 5})
-	// TaskStateChecks should go toward the end, since they're not very specific.
-	checks = append(checks, tefmocheck.TaskStateChecks...)
-	// No tests being run is only an issue if the task didn't fail for another
-	// reason, since conditions handled by many other checks can result in a
-	// missing summary.json. So run this check last.
-	checks = append(checks, tefmocheck.NoTestsRanCheck{})
+	checks = append(checks, tefmocheck.DefaultChecks()...)
 
 	if *exonerationConfigPath != "" {
 		exonerationCfg, err := tefmocheck.LoadExonerationConfig(*exonerationConfigPath)

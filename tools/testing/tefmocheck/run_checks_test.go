@@ -41,6 +41,10 @@ func (c alwaysTrueCheck) OutputFiles() []string {
 	return []string{filepath.Join(c.outputsDir, "true.txt")}
 }
 
+func (c alwaysTrueCheck) Category() runtests.FailureCategory {
+	return ""
+}
+
 type alwaysFalseCheck struct{ baseCheck }
 
 func (c alwaysFalseCheck) Check(*TestingOutputs) bool {
@@ -59,6 +63,10 @@ func (c alwaysFalseCheck) OutputFiles() []string {
 	return []string{}
 }
 
+func (c alwaysFalseCheck) Category() runtests.FailureCategory {
+	return ""
+}
+
 type alwaysFlakeCheck struct{ baseCheck }
 
 func (c alwaysFlakeCheck) Check(*TestingOutputs) bool {
@@ -71,6 +79,10 @@ func (c alwaysFlakeCheck) Name() string {
 
 func (c alwaysFlakeCheck) IsFlake() bool {
 	return true
+}
+
+func (c alwaysFlakeCheck) Category() runtests.FailureCategory {
+	return ""
 }
 
 type infraFailureCheck struct {
@@ -89,8 +101,8 @@ func (c infraFailureCheck) DebugText() string {
 	return "Infra failure"
 }
 
-func (c infraFailureCheck) IsInfraFailure() bool {
-	return true
+func (c infraFailureCheck) Category() runtests.FailureCategory {
+	return runtests.CategoryInfra
 }
 
 type categorizedCheck struct {
@@ -434,6 +446,10 @@ func (c syntheticCheck) FailureReason() string {
 	return "synthetic failure"
 }
 
+func (c syntheticCheck) Category() runtests.FailureCategory {
+	return ""
+}
+
 type targetedCheck struct {
 	syntheticCheck
 	testName string
@@ -651,9 +667,10 @@ func (c mockCheck) Name() string {
 	return "test_check"
 }
 
-func (c mockCheck) TestName() string            { return c.testName }
-func (c mockCheck) FailureReason() string       { return c.failureReason }
-func (c mockCheck) EmitSyntheticTestCase() bool { return c.emitSyntheticTestCase }
+func (c mockCheck) TestName() string                   { return c.testName }
+func (c mockCheck) FailureReason() string              { return c.failureReason }
+func (c mockCheck) EmitSyntheticTestCase() bool        { return c.emitSyntheticTestCase }
+func (c mockCheck) Category() runtests.FailureCategory { return "" }
 
 func TestRunChecks_TargetedEnrichment(t *testing.T) {
 	outputsDir := t.TempDir()
@@ -1164,4 +1181,45 @@ func TestRunChecks_Exoneration(t *testing.T) {
 			t.Errorf("len(failing_test.Cases) after global check = %d, want 2", got)
 		}
 	})
+}
+
+func TestAllRegisteredChecksHaveValidCategory(t *testing.T) {
+	yamlChecks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %s", err)
+	}
+
+	allChecks := append(yamlChecks, DefaultChecks()...)
+	if len(allChecks) == 0 {
+		t.Fatal("expected non-empty registered checks list")
+	}
+
+	for _, c := range allChecks {
+		t.Run(c.Name(), func(t *testing.T) {
+			if c.Name() == "" {
+				t.Errorf("check has empty Name()")
+			}
+			cat := c.Category()
+			switch cat {
+			case runtests.CategoryInfra, runtests.CategoryInfraOrSystem, runtests.CategorySystemOrTest:
+				// Valid category.
+			default:
+				t.Errorf("check %q has invalid category %q; must be one of %q, %q, %q",
+					c.Name(), cat, runtests.CategoryInfra, runtests.CategoryInfraOrSystem, runtests.CategorySystemOrTest)
+			}
+
+			domain := c.InfraDomain()
+			switch domain {
+			case "", runtests.InfraDomainTools, runtests.InfraDomainEnvironment:
+				// Valid domain.
+			default:
+				t.Errorf("check %q has invalid infra_domain %q; must be %q or %q",
+					c.Name(), domain, runtests.InfraDomainTools, runtests.InfraDomainEnvironment)
+			}
+			if domain != "" && cat != runtests.CategoryInfra {
+				t.Errorf("check %q has infra_domain %q but category is %q (requires %q)",
+					c.Name(), domain, cat, runtests.CategoryInfra)
+			}
+		})
+	}
 }

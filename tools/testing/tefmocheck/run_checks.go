@@ -22,18 +22,27 @@ func debugPathForCheck(check FailureModeCheck) string {
 	return filepath.Join(checkTestNamePrefix, check.Name(), "debug.txt")
 }
 
-// effectiveCategory returns check's explicit category if configured, or
-// CategoryInfra for legacy checks that set IsInfraFailure() without an explicit
-// category. Uncategorized non-infra checks remain "" so downstream analytics do
-// not mislabel uncategorized checks as system_or_test.
-func effectiveCategory(check FailureModeCheck) runtests.FailureCategory {
-	if cat := check.Category(); cat != "" {
-		return cat
+// DefaultChecks returns the built-in Go failure mode checks in evaluation order
+// (from most specific to least specific).
+func DefaultChecks() []FailureModeCheck {
+	checks := []FailureModeCheck{
+		&CdcEthernetStateCheck{
+			RequiredTags: map[string]string{
+				"device_type": "Sorrel",
+				"product":     "vendor/google/products/fuchsia_internal.gni",
+			},
+		},
 	}
-	if check.IsInfraFailure() {
-		return runtests.CategoryInfra
-	}
-	return ""
+	checks = append(checks, NearbyStringsChecks()...)
+	checks = append(checks, FailureReasonChecks()...)
+	checks = append(checks, MassTestFailureCheck{MaxFailed: 5})
+	// TaskStateChecks should go toward the end, since they're not very specific.
+	checks = append(checks, TaskStateChecks...)
+	// No tests being run is only an issue if the task didn't fail for another
+	// reason, since conditions handled by many other checks can result in a
+	// missing summary.json. So run this check last.
+	checks = append(checks, NoTestsRanCheck{})
+	return checks
 }
 
 func categoryRank(cat runtests.FailureCategory) int {
@@ -221,7 +230,7 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 			StartTime: time.Now(), // needed by ResultDB
 			Tags:      check.Tags(),
 		}
-		cat := effectiveCategory(check)
+		cat := check.Category()
 		// Check if failure is an infrastructure failure.
 		if cat == runtests.CategoryInfra {
 			// Infra failures will have status value of "INFRA_FAIL"
@@ -307,7 +316,7 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 	if fatalCheck != nil {
 		failureMode.Name = fatalCheck.Name()
 		failureMode.Result = runtests.FailureModeFail
-		failureMode.Category = effectiveCategory(fatalCheck)
+		failureMode.Category = fatalCheck.Category()
 		if failureMode.Category == runtests.CategoryInfra && fatalCheck.InfraDomain() != "" {
 			failureMode.Infra = &runtests.InfraDetails{
 				Domain: fatalCheck.InfraDomain(),

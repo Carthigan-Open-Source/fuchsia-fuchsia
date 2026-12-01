@@ -789,6 +789,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Failed to boot: Failed to validate zbi/vbmeta"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_task: true
 
 - kind: "string_in_log"
@@ -802,6 +803,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "The Tun/Tap interface 'qemu' exists, but it's in use by another process"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 # LINT.ThenChange(/src/developer/ffx/plugins/emulator/common/src/tuntap.rs:tuntap_in_use)
 

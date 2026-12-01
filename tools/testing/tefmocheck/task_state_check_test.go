@@ -44,22 +44,19 @@ func TestTaskStateCheck(t *testing.T) {
 }
 
 func TestTaskStateChecksCategory(t *testing.T) {
-	want := map[string]struct {
-		category     runtests.FailureCategory
-		infraFailure bool
-	}{
-		"task_internal_failure":   {category: runtests.CategoryInfra, infraFailure: true},
-		"task_failure":            {category: runtests.CategoryInfraOrSystem, infraFailure: false},
-		"task_state/BOT_DIED":     {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/CANCELED":     {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/CLIENT_ERROR": {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/EXPIRED":      {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/INVALID":      {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/KILLED":       {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/NO_RESOURCE":  {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/PENDING":      {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/RUNNING":      {category: runtests.CategoryInfra, infraFailure: true},
-		"task_state/TIMED_OUT":    {category: runtests.CategoryInfraOrSystem, infraFailure: false},
+	want := map[string]runtests.FailureCategory{
+		"task_internal_failure":   runtests.CategoryInfra,
+		"task_failure":            runtests.CategoryInfraOrSystem,
+		"task_state/BOT_DIED":     runtests.CategoryInfra,
+		"task_state/CANCELED":     runtests.CategoryInfra,
+		"task_state/CLIENT_ERROR": runtests.CategoryInfra,
+		"task_state/EXPIRED":      runtests.CategoryInfra,
+		"task_state/INVALID":      runtests.CategoryInfra,
+		"task_state/KILLED":       runtests.CategoryInfra,
+		"task_state/NO_RESOURCE":  runtests.CategoryInfra,
+		"task_state/PENDING":      runtests.CategoryInfra,
+		"task_state/RUNNING":      runtests.CategoryInfra,
+		"task_state/TIMED_OUT":    runtests.CategoryInfraOrSystem,
 	}
 	for _, check := range TaskStateChecks {
 		expected, ok := want[check.Name()]
@@ -67,11 +64,8 @@ func TestTaskStateChecksCategory(t *testing.T) {
 			t.Errorf("unexpected check %q in TaskStateChecks", check.Name())
 			continue
 		}
-		if got := check.Category(); got != expected.category {
-			t.Errorf("%s Category() = %q, want %q", check.Name(), got, expected.category)
-		}
-		if got := check.IsInfraFailure(); got != expected.infraFailure {
-			t.Errorf("%s IsInfraFailure() = %v, want %v", check.Name(), got, expected.infraFailure)
+		if got := check.Category(); got != expected {
+			t.Errorf("%s Category() = %q, want %q", check.Name(), got, expected)
 		}
 	}
 }

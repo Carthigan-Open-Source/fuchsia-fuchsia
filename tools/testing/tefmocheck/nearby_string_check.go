@@ -41,12 +41,11 @@ type NearbyStringCheck struct {
 	// fail the build, but will still be reported as a flake.
 	AlwaysFlake bool
 	// Type of log to search in.
-	Type logType
-	// InfraFailure is true if the check is related to infra.
-	InfraFailure bool
-	line1        string
-	line2        string
-	isFlake      bool
+	Type     logType
+	category runtests.FailureCategory
+	line1    string
+	line2    string
+	isFlake  bool
 }
 
 func (c *NearbyStringCheck) findNearbyStrings(log []byte) bool {
@@ -173,15 +172,8 @@ func (c *NearbyStringCheck) Name() string {
 		strings.ReplaceAll(c.String2, " ", "_"))
 }
 
-func (c *NearbyStringCheck) IsInfraFailure() bool {
-	return c.InfraFailure
-}
-
 func (c *NearbyStringCheck) Category() runtests.FailureCategory {
-	if c.InfraFailure {
-		return runtests.CategoryInfra
-	}
-	return runtests.CategorySystemOrTest
+	return c.category
 }
 
 func (c *NearbyStringCheck) IsFlake() bool {
@@ -201,6 +193,7 @@ func NearbyStringsChecks() []FailureModeCheck {
 			String2:          "Format: Log Type - Time(microsec) - Message - Optional Info",
 			MaxDistanceLines: 10,
 			Type:             serialLogType,
+			category:         runtests.CategorySystemOrTest,
 		},
 		// LINT.ThenChange(//src/starnix/kernel/core/power/manager.rs:suspend_failed_tefmo)
 	}

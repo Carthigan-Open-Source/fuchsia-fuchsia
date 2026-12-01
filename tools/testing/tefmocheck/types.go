@@ -113,11 +113,7 @@ type FailureModeCheck interface {
 	IsFlake() bool
 	// Tags are the tags to append to the test result.
 	Tags() []build.TestTag
-	// IsInfraFailure is true if the check is a result of an
-	// infrastructure failure.
-	IsInfraFailure() bool
-	// Category returns the explicit FailureCategory configured on this check,
-	// or "" if uncategorized.
+	// Category returns the explicit FailureCategory configured on this check.
 	Category() runtests.FailureCategory
 	// InfraDomain returns the optional infrastructure domain ("tools" or
 	// "environment") when Category is "infra", or "" if unset.
@@ -164,14 +160,6 @@ func (c baseCheck) IsFlake() bool {
 
 func (c baseCheck) Tags() []build.TestTag {
 	return nil
-}
-
-func (c baseCheck) IsInfraFailure() bool {
-	return false
-}
-
-func (c baseCheck) Category() runtests.FailureCategory {
-	return ""
 }
 
 func (c baseCheck) InfraDomain() runtests.InfraDomain {

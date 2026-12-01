@@ -36,10 +36,6 @@ func (c *taskStateCheck) Name() string {
 	return path.Join("task_state", c.State)
 }
 
-func (c *taskStateCheck) IsInfraFailure() bool {
-	return c.category == runtests.CategoryInfra
-}
-
 func (c *taskStateCheck) Category() runtests.FailureCategory {
 	return c.category
 }
@@ -78,10 +74,6 @@ func (c *taskInternalFailureCheck) Name() string {
 
 func (c *taskInternalFailureCheck) Category() runtests.FailureCategory {
 	return runtests.CategoryInfra
-}
-
-func (c *taskInternalFailureCheck) IsInfraFailure() bool {
-	return true
 }
 func debugTextForSwarmingSummary(swarmingSummary *SwarmingTaskSummary) string {
 	ret := fmt.Sprintf("Swarming task state: %s.", swarmingSummary.Results.State)

@@ -24,15 +24,16 @@ func TestLoadChecksFromYAML(t *testing.T) {
 failure_mode_checks:
   - kind: "string_in_log"
     string: "Exceeded safe temperature range"
+    category: "system_or_test"
     log_types:
       - syslogType
   - kind: "string_in_log"
     string: "botanist ERROR: SerialReadErrorMsg"
+    category: "system_or_test"
     log_types:
       - swarmingOutputType
   - kind: "string_in_log"
     string: "cas: failed to call UploadIfMissing"
-    infra_failure: true
     category: "infra"
     infra_domain: "tools"
     log_types:
@@ -45,12 +46,14 @@ failure_mode_checks:
     add_tag: true
   - kind: "string_in_log"
     string: "DEVICE SUSPEND TIMED OUT"
+    category: "system_or_test"
     log_types:
       - serialLogType
       - syslogType
   - kind: "string_in_log"
     name: "regex_check"
     string: 'error \d+: .*\ndetail'
+    category: "system_or_test"
     is_regex: true
     prefilter_prefix: "detail"
     log_types:
@@ -60,6 +63,7 @@ failure_mode_checks:
     add_tag: true
   - kind: "string_in_log"
     string: "critical to root job killed with"
+    category: "system_or_test"
     log_types:
       - swarmingOutputType
       - serialLogType
@@ -101,17 +105,18 @@ failure_mode_checks:
 
 	expected := []FailureModeCheck{
 		&stringInLogCheck{
-			String: "Exceeded safe temperature range",
-			Type:   syslogType,
+			String:          "Exceeded safe temperature range",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            syslogType,
 		},
 		&stringInLogCheck{
-			String: "botanist ERROR: SerialReadErrorMsg",
-			Type:   swarmingOutputType,
+			String:          "botanist ERROR: SerialReadErrorMsg",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            swarmingOutputType,
 		},
 		&stringInLogCheck{
 			String:          "cas: failed to call UploadIfMissing",
 			Type:            swarmingOutputType,
-			InfraFailure:    true,
 			FailureCategory: runtests.CategoryInfra,
 			Domain:          runtests.InfraDomainTools,
 			OnlyOnStates:    []string{"BOT_DIED"},
@@ -121,18 +126,21 @@ failure_mode_checks:
 			AddTag:          true,
 		},
 		&stringInLogCheck{
-			String: "DEVICE SUSPEND TIMED OUT",
-			Type:   serialLogType,
+			String:          "DEVICE SUSPEND TIMED OUT",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            serialLogType,
 		},
 		&stringInLogCheck{
-			String: "DEVICE SUSPEND TIMED OUT",
-			Type:   syslogType,
+			String:          "DEVICE SUSPEND TIMED OUT",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            syslogType,
 		},
 		&stringInLogCheck{
 			CheckName:            "regex_check",
 			String:               `error \d+: .*\ndetail`,
 			PrefilterPrefix:      "detail",
 			prefilterPrefixBytes: []byte("detail"),
+			FailureCategory:      runtests.CategorySystemOrTest,
 			Type:                 swarmingOutputType,
 			SkipPassedTask:       true,
 			AttributeToTest:      true,
@@ -140,19 +148,22 @@ failure_mode_checks:
 			regex:                testRegex,
 		},
 		&stringInLogCheck{
-			String:       "critical to root job killed with",
-			Type:         swarmingOutputType,
-			ExceptBlocks: exceptBlocks,
+			String:          "critical to root job killed with",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            swarmingOutputType,
+			ExceptBlocks:    exceptBlocks,
 		},
 		&stringInLogCheck{
-			String:       "critical to root job killed with",
-			Type:         serialLogType,
-			ExceptBlocks: exceptBlocks,
+			String:          "critical to root job killed with",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            serialLogType,
+			ExceptBlocks:    exceptBlocks,
 		},
 		&stringInLogCheck{
-			String:       "critical to root job killed with",
-			Type:         syslogType,
-			ExceptBlocks: exceptBlocks,
+			String:          "critical to root job killed with",
+			FailureCategory: runtests.CategorySystemOrTest,
+			Type:            syslogType,
+			ExceptBlocks:    exceptBlocks,
 		},
 	}
 
@@ -176,32 +187,32 @@ func TestLoadChecksFromYAML_Errors(t *testing.T) {
 	}{
 		{
 			name:    "string_in_log missing string",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', log_types: ['serialLogType']}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', category: 'system_or_test', log_types: ['serialLogType']}]",
 			wantErr: "field is required",
 		},
 		{
 			name:    "string_in_log missing type",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error'}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'system_or_test'}]",
 			wantErr: "field is required",
 		},
 		{
 			name:    "string_in_log regex missing name",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'foo.*', is_regex: true, log_types: ['swarmingOutputType']}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'foo.*', category: 'system_or_test', is_regex: true, log_types: ['swarmingOutputType']}]",
 			wantErr: "'name' field is required",
 		},
 		{
 			name:    "string_in_log prefilter_prefix without regex",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'foo', prefilter_prefix: 'bar', log_types: ['swarmingOutputType']}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'foo', category: 'system_or_test', prefilter_prefix: 'bar', log_types: ['swarmingOutputType']}]",
 			wantErr: "'prefilter_prefix' field can only be set when 'is_regex' is true",
 		},
 		{
 			name:    "string_in_log prefilter_prefix not in regex",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', name: 'typo', string: 'foo.*', is_regex: true, prefilter_prefix: 'bar', log_types: ['swarmingOutputType']}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', name: 'typo', string: 'foo.*', category: 'system_or_test', is_regex: true, prefilter_prefix: 'bar', log_types: ['swarmingOutputType']}]",
 			wantErr: "must appear in regex pattern",
 		},
 		{
 			name:    "string_in_log invalid regex",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', name: 'bad', string: '[unclosed', is_regex: true, log_types: ['swarmingOutputType']}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', name: 'bad', string: '[unclosed', category: 'system_or_test', is_regex: true, log_types: ['swarmingOutputType']}]",
 			wantErr: "error parsing regexp",
 		},
 		{
@@ -211,23 +222,38 @@ func TestLoadChecksFromYAML_Errors(t *testing.T) {
 		},
 		{
 			name:    "unknown log type",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', log_types: ['invalidLogType']}]",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'system_or_test', log_types: ['invalidLogType']}]",
 			wantErr: "invalid log type",
+		},
+		{
+			name:    "missing category",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', log_types: ['swarmingOutputType']}]",
+			wantErr: "invalid 'category' \"\"",
 		},
 		{
 			name:    "invalid category",
 			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'bogus', log_types: ['swarmingOutputType']}]",
-			wantErr: "invalid 'category'",
+			wantErr: "invalid 'category' \"bogus\"",
 		},
 		{
-			name:    "contradictory infra_failure and category",
-			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', infra_failure: true, category: 'system_or_test', log_types: ['swarmingOutputType']}]",
-			wantErr: "cannot set both 'infra_failure: true'",
+			name:    "deprecated infra_failure",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', infra_failure: true, category: 'infra', log_types: ['swarmingOutputType']}]",
+			wantErr: "'infra_failure' is deprecated and unsupported",
+		},
+		{
+			name:    "deprecated infra_failure false",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', infra_failure: false, category: 'system_or_test', log_types: ['swarmingOutputType']}]",
+			wantErr: "'infra_failure' is deprecated and unsupported",
 		},
 		{
 			name:    "invalid infra_domain",
 			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'infra', infra_domain: 'network', log_types: ['swarmingOutputType']}]",
 			wantErr: "invalid 'infra_domain'",
+		},
+		{
+			name:    "infra_domain requires infra category",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'system_or_test', infra_domain: 'tools', log_types: ['swarmingOutputType']}]",
+			wantErr: "'infra_domain' requires category \"infra\"",
 		},
 	}
 
@@ -262,10 +288,12 @@ failure_mode_checks:
   - kind: "string_in_log"
     name: "custom_string_name"
     string: "some specific error message"
+    category: "system_or_test"
     log_types:
       - syslogType
   - kind: "string_in_log"
     string: "default string message"
+    category: "system_or_test"
     log_types:
       - syslogType
 `
