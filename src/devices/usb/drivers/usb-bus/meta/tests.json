@@ -8,9 +8,9 @@
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DCI"
+            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.FUNCTION"
         },
         "expected": "abort",
-        "name": "AbortDCI"
+        "name": "AbortFunction"
     }
 ]

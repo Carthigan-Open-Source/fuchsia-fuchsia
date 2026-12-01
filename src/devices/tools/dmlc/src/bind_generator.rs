@@ -1254,7 +1254,7 @@ mod tests {
                         },
                     ],
                 },
-                { "protocol": "fuchsia.usb.BIND_PROTOCOL.DCI" },
+                { "protocol": "fuchsia.usb.BIND_PROTOCOL.HCI" },
             ],
         }))
         .unwrap();
@@ -1274,7 +1274,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         fuchsia.BIND_PLATFORM_DEV_DID == vendor.DID.VIRTUAL;
     }
 } else {
-    fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.DCI;
+    fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.HCI;
 }
 "#;
         assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);

@@ -6,12 +6,7 @@
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            one_of: [
-                { service: "fuchsia.hardware.usb.dci.UsbDciService" },
-                { protocol: "fuchsia.usb.BIND_PROTOCOL.DCI" },
-            ],
-        },
+        bind: { service: "fuchsia.hardware.usb.dci.UsbDciService" },
     },
     capabilities: [
         {

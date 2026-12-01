@@ -12,12 +12,8 @@ library fuchsia.usb;
 // used for the banjo protocol for both kinds of drivers.
 extend uint fuchsia.BIND_PROTOCOL {
   DEVICE = 0x22,
-  BUS = 0x23,
-  COMPOSITE = 0x24,
-  DCI = 0x25,
   INTERFACE = 0x26,
   INTERFACE_ASSOCIATION = 0xA6,
-  PERIPHERAL = 0x27,
   FUNCTION = 0x28,
   HCI = 0x2A,
 };
