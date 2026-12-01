@@ -17,10 +17,10 @@
                 banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                 one_of: [
                     {
-                        rules: { "fuchsia.acpi.HID": "PNP0B00" },
+                        acpi: { hid: "PNP0B00" },
                     },
                     {
-                        rules: { "fuchsia.acpi.FIRST_CID": "PNP0B00" },
+                        acpi: { first_cid: "PNP0B00" },
                     },
                 ],
             },

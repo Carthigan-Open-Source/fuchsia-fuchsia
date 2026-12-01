@@ -82,9 +82,7 @@
         {
             name: "interrupt-controller-0",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "interrupt-controller-0" },
-            },
+            bind: { match_name: true },
         },
         {
             name: "pin-states-0",

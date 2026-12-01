@@ -20,9 +20,9 @@
             primary: true,
             bind: {
                 service: "fuchsia.hardware.pci.Service",
-                rules: {
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.VIRTIO",
-                    "fuchsia.BIND_PCI_DID": "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_GPU",
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_GPU",
                 },
             },
         },

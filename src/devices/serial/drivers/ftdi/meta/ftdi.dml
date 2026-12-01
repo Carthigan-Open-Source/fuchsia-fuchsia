@@ -9,9 +9,9 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
-            rules: {
-                "fuchsia.BIND_USB_VID": "fuchsia.usb.BIND_USB_VID.FTDI",
-                "fuchsia.BIND_USB_PID": [
+            usb: {
+                vid: "fuchsia.usb.BIND_USB_VID.FTDI",
+                pid: [
                     "fuchsia.usb.BIND_USB_PID.FTDI232H",
                     "fuchsia.usb.BIND_USB_PID.FTDI232R",
                 ],

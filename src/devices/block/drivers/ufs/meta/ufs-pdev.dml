@@ -45,9 +45,7 @@
         {
             name: "interrupt-controller-0",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "interrupt-controller-0" },
-            },
+            bind: { match_name: true },
         },
         {
             config: "fuchsia.power.StoragePowerManagementEnabled",

@@ -44,9 +44,7 @@
             name: "xhci",
             service: "fuchsia.hardware.usb.phy.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "xhci" },
-            },
+            bind: { match_name: true },
         },
         {
             name: "acpi",

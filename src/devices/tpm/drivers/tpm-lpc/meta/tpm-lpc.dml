@@ -7,7 +7,7 @@
         compat: "driver/tpm-lpc.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            rules: { "fuchsia.acpi.HID": "MSFT0101" },
+            acpi: { hid: "MSFT0101" },
         },
     },
     capabilities: [

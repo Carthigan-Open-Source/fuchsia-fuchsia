@@ -18,12 +18,10 @@
             bind: {
                 pci: {
                     vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    class: "fuchsia.pci.BIND_PCI_CLASS.DISPLAY",
-                },
-                rules: {
+
                     // Reject device IDs supported by `intel-display`, so they
                     // bind to `intel-display` instead.
-                    "fuchsia.BIND_PCI_DID": {
+                    did: {
                         neq: [
                             "0x191b",
                             "0x1912",
@@ -59,6 +57,7 @@
                             "0x9a70",
                         ],
                     },
+                    class: "fuchsia.pci.BIND_PCI_CLASS.DISPLAY",
                 },
             },
         },

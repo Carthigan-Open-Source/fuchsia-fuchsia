@@ -9,9 +9,9 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
-            rules: {
-                "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.HID",
-                "fuchsia.BIND_USB_PROTOCOL": "fuchsia.usb.hid.test.BIND_USB_PROTOCOL.ONE_ENDPOINT",
+            usb: {
+                class: "fuchsia.usb.BIND_USB_CLASS.HID",
+                protocol: "fuchsia.usb.hid.test.BIND_USB_PROTOCOL.ONE_ENDPOINT",
             },
         },
     },

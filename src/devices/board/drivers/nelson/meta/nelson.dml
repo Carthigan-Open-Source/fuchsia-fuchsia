@@ -11,10 +11,9 @@
             service: "fuchsia.hardware.platform.bus.Service",
             vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
             pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.NELSON",
-            rules: {
-                // Use the instance ID to distinguish between the board and post-init devices.
-                "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": { neq: 1 },
-            },
+
+            // Use the instance ID to distinguish between the board and post-init devices.
+            instance_id: { neq: 1 },
         },
     },
     capabilities: [

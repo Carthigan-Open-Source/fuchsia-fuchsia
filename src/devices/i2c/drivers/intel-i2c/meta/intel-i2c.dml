@@ -19,9 +19,9 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                rules: {
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    "fuchsia.BIND_PCI_DID": [
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    did: [
                         "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C0",
                         "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C1",
                         "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2",

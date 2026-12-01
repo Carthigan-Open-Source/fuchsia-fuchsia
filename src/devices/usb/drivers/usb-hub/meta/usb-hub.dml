@@ -9,7 +9,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             banjo: "fuchsia.usb.BIND_PROTOCOL.DEVICE",
-            rules: { "fuchsia.BIND_USB_CLASS": "fuchsia.usb.BIND_USB_CLASS.HUB" },
+            usb: { class: "fuchsia.usb.BIND_USB_CLASS.HUB" },
         },
     },
 }

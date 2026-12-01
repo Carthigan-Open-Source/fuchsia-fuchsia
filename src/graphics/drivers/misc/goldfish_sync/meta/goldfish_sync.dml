@@ -22,7 +22,7 @@
             primary: true,
             bind: {
                 banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                rules: { "fuchsia.acpi.HID": "GFSH0006" },
+                acpi: { hid: "GFSH0006" },
             },
         },
     ],

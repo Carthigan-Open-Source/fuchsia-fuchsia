@@ -29,5 +29,4 @@
             availability: "optional",
         },
     ],
-    composite: "aml_pwm_init",
 }

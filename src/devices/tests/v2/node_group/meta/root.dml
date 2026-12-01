@@ -5,9 +5,7 @@
     name: "root",
     program: {
         binary: "driver/nodegroup_root.so",
-        bind: {
-            rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.PARENT" },
-        },
+        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
     },
     capabilities: [
         { service: "fuchsia.nodegroup.test.Service" },

@@ -57,7 +57,7 @@
             availability: "optional",
             bind: {
                 service: "fuchsia.hardware.audio.CodecService",
-                rules: { "fuchsia.ID": 1 },
+                id: 1,
             },
         },
         {
@@ -65,7 +65,7 @@
             availability: "optional",
             bind: {
                 service: "fuchsia.hardware.audio.CodecService",
-                rules: { "fuchsia.ID": 2 },
+                id: 2,
             },
         },
         {
@@ -73,7 +73,7 @@
             availability: "optional",
             bind: {
                 service: "fuchsia.hardware.audio.CodecService",
-                rules: { "fuchsia.ID": 3 },
+                id: 3,
             },
         },
         {

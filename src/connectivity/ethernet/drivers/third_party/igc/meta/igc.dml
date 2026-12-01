@@ -18,9 +18,9 @@
             primary: true,
             bind: {
                 service: "fuchsia.hardware.pci.Service",
-                rules: {
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
-                    "fuchsia.BIND_PCI_DID": "0x15F2",
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    did: "0x15F2",
                 },
             },
         },

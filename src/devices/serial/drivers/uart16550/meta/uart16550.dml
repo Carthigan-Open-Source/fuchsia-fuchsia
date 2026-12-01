@@ -20,7 +20,7 @@
                 one_of: [
                     {
                         protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                        rules: { "fuchsia.acpi.HID": "PNP0501" },
+                        acpi: { hid: "PNP0501" },
                     },
                 ],
             },

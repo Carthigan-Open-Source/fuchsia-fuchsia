@@ -18,9 +18,9 @@
                 one_of: [
                     {
                         protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                        rules: {
-                            "fuchsia.BIND_ACPI_BUS_TYPE": "fuchsia.acpi.BIND_ACPI_BUS_TYPE.SPI",
-                            "fuchsia.acpi.FIRST_CID": "google,cr50",
+                        acpi: {
+                            bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.SPI",
+                            first_cid: "google,cr50",
                         },
                     },
                 ],

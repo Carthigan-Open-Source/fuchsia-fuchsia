@@ -10,7 +10,7 @@
             primary: true,
             bind: {
                 protocol: "100",
-                rules: { "fuchsia.BIND_USB_VID": 20 },
+                usb: { vid: 20 },
             },
         },
         {

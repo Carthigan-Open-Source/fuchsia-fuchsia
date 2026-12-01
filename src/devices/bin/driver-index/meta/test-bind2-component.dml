@@ -6,8 +6,6 @@
     program: {
         compat: "driver/fake-driver2.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            rules: { "fuchsia.BIND_PROTOCOL": 2 },
-        },
+        bind: { protocol: 2 },
     },
 }

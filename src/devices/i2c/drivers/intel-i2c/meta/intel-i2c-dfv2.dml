@@ -20,22 +20,20 @@
             service: "fuchsia.hardware.pci.Service",
             primary: true,
             bind: {
-                rules: {
-                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
 
                     // For now we only add the DID for the touchpad.
-                    "fuchsia.BIND_PCI_DID": [ "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2" ],
+                    did: [ "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2" ],
                 },
             },
         },
         {
             name: "acpi",
             bind: {
-                rules: {
-                    "fuchsia.BIND_ACPI_ID": "0x000034",
-                    "fuchsia.BIND_PCI_TOPO": "0x0000aa",
-                    "fuchsia.BIND_ACPI_BUS_TYPE": "0x000001",
-                },
+                pci: { topo: "0x0000aa" },
+                acpi: { bus_type: "0x000001" },
+                rules: { "fuchsia.BIND_ACPI_ID": "0x000034" },
             },
         },
     ],

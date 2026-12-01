@@ -20,11 +20,11 @@
                 one_of: [
                     {
                         protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                        rules: { "fuchsia.acpi.HID": "PNP0303" },
+                        acpi: { hid: "PNP0303" },
                     },
                     {
                         protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                        rules: { "fuchsia.acpi.FIRST_CID": "PNP0303" },
+                        acpi: { first_cid: "PNP0303" },
                     },
                 ],
             },

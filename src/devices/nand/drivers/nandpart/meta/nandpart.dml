@@ -9,7 +9,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            rules: { "fuchsia.BIND_NAND_CLASS": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP" },
+            nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
         },
     },
     capabilities: [

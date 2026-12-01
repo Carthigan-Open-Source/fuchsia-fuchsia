@@ -15,11 +15,9 @@
             primary: true,
             bind: {
                 one_of: [
+                    { match_name: true },
                     {
-                        rules: { "fuchsia.NAME": "sdio-function-1" },
-                    },
-                    {
-                        rules: { "fuchsia.BIND_SDIO_FUNCTION": 1 },
+                        sdio: { function: 1 },
                     },
                 ],
             },
@@ -30,11 +28,9 @@
             service: "fuchsia.hardware.sdio.Service",
             bind: {
                 one_of: [
+                    { match_name: true },
                     {
-                        rules: { "fuchsia.NAME": "sdio-function-2" },
-                    },
-                    {
-                        rules: { "fuchsia.BIND_SDIO_FUNCTION": 2 },
+                        sdio: { function: 2 },
                     },
                 ],
             },

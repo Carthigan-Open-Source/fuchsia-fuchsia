@@ -19,9 +19,7 @@
             name: "codec-01",
             service: "fuchsia.hardware.audio.CodecService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.ID": 1 },
-            },
+            bind: { id: 1 },
         },
         {
             name: "gpio-enable",
@@ -47,17 +45,13 @@
             name: "codec-02",
             service: "fuchsia.hardware.audio.CodecService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.ID": 2 },
-            },
+            bind: { id: 2 },
         },
         {
             name: "codec-03",
             service: "fuchsia.hardware.audio.CodecService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.ID": 3 },
-            },
+            bind: { id: 3 },
         },
         {
             name: "clock-init",
