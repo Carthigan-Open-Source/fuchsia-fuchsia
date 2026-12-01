@@ -183,6 +183,29 @@ impl DefineSubsystemConfiguration<PlatformKernelConfig> for KernelSubsystem {
             builder.kernel_arg(KernelArg::HaltOnPanic(true))
         }
 
+        if let Some(fair_starvation) = &context.board_config.kernel.fair_starvation_detection {
+            builder.kernel_arg(KernelArg::LockupDetectorFairStarvationThresholdMs(
+                fair_starvation.threshold_ms.get(),
+            ));
+            if fair_starvation.raise_exception {
+                builder.kernel_arg(KernelArg::LockupDetectorFairStarvationException(true));
+            }
+            if let Some(relief_ms) = fair_starvation.relief_ms {
+                builder
+                    .kernel_arg(KernelArg::LockupDetectorFairStarvationReliefMs(relief_ms.get()));
+            }
+            if let Some(window_ms) = fair_starvation.relief_window_ms {
+                anyhow::ensure!(
+                    fair_starvation.relief_ms.is_some(),
+                    "'fair_starvation_detection.relief_window_ms' has no effect without \
+                     'relief_ms'"
+                );
+                builder.kernel_arg(KernelArg::LockupDetectorFairStarvationReliefWindowMs(
+                    window_ms.get(),
+                ));
+            }
+        }
+
         if let Some(page_scanner) = &kernel_config.page_scanner {
             match page_scanner.page_table_eviction_policy {
                 PagetableEvictionPolicy::Never => {
@@ -323,10 +346,11 @@ mod test {
     use crate::CompletedConfiguration;
     use crate::subsystems::kernel::KernelSubsystem;
     use crate::subsystems::{ConfigurationBuilderImpl, ConfigurationContext, FeatureSetLevel};
-    use assembly_config_schema::board_config::BoardKernelConfig;
+    use assembly_config_schema::board_config::{BoardKernelConfig, FairStarvationDetectionConfig};
     use assembly_config_schema::{BoardConfig, BoardProvidedConfig, BuildType};
     use camino::Utf8PathBuf;
     use std::fs;
+    use std::num::NonZeroU64;
     use tempfile::tempdir;
 
     fn build_with_platform_kernel_config(
@@ -467,6 +491,102 @@ mod test {
                 "board serial {serial:?}, build type {build_type:?}"
             );
         }
+    }
+
+    // A board that sets only the threshold asks for reports and nothing else. The exception and
+    // relief arguments must be left off the command line, so that the kernel's defaults (no
+    // exception, no relief) apply rather than values chosen by assembly.
+    #[test]
+    fn test_board_fair_starvation_detection_threshold_only() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig {
+                fair_starvation_detection: Some(FairStarvationDetectionConfig {
+                    threshold_ms: NonZeroU64::new(2000).unwrap(),
+                    raise_exception: false,
+                    relief_ms: None,
+                    relief_window_ms: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let completed_config =
+            build_with_build_type(Default::default(), board_config, &BuildType::User);
+        let lockup_detector_args: Vec<_> = completed_config
+            .kernel_args
+            .iter()
+            .filter(|arg| arg.starts_with("kernel.lockup-detector."))
+            .collect();
+        assert_eq!(
+            lockup_detector_args,
+            vec!["kernel.lockup-detector.fair-starvation-threshold-ms=2000"]
+        );
+    }
+
+    // Each optional setting has its own kernel argument. This is the path a board takes to turn
+    // on the policy exception and relief, and it runs on a user build because the arguments
+    // have to be allowed there for the check to be useful on shipping devices.
+    #[test]
+    fn test_board_fair_starvation_detection_all_settings() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig {
+                fair_starvation_detection: Some(FairStarvationDetectionConfig {
+                    threshold_ms: NonZeroU64::new(2000).unwrap(),
+                    raise_exception: true,
+                    relief_ms: NonZeroU64::new(3000),
+                    relief_window_ms: NonZeroU64::new(5),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let completed_config =
+            build_with_build_type(Default::default(), board_config, &BuildType::User);
+        let lockup_detector_args: Vec<_> = completed_config
+            .kernel_args
+            .iter()
+            .filter(|arg| arg.starts_with("kernel.lockup-detector."))
+            .collect();
+        assert_eq!(
+            lockup_detector_args,
+            vec![
+                "kernel.lockup-detector.fair-starvation-exception=true",
+                "kernel.lockup-detector.fair-starvation-relief-ms=3000",
+                "kernel.lockup-detector.fair-starvation-relief-window-ms=5",
+                "kernel.lockup-detector.fair-starvation-threshold-ms=2000",
+            ]
+        );
+    }
+
+    // The kernel ignores the relief window when relief is off. A board that sets the window
+    // alone has most likely left out `relief_ms` by mistake, so assembly fails instead of
+    // producing an image whose configuration does nothing.
+    #[test]
+    fn test_board_fair_starvation_detection_relief_window_requires_relief() {
+        let board_config = BoardConfig {
+            kernel: BoardKernelConfig {
+                fair_starvation_detection: Some(FairStarvationDetectionConfig {
+                    threshold_ms: NonZeroU64::new(2000).unwrap(),
+                    raise_exception: false,
+                    relief_ms: None,
+                    relief_window_ms: NonZeroU64::new(5),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        let result =
+            KernelSubsystem::define_configuration(&context, &Default::default(), &mut builder);
+        assert!(result.is_err());
     }
 
     #[test]

@@ -105,7 +105,13 @@
         "arm64_event_stream_enable": true,
         "serial": "serial_port",
         "scheduler_prefer_little_cpus": true,
-        "halt_on_panic": true
+        "halt_on_panic": true,
+        "fair_starvation_detection": {
+            "threshold_ms": 2000,
+            "raise_exception": true,
+            "relief_ms": 3000,
+            "relief_window_ms": 5
+        }
     },
     "platform": {
         "connectivity": {

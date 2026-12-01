@@ -15,6 +15,7 @@ use assembly_images_config::BoardFilesystemConfig;
 use assembly_release_info::BoardReleaseInfo;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 use std::str::FromStr;
 
 use crate::board_input_bundle::{BoardInputBundle, BoardProvidedConfig, IncludeInBuildType};
@@ -321,6 +322,38 @@ pub enum SerialMode {
     Legacy,
 }
 
+/// Configuration of the kernel lockup detector's fair starvation check, which reports when a CPU
+/// has run only deadline threads for a long time while fair threads were queued on it.
+///
+/// See `kernel.lockup-detector.fair-starvation-threshold-ms` and the related kernel boot options.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FairStarvationDetectionConfig {
+    /// How long (in milliseconds) fair threads on a CPU must be starved by deadline threads
+    /// before the kernel reports it. The kernel treats 0 as "disabled", so 0 is not accepted
+    /// here: omit `fair_starvation_detection` to leave the check off.
+    pub threshold_ms: NonZeroU64,
+
+    /// Also raise a policy exception on the deadline thread that a report names, so that the
+    /// system's exception handling records where the thread was executing. The thread is
+    /// resumed afterwards.
+    #[serde(default, skip_serializing_if = "crate::common::is_default")]
+    pub raise_exception: bool,
+
+    /// After a report, guarantee fair threads a share of the reporting CPU's time for this long
+    /// (in milliseconds), ahead of deadline threads. When absent, starvation is reported but not
+    /// relieved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief_ms: Option<NonZeroU64>,
+
+    /// The window (in milliseconds) over which fair threads get their share during relief. Fair
+    /// threads run ahead of deadline threads for a fixed share of each window (5% by default), so
+    /// a shorter window delays deadline threads for less time at once, at the cost of more
+    /// context switches. Only valid with `relief_ms`. When absent, the kernel's default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief_window_ms: Option<NonZeroU64>,
+}
+
 /// This struct defines supported kernel features.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -362,6 +395,11 @@ pub struct BoardKernelConfig {
     /// The system will halt on a kernel panic instead of rebooting.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub halt_on_panic: bool,
+
+    /// Enable the kernel's detection of fair threads starved by deadline threads. When absent,
+    /// the check is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fair_starvation_detection: Option<FairStarvationDetectionConfig>,
 }
 
 impl Default for BoardKernelConfig {
@@ -374,6 +412,7 @@ impl Default for BoardKernelConfig {
             serial: None,
             scheduler_prefer_little_cpus: false,
             halt_on_panic: false,
+            fair_starvation_detection: None,
         }
     }
 }
@@ -604,6 +643,7 @@ mod test {
                 scheduler_prefer_little_cpus: true,
                 halt_on_panic: false,
                 arm64_event_stream_enable: false,
+                fair_starvation_detection: None,
             },
             platform: PlatformSettings {
                 connectivity: ConnectivityConfig::default(),
@@ -747,5 +787,14 @@ mod test {
             board_config.partitions_config.as_ref().unwrap().as_utf8_path_buf();
         let partitions_config = PartitionsConfig::from_dir(resolved_partitions_path).unwrap();
         assert_eq!(partitions_config.hardware_revision, "x64"); // copied from x64
+    }
+
+    // The kernel reads a fair starvation threshold of 0 as "check disabled". A board that wrote
+    // 0 would get an image that silently does not check, so the value must fail to parse.
+    #[test]
+    fn test_fair_starvation_detection_rejects_zero_threshold() {
+        let json = serde_json::json!({ "threshold_ms": 0 });
+        let parsed: Result<FairStarvationDetectionConfig, _> = serde_json::from_value(json);
+        assert!(parsed.is_err());
     }
 }

@@ -25,6 +25,11 @@
 ?kernel.jitterentropy.entropy_per_1000_bytes=*
 ?kernel.jitterentropy.ll=*
 ?kernel.jitterentropy.ml=*
+?kernel.lockup-detector.fair-starvation-exception=false
+?kernel.lockup-detector.fair-starvation-exception=true
+?kernel.lockup-detector.fair-starvation-relief-ms=*
+?kernel.lockup-detector.fair-starvation-relief-window-ms=*
+?kernel.lockup-detector.fair-starvation-threshold-ms=*
 ?kernel.memory-limit-mb=*
 ?kernel.oom.critical-mb=*
 ?kernel.oom.debounce-mb=*

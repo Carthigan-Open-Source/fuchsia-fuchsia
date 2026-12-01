@@ -121,6 +121,23 @@ pub enum KernelArg {
     /// of rebooting.
     HaltOnPanic(bool),
 
+    /// When a CPU has run only deadline threads for longer than this threshold (in milliseconds)
+    /// while fair threads were queued on it, the lockup detector reports a fair starvation
+    /// episode.
+    LockupDetectorFairStarvationThresholdMs(u64),
+
+    /// If true, a fair starvation report also raises a policy exception on the deadline thread
+    /// that the report names, so that exception handling records where the thread was executing.
+    LockupDetectorFairStarvationException(bool),
+
+    /// After a fair starvation report, the reporting CPU guarantees fair threads a share of its
+    /// time for this long (in milliseconds).
+    LockupDetectorFairStarvationReliefMs(u64),
+
+    /// The window (in milliseconds) over which fair threads get their share of the CPU during
+    /// fair starvation relief. A shorter window delays deadline threads for less time at once.
+    LockupDetectorFairStarvationReliefWindowMs(u64),
+
     /// For address spaces that use ASLR this controls the number of bits of entropy in
     /// the randomization. Higher entropy results in a sparser address space and uses
     /// more memory for page tables. Valid values range from 0-36.
@@ -311,6 +328,18 @@ impl KernelArg {
                 ("kernel.oom.experimental_expand_memory_stall", b.to_string())
             }
             Self::HaltOnPanic(b) => ("kernel.halt-on-panic", b.to_string()),
+            Self::LockupDetectorFairStarvationThresholdMs(i) => {
+                ("kernel.lockup-detector.fair-starvation-threshold-ms", i.to_string())
+            }
+            Self::LockupDetectorFairStarvationException(b) => {
+                ("kernel.lockup-detector.fair-starvation-exception", b.to_string())
+            }
+            Self::LockupDetectorFairStarvationReliefMs(i) => {
+                ("kernel.lockup-detector.fair-starvation-relief-ms", i.to_string())
+            }
+            Self::LockupDetectorFairStarvationReliefWindowMs(i) => {
+                ("kernel.lockup-detector.fair-starvation-relief-window-ms", i.to_string())
+            }
             Self::AslrEntropyBits(i) => ("aslr.entropy_bits", i.to_string()),
             Self::CprngSeedRequireJitterEntropy(b) => {
                 ("kernel.cprng-seed-require.jitterentropy", b.to_string())
@@ -366,6 +395,7 @@ impl KernelArg {
             | Self::OomEvictWithMinTarget(_)
             | Self::OomExperimentalExpandMemoryStall(_)
             | Self::HaltOnPanic(_)
+            | Self::LockupDetectorFairStarvationException(_)
             | Self::PageScannerStartAtBoot(_)
             | Self::PhysVerbose(_)
             | Self::PageScannerEnableEviction(_)
@@ -396,6 +426,9 @@ impl KernelArg {
             | Self::JitterentropyLl(_)
             | Self::JitterentropyEntropyPer1000Bytes(_)
             | Self::HeapMaxSizeMib(_)
+            | Self::LockupDetectorFairStarvationThresholdMs(_)
+            | Self::LockupDetectorFairStarvationReliefMs(_)
+            | Self::LockupDetectorFairStarvationReliefWindowMs(_)
             | Self::PageScannerZeroPageScanCount(_)
             | Self::UserpagerOvertimeTimeoutSeconds(_)
             | Self::PersistentDlogTargetSize(_) => {
@@ -441,6 +474,10 @@ impl AddToImage for KernelArg {
             | Self::KtraceBufsize(_)
             | Self::PhysVerbose(_)
             | Self::HaltOnPanic(_)
+            | Self::LockupDetectorFairStarvationThresholdMs(_)
+            | Self::LockupDetectorFairStarvationException(_)
+            | Self::LockupDetectorFairStarvationReliefMs(_)
+            | Self::LockupDetectorFairStarvationReliefWindowMs(_)
             | Self::Arm64DebugDap(_)
             | Self::JitterentropyBs(_)
             | Self::JitterentropyBc(_)
