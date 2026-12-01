@@ -16,10 +16,10 @@ pub fn validate_package_path_segment(string: &str) -> Result<(), PackagePathSegm
     if string.len() > MAX_PACKAGE_PATH_SEGMENT_BYTES {
         return Err(PackagePathSegmentError::TooLong(string.len()));
     }
-    if let Some(invalid_byte) = string.bytes().find(|&b| {
-        !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'_')
+    if let Some(character) = string.chars().find(|&c| {
+        !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.' || c == '_')
     }) {
-        return Err(PackagePathSegmentError::InvalidCharacter { character: invalid_byte.into() });
+        return Err(PackagePathSegmentError::InvalidCharacter { character });
     }
     if string == "." {
         return Err(PackagePathSegmentError::DotSegment);
@@ -176,6 +176,14 @@ mod test_validate_package_path_segment {
         assert_eq!(
             validate_package_path_segment(".."),
             Err(PackagePathSegmentError::DotDotSegment)
+        );
+    }
+
+    #[test]
+    fn reject_non_ascii_character() {
+        assert_eq!(
+            validate_package_path_segment("näme"),
+            Err(PackagePathSegmentError::InvalidCharacter { character: 'ä' })
         );
     }
 

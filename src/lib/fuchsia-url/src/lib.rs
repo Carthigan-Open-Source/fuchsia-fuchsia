@@ -143,15 +143,19 @@ impl UrlParts {
                 // Likewise, parse and validate the raw authority, since the `url` crate strips
                 // empty ports and userinfo and ASCII tab and newline characters from it, and
                 // reports some invalid hosts and ports with its own errors.
-                let (authority, _) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
+                let (authority, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
                 let host = parse_authority(authority)?;
-                Self::from_scheme_host_and_url(
-                    Some(scheme),
+                // Likewise, parse and validate the raw path, since the `url` crate strips trailing
+                // C0 control and space characters and ASCII tab and newline characters from it,
+                // percent-encodes some characters, and resolves `.` and `..` segments, including
+                // percent-encoded ones. An empty path after a single `/` is no path.
+                Ok(Self {
+                    scheme: Some(scheme),
                     host,
-                    &url::Url::parse(input)?,
-                    query,
-                    fragment,
-                )
+                    path: if path.is_empty() { None } else { Some(path.parse()?) },
+                    hash: query.map(parse_query).transpose()?,
+                    resource: fragment.map(parse_fragment).transpose()?,
+                })
             }
             None => {
                 let url = RELATIVE_BASE.join(input)?;
@@ -595,6 +599,32 @@ mod test_url_parts {
         err_invalid_path => {
             url = "fuchsia-pkg://example.org//",
             err = ParseError::InvalidPathSegment(_),
+        }
+        err_dot_segment => {
+            url = "fuchsia-pkg://example.org/./name",
+            err = ParseError::InvalidPathSegment(errors::PackagePathSegmentError::DotSegment),
+        }
+        err_dot_dot_segment => {
+            url = "fuchsia-pkg://example.org/name/..",
+            err = ParseError::InvalidPathSegment(errors::PackagePathSegmentError::DotDotSegment),
+        }
+        err_percent_encoded_dot_segment => {
+            url = "fuchsia-pkg://example.org/%2e/name",
+            err = ParseError::InvalidPathSegment(
+                errors::PackagePathSegmentError::InvalidCharacter { character: '%' }
+            ),
+        }
+        err_path_tab => {
+            url = "fuchsia-pkg://example.org/na\tme",
+            err = ParseError::InvalidPathSegment(
+                errors::PackagePathSegmentError::InvalidCharacter { character: '\t' }
+            ),
+        }
+        err_path_trailing_space => {
+            url = "fuchsia-pkg://example.org/name ",
+            err = ParseError::InvalidPathSegment(
+                errors::PackagePathSegmentError::InvalidCharacter { character: ' ' }
+            ),
         }
         err_empty_hash => {
             url = "fuchsia-pkg://example.org/?hash=",
@@ -1152,6 +1182,58 @@ mod test_authority {
             FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://exa\tmple.org/name"),
             Err(ParseError::InvalidHost)
         );
+    }
+}
+
+#[cfg(test)]
+mod test_path {
+    use super::*;
+    use crate::errors::PackagePathSegmentError;
+    use assert_matches::assert_matches;
+
+    #[test]
+    fn rejects_dot_segment_normalization() {
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org/name/../other"),
+            Err(ParseError::InvalidPathSegment(PackagePathSegmentError::DotDotSegment))
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org/./name"),
+            Err(ParseError::InvalidPathSegment(PackagePathSegmentError::DotSegment))
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org/%2e%2E/name"),
+            Err(ParseError::InvalidPathSegment(PackagePathSegmentError::InvalidCharacter {
+                character: '%'
+            }))
+        );
+        assert_matches!(
+            boot::AbsoluteComponentUrl::parse("fuchsia-boot:///pkg/../other#meta/a.cm"),
+            Err(ParseError::InvalidPathSegment(PackagePathSegmentError::DotDotSegment))
+        );
+        assert_matches!(
+            builtin_url::BuiltinUrl::parse("fuchsia-builtin:///.#elf_runner.cm"),
+            Err(ParseError::InvalidPathSegment(PackagePathSegmentError::DotSegment))
+        );
+    }
+
+    #[test]
+    fn rejects_unencoded_whitespace_control_and_non_ascii_characters() {
+        for (url, character) in [
+            ("fuchsia-pkg://example.org/name\n", '\n'),
+            ("fuchsia-pkg://example.org/na\tme", '\t'),
+            ("fuchsia-pkg://example.org/name\r", '\r'),
+            ("fuchsia-pkg://example.org/name ", ' '),
+            ("fuchsia-pkg://example.org/näme", 'ä'),
+        ] {
+            assert_matches!(
+                FuchsiaPkgAbsolutePackageUrl::parse(url),
+                Err(ParseError::InvalidPathSegment(PackagePathSegmentError::InvalidCharacter {
+                    character: c
+                })) if c == character,
+                "input: {url:?}"
+            );
+        }
     }
 }
 
