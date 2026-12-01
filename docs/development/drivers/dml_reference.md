@@ -40,7 +40,7 @@ DML supports two categories of manifests:
 | :--- | :--- | :--- |
 | **Target** | Standalone or composite leaf/intermediate device drivers | System board drivers (e.g. Vim3, QEMU, Astro) |
 | **Outputs** | `.cml`, `.bind`, optional C++/Rust metadata parsers | `.cml`, `.bind`, `.fidl` board configuration |
-| **Top-Level Sections** | `name`, `include_inspect`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `program`, `children`, `offer`, `metadata_mappings`, `use`, `include`, `capabilities`, `expose` |
+| **Top-Level Sections** | `name`, `include_inspect`, `constants`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `constants`, `program`, `children`, `offer`, `metadata_mappings`, `use`, `include`, `capabilities`, `expose` |
 | **Binding Style** | Non-composite (`program.bind`) or composite (`use[].bind`) | Platform bus device binding (`program.bind`) |
 | **Hardware Nodes** | Consumes parent nodes | Declares child nodes and capability routes (`offer`) |
 
@@ -67,6 +67,9 @@ DML supports two categories of manifests:
   // Driver manifest only: include 'inspect/client.shard.cml' in the generated
   // CML (default: true). 'syslog/client.shard.cml' is always included.
   include_inspect: true,
+
+  // Optional named compile-time constants (flat or nested namespaces).
+  constants: { ... },
 
   // Execution parameters and standalone bind rules.
   program: { ... },
@@ -327,6 +330,156 @@ metadata_mappings: [
   }
 ]
 ```
+
+---
+
+### 3.6 Named constants
+
+DML supports compile-time named constants so hardware IDs, clock IDs, pin numbers, and shared bind values can be named once instead of repeated as raw literals.
+
+#### Inline constants and namespaces
+
+Define constants in a top-level `constants` object containing integer (including JSON5 hex literals such as `0x1000b`), string, or boolean values. Constants may be grouped into arbitrarily nested namespace objects, which are flattened with `.` separators:
+
+```json5
+{
+  name: "sample_pci_driver",
+  constants: {
+    LOCAL_DID: 0x1234,
+    pci: {
+      VID: {
+        INTEL: 0x8086,
+      },
+    },
+  },
+  program: {
+    bind: {
+      pci: {
+        vid: "pci.VID.INTEL",
+        did: "LOCAL_DID",
+      },
+    },
+  },
+}
+```
+
+#### Referencing and scoped resolution
+
+* **Unprefixed lookup (`"name"` / `"ns.name"`)**: Reference constants directly by their flattened name (such as `"g12b_clk.AUDIO"`, `"pci.VID.INTEL"`, or `"AX88179_PID"`). Matching string values are replaced in place with the constant's typed value (integer, string, or boolean) before the manifest is parsed.
+* **Single-pass resolution**: Resolution runs in a single pass, so a string constant whose value matches another constant name is never re-resolved.
+* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind` / `program.requirements`, `use[].bind` / `use[].requirements` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints, properties, metadata payloads, and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`/`metadata.id`, `primary.node`, and JSON `schema` blocks) are never rewritten.
+* **Namespace typo detection**: If an unresolved dotted string matches a known constant namespace (such as `"pci.VID"`) or falls inside a known constant namespace (such as `"pci.VID.GOOGEL"` or `"pci.TYPO.GOOGLE"`), `dmlc` fails with a compile error. Plain non-constant strings (including bare strings matching a top-level namespace name like `"pci"`, or standard `fuchsia.*` protocol and service identifiers) pass through untouched.
+
+#### Board shard merging
+
+When compiling a board manifest (`dmlc compile-board`), `dmlc` collects `constants` blocks from the root manifest and all transitively `include`d `.dml` shards in a first pass before resolving any references. As a result, a shard may reference constants defined in another shard regardless of `include` order.
+
+#### Shared constant files (`include`)
+
+To share constants across multiple manifests, place them in a standalone `.constants.dml` file containing only `constants` (and optionally nested `.dml` `include` entries) and reference it explicitly in the manifest's `include` array:
+
+```json5
+// sdk/lib/driver/dml/pci.constants.dml
+{
+  constants: {
+    pci: {
+      VID: {
+        INTEL: 0x8086,
+      },
+    },
+  },
+}
+```
+
+```json5
+// meta/my_pci_driver.dml
+{
+  name: "my_pci_driver",
+  include: [
+    "driver/dml/pci.constants.dml",
+    "driver_component/driver.shard.cml",
+  ],
+  program: {
+    bind: {
+      pci: {
+        vid: "pci.VID.INTEL",
+      },
+    },
+  },
+}
+```
+
+`dmlc` resolves `include` paths using the same conventions as `cmc` (`--includeroot` and repeatable `--includepath`, defaulting in GN and Bazel to `//` and `//sdk/lib`):
+
+* Paths starting with `//` (such as `"//sdk/lib/driver/dml/pci.constants.dml"`) resolve relative to `--includeroot`.
+* Other paths first check relative to the including file's directory (e.g., `"g12b-clk.constants.dml"`), then search each `--includepath` directory (e.g., `"driver/dml/pci.constants.dml"`).
+* In driver manifests (`compile-driver`), `.dml` entries in `include` are loaded as constant shards and stripped from the generated `.cml`, while `.cml` shards are forwarded to the generated `.cml` unchanged.
+* In GN (`fuchsia_driver_dml` and `fuchsia_board_dml`), `dmlc` emits a Ninja depfile via `--depfile`, so included `.dml` files are tracked automatically with no build-file boilerplate.
+* In Bazel (`dml_outputs` and `board_dml_outputs`), list included `.dml` files alongside `.cml` shards in `includes = [...]` so Bazel makes them available in the action sandbox (for `dml_cc_library`, pass them in `dml_includes = [...]`).
+
+#### Generating C++ and Rust libraries
+
+Standalone `.constants.dml` files can also be compiled into C++ headers and Rust crates so driver and board source code shares the exact same definitions as DML manifests without duplicating constants.
+
+In GN (`//build/drivers/dml.gni`), declare a `dml_constants_library`:
+
+```gn
+import("//build/drivers/dml.gni")
+
+dml_constants_library("pci") {
+  source = "pci.constants.dml"
+}
+```
+
+In Bazel (`//build/bazel/rules/drivers:dml_constants_library.bzl`), declare the equivalent macro (passing any transitively included `.dml` files or `dml_constants_library` targets via `includes`):
+
+```starlark
+load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
+
+dml_constants_library(
+    name = "pci",
+    src = "pci.constants.dml",
+    includes = [],
+)
+```
+
+Both GN and Bazel expand to:
+
+* `:pci`: Primary target exposing the `.constants.dml` source (in Bazel, also provides transitive `.dml` inputs so downstream `dml_outputs`, `board_dml_outputs`, and `dml_constants_library` targets can list `:pci` in `includes`).
+* `:pci_cpp`: C++ library (`source_set` in GN, `fx_cc_library` in Bazel) providing `#include <dml/pci.h>` (overridable with `header_path`) with `inline constexpr` declarations inside `namespace dml` (overridable with `namespace`, or `""` for no outer wrapper) and nested namespaces mirroring the DML constant hierarchy.
+* `:pci_rust`: Rust `rustc_library` crate (omitted in GN Zircon toolchains) named `dml_pci` (overridable with `crate_name`) with `pub const` declarations inside nested `pub mod` modules.
+
+Generated leaf constants map DML scalar values to C++ and Rust types as follows:
+
+| DML value range / type | C++ type | Rust type |
+| :--- | :--- | :--- |
+| Non-negative integer `0 ..= u32::MAX` | `uint32_t` | `u32` |
+| Non-negative integer `> u32::MAX` (`<= u64::MAX`) | `uint64_t` | `u64` |
+| Negative integer `i32::MIN ..= -1` | `int32_t` | `i32` |
+| Negative integer `i64::MIN ..< i32::MIN` | `int64_t` | `i64` |
+| Boolean | `bool` | `bool` |
+| String | `::std::string_view` | `&str` |
+
+Under the hood, `dml_constants_library` invokes `dmlc generate-constants` (at least one of `--h-output` or `--rs-output` is required):
+
+```sh
+dmlc generate-constants <input.constants.dml> \
+  [--h-output <out.h> [--header-path <dml/foo.h>] [--namespace <dml>] [--include-guard <GUARD>]] \
+  [--rs-output <out.rs>] \
+  [--includeroot <root>] [--includepath <dir>] [--depfile <out.d>]
+```
+
+Transitively included `.dml` constant shards are merged into the generated outputs and recorded in `--depfile`.
+
+#### Validation and error rules
+
+* Key segments must start with an ASCII letter or `_` and contain only ASCII alphanumeric characters or `_` (dots, hyphens, spaces, and leading digits are rejected).
+* When generating C++ or Rust code (`generate-constants`), key segments (and C++ `--namespace` segments) must not be `"_"` or reserved keywords in the target language (C++20/23 keywords and alternative operator tokens for `--h-output`; Rust edition 2024 strict and reserved keywords for `--rs-output`).
+* Nested namespace objects cannot be empty (`{}` is an error).
+* Only integer, string, and boolean leaf values are allowed; floating-point numbers, `null`, and arrays are rejected.
+* Duplicate definitions of the same key with the exact same value are idempotent (safe across diamond includes); conflicting values for the same key, or redefining a namespace as a scalar (or vice versa), are compile errors.
+* Referencing a qualified constant namespace as a value (e.g., `"pci.VID"`) or an undefined constant inside a known constant namespace (e.g., `"pci.VID.MISSING"`) is a compile error.
+* Included driver constant shards (`.dml`) accept only `constants` and `.dml` `include` entries and reject unknown top-level fields, non-`.dml` includes, and circular includes.
 
 ---
 

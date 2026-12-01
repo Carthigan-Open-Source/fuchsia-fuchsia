@@ -15,7 +15,7 @@
         },
         "include": {
             "type": "array",
-            "description": "List of shard manifests (.shard.dml) or CML shards (.shard.cml) to merge into this manifest. For driver manifests, 'syslog/client.shard.cml' (always), 'inspect/client.shard.cml' (unless 'include_inspect: false'), and '//sdk/lib/driver/compat/compat.shard.cml' (when 'program.compat' is set) are automatically included.",
+            "description": "List of DML shards (.shard.dml, .constants.dml) or CML shards (.shard.cml) to merge into this manifest. Paths may be relative to the including file, relative to an --includepath search directory (such as //sdk/lib, e.g. 'driver/dml/pci.constants.dml'), or '//'-prefixed relative to --includeroot. For driver manifests, '.dml' entries are loaded as constant shards and stripped from the generated CML, while 'syslog/client.shard.cml' (always), 'inspect/client.shard.cml' (unless 'include_inspect: false'), and '//sdk/lib/driver/compat/compat.shard.cml' (when 'program.compat' is set) are automatically included.",
             "items": {
                 "type": "string"
             },
@@ -25,6 +25,10 @@
             "type": "boolean",
             "description": "Driver manifest only: whether the generated CML includes 'inspect/client.shard.cml' (default: true). 'syslog/client.shard.cml' is always included.",
             "default": true
+        },
+        "constants": {
+            "$ref": "#/definitions/ConstantMap",
+            "description": "Named compile-time constants (integers, strings, or booleans, optionally grouped into nested namespaces) referenced directly by name ('name' or 'namespace.name') in data and bind fields. Constants may be defined inline or imported from '.constants.dml' files listed in 'include'. In board manifests, constants are merged order-independently across included shards."
         },
         "program": {
             "$ref": "#/definitions/Program",
@@ -104,6 +108,44 @@
         }
     },
     "definitions": {
+        "ConstantValue": {
+            "description": "A leaf constant value (integer, string, or boolean).",
+            "oneOf": [
+                {
+                    "type": "integer"
+                },
+                {
+                    "type": "string"
+                },
+                {
+                    "type": "boolean"
+                }
+            ]
+        },
+        "ConstantMap": {
+            "type": "object",
+            "description": "Mapping of constant identifiers to scalar values or non-empty nested constant namespaces.",
+            "patternProperties": {
+                "^[A-Za-z_][A-Za-z0-9_]*$": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/definitions/ConstantValue"
+                        },
+                        {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/ConstantMap"
+                                },
+                                {
+                                    "minProperties": 1
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "additionalProperties": false
+        },
         "PropertyValue": {
             "description": "A node property or bind rule literal value (string, integer, or boolean).",
             "oneOf": [

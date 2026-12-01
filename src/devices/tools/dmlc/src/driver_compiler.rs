@@ -4,6 +4,7 @@
 
 use crate::bind_generator::{AdditionalParentInfo, generate_bind_file};
 use crate::cml_generator::de_duplicate_use_entries;
+use crate::constants::{IncludeOptions, write_depfile};
 use crate::parser::*;
 use crate::{CompileDriverArgs, cpp_generator, rust_generator};
 use anyhow::Context;
@@ -44,7 +45,10 @@ fn fill_match_name(bind: &mut DmlBind, parent_name: &str) {
 }
 
 pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow::Error> {
-    let driver_dml = load_driver_dml(Path::new(&args.input_file))?;
+    let include_opts =
+        IncludeOptions { includeroot: args.includeroot.as_deref(), includepath: &args.includepath };
+    let (driver_dml, included_deps) =
+        load_driver_dml_with_includes(Path::new(&args.input_file), &include_opts)?;
     let driver_name = &driver_dml.name;
 
     let mut parsed_schemas = parse_driver_schemas(&driver_dml)?;
@@ -489,6 +493,18 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         std::fs::write(bind_output, bind_code).context("Failed to write bind file")?;
     }
 
+    if let Some(depfile) = &args.depfile {
+        let primary_output = args
+            .h_output
+            .as_deref()
+            .or(args.cml_output.as_deref())
+            .or(args.bind_output.as_deref())
+            .or(args.cc_output.as_deref())
+            .or(args.rs_output.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("--depfile requires at least one output path"))?;
+        write_depfile(depfile, Path::new(primary_output), &included_deps)?;
+    }
+
     Ok(())
 }
 
@@ -532,6 +548,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -587,6 +606,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -643,6 +665,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -696,6 +721,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -748,6 +776,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -795,6 +826,9 @@ mod tests {
             cml_output: None,
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let result = compile_driver(&args, "2026");
@@ -842,6 +876,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -878,6 +915,9 @@ mod tests {
             cml_output: None,
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_driver(&args, "2026");
@@ -926,6 +966,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -968,6 +1011,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1015,6 +1061,9 @@ mod tests {
             cml_output: None,
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_driver(&args, "2026");
@@ -1079,6 +1128,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1128,6 +1180,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1174,6 +1229,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1225,6 +1283,9 @@ mod tests {
             cml_output: None,
             bind_output: None,
             namespace: Some("sample-driver_metadata".to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1265,6 +1326,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1296,6 +1360,9 @@ mod tests {
             cml_output: Some(no_facets_cml_path.to_str().unwrap().to_string()),
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&no_facets_args, "2026").unwrap();
@@ -1323,6 +1390,9 @@ mod tests {
             cml_output: Some(cml_path.to_str().unwrap().to_string()),
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
         let result = compile_driver(&args, "2026")
             .map(|()| serde_json5::from_str(&std::fs::read_to_string(&cml_path).unwrap()).unwrap());
@@ -1512,6 +1582,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(temp_dir.join("sample.bind").to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         // A bind output cannot be generated for a driver without bind rules.
@@ -1580,6 +1653,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1632,6 +1708,9 @@ mod tests {
             cml_output: None,
             bind_output: Some(bind_path.to_str().unwrap().to_string()),
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_driver(&args, "2026").unwrap();
@@ -1668,6 +1747,9 @@ mod tests {
             cml_output: None,
             bind_output: None,
             namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         for bad_dml in [
@@ -1684,6 +1766,175 @@ mod tests {
                 "Expected unknown field error for {bad_dml}, got: {err_chain}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_with_constants() {
+        let temp_dir = std::env::temp_dir().join("test_temp_driver_with_constants");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let root_dir = temp_dir.join("repo");
+        let sdk_lib_dir = root_dir.join("sdk/lib");
+        let driver_meta = root_dir.join("src/driver/meta");
+        std::fs::create_dir_all(sdk_lib_dir.join("driver/dml")).unwrap();
+        std::fs::create_dir_all(root_dir.join("shared")).unwrap();
+        std::fs::create_dir_all(&driver_meta).unwrap();
+
+        let sdk_pci_constants = sdk_lib_dir.join("driver/dml/pci.constants.dml");
+        std::fs::write(
+            &sdk_pci_constants,
+            r#"{
+                constants: {
+                    pci: {
+                        INTEL: 0x8086,
+                        DEV_A: 0x1234,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let rooted_usb_constants = root_dir.join("shared/usb.constants.dml");
+        std::fs::write(
+            &rooted_usb_constants,
+            r#"{
+                constants: {
+                    usb: {
+                        VENDOR: 0x18d1,
+                        PRODUCT: 0x4ee1,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let local_constants = driver_meta.join("local.constants.dml");
+        std::fs::write(
+            &local_constants,
+            r#"{
+                constants: {
+                    pci: {
+                        DEV_B: 0x5678,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let dml_content = r#"{
+            name: "sample_constants_driver",
+            include: [
+                "driver/dml/pci.constants.dml",
+                "//shared/usb.constants.dml",
+                "local.constants.dml",
+                "driver_component/driver.shard.cml",
+            ],
+            constants: {
+                LOCAL_SUBCLASS: 0x05,
+                AUTOBIND: true,
+                CUSTOM_TAG: "rev2",
+                ALT_DID: 0x9abc,
+            },
+            program: {
+                bind: {
+                    rules: {
+                        "fuchsia.BIND_AUTOBIND": "AUTOBIND",
+                        "fuchsia.CUSTOM_TAG": "CUSTOM_TAG",
+                        "fuchsia.ALT_DID": "ALT_DID",
+                    },
+                    one_of: [
+                        {
+                            pci: {
+                                vid: "pci.INTEL",
+                                did: ["pci.DEV_A", "pci.DEV_B"],
+                                subclass: "LOCAL_SUBCLASS",
+                            },
+                        },
+                        {
+                            usb: {
+                                vid: "usb.VENDOR",
+                                pid: "usb.PRODUCT",
+                            },
+                        },
+                    ],
+                },
+            },
+        }"#;
+
+        let dml_path = driver_meta.join("sample.dml");
+        std::fs::write(&dml_path, dml_content).unwrap();
+
+        let h_path = temp_dir.join("sample_parser.h");
+        let bind_path = temp_dir.join("sample.bind");
+        let cml_path = temp_dir.join("sample.cml");
+        let depfile_path = temp_dir.join("sample.d");
+
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: Some(h_path.to_str().unwrap().to_string()),
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            namespace: None,
+            includeroot: Some(root_dir),
+            includepath: vec![sdk_lib_dir],
+            depfile: Some(depfile_path.clone()),
+        };
+
+        compile_driver(&args, "2026").unwrap();
+
+        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
+        let expected_rules = concat!(
+            "fuchsia.ALT_DID == 39612;\n",
+            "fuchsia.BIND_AUTOBIND == true;\n",
+            "fuchsia.CUSTOM_TAG == \"rev2\";\n",
+            "if fuchsia.BIND_PCI_VID == 32902 {\n",
+            "    accept fuchsia.BIND_PCI_DID {\n",
+            "      4660,\n",
+            "      22136,\n",
+            "    }\n",
+            "    fuchsia.BIND_PCI_SUBCLASS == 5;\n",
+            "} else {\n",
+            "    fuchsia.BIND_USB_VID == 6353;\n",
+            "    fuchsia.BIND_USB_PID == 20193;\n",
+            "}\n",
+        );
+        assert!(
+            bind_content.contains(expected_rules),
+            "Expected:\n{expected_rules}\n\nGot:\n{bind_content}"
+        );
+
+        let cml_content = std::fs::read_to_string(&cml_path).unwrap();
+        assert!(!cml_content.contains("constants:"), "Unexpected constants in CML:\n{cml_content}");
+        assert!(!cml_content.contains(".dml"), "Unexpected .dml include in CML:\n{cml_content}");
+        assert!(
+            cml_content.contains("driver_component/driver.shard.cml"),
+            "Expected .cml shard preserved in CML:\n{cml_content}"
+        );
+
+        let depfile_content = std::fs::read_to_string(&depfile_path).unwrap();
+        let expected_depfile = format!(
+            "{}: {} {} {}\n",
+            h_path.display(),
+            sdk_pci_constants.display(),
+            rooted_usb_constants.display(),
+            local_constants.display(),
+        );
+        assert_eq!(depfile_content, expected_depfile);
+
+        // --depfile without any output path returns an error.
+        let no_output_args = CompileDriverArgs {
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: None,
+            ..args
+        };
+        let err = compile_driver(&no_output_args, "2026").unwrap_err().to_string();
+        assert!(err.contains("--depfile requires at least one output path"), "Got: {err}");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

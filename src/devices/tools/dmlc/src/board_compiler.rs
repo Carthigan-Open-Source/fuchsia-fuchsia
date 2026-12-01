@@ -5,6 +5,7 @@
 use crate::CompileBoardArgs;
 use crate::bind_generator::generate_bind_file;
 use crate::cml_generator::generate_board_cml_file;
+use crate::constants::{IncludeOptions, write_depfile};
 use crate::parser::*;
 use anyhow::Context;
 use dml_config as fbdc;
@@ -627,7 +628,9 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
         }
     }
 
-    let board_dml = load_dml_file_root(input_path)?;
+    let include_opts =
+        IncludeOptions { includeroot: args.includeroot.as_deref(), includepath: &args.includepath };
+    let (board_dml, included_deps) = load_dml_file_root_with_includes(input_path, &include_opts)?;
 
     let mut devices = Vec::new();
     let mut aggregates = Vec::new();
@@ -846,7 +849,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
             out_dir.ok_or_else(|| anyhow::anyhow!("out_dir is missing"))?.join("board-config.fidl")
         }
     };
-    let mut file = File::create(out_config_path)?;
+    let mut file = File::create(&out_config_path)?;
     file.write_all(&serialized_board_config)?;
 
     // 6. Generate Bind and CML files for the board driver
@@ -889,6 +892,11 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     let final_cml_code = format!("{}{}", header, cml_code);
     std::fs::write(cml_output_path, final_cml_code)
         .context("Failed to write generated cml file")?;
+
+    if let Some(depfile) = &args.depfile {
+        write_depfile(depfile, &out_config_path, &included_deps)?;
+    }
+
     Ok(())
 }
 
@@ -1193,6 +1201,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1252,6 +1263,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1327,6 +1341,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1411,6 +1428,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -1540,6 +1560,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -1623,6 +1646,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1673,6 +1699,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1723,6 +1752,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1773,6 +1805,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1823,6 +1858,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1873,6 +1911,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -1934,6 +1975,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2024,6 +2068,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2071,6 +2118,9 @@ mod tests {
                 fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
                 bind_output: Some(bind_out.to_str().unwrap().to_string()),
                 cml_output: Some(cml_out.to_str().unwrap().to_string()),
+                includeroot: None,
+                includepath: vec![],
+                depfile: None,
             };
             compile_board(&args, "2026").unwrap();
             let fidl_bytes = fs::read(&fidl_out).unwrap();
@@ -2209,6 +2259,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -2256,6 +2309,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -2301,6 +2357,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -2363,6 +2422,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2447,6 +2509,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2519,6 +2584,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2611,6 +2679,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2730,6 +2801,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2802,6 +2876,9 @@ mod tests {
                 fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
                 bind_output: Some(bind_out.to_str().unwrap().to_string()),
                 cml_output: Some(cml_out.to_str().unwrap().to_string()),
+                includeroot: None,
+                includepath: vec![],
+                depfile: None,
             };
 
             let err = compile_board(&args, "2026").unwrap_err().to_string();
@@ -2848,6 +2925,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let err = compile_board(&args, "2026").unwrap_err().to_string();
@@ -2921,6 +3001,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -3039,6 +3122,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -3140,6 +3226,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -3204,6 +3293,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3263,6 +3355,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3316,6 +3411,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3369,6 +3467,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3422,6 +3523,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3472,6 +3576,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3512,6 +3619,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3554,6 +3664,9 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         let res = compile_board(&args, "2026");
@@ -3800,6 +3913,9 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
         };
 
         compile_board(&args, "2026").unwrap();
@@ -3849,6 +3965,188 @@ mod tests {
             mixed.get("pins.1.name"),
             Some(&fdr::DictionaryValue::Str("mixed-pin-unique".to_string()))
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_board_cross_shard_and_shared_constants() {
+        let temp_dir = std::env::temp_dir().join("test_temp_board_cross_shard_constants");
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root_dir = temp_dir.join("repo");
+        let sdk_lib_dir = root_dir.join("sdk/lib");
+        let board_dir = root_dir.join("board/meta");
+        fs::create_dir_all(sdk_lib_dir.join("driver/dml")).unwrap();
+        fs::create_dir_all(root_dir.join("shared")).unwrap();
+        fs::create_dir_all(&board_dir).unwrap();
+
+        let consumer_shard = board_dir.join("a_consumer.shard.dml");
+        let clock_shard = board_dir.join("z_clock.shard.dml");
+        let shared_constants = sdk_lib_dir.join("driver/dml/shared.constants.dml");
+        let rooted_constants = root_dir.join("shared/extra.constants.dml");
+        let main_file = board_dir.join("board.dml");
+
+        // Included before z_clock.shard.dml, referencing constants from
+        // z_clock.shard.dml, an --includepath file, and a '//'-rooted file.
+        fs::write(
+            &consumer_shard,
+            r##"{
+                include: [
+                    "driver/dml/shared.constants.dml",
+                    "//shared/extra.constants.dml",
+                ],
+                offer: [
+                    {
+                        from: "#clock-controller",
+                        to: "#audio-device",
+                        service: "fuchsia.hardware.clock.Service",
+                        name: "audio-clk",
+                        constraints: {
+                            clock_id: "g12b_clk.AUDIO",
+                        },
+                    },
+                    {
+                        from: "#gpio-controller",
+                        to: "#audio-device",
+                        service: "fuchsia.hardware.gpio.Service",
+                        name: "audio-en",
+                        constraints: {
+                            pin: "board.AUDIO_GPIO",
+                            extra: "extra.FLAG",
+                        },
+                    },
+                ],
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &clock_shard,
+            r##"{
+                constants: {
+                    g12b_clk: {
+                        AUDIO: 0x1000b,
+                    },
+                },
+                children: [
+                    { name: "clock-controller" },
+                    { name: "gpio-controller" },
+                    { name: "audio-device" },
+                ],
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &shared_constants,
+            r##"{
+                constants: {
+                    board: {
+                        AUDIO_GPIO: 92,
+                    },
+                },
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &rooted_constants,
+            r##"{
+                constants: {
+                    extra: {
+                        FLAG: true,
+                    },
+                },
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &main_file,
+            r##"{
+                name: "test_board",
+                include: [
+                    "a_consumer.shard.dml",
+                    "z_clock.shard.dml",
+                ],
+            }"##,
+        )
+        .unwrap();
+
+        let fidl_out = temp_dir.join("board-config.fidl");
+        let bind_out = temp_dir.join("board.bind");
+        let cml_out = temp_dir.join("board.cml");
+        let depfile_out = temp_dir.join("board.d");
+
+        let args = CompileBoardArgs {
+            input_file: main_file.to_str().unwrap().to_string(),
+            out_dir: None,
+            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
+            bind_output: Some(bind_out.to_str().unwrap().to_string()),
+            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            includeroot: Some(root_dir),
+            includepath: vec![sdk_lib_dir],
+            depfile: Some(depfile_out.clone()),
+        };
+
+        compile_board(&args, "2026").unwrap();
+
+        let fidl_bytes = fs::read(&fidl_out).unwrap();
+        let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
+        let aggregates = board_config.aggregates.as_ref().unwrap();
+
+        let clock_agg = aggregates
+            .iter()
+            .find(|a| a.service.as_deref() == Some("fuchsia.hardware.clock.Service"))
+            .expect("missing clock aggregate");
+        let clock_entries = clock_agg.resources.as_ref().unwrap()[0]
+            .constraint
+            .as_ref()
+            .unwrap()
+            .entries
+            .as_ref()
+            .unwrap();
+        assert!(
+            clock_entries
+                .iter()
+                .any(|e| { e.key == "clock_id" && e.value == fdr::DictionaryValue::Int64(65547) }),
+            "Expected clock_id == 65547, got: {clock_entries:?}"
+        );
+
+        let gpio_agg = aggregates
+            .iter()
+            .find(|a| a.service.as_deref() == Some("fuchsia.hardware.gpio.Service"))
+            .expect("missing gpio aggregate");
+        let gpio_entries = gpio_agg.resources.as_ref().unwrap()[0]
+            .constraint
+            .as_ref()
+            .unwrap()
+            .entries
+            .as_ref()
+            .unwrap();
+        assert!(
+            gpio_entries
+                .iter()
+                .any(|e| { e.key == "pin" && e.value == fdr::DictionaryValue::Int64(92) }),
+            "Expected pin == 92, got: {gpio_entries:?}"
+        );
+        assert!(
+            gpio_entries
+                .iter()
+                .any(|e| { e.key == "extra" && e.value == fdr::DictionaryValue::Boolean(true) }),
+            "Expected extra == true, got: {gpio_entries:?}"
+        );
+
+        let depfile_content = fs::read_to_string(&depfile_out).unwrap();
+        let expected_depfile = format!(
+            "{}: {} {} {} {}\n",
+            fidl_out.display(),
+            consumer_shard.display(),
+            shared_constants.display(),
+            rooted_constants.display(),
+            clock_shard.display()
+        );
+        assert_eq!(depfile_content, expected_depfile);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

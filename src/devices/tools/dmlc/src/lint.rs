@@ -18,11 +18,13 @@ const PDEV_SHARD: &str = "driver/platform-device.shard.cml";
 const PDEV_SHARD_EXEMPT_PATH: &str = "build/bazel/rules/drivers/tests/meta/test-pdev-driver.dml";
 const PDEV_SERVICE: &str = "fuchsia.hardware.platform.device.Service";
 
-/// Valid top-level fields on `DriverDml` in `src/devices/tools/dmlc/src/parser.rs`.
+/// Valid top-level fields on `DriverDml` in `src/devices/tools/dmlc/src/parser.rs`
+/// (plus `"constants"`, which is extracted before deserialization).
 const DRIVER_TOP_LEVEL_FIELDS: &[&str] = &[
     "name",
     "composite_name",
     "include",
+    "constants",
     "include_inspect",
     "program",
     "capabilities",
@@ -33,6 +35,9 @@ const DRIVER_TOP_LEVEL_FIELDS: &[&str] = &[
     "driver_configs",
     "service_constraints",
 ];
+
+/// Valid top-level fields on `ConstantsShard` in `src/devices/tools/dmlc/src/constants.rs`.
+const CONSTANTS_TOP_LEVEL_FIELDS: &[&str] = &["include", "constants"];
 
 const LEGACY_PCI_FIELDS: &[&str] = &["pci_class", "pci_subclass", "pci_interface"];
 
@@ -69,8 +74,13 @@ pub struct LintFinding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileKind {
     ServiceSchema,
+    Constants,
     Board,
     Driver,
+}
+
+fn is_constants_path(filepath: &str) -> bool {
+    filepath.ends_with(".constants.dml") || filepath.ends_with("_constants.dml")
 }
 
 fn classify_file(filepath: &str, root: &Map<String, Value>) -> FileKind {
@@ -89,11 +99,26 @@ fn classify_file(filepath: &str, root: &Map<String, Value>) -> FileKind {
         || root.contains_key("offers")
         || root.contains_key("metadata_mappings")
         || root.contains_key("iommus");
-    let includes_dml = root.get("include").and_then(|v| v.as_array()).is_some_and(|arr| {
-        arr.iter().any(|item| item.as_str().is_some_and(|s| s.ends_with(".dml")))
+
+    if is_constants_path(filepath)
+        || (root.contains_key("constants")
+            && !is_shard_path
+            && !has_board_fields
+            && !root.contains_key("name")
+            && !root.contains_key("program")
+            && !root.contains_key("use")
+            && !root.contains_key("capabilities")
+            && !root.contains_key("expose")
+            && !root.contains_key("service"))
+    {
+        return FileKind::Constants;
+    }
+
+    let includes_board_shard = root.get("include").and_then(|v| v.as_array()).is_some_and(|arr| {
+        arr.iter().any(|item| item.as_str().is_some_and(|s| s.ends_with(".shard.dml")))
     });
 
-    if is_shard_path || has_board_fields || includes_dml {
+    if is_shard_path || has_board_fields || includes_board_shard {
         FileKind::Board
     } else {
         FileKind::Driver
@@ -356,8 +381,23 @@ impl<'a> Linter<'a> {
         let kind = classify_file(self.filepath, root);
         match kind {
             FileKind::ServiceSchema => {}
+            FileKind::Constants => self.lint_constants(root),
             FileKind::Board => self.lint_board(root),
             FileKind::Driver => self.lint_driver(root),
+        }
+    }
+
+    fn lint_constants(&mut self, root: &Map<String, Value>) {
+        for key in root.keys() {
+            if !CONSTANTS_TOP_LEVEL_FIELDS.contains(&key.as_str()) {
+                let span = self.spans.key_span(&[PathSeg::Key(key.clone())]);
+                self.emit(
+                    "unknown-field",
+                    LintLevel::Error,
+                    format!("Unknown top-level field '{key}' in constants DML."),
+                    span,
+                );
+            }
         }
     }
 
@@ -1903,5 +1943,139 @@ mod tests {
         assert!(run_lint(&err_args).unwrap());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_constants_file_classification_and_unknown_field() {
+        let valid_constants = r#"{
+    include: [ "base.constants.dml" ],
+    constants: {
+        pci: {
+            VID: { INTEL: 0x8086 },
+        },
+    },
+}"#;
+        for path in [
+            "sdk/lib/driver/dml/pci.constants.dml",
+            "sdk/lib/driver/dml/pci_constants.dml",
+            "build/bazel/rules/drivers/tests/meta/test-constants.dml",
+            "build/bazel/rules/drivers/tests/meta/test-constants-child.dml",
+        ] {
+            let findings = lint_str(path, valid_constants);
+            assert!(
+                findings.is_empty(),
+                "Expected 0 findings for valid constants file {path}, got: {findings:?}"
+            );
+        }
+
+        let invalid_constants = "{\n    constants: {\n        A: 1,\n    },\n    bogus: true,\n}\n";
+        for path in [
+            "sdk/lib/driver/dml/pci.constants.dml",
+            "sdk/lib/driver/dml/pci_constants.dml",
+            "build/bazel/rules/drivers/tests/meta/test-constants.dml",
+        ] {
+            let findings = lint_str(path, invalid_constants);
+            let unknown = find_by_rule(&findings, "unknown-field");
+            assert_eq!(unknown.len(), 1, "Expected unknown-field for {path}, got: {findings:?}");
+            assert_eq!(unknown[0].level, LintLevel::Error);
+            assert_eq!(unknown[0].line, 5);
+            assert_eq!(unknown[0].col, 5);
+            assert_eq!(unknown[0].end_line, 5);
+            assert_eq!(unknown[0].end_col, 10);
+        }
+
+        // A `.constants.dml` / `_constants.dml` file with a driver field like `name` is still
+        // classified as `FileKind::Constants` and flagged with `unknown-field`.
+        let named_constants = "{\n    name: \"oops\",\n    constants: { A: 1 },\n}\n";
+        for path in ["meta/foo.constants.dml", "meta/foo_constants.dml"] {
+            let findings = lint_str(path, named_constants);
+            let unknown = find_by_rule(&findings, "unknown-field");
+            assert_eq!(unknown.len(), 1, "Expected unknown-field for {path}, got: {findings:?}");
+            assert_eq!(unknown[0].level, LintLevel::Error);
+            assert_eq!(unknown[0].line, 2);
+        }
+    }
+
+    #[test]
+    fn test_driver_with_inline_constants_and_constants_include() {
+        let clean_driver = r#"{
+    name: "pci_driver",
+    include: [
+        "driver/dml/pci.constants.dml",
+        "//sdk/lib/driver/dml/pci_constants.dml",
+        "test-constants.dml",
+    ],
+    constants: {
+        LOCAL_DID: 0x1234,
+    },
+    program: {
+        bind: {
+            pci: {
+                vid: "pci.VID.INTEL",
+                did: "LOCAL_DID",
+            },
+        },
+    },
+}"#;
+        let clean_findings = lint_str("src/drivers/pci/meta/pci_driver.dml", clean_driver);
+        assert!(
+            clean_findings.is_empty(),
+            "Expected 0 findings for clean driver with constants, got: {clean_findings:?}"
+        );
+
+        // Including `.constants.dml` / `_constants.dml` / `test-constants.dml` must NOT classify
+        // the driver as `FileKind::Board`; driver lint rules must still fire.
+        let linted_driver = r#"{
+    name: "pci_driver",
+    include: [
+        "//sdk/lib/driver/dml/pci_constants.dml",
+        "foo.constants.dml",
+        "test-constants.dml",
+        "syslog/client.shard.cml",
+    ],
+    constants: {
+        LOCAL_DID: 0x1234,
+    },
+    program: {
+        bind: {
+            rules: {
+                "fuchsia.COMPATIBLE": "vendor,device",
+            },
+        },
+    },
+}"#;
+        let findings = lint_str("src/drivers/pci/meta/pci_driver.dml", linted_driver);
+        assert!(
+            find_by_rule(&findings, "unknown-field").is_empty(),
+            "Did not expect unknown-field on 'constants', got: {findings:?}"
+        );
+        let default_shard = find_by_rule(&findings, "redundant-default-shard");
+        assert_eq!(default_shard.len(), 1, "Expected redundant-default-shard, got: {findings:?}");
+        assert_eq!(default_shard[0].level, LintLevel::Error);
+        let shorthand = find_by_rule(&findings, "shorthand-in-rules");
+        assert_eq!(shorthand.len(), 1, "Expected shorthand-in-rules, got: {findings:?}");
+        assert_eq!(shorthand[0].level, LintLevel::Error);
+    }
+
+    #[test]
+    fn test_board_shard_with_constants_stays_board() {
+        let board_shard = r#"{
+    include: [ "g12b-clk.constants.dml" ],
+    constants: {
+        local_clk: { AUDIO: 1 },
+    },
+    children: [
+        { name: "audio", compatible: "vendor,audio" },
+    ],
+    offers: [],
+}"#;
+        let findings = lint_str("boards/vim3/audio.shard.dml", board_shard);
+        assert!(
+            find_by_rule(&findings, "unknown-field").is_empty(),
+            "Board shard must not be classified as Constants or Driver: {findings:?}"
+        );
+        let aliases = find_by_rule(&findings, "deprecated-alias");
+        assert_eq!(aliases.len(), 1, "Expected board lint rules to run, got: {findings:?}");
+        assert_eq!(aliases[0].level, LintLevel::Warning);
     }
 }

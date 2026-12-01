@@ -14,6 +14,7 @@ rustc_binary(
         "src/bind_generator.rs",
         "src/board_compiler.rs",
         "src/cml_generator.rs",
+        "src/constants.rs",
         "src/cpp_generator.rs",
         "src/driver_compiler.rs",
         "src/json5_span.rs",

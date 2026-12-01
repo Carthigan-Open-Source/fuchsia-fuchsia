@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::constants::{ConstantTable, IncludeOptions, resolve_include_path};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,6 +118,7 @@ pub struct DmlInput {
     #[serde(default)]
     pub program: DmlProgram,
     #[serde(default)]
+    #[allow(dead_code)]
     pub include: Vec<String>,
     #[serde(default)]
     pub children: Vec<DmlChild>,
@@ -390,28 +392,114 @@ impl Schema {
     }
 }
 
-pub fn load_dml_file(
+fn collect_raw_dml_files(
     path: &Path,
+    is_root: bool,
+    opts: &IncludeOptions<'_>,
     visiting: &mut HashSet<PathBuf>,
     processed: &mut HashSet<PathBuf>,
-) -> Result<DmlInput, anyhow::Error> {
-    let canonical = path.canonicalize()?;
+    collected: &mut Vec<(PathBuf, Value)>,
+    included_deps: &mut Vec<PathBuf>,
+) -> Result<(), anyhow::Error> {
+    let canonical =
+        path.canonicalize().with_context(|| format!("Failed to resolve {}", path.display()))?;
     if visiting.contains(&canonical) {
         anyhow::bail!("Circular include detected: {}", canonical.display());
     }
     if processed.contains(&canonical) {
-        return Ok(DmlInput::default());
+        return Ok(());
     }
 
     visiting.insert(canonical.clone());
+    if !is_root {
+        included_deps.push(path.to_path_buf());
+    }
 
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    let mut input: DmlInput = serde_json5::from_reader(file)
+    let raw_value: Value = serde_json5::from_reader(file)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
 
-    let parent_dir = canonical
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Path has no parent: {}", canonical.display()))?;
+    let includes: Vec<String> = match raw_value.as_object().and_then(|obj| obj.get("include")) {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|entry| {
+                entry.as_str().map(str::to_string).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "'include' entries in {} must be strings, got {:?}",
+                        path.display(),
+                        entry
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?,
+        Some(other) => {
+            anyhow::bail!(
+                "'include' in {} must be an array of strings, got {:?}",
+                path.display(),
+                other
+            );
+        }
+    };
+
+    for include in &includes {
+        let include_path = resolve_include_path(include, path, opts)?;
+        collect_raw_dml_files(
+            &include_path,
+            false,
+            opts,
+            visiting,
+            processed,
+            collected,
+            included_deps,
+        )?;
+    }
+
+    visiting.remove(&canonical);
+    processed.insert(canonical);
+    collected.push((path.to_path_buf(), raw_value));
+
+    Ok(())
+}
+
+pub fn load_dml_file_root_with_includes(
+    path: &Path,
+    opts: &IncludeOptions<'_>,
+) -> Result<(DmlInput, Vec<PathBuf>), anyhow::Error> {
+    let mut table = ConstantTable::default();
+    let mut visiting = HashSet::new();
+    let mut processed = HashSet::new();
+    let mut collected = Vec::new();
+    let mut included_deps = Vec::new();
+    collect_raw_dml_files(
+        path,
+        true,
+        opts,
+        &mut visiting,
+        &mut processed,
+        &mut collected,
+        &mut included_deps,
+    )?;
+
+    // Pass 1: Merge constants from every shard and the root manifest so
+    // references are order-independent across included shards.
+    for (file_path, raw_val) in &mut collected {
+        if let Some(obj) = raw_val.as_object_mut() {
+            if let Some(constants_val) = obj.remove("constants") {
+                table.merge_value(&constants_val, &file_path.display().to_string())?;
+            }
+        }
+    }
+
+    // Pass 2: Resolve all constant references across every collected manifest.
+    for (file_path, raw_val) in &mut collected {
+        table
+            .resolve_board_dml(raw_val)
+            .with_context(|| format!("Failed to resolve constants in {}", file_path.display()))?;
+    }
+
+    // Pass 3: Deserialize each resolved manifest and merge in DFS include order
+    // (included shards first, then root).
     let mut all_children = Vec::new();
     let mut all_offers = Vec::new();
     let mut all_mappings = Vec::new();
@@ -422,57 +510,115 @@ pub fn load_dml_file(
     let mut all_service_constraints = Vec::new();
     let mut all_iommus = Vec::new();
 
-    for include in &input.include {
-        let include_path = parent_dir.join(include);
-        let include_input = load_dml_file(&include_path, visiting, processed)?;
-        all_children.extend(include_input.children);
-        all_offers.extend(include_input.offer);
-        all_mappings.extend(include_input.metadata_mappings);
-        all_use_entries.extend(include_input.use_entries);
-        all_capabilities.extend(include_input.capabilities);
-        all_expose.extend(include_input.expose);
-        all_driver_configs.extend(include_input.driver_configs);
-        all_service_constraints.extend(include_input.service_constraints);
-        all_iommus.extend(include_input.iommus);
+    let (root_path, root_val) = collected
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("Failed to load root DML file {}", path.display()))?;
+
+    for (file_path, raw_val) in collected {
+        let shard_input: DmlInput = serde_json::from_value(raw_val)
+            .with_context(|| format!("Failed to parse {}", file_path.display()))?;
+        shard_input.validate()?;
+        all_children.extend(shard_input.children);
+        all_offers.extend(shard_input.offer);
+        all_mappings.extend(shard_input.metadata_mappings);
+        all_use_entries.extend(shard_input.use_entries);
+        all_capabilities.extend(shard_input.capabilities);
+        all_expose.extend(shard_input.expose);
+        all_driver_configs.extend(shard_input.driver_configs);
+        all_service_constraints.extend(shard_input.service_constraints);
+        all_iommus.extend(shard_input.iommus);
     }
 
-    all_children.extend(input.children);
-    all_offers.extend(input.offer);
-    all_mappings.extend(input.metadata_mappings);
-    all_use_entries.extend(input.use_entries);
-    all_capabilities.extend(input.capabilities);
-    all_expose.extend(input.expose);
-    all_driver_configs.extend(input.driver_configs);
-    all_service_constraints.extend(input.service_constraints);
-    all_iommus.extend(input.iommus);
+    let mut root_input: DmlInput = serde_json::from_value(root_val)
+        .with_context(|| format!("Failed to parse {}", root_path.display()))?;
 
-    input.children = all_children;
-    input.offer = all_offers;
-    input.metadata_mappings = all_mappings;
-    input.use_entries = all_use_entries;
-    input.capabilities = all_capabilities;
-    input.expose = all_expose;
-    input.driver_configs = all_driver_configs;
-    input.service_constraints = all_service_constraints;
-    input.iommus = all_iommus;
+    all_children.extend(root_input.children);
+    all_offers.extend(root_input.offer);
+    all_mappings.extend(root_input.metadata_mappings);
+    all_use_entries.extend(root_input.use_entries);
+    all_capabilities.extend(root_input.capabilities);
+    all_expose.extend(root_input.expose);
+    all_driver_configs.extend(root_input.driver_configs);
+    all_service_constraints.extend(root_input.service_constraints);
+    all_iommus.extend(root_input.iommus);
 
-    input.validate()?;
+    root_input.children = all_children;
+    root_input.offer = all_offers;
+    root_input.metadata_mappings = all_mappings;
+    root_input.use_entries = all_use_entries;
+    root_input.capabilities = all_capabilities;
+    root_input.expose = all_expose;
+    root_input.driver_configs = all_driver_configs;
+    root_input.service_constraints = all_service_constraints;
+    root_input.iommus = all_iommus;
 
-    visiting.remove(&canonical);
-    processed.insert(canonical);
-
-    Ok(input)
+    root_input.validate()?;
+    Ok((root_input, included_deps))
 }
 
+#[cfg(test)]
 pub fn load_dml_file_root(path: &Path) -> Result<DmlInput, anyhow::Error> {
-    let mut visiting = HashSet::new();
-    let mut processed = HashSet::new();
-    load_dml_file(path, &mut visiting, &mut processed)
+    load_dml_file_root_with_includes(path, &IncludeOptions::default()).map(|(input, _)| input)
 }
 
-pub fn load_driver_dml(path: &Path) -> Result<DriverDml, anyhow::Error> {
+pub fn load_driver_dml_with_includes(
+    path: &Path,
+    opts: &IncludeOptions<'_>,
+) -> Result<(DriverDml, Vec<PathBuf>), anyhow::Error> {
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    let mut driver_dml: DriverDml = serde_json5::from_reader(file)
+    let mut raw_val: Value = serde_json5::from_reader(file)
+        .with_context(|| format!("Failed to parse {}", path.display()))?;
+
+    let mut table = ConstantTable::default();
+    let canonical_root =
+        path.canonicalize().with_context(|| format!("Failed to resolve {}", path.display()))?;
+    let mut visiting = HashSet::from([canonical_root]);
+    let mut processed = HashSet::new();
+    let mut included_deps = Vec::new();
+
+    if let Some(obj) = raw_val.as_object_mut() {
+        if let Some(include_val) = obj.get_mut("include") {
+            let Value::Array(arr) = include_val else {
+                anyhow::bail!(
+                    "'include' in {} must be an array of strings, got {:?}",
+                    path.display(),
+                    include_val
+                );
+            };
+            let mut retained = Vec::with_capacity(arr.len());
+            for entry in arr.drain(..) {
+                let inc = entry.as_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "'include' entries in {} must be strings, got {:?}",
+                        path.display(),
+                        entry
+                    )
+                })?;
+                if inc.ends_with(".dml") {
+                    let resolved = resolve_include_path(inc, path, opts)?;
+                    table.load_dml_include(
+                        &resolved,
+                        opts,
+                        &mut visiting,
+                        &mut processed,
+                        &mut included_deps,
+                    )?;
+                } else {
+                    retained.push(entry);
+                }
+            }
+            *arr = retained;
+        }
+        if let Some(constants_val) = obj.remove("constants") {
+            table.merge_value(&constants_val, &path.display().to_string())?;
+        }
+    }
+
+    table
+        .resolve_driver_dml(&mut raw_val)
+        .with_context(|| format!("Failed to resolve constants in {}", path.display()))?;
+
+    let mut driver_dml: DriverDml = serde_json::from_value(raw_val)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
     for cap_val in &driver_dml.capabilities {
         if let Some(obj) = cap_val.as_object() {
@@ -504,7 +650,12 @@ pub fn load_driver_dml(path: &Path) -> Result<DriverDml, anyhow::Error> {
     for constraint in &driver_dml.service_constraints {
         constraint.validate()?;
     }
-    Ok(driver_dml)
+    Ok((driver_dml, included_deps))
+}
+
+#[cfg(test)]
+pub fn load_driver_dml(path: &Path) -> Result<DriverDml, anyhow::Error> {
+    load_driver_dml_with_includes(path, &IncludeOptions::default()).map(|(driver, _)| driver)
 }
 
 pub fn parse_json_schema(schema_val: &Value, config_id: &str) -> Result<Schema, anyhow::Error> {
@@ -984,11 +1135,21 @@ mod tests {
             val.get("$schema").and_then(|v| v.as_str()),
             Some("http://json-schema.org/draft-07/schema#")
         );
+        let props = val
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .expect("missing properties in schema");
+        assert!(
+            props.contains_key("constants"),
+            "Missing top-level 'constants' in dml.schema.json"
+        );
         let defs = val
             .get("definitions")
             .and_then(|v| v.as_object())
             .expect("missing definitions in schema");
         for key in [
+            "ConstantValue",
+            "ConstantMap",
             "PciBind",
             "UsbBind",
             "AcpiBind",
@@ -1765,5 +1926,216 @@ mod tests {
 
         let _ = fs::remove_file(&file_path);
         let _ = fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_board_dml_cross_shard_constants_order_independent() {
+        let temp_dir = std::env::temp_dir().join("test_temp_cross_shard_constants");
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root_dir = temp_dir.join("repo");
+        let sdk_lib_dir = root_dir.join("sdk/lib");
+        let board_dir = root_dir.join("board/meta");
+        fs::create_dir_all(sdk_lib_dir.join("driver/dml")).unwrap();
+        fs::create_dir_all(root_dir.join("shared")).unwrap();
+        fs::create_dir_all(&board_dir).unwrap();
+
+        let consumer_shard = board_dir.join("a_consumer.shard.dml");
+        let clock_shard = board_dir.join("z_clock.shard.dml");
+        let sdk_constants = sdk_lib_dir.join("driver/dml/board.constants.dml");
+        let rooted_constants = root_dir.join("shared/extra.constants.dml");
+        let root_file = board_dir.join("board.dml");
+
+        // Included first, referencing constants from z_clock.shard.dml,
+        // an --includepath file, and a '//'-prefixed --includeroot file.
+        fs::write(
+            &consumer_shard,
+            r##"{
+                include: [
+                    "driver/dml/board.constants.dml",
+                    "//shared/extra.constants.dml",
+                ],
+                offer: [
+                    {
+                        from: "#clock-controller",
+                        to: "#audio-device",
+                        service: "fuchsia.hardware.clock.Service",
+                        name: "audio-clk",
+                        constraints: {
+                            clock_id: "g12b_clk.AUDIO",
+                            shared_pin: "board.SHARED_PIN",
+                            extra_id: "extra.ID",
+                        },
+                    },
+                ],
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &clock_shard,
+            r##"{
+                constants: {
+                    g12b_clk: {
+                        AUDIO: 0x1000b,
+                    },
+                },
+                children: [
+                    { name: "clock-controller" },
+                    { name: "audio-device" },
+                ],
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &sdk_constants,
+            r##"{
+                constants: {
+                    board: {
+                        SHARED_PIN: 42,
+                    },
+                },
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &rooted_constants,
+            r##"{
+                constants: {
+                    extra: {
+                        ID: 7,
+                    },
+                },
+            }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            &root_file,
+            r##"{
+                name: "test_board",
+                include: [
+                    "a_consumer.shard.dml",
+                    "z_clock.shard.dml",
+                ],
+            }"##,
+        )
+        .unwrap();
+
+        let includepath = vec![sdk_lib_dir];
+        let opts = IncludeOptions { includeroot: Some(&root_dir), includepath: &includepath };
+        let (input, deps) = load_dml_file_root_with_includes(&root_file, &opts).unwrap();
+        assert_eq!(input.offer.len(), 1);
+        let constraints = input.offer[0].constraints.as_ref().unwrap();
+        assert_eq!(constraints["clock_id"], serde_json::json!(65547));
+        assert_eq!(constraints["shared_pin"], serde_json::json!(42));
+        assert_eq!(constraints["extra_id"], serde_json::json!(7));
+        assert_eq!(deps, vec![consumer_shard, sdk_constants, rooted_constants, clock_shard]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_driver_dml_includes_and_cml_stripping() {
+        let temp_dir = std::env::temp_dir().join("test_temp_driver_dml_includes");
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root_dir = temp_dir.join("repo");
+        let sdk_lib_dir = root_dir.join("sdk/lib");
+        let driver_meta = root_dir.join("src/driver/meta");
+        fs::create_dir_all(sdk_lib_dir.join("driver/dml")).unwrap();
+        fs::create_dir_all(root_dir.join("shared")).unwrap();
+        fs::create_dir_all(&driver_meta).unwrap();
+
+        let common_path = driver_meta.join("common.constants.dml");
+        let local_path = driver_meta.join("local.constants.dml");
+        let sdk_pci = sdk_lib_dir.join("driver/dml/pci.constants.dml");
+        let rooted_usb = root_dir.join("shared/usb.constants.dml");
+        let driver_path = driver_meta.join("driver.dml");
+
+        fs::write(&common_path, r#"{ constants: { common: { REV: 3 } } }"#).unwrap();
+        fs::write(
+            &local_path,
+            r#"{ include: [ "common.constants.dml" ], constants: { LOCAL_DID: 0x1234 } }"#,
+        )
+        .unwrap();
+        fs::write(&sdk_pci, r#"{ constants: { pci: { VID: { INTEL: 0x8086 } } } }"#).unwrap();
+        fs::write(&rooted_usb, r#"{ constants: { usb: { VID: { GOOGLE: 0x18d1 } } } }"#).unwrap();
+        fs::write(
+            &driver_path,
+            r#"{
+                name: "test_driver",
+                include: [
+                    "driver/dml/pci.constants.dml",
+                    "//shared/usb.constants.dml",
+                    "local.constants.dml",
+                    "common.constants.dml",
+                    "driver_component/driver.shard.cml",
+                ],
+                program: {
+                    bind: {
+                        pci: {
+                            vid: "pci.VID.INTEL",
+                            did: "LOCAL_DID",
+                            revision: "common.REV",
+                        },
+                        usb: {
+                            vid: "usb.VID.GOOGLE",
+                        },
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let includepath = vec![sdk_lib_dir];
+        let opts = IncludeOptions { includeroot: Some(&root_dir), includepath: &includepath };
+        let (driver, deps) = load_driver_dml_with_includes(&driver_path, &opts).unwrap();
+
+        // Only non-.dml entries remain in driver.include for CML generation.
+        assert_eq!(driver.include, vec!["driver_component/driver.shard.cml"]);
+        assert_eq!(deps, vec![sdk_pci, rooted_usb, local_path, common_path]);
+        assert_eq!(driver.program["bind"]["pci"]["vid"], serde_json::json!(0x8086));
+        assert_eq!(driver.program["bind"]["pci"]["did"], serde_json::json!(0x1234));
+        assert_eq!(driver.program["bind"]["pci"]["revision"], serde_json::json!(3));
+        assert_eq!(driver.program["bind"]["usb"]["vid"], serde_json::json!(0x18d1));
+
+        // Self-including driver DML fails with a circular include error.
+        let self_inc = driver_meta.join("self_inc.dml");
+        fs::write(&self_inc, r#"{ name: "self_inc", include: [ "self_inc.dml" ] }"#).unwrap();
+        let err = load_driver_dml_with_includes(&self_inc, &opts).unwrap_err().to_string();
+        assert!(err.contains("Circular include detected"), "Unexpected error: {err}");
+
+        // Invalid include type / entry in driver DML fails cleanly.
+        let bad_inc = driver_meta.join("bad_inc.dml");
+        fs::write(&bad_inc, r#"{ name: "bad", include: "not_array.dml" }"#).unwrap();
+        let err = load_driver_dml_with_includes(&bad_inc, &opts).unwrap_err().to_string();
+        assert!(err.contains("must be an array of strings"), "Unexpected error: {err}");
+
+        let bad_entry = driver_meta.join("bad_entry.dml");
+        fs::write(&bad_entry, r#"{ name: "bad", include: [42] }"#).unwrap();
+        let err = load_driver_dml_with_includes(&bad_entry, &opts).unwrap_err().to_string();
+        assert!(err.contains("must be strings"), "Unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_board_dml_invalid_include_type_errors() {
+        let temp_dir = std::env::temp_dir().join("test_temp_invalid_include_type");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let bad_include = temp_dir.join("bad_include.dml");
+        fs::write(&bad_include, r#"{ include: "not_an_array.dml" }"#).unwrap();
+        let err = load_dml_file_root(&bad_include).unwrap_err().to_string();
+        assert!(err.contains("must be an array of strings"), "Unexpected error: {err}");
+
+        let bad_entry = temp_dir.join("bad_entry.dml");
+        fs::write(&bad_entry, r#"{ include: [123] }"#).unwrap();
+        let err = load_dml_file_root(&bad_entry).unwrap_err().to_string();
+        assert!(err.contains("must be strings"), "Unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

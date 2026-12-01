@@ -47,6 +47,8 @@ template("fuchsia_driver_dml") {
 
     inputs = [ invoker.dml ]
 
+    depfile = "$target_gen_dir/${target_name}.d"
+
     outputs = [
       "$target_gen_dir/${_driver_name}_parser.h",
       "$target_gen_dir/${_driver_name}_parser.cc",
@@ -67,6 +69,12 @@ template("fuchsia_driver_dml") {
       rebase_path(outputs[3], root_build_dir),
       "--namespace",
       _namespace,
+      "--includeroot",
+      rebase_path("//", root_build_dir),
+      "--includepath",
+      rebase_path("//sdk/lib", root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
     ]
 
     if (!_disable_autobind) {
@@ -214,6 +222,8 @@ template("fuchsia_board_dml") {
       inputs += invoker.sources
     }
 
+    depfile = "$target_gen_dir/${target_name}.d"
+
     outputs = [
       "$target_gen_dir/board-config.fidl",
       "$target_gen_dir/${_board_name}.bind",
@@ -229,6 +239,12 @@ template("fuchsia_board_dml") {
       rebase_path(outputs[1], root_build_dir),
       "--cml-output",
       rebase_path(outputs[2], root_build_dir),
+      "--includeroot",
+      rebase_path("//", root_build_dir),
+      "--includepath",
+      rebase_path("//sdk/lib", root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
     ]
   }
 
@@ -367,5 +383,204 @@ template("dml_parsed") {
         candidate = _output_file
       },
     ]
+  }
+}
+
+# Defines C++ and Rust constant libraries generated from a `.constants.dml`
+# file.
+#
+# Expands to:
+#   - `${target_name}`: A primary `group` target referencing `source` (recording
+#     it in `metadata.sources` for source discovery).
+#   - `${target_name}_cpp`: A C++ `source_set` providing `#include <${header_path}>`
+#     (default: `#include <dml/${target_name}.h>`).
+#   - `${target_name}_rust`: A Rust `rustc_library` crate named `${crate_name}`
+#     (default: `dml_<target_name>` with `-` and `.` replaced by `_`), defined
+#     when `zircon_toolchain == false`.
+#
+# Parameters
+#
+#   source (required)
+#     [path]: Path to the `.constants.dml` source file.
+#
+#   header_path (optional)
+#     [string]: Logical include path under the library's `include_dirs`.
+#     When omitted or `""`, defaults to `"dml/${target_name}.h"`.
+#
+#   namespace (optional)
+#     [string]: Outer C++ namespace (may contain `::` separators; pass `""` for
+#     no outer namespace wrapper). Defaults to `"dml"`.
+#
+#   crate_name (optional)
+#     [string]: Rust crate name for `${target_name}_rust`.
+#     When omitted or `""`, defaults to `"dml_" + target_name` with `-` and `.`
+#     replaced by `_`.
+#
+#   applicable_licenses, testonly, visibility
+#     Forwarded from invoker.
+#
+template("dml_constants_library") {
+  assert(defined(invoker.source),
+         "source must be defined for dml_constants_library")
+
+  group(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "testonly",
+                             "visibility",
+                           ])
+    inputs = [ invoker.source ]
+    metadata = {
+      sources = [ rebase_path(invoker.source, root_build_dir) ]
+    }
+  }
+
+  _header_path = "dml/${target_name}.h"
+  if (defined(invoker.header_path) && invoker.header_path != "") {
+    _header_path = invoker.header_path
+    assert(
+        string_replace(_header_path, "\\", "") == _header_path,
+        "header_path ('${_header_path}') for dml_constants_library must not contain backslashes")
+    foreach(_seg, string_split(_header_path, "/")) {
+      assert(
+          _seg != "" && _seg != "." && _seg != "..",
+          "header_path ('${_header_path}') for dml_constants_library must be a clean relative path without leading/trailing '/', '//', '.', or '..' segments")
+    }
+  }
+
+  _namespace = "dml"
+  if (defined(invoker.namespace)) {
+    _namespace = invoker.namespace
+  }
+
+  if (defined(invoker.crate_name) && invoker.crate_name != "") {
+    _crate_name = invoker.crate_name
+    assert(
+        string_replace(_crate_name, "-", "") == _crate_name &&
+            string_replace(_crate_name, ".", "") == _crate_name &&
+            string_replace(_crate_name, "/", "") == _crate_name &&
+            string_split(_crate_name) == [ _crate_name ],
+        "crate_name ('${_crate_name}') for dml_constants_library must not contain '-', '.', '/', or whitespace")
+  } else {
+    _crate_name =
+        "dml_" + string_replace(string_replace(target_name, "-", "_"), ".", "_")
+  }
+
+  _cpp_include_dir = "$target_gen_dir/${target_name}_cpp/include"
+  _header_file = "${_cpp_include_dir}/${_header_path}"
+  _cpp_header_gen_target = "${target_name}_cpp_header_gen"
+  _cpp_include_config_target = "${target_name}_cpp_include_config"
+
+  config(_cpp_include_config_target) {
+    visibility = [ ":*" ]
+    include_dirs = [ _cpp_include_dir ]
+  }
+
+  compiled_action(_cpp_header_gen_target) {
+    visibility = [ ":*" ]
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "testonly",
+                           ])
+
+    tool = "//src/devices/tools/dmlc:bin"
+    tool_output_name = "dmlc"
+
+    inputs = [ invoker.source ]
+    depfile = "$target_gen_dir/${_cpp_header_gen_target}.d"
+    outputs = [ _header_file ]
+
+    args = [
+      "generate-constants",
+      rebase_path(invoker.source, root_build_dir),
+      "--includeroot",
+      rebase_path("//", root_build_dir),
+      "--includepath",
+      rebase_path("//sdk/lib", root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+      "--h-output",
+      rebase_path(_header_file, root_build_dir),
+      "--header-path",
+      _header_path,
+      "--namespace",
+      _namespace,
+    ]
+
+    metadata = {
+      generated_sources = rebase_path(outputs, root_build_dir)
+    }
+  }
+
+  source_set("${target_name}_cpp") {
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "testonly",
+                             "visibility",
+                           ])
+    sources = [ _header_file ]
+    public_deps = [ ":${_cpp_header_gen_target}" ]
+    public_configs = [ ":${_cpp_include_config_target}" ]
+  }
+
+  # Rust tools (e.g. rust_rlib) are not defined in the Zircon toolchain.
+  if (zircon_toolchain == false) {
+    _rust_file = "$target_gen_dir/${target_name}_rust/${_crate_name}.rs"
+    _rust_file_gen_target = "${target_name}_rust_file_gen"
+
+    compiled_action(_rust_file_gen_target) {
+      visibility = [ ":*" ]
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                             ])
+
+      tool = "//src/devices/tools/dmlc:bin"
+      tool_output_name = "dmlc"
+
+      inputs = [ invoker.source ]
+      depfile = "$target_gen_dir/${_rust_file_gen_target}.d"
+      outputs = [ _rust_file ]
+
+      args = [
+        "generate-constants",
+        rebase_path(invoker.source, root_build_dir),
+        "--includeroot",
+        rebase_path("//", root_build_dir),
+        "--includepath",
+        rebase_path("//sdk/lib", root_build_dir),
+        "--depfile",
+        rebase_path(depfile, root_build_dir),
+        "--rs-output",
+        rebase_path(_rust_file, root_build_dir),
+      ]
+
+      metadata = {
+        generated_sources = rebase_path(outputs, root_build_dir)
+      }
+    }
+
+    rustc_library("${target_name}_rust") {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                               "visibility",
+                             ])
+      edition = "2024"
+      name = _crate_name
+      output_dir = "$target_out_dir/${target_name}"
+      disable_clippy = true
+      source_root = _rust_file
+      sources = [ _rust_file ]
+      deps = [ ":${_rust_file_gen_target}" ]
+      configs += [ "//build/config/rust/lints:deny_unused_results" ]
+    }
+  } else {
+    not_needed([ "_crate_name" ])
   }
 }
