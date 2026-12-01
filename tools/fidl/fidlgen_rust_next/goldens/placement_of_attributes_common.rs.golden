@@ -968,7 +968,7 @@ pub mod wire {
 
             let _field = arg.as_mut();
 
-            ::fidl_next::Decode::decode(arg.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(arg, decoder_, ())?;
 
             Ok(())
         }
@@ -1035,7 +1035,7 @@ pub mod wire {
 
             let _field = member.as_mut();
 
-            ::fidl_next::Decode::decode(member.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(member, decoder_, ())?;
 
             Ok(())
         }
@@ -1049,15 +1049,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ExampleTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ExampleTable<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint32>() });
-        }
     }
 
     impl ::fidl_next::Constrained for ExampleTable<'_> {
@@ -1092,19 +1083,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -1140,18 +1127,6 @@ pub mod wire {
     pub struct ExampleUnion {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for ExampleUnion {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Uint32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ExampleUnion {

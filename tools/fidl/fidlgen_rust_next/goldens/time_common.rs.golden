@@ -589,19 +589,19 @@ pub mod wire {
 
             let _field = monotonic.as_mut();
 
-            ::fidl_next::Decode::decode(monotonic.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(monotonic, decoder_, ())?;
 
             let _field = boot.as_mut();
 
-            ::fidl_next::Decode::decode(boot.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(boot, decoder_, ())?;
 
             let _field = monotonic_ticks.as_mut();
 
-            ::fidl_next::Decode::decode(monotonic_ticks.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(monotonic_ticks, decoder_, ())?;
 
             let _field = boot_ticks.as_mut();
 
-            ::fidl_next::Decode::decode(boot_ticks.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(boot_ticks, decoder_, ())?;
 
             Ok(())
         }
@@ -615,27 +615,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ComplexInstants<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ComplexInstants<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Int64; 10]>()
-            });
-
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope
-                    .read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int64>>()
-            });
-
-            let _ = self.table.get(3).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Int64; 10]>()
-            });
-
-            let _ = self.table.get(4).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Int64; 10]>()
-            });
-        }
     }
 
     impl ::fidl_next::Constrained for ComplexInstants<'_> {
@@ -670,45 +649,29 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Int64; 10],
-                        >(slot.as_mut(), decoder, ())?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Int64; 10],
+                    >(slot, decoder, ()),
 
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int64>,
+                    >(slot, decoder, (4294967295, ())),
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int64>,
-                        >(slot.as_mut(), decoder, (4294967295, ()))?;
+                    3 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Int64; 10],
+                    >(slot, decoder, ()),
 
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Int64; 10],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
-
-                    4 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Int64; 10],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
+                    4 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Int64; 10],
+                    >(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }

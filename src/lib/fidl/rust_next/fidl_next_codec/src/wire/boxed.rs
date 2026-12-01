@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use core::fmt;
-use core::mem::{MaybeUninit, forget};
+use core::mem::{MaybeUninit, forget, needs_drop};
 use core::ptr::NonNull;
 
 use munge::munge;
@@ -28,7 +28,7 @@ unsafe impl<T: Sync> Sync for Box<'_, T> {}
 
 impl<T> Drop for Box<'_, T> {
     fn drop(&mut self) {
-        if self.is_some() {
+        if needs_drop::<T>() && self.is_some() {
             // SAFETY: The pointer is not null (checked by `is_some`), and points to a valid
             // allocated `T` owned by the `Box`.
             unsafe {

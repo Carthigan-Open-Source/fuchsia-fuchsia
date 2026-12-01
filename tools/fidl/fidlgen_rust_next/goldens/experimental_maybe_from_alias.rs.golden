@@ -659,151 +659,115 @@ pub mod wire {
 
             let _field = u1.as_mut();
 
-            ::fidl_next::Decode::decode(u1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(u1, decoder_, ())?;
 
             let _field = u2.as_mut();
             ::fidl_next::Constrained::validate(_field, (1, ()))?;
-            ::fidl_next::Decode::decode(u2.as_mut(), decoder_, (1, ()))?;
-
-            let u2 = unsafe { u2.deref_unchecked() };
-
-            if u2.len() > 1 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: u2.len() as u64,
-                    limit: 1,
-                });
-            }
+            ::fidl_next::Decode::decode(u2, decoder_, (1, ()))?;
 
             let _field = u3.as_mut();
 
-            ::fidl_next::Decode::decode(u3.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(u3, decoder_, ())?;
 
             let _field = u4.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, (1, ())))?;
-            ::fidl_next::Decode::decode(u4.as_mut(), decoder_, (4294967295, (1, ())))?;
+            ::fidl_next::Decode::decode(u4, decoder_, (4294967295, (1, ())))?;
 
             let _field = u5.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(u5.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(u5, decoder_, (4294967295, ()))?;
 
             let _field = u6.as_mut();
             ::fidl_next::Constrained::validate(_field, (1, ()))?;
-            ::fidl_next::Decode::decode(u6.as_mut(), decoder_, (1, ()))?;
+            ::fidl_next::Decode::decode(u6, decoder_, (1, ()))?;
 
             let _field = u7.as_mut();
 
-            ::fidl_next::Decode::decode(u7.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(u7, decoder_, ())?;
 
             let _field = v1.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(v1.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(v1, decoder_, (4294967295, ()))?;
 
             let _field = v2.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, (4294967295, ())))?;
-            ::fidl_next::Decode::decode(v2.as_mut(), decoder_, (4294967295, (4294967295, ())))?;
+            ::fidl_next::Decode::decode(v2, decoder_, (4294967295, (4294967295, ())))?;
 
             let _field = v3.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(v3.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(v3, decoder_, (4294967295, ()))?;
 
             let _field = a1.as_mut();
 
-            ::fidl_next::Decode::decode(a1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a1, decoder_, ())?;
 
             let _field = a2.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(a2.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(a2, decoder_, (4294967295, ()))?;
 
             let _field = a3.as_mut();
 
-            ::fidl_next::Decode::decode(a3.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a3, decoder_, ())?;
 
             let _field = r1.as_mut();
 
-            ::fidl_next::Decode::decode(r1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(r1, decoder_, ())?;
 
             let _field = r2.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(r2.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(r2, decoder_, (4294967295, ()))?;
 
             let _field = r3.as_mut();
 
-            ::fidl_next::Decode::decode(r3.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(r3, decoder_, ())?;
 
             let _field = b1.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(b1.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(b1, decoder_, (4294967295, ()))?;
 
             let _field = b2.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, (4294967295, ())))?;
-            ::fidl_next::Decode::decode(b2.as_mut(), decoder_, (4294967295, (4294967295, ())))?;
+            ::fidl_next::Decode::decode(b2, decoder_, (4294967295, (4294967295, ())))?;
 
             let _field = b3.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(b3.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(b3, decoder_, (4294967295, ()))?;
 
             let _field = s1.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(s1.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(s1, decoder_, 4294967295)?;
 
             let _field = s2.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
-            ::fidl_next::Decode::decode(s2.as_mut(), decoder_, (4294967295, 4294967295))?;
+            ::fidl_next::Decode::decode(s2, decoder_, (4294967295, 4294967295))?;
 
             let _field = s3.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(s3.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(s3, decoder_, 4294967295)?;
 
             let _field = vv1.as_mut();
             ::fidl_next::Constrained::validate(_field, (2, ()))?;
-            ::fidl_next::Decode::decode(vv1.as_mut(), decoder_, (2, ()))?;
-
-            let vv1 = unsafe { vv1.deref_unchecked() };
-
-            if vv1.len() > 2 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: vv1.len() as u64,
-                    limit: 2,
-                });
-            }
+            ::fidl_next::Decode::decode(vv1, decoder_, (2, ()))?;
 
             let _field = vv2.as_mut();
             ::fidl_next::Constrained::validate(_field, (3, (2, ())))?;
-            ::fidl_next::Decode::decode(vv2.as_mut(), decoder_, (3, (2, ())))?;
-
-            let vv2 = unsafe { vv2.deref_unchecked() };
-
-            if vv2.len() > 3 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: vv2.len() as u64,
-                    limit: 3,
-                });
-            }
+            ::fidl_next::Decode::decode(vv2, decoder_, (3, (2, ())))?;
 
             let _field = vv3.as_mut();
             ::fidl_next::Constrained::validate(_field, (2, ()))?;
-            ::fidl_next::Decode::decode(vv3.as_mut(), decoder_, (2, ()))?;
+            ::fidl_next::Decode::decode(vv3, decoder_, (2, ()))?;
 
             let _field = aa1.as_mut();
 
-            ::fidl_next::Decode::decode(aa1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(aa1, decoder_, ())?;
 
             let _field = aa2.as_mut();
             ::fidl_next::Constrained::validate(_field, (3, ()))?;
-            ::fidl_next::Decode::decode(aa2.as_mut(), decoder_, (3, ()))?;
-
-            let aa2 = unsafe { aa2.deref_unchecked() };
-
-            if aa2.len() > 3 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: aa2.len() as u64,
-                    limit: 3,
-                });
-            }
+            ::fidl_next::Decode::decode(aa2, decoder_, (3, ()))?;
 
             let _field = aa3.as_mut();
 
-            ::fidl_next::Decode::decode(aa3.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(aa3, decoder_, ())?;
 
             Ok(())
         }

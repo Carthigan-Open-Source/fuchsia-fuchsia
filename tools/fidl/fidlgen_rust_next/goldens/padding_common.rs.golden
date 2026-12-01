@@ -2574,11 +2574,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -2661,11 +2661,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -2764,15 +2764,15 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             let _field = c.as_mut();
 
-            ::fidl_next::Decode::decode(c.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(c, decoder_, ())?;
 
             Ok(())
         }
@@ -2855,11 +2855,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -2942,11 +2942,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3029,11 +3029,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3116,11 +3116,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3227,19 +3227,19 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             let _field = c.as_mut();
 
-            ::fidl_next::Decode::decode(c.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(c, decoder_, ())?;
 
             let _field = d.as_mut();
 
-            ::fidl_next::Decode::decode(d.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(d, decoder_, ())?;
 
             Ok(())
         }
@@ -3322,11 +3322,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3409,11 +3409,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3504,15 +3504,15 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             let _field = c.as_mut();
 
-            ::fidl_next::Decode::decode(c.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(c, decoder_, ())?;
 
             Ok(())
         }
@@ -3603,15 +3603,15 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             let _field = c.as_mut();
 
-            ::fidl_next::Decode::decode(c.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(c, decoder_, ())?;
 
             Ok(())
         }
@@ -3694,11 +3694,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3781,11 +3781,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3868,11 +3868,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -3955,11 +3955,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }

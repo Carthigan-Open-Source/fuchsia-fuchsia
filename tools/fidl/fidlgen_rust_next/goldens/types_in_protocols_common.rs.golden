@@ -2998,51 +2998,51 @@ pub mod wire {
 
             let _field = array_uint8.as_mut();
 
-            ::fidl_next::Decode::decode(array_uint8.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_uint8, decoder_, ())?;
 
             let _field = array_uint16.as_mut();
 
-            ::fidl_next::Decode::decode(array_uint16.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_uint16, decoder_, ())?;
 
             let _field = array_uint32.as_mut();
 
-            ::fidl_next::Decode::decode(array_uint32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_uint32, decoder_, ())?;
 
             let _field = array_uint64.as_mut();
 
-            ::fidl_next::Decode::decode(array_uint64.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_uint64, decoder_, ())?;
 
             let _field = array_int8.as_mut();
 
-            ::fidl_next::Decode::decode(array_int8.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_int8, decoder_, ())?;
 
             let _field = array_int16.as_mut();
 
-            ::fidl_next::Decode::decode(array_int16.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_int16, decoder_, ())?;
 
             let _field = array_int32.as_mut();
 
-            ::fidl_next::Decode::decode(array_int32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_int32, decoder_, ())?;
 
             let _field = array_int64.as_mut();
 
-            ::fidl_next::Decode::decode(array_int64.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_int64, decoder_, ())?;
 
             let _field = array_float32.as_mut();
 
-            ::fidl_next::Decode::decode(array_float32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_float32, decoder_, ())?;
 
             let _field = array_float64.as_mut();
 
-            ::fidl_next::Decode::decode(array_float64.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_float64, decoder_, ())?;
 
             let _field = array_string.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(array_string.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(array_string, decoder_, 4294967295)?;
 
             let _field = array_opt_string.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(array_opt_string.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(array_opt_string, decoder_, 4294967295)?;
 
             Ok(())
         }
@@ -3171,10 +3171,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for Table<'de> {
-        fn drop(&mut self) {}
-    }
-
     impl ::fidl_next::Constrained for Table<'_> {
         type Constraint = ();
 
@@ -3207,7 +3203,7 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
@@ -3237,18 +3233,6 @@ pub mod wire {
     pub struct Union<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for Union<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for Union<'_> {
@@ -3464,31 +3448,31 @@ pub mod wire {
 
             let _field = array_bits.as_mut();
 
-            ::fidl_next::Decode::decode(array_bits.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_bits, decoder_, ())?;
 
             let _field = array_enum.as_mut();
 
-            ::fidl_next::Decode::decode(array_enum.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_enum, decoder_, ())?;
 
             let _field = array_struct.as_mut();
 
-            ::fidl_next::Decode::decode(array_struct.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_struct, decoder_, ())?;
 
             let _field = array_table.as_mut();
 
-            ::fidl_next::Decode::decode(array_table.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_table, decoder_, ())?;
 
             let _field = array_union.as_mut();
 
-            ::fidl_next::Decode::decode(array_union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_union, decoder_, ())?;
 
             let _field = array_opt_struct.as_mut();
 
-            ::fidl_next::Decode::decode(array_opt_struct.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_opt_struct, decoder_, ())?;
 
             let _field = array_opt_union.as_mut();
 
-            ::fidl_next::Decode::decode(array_opt_union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_opt_union, decoder_, ())?;
 
             Ok(())
         }
@@ -3600,20 +3584,20 @@ pub mod wire {
 
             let _field = array_array_uint8.as_mut();
 
-            ::fidl_next::Decode::decode(array_array_uint8.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(array_array_uint8, decoder_, ())?;
 
             let _field = array_vector_uint8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(array_vector_uint8.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(array_vector_uint8, decoder_, (4294967295, ()))?;
 
             let _field = vector_array_uint8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_array_uint8.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_array_uint8, decoder_, (4294967295, ()))?;
 
             let _field = vector_vector_uint8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, (4294967295, ())))?;
             ::fidl_next::Decode::decode(
-                vector_vector_uint8.as_mut(),
+                vector_vector_uint8,
                 decoder_,
                 (4294967295, (4294967295, ())),
             )?;
@@ -3796,51 +3780,51 @@ pub mod wire {
 
             let _field = uint8.as_mut();
 
-            ::fidl_next::Decode::decode(uint8.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(uint8, decoder_, ())?;
 
             let _field = uint16.as_mut();
 
-            ::fidl_next::Decode::decode(uint16.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(uint16, decoder_, ())?;
 
             let _field = uint32.as_mut();
 
-            ::fidl_next::Decode::decode(uint32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(uint32, decoder_, ())?;
 
             let _field = uint64.as_mut();
 
-            ::fidl_next::Decode::decode(uint64.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(uint64, decoder_, ())?;
 
             let _field = int8.as_mut();
 
-            ::fidl_next::Decode::decode(int8.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(int8, decoder_, ())?;
 
             let _field = int16.as_mut();
 
-            ::fidl_next::Decode::decode(int16.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(int16, decoder_, ())?;
 
             let _field = int32.as_mut();
 
-            ::fidl_next::Decode::decode(int32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(int32, decoder_, ())?;
 
             let _field = int64.as_mut();
 
-            ::fidl_next::Decode::decode(int64.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(int64, decoder_, ())?;
 
             let _field = float32.as_mut();
 
-            ::fidl_next::Decode::decode(float32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(float32, decoder_, ())?;
 
             let _field = float64.as_mut();
 
-            ::fidl_next::Decode::decode(float64.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(float64, decoder_, ())?;
 
             let _field = string.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(string.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(string, decoder_, 4294967295)?;
 
             let _field = opt_string.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(opt_string.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(opt_string, decoder_, 4294967295)?;
 
             Ok(())
         }
@@ -3964,31 +3948,31 @@ pub mod wire {
 
             let _field = bits.as_mut();
 
-            ::fidl_next::Decode::decode(bits.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(bits, decoder_, ())?;
 
             let _field = enum_.as_mut();
 
-            ::fidl_next::Decode::decode(enum_.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(enum_, decoder_, ())?;
 
             let _field = struct_.as_mut();
 
-            ::fidl_next::Decode::decode(struct_.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(struct_, decoder_, ())?;
 
             let _field = table.as_mut();
 
-            ::fidl_next::Decode::decode(table.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(table, decoder_, ())?;
 
             let _field = union.as_mut();
 
-            ::fidl_next::Decode::decode(union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union, decoder_, ())?;
 
             let _field = opt_struct.as_mut();
 
-            ::fidl_next::Decode::decode(opt_struct.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(opt_struct, decoder_, ())?;
 
             let _field = opt_union.as_mut();
 
-            ::fidl_next::Decode::decode(opt_union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(opt_union, decoder_, ())?;
 
             Ok(())
         }
@@ -4148,59 +4132,51 @@ pub mod wire {
 
             let _field = vector_uint8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_uint8.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_uint8, decoder_, (4294967295, ()))?;
 
             let _field = vector_uint16.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_uint16.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_uint16, decoder_, (4294967295, ()))?;
 
             let _field = vector_uint32.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_uint32.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_uint32, decoder_, (4294967295, ()))?;
 
             let _field = vector_uint64.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_uint64.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_uint64, decoder_, (4294967295, ()))?;
 
             let _field = vector_int8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_int8.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_int8, decoder_, (4294967295, ()))?;
 
             let _field = vector_int16.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_int16.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_int16, decoder_, (4294967295, ()))?;
 
             let _field = vector_int32.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_int32.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_int32, decoder_, (4294967295, ()))?;
 
             let _field = vector_int64.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_int64.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_int64, decoder_, (4294967295, ()))?;
 
             let _field = vector_float32.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_float32.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_float32, decoder_, (4294967295, ()))?;
 
             let _field = vector_float64.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_float64.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_float64, decoder_, (4294967295, ()))?;
 
             let _field = vector_string.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
-            ::fidl_next::Decode::decode(
-                vector_string.as_mut(),
-                decoder_,
-                (4294967295, 4294967295),
-            )?;
+            ::fidl_next::Decode::decode(vector_string, decoder_, (4294967295, 4294967295))?;
 
             let _field = vector_opt_string.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
-            ::fidl_next::Decode::decode(
-                vector_opt_string.as_mut(),
-                decoder_,
-                (4294967295, 4294967295),
-            )?;
+            ::fidl_next::Decode::decode(vector_opt_string, decoder_, (4294967295, 4294967295))?;
 
             Ok(())
         }
@@ -4326,31 +4302,31 @@ pub mod wire {
 
             let _field = vector_bits.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_bits.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_bits, decoder_, (4294967295, ()))?;
 
             let _field = vector_enum.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_enum.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_enum, decoder_, (4294967295, ()))?;
 
             let _field = vector_struct.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_struct.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_struct, decoder_, (4294967295, ()))?;
 
             let _field = vector_table.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_table.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_table, decoder_, (4294967295, ()))?;
 
             let _field = vector_union.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_union.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_union, decoder_, (4294967295, ()))?;
 
             let _field = vector_opt_struct.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_opt_struct.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_opt_struct, decoder_, (4294967295, ()))?;
 
             let _field = vector_opt_union.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_opt_union.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_opt_union, decoder_, (4294967295, ()))?;
 
             Ok(())
         }
@@ -4458,27 +4434,19 @@ pub mod wire {
 
             let _field = opt_vector_uint8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(opt_vector_uint8.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(opt_vector_uint8, decoder_, (4294967295, ()))?;
 
             let _field = opt_vector_string.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
-            ::fidl_next::Decode::decode(
-                opt_vector_string.as_mut(),
-                decoder_,
-                (4294967295, 4294967295),
-            )?;
+            ::fidl_next::Decode::decode(opt_vector_string, decoder_, (4294967295, 4294967295))?;
 
             let _field = opt_vector_struct.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(opt_vector_struct.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(opt_vector_struct, decoder_, (4294967295, ()))?;
 
             let _field = opt_vector_opt_struct.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(
-                opt_vector_opt_struct.as_mut(),
-                decoder_,
-                (4294967295, ()),
-            )?;
+            ::fidl_next::Decode::decode(opt_vector_opt_struct, decoder_, (4294967295, ()))?;
 
             Ok(())
         }

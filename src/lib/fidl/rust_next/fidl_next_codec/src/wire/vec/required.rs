@@ -245,26 +245,29 @@ where
         decoder: &mut D,
         constraint: Self::Constraint,
     ) -> Result<(), DecodeError> {
-        munge!(let Self { raw: RawVector { len, mut ptr } } = slot.as_mut());
+        assert!(
+            align_of::<T>() <= crate::CHUNK_SIZE,
+            "attempted to take a slice slot for a type with an alignment \
+             higher than {}",
+            crate::CHUNK_SIZE,
+        );
 
         let (length_constraint, member_constraint) = constraint;
-
-        if **len > length_constraint {
-            return Err(DecodeError::Validation(ValidationError::VectorTooLong {
-                count: **len,
-                limit: length_constraint,
-            }));
-        }
-
-        if !wire::Pointer::is_encoded_present(ptr.as_mut())? {
-            return Err(DecodeError::RequiredValueAbsent);
-        }
-
-        let mut slice = decoder.take_slice_slot::<T>(**len as usize)?;
-        for i in 0..**len as usize {
+        // SAFETY: `Vector<'de, T>` is `#[repr(transparent)]` over `RawVector<'de, T>`, which has
+        // identical layout to `RawVector<'de, u8>`.
+        let raw_slot =
+            unsafe { Slot::<RawVector<'de, u8>>::new_unchecked(slot.as_mut_ptr().cast()) };
+        let (chunks_ptr, len) = super::raw::decode_required_slice_erased(
+            raw_slot,
+            decoder,
+            size_of::<T>(),
+            length_constraint,
+        )?;
+        // SAFETY: `chunks_ptr` is 8-aligned and points to `len` slots of `T`.
+        let mut slice = unsafe { Slot::<[T]>::new_slice_unchecked(chunks_ptr.cast(), len) };
+        for i in 0..len {
             T::decode(slice.index(i), decoder, member_constraint)?;
         }
-        wire::Pointer::set_decoded_slice(ptr, slice);
 
         Ok(())
     }

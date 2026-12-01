@@ -4,7 +4,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::{ManuallyDrop, MaybeUninit, needs_drop};
 
 use crate::{
     Chunk, Constrained, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, FromWire,
@@ -22,19 +22,25 @@ pub struct Result<'de, T, E> {
 
 impl<T, E> Drop for Result<'_, T, E> {
     fn drop(&mut self) {
-        match self.raw.ordinal() {
-            ORD_OK => {
-                // SAFETY: The ordinal is `ORD_OK`, so the union contains a valid initialized `T`.
-                // We read it to drop it.
-                let _ = unsafe { self.raw.get().read_unchecked::<T>() };
+        if needs_drop::<T>() || needs_drop::<E>() {
+            match self.raw.ordinal() {
+                ORD_OK => {
+                    if needs_drop::<T>() {
+                        // SAFETY: The ordinal is `ORD_OK`, so the union contains a valid initialized `T`.
+                        // We read it to drop it.
+                        let _ = unsafe { self.raw.get().read_unchecked::<T>() };
+                    }
+                }
+                ORD_ERR => {
+                    if needs_drop::<E>() {
+                        // SAFETY: The ordinal is `ORD_ERR`, so the union contains a valid initialized `E`.
+                        // We read it to drop it.
+                        let _ = unsafe { self.raw.get().read_unchecked::<E>() };
+                    }
+                }
+                // SAFETY: The ordinal of a validated `Result` must be either `ORD_OK` or `ORD_ERR`.
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
             }
-            ORD_ERR => {
-                // SAFETY: The ordinal is `ORD_ERR`, so the union contains a valid initialized `E`.
-                // We read it to drop it.
-                let _ = unsafe { self.raw.get().read_unchecked::<E>() };
-            }
-            // SAFETY: The ordinal of a validated `Result` must be either `ORD_OK` or `ORD_ERR`.
-            _ => unsafe { ::core::hint::unreachable_unchecked() },
         }
     }
 }

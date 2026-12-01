@@ -207,7 +207,7 @@ pub mod wire {
 
             let _field = field.as_mut();
 
-            ::fidl_next::Decode::decode(field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(field, decoder_, ())?;
 
             Ok(())
         }

@@ -68,6 +68,11 @@ impl<'a> UnionTemplate<'a> {
         self.union_.members.iter().all(|m| m.ty.shape.is_static())
     }
 
+    fn needs_drop(&self) -> bool {
+        self.union_.is_resource
+            && self.union_.members.iter().any(|m| self.member_has_resources(&m.ty))
+    }
+
     pub fn natural(self) -> NaturalUnionTemplate<'a> {
         NaturalUnionTemplate { template: self }
     }

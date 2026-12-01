@@ -111,7 +111,6 @@ where
 // `OptionalString` because it delegates to `wire::OptionalVector::decode_raw` and validates that
 // the decoded bytes (if present) are valid UTF-8.
 unsafe impl<'de, D: Decoder<'de> + ?Sized> Decode<D> for OptionalString<'de> {
-    #[inline]
     fn decode(slot: Slot<'_, Self>, decoder: &mut D, constraint: u64) -> Result<(), DecodeError> {
         munge!(let Self { mut vec } = slot);
 

@@ -4227,10 +4227,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for EmptyTable<'de> {
-        fn drop(&mut self) {}
-    }
-
     impl ::fidl_next::Constrained for EmptyTable<'_> {
         type Constraint = ();
 
@@ -4263,7 +4259,7 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
@@ -4292,10 +4288,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ExtensionTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ExtensionTable<'de> {
-        fn drop(&mut self) {}
     }
 
     impl ::fidl_next::Constrained for ExtensionTable<'_> {
@@ -4330,7 +4322,7 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
@@ -4359,25 +4351,6 @@ pub mod wire {
     #[repr(C)]
     pub struct NewerSimpleTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for NewerSimpleTable<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(5)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(6)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-        }
     }
 
     impl ::fidl_next::Constrained for NewerSimpleTable<'_> {
@@ -4412,39 +4385,27 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                        Ok(())
-                    }
+                    5 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                    5 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    6 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    6 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -4501,15 +4462,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for OlderSimpleTable<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for OlderSimpleTable<'_> {
         type Constraint = ();
 
@@ -4542,19 +4494,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -4591,25 +4539,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for ReverseOrdinalTable<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(2)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(3)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for ReverseOrdinalTable<'_> {
         type Constraint = ();
 
@@ -4642,39 +4571,27 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    3 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -4731,20 +4648,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for SimpleTable<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(5)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for SimpleTable<'_> {
         type Constraint = ();
 
@@ -4777,29 +4680,21 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                        Ok(())
-                    }
-
-                    5 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    5 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -4844,329 +4739,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for SixtyFourOrdinalTable<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(2)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(3)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(4)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(5)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(6)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(7)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(8)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(9)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(10)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(11)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(12)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(13)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(14)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(15)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(16)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(17)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(18)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(19)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(20)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(21)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(22)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(23)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(24)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(25)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(26)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(27)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(28)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(29)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(30)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(31)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(32)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(33)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(34)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(35)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(36)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(37)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(38)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(39)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(40)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(41)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(42)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(43)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(44)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(45)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(46)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(47)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(48)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(49)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(50)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(51)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(52)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(53)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(54)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(55)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(56)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(57)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(58)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(59)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(60)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(61)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(62)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self
-                .table
-                .get(63)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-
-            let _ = self.table.get(64).map(|envelope| unsafe {
-                envelope.read_unchecked::<crate::wire::ExtensionTable<'de>>()
-            });
-        }
-    }
-
     impl ::fidl_next::Constrained for SixtyFourOrdinalTable<'_> {
         type Constraint = ();
 
@@ -5199,648 +4771,392 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    4 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    5 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    6 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    7 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    8 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    9 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    10 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    11 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    12 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    13 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    14 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    15 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    16 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    17 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    18 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    19 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    20 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    21 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    22 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    23 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    24 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    25 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    26 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    27 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    28 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    29 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    30 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    31 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    32 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    33 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    34 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    35 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    36 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    37 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    38 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    39 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    40 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    41 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    42 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    43 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    44 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    45 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    46 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    47 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    48 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    49 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    50 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    51 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    52 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    53 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    54 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    55 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    56 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    57 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    58 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    59 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    60 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    61 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    62 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    63 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
-
-                    64 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            crate::wire::ExtensionTable<'de>,
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    2 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    3 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    4 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    5 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    6 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    7 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    8 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    9 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    10 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    11 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    12 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    13 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    14 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    15 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    16 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    17 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    18 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    19 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    20 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    21 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    22 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    23 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    24 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    25 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    26 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    27 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    28 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    29 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    30 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    31 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    32 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    33 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    34 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    35 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    36 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    37 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    38 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    39 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    40 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    41 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    42 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    43 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    44 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    45 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    46 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    47 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    48 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    49 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    50 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    51 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    52 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    53 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    54 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    55 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    56 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    57 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    58 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    59 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    60 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    61 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    62 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    63 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    64 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        crate::wire::ExtensionTable<'de>,
+                    >(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -6446,15 +5762,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for TableWithAttributes<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int64>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for TableWithAttributes<'_> {
         type Constraint = ();
 
@@ -6487,19 +5794,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int64>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }

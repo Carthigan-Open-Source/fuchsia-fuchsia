@@ -5744,14 +5744,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for EmptyFlexibleUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                _ => (),
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for EmptyFlexibleUnion<'_> {
         type Constraint = ();
 
@@ -5835,23 +5827,6 @@ pub mod wire {
     pub struct ExplicitFlexibleUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ExplicitFlexibleUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int64>() };
-                }
-
-                4 => {
-                    let _ =
-                        unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Float32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ExplicitFlexibleUnion<'_> {
@@ -5977,24 +5952,6 @@ pub mod wire {
     pub struct ExplicitFoo<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ExplicitFoo<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ExplicitFoo<'_> {
@@ -6171,7 +6128,7 @@ pub mod wire {
 
             let _field = toppings.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, 16))?;
-            ::fidl_next::Decode::decode(toppings.as_mut(), decoder_, (4294967295, 16))?;
+            ::fidl_next::Decode::decode(toppings, decoder_, (4294967295, 16))?;
 
             Ok(())
         }
@@ -6239,16 +6196,7 @@ pub mod wire {
 
             let _field = sauce.as_mut();
             ::fidl_next::Constrained::validate(_field, 16)?;
-            ::fidl_next::Decode::decode(sauce.as_mut(), decoder_, 16)?;
-
-            let sauce = unsafe { sauce.deref_unchecked() };
-
-            if sauce.len() > 16 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: sauce.len() as u64,
-                    limit: 16,
-                });
-            }
+            ::fidl_next::Decode::decode(sauce, decoder_, 16)?;
 
             Ok(())
         }
@@ -6263,22 +6211,6 @@ pub mod wire {
     pub struct ExplicitPizzaOrPasta<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ExplicitPizzaOrPasta<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pizza<'de>>() };
-                }
-
-                4 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pasta<'de>>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ExplicitPizzaOrPasta<'_> {
@@ -6400,24 +6332,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for ExplicitStrictFoo<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for ExplicitStrictFoo<'_> {
         type Constraint = ();
 
@@ -6535,24 +6449,6 @@ pub mod wire {
     pub struct ExplicitUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ExplicitUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ExplicitUnion<'_> {
@@ -6674,18 +6570,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
     }
 
-    impl Drop for FieldCollision {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for FieldCollision {
         type Constraint = ();
 
@@ -6796,24 +6680,6 @@ pub mod wire {
     pub struct FlexibleFoo<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for FlexibleFoo<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for FlexibleFoo<'_> {
@@ -6939,22 +6805,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for FlexiblePizzaOrPasta<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pizza<'de>>() };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pasta<'de>>() };
-                }
-
-                _ => (),
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for FlexiblePizzaOrPasta<'_> {
         type Constraint = ();
 
@@ -7076,30 +6926,6 @@ pub mod wire {
     pub struct FlexibleUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for FlexibleUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::String<'de>>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for FlexibleUnion<'_> {
@@ -7249,30 +7075,6 @@ pub mod wire {
     pub struct NewerSimpleUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for NewerSimpleUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int64>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::String<'de>>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for NewerSimpleUnion<'_> {
@@ -7474,7 +7276,7 @@ pub mod wire {
 
             let _field = the_union.as_mut();
 
-            ::fidl_next::Decode::decode(the_union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(the_union, decoder_, ())?;
 
             Ok(())
         }
@@ -7489,23 +7291,6 @@ pub mod wire {
     pub struct OlderSimpleUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for OlderSimpleUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int64>() };
-                }
-
-                2 => {
-                    let _ =
-                        unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Float32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for OlderSimpleUnion<'_> {
@@ -7633,22 +7418,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for PizzaOrPasta<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pizza<'de>>() };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pasta<'de>>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for PizzaOrPasta<'_> {
         type Constraint = ();
 
@@ -7766,22 +7535,6 @@ pub mod wire {
     pub struct ReverseOrdinalUnion {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for ReverseOrdinalUnion {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Uint32>() };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Uint32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ReverseOrdinalUnion {
@@ -7924,20 +7677,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for StrictBoundedUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, u8>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for StrictBoundedUnion<'_> {
         type Constraint = ();
 
@@ -8040,24 +7779,6 @@ pub mod wire {
     pub struct StrictFoo<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for StrictFoo<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for StrictFoo<'_> {
@@ -8179,22 +7900,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for StrictPizzaOrPasta<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pizza<'de>>() };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Pasta<'de>>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for StrictPizzaOrPasta<'_> {
         type Constraint = ();
 
@@ -8312,29 +8017,6 @@ pub mod wire {
     pub struct StrictSimpleUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for StrictSimpleUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ =
-                        unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Float32>() };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for StrictSimpleUnion<'_> {
@@ -8475,30 +8157,6 @@ pub mod wire {
     pub struct StrictUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for StrictUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::String<'de>>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for StrictUnion<'_> {
@@ -8697,7 +8355,7 @@ pub mod wire {
 
             let _field = x1.as_mut();
 
-            ::fidl_next::Decode::decode(x1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(x1, decoder_, ())?;
 
             Ok(())
         }
@@ -8782,7 +8440,7 @@ pub mod wire {
 
             let _field = xu.as_mut();
 
-            ::fidl_next::Decode::decode(xu.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(xu, decoder_, ())?;
 
             Ok(())
         }
@@ -8872,7 +8530,7 @@ pub mod wire {
 
             let _field = xu.as_mut();
 
-            ::fidl_next::Decode::decode(xu.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(xu, decoder_, ())?;
 
             Ok(())
         }
@@ -8890,30 +8548,6 @@ pub mod wire {
     pub struct Union<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for Union<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::String<'de>>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for Union<'_> {
@@ -9059,18 +8693,6 @@ pub mod wire {
     pub struct UnionContainingEmptyStruct<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionContainingEmptyStruct<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<crate::wire::Empty>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionContainingEmptyStruct<'_> {
@@ -9264,15 +8886,15 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = u.as_mut();
 
-            ::fidl_next::Decode::decode(u.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(u, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -9287,18 +8909,6 @@ pub mod wire {
     pub struct UnionWithAttributes<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionWithAttributes<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int64>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionWithAttributes<'_> {

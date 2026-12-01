@@ -2002,15 +2002,15 @@ pub mod wire {
 
             let _field = op.as_mut();
 
-            ::fidl_next::Decode::decode(op.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(op, decoder_, ())?;
 
             let _field = left.as_mut();
 
-            ::fidl_next::Decode::decode(left.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(left, decoder_, ())?;
 
             let _field = right.as_mut();
 
-            ::fidl_next::Decode::decode(right.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(right, decoder_, ())?;
 
             Ok(())
         }
@@ -2076,24 +2076,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for FunctionApplication<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<::fidl_next::wire::String<'de>>()
-            });
-
-            let _ = self.table.get(3)
-                .map(|envelope| unsafe {
-                    envelope.read_unchecked::<::fidl_next::wire::Vector<'de, crate::wire_optional::Expression<'de>>>()
-                });
-
-            let _ = self
-                .table
-                .get(4)
-                .map(|envelope| unsafe { envelope.read_unchecked::<crate::wire::Flags>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for FunctionApplication<'_> {
         type Constraint = ();
 
@@ -2126,64 +2108,25 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::String<'de>,
-                        >(slot.as_mut(), decoder, 100)?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::String<'de>,
+                    >(slot, decoder, 100),
 
-                        let value = unsafe {
-                            slot.deref_unchecked()
-                                .deref_unchecked::<::fidl_next::wire::String<'_>>()
-                        };
+                    3 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, crate::wire_optional::Expression<'de>>,
+                    >(slot, decoder, (5, ())),
 
-                        if value.len() > 100 {
-                            return Err(::fidl_next::DecodeError::VectorTooLong {
-                                size: value.len() as u64,
-                                limit: 100,
-                            });
-                        }
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<'de, crate::wire_optional::Expression<'de>>,
-                        >(slot.as_mut(), decoder, (5, ()))?;
-
-                        let value = unsafe {
-                            slot
-                                            .deref_unchecked()
-                                            .deref_unchecked::<
-                                                ::fidl_next::wire::Vector<'_, crate::wire_optional::Expression<'_>>
-                                            >()
-                        };
-
-                        if value.len() > 5 {
-                            return Err(::fidl_next::DecodeError::VectorTooLong {
-                                size: value.len() as u64,
-                                limit: 5,
-                            });
-                        }
-
-                        Ok(())
-                    }
-
-                    4 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, crate::wire::Flags>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    4 => ::fidl_next::wire::Envelope::decode_as::<___D, crate::wire::Flags>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -2247,30 +2190,6 @@ pub mod wire {
     pub struct Expression<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for Expression<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Uint64>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<crate::wire::OverrideTest<'de>>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<crate::wire::FunctionApplication<'de>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for Expression<'_> {
@@ -2418,18 +2337,6 @@ pub mod wire {
     pub struct UnionMember<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionMember<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<u8>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionMember<'_> {
@@ -2582,7 +2489,7 @@ pub mod wire {
 
             let _field = data.as_mut();
 
-            ::fidl_next::Decode::decode(data.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(data, decoder_, ())?;
 
             Ok(())
         }
@@ -2596,14 +2503,6 @@ pub mod wire {
     #[repr(C)]
     pub struct TableMember<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for TableMember<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope.read_unchecked::<::fidl_next::wire::Vector<'de, crate::wire::TableData>>()
-            });
-        }
     }
 
     impl ::fidl_next::Constrained for TableMember<'_> {
@@ -2638,33 +2537,14 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<'de, crate::wire::TableData>,
-                        >(slot.as_mut(), decoder, (10, ()))?;
-
-                        let value = unsafe {
-                            slot
-                                            .deref_unchecked()
-                                            .deref_unchecked::<
-                                                ::fidl_next::wire::Vector<'_, crate::wire::TableData>
-                                            >()
-                        };
-
-                        if value.len() > 10 {
-                            return Err(::fidl_next::DecodeError::VectorTooLong {
-                                size: value.len() as u64,
-                                limit: 10,
-                            });
-                        }
-
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, crate::wire::TableData>,
+                    >(slot, decoder, (10, ())),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -2779,11 +2659,11 @@ pub mod wire {
 
             let _field = union_member.as_mut();
 
-            ::fidl_next::Decode::decode(union_member.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union_member, decoder_, ())?;
 
             let _field = table_member.as_mut();
 
-            ::fidl_next::Decode::decode(table_member.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(table_member, decoder_, ())?;
 
             Ok(())
         }
@@ -2853,7 +2733,7 @@ pub mod wire {
 
             let _field = bits_member.as_mut();
 
-            ::fidl_next::Decode::decode(bits_member.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(bits_member, decoder_, ())?;
 
             Ok(())
         }

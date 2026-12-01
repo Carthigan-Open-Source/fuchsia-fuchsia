@@ -1362,7 +1362,7 @@ pub mod wire {
 
             let _field = field.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(field.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(field, decoder_, 4294967295)?;
 
             Ok(())
         }
@@ -1376,14 +1376,6 @@ pub mod wire {
     #[repr(C)]
     pub struct SensitiveTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for SensitiveTable<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<::fidl_next::wire::String<'de>>()
-            });
-        }
     }
 
     impl ::fidl_next::Constrained for SensitiveTable<'_> {
@@ -1418,18 +1410,14 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::String<'de>,
-                        >(slot.as_mut(), decoder, 4294967295)?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::String<'de>,
+                    >(slot, decoder, 4294967295),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -1465,20 +1453,6 @@ pub mod wire {
     pub struct SensitiveUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for SensitiveUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for SensitiveUnion<'_> {
@@ -1668,19 +1642,19 @@ pub mod wire {
 
             let _field = unannotated_field.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(unannotated_field.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(unannotated_field, decoder_, 4294967295)?;
 
             let _field = sensitive_struct_field.as_mut();
 
-            ::fidl_next::Decode::decode(sensitive_struct_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(sensitive_struct_field, decoder_, ())?;
 
             let _field = sensitive_table_field.as_mut();
 
-            ::fidl_next::Decode::decode(sensitive_table_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(sensitive_table_field, decoder_, ())?;
 
             let _field = sensitive_union_field.as_mut();
 
-            ::fidl_next::Decode::decode(sensitive_union_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(sensitive_union_field, decoder_, ())?;
 
             Ok(())
         }
@@ -1765,11 +1739,11 @@ pub mod wire {
 
             let _field = sensitive_field.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(sensitive_field.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(sensitive_field, decoder_, 4294967295)?;
 
             let _field = sensitive_struct_field.as_mut();
 
-            ::fidl_next::Decode::decode(sensitive_struct_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(sensitive_struct_field, decoder_, ())?;
 
             Ok(())
         }
@@ -1783,18 +1757,6 @@ pub mod wire {
     #[repr(C)]
     pub struct NonSensitiveTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for NonSensitiveTable<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<::fidl_next::wire::String<'de>>()
-            });
-
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope.read_unchecked::<crate::wire::SensitiveStruct<'de>>()
-            });
-        }
     }
 
     impl ::fidl_next::Constrained for NonSensitiveTable<'_> {
@@ -1829,27 +1791,19 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::String<'de>,
-                        >(slot.as_mut(), decoder, 4294967295)?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::String<'de>,
+                    >(slot, decoder, 4294967295),
 
-                        Ok(())
-                    }
-
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            crate::wire::SensitiveStruct<'de>,
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        crate::wire::SensitiveStruct<'de>,
+                    >(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -1902,26 +1856,6 @@ pub mod wire {
     pub struct NonSensitiveUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for NonSensitiveUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<crate::wire::SensitiveStruct<'de>>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for NonSensitiveUnion<'_> {

@@ -9,9 +9,8 @@ use munge::munge;
 
 use super::raw::RawVector;
 use crate::{
-    Constrained, Decode, DecodeError, Decoder, DecoderExt as _, Encode, EncodeError, EncodeOption,
-    Encoder, EncoderExt as _, FromWire, FromWireOption, IntoNatural, Slot, ValidationError, Wire,
-    wire,
+    Constrained, Decode, DecodeError, Decoder, Encode, EncodeError, EncodeOption, Encoder,
+    EncoderExt as _, FromWire, FromWireOption, IntoNatural, Slot, ValidationError, Wire, wire,
 };
 
 /// An optional FIDL vector
@@ -106,22 +105,18 @@ impl<'de, T> OptionalVector<'de, T> {
         D: Decoder<'de> + ?Sized,
         T: Decode<D>,
     {
-        munge!(let Self { raw: RawVector { len, mut ptr } } = slot.as_mut());
-
-        if wire::Pointer::is_encoded_present(ptr.as_mut())? {
-            if **len > max_len {
-                return Err(DecodeError::Validation(ValidationError::VectorTooLong {
-                    count: **len,
-                    limit: max_len,
-                }));
-            }
-
-            let slice = decoder.take_slice_slot::<T>(**len as usize)?;
-            wire::Pointer::set_decoded_slice(ptr, slice);
-        } else if *len != 0 {
-            return Err(DecodeError::InvalidOptionalSize(**len));
-        }
-
+        assert!(
+            align_of::<T>() <= crate::CHUNK_SIZE,
+            "attempted to take a slice slot for a type with an alignment \
+             higher than {}",
+            crate::CHUNK_SIZE,
+        );
+        // SAFETY: `OptionalVector<'de, T>` is `#[repr(transparent)]` over `RawVector<'de, T>`,
+        // which has identical layout to `RawVector<'de, u8>`.
+        let raw_slot =
+            unsafe { Slot::<RawVector<'de, u8>>::new_unchecked(slot.as_mut_ptr().cast()) };
+        let _ =
+            super::raw::decode_optional_slice_erased(raw_slot, decoder, size_of::<T>(), max_len)?;
         Ok(())
     }
 
@@ -185,25 +180,29 @@ where
         decoder: &mut D,
         constraint: Self::Constraint,
     ) -> Result<(), DecodeError> {
-        munge!(let Self { raw: RawVector { len, mut ptr } } = slot.as_mut());
+        assert!(
+            align_of::<T>() <= crate::CHUNK_SIZE,
+            "attempted to take a slice slot for a type with an alignment \
+             higher than {}",
+            crate::CHUNK_SIZE,
+        );
 
         let (length_constraint, member_constraint) = constraint;
-
-        if wire::Pointer::is_encoded_present(ptr.as_mut())? {
-            if **len > length_constraint {
-                return Err(DecodeError::Validation(ValidationError::VectorTooLong {
-                    count: **len,
-                    limit: length_constraint,
-                }));
-            }
-
-            let mut slice = decoder.take_slice_slot::<T>(**len as usize)?;
-            for i in 0..**len as usize {
+        // SAFETY: `OptionalVector<'de, T>` is `#[repr(transparent)]` over `RawVector<'de, T>`,
+        // which has identical layout to `RawVector<'de, u8>`.
+        let raw_slot =
+            unsafe { Slot::<RawVector<'de, u8>>::new_unchecked(slot.as_mut_ptr().cast()) };
+        if let Some((chunks_ptr, len)) = super::raw::decode_optional_slice_erased(
+            raw_slot,
+            decoder,
+            size_of::<T>(),
+            length_constraint,
+        )? {
+            // SAFETY: `chunks_ptr` is 8-aligned and points to `len` slots of `T`.
+            let mut slice = unsafe { Slot::<[T]>::new_slice_unchecked(chunks_ptr.cast(), len) };
+            for i in 0..len {
                 T::decode(slice.index(i), decoder, member_constraint)?;
             }
-            wire::Pointer::set_decoded_slice(ptr, slice);
-        } else if *len != 0 {
-            return Err(DecodeError::InvalidOptionalSize(**len));
         }
 
         Ok(())

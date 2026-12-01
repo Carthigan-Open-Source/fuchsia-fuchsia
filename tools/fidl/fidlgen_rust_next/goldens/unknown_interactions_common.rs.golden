@@ -13151,7 +13151,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -13167,18 +13167,6 @@ pub mod wire {
     pub struct UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -13300,15 +13288,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsAjarDriverProtocolStrictTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsAjarDriverProtocolStrictTwoWayTableResponse<'_>
     {
@@ -13346,19 +13325,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -13473,7 +13448,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -13491,18 +13466,6 @@ pub mod wire {
     pub struct UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsAjarDriverProtocolStrictTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -13624,15 +13587,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsAjarDriverProtocolStrictTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsAjarDriverProtocolStrictTwoWayTableErrResponse<'_>
     {
@@ -13670,19 +13624,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -13787,7 +13737,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -13802,18 +13752,6 @@ pub mod wire {
     pub struct UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolStrictTwoWayUnionResponse<'_> {
@@ -13936,15 +13874,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsAjarProtocolStrictTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolStrictTwoWayTableResponse<'_> {
         type Constraint = ();
 
@@ -13980,19 +13909,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -14100,7 +14025,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -14115,18 +14040,6 @@ pub mod wire {
     pub struct UnknownInteractionsAjarProtocolStrictTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsAjarProtocolStrictTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolStrictTwoWayUnionErrResponse<'_> {
@@ -14246,15 +14159,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsAjarProtocolStrictTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolStrictTwoWayTableErrResponse<'_> {
         type Constraint = ();
 
@@ -14290,19 +14194,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -14404,7 +14304,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -14419,18 +14319,6 @@ pub mod wire {
     pub struct UnknownInteractionsAjarProtocolStrictEventUnionRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsAjarProtocolStrictEventUnionRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolStrictEventUnionRequest<'_> {
@@ -14549,15 +14437,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsAjarProtocolStrictEventTableRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolStrictEventTableRequest<'_> {
         type Constraint = ();
 
@@ -14591,19 +14470,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -14703,7 +14578,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -14718,18 +14593,6 @@ pub mod wire {
     pub struct UnknownInteractionsAjarProtocolFlexibleEventUnionRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsAjarProtocolFlexibleEventUnionRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolFlexibleEventUnionRequest<'_> {
@@ -14852,15 +14715,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsAjarProtocolFlexibleEventTableRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsAjarProtocolFlexibleEventTableRequest<'_> {
         type Constraint = ();
 
@@ -14896,19 +14750,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -15017,7 +14867,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -15035,18 +14885,6 @@ pub mod wire {
     pub struct UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -15168,15 +15006,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsClosedDriverProtocolStrictTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsClosedDriverProtocolStrictTwoWayTableResponse<'_>
     {
@@ -15214,19 +15043,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -15343,7 +15168,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -15361,18 +15186,6 @@ pub mod wire {
     pub struct UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsClosedDriverProtocolStrictTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -15495,15 +15308,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsClosedDriverProtocolStrictTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsClosedDriverProtocolStrictTwoWayTableErrResponse<'_>
     {
@@ -15542,19 +15346,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -15662,7 +15462,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -15677,18 +15477,6 @@ pub mod wire {
     pub struct UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsClosedProtocolStrictTwoWayUnionResponse<'_> {
@@ -15811,15 +15599,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsClosedProtocolStrictTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsClosedProtocolStrictTwoWayTableResponse<'_> {
         type Constraint = ();
 
@@ -15855,19 +15634,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -15975,7 +15750,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -15991,18 +15766,6 @@ pub mod wire {
     pub struct UnknownInteractionsClosedProtocolStrictTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsClosedProtocolStrictTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -16124,15 +15887,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsClosedProtocolStrictTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsClosedProtocolStrictTwoWayTableErrResponse<'_>
     {
@@ -16170,19 +15924,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -16287,7 +16037,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -16302,18 +16052,6 @@ pub mod wire {
     pub struct UnknownInteractionsClosedProtocolStrictEventUnionRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsClosedProtocolStrictEventUnionRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsClosedProtocolStrictEventUnionRequest<'_> {
@@ -16436,15 +16174,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsClosedProtocolStrictEventTableRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsClosedProtocolStrictEventTableRequest<'_> {
         type Constraint = ();
 
@@ -16480,19 +16209,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -16597,7 +16322,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -16612,18 +16337,6 @@ pub mod wire {
     pub struct UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsDriverProtocolStrictTwoWayUnionResponse<'_> {
@@ -16746,15 +16459,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsDriverProtocolStrictTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsDriverProtocolStrictTwoWayTableResponse<'_> {
         type Constraint = ();
 
@@ -16790,19 +16494,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -16910,7 +16610,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -16926,18 +16626,6 @@ pub mod wire {
     pub struct UnknownInteractionsDriverProtocolStrictTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsDriverProtocolStrictTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -17059,15 +16747,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsDriverProtocolStrictTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsDriverProtocolStrictTwoWayTableErrResponse<'_>
     {
@@ -17105,19 +16784,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -17228,7 +16903,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -17244,18 +16919,6 @@ pub mod wire {
     pub struct UnknownInteractionsDriverProtocolFlexibleTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsDriverProtocolFlexibleTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsDriverProtocolFlexibleTwoWayUnionResponse<'_> {
@@ -17375,15 +17038,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsDriverProtocolFlexibleTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsDriverProtocolFlexibleTwoWayTableResponse<'_> {
         type Constraint = ();
 
@@ -17419,19 +17073,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -17539,7 +17189,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -17555,18 +17205,6 @@ pub mod wire {
     pub struct UnknownInteractionsDriverProtocolFlexibleTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsDriverProtocolFlexibleTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained
@@ -17688,15 +17326,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsDriverProtocolFlexibleTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained
         for UnknownInteractionsDriverProtocolFlexibleTwoWayTableErrResponse<'_>
     {
@@ -17734,19 +17363,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -17851,7 +17476,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -17866,18 +17491,6 @@ pub mod wire {
     pub struct UnknownInteractionsProtocolStrictTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsProtocolStrictTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolStrictTwoWayUnionResponse<'_> {
@@ -17996,15 +17609,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsProtocolStrictTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolStrictTwoWayTableResponse<'_> {
         type Constraint = ();
 
@@ -18038,19 +17642,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -18153,7 +17753,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -18168,18 +17768,6 @@ pub mod wire {
     pub struct UnknownInteractionsProtocolStrictTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsProtocolStrictTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolStrictTwoWayUnionErrResponse<'_> {
@@ -18300,15 +17888,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsProtocolStrictTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolStrictTwoWayTableErrResponse<'_> {
         type Constraint = ();
 
@@ -18342,19 +17921,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -18459,7 +18034,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -18474,18 +18049,6 @@ pub mod wire {
     pub struct UnknownInteractionsProtocolFlexibleTwoWayUnionResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsProtocolFlexibleTwoWayUnionResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolFlexibleTwoWayUnionResponse<'_> {
@@ -18604,15 +18167,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsProtocolFlexibleTwoWayTableResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolFlexibleTwoWayTableResponse<'_> {
         type Constraint = ();
 
@@ -18646,19 +18200,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -18764,7 +18314,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -18779,18 +18329,6 @@ pub mod wire {
     pub struct UnknownInteractionsProtocolFlexibleTwoWayUnionErrResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsProtocolFlexibleTwoWayUnionErrResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolFlexibleTwoWayUnionErrResponse<'_> {
@@ -18913,15 +18451,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsProtocolFlexibleTwoWayTableErrResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolFlexibleTwoWayTableErrResponse<'_> {
         type Constraint = ();
 
@@ -18957,19 +18486,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -19070,7 +18595,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -19085,18 +18610,6 @@ pub mod wire {
     pub struct UnknownInteractionsProtocolStrictEventUnionRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsProtocolStrictEventUnionRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolStrictEventUnionRequest<'_> {
@@ -19214,15 +18727,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsProtocolStrictEventTableRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolStrictEventTableRequest<'_> {
         type Constraint = ();
 
@@ -19256,19 +18760,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -19368,7 +18868,7 @@ pub mod wire {
 
             let _field = some_field.as_mut();
 
-            ::fidl_next::Decode::decode(some_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_field, decoder_, ())?;
 
             Ok(())
         }
@@ -19383,18 +18883,6 @@ pub mod wire {
     pub struct UnknownInteractionsProtocolFlexibleEventUnionRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnknownInteractionsProtocolFlexibleEventUnionRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolFlexibleEventUnionRequest<'_> {
@@ -19513,15 +19001,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for UnknownInteractionsProtocolFlexibleEventTableRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for UnknownInteractionsProtocolFlexibleEventTableRequest<'_> {
         type Constraint = ();
 
@@ -19555,19 +19034,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }

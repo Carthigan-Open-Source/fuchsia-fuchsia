@@ -376,12 +376,12 @@ pub mod wire {
 
             let _field = field_of_u32.as_mut();
 
-            ::fidl_next::Decode::decode(field_of_u32.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(field_of_u32, decoder_, ())?;
 
             let _field = field_of_vec_of_strings.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
             ::fidl_next::Decode::decode(
-                field_of_vec_of_strings.as_mut(),
+                field_of_vec_of_strings,
                 decoder_,
                 (4294967295, 4294967295),
             )?;
@@ -389,68 +389,34 @@ pub mod wire {
             let _field = field_of_vec_of_strings_at_most_nine.as_mut();
             ::fidl_next::Constrained::validate(_field, (9, 4294967295))?;
             ::fidl_next::Decode::decode(
-                field_of_vec_of_strings_at_most_nine.as_mut(),
+                field_of_vec_of_strings_at_most_nine,
                 decoder_,
                 (9, 4294967295),
             )?;
 
-            let field_of_vec_of_strings_at_most_nine =
-                unsafe { field_of_vec_of_strings_at_most_nine.deref_unchecked() };
-
-            if field_of_vec_of_strings_at_most_nine.len() > 9 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: field_of_vec_of_strings_at_most_nine.len() as u64,
-                    limit: 9,
-                });
-            }
-
             let _field = field_of_vec_of_strings_at_most_5.as_mut();
             ::fidl_next::Constrained::validate(_field, (5, 4294967295))?;
             ::fidl_next::Decode::decode(
-                field_of_vec_of_strings_at_most_5.as_mut(),
+                field_of_vec_of_strings_at_most_5,
                 decoder_,
                 (5, 4294967295),
             )?;
 
-            let field_of_vec_of_strings_at_most_5 =
-                unsafe { field_of_vec_of_strings_at_most_5.deref_unchecked() };
-
-            if field_of_vec_of_strings_at_most_5.len() > 5 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: field_of_vec_of_strings_at_most_5.len() as u64,
-                    limit: 5,
-                });
-            }
-
             let _field = field_of_vec_of_ref_me_at_most_5.as_mut();
             ::fidl_next::Constrained::validate(_field, (5, ()))?;
-            ::fidl_next::Decode::decode(
-                field_of_vec_of_ref_me_at_most_5.as_mut(),
-                decoder_,
-                (5, ()),
-            )?;
-
-            let field_of_vec_of_ref_me_at_most_5 =
-                unsafe { field_of_vec_of_ref_me_at_most_5.deref_unchecked() };
-
-            if field_of_vec_of_ref_me_at_most_5.len() > 5 {
-                return Err(::fidl_next::DecodeError::VectorTooLong {
-                    size: field_of_vec_of_ref_me_at_most_5.len() as u64,
-                    limit: 5,
-                });
-            }
+            ::fidl_next::Decode::decode(field_of_vec_of_ref_me_at_most_5, decoder_, (5, ()))?;
 
             let _field = field_of_channel.as_mut();
 
-            ::fidl_next::Decode::decode(field_of_channel.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(field_of_channel, decoder_, ())?;
 
             let _field = field_of_client_end.as_mut();
 
-            ::fidl_next::Decode::decode(field_of_client_end.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(field_of_client_end, decoder_, ())?;
 
             let _field = field_of_nullable_client_end.as_mut();
 
-            ::fidl_next::Decode::decode(field_of_nullable_client_end.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(field_of_nullable_client_end, decoder_, ())?;
 
             Ok(())
         }

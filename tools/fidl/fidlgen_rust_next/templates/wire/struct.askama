@@ -101,44 +101,7 @@ where
             and all validation functions will cope with arbitrary bytes. #}
             let _field = {{ member_name }}.as_mut();
             {{ self.validate(member.ty, "_field") }}
-            ::fidl_next::Decode::decode({{ member_name }}.as_mut(), decoder_, {{ self.constraint(member.ty) }})?;
-            {# type check #}
-            {% match member.ty.kind %}
-                {% when TypeKind::Array { element_count, element_type, .. } %}
-                {% when TypeKind::Vector { element_count, element_type, nullable, .. } %}
-                    {% if let Some(limit) = element_count %}
-                        let {{ member_name }} = unsafe { {{ member_name }}.deref_unchecked() };
-                        {% if nullable %}
-                            if let Some({{ member_name }}) = {{ member_name }}.as_ref() {
-                        {% endif %}
-                                if {{ member_name }}.len() > {{ limit }} {
-                                    return Err(::fidl_next::DecodeError::VectorTooLong {
-                                        size: {{ member_name }}.len() as u64,
-                                        limit: {{ limit }},
-                                    });
-                                }
-                        {% if nullable %}
-                            }
-                        {% endif %}
-                    {% endif %}
-                {% when TypeKind::String { element_count, nullable } %}
-                    {% if let Some(limit) = element_count %}
-                        let {{ member_name }} = unsafe { {{ member_name }}.deref_unchecked() };
-                        {% if nullable %}
-                            if let Some({{ member_name }}) = {{ member_name }}.as_ref() {
-                        {% endif %}
-                                if {{ member_name }}.len() > {{ limit }} {
-                                    return Err(::fidl_next::DecodeError::VectorTooLong {
-                                        size: {{ member_name }}.len() as u64,
-                                        limit: {{ limit }},
-                                    });
-                                }
-                        {% if nullable %}
-                            }
-                        {% endif %}
-                    {% endif %}
-                {% else %} {# todo #}
-            {% endmatch %}
+            ::fidl_next::Decode::decode({{ member_name }}, decoder_, {{ self.constraint(member.ty) }})?;
         {% endfor %}
         Ok(())
     }

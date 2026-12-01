@@ -524,10 +524,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for EmptyResourceTable<'de> {
-        fn drop(&mut self) {}
-    }
-
     impl ::fidl_next::Constrained for EmptyResourceTable<'_> {
         type Constraint = ();
 
@@ -561,7 +557,7 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
@@ -591,14 +587,6 @@ pub mod wire {
     pub struct EmptyResourceUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for EmptyResourceUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for EmptyResourceUnion<'_> {
@@ -727,18 +715,14 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::fuchsia::Vmo,
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::fuchsia::Vmo,
+                    >(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -1018,31 +1002,27 @@ pub mod wire {
 
             let _field = normal_handle.as_mut();
 
-            ::fidl_next::Decode::decode(normal_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(normal_handle, decoder_, ())?;
 
             let _field = handle_in_vec.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(handle_in_vec.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(handle_in_vec, decoder_, (4294967295, ()))?;
 
             let _field = handle_in_array.as_mut();
 
-            ::fidl_next::Decode::decode(handle_in_array.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(handle_in_array, decoder_, ())?;
 
             let _field = handle_in_mixed_vec_array.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(
-                handle_in_mixed_vec_array.as_mut(),
-                decoder_,
-                (4294967295, ()),
-            )?;
+            ::fidl_next::Decode::decode(handle_in_mixed_vec_array, decoder_, (4294967295, ()))?;
 
             let _field = table_with_handle.as_mut();
 
-            ::fidl_next::Decode::decode(table_with_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(table_with_handle, decoder_, ())?;
 
             let _field = union_with_handle.as_mut();
 
-            ::fidl_next::Decode::decode(union_with_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union_with_handle, decoder_, ())?;
 
             Ok(())
         }

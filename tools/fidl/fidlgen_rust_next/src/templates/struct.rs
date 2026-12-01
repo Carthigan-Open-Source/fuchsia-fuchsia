@@ -7,7 +7,7 @@ use core::ops::Deref;
 use askama::Template;
 
 use super::{Context, Contextual};
-use fidl_ir::{Struct, TypeKind};
+use fidl_ir::Struct;
 use fidlgen::TypeShapeExt as _;
 use fidlgen::rust::RustIdent as _;
 

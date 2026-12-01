@@ -130,6 +130,28 @@ pub trait DecoderExt<'de> {
         T: Decode<Self>;
 }
 
+#[inline(never)]
+pub(crate) fn take_slice_slot_erased<'de, D: Decoder<'de> + ?Sized>(
+    decoder: &mut D,
+    elem_size: usize,
+    len: usize,
+) -> Result<*mut u8, DecodeError> {
+    let slice_byte_length = elem_size.checked_mul(len).ok_or(DecodeError::InsufficientData)?;
+    let chunk_count = slice_byte_length.div_ceil(CHUNK_SIZE);
+    let chunk_length = chunk_count.checked_mul(CHUNK_SIZE).ok_or(DecodeError::InsufficientData)?;
+    let padding_length = chunk_length - slice_byte_length;
+    let chunks_ptr = decoder.take_chunks(chunk_count)?.as_mut_ptr().cast::<u8>();
+    // SAFETY: The padding pointer falls within the chunks returned by `take_chunks`,
+    // which we have exclusive access to.
+    let padding: &[u8] =
+        unsafe { core::slice::from_raw_parts(chunks_ptr.add(slice_byte_length), padding_length) };
+    if padding.iter().any(|byte| *byte != 0) {
+        return Err(DecodeError::InvalidPadding);
+    }
+
+    Ok(chunks_ptr)
+}
+
 impl<'de, D: Decoder<'de> + ?Sized> DecoderExt<'de> for D {
     fn take_slot<T>(&mut self) -> Result<Slot<'de, T>, DecodeError> {
         // TODO: might be able to move this into a const for guaranteed const
@@ -154,26 +176,9 @@ impl<'de, D: Decoder<'de> + ?Sized> DecoderExt<'de> for D {
              higher than {CHUNK_SIZE}",
         );
 
-        let slice_byte_length =
-            size_of::<T>().checked_mul(len).ok_or(DecodeError::InsufficientData)?;
-        let chunk_count = slice_byte_length.div_ceil(CHUNK_SIZE);
-        let chunk_length =
-            chunk_count.checked_mul(CHUNK_SIZE).ok_or(DecodeError::InsufficientData)?;
-        let padding_length = chunk_length - slice_byte_length;
-        let chunks_ptr = self.take_chunks(chunk_count)?.as_mut_ptr();
-        // SAFETY: The padding pointer falls within the chunks returned by `take_chunks`,
-        // which we have exclusive access to.
-        let padding: &[u8] = unsafe {
-            core::slice::from_raw_parts(
-                chunks_ptr.cast::<u8>().add(slice_byte_length),
-                padding_length,
-            )
-        };
-        if padding.iter().any(|byte| *byte != 0) {
-            return Err(DecodeError::InvalidPadding);
-        }
+        let chunks_ptr = take_slice_slot_erased(self, size_of::<T>(), len)?;
 
-        // SAFETY: `result` is at least 8-aligned and points to at least enough
+        // SAFETY: `chunks_ptr` is at least 8-aligned and points to at least enough
         // bytes for a slice of `T` of length `len`.
         unsafe { Ok(Slot::new_slice_unchecked(chunks_ptr.cast(), len)) }
     }

@@ -10,8 +10,8 @@ use munge::munge;
 use crate::decoder::InternalHandleDecoder;
 use crate::encoder::InternalHandleEncoder;
 use crate::{
-    CHUNK_SIZE, Constrained, Decode, DecodeError, Decoder, DecoderExt as _, Encode, EncodeError,
-    Encoder, EncoderExt as _, Slot, ValidationError, Wire, wire,
+    CHUNK_SIZE, Constrained, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder,
+    EncoderExt as _, Slot, ValidationError, Wire, wire,
 };
 
 #[derive(Clone, Copy)]
@@ -212,7 +212,6 @@ impl Envelope {
         unsafe { self.zero == [0; 8] }
     }
 
-    #[inline]
     fn out_of_line_chunks(
         maybe_num_bytes: Slot<'_, wire::Uint32>,
         flags: Slot<'_, wire::Uint16>,
@@ -233,12 +232,8 @@ impl Envelope {
         }
     }
 
-    /// Decodes and discards a static type in an envelope.
-    #[inline]
-    pub fn decode_unknown_static<D: InternalHandleDecoder + ?Sized>(
-        slot: Slot<'_, Self>,
-        decoder: &mut D,
-    ) -> Result<(), DecodeError> {
+    #[inline(never)]
+    fn decode_header(slot: Slot<'_, Self>) -> Result<(usize, Option<usize>), DecodeError> {
         // `unsafe` block required in the next version of munge
         #[allow(unused_unsafe)]
         // SAFETY: `slot` is a valid `Slot` of `Envelope`. Destructuring it is safe.
@@ -254,77 +249,42 @@ impl Envelope {
             } = encoded;
         }
 
-        if let Some(count) = Self::out_of_line_chunks(maybe_num_bytes, flags)? {
-            return Err(DecodeError::ExpectedInline(count * CHUNK_SIZE));
-        }
-
-        decoder.__internal_take_handles(**num_handles as usize)?;
-
-        Ok(())
+        let num_handles = **num_handles as usize;
+        let out_of_line_chunks = Self::out_of_line_chunks(maybe_num_bytes, flags)?;
+        Ok((num_handles, out_of_line_chunks))
     }
 
-    /// Decodes and discards an unknown value in an envelope.
-    #[inline]
-    pub fn decode_unknown<'de, D: Decoder<'de> + ?Sized>(
-        slot: Slot<'_, Self>,
-        decoder: &mut D,
+    #[inline(never)]
+    fn check_handles_consumed(
+        handles_before: usize,
+        handles_after: usize,
+        expected: usize,
     ) -> Result<(), DecodeError> {
-        // `unsafe` block required in the next version of munge
-        #[allow(unused_unsafe)]
-        // SAFETY: `slot` is a valid `Slot` of `Envelope`. Destructuring it is safe.
-        let encoded = unsafe {
-            munge!(let Self { encoded } = slot);
-            encoded
-        };
-        munge! {
-            let Encoded {
-                maybe_num_bytes,
-                num_handles,
-                flags,
-            } = encoded;
+        let actual = handles_before - handles_after;
+        if actual != expected {
+            return Err(DecodeError::IncorrectNumberOfHandlesConsumed { expected, actual });
         }
-
-        if let Some(count) = Self::out_of_line_chunks(maybe_num_bytes, flags)? {
-            decoder.take_chunks(count)?;
-        }
-
-        decoder.__internal_take_handles(**num_handles as usize)?;
-
         Ok(())
     }
 
-    /// Decodes a value of a known type from an envelope.
-    #[inline]
-    pub fn decode_as_static<D: InternalHandleDecoder + ?Sized, T: Decode<D>>(
+    #[inline(never)]
+    unsafe fn decode_as_static_erased<D: InternalHandleDecoder + ?Sized>(
         mut slot: Slot<'_, Self>,
         decoder: &mut D,
-        constraint: T::Constraint,
+        size: usize,
+        constraint: *const (),
+        decode_fn: unsafe fn(*mut (), &mut D, *const ()) -> Result<(), DecodeError>,
     ) -> Result<(), DecodeError> {
-        // `unsafe` block required in the next version of munge
-        #[allow(unused_unsafe)]
-        // SAFETY: `slot` is a valid `Slot` of `Envelope`. Destructuring it is safe.
-        let encoded = unsafe {
-            munge!(let Self { encoded } = slot.as_mut());
-            encoded
-        };
-        munge! {
-            let Encoded {
-                maybe_num_bytes,
-                num_handles,
-                flags,
-            } = encoded;
-        }
-
         let handles_before = decoder.__internal_handles_remaining();
-        let num_handles = **num_handles as usize;
+        let (num_handles, out_of_line_chunks) = Self::decode_header(slot.as_mut())?;
 
-        if let Some(count) = Self::out_of_line_chunks(maybe_num_bytes, flags)? {
+        if let Some(count) = out_of_line_chunks {
             return Err(DecodeError::ExpectedInline(count * CHUNK_SIZE));
         }
 
         // Decode inline value
-        if size_of::<T>() > INLINE_SIZE {
-            return Err(DecodeError::InlineValueTooBig(size_of::<T>()));
+        if size > INLINE_SIZE {
+            return Err(DecodeError::InlineValueTooBig(size));
         }
         // `unsafe` block required in the next version of munge
         #[allow(unused_unsafe)]
@@ -333,56 +293,40 @@ impl Envelope {
             munge!(let Self { decoded_inline } = slot);
             decoded_inline
         };
-        // SAFETY: `decoded_inline` is a slot for `[MaybeUninit<u8>; 4]` inside `Envelope`.
-        // We cast its pointer to `*mut T`. Since `size_of::<T>() <= 4` and `Envelope` is aligned
-        // to 8, the pointer is valid and aligned for `T`.
-        let mut slot = unsafe { Slot::<T>::new_unchecked(decoded_inline.as_mut_ptr().cast()) };
-        T::decode(slot.as_mut(), decoder, constraint)?;
+        // SAFETY: `decoded_inline` is a 4-byte 8-aligned slot inside `Envelope` and `size <= 4`.
+        // The caller guarantees `decode_fn` and `constraint` match the target type of size `size`.
+        unsafe { decode_fn(decoded_inline.as_mut_ptr().cast(), decoder, constraint)? };
 
-        let handles_consumed = handles_before - decoder.__internal_handles_remaining();
-        if handles_consumed != num_handles {
-            return Err(DecodeError::IncorrectNumberOfHandlesConsumed {
-                expected: num_handles,
-                actual: handles_consumed,
-            });
-        }
-
-        Ok(())
+        Self::check_handles_consumed(
+            handles_before,
+            decoder.__internal_handles_remaining(),
+            num_handles,
+        )
     }
 
-    /// Decodes a value of a known type from an envelope.
-    #[inline]
-    pub fn decode_as<'de, D: Decoder<'de> + ?Sized, T: Decode<D>>(
+    #[inline(never)]
+    unsafe fn decode_as_erased<'de, D: Decoder<'de> + ?Sized>(
         mut slot: Slot<'_, Self>,
         decoder: &mut D,
-        constraint: T::Constraint,
+        size: usize,
+        constraint: *const (),
+        decode_fn: unsafe fn(*mut (), &mut D, *const ()) -> Result<(), DecodeError>,
     ) -> Result<(), DecodeError> {
-        // `unsafe` block required in the next version of munge
-        #[allow(unused_unsafe)]
-        // SAFETY: `slot` is a valid `Slot` of `Envelope`. Destructuring it is safe.
-        let encoded = unsafe {
-            munge!(let Self { encoded } = slot.as_mut());
-            encoded
-        };
-        munge! {
-            let Encoded {
-                mut maybe_num_bytes,
-                num_handles,
-                flags,
-            } = encoded;
-        }
-
         let handles_before = decoder.__internal_handles_remaining();
-        let num_handles = **num_handles as usize;
+        let (num_handles, out_of_line_chunks) = Self::decode_header(slot.as_mut())?;
 
-        let out_of_line_chunks = Self::out_of_line_chunks(maybe_num_bytes.as_mut(), flags)?;
-        if let Some(_count) = out_of_line_chunks {
+        if let Some(count) = out_of_line_chunks {
+            if size <= INLINE_SIZE {
+                return Err(DecodeError::ExpectedInline(count * CHUNK_SIZE));
+            }
             // Decode out-of-line value
             // TODO: set cap on decoder to make sure that the envelope doesn't decode more bytes
             // than it claims that it will
-            let mut value_slot = decoder.take_slot::<T>()?;
-            let value_ptr = value_slot.as_mut_ptr();
-            T::decode(value_slot, decoder, constraint)?;
+            let chunks = decoder.take_chunks(size.div_ceil(CHUNK_SIZE))?;
+            let value_ptr = chunks.as_mut_ptr().cast::<()>();
+            // SAFETY: `value_ptr` is 8-aligned and points to at least `size` bytes.
+            // The caller guarantees `decode_fn` and `constraint` match the target type of size `size`.
+            unsafe { decode_fn(value_ptr, decoder, constraint)? };
 
             // `unsafe` block required in the next version of munge
             #[allow(unused_unsafe)]
@@ -391,13 +335,13 @@ impl Envelope {
                 munge!(let Self { decoded_out_of_line } = slot);
                 decoded_out_of_line
             };
-            // SAFETY: Identical to `ptr.write(value_ptr.cast())`, but raw
+            // SAFETY: Identical to `ptr.write(value_ptr)`, but raw
             // pointers don't currently implement `IntoBytes`.
-            unsafe { decoded_out_of_line.as_mut_ptr().write(value_ptr.cast()) };
+            unsafe { decoded_out_of_line.as_mut_ptr().write(value_ptr) };
         } else {
             // Decode inline value
-            if size_of::<T>() > INLINE_SIZE {
-                return Err(DecodeError::InlineValueTooBig(size_of::<T>()));
+            if size > INLINE_SIZE {
+                return Err(DecodeError::InlineValueTooBig(size));
             }
             // `unsafe` block required in the next version of munge
             #[allow(unused_unsafe)]
@@ -406,22 +350,118 @@ impl Envelope {
                 munge!(let Self { decoded_inline } = slot);
                 decoded_inline
             };
-            // SAFETY: `decoded_inline` is a slot for `[MaybeUninit<u8>; 4]` inside `Envelope`. We
-            // cast its pointer to `*mut T`. Since `size_of::<T>() <= 4` and `Envelope` is aligned
-            // to 8, the pointer is valid and aligned for `T`.
-            let mut slot = unsafe { Slot::<T>::new_unchecked(decoded_inline.as_mut_ptr().cast()) };
-            T::decode(slot.as_mut(), decoder, constraint)?;
+            // SAFETY: `decoded_inline` is a 4-byte 8-aligned slot inside `Envelope` and `size <= 4`.
+            // The caller guarantees `decode_fn` and `constraint` match the target type of size `size`.
+            unsafe { decode_fn(decoded_inline.as_mut_ptr().cast(), decoder, constraint)? };
         }
 
-        let handles_consumed = handles_before - decoder.__internal_handles_remaining();
-        if handles_consumed != num_handles {
-            return Err(DecodeError::IncorrectNumberOfHandlesConsumed {
-                expected: num_handles,
-                actual: handles_consumed,
-            });
+        Self::check_handles_consumed(
+            handles_before,
+            decoder.__internal_handles_remaining(),
+            num_handles,
+        )
+    }
+
+    /// Decodes and discards a static type in an envelope.
+    pub fn decode_unknown_static<D: InternalHandleDecoder + ?Sized>(
+        slot: Slot<'_, Self>,
+        decoder: &mut D,
+    ) -> Result<(), DecodeError> {
+        let (num_handles, out_of_line_chunks) = Self::decode_header(slot)?;
+        if let Some(count) = out_of_line_chunks {
+            return Err(DecodeError::ExpectedInline(count * CHUNK_SIZE));
         }
+
+        decoder.__internal_take_handles(num_handles)?;
 
         Ok(())
+    }
+
+    /// Decodes and discards an unknown value in an envelope.
+    pub fn decode_unknown<'de, D: Decoder<'de> + ?Sized>(
+        slot: Slot<'_, Self>,
+        decoder: &mut D,
+    ) -> Result<(), DecodeError> {
+        let (num_handles, out_of_line_chunks) = Self::decode_header(slot)?;
+        if let Some(count) = out_of_line_chunks {
+            decoder.take_chunks(count)?;
+        }
+
+        decoder.__internal_take_handles(num_handles)?;
+
+        Ok(())
+    }
+
+    /// Decodes a value of a known type from an envelope.
+    pub fn decode_as_static<D: InternalHandleDecoder + ?Sized, T: Decode<D>>(
+        slot: Slot<'_, Self>,
+        decoder: &mut D,
+        constraint: T::Constraint,
+    ) -> Result<(), DecodeError> {
+        unsafe fn decode_thunk<D: InternalHandleDecoder + ?Sized, T: Decode<D>>(
+            ptr: *mut (),
+            decoder: &mut D,
+            constraint: *const (),
+        ) -> Result<(), DecodeError> {
+            // SAFETY: `ptr` points to a valid aligned slot for `T`, and `constraint` points to a
+            // valid `T::Constraint`.
+            let slot = unsafe { Slot::<T>::new_unchecked(ptr.cast()) };
+            // SAFETY: `constraint` points to a valid `T::Constraint`.
+            let constraint = unsafe { *constraint.cast::<T::Constraint>() };
+            T::decode(slot, decoder, constraint)
+        }
+
+        assert!(
+            align_of::<T>() <= CHUNK_SIZE,
+            "attempted to take a slot for a type with an alignment higher than {CHUNK_SIZE}",
+        );
+
+        // SAFETY: `decode_thunk` expects a valid aligned `T` slot and `&T::Constraint`.
+        unsafe {
+            Self::decode_as_static_erased(
+                slot,
+                decoder,
+                size_of::<T>(),
+                (&constraint as *const T::Constraint).cast(),
+                decode_thunk::<D, T>,
+            )
+        }
+    }
+
+    /// Decodes a value of a known type from an envelope.
+    pub fn decode_as<'de, D: Decoder<'de> + ?Sized, T: Decode<D>>(
+        slot: Slot<'_, Self>,
+        decoder: &mut D,
+        constraint: T::Constraint,
+    ) -> Result<(), DecodeError> {
+        unsafe fn decode_thunk<'de, D: Decoder<'de> + ?Sized, T: Decode<D>>(
+            ptr: *mut (),
+            decoder: &mut D,
+            constraint: *const (),
+        ) -> Result<(), DecodeError> {
+            // SAFETY: `ptr` points to a valid aligned slot for `T`, and `constraint` points to a
+            // valid `T::Constraint`.
+            let slot = unsafe { Slot::<T>::new_unchecked(ptr.cast()) };
+            // SAFETY: `constraint` points to a valid `T::Constraint`.
+            let constraint = unsafe { *constraint.cast::<T::Constraint>() };
+            T::decode(slot, decoder, constraint)
+        }
+
+        assert!(
+            align_of::<T>() <= CHUNK_SIZE,
+            "attempted to take a slot for a type with an alignment higher than {CHUNK_SIZE}",
+        );
+
+        // SAFETY: `decode_thunk` expects a valid aligned `T` slot and `&T::Constraint`.
+        unsafe {
+            Self::decode_as_erased(
+                slot,
+                decoder,
+                size_of::<T>(),
+                (&constraint as *const T::Constraint).cast(),
+                decode_thunk::<D, T>,
+            )
+        }
     }
 
     /// Returns a pointer to the value contained in the envelope.

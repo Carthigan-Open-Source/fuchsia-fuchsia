@@ -5,24 +5,24 @@ pub struct {{ name }}{{ de }} {
     pub(crate) _phantom: ::core::marker::PhantomData<{{ phantom }}>,
 }
 
+{% if self.needs_drop() %}
 impl{{ de }} Drop for {{ name }}{{ de }} {
     fn drop(&mut self) {
         match self.raw.ordinal() {
             {% for member in union_.members %}
-                {{ member.ordinal }} => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<{{ self.wire_type(member.ty, member.from_alias.as_ref()) }}>()
-                    };
-                },
+                {% if self.member_has_resources(member.ty) %}
+                    {{ member.ordinal }} => {
+                        let _ = unsafe {
+                            self.raw.get().read_unchecked::<{{ self.wire_type(member.ty, member.from_alias.as_ref()) }}>()
+                        };
+                    },
+                {% endif %}
             {% endfor %}
-            {% if union_.is_strict %}
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            {% else %}
-                _ => (),
-            {% endif %}
+            _ => (),
         }
     }
 }
+{% endif %}
 
 impl ::fidl_next::Constrained for {{ name }}{{ infer }} {
     type Constraint = ();

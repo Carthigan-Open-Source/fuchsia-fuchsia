@@ -7,7 +7,7 @@ use core::ptr::slice_from_raw_parts_mut;
 
 use munge::munge;
 
-use crate::{Constrained, Slot, ValidationError, Wire, wire};
+use crate::{Constrained, DecodeError, Decoder, Slot, ValidationError, Wire, wire};
 
 #[repr(C)]
 pub struct RawVector<'de, T> {
@@ -65,5 +65,64 @@ impl<T> RawVector<'_, T> {
 
     pub fn as_slice_ptr(&self) -> *mut [T] {
         slice_from_raw_parts_mut(self.as_ptr(), self.len() as usize)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn decode_required_slice_erased<'de, D: Decoder<'de> + ?Sized>(
+    mut slot: Slot<'_, RawVector<'de, u8>>,
+    decoder: &mut D,
+    elem_size: usize,
+    length_constraint: u64,
+) -> Result<(*mut u8, usize), DecodeError> {
+    munge!(let RawVector { len, mut ptr } = slot.as_mut());
+
+    if **len > length_constraint {
+        return Err(DecodeError::Validation(ValidationError::VectorTooLong {
+            count: **len,
+            limit: length_constraint,
+        }));
+    }
+
+    if !wire::Pointer::is_encoded_present(ptr.as_mut())? {
+        return Err(DecodeError::RequiredValueAbsent);
+    }
+
+    let len = **len as usize;
+    let chunks_ptr = crate::decoder::take_slice_slot_erased(decoder, elem_size, len)?;
+    // SAFETY: `chunks_ptr` is 8-aligned and points to the decoded out-of-line slice data.
+    let decoded = unsafe { Slot::<u8>::new_unchecked(chunks_ptr) };
+    wire::Pointer::set_decoded(ptr, decoded);
+
+    Ok((chunks_ptr, len))
+}
+
+#[inline(never)]
+pub(crate) fn decode_optional_slice_erased<'de, D: Decoder<'de> + ?Sized>(
+    mut slot: Slot<'_, RawVector<'de, u8>>,
+    decoder: &mut D,
+    elem_size: usize,
+    max_len: u64,
+) -> Result<Option<(*mut u8, usize)>, DecodeError> {
+    munge!(let RawVector { len, mut ptr } = slot.as_mut());
+
+    if wire::Pointer::is_encoded_present(ptr.as_mut())? {
+        if **len > max_len {
+            return Err(DecodeError::Validation(ValidationError::VectorTooLong {
+                count: **len,
+                limit: max_len,
+            }));
+        }
+
+        let len = **len as usize;
+        let chunks_ptr = crate::decoder::take_slice_slot_erased(decoder, elem_size, len)?;
+        // SAFETY: `chunks_ptr` is 8-aligned and points to the decoded out-of-line slice data.
+        let decoded = unsafe { Slot::<u8>::new_unchecked(chunks_ptr) };
+        wire::Pointer::set_decoded(ptr, decoded);
+        Ok(Some((chunks_ptr, len)))
+    } else if *len != 0 {
+        Err(DecodeError::InvalidOptionalSize(**len))
+    } else {
+        Ok(None)
     }
 }

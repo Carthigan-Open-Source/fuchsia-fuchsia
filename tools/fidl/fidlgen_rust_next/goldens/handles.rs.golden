@@ -1001,15 +1001,15 @@ pub mod wire {
 
             let _field = fdf_channel_handle.as_mut();
 
-            ::fidl_next::Decode::decode(fdf_channel_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(fdf_channel_handle, decoder_, ())?;
 
             let _field = client_end_driver.as_mut();
 
-            ::fidl_next::Decode::decode(client_end_driver.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(client_end_driver, decoder_, ())?;
 
             let _field = server_end_driver.as_mut();
 
-            ::fidl_next::Decode::decode(server_end_driver.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(server_end_driver, decoder_, ())?;
 
             Ok(())
         }
@@ -1369,143 +1369,143 @@ pub mod wire {
 
             let _field = plain_handle.as_mut();
 
-            ::fidl_next::Decode::decode(plain_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(plain_handle, decoder_, ())?;
 
             let _field = bti_handle.as_mut();
 
-            ::fidl_next::Decode::decode(bti_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(bti_handle, decoder_, ())?;
 
             let _field = channel_handle.as_mut();
 
-            ::fidl_next::Decode::decode(channel_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(channel_handle, decoder_, ())?;
 
             let _field = clock_handle.as_mut();
 
-            ::fidl_next::Decode::decode(clock_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(clock_handle, decoder_, ())?;
 
             let _field = debuglog_handle.as_mut();
 
-            ::fidl_next::Decode::decode(debuglog_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(debuglog_handle, decoder_, ())?;
 
             let _field = event_handle.as_mut();
 
-            ::fidl_next::Decode::decode(event_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(event_handle, decoder_, ())?;
 
             let _field = eventpair_handle.as_mut();
 
-            ::fidl_next::Decode::decode(eventpair_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(eventpair_handle, decoder_, ())?;
 
             let _field = exception_handle.as_mut();
 
-            ::fidl_next::Decode::decode(exception_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(exception_handle, decoder_, ())?;
 
             let _field = fifo_handle.as_mut();
 
-            ::fidl_next::Decode::decode(fifo_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(fifo_handle, decoder_, ())?;
 
             let _field = guest_handle.as_mut();
 
-            ::fidl_next::Decode::decode(guest_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(guest_handle, decoder_, ())?;
 
             let _field = interrupt_handle.as_mut();
 
-            ::fidl_next::Decode::decode(interrupt_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(interrupt_handle, decoder_, ())?;
 
             let _field = iob_handle.as_mut();
 
-            ::fidl_next::Decode::decode(iob_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(iob_handle, decoder_, ())?;
 
             let _field = iommu_handle.as_mut();
 
-            ::fidl_next::Decode::decode(iommu_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(iommu_handle, decoder_, ())?;
 
             let _field = job_handle.as_mut();
 
-            ::fidl_next::Decode::decode(job_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(job_handle, decoder_, ())?;
 
             let _field = msi_handle.as_mut();
 
-            ::fidl_next::Decode::decode(msi_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(msi_handle, decoder_, ())?;
 
             let _field = pager_handle.as_mut();
 
-            ::fidl_next::Decode::decode(pager_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(pager_handle, decoder_, ())?;
 
             let _field = pmt_handle.as_mut();
 
-            ::fidl_next::Decode::decode(pmt_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(pmt_handle, decoder_, ())?;
 
             let _field = port_handle.as_mut();
 
-            ::fidl_next::Decode::decode(port_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(port_handle, decoder_, ())?;
 
             let _field = process_handle.as_mut();
 
-            ::fidl_next::Decode::decode(process_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(process_handle, decoder_, ())?;
 
             let _field = profile_handle.as_mut();
 
-            ::fidl_next::Decode::decode(profile_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(profile_handle, decoder_, ())?;
 
             let _field = resource_handle.as_mut();
 
-            ::fidl_next::Decode::decode(resource_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(resource_handle, decoder_, ())?;
 
             let _field = socket_handle.as_mut();
 
-            ::fidl_next::Decode::decode(socket_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(socket_handle, decoder_, ())?;
 
             let _field = stream_handle.as_mut();
 
-            ::fidl_next::Decode::decode(stream_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(stream_handle, decoder_, ())?;
 
             let _field = suspendtoken_handle.as_mut();
 
-            ::fidl_next::Decode::decode(suspendtoken_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(suspendtoken_handle, decoder_, ())?;
 
             let _field = thread_handle.as_mut();
 
-            ::fidl_next::Decode::decode(thread_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(thread_handle, decoder_, ())?;
 
             let _field = timer_handle.as_mut();
 
-            ::fidl_next::Decode::decode(timer_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(timer_handle, decoder_, ())?;
 
             let _field = vcpu_handle.as_mut();
 
-            ::fidl_next::Decode::decode(vcpu_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(vcpu_handle, decoder_, ())?;
 
             let _field = vmar_handle.as_mut();
 
-            ::fidl_next::Decode::decode(vmar_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(vmar_handle, decoder_, ())?;
 
             let _field = vmo_handle.as_mut();
 
-            ::fidl_next::Decode::decode(vmo_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(vmo_handle, decoder_, ())?;
 
             let _field = rights_handle.as_mut();
 
-            ::fidl_next::Decode::decode(rights_handle.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(rights_handle, decoder_, ())?;
 
             let _field = aliased_plain_handle_field.as_mut();
 
-            ::fidl_next::Decode::decode(aliased_plain_handle_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(aliased_plain_handle_field, decoder_, ())?;
 
             let _field = aliased_subtype_handle_field.as_mut();
 
-            ::fidl_next::Decode::decode(aliased_subtype_handle_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(aliased_subtype_handle_field, decoder_, ())?;
 
             let _field = aliased_rights_handle_field.as_mut();
 
-            ::fidl_next::Decode::decode(aliased_rights_handle_field.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(aliased_rights_handle_field, decoder_, ())?;
 
             let _field = some_protocol.as_mut();
 
-            ::fidl_next::Decode::decode(some_protocol.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(some_protocol, decoder_, ())?;
 
             let _field = request_some_protocol.as_mut();
 
-            ::fidl_next::Decode::decode(request_some_protocol.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(request_some_protocol, decoder_, ())?;
 
             Ok(())
         }

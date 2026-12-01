@@ -2576,15 +2576,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for ComposedProtocolOneWayAnonComposedRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for ComposedProtocolOneWayAnonComposedRequest<'_> {
         type Constraint = ();
 
@@ -2617,19 +2608,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -2667,18 +2654,6 @@ pub mod wire {
     pub struct ComposedProtocolTwoWayAnonComposedRequest {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for ComposedProtocolTwoWayAnonComposedRequest {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ComposedProtocolTwoWayAnonComposedRequest {
@@ -2794,15 +2769,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for ComposedProtocolTwoWayAnonComposedResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for ComposedProtocolTwoWayAnonComposedResponse<'_> {
         type Constraint = ();
 
@@ -2835,19 +2801,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -2886,15 +2848,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for ComposedProtocolTwoWayAnonComposedWithErrorRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for ComposedProtocolTwoWayAnonComposedWithErrorRequest<'_> {
         type Constraint = ();
 
@@ -2928,19 +2881,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -2978,18 +2927,6 @@ pub mod wire {
     pub struct ComposedProtocolTwoWayAnonComposedWithErrorResponse {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for ComposedProtocolTwoWayAnonComposedWithErrorResponse {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ComposedProtocolTwoWayAnonComposedWithErrorResponse {
@@ -3111,18 +3048,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
     }
 
-    impl Drop for ComposedProtocolOnAnonComposedRequest {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for ComposedProtocolOnAnonComposedRequest {
         type Constraint = ();
 
@@ -3230,15 +3155,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for TablePayload<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for TablePayload<'_> {
         type Constraint = ();
 
@@ -3271,19 +3187,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -3319,18 +3231,6 @@ pub mod wire {
     pub struct UnionPayload {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for UnionPayload {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionPayload {
@@ -3440,15 +3340,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for MainProtocolOneWayAnonRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for MainProtocolOneWayAnonRequest<'_> {
         type Constraint = ();
 
@@ -3481,19 +3372,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -3529,18 +3416,6 @@ pub mod wire {
     pub struct MainProtocolTwoWayAnonRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for MainProtocolTwoWayAnonRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for MainProtocolTwoWayAnonRequest<'_> {
@@ -3646,15 +3521,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for MainProtocolTwoWayAnonResponse<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for MainProtocolTwoWayAnonResponse<'_> {
         type Constraint = ();
 
@@ -3687,19 +3553,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -3736,15 +3598,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for MainProtocolTwoWayAnonWithErrorRequest<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Uint16>() });
-        }
-    }
-
     impl ::fidl_next::Constrained for MainProtocolTwoWayAnonWithErrorRequest<'_> {
         type Constraint = ();
 
@@ -3777,19 +3630,15 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint16>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -3825,18 +3674,6 @@ pub mod wire {
     pub struct MainProtocolTwoWayAnonWithErrorResponse<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for MainProtocolTwoWayAnonWithErrorResponse<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for MainProtocolTwoWayAnonWithErrorResponse<'_> {
@@ -3947,18 +3784,6 @@ pub mod wire {
     pub struct MainProtocolOnAnonRequest<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for MainProtocolOnAnonRequest<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for MainProtocolOnAnonRequest<'_> {

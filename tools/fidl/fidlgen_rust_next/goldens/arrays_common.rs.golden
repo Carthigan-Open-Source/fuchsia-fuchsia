@@ -1037,7 +1037,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -1104,7 +1104,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -1118,14 +1118,6 @@ pub mod wire {
     #[repr(C)]
     pub struct TableLargeArray<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for TableLargeArray<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Uint32; 100]>()
-            });
-        }
     }
 
     impl ::fidl_next::Constrained for TableLargeArray<'_> {
@@ -1160,18 +1152,14 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Uint32; 100],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Uint32; 100],
+                    >(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -1208,14 +1196,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for TableSmallArray<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Uint32; 2]>()
-            });
-        }
-    }
-
     impl ::fidl_next::Constrained for TableSmallArray<'_> {
         type Constraint = ();
 
@@ -1248,18 +1228,14 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Uint32; 2],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Uint32; 2],
+                    >(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -1295,20 +1271,6 @@ pub mod wire {
     pub struct UnionLargeArray<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionLargeArray<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<[::fidl_next::wire::Uint32; 100]>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionLargeArray<'_> {
@@ -1411,20 +1373,6 @@ pub mod wire {
     pub struct UnionSmallArray<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionSmallArray<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<[::fidl_next::wire::Uint32; 2]>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionSmallArray<'_> {

@@ -4505,7 +4505,7 @@ pub mod wire {
 
             let _field = arg.as_mut();
 
-            ::fidl_next::Decode::decode(arg.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(arg, decoder_, ())?;
 
             Ok(())
         }
@@ -4572,7 +4572,7 @@ pub mod wire {
 
             let _field = result.as_mut();
 
-            ::fidl_next::Decode::decode(result.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(result, decoder_, ())?;
 
             Ok(())
         }
@@ -4639,7 +4639,7 @@ pub mod wire {
 
             let _field = arg.as_mut();
 
-            ::fidl_next::Decode::decode(arg.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(arg, decoder_, ())?;
 
             Ok(())
         }
@@ -4706,7 +4706,7 @@ pub mod wire {
 
             let _field = result.as_mut();
 
-            ::fidl_next::Decode::decode(result.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(result, decoder_, ())?;
 
             Ok(())
         }
@@ -4798,15 +4798,15 @@ pub mod wire {
 
             let _field = result.as_mut();
 
-            ::fidl_next::Decode::decode(result.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(result, decoder_, ())?;
 
             let _field = result_array.as_mut();
 
-            ::fidl_next::Decode::decode(result_array.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(result_array, decoder_, ())?;
 
             let _field = result_vector.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(result_vector.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(result_vector, decoder_, (4294967295, ()))?;
 
             Ok(())
         }
@@ -4904,15 +4904,15 @@ pub mod wire {
 
             let _field = result.as_mut();
 
-            ::fidl_next::Decode::decode(result.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(result, decoder_, ())?;
 
             let _field = result_array.as_mut();
 
-            ::fidl_next::Decode::decode(result_array.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(result_array, decoder_, ())?;
 
             let _field = result_vector.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(result_vector.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(result_vector, decoder_, (4294967295, ()))?;
 
             Ok(())
         }
@@ -4926,23 +4926,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ResultTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ResultTable<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<::fidl_next::wire::fuchsia::StatusResult>()
-            });
-
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::fuchsia::StatusResult; 10]>()
-            });
-
-            let _ = self.table.get(3)
-                .map(|envelope| unsafe {
-                    envelope.read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::StatusResult>>()
-                });
-        }
     }
 
     impl ::fidl_next::Constrained for ResultTable<'_> {
@@ -4977,39 +4960,24 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::fuchsia::StatusResult,
-                        >(slot.as_mut(), decoder, ())?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::fuchsia::StatusResult,
+                    >(slot, decoder, ()),
 
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::fuchsia::StatusResult; 10],
+                    >(slot, decoder, ()),
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::fuchsia::StatusResult; 10],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<
-                                'de,
-                                ::fidl_next::wire::fuchsia::StatusResult,
-                            >,
-                        >(slot.as_mut(), decoder, (4294967295, ()))?;
-
-                        Ok(())
-                    }
+                    3 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::StatusResult>,
+                    >(slot, decoder, (4294967295, ())),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -5080,24 +5048,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for ResultTableAlias<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Int32; 10]>()
-            });
-
-            let _ = self.table.get(3).map(|envelope| unsafe {
-                envelope
-                    .read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>>()
-            });
-        }
-    }
-
     impl ::fidl_next::Constrained for ResultTableAlias<'_> {
         type Constraint = ();
 
@@ -5130,37 +5080,25 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Int32; 10],
+                    >(slot, decoder, ()),
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Int32; 10],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>,
-                        >(slot.as_mut(), decoder, (4294967295, ()))?;
-
-                        Ok(())
-                    }
+                    3 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>,
+                    >(slot, decoder, (4294967295, ())),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -5224,34 +5162,6 @@ pub mod wire {
     pub struct ResultUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ResultUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::fuchsia::StatusResult>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw
-                            .get()
-                            .read_unchecked::<[::fidl_next::wire::fuchsia::StatusResult; 10]>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::StatusResult>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ResultUnion<'_> {
@@ -5411,30 +5321,6 @@ pub mod wire {
     pub struct ResultUnionAlias<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ResultUnionAlias<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<[::fidl_next::wire::Int32; 10]>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ResultUnionAlias<'_> {
@@ -5763,7 +5649,7 @@ pub mod wire {
 
             let _field = arg.as_mut();
 
-            ::fidl_next::Decode::decode(arg.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(arg, decoder_, ())?;
 
             Ok(())
         }
@@ -5830,7 +5716,7 @@ pub mod wire {
 
             let _field = status.as_mut();
 
-            ::fidl_next::Decode::decode(status.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(status, decoder_, ())?;
 
             Ok(())
         }
@@ -5897,7 +5783,7 @@ pub mod wire {
 
             let _field = arg.as_mut();
 
-            ::fidl_next::Decode::decode(arg.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(arg, decoder_, ())?;
 
             Ok(())
         }
@@ -5964,7 +5850,7 @@ pub mod wire {
 
             let _field = status.as_mut();
 
-            ::fidl_next::Decode::decode(status.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(status, decoder_, ())?;
 
             Ok(())
         }
@@ -6056,15 +5942,15 @@ pub mod wire {
 
             let _field = status.as_mut();
 
-            ::fidl_next::Decode::decode(status.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(status, decoder_, ())?;
 
             let _field = status_array.as_mut();
 
-            ::fidl_next::Decode::decode(status_array.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(status_array, decoder_, ())?;
 
             let _field = status_vector.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(status_vector.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(status_vector, decoder_, (4294967295, ()))?;
 
             Ok(())
         }
@@ -6162,15 +6048,15 @@ pub mod wire {
 
             let _field = status.as_mut();
 
-            ::fidl_next::Decode::decode(status.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(status, decoder_, ())?;
 
             let _field = status_array.as_mut();
 
-            ::fidl_next::Decode::decode(status_array.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(status_array, decoder_, ())?;
 
             let _field = status_vector.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(status_vector.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(status_vector, decoder_, (4294967295, ()))?;
 
             Ok(())
         }
@@ -6184,23 +6070,6 @@ pub mod wire {
     #[repr(C)]
     pub struct StatusTable<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for StatusTable<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe {
-                envelope.read_unchecked::<::fidl_next::wire::fuchsia::Status>()
-            });
-
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::fuchsia::Status; 10]>()
-            });
-
-            let _ = self.table.get(3)
-                .map(|envelope| unsafe {
-                    envelope.read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::Status>>()
-                });
-        }
     }
 
     impl ::fidl_next::Constrained for StatusTable<'_> {
@@ -6235,36 +6104,24 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::fuchsia::Status,
-                        >(slot.as_mut(), decoder, ())?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::fuchsia::Status,
+                    >(slot, decoder, ()),
 
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::fuchsia::Status; 10],
+                    >(slot, decoder, ()),
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::fuchsia::Status; 10],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::Status>,
-                        >(slot.as_mut(), decoder, (4294967295, ()))?;
-
-                        Ok(())
-                    }
+                    3 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::Status>,
+                    >(slot, decoder, (4294967295, ())),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -6335,24 +6192,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for StatusTableAlias<'de> {
-        fn drop(&mut self) {
-            let _ = self
-                .table
-                .get(1)
-                .map(|envelope| unsafe { envelope.read_unchecked::<::fidl_next::wire::Int32>() });
-
-            let _ = self.table.get(2).map(|envelope| unsafe {
-                envelope.read_unchecked::<[::fidl_next::wire::Int32; 10]>()
-            });
-
-            let _ = self.table.get(3).map(|envelope| unsafe {
-                envelope
-                    .read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>>()
-            });
-        }
-    }
-
     impl ::fidl_next::Constrained for StatusTableAlias<'_> {
         type Constraint = ();
 
@@ -6385,37 +6224,25 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Int32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
 
-                        Ok(())
-                    }
+                    2 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        [::fidl_next::wire::Int32; 10],
+                    >(slot, decoder, ()),
 
-                    2 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            [::fidl_next::wire::Int32; 10],
-                        >(slot.as_mut(), decoder, ())?;
-
-                        Ok(())
-                    }
-
-                    3 => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>,
-                        >(slot.as_mut(), decoder, (4294967295, ()))?;
-
-                        Ok(())
-                    }
+                    3 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>,
+                    >(slot, decoder, (4294967295, ())),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -6479,32 +6306,6 @@ pub mod wire {
     pub struct StatusUnion<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for StatusUnion<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::fuchsia::Status>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<[::fidl_next::wire::fuchsia::Status; 10]>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::fuchsia::Status>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for StatusUnion<'_> {
@@ -6658,30 +6459,6 @@ pub mod wire {
     pub struct StatusUnionAlias<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for StatusUnionAlias<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<[::fidl_next::wire::Int32; 10]>()
-                    };
-                }
-
-                3 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, ::fidl_next::wire::Int32>>()
-                    };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for StatusUnionAlias<'_> {

@@ -4836,7 +4836,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -4850,12 +4850,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ShouldNeverAppearInAnyBinding5<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ShouldNeverAppearInAnyBinding5<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe { envelope.read_unchecked::<bool>() });
-        }
     }
 
     impl ::fidl_next::Constrained for ShouldNeverAppearInAnyBinding5<'_> {
@@ -4890,19 +4884,11 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, bool>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, bool>(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -4938,18 +4924,6 @@ pub mod wire {
     pub struct ShouldNeverAppearInAnyBinding6<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ShouldNeverAppearInAnyBinding6<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ShouldNeverAppearInAnyBinding6<'_> {
@@ -5142,27 +5116,15 @@ pub mod wire {
 
             let _field = should_never_appear_in_any_binding_4.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_4.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_4, decoder_, ())?;
 
             let _field = should_never_appear_in_any_binding_5.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_5.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_5, decoder_, ())?;
 
             let _field = should_never_appear_in_any_binding_6.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_6.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_6, decoder_, ())?;
 
             Ok(())
         }
@@ -5229,7 +5191,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -5243,12 +5205,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ShouldNeverAppearInAnyBinding2<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ShouldNeverAppearInAnyBinding2<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe { envelope.read_unchecked::<bool>() });
-        }
     }
 
     impl ::fidl_next::Constrained for ShouldNeverAppearInAnyBinding2<'_> {
@@ -5283,19 +5239,11 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, bool>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, bool>(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -5331,18 +5279,6 @@ pub mod wire {
     pub struct ShouldNeverAppearInAnyBinding3<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ShouldNeverAppearInAnyBinding3<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ShouldNeverAppearInAnyBinding3<'_> {
@@ -5550,27 +5486,15 @@ pub mod wire {
 
             let _field = should_never_appear_in_any_binding_1.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_1.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_1, decoder_, ())?;
 
             let _field = should_never_appear_in_any_binding_2.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_2.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_2, decoder_, ())?;
 
             let _field = should_never_appear_in_any_binding_3.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_3.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_3, decoder_, ())?;
 
             Ok(())
         }
@@ -5637,7 +5561,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -5651,12 +5575,6 @@ pub mod wire {
     #[repr(C)]
     pub struct ShouldNeverAppearInAnyBinding8<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for ShouldNeverAppearInAnyBinding8<'de> {
-        fn drop(&mut self) {
-            let _ = self.table.get(1).map(|envelope| unsafe { envelope.read_unchecked::<bool>() });
-        }
     }
 
     impl ::fidl_next::Constrained for ShouldNeverAppearInAnyBinding8<'_> {
@@ -5691,19 +5609,11 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
-                    1 => {
-                        ::fidl_next::wire::Envelope::decode_as::<___D, bool>(
-                            slot.as_mut(),
-                            decoder,
-                            (),
-                        )?;
-
-                        Ok(())
-                    }
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, bool>(slot, decoder, ()),
 
                     _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
                 }
@@ -5739,18 +5649,6 @@ pub mod wire {
     pub struct ShouldNeverAppearInAnyBinding9<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for ShouldNeverAppearInAnyBinding9<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<bool>() };
-                }
-
-                _ => (),
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for ShouldNeverAppearInAnyBinding9<'_> {
@@ -5943,27 +5841,15 @@ pub mod wire {
 
             let _field = should_never_appear_in_any_binding_7.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_7.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_7, decoder_, ())?;
 
             let _field = should_never_appear_in_any_binding_8.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_8.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_8, decoder_, ())?;
 
             let _field = should_never_appear_in_any_binding_9.as_mut();
 
-            ::fidl_next::Decode::decode(
-                should_never_appear_in_any_binding_9.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(should_never_appear_in_any_binding_9, decoder_, ())?;
 
             Ok(())
         }
@@ -6039,7 +5925,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -6115,7 +6001,7 @@ pub mod wire {
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -6191,7 +6077,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -6267,7 +6153,7 @@ pub mod wire {
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -6343,7 +6229,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -6419,7 +6305,7 @@ pub mod wire {
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -6495,7 +6381,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -6571,7 +6457,7 @@ pub mod wire {
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -6647,7 +6533,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -6723,7 +6609,7 @@ pub mod wire {
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -6799,7 +6685,7 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             Ok(())
         }
@@ -6873,11 +6759,7 @@ pub mod wire {
 
             let _field = member_only_appears_in_importing_library.as_mut();
 
-            ::fidl_next::Decode::decode(
-                member_only_appears_in_importing_library.as_mut(),
-                decoder_,
-                (),
-            )?;
+            ::fidl_next::Decode::decode(member_only_appears_in_importing_library, decoder_, ())?;
 
             Ok(())
         }
@@ -6892,18 +6774,6 @@ pub mod wire {
     pub struct OnlyCpp {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for OnlyCpp {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Uint32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for OnlyCpp {
@@ -7084,10 +6954,6 @@ pub mod wire {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
     }
 
-    impl<'de> Drop for OnlyPython<'de> {
-        fn drop(&mut self) {}
-    }
-
     impl ::fidl_next::Constrained for OnlyPython<'_> {
         type Constraint = ();
 
@@ -7120,7 +6986,7 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 
@@ -7149,10 +7015,6 @@ pub mod wire {
     #[repr(C)]
     pub struct OnlyRust<'de> {
         pub(crate) table: ::fidl_next::wire::Table<'de>,
-    }
-
-    impl<'de> Drop for OnlyRust<'de> {
-        fn drop(&mut self) {}
     }
 
     impl ::fidl_next::Constrained for OnlyRust<'_> {
@@ -7187,7 +7049,7 @@ pub mod wire {
         ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
             ::fidl_next::munge!(let Self { table } = slot);
 
-            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, mut slot, decoder| {
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
                 match ordinal {
                     0 => unsafe { ::core::hint::unreachable_unchecked() },
 

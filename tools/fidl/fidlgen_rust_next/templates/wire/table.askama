@@ -4,16 +4,20 @@ pub struct {{ name }}<'de> {
     pub(crate) table: ::fidl_next::wire::Table<'de>,
 }
 
+{% if self.needs_drop() %}
 impl<'de> Drop for {{ name }}<'de> {
     fn drop(&mut self) {
         {% for member in table.members %}
-            let _ = self.table.get({{ member.ordinal }})
-                .map(|envelope| unsafe {
-                    envelope.read_unchecked::<{{ self.wire_type(member.ty, member.from_alias.as_ref()) }}>()
-                });
+            {% if self.member_has_resources(member.ty) %}
+                let _ = self.table.get({{ member.ordinal }})
+                    .map(|envelope| unsafe {
+                        envelope.read_unchecked::<{{ self.wire_type(member.ty, member.from_alias.as_ref()) }}>()
+                    });
+            {% endif %}
         {% endfor %}
     }
 }
+{% endif %}
 
 impl ::fidl_next::Constrained for {{ name }}<'_> {
     type Constraint = ();
@@ -53,66 +57,13 @@ where
         ::fidl_next::wire::Table::decode_with(
             table,
             decoder,
-            |ordinal, mut slot, decoder| match ordinal {
+            |ordinal, slot, decoder| match ordinal {
                 0 => unsafe { ::core::hint::unreachable_unchecked() },
                 {% for member in table.members %}
-                    {{ member.ordinal }} => {
-                        ::fidl_next::wire::Envelope::decode_as::<
-                            ___D,
-                            {{ self.wire_type(member.ty, member.from_alias.as_ref()) }},
-                        >(slot.as_mut(), decoder, {{ self.constraint(member.ty) }})?;
-                        {# type check #}
-                        {% match member.ty.kind -%}
-                            {% when TypeKind::Array { element_count, element_type, .. } %}
-                            {% when TypeKind::Vector { element_count, element_type, nullable, .. } -%}
-                                {% if let Some(limit) = element_count -%}
-                                    let value = unsafe {
-                                        slot
-                                            .deref_unchecked()
-                                            .deref_unchecked::<
-                                                {{ self.anonymous_wire_type(member.ty, member.from_alias.as_ref()) }}
-                                            >()
-                                    };
-                                    {% if nullable -%}
-                                        if let Some(value) = value.as_ref() {
-                                    {%- endif %}
-                                            if value.len() > {{ limit }} {
-                                                return Err(::fidl_next::DecodeError::VectorTooLong {
-                                                    size: value.len() as u64,
-                                                    limit: {{ limit }},
-                                                });
-                                            }
-                                    {% if nullable -%}
-                                        }
-                                    {%- endif %}
-                                {%- endif %}
-                            {% when TypeKind::String { element_count, nullable } %}
-                                {% if let Some(limit) = element_count -%}
-                                    let value = unsafe {
-                                        slot
-                                            .deref_unchecked()
-                                            .deref_unchecked::<
-                                                {{ self.anonymous_wire_type(member.ty, member.from_alias.as_ref()) }}
-                                            >()
-                                    };
-                                    {% if nullable -%}
-                                        if let Some(value) = value.as_ref() {
-                                    {%- endif %}
-                                            if value.len() > {{ limit }} {
-                                                return Err(::fidl_next::DecodeError::VectorTooLong {
-                                                    size: value.len() as u64,
-                                                    limit: {{ limit }},
-                                                });
-                                            }
-                                    {% if nullable -%}
-                                        }
-                                    {%- endif %}
-                                {% endif %}
-                            {% else %} {# todo #}
-                        {%- endmatch %}
-
-                        Ok(())
-                    }
+                    {{ member.ordinal }} => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        {{ self.wire_type(member.ty, member.from_alias.as_ref()) }},
+                    >(slot, decoder, {{ self.constraint(member.ty) }}),
                 {% endfor %}
                 _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
             }

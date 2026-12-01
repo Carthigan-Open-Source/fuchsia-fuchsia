@@ -410,11 +410,11 @@ pub mod wire {
 
             let _field = addend1.as_mut();
 
-            ::fidl_next::Decode::decode(addend1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(addend1, decoder_, ())?;
 
             let _field = addend2.as_mut();
 
-            ::fidl_next::Decode::decode(addend2.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(addend2, decoder_, ())?;
 
             Ok(())
         }
@@ -481,7 +481,7 @@ pub mod wire {
 
             let _field = sum.as_mut();
 
-            ::fidl_next::Decode::decode(sum.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(sum, decoder_, ())?;
 
             Ok(())
         }

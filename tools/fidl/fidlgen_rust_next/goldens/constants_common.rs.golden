@@ -898,23 +898,23 @@ pub mod wire {
 
             let _field = int64_with_default.as_mut();
 
-            ::fidl_next::Decode::decode(int64_with_default.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(int64_with_default, decoder_, ())?;
 
             let _field = string_with_default.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(string_with_default.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(string_with_default, decoder_, 4294967295)?;
 
             let _field = bool_with_default.as_mut();
 
-            ::fidl_next::Decode::decode(bool_with_default.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(bool_with_default, decoder_, ())?;
 
             let _field = enum_with_default.as_mut();
 
-            ::fidl_next::Decode::decode(enum_with_default.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(enum_with_default, decoder_, ())?;
 
             let _field = bits_with_default.as_mut();
 
-            ::fidl_next::Decode::decode(bits_with_default.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(bits_with_default, decoder_, ())?;
 
             Ok(())
         }

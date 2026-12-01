@@ -410,6 +410,10 @@ pub trait Contextual {
         }
     }
 
+    fn member_has_resources(&self, ty: &Type) -> bool {
+        member_type_has_resources(self.context().library(), ty)
+    }
+
     fn derive_annotation(&self, ident: &CompoundIdent) -> String {
         let got =
             self.context().derive_cache.lock().get_derives(&self.context().library, ident, None);
@@ -482,6 +486,23 @@ fn type_has_resources(library: &Library, ty: &Type) -> bool {
         fidl_ir::TypeKind::Endpoint { .. } => true,
         fidl_ir::TypeKind::Primitive { .. } => false,
         fidl_ir::TypeKind::Identifier { identifier, .. } => has_resources(library, identifier),
+        fidl_ir::TypeKind::Internal { .. } => false,
+    }
+}
+
+fn member_type_has_resources(library: &Library, ty: &Type) -> bool {
+    match &ty.kind {
+        fidl_ir::TypeKind::Array { element_type, .. }
+        | fidl_ir::TypeKind::Vector { element_type, .. } => {
+            member_type_has_resources(library, element_type)
+        }
+        fidl_ir::TypeKind::String { .. } => false,
+        fidl_ir::TypeKind::Handle { .. } => true,
+        fidl_ir::TypeKind::Endpoint { .. } => true,
+        fidl_ir::TypeKind::Primitive { .. } => false,
+        fidl_ir::TypeKind::Identifier { identifier, .. } => {
+            library.get_is_resource(identifier).unwrap_or(true)
+        }
         fidl_ir::TypeKind::Internal { .. } => false,
     }
 }

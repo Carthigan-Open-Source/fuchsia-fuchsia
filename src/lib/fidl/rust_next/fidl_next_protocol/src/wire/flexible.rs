@@ -4,7 +4,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use core::mem::{MaybeUninit, forget};
+use core::mem::{MaybeUninit, forget, needs_drop};
 use core::ops::Deref;
 
 use fidl_next_codec::{
@@ -23,7 +23,9 @@ pub struct Flexible<'de, T> {
 
 impl<T> Drop for Flexible<'_, T> {
     fn drop(&mut self) {
-        let _ = unsafe { self.raw.get().read_unchecked::<T>() };
+        if needs_drop::<T>() {
+            let _ = unsafe { self.raw.get().read_unchecked::<T>() };
+        }
     }
 }
 

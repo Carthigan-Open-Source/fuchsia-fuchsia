@@ -1325,7 +1325,7 @@ pub mod wire {
 
             let _field = val.as_mut();
 
-            ::fidl_next::Decode::decode(val.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(val, decoder_, ())?;
 
             Ok(())
         }
@@ -1400,11 +1400,11 @@ pub mod wire {
 
             let _field = a.as_mut();
 
-            ::fidl_next::Decode::decode(a.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(a, decoder_, ())?;
 
             let _field = b.as_mut();
 
-            ::fidl_next::Decode::decode(b.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(b, decoder_, ())?;
 
             Ok(())
         }
@@ -1471,7 +1471,7 @@ pub mod wire {
 
             let _field = sum.as_mut();
 
-            ::fidl_next::Decode::decode(sum.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(sum, decoder_, ())?;
 
             Ok(())
         }
@@ -1486,23 +1486,6 @@ pub mod wire {
     pub struct SimpleUnion {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for SimpleUnion {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                2 => {
-                    let _ =
-                        unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Float32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for SimpleUnion {
@@ -1696,7 +1679,7 @@ pub mod wire {
 
             let _field = val.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(val.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(val, decoder_, 4294967295)?;
 
             Ok(())
         }
@@ -1764,7 +1747,7 @@ pub mod wire {
 
             let _field = val.as_mut();
 
-            ::fidl_next::Decode::decode(val.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(val, decoder_, ())?;
 
             Ok(())
         }
@@ -1831,7 +1814,7 @@ pub mod wire {
 
             let _field = val.as_mut();
 
-            ::fidl_next::Decode::decode(val.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(val, decoder_, ())?;
 
             Ok(())
         }
@@ -1899,7 +1882,7 @@ pub mod wire {
 
             let _field = val.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(val.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(val, decoder_, (4294967295, ()))?;
 
             Ok(())
         }

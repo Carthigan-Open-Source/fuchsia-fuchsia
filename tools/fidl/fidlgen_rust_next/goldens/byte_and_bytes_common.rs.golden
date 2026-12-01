@@ -202,7 +202,7 @@ pub mod wire {
 
             let _field = single_byte.as_mut();
 
-            ::fidl_next::Decode::decode(single_byte.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(single_byte, decoder_, ())?;
 
             Ok(())
         }

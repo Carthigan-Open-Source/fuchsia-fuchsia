@@ -395,11 +395,11 @@ pub mod wire {
 
             let _field = x.as_mut();
 
-            ::fidl_next::Decode::decode(x.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(x, decoder_, ())?;
 
             let _field = y.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(y.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(y, decoder_, 4294967295)?;
 
             Ok(())
         }
@@ -474,11 +474,11 @@ pub mod wire {
 
             let _field = f1.as_mut();
 
-            ::fidl_next::Decode::decode(f1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(f1, decoder_, ())?;
 
             let _field = f2.as_mut();
 
-            ::fidl_next::Decode::decode(f2.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(f2, decoder_, ())?;
 
             Ok(())
         }

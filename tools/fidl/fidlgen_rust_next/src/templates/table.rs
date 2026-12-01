@@ -8,7 +8,7 @@ use askama::Template;
 use fidlgen::rust::RustIdent as _;
 
 use super::{Context, Contextual};
-use fidl_ir::{Table, TypeKind};
+use fidl_ir::Table;
 
 pub struct TableTemplate<'a> {
     table: &'a Table,
@@ -20,6 +20,11 @@ pub struct TableTemplate<'a> {
 impl<'a> TableTemplate<'a> {
     pub fn new(table: &'a Table, context: &'a Context) -> Self {
         Self { table, context, name: table.name.decl_name().camel() }
+    }
+
+    fn needs_drop(&self) -> bool {
+        self.table.is_resource
+            && self.table.members.iter().any(|m| self.member_has_resources(&m.ty))
     }
 
     pub fn natural(self) -> NaturalTableTemplate<'a> {

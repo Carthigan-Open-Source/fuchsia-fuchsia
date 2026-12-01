@@ -263,7 +263,7 @@ pub mod wire {
 
             let _field = request.as_mut();
 
-            ::fidl_next::Decode::decode(request.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(request, decoder_, ())?;
 
             Ok(())
         }
@@ -331,7 +331,7 @@ pub mod wire {
 
             let _field = request.as_mut();
 
-            ::fidl_next::Decode::decode(request.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(request, decoder_, ())?;
 
             Ok(())
         }

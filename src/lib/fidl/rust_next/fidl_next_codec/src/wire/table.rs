@@ -44,14 +44,12 @@ impl<'de> Table<'de> {
         wire::Pointer::encode_present(ptr);
     }
 
-    /// Decodes the fields of the table with a decoding function.
-    ///
-    /// The decoding function receives the ordinal of the field, its slot, and the decoder.
-    #[inline]
-    pub fn decode_with<D: Decoder<'de> + ?Sized>(
+    #[inline(never)]
+    unsafe fn decode_with_erased<D: Decoder<'de> + ?Sized>(
         slot: Slot<'_, Self>,
         decoder: &mut D,
-        f: impl Fn(i64, Slot<'_, wire::Envelope>, &mut D) -> Result<(), DecodeError>,
+        ctx: *const (),
+        f: unsafe fn(*const (), i64, Slot<'_, wire::Envelope>, &mut D) -> Result<(), DecodeError>,
     ) -> Result<(), DecodeError> {
         munge!(let Self { len, mut ptr } = slot);
 
@@ -61,7 +59,8 @@ impl<'de> Table<'de> {
             for i in 0..**len as usize {
                 let mut envelope = envelopes.index(i);
                 if !wire::Envelope::is_encoded_zero(envelope.as_mut()) {
-                    f((i + 1) as i64, envelope, decoder)?;
+                    // SAFETY: `ctx` points to a valid `F` matching `f`.
+                    unsafe { f(ctx, (i + 1) as i64, envelope, decoder)? };
                 }
             }
 
@@ -71,6 +70,36 @@ impl<'de> Table<'de> {
         }
 
         Ok(())
+    }
+
+    /// Decodes the fields of the table with a decoding function.
+    ///
+    /// The decoding function receives the ordinal of the field, its slot, and the decoder.
+    #[inline]
+    pub fn decode_with<D: Decoder<'de> + ?Sized, F>(
+        slot: Slot<'_, Self>,
+        decoder: &mut D,
+        f: F,
+    ) -> Result<(), DecodeError>
+    where
+        F: Fn(i64, Slot<'_, wire::Envelope>, &mut D) -> Result<(), DecodeError>,
+    {
+        unsafe fn call_f<'de, D, F>(
+            ctx: *const (),
+            ordinal: i64,
+            envelope: Slot<'_, wire::Envelope>,
+            decoder: &mut D,
+        ) -> Result<(), DecodeError>
+        where
+            D: Decoder<'de> + ?Sized,
+            F: Fn(i64, Slot<'_, wire::Envelope>, &mut D) -> Result<(), DecodeError>,
+        {
+            // SAFETY: `ctx` points to a valid `F`.
+            unsafe { (&*ctx.cast::<F>())(ordinal, envelope, decoder) }
+        }
+
+        // SAFETY: `&f` is valid for the duration of `decode_with_erased` and matches `call_f`.
+        unsafe { Self::decode_with_erased(slot, decoder, (&f as *const F).cast(), call_f::<D, F>) }
     }
 }
 

@@ -1098,24 +1098,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for FlexibleFoo<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => (),
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for FlexibleFoo<'_> {
         type Constraint = ();
 
@@ -1237,24 +1219,6 @@ pub mod wire {
     pub struct StrictFoo<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for StrictFoo<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
-                    };
-                }
-
-                2 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Int32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for StrictFoo<'_> {
@@ -1437,7 +1401,7 @@ pub mod wire {
 
             let _field = s.as_mut();
 
-            ::fidl_next::Decode::decode(s.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(s, decoder_, ())?;
 
             Ok(())
         }
@@ -1515,7 +1479,7 @@ pub mod wire {
 
             let _field = f.as_mut();
 
-            ::fidl_next::Decode::decode(f.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(f, decoder_, ())?;
 
             Ok(())
         }
@@ -1593,7 +1557,7 @@ pub mod wire {
 
             let _field = s.as_mut();
 
-            ::fidl_next::Decode::decode(s.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(s, decoder_, ())?;
 
             Ok(())
         }
@@ -1671,7 +1635,7 @@ pub mod wire {
 
             let _field = f.as_mut();
 
-            ::fidl_next::Decode::decode(f.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(f, decoder_, ())?;
 
             Ok(())
         }

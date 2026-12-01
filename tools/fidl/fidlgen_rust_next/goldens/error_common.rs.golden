@@ -355,7 +355,7 @@ pub mod wire {
 
             let _field = s.as_mut();
             ::fidl_next::Constrained::validate(_field, 4294967295)?;
-            ::fidl_next::Decode::decode(s.as_mut(), decoder_, 4294967295)?;
+            ::fidl_next::Decode::decode(s, decoder_, 4294967295)?;
 
             Ok(())
         }
@@ -422,7 +422,7 @@ pub mod wire {
 
             let _field = y.as_mut();
 
-            ::fidl_next::Decode::decode(y.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(y, decoder_, ())?;
 
             Ok(())
         }

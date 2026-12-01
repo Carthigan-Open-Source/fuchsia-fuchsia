@@ -268,12 +268,12 @@ pub mod wire {
 
             let _field = vector_of_uint8.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
-            ::fidl_next::Decode::decode(vector_of_uint8.as_mut(), decoder_, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(vector_of_uint8, decoder_, (4294967295, ()))?;
 
             let _field = vector_of_vector_of_bool.as_mut();
             ::fidl_next::Constrained::validate(_field, (4294967295, (4294967295, ())))?;
             ::fidl_next::Decode::decode(
-                vector_of_vector_of_bool.as_mut(),
+                vector_of_vector_of_bool,
                 decoder_,
                 (4294967295, (4294967295, ())),
             )?;

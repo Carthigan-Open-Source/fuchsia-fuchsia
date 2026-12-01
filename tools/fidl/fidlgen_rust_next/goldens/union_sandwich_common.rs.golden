@@ -1694,18 +1694,6 @@ pub mod wire {
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
     }
 
-    impl<'de> Drop for UnionSize12Alignment4<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<[u8; 6]>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
-    }
-
     impl ::fidl_next::Constrained for UnionSize12Alignment4<'_> {
         type Constraint = ();
 
@@ -1900,15 +1888,15 @@ pub mod wire {
 
             let _field = before.as_mut();
 
-            ::fidl_next::Decode::decode(before.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(before, decoder_, ())?;
 
             let _field = union.as_mut();
 
-            ::fidl_next::Decode::decode(union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union, decoder_, ())?;
 
             let _field = after.as_mut();
 
-            ::fidl_next::Decode::decode(after.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(after, decoder_, ())?;
 
             Ok(())
         }
@@ -1983,11 +1971,11 @@ pub mod wire {
 
             let _field = f1.as_mut();
 
-            ::fidl_next::Decode::decode(f1.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(f1, decoder_, ())?;
 
             let _field = f2.as_mut();
 
-            ::fidl_next::Decode::decode(f2.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(f2, decoder_, ())?;
 
             Ok(())
         }
@@ -2002,20 +1990,6 @@ pub mod wire {
     pub struct UnionSize24Alignment8<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionSize24Alignment8<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe {
-                        self.raw.get().read_unchecked::<crate::wire::StructSize16Alignment8>()
-                    };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionSize24Alignment8<'_> {
@@ -2217,15 +2191,15 @@ pub mod wire {
 
             let _field = before.as_mut();
 
-            ::fidl_next::Decode::decode(before.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(before, decoder_, ())?;
 
             let _field = union.as_mut();
 
-            ::fidl_next::Decode::decode(union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union, decoder_, ())?;
 
             let _field = after.as_mut();
 
-            ::fidl_next::Decode::decode(after.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(after, decoder_, ())?;
 
             Ok(())
         }
@@ -2240,18 +2214,6 @@ pub mod wire {
     pub struct UnionSize36Alignment4<'de> {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
-    }
-
-    impl<'de> Drop for UnionSize36Alignment4<'de> {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<[u8; 32]>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionSize36Alignment4<'_> {
@@ -2448,15 +2410,15 @@ pub mod wire {
 
             let _field = before.as_mut();
 
-            ::fidl_next::Decode::decode(before.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(before, decoder_, ())?;
 
             let _field = union.as_mut();
 
-            ::fidl_next::Decode::decode(union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union, decoder_, ())?;
 
             let _field = after.as_mut();
 
-            ::fidl_next::Decode::decode(after.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(after, decoder_, ())?;
 
             Ok(())
         }
@@ -2471,18 +2433,6 @@ pub mod wire {
     pub struct UnionSize8Alignment4 {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
-    }
-
-    impl Drop for UnionSize8Alignment4 {
-        fn drop(&mut self) {
-            match self.raw.ordinal() {
-                1 => {
-                    let _ = unsafe { self.raw.get().read_unchecked::<::fidl_next::wire::Uint32>() };
-                }
-
-                _ => unsafe { ::core::hint::unreachable_unchecked() },
-            }
-        }
     }
 
     impl ::fidl_next::Constrained for UnionSize8Alignment4 {
@@ -2690,15 +2640,15 @@ pub mod wire {
 
             let _field = before.as_mut();
 
-            ::fidl_next::Decode::decode(before.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(before, decoder_, ())?;
 
             let _field = union.as_mut();
 
-            ::fidl_next::Decode::decode(union.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(union, decoder_, ())?;
 
             let _field = after.as_mut();
 
-            ::fidl_next::Decode::decode(after.as_mut(), decoder_, ())?;
+            ::fidl_next::Decode::decode(after, decoder_, ())?;
 
             Ok(())
         }
