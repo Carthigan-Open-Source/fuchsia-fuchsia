@@ -130,7 +130,7 @@ To run a driver host enumeration test against a live target device (such as on t
     `fx add-test` and build:
 
     ```posix-terminal
-    fx add-test //vendor/google/iris/board/drivers/iris:driver-host-enumeration-test-iris
+    fx add-test //vendor/google/iris/board/drivers/iris-dml:driver-host-enumeration-test-iris
     fx build
     ```
 
