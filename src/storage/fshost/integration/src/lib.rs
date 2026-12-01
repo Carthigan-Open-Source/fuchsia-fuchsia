@@ -74,6 +74,7 @@ pub fn round_down<
 pub struct TestFixtureBuilder {
     no_fuchsia_boot: bool,
     no_keymint: bool,
+    no_keymint_sealing_keys: bool,
     fxfs_blob: bool,
     disk: Option<Disk>,
     extra_disks: Vec<Disk>,
@@ -90,6 +91,7 @@ impl TestFixtureBuilder {
         Self {
             no_fuchsia_boot: false,
             no_keymint: false,
+            no_keymint_sealing_keys: false,
             fxfs_blob,
             disk: None,
             extra_disks: Vec::new(),
@@ -172,6 +174,11 @@ impl TestFixtureBuilder {
 
     pub fn no_keymint(mut self) -> Self {
         self.no_keymint = true;
+        self
+    }
+
+    pub fn no_keymint_sealing_keys(mut self) -> Self {
+        self.no_keymint_sealing_keys = true;
         self
     }
 
@@ -262,16 +269,12 @@ impl TestFixtureBuilder {
             .await
             .unwrap();
         if !self.no_keymint {
-            builder
-                .add_route(
-                    Route::new()
-                        .capability(Capability::protocol::<fkeymint::SealingKeysMarker>())
-                        .capability(Capability::protocol::<fkeymint::AdminMarker>())
-                        .from(&mocks)
-                        .to(&fshost),
-                )
-                .await
-                .unwrap();
+            let mut route =
+                Route::new().capability(Capability::protocol::<fkeymint::AdminMarker>());
+            if !self.no_keymint_sealing_keys {
+                route = route.capability(Capability::protocol::<fkeymint::SealingKeysMarker>());
+            }
+            builder.add_route(route.from(&mocks).to(&fshost)).await.unwrap();
         }
         builder
             .add_route(

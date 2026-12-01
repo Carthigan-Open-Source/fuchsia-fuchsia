@@ -200,6 +200,87 @@ mod fxblob {
         fixture.tear_down().await;
     }
 
+    async fn check_shred_from_recovery_keymint(route_admin: bool) {
+        let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::Keymint);
+        let shared_keymint = builder.keymint();
+        let initial_blob = shared_keymint.generate_static_sealing_key(b"fuchsia");
+        builder
+            .with_disk()
+            .with_gpt()
+            .format_volumes(volumes_spec())
+            .format_data(keymint_data_fs_spec());
+        let fixture = builder.build().await;
+        assert!(shared_keymint.has_key_blob(&initial_blob));
+
+        fuchsia_fs::directory::open_file(
+            &fixture.dir("data", fio::PERM_READABLE | fio::PERM_WRITABLE),
+            "test-file",
+            fio::Flags::FLAG_MAYBE_CREATE,
+        )
+        .await
+        .expect("open_file failed");
+
+        let disk = fixture.tear_down().await.unwrap();
+
+        let mut builder = new_builder()
+            .with_crypt_policy(crypt_policy::Policy::Keymint)
+            .with_disk_from(disk)
+            .with_keymint_instance(shared_keymint.clone());
+        builder =
+            if route_admin { builder.no_keymint_sealing_keys() } else { builder.no_keymint() };
+        builder.fshost().set_config_value("ramdisk_image", true);
+        builder.with_zbi_ramdisk().format_volumes(volumes_spec());
+        let fixture = builder.build().await;
+        fixture.check_fs_type("blob", blob_fs_type()).await;
+        fixture.check_fs_type("data", data_fs_type()).await;
+        // Booting the recovery ZBI ramdisk must not touch hardware KeyMint keys.
+        assert!(shared_keymint.has_key_blob(&initial_blob));
+
+        let admin: AdminProxy = fixture
+            .realm
+            .root
+            .connect_to_protocol_at_exposed_dir()
+            .expect("connect_to_protocol_at_exposed_dir failed");
+        admin
+            .shred_data_volume()
+            .await
+            .expect("shred_data_volume FIDL failed")
+            .expect("shred_data_volume failed");
+        assert_eq!(shared_keymint.has_key_blob(&initial_blob), !route_admin);
+
+        let disk = fixture.tear_down().await.unwrap();
+
+        let fixture = new_builder()
+            .with_crypt_policy(crypt_policy::Policy::Keymint)
+            .with_disk_from(disk)
+            .with_keymint_instance(shared_keymint.clone())
+            .build()
+            .await;
+
+        assert_matches!(
+            fuchsia_fs::directory::open_file(
+                &fixture.dir("data", fio::PERM_READABLE),
+                "test-file",
+                fio::PERM_READABLE,
+            )
+            .await,
+            Err(fuchsia_fs::node::OpenError::OpenError(zx::Status::NOT_FOUND))
+        );
+        assert!(!shared_keymint.has_key_blob(&initial_blob));
+
+        fixture.tear_down().await;
+    }
+
+    #[fuchsia::test]
+    async fn shred_data_volume_from_recovery_keymint() {
+        check_shred_from_recovery_keymint(true).await;
+    }
+
+    #[fuchsia::test]
+    async fn shred_data_volume_from_recovery_keymint_unavailable() {
+        check_shred_from_recovery_keymint(false).await;
+    }
+
     #[fuchsia::test]
     async fn shred_data_deletes_starnix_volume() {
         let mut builder = new_builder();

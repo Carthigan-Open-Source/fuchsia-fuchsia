@@ -23,7 +23,7 @@ use crate::device::constants::{DATA_VOLUME_LABEL, UNENCRYPTED_VOLUME_LABEL};
 use crate::environment::FxfsFsckError;
 use anyhow::{Context, Error, anyhow};
 use crypt_policy::{
-    KeyConsumer, KeySource, KeymintSealedData, delete_sealing_key, format_sources, get_policy,
+    KeyConsumer, KeySource, KeymintSealedData, Policy, delete_sealing_key, format_sources,
     unseal_sources,
 };
 use fidl::endpoints::{ClientEnd, Proxy};
@@ -202,8 +202,8 @@ impl KeyManager {
     async fn unwrap_or_create_keys(
         &mut self,
         create: bool,
+        policy: Policy,
     ) -> Result<Option<(Aes256Key, Aes256Key)>, Error> {
-        let policy = get_policy().await?;
         log::info!("unwrap_or_create_keys create: {create} policy: {policy:?}");
         let sources = if create { format_sources(policy) } else { unseal_sources(policy) };
 
@@ -287,6 +287,7 @@ impl KeyManager {
 pub async fn unlock_data_volume(
     fs: &mut ServingMultiVolumeFilesystem,
     config: &fshost_config::Config,
+    policy: Policy,
 ) -> Result<Option<(CryptService, String, ServingVolume)>, Error> {
     if config.check_filesystems {
         fs.check_volume(UNENCRYPTED_VOLUME_LABEL, CheckOptions::default())
@@ -311,7 +312,7 @@ pub async fn unlock_data_volume(
             };
             let mut key_manager = KeyManager { dir };
             let Some((data_unwrapped, metadata_unwrapped)) =
-                key_manager.unwrap_or_create_keys(false).await?
+                key_manager.unwrap_or_create_keys(false, policy).await?
             else {
                 return Ok(None);
             };
@@ -358,6 +359,7 @@ async fn with_unencrypted_volume<R>(
 pub async fn init_data_volume<'a>(
     fs: &'a mut ServingMultiVolumeFilesystem,
     config: &'a fshost_config::Config,
+    policy: Policy,
 ) -> Result<(CryptService, String, ServingVolume), Error> {
     // Open up the unencrypted volume so that we can access the key-bag for data.
     with_unencrypted_volume(
@@ -378,7 +380,7 @@ pub async fn init_data_volume<'a>(
             .context("Failed to create keys dir")?;
             let mut key_manager = KeyManager { dir };
             let (data_unwrapped, metadata_unwrapped) =
-                key_manager.unwrap_or_create_keys(true).await?.unwrap();
+                key_manager.unwrap_or_create_keys(true, policy).await?.unwrap();
 
             let crypt_service =
                 CryptService::new(data_unwrapped, metadata_unwrapped, &config.fxfs_crypt_url)

@@ -496,7 +496,7 @@ impl Environment for FshostEnvironment {
             ..Default::default()
         };
         let serving_fs = self.launcher.serve_fxblob(device.block_connector()?, config).await?;
-        self.container = Some(Box::new(FxfsContainer::new(serving_fs)));
+        self.container = Some(Box::new(FxfsContainer::new(serving_fs, device.is_fshost_ramdisk())));
         if !self.gpt.is_serving() && !device.is_fshost_ramdisk() {
             // NB: If we've already found the system container, but not the GPT, we are probably
             // dealing with a system like QEMU where the block device is directly Fxfs-formatted,

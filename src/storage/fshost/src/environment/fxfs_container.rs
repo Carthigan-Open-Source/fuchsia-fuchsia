@@ -7,17 +7,23 @@ use crate::crypt;
 use crate::device::constants::{BLOB_VOLUME_LABEL, DATA_VOLUME_LABEL, UNENCRYPTED_VOLUME_LABEL};
 use anyhow::{Context, Error};
 use async_trait::async_trait;
+use crypt_policy::{Policy, get_policy};
 use fidl_fuchsia_fs_startup::CheckOptions;
 use fs_management::filesystem::ServingMultiVolumeFilesystem;
 use std::collections::HashSet;
 
 pub struct FxfsContainer {
     fs: ServingMultiVolumeFilesystem,
+    is_ramdisk: bool,
 }
 
 impl FxfsContainer {
-    pub fn new(fs: ServingMultiVolumeFilesystem) -> Self {
-        Self { fs }
+    pub fn new(fs: ServingMultiVolumeFilesystem, is_ramdisk: bool) -> Self {
+        Self { fs, is_ramdisk }
+    }
+
+    async fn crypt_policy(&self) -> Result<Policy, Error> {
+        if self.is_ramdisk { Ok(Policy::Null) } else { get_policy().await }
     }
 }
 
@@ -53,7 +59,8 @@ impl Container for FxfsContainer {
             expected.remove(volume.as_str());
         }
         if expected.is_empty() {
-            match crypt::fxfs::unlock_data_volume(&mut self.fs, &launcher.config).await {
+            let policy = self.crypt_policy().await?;
+            match crypt::fxfs::unlock_data_volume(&mut self.fs, &launcher.config, policy).await {
                 Ok(Some((crypt_service, _, volume))) => {
                     return Ok(Filesystem::ServingVolumeInMultiVolume(Some(crypt_service), volume));
                 }
@@ -65,6 +72,9 @@ impl Container for FxfsContainer {
                 }
                 Err(error) => {
                     if crypt_policy::is_key_service_unavailable(&error) {
+                        if launcher.config.ramdisk_image {
+                            return Err(error.context("key service unavailable in recovery"));
+                        }
                         // Panic to force a reboot rather than falling through to format_data() and
                         // wiping data. Returning `Err` here would only be logged by
                         // `device_handler` without terminating fshost.
@@ -87,9 +97,10 @@ impl Container for FxfsContainer {
     }
 
     async fn format_data(&mut self, launcher: &FilesystemLauncher) -> Result<Filesystem, Error> {
+        let policy = self.crypt_policy().await?;
         self.remove_all_non_blob_volumes().await?;
         let (crypt_service, _, volume) =
-            crypt::fxfs::init_data_volume(&mut self.fs, &launcher.config)
+            crypt::fxfs::init_data_volume(&mut self.fs, &launcher.config, policy)
                 .await
                 .context("initializing data volume encryption")?;
 

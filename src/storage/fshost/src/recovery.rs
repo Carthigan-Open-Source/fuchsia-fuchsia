@@ -98,6 +98,7 @@ impl RecoveryOps {
                     .serve_fxblob(device, Fxfs::dynamic_child())
                     .await
                     .context("serving Fxblob")?,
+                false,
             ))
         } else {
             Box::new(FvmContainer::new(
@@ -108,43 +109,56 @@ impl RecoveryOps {
                 false,
             ))
         };
-        let mut data = container.serve_data(&self.launcher).await.context("serving data")?;
+        let mut data = match container.serve_data(&self.launcher).await.context("serving data") {
+            Ok(data) => data,
+            Err(error) => {
+                if let Err(shutdown_error) = container.into_fs().shutdown().await {
+                    log::warn!(shutdown_error:?; "Failed to shut down container");
+                }
+                return Err(error);
+            }
+        };
         let filesystem = container.into_fs();
 
-        let data_root = data.root().context("Failed to get data root")?;
-        let (directory_proxy, file_path) = match filename.rsplit_once("/") {
-            Some((directory_path, relative_file_path)) => {
-                let directory_proxy = fuchsia_fs::directory::create_directory_recursive(
-                    &data_root,
-                    directory_path,
-                    fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
-                )
-                .await
-                .context("Failed to create directory")?;
-                (directory_proxy, relative_file_path)
-            }
-            None => (data_root, filename),
-        };
+        let res = async {
+            let data_root = data.root().context("Failed to get data root")?;
+            let (directory_proxy, file_path) = match filename.rsplit_once("/") {
+                Some((directory_path, relative_file_path)) => {
+                    let directory_proxy = fuchsia_fs::directory::create_directory_recursive(
+                        &data_root,
+                        directory_path,
+                        fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                    )
+                    .await
+                    .context("Failed to create directory")?;
+                    (directory_proxy, relative_file_path)
+                }
+                None => (data_root, filename),
+            };
 
-        let file_proxy = fuchsia_fs::directory::open_file(
-            &directory_proxy,
-            file_path,
-            fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
-        )
-        .await
-        .context("Failed to open file")?;
+            let file_proxy = fuchsia_fs::directory::open_file(
+                &directory_proxy,
+                file_path,
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .await
+            .context("Failed to open file")?;
 
-        let content_size = payload
-            .get_content_size()
-            .or_else(|_| payload.get_size())
-            .context("Failed to get content size")? as usize;
-        let mut contents = vec![0; content_size];
-        payload.read(&mut contents, 0).context("reading payload vmo")?;
-        fuchsia_fs::file::write(&file_proxy, &contents).await.context("writing file contents")?;
+            let content_size = payload
+                .get_content_size()
+                .or_else(|_| payload.get_size())
+                .context("Failed to get content size")? as usize;
+            let mut contents = vec![0; content_size];
+            payload.read(&mut contents, 0).context("reading payload vmo")?;
+            fuchsia_fs::file::write(&file_proxy, &contents).await.context("writing file contents")
+        }
+        .await;
 
-        data.shutdown().await.context("shutting down data")?;
-        filesystem.shutdown().await.context("shutting down filesystem")?;
-        Ok(())
+        let data_shutdown = data.shutdown().await.context("shutting down data");
+        let fs_shutdown = filesystem.shutdown().await.context("shutting down filesystem");
+        res?;
+        data_shutdown?;
+        fs_shutdown
     }
 
     pub async fn shred_data_offline(&self) -> Result<(), zx::Status> {
@@ -175,7 +189,7 @@ impl RecoveryOps {
                 log::error!(error:?; "Failed to serve fxfs");
                 zx::Status::INTERNAL
             })?;
-            let mut fxfs_container = Box::new(FxfsContainer::new(serving_fxfs));
+            let mut fxfs_container = Box::new(FxfsContainer::new(serving_fxfs, false));
             fxfs_container.shred_data().await.map_err(|error| {
                 log::error!(error:?; "Failed to shred fxfs keybag");
                 zx::Status::INTERNAL

@@ -8,8 +8,8 @@
 
 pub mod config;
 use assert_matches::assert_matches;
-use config::{data_fs_spec, data_fs_type, new_builder, volumes_spec};
-use fidl_fuchsia_fshost::AdminProxy;
+use config::{blob_fs_type, data_fs_spec, data_fs_type, new_builder, volumes_spec};
+use fidl_fuchsia_fshost::{AdminProxy, RecoveryProxy};
 use fidl_fuchsia_fxfs as _;
 use fidl_fuchsia_io as fio;
 use fs_management::filesystem::Filesystem;
@@ -332,5 +332,70 @@ async fn keymint_unavailable_does_not_wipe_data() {
         .await;
     fixture.check_fs_type("data", data_fs_type()).await;
     fixture.check_test_data_file().await;
+    fixture.tear_down().await;
+}
+
+#[fuchsia::test]
+async fn recovery_write_data_file_without_sealing_keys_does_not_wipe_data() {
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::Keymint);
+    let keymint = builder.keymint();
+    let initial_blob = keymint.generate_static_sealing_key(b"fuchsia");
+    let data_spec = DataSpec { crypt_policy: crypt_policy::Policy::Keymint, ..data_fs_spec() };
+    builder.with_disk().with_gpt().format_volumes(volumes_spec()).format_data(data_spec);
+    let fixture = builder.build().await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_data_file().await;
+    assert!(keymint.has_key_blob(&initial_blob));
+    let disk = fixture.tear_down().await.unwrap();
+
+    // Boot recovery with Admin routed but SealingKeys unrouted. Offline WriteDataFile cannot
+    // unseal keys and must return an error without panicking fshost or wiping /data.
+    let mut builder = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::Keymint)
+        .with_disk_from(disk)
+        .with_keymint_instance(keymint.clone())
+        .no_keymint_sealing_keys();
+    builder.fshost().set_config_value("ramdisk_image", true);
+    builder.with_zbi_ramdisk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    assert!(keymint.has_key_blob(&initial_blob));
+
+    let recovery: RecoveryProxy = fixture
+        .realm
+        .root
+        .connect_to_protocol_at_exposed_dir()
+        .expect("connect_to_protocol_at_exposed_dir failed");
+    for _ in 0..2 {
+        let vmo = zx::Vmo::create(16).unwrap();
+        let status = recovery
+            .write_data_file("blocked.txt", vmo)
+            .await
+            .expect("write_data_file FIDL failed")
+            .expect_err("write_data_file should fail");
+        assert_eq!(zx::Status::ok(status), Err(zx::Status::INTERNAL));
+    }
+    assert!(keymint.has_key_blob(&initial_blob));
+    let disk = fixture.tear_down().await.unwrap();
+
+    // Reboot normally with KeyMint available and verify /data was preserved intact.
+    let fixture = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::Keymint)
+        .with_keymint_instance(keymint)
+        .with_disk_from(disk)
+        .build()
+        .await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_data_file().await;
+    assert_matches!(
+        fuchsia_fs::directory::open_file(
+            &fixture.dir("data", fio::PERM_READABLE),
+            "blocked.txt",
+            fio::PERM_READABLE,
+        )
+        .await,
+        Err(fuchsia_fs::node::OpenError::OpenError(zx::Status::NOT_FOUND))
+    );
     fixture.tear_down().await;
 }
