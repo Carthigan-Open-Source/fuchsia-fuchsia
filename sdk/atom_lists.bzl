@@ -79,6 +79,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//zircon/system/ulib/trace:trace_idk",
     "//zircon/system/ulib/trace-engine:trace-engine-headersonly_idk",
     "//zircon/system/ulib/trace-reader:trace-reader_idk",
+    "//zircon/system/ulib/trace-vthread:trace-vthread-headersonly_idk",
     "//zircon/system/ulib/zx:zx_idk",
 ]
 
@@ -118,6 +119,7 @@ CC_PREBUILT_STATIC_LIBRARY_ATOMS = [
     # buildifier: keep sorted
     "//sdk/lib/async-loop:async-loop-default_idk",
     "//zircon/system/ulib/sync:sync_idk",
+    "//zircon/system/ulib/trace-vthread:trace-vthread_idk",
 ]
 
 ALL_CC_PREBUILT_LIBRARY_ATOMS = CC_PREBUILT_SHARED_LIBRARY_ATOMS + CC_PREBUILT_STATIC_LIBRARY_ATOMS
