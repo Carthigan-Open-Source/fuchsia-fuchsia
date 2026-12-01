@@ -22,6 +22,9 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zx_types;
 
+const SSH_CONTROLMASTER_MODE_KEY: &str = "ssh.controlmaster.mode";
+const DEFAULT_STRICT_SSH_CONTROLMASTER_MODE: &str = "none";
+
 fn unspecified_target() -> anyhow::Error {
     anyhow::anyhow!(concat!(
         "no device has been specified for this `Context`. ",
@@ -123,6 +126,45 @@ async fn new_device_connection(
     resolution.get_connection(ctx).await.map_err(anyhow::Error::from)
 }
 
+/// Applies fuchsia-controller defaults to runtime configuration for a strict
+/// [`EnvContext`].
+///
+/// `ssh.controlmaster.mode` defaults to `"none"` when unset or `null`: unlike
+/// short-lived `ffx` CLI invocations, `EnvContext` holds a persistent FDomain
+/// connection and gets little benefit from SSH ControlMaster multiplexing,
+/// while `target_wait()` and reconnects would otherwise reuse stale or
+/// half-open sockets under `/tmp/ffx-ssh` after link outages (b/590239887).
+/// Callers can still opt in by explicitly setting `ssh.controlmaster.mode`.
+fn apply_strict_defaults(runtime_args: &mut ffx_config::ConfigMap) -> Result<()> {
+    let ssh_val = runtime_args.entry("ssh").or_insert_with(|| Value::Object(Map::new()));
+    if ssh_val.is_null() {
+        *ssh_val = Value::Object(Map::new());
+    }
+    let Some(ssh_map) = ssh_val.as_object_mut() else {
+        anyhow::bail!("Invalid `ssh` in strict context config: expected an object");
+    };
+    let cm_val = ssh_map.entry("controlmaster").or_insert_with(|| Value::Object(Map::new()));
+    if cm_val.is_null() {
+        *cm_val = Value::Object(Map::new());
+    }
+    let Some(cm_map) = cm_val.as_object_mut() else {
+        anyhow::bail!("Invalid `ssh.controlmaster` in strict context config: expected an object");
+    };
+    match cm_map.get_mut("mode") {
+        None => {
+            cm_map.insert(
+                "mode".to_string(),
+                Value::String(DEFAULT_STRICT_SSH_CONTROLMASTER_MODE.to_string()),
+            );
+        }
+        Some(val) if val.is_null() => {
+            *val = Value::String(DEFAULT_STRICT_SSH_CONTROLMASTER_MODE.to_string());
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
 // Validates runtime configuration for a strict context so invalid or missing
 // settings fail at context creation rather than on first connection.
 fn check_strict_config(context: &EnvironmentContext, target_spec: &TargetInfoQuery) -> Result<()> {
@@ -187,6 +229,21 @@ fn check_strict_config(context: &EnvironmentContext, target_spec: &TargetInfoQue
             "A strict context with an address target requires a non-empty `ssh.priv` in its config"
         );
     }
+
+    match context
+        .query(SSH_CONTROLMASTER_MODE_KEY)
+        .level(Some(ConfigLevel::Runtime))
+        .build()
+        .get::<String>(context)
+    {
+        Ok(mode) if mode.is_empty() => {
+            anyhow::bail!("A strict context cannot have an empty `{SSH_CONTROLMASTER_MODE_KEY}`");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            anyhow::bail!("Invalid `{SSH_CONTROLMASTER_MODE_KEY}` in strict context config: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -202,8 +259,9 @@ impl EnvContext {
 
     /// Creates a context configured by `config_json` in the given [`EnvMode`].
     /// With [`EnvMode::Strict`], the context runs in ffx strict mode, as `ffx --strict` does:
-    /// it uses only the given configuration, and it resolves target names and serial numbers
-    /// from the target registry instead of discovering them.
+    /// it uses only the given configuration (with `ssh.controlmaster.mode` defaulting to `"none"`
+    /// unless explicitly configured), and it resolves target names and serial numbers from the
+    /// target registry instead of discovering them.
     pub fn new(
         lib_ctx: Weak<LibContext>,
         config_json: Option<String>,
@@ -217,11 +275,12 @@ impl EnvContext {
             }
             None => None,
         };
-        let runtime_args = ffx_config::runtime::populate_runtime(&[], config_json)?;
+        let mut runtime_args = ffx_config::runtime::populate_runtime(&[], config_json)?;
         let env_path = None;
         let is_strict = matches!(mode, EnvMode::Strict);
         let context = match mode {
             EnvMode::Strict => {
+                apply_strict_defaults(&mut runtime_args)?;
                 EnvironmentContext::strict(ExecutableKind::Test, runtime_args).map_err(fxe)?
             }
             EnvMode::Isolated(dir) => {
@@ -634,6 +693,10 @@ mod tests {
 
         assert!(env_ctx.context.is_strict());
         assert_eq!(env_ctx.target_spec, TargetInfoQuery::Id("SERIAL-A".to_string()));
+        assert_eq!(
+            env_ctx.context.get::<Option<String>, _>(SSH_CONTROLMASTER_MODE_KEY).unwrap(),
+            Some("none".to_string())
+        );
         assert!(!shared_data.path().join("cache").exists());
     }
 
@@ -643,9 +706,100 @@ mod tests {
             let env_ctx = EnvContext::new(Weak::new(), config_json, EnvMode::Strict).unwrap();
             assert!(env_ctx.context.is_strict());
             assert_eq!(env_ctx.target_spec, TargetInfoQuery::First);
+            assert_eq!(
+                env_ctx.context.get::<Option<String>, _>(SSH_CONTROLMASTER_MODE_KEY).unwrap(),
+                Some("none".to_string())
+            );
             assert!(env_ctx.log_path.is_none());
             assert!(env_ctx.device_connection.lock().await.is_some());
         }
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_strict_context_ssh_controlmaster_mode_defaults_and_overrides() {
+        // Default to `"none"` when omitted or null, while preserving sibling ssh settings.
+        for config in [
+            json!({}),
+            json!({"ssh": null}),
+            json!({"ssh": {"controlmaster": null}}),
+            json!({"ssh.controlmaster.mode": null}),
+            json!({"ssh.priv": ["/keys/fuchsia_ed25519"], "ssh.controlmaster.dir": "/tmp/cm"}),
+        ] {
+            let env_ctx = EnvContext::new(Weak::new(), Some(config.to_string()), EnvMode::Strict)
+                .unwrap_or_else(|e| panic!("expected strict config {config} to succeed: {e}"));
+            assert_eq!(
+                env_ctx.context.get::<Option<String>, _>(SSH_CONTROLMASTER_MODE_KEY).unwrap(),
+                Some("none".to_string()),
+                "config={config}"
+            );
+        }
+
+        // Preserve sibling `ssh.priv` and `ssh.controlmaster.dir` when injecting default mode.
+        let sibling_cfg = json!({
+            "ssh.priv": ["/keys/fuchsia_ed25519"],
+            "ssh.controlmaster.dir": "/tmp/cm",
+        });
+        let env_ctx =
+            EnvContext::new(Weak::new(), Some(sibling_cfg.to_string()), EnvMode::Strict).unwrap();
+        assert_eq!(
+            env_ctx.context.get::<Vec<String>, _>(ffx_config::keys::SSH_PRIVATE_KEY).unwrap(),
+            vec!["/keys/fuchsia_ed25519".to_string()]
+        );
+        assert_eq!(
+            env_ctx.context.get::<Option<String>, _>("ssh.controlmaster.dir").unwrap(),
+            Some("/tmp/cm".to_string())
+        );
+
+        // Callers can explicitly opt into `managed` or `explicit` via dotted or nested keys.
+        let managed_ctx = EnvContext::new(
+            Weak::new(),
+            Some(json!({"ssh.controlmaster.mode": "managed"}).to_string()),
+            EnvMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(
+            managed_ctx.context.get::<Option<String>, _>(SSH_CONTROLMASTER_MODE_KEY).unwrap(),
+            Some("managed".to_string())
+        );
+
+        let explicit_ctx = EnvContext::new(
+            Weak::new(),
+            Some(
+                json!({
+                    "ssh": {
+                        "controlmaster": {
+                            "mode": "explicit",
+                            "path": "/tmp/cm.sock",
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            EnvMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_ctx.context.get::<Option<String>, _>(SSH_CONTROLMASTER_MODE_KEY).unwrap(),
+            Some("explicit".to_string())
+        );
+        assert_eq!(
+            explicit_ctx.context.get::<Option<String>, _>("ssh.controlmaster.path").unwrap(),
+            Some("/tmp/cm.sock".to_string())
+        );
+
+        // Isolated contexts do not have `ssh.controlmaster.mode` injected at runtime
+        // (`ffx_ssh` already defaults isolated environments to `ControlMasterMode::None`).
+        let isolate_dir = tempfile::tempdir().unwrap();
+        let isolated_ctx = EnvContext::new(
+            Weak::new(),
+            Some(json!({"target.default": ""}).to_string()),
+            EnvMode::Isolated(isolate_dir.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(
+            isolated_ctx.context.get::<Option<String>, _>(SSH_CONTROLMASTER_MODE_KEY).unwrap(),
+            None
+        );
     }
 
     #[fuchsia_async::run_singlethreaded(test)]
@@ -719,6 +873,14 @@ mod tests {
             (json!({"shared_data": shared_data_str, "ssh.priv": ""}), "ssh.priv"),
             (json!({"shared_data": shared_data_str, "ssh.priv": [""]}), "ssh.priv"),
             (json!({"shared_data": shared_data_str, "ssh.priv": 123}), "ssh.priv"),
+            // Non-object `ssh` / `ssh.controlmaster`, or empty / wrong-typed mode.
+            (json!({"ssh": 123}), "ssh"),
+            (json!({"ssh": "bad"}), "ssh"),
+            (json!({"ssh.controlmaster": "managed"}), "ssh.controlmaster"),
+            (json!({"ssh": {"controlmaster": 123}}), "ssh.controlmaster"),
+            (json!({"ssh.controlmaster.mode": ""}), "ssh.controlmaster.mode"),
+            (json!({"ssh.controlmaster.mode": 123}), "ssh.controlmaster.mode"),
+            (json!({"ssh.controlmaster.mode": []}), "ssh.controlmaster.mode"),
             // Empty, wrong-typed, or unexpandable `log.dir`.
             (json!({"log.dir": ""}), "log.dir"),
             (json!({"log.dir": 123}), "log.dir"),

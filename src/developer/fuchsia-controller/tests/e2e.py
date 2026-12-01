@@ -300,6 +300,9 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 ctx.config_get_string("target.default"), "id:SERIAL-A"
             )
+            self.assertEqual(
+                ctx.config_get_string("ssh.controlmaster.mode"), "none"
+            )
             self.assertIsNone(ctx.config_get_string("nonexistent.strict.key"))
 
             # Nested None `target.default` must not overwrite explicit `target`
@@ -318,6 +321,51 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
                 "id:SERIAL-B",
             )
 
+    def test_strict_context_ssh_controlmaster_mode(self) -> None:
+        ctx_default = Context()
+        self.addCleanup(ctx_default.close)
+        self.assertEqual(
+            ctx_default.config_get_string("ssh.controlmaster.mode"), "none"
+        )
+
+        ctx_null = Context(config={"ssh.controlmaster.mode": None})
+        self.addCleanup(ctx_null.close)
+        self.assertEqual(
+            ctx_null.config_get_string("ssh.controlmaster.mode"), "none"
+        )
+
+        ctx_managed = Context(config={"ssh.controlmaster.mode": "managed"})
+        self.addCleanup(ctx_managed.close)
+        self.assertEqual(
+            ctx_managed.config_get_string("ssh.controlmaster.mode"), "managed"
+        )
+
+        ctx_explicit = Context(
+            config={
+                "ssh": {
+                    "controlmaster": {
+                        "mode": "explicit",
+                        "path": "/tmp/cm.sock",
+                    }
+                }
+            }
+        )
+        self.addCleanup(ctx_explicit.close)
+        self.assertEqual(
+            ctx_explicit.config_get_string("ssh.controlmaster.mode"),
+            "explicit",
+        )
+        self.assertEqual(
+            ctx_explicit.config_get_string("ssh.controlmaster.path"),
+            "/tmp/cm.sock",
+        )
+
+        ctx_isolated = Context.isolated(target="")
+        self.addCleanup(ctx_isolated.close)
+        self.assertIsNone(
+            ctx_isolated.config_get_string("ssh.controlmaster.mode")
+        )
+
     def test_strict_context_rejects_invalid_config(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "shared_data"):
             Context(config={}, target="id:SERIAL-A")
@@ -327,6 +375,14 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
             Context(target="127.0.0.1:8022")
         with self.assertRaisesRegex(RuntimeError, "HOME"):
             Context(config={"ssh.priv": ["$HOME/.ssh/key"]})
+        with self.assertRaisesRegex(RuntimeError, "ssh"):
+            Context(config={"ssh": 123})
+        with self.assertRaisesRegex(RuntimeError, "ssh.controlmaster"):
+            Context(config={"ssh.controlmaster": "managed"})
+        with self.assertRaisesRegex(RuntimeError, "ssh.controlmaster.mode"):
+            Context(config={"ssh.controlmaster.mode": ""})
+        with self.assertRaisesRegex(RuntimeError, "ssh.controlmaster.mode"):
+            Context(config={"ssh.controlmaster.mode": 123})
 
     def test_isolated_context_creation_and_config_get(self) -> None:
         config = self._get_default_config()
@@ -448,6 +504,7 @@ from fuchsia_controller_py import Context
 ctx_detect = Context.detect(config={"detect_test_runtime_key": "from_runtime"})
 assert ctx_detect.config_get_string("detect_test_runtime_key") == "from_runtime"
 assert ctx_detect.config_get_string("detect_test_user_key") == "from_user_config"
+assert ctx_detect.config_get_string("ssh.controlmaster.mode") is None
 # Raw config query still sees the user-level value, while target resolution
 # ignores stateful config and treats the context as local/unspecified.
 assert ctx_detect.config_get_string("target.default") == "stale-user-target"
@@ -463,10 +520,12 @@ ctx_detect.close()
 
 ctx_strict = Context()
 assert ctx_strict.config_get_string("detect_test_user_key") is None
+assert ctx_strict.config_get_string("ssh.controlmaster.mode") == "none"
 ctx_strict.close()
 
 ctx_isolated = Context.isolated()
 assert ctx_isolated.config_get_string("detect_test_user_key") is None
+assert ctx_isolated.config_get_string("ssh.controlmaster.mode") is None
 ctx_isolated.close()
 """
             self._run_context_script("NoContext", script, no_ctx_dir, base_env)

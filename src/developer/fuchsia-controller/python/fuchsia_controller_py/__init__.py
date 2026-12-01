@@ -260,12 +260,14 @@ class Context:
 
         The context uses only `config`, with no isolate directory, and resolves
         target names and serial numbers (`id:<serial>`) from the target
-        registry instead of discovering them. Environment variable expansions
-        and disallowed built-in macros (e.g. `$HOME`, `$CACHE`) in `config`
-        values are rejected. In strict mode, only `$SHARED_DATA` expands (when
-        `shared_data` is set in `config`); `$BUILD_DIR` and
-        `$FIND_WORKSPACE_ROOT` pass validation without error but evaluate as
-        unset (`None`).
+        registry instead of discovering them. `ssh.controlmaster.mode` defaults
+        to `"none"` unless explicitly set in `config` (matching isolated mode
+        and avoiding stale shared ControlMaster sockets across link outages).
+        Environment variable expansions and disallowed built-in macros (e.g.
+        `$HOME`, `$CACHE`) in `config` values are rejected. In strict mode,
+        only `$SHARED_DATA` expands (when `shared_data` is set in `config`);
+        `$BUILD_DIR` and `$FIND_WORKSPACE_ROOT` pass validation without error
+        but evaluate as unset (`None`).
 
         For non-strict contexts, use `Context.isolated` (backed by an
         `IsolateDir`) or `Context.detect` (auto-detecting the ambient ffx
