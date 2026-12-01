@@ -586,14 +586,14 @@ alias(
 )
 
 alias(
-    name = "clap-4.6.7",
-    actual = "//third_party/rust_crates/vendor/clap-4.6.7:clap",
+    name = "clap-4.6.8",
+    actual = "//third_party/rust_crates/vendor/clap-4.6.8:clap",
     tags = ["manual"],
 )
 
 alias(
     name = "clap",
-    actual = "//third_party/rust_crates/vendor/clap-4.6.7:clap",
+    actual = "//third_party/rust_crates/vendor/clap-4.6.8:clap",
     tags = ["manual"],
 )
 
