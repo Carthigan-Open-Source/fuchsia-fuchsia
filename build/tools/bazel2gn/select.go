@@ -6,6 +6,7 @@ package bazel2gn
 
 import (
 	"fmt"
+	"strings"
 
 	"go.starlark.net/syntax"
 )
@@ -13,27 +14,176 @@ import (
 // defaultBazelSelectCondition is the default match-the-rest select condition.
 const defaultBazelSelectCondition = "//conditions:default"
 
+const variantFeaturesPkgPrefix = "//build/bazel/config/variant_features/"
+
 // bazelSelectConditionToGN maps from Bazel select conditions (the keys of the
-// dictionaries to select calls) to GN condition variables (the condition to
+// dictionaries to select calls) to GN condition expressions (the condition to
 // check in if statements).
-var bazelSelectConditionToGN = map[string]string{
-	"@platforms//os:fuchsia":                            "is_fuchsia",
-	"@platforms//os:linux":                              "is_linux",
-	"@platforms//cpu:x86_64":                            `current_cpu == "x64"`,
-	"@platforms//cpu:arm":                               `current_cpu == "arm"`,
-	"@platforms//cpu:armv7":                             `current_cpu == "arm"`,
-	"@platforms//cpu:arm64":                             `current_cpu == "arm64"`,
-	"@platforms//cpu:aarch64":                           `current_cpu == "arm64"`,
-	"@platforms//cpu:riscv64":                           `current_cpu == "riscv64"`,
-	"//build/bazel/platforms:linux_flavor_starnix":      "is_linux && !is_host",
-	"//build/bazel/platforms:is_host_os":                "is_host",
-	"//build/bazel/platforms:is_fuchsia_with_sdk_rules": "false", // GN build is always platform; branch is dropped.
-	"//build/bazel/platforms:is_fuchsia_platform":       "is_fuchsia",
-	"//build/bazel/platforms:is_fuchsia_x64":            `is_fuchsia && current_cpu == "x64"`,
-	"//build/bazel/platforms:is_fuchsia_arm64":          `is_fuchsia && current_cpu == "arm64"`,
-	"//build/bazel/platforms:is_fuchsia_riscv64":        `is_fuchsia && current_cpu == "riscv64"`,
-	"//build/bazel/platforms:is_linux_x64":              `is_linux && current_cpu == "x64"`,
-	"//build/bazel/platforms:is_linux_arm64":            `is_linux && current_cpu == "arm64"`,
+var bazelSelectConditionToGN = buildBazelSelectConditions()
+
+func buildBazelSelectConditions() map[string]string {
+	conds := map[string]string{
+		"@platforms//os:fuchsia":                            "is_fuchsia",
+		"@platforms//os:linux":                              "is_linux",
+		"@platforms//cpu:x86_64":                            `current_cpu == "x64"`,
+		"@platforms//cpu:arm":                               `current_cpu == "arm"`,
+		"@platforms//cpu:armv7":                             `current_cpu == "arm"`,
+		"@platforms//cpu:arm64":                             `current_cpu == "arm64"`,
+		"@platforms//cpu:aarch64":                           `current_cpu == "arm64"`,
+		"@platforms//cpu:riscv64":                           `current_cpu == "riscv64"`,
+		"//build/bazel/platforms:linux_flavor_starnix":      "is_linux && !is_host",
+		"//build/bazel/platforms:is_host_os":                "is_host",
+		"//build/bazel/platforms:is_fuchsia_with_sdk_rules": "false", // GN build is always platform; branch is dropped.
+		"//build/bazel/platforms:is_fuchsia_platform":       "is_fuchsia",
+		"//build/bazel/platforms:is_fuchsia_x64":            `is_fuchsia && current_cpu == "x64"`,
+		"//build/bazel/platforms:is_fuchsia_arm64":          `is_fuchsia && current_cpu == "arm64"`,
+		"//build/bazel/platforms:is_fuchsia_riscv64":        `is_fuchsia && current_cpu == "riscv64"`,
+		"//build/bazel/platforms:is_linux_x64":              `is_linux && current_cpu == "x64"`,
+		"//build/bazel/platforms:is_linux_arm64":            `is_linux && current_cpu == "arm64"`,
+	}
+
+	set := func(key, val string) {
+		if _, exists := conds[key]; exists {
+			panic(fmt.Sprintf("duplicate Bazel select condition key %q", key))
+		}
+		conds[key] = val
+	}
+
+	registerBoolPkg := func(pkg, aliasName, trueExpr, falseExpr string) {
+		for _, k := range []string{pkg + ":true", pkg + ":" + aliasName, pkg} {
+			set(k, trueExpr)
+		}
+		set(pkg+":false", falseExpr)
+	}
+
+	// Pure tag-based features in //build/bazel/config/variant_features/ (keep in
+	// sync with //build/bazel/config/bazel_args.gni).
+	for _, feature := range []string{
+		"cfi",
+		"fuzzer",
+		"heapdump",
+		"hwasan",
+		"instrumented",
+		"lsan",
+		"lto",
+		"msan",
+		"sancov",
+		"tsan",
+		"ubsan",
+	} {
+		registerBoolPkg(
+			variantFeaturesPkgPrefix+feature,
+			feature,
+			gnHasVariantTag(feature),
+			gnLacksVariantTag(feature),
+		)
+	}
+
+	// GN's hwasan variants also set `"asan"` in `toolchain_variant.tags`, so the
+	// Bazel `asan` feature is enabled only when `"hwasan"` is absent.
+	registerBoolPkg(
+		variantFeaturesPkgPrefix+"asan",
+		"asan",
+		gnHasVariantTag("asan")+" && "+gnLacksVariantTag("hwasan"),
+		gnLacksVariantTag("asan")+" || "+gnHasVariantTag("hwasan"),
+	)
+
+	// Config-based features in //build/bazel/config/variant_features/.
+	for _, entry := range []struct {
+		feature string
+		cfg     string
+	}{
+		{feature: "coverage-cts", cfg: "//build/config/profile:coverage-cts"},
+		{feature: "profile", cfg: "//build/config/profile"},
+		{feature: "profile-use", cfg: "//build/config/profile:profile-use"},
+		{feature: "profile-use-rust", cfg: "//build/config/profile:profile-use-rust"},
+		{feature: "thinlto", cfg: "//build/config/lto:thinlto"},
+	} {
+		registerBoolPkg(
+			variantFeaturesPkgPrefix+entry.feature,
+			entry.feature,
+			gnHasVariantConfig(entry.cfg),
+			gnLacksVariantConfig(entry.cfg),
+		)
+	}
+
+	// Disambiguated coverage and profile features in
+	// //build/bazel/config/variant_features/.
+	registerBoolPkg(
+		variantFeaturesPkgPrefix+"coverage",
+		"coverage",
+		gnHasVariantTag("coverage_clang")+" && "+gnLacksVariantConfig("//build/config/profile:coverage-cts"),
+		gnLacksVariantTag("coverage_clang")+" || "+gnHasVariantConfig("//build/config/profile:coverage-cts"),
+	)
+	registerBoolPkg(
+		variantFeaturesPkgPrefix+"coverage-rust",
+		"coverage-rust",
+		gnHasVariantTag("coverage_rust")+" && "+gnLacksVariantTag("coverage_clang"),
+		gnLacksVariantTag("coverage_rust")+" || "+gnHasVariantTag("coverage_clang"),
+	)
+	registerBoolPkg(
+		variantFeaturesPkgPrefix+"profile-rust",
+		"profile-rust",
+		gnHasVariantConfig("//build/config/profile:profile-rust")+" && "+gnLacksVariantConfig("//build/config/profile"),
+		gnLacksVariantConfig("//build/config/profile:profile-rust")+" || "+gnHasVariantConfig("//build/config/profile"),
+	)
+
+	// Composite variant selectors in //build/bazel/config/select/.
+	registerBoolPkg(
+		"//build/bazel/config/select/is_coverage",
+		"is_coverage",
+		gnHasAnyVariantTag([]string{"coverage", "profile"}),
+		gnLacksAllVariantTags([]string{"coverage", "profile"}),
+	)
+	registerBoolPkg(
+		"//build/bazel/config/select/is_profile",
+		"is_profile",
+		gnHasVariantTag("profile"),
+		gnLacksVariantTag("profile"),
+	)
+	sanitizerTags := []string{"asan", "lsan", "ubsan", "tsan", "hwasan"}
+	registerBoolPkg(
+		"//build/bazel/config/select/is_sanitizer",
+		"is_sanitizer",
+		gnHasAnyVariantTag(sanitizerTags),
+		gnLacksAllVariantTags(sanitizerTags),
+	)
+
+	return conds
+}
+
+func gnHasVariantTag(tag string) string {
+	return fmt.Sprintf("toolchain_variant.tags + [ %q ] - [ %q ] != toolchain_variant.tags", tag, tag)
+}
+
+func gnLacksVariantTag(tag string) string {
+	return fmt.Sprintf("toolchain_variant.tags + [ %q ] - [ %q ] == toolchain_variant.tags", tag, tag)
+}
+
+func gnHasAnyVariantTag(tags []string) string {
+	list := formatGNStringListInline(tags)
+	return fmt.Sprintf("toolchain_variant.tags + %s - %s != toolchain_variant.tags", list, list)
+}
+
+func gnLacksAllVariantTags(tags []string) string {
+	list := formatGNStringListInline(tags)
+	return fmt.Sprintf("toolchain_variant.tags + %s - %s == toolchain_variant.tags", list, list)
+}
+
+func gnHasVariantConfig(cfg string) string {
+	return fmt.Sprintf("toolchain_variant.configs + [ %q ] - [ %q ] != toolchain_variant.configs", cfg, cfg)
+}
+
+func gnLacksVariantConfig(cfg string) string {
+	return fmt.Sprintf("toolchain_variant.configs + [ %q ] - [ %q ] == toolchain_variant.configs", cfg, cfg)
+}
+
+func formatGNStringListInline(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = fmt.Sprintf("%q", item)
+	}
+	return "[ " + strings.Join(quoted, ", ") + " ]"
 }
 
 // Returns true iff select call or conditional expression are found in the subtree of `expr`.

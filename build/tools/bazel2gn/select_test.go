@@ -1202,3 +1202,176 @@ rust_library(
 		})
 	}
 }
+
+func TestSelectVariantFeatures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bazel  string
+		wantGN string
+	}{
+		{
+			name: "pure tag variant features true false and shorthands",
+			bazel: `load("@rules_cc//cc:defs.bzl", "cc_library")
+
+cc_library(
+	name = "variant_tags",
+	deps = select({
+		"//build/bazel/config/variant_features/instrumented:true": [":inst_true"],
+		"//build/bazel/config/variant_features/instrumented:false": [":inst_false"],
+		"//conditions:default": [],
+	}) + select({
+		"//build/bazel/config/variant_features/hwasan": [":hwasan_pkg"],
+		"//build/bazel/config/variant_features/ubsan:ubsan": [":ubsan_alias"],
+		"//conditions:default": [],
+	}),
+)`,
+			wantGN: `static_library("variant_tags") {
+	public_deps = []
+	if (toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] != toolchain_variant.tags) {
+		public_deps += [
+			":inst_true",
+		]
+	} else if (toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] == toolchain_variant.tags) {
+		public_deps += [
+			":inst_false",
+		]
+	}
+	if (toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] != toolchain_variant.tags) {
+		public_deps += [
+			":hwasan_pkg",
+		]
+	} else if (toolchain_variant.tags + [ "ubsan" ] - [ "ubsan" ] != toolchain_variant.tags) {
+		public_deps += [
+			":ubsan_alias",
+		]
+	}
+}`,
+		},
+		{
+			name: "asan disambiguated from hwasan",
+			bazel: `load("@rules_cc//cc:defs.bzl", "cc_library")
+
+cc_library(
+	name = "asan_select",
+	deps = select({
+		"//build/bazel/config/variant_features/asan:true": [":asan_only"],
+		"//build/bazel/config/variant_features/asan:false": [":not_asan"],
+		"//conditions:default": [],
+	}),
+)`,
+			wantGN: `static_library("asan_select") {
+	if (toolchain_variant.tags + [ "asan" ] - [ "asan" ] != toolchain_variant.tags && toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] == toolchain_variant.tags) {
+		public_deps = [
+			":asan_only",
+		]
+	} else if (toolchain_variant.tags + [ "asan" ] - [ "asan" ] == toolchain_variant.tags || toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] != toolchain_variant.tags) {
+		public_deps = [
+			":not_asan",
+		]
+	} else {
+		public_deps = [
+		]
+	}
+}`,
+		},
+		{
+			name: "config based and disambiguated coverage profile features",
+			bazel: `load("@rules_cc//cc:defs.bzl", "cc_library")
+
+cc_library(
+	name = "config_features",
+	deps = select({
+		"//build/bazel/config/variant_features/thinlto:true": [":thinlto"],
+		"//build/bazel/config/variant_features/coverage:true": [":cov"],
+		"//build/bazel/config/variant_features/coverage-rust:true": [":cov_rust"],
+		"//build/bazel/config/variant_features/profile-rust:true": [":prof_rust"],
+		"//conditions:default": [],
+	}),
+)`,
+			wantGN: `static_library("config_features") {
+	if (toolchain_variant.configs + [ "//build/config/lto:thinlto" ] - [ "//build/config/lto:thinlto" ] != toolchain_variant.configs) {
+		public_deps = [
+			":thinlto",
+		]
+	} else if (toolchain_variant.tags + [ "coverage_clang" ] - [ "coverage_clang" ] != toolchain_variant.tags && toolchain_variant.configs + [ "//build/config/profile:coverage-cts" ] - [ "//build/config/profile:coverage-cts" ] == toolchain_variant.configs) {
+		public_deps = [
+			":cov",
+		]
+	} else if (toolchain_variant.tags + [ "coverage_rust" ] - [ "coverage_rust" ] != toolchain_variant.tags && toolchain_variant.tags + [ "coverage_clang" ] - [ "coverage_clang" ] == toolchain_variant.tags) {
+		public_deps = [
+			":cov_rust",
+		]
+	} else if (toolchain_variant.configs + [ "//build/config/profile:profile-rust" ] - [ "//build/config/profile:profile-rust" ] != toolchain_variant.configs && toolchain_variant.configs + [ "//build/config/profile" ] - [ "//build/config/profile" ] == toolchain_variant.configs) {
+		public_deps = [
+			":prof_rust",
+		]
+	} else {
+		public_deps = [
+		]
+	}
+}`,
+		},
+		{
+			name: "composite selectors is_coverage is_profile is_sanitizer",
+			bazel: `load("@rules_cc//cc:defs.bzl", "cc_library")
+
+cc_library(
+	name = "composite_selectors",
+	deps = select({
+		"//build/bazel/config/select/is_coverage:true": [":cov"],
+		"//build/bazel/config/select/is_profile": [":prof"],
+		"//conditions:default": [],
+	}) + select({
+		"//build/bazel/config/select/is_sanitizer:true": [":san_true"],
+		"//build/bazel/config/select/is_sanitizer:false": [":san_false"],
+		"//conditions:default": [],
+	}) + select({
+		"//build/bazel/config/select/is_sanitizer": [":san_shorthand"],
+		"//build/bazel/config/select/is_sanitizer:is_sanitizer": [":san_alias"],
+		"//conditions:default": [],
+	}),
+)`,
+			wantGN: `static_library("composite_selectors") {
+	public_deps = []
+	if (toolchain_variant.tags + [ "coverage", "profile" ] - [ "coverage", "profile" ] != toolchain_variant.tags) {
+		public_deps += [
+			":cov",
+		]
+	} else if (toolchain_variant.tags + [ "profile" ] - [ "profile" ] != toolchain_variant.tags) {
+		public_deps += [
+			":prof",
+		]
+	}
+	if (toolchain_variant.tags + [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] - [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] != toolchain_variant.tags) {
+		public_deps += [
+			":san_true",
+		]
+	} else if (toolchain_variant.tags + [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] - [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] == toolchain_variant.tags) {
+		public_deps += [
+			":san_false",
+		]
+	}
+	if (toolchain_variant.tags + [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] - [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] != toolchain_variant.tags) {
+		public_deps += [
+			":san_shorthand",
+		]
+	} else if (toolchain_variant.tags + [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] - [ "asan", "lsan", "ubsan", "tsan", "hwasan" ] != toolchain_variant.tags) {
+		public_deps += [
+			":san_alias",
+		]
+	}
+}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			gotGN, err := bazelToGN(f)
+			if err != nil {
+				t.Fatalf("Unexpected failure converting Bazel build targets: %v", err)
+			}
+			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
+				t.Errorf("Diff found after GN conversion (-got +want):\n%s\n\n====== Bazel source ======\n\n%s\n\n====== Converted GN source ======\n\n%s\n", diff, tc.bazel, gotGN)
+			}
+		})
+	}
+}

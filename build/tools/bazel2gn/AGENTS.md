@@ -106,9 +106,11 @@ motivation, and comment annotations.
 -   [`rustenv.go`](./rustenv.go): Converts `rustc_env` dictionaries into GN
     `rustenv = ["KEY=VALUE", ...]` lists (supporting `#
     @bazel2gn:value_overwrite:`).
--   [`select.go`](./select.go): Converts `select()`, conditional expressions
-    (`CondExpr`), and `+` list concatenations into GN `if / else if / else`
-    statements.
+-   [`select.go`](./select.go): Converts `select()` (including
+    `//build/bazel/config/variant_features/*` and
+    `//build/bazel/config/select/is_{coverage,profile,sanitizer}`), conditional
+    expressions (`CondExpr`), and `+` list concatenations into GN
+    `if / else if / else` statements.
 -   [`tags.go`](./tags.go): Extracts `assert_no_deps=<label>` from Bazel `tags`
     into GN `assert_no_deps` (preserving comments for overwrites), and
     `exclude_toolchain_tags=<tag>` on Rust rules into GN
