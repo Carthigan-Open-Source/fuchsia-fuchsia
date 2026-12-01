@@ -158,6 +158,7 @@ idk_cc_source_library(
         "//sdk/lib/fidl_driver:__pkg__",
         "//sdk/lib/sys/component/cpp/testing:__pkg__",
         "//sdk/lib/sys/cpp:__pkg__",
+        "//src/developer/forensics/testing/stubs:__pkg__",
         "//src/developer/forensics/utils:__pkg__",
         "//src/devices/bin/driver_runtime:__pkg__",
         "//src/devices/lib/fidl:__pkg__",
