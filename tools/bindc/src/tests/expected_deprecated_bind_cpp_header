@@ -60,10 +60,6 @@ static const char ACPI_BUS_TYPE[] = "fuchsia.BIND_ACPI_BUS_TYPE";
 
 static const char ACPI_ID[] = "fuchsia.BIND_ACPI_ID";
 
-static const char IHDA_CODEC_VID[] = "fuchsia.BIND_IHDA_CODEC_VID";
-
-static const char IHDA_CODEC_DID[] = "fuchsia.BIND_IHDA_CODEC_DID";
-
 static const char SERIAL_CLASS[] = "fuchsia.BIND_SERIAL_CLASS";
 
 static const char NAND_CLASS[] = "fuchsia.BIND_NAND_CLASS";

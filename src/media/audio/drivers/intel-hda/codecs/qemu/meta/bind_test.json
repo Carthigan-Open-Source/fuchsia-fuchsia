@@ -1,8 +1,8 @@
 [
     {
         "device": {
-            "fuchsia.BIND_IHDA_CODEC_DID": "0x0022",
-            "fuchsia.BIND_IHDA_CODEC_VID": "0x1af4",
+            "fuchsia.audio.intelhda.CODEC_DID": "0x0022",
+            "fuchsia.audio.intelhda.CODEC_VID": "0x1af4",
             "fuchsia.BIND_PROTOCOL": "fuchsia.audio.intelhda.BIND_PROTOCOL.IHDA_CODEC"
         },
         "expected": "match",
@@ -10,8 +10,8 @@
     },
     {
         "device": {
-            "fuchsia.BIND_IHDA_CODEC_DID": "0xffff",
-            "fuchsia.BIND_IHDA_CODEC_VID": "0xffff",
+            "fuchsia.audio.intelhda.CODEC_DID": "0xffff",
+            "fuchsia.audio.intelhda.CODEC_VID": "0xffff",
             "fuchsia.BIND_PROTOCOL": "fuchsia.audio.intelhda.BIND_PROTOCOL.IHDA_CODEC"
         },
         "expected": "abort",

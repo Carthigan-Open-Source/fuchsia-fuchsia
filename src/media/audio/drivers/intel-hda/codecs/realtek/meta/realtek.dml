@@ -10,8 +10,8 @@
         bind: {
             protocol: "fuchsia.audio.intelhda.BIND_PROTOCOL.IHDA_CODEC",
             rules: {
-                "fuchsia.BIND_IHDA_CODEC_VID": "fuchsia.audio.intelhda.BIND_IHDA_CODEC_VID.REALTEK",
-                "fuchsia.BIND_IHDA_CODEC_DID": [
+                "fuchsia.audio.intelhda.CODEC_VID": "fuchsia.audio.intelhda.CODEC_VID.REALTEK",
+                "fuchsia.audio.intelhda.CODEC_DID": [
                     "0x0235", // ALC235
                     "0x0236", // ALC236
                     "0x0255", // ALC255

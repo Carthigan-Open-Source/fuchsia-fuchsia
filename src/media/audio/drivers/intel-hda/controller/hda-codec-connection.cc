@@ -28,8 +28,8 @@ namespace audio::intel_hda {
 #define SET_DEVICE_PROP(_prop, _value)                                                             \
   do {                                                                                             \
     static_assert(PROP_##_prop < std::size(decltype(dev_props_){}), "Invalid Device Property ID"); \
-    dev_props_[PROP_##_prop] =                                                                     \
-        ddk::MakeStrProperty(bind_fuchsia::IHDA_CODEC_##_prop, static_cast<uint32_t>(_value));     \
+    dev_props_[PROP_##_prop] = ddk::MakeStrProperty(bind_fuchsia_audio_intelhda::CODEC_##_prop,    \
+                                                    static_cast<uint32_t>(_value));                \
   } while (false)
 
 HdaCodecConnection::ProbeCommandListEntry HdaCodecConnection::PROBE_COMMANDS[] = {

@@ -345,10 +345,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
     keys.push(("BIND_ACPI_BUS_TYPE".to_string(), 0x0400));
     keys.push(("BIND_ACPI_ID".to_string(), 0x0401));
 
-    // Intel HDA Codec binding variables at 0x05XX
-    keys.push(("BIND_IHDA_CODEC_VID".to_string(), 0x0500));
-    keys.push(("BIND_IHDA_CODEC_DID".to_string(), 0x0501));
-
     // Serial binding variables at 0x06XX
     keys.push(("BIND_SERIAL_CLASS".to_string(), 0x0600));
 
@@ -418,10 +414,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0400 => Some("fuchsia.BIND_ACPI_BUS_TYPE"),
         0x0401 => Some("fuchsia.BIND_ACPI_ID"),
 
-        // Intel HDA Codec binding variables at 0x05XX.
-        0x0500 => Some("fuchsia.BIND_IHDA_CODEC_VID"),
-        0x0501 => Some("fuchsia.BIND_IHDA_CODEC_DID"),
-
         // Serial binding variables at 0x06XX.
         0x0600 => Some("fuchsia.BIND_SERIAL_CLASS"),
 
@@ -471,10 +463,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
         // ACPI binding variables at 0x04XX
         "fuchsia.BIND_ACPI_BUS_TYPE" => Some(0x0400),
         "fuchsia.BIND_ACPI_ID" => Some(0x0401),
-
-        // Intel HDA Codec binding variables at 0x05XX
-        "fuchsia.BIND_IHDA_CODEC_VID" => Some(0x0500),
-        "fuchsia.BIND_IHDA_CODEC_DID" => Some(0x0501),
 
         // Serial binding variables at 0x06XX
         "fuchsia.BIND_SERIAL_CLASS" => Some(0x0600),

@@ -11,8 +11,11 @@ extend uint fuchsia.BIND_PROTOCOL {
 };
 
 // Codec Vendor IDs.
-extend uint fuchsia.BIND_IHDA_CODEC_VID {
+uint CODEC_VID {
   INTEL = 0x8086,    // Intel
   REALTEK = 0x10ec,  // Realtek
   RED_HAT = 0x1af4,  // Red Hat, Inc.
 };
+
+// Codec Device IDs.
+uint CODEC_DID;

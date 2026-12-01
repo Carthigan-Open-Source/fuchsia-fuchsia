@@ -48,10 +48,6 @@ uint BIND_PLATFORM_DEV_INTERRUPT_ID;
 uint BIND_ACPI_BUS_TYPE;
 uint BIND_ACPI_ID;
 
-// Intel HDA Codec bind properties.
-uint BIND_IHDA_CODEC_VID;
-uint BIND_IHDA_CODEC_DID;
-
 // Serial bind properties.
 uint BIND_SERIAL_CLASS;
 
