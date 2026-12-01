@@ -3305,8 +3305,6 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
             "/tmp/static.proto",
             "--build-dir",
             str(context.build_dir),
-            "--ninja-error-logging-output",
-            "/tmp/errors.json",
             "--ninja-action-metrics-output",
             "/tmp/metrics.json",
             "--",
@@ -3315,7 +3313,6 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
             [
                 str(arg)
                 for arg in context.fint_build_cmd(
-                    ninja_error_logging_output=pathlib.Path("/tmp/errors.json"),
                     ninja_action_metrics_output=pathlib.Path(
                         "/tmp/metrics.json"
                     ),

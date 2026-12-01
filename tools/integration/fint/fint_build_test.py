@@ -1029,316 +1029,6 @@ class ExportDebugSymbolsTest(unittest.TestCase):
             )
 
 
-class ParseNinjaFailuresTest(unittest.TestCase):
-    """Tests the parse_ninja_failures, format_ninja_failures, and NinjaFailure classes."""
-
-    def test_ninja_failure_dataclass(self) -> None:
-        """Verifies individual NinjaFailure methods and properties behave correctly."""
-        # Test creation from valid dict
-        failure = fint_build.NinjaFailure.from_dict(
-            {
-                "artifacts": ["out/default/foo.o"],
-                "exit_code": 1,
-                "output": "some error\n",
-            }
-        )
-        self.assertIsNotNone(failure)
-        self.assertEqual(failure.artifacts, ["out/default/foo.o"])
-        self.assertEqual(failure.exit_code, 1)
-        self.assertEqual(failure.output, "some error")
-        self.assertFalse(failure.is_eligible_for_deduplication)
-        self.assertEqual(
-            failure.format(), "FAILED: [code=1] out/default/foo.o\n\nsome error"
-        )
-        self.assertEqual(
-            failure.format(include_output=False),
-            "FAILED: [code=1] out/default/foo.o",
-        )
-
-        # Test line-count based eligibility
-        long_failure = fint_build.NinjaFailure.from_dict(
-            {
-                "artifacts": ["bin/bar"],
-                "exit_code": 2,
-                "output": "1\n2\n3\n4\n5\n6",
-            }
-        )
-        self.assertTrue(long_failure.is_eligible_for_deduplication)
-
-    def test_format_valid_failures(self) -> None:
-        """Verifies format_ninja_failures correctly formats valid failures."""
-        mock_data: fint_build.JSONObject = {
-            "version": 1,
-            "failures": [
-                {
-                    "artifacts": ["bin/foo"],
-                    "exit_code": 1,
-                    "output": "compiler error",
-                }
-            ],
-        }
-        res = fint_build.format_ninja_failures(mock_data)
-        self.assertEqual(res, "FAILED: [code=1] bin/foo\n\ncompiler error")
-
-    def test_format_deduplication(self) -> None:
-        """Verifies format_ninja_failures deduplicates long compiler errors, but preserves headers."""
-        mock_data: fint_build.JSONObject = {
-            "version": 1,
-            "failures": [
-                {
-                    "artifacts": ["bin/foo"],
-                    "exit_code": 1,
-                    "output": "line1\nline2\nline3\nline4\nline5\nline6",
-                },
-                {
-                    "artifacts": ["bin/bar"],
-                    "exit_code": 1,
-                    "output": "line1\nline2\nline3\nline4\nline5\nline6",
-                },
-            ],
-        }
-        res = fint_build.format_ninja_failures(mock_data)
-        expected = (
-            "FAILED: [code=1] bin/foo\n\n"
-            "line1\nline2\nline3\nline4\nline5\nline6\n\n"
-            "FAILED: [code=1] bin/bar"
-        )
-        self.assertEqual(res, expected)
-
-    def test_format_invalid_version_or_malformed(self) -> None:
-        """Verifies format_ninja_failures returns None for malformed JSON or unsupported versions."""
-        # Invalid version
-        self.assertIsNone(
-            fint_build.format_ninja_failures({"version": 2, "failures": []})
-        )
-        # Missing failures
-        self.assertIsNone(fint_build.format_ninja_failures({"version": 1}))
-
-    def test_format_elides_collateral_failures(self) -> None:
-        """Verifies output-less failures are omitted if a Bazel action failed with output."""
-        stamp = ".fuchsia_sdk_arm64.bazel_target_can_only_be_referenced_by_one_bazel_action"
-        mock_data: fint_build.JSONObject = {
-            "version": 1,
-            "failures": [
-                {
-                    "artifacts": [f"obj/foo{stamp}", "obj/foo.far"],
-                    "exit_code": 1,
-                    "output": "",
-                },
-                {
-                    "artifacts": [f"obj/bar{stamp}", "obj/bar.far"],
-                    "exit_code": 1,
-                    "output": "ERROR: bar failed",
-                },
-                {
-                    "artifacts": ["obj/baz.stamp"],
-                    "exit_code": 1,
-                    "output": "",
-                },
-                {
-                    "artifacts": ["obj/qux.o"],
-                    "exit_code": 1,
-                    "output": "qux.cc: error",
-                },
-            ],
-        }
-        res = fint_build.format_ninja_failures(mock_data)
-        expected = (
-            f"FAILED: [code=1] obj/bar{stamp} obj/bar.far\n\n"
-            "ERROR: bar failed\n\n"
-            "FAILED: [code=1] obj/qux.o\n\n"
-            "qux.cc: error"
-        )
-        self.assertEqual(res, expected)
-
-    def test_format_keeps_output_less_failures_without_bazel_output(
-        self,
-    ) -> None:
-        """Verifies output-less failures are kept if no Bazel action failed with output."""
-        stamp = ".fuchsia_sdk_arm64.bazel_target_can_only_be_referenced_by_one_bazel_action"
-        mock_data: fint_build.JSONObject = {
-            "version": 1,
-            "failures": [
-                {
-                    "artifacts": [f"obj/foo{stamp}"],
-                    "exit_code": 1,
-                    "output": "",
-                },
-                {
-                    "artifacts": ["obj/qux.o"],
-                    "exit_code": 1,
-                    "output": "qux.cc: error",
-                },
-            ],
-        }
-        res = fint_build.format_ninja_failures(mock_data)
-        expected = (
-            f"FAILED: [code=1] obj/foo{stamp}\n\n"
-            "FAILED: [code=1] obj/qux.o\n\n"
-            "qux.cc: error"
-        )
-        self.assertEqual(res, expected)
-
-    def test_format_condenses_bazel_output(self) -> None:
-        """Verifies format_ninja_failures strips Bazel progress noise."""
-        bazel_output = "\n".join(
-            [
-                "Starting local Bazel server (8.5.1) and connecting to it...",
-                "... still trying to connect to local Bazel server (298708) after 10 seconds ...",
-                "INFO: Invocation ID: 83f12aa8-a9bf-4d83-b876-22dcd83493d1",
-                "INFO: Streaming build results to: http://go/fxbtx/83f12aa8",
-                "Computing main repo mapping: ",
-                "Loading: 5 packages loaded",
-                "Analyzing: 4 targets (12 packages loaded, 8 targets configured)",
-                "",
-                "",
-                "[3 / 3] no actions running",
-                "INFO: Analyzed 4 targets (1207 packages loaded, 28611 targets configured).",
-                "[1,222 / 4,436] Compiling foo.cc; 4s remote ... (318 actions, 229 running)",
-                "ERROR: /out/BUILD.bazel:53:11: Compiling foo.cc failed: (Exit 1): clang failed: error executing CppCompile command (from target //foo:foo)",
-                "  (cd /out/execroot/_main && \\",
-                "  exec env - \\",
-                "    PATH=/bin:/usr/bin:/usr/local/bin \\",
-                "  external/clang/bin/clang -c foo.cc -o foo.o)",
-                "# Configuration: e55a32e603a87d351114726c7559d6a5c72b7566a4fbd41dbd1e0c01e14999c9",
-                "# Execution platform: //build/bazel/platforms:linux_x64",
-                "foo.cc:1:2: error: something is wrong",
-                "1 error generated.",
-                "INFO: Elapsed time: 34.007s, Critical Path: 23.95s",
-                "INFO: 8251 processes: 13403 action cache hit, 1 remote.",
-                "ERROR: Build did NOT complete successfully",
-            ]
-        )
-        mock_data: fint_build.JSONObject = {
-            "version": 1,
-            "failures": [
-                {
-                    "artifacts": ["obj/foo.stamp"],
-                    "exit_code": 1,
-                    "output": bazel_output,
-                }
-            ],
-        }
-        res = fint_build.format_ninja_failures(mock_data)
-        expected = "\n".join(
-            [
-                "FAILED: [code=1] obj/foo.stamp",
-                "",
-                "ERROR: /out/BUILD.bazel:53:11: Compiling foo.cc failed: (Exit 1): clang failed: error executing CppCompile command (from target //foo:foo)",
-                "  (command elided)",
-                "# Execution platform: //build/bazel/platforms:linux_x64",
-                "foo.cc:1:2: error: something is wrong",
-                "1 error generated.",
-                "ERROR: Build did NOT complete successfully",
-            ]
-        )
-        self.assertEqual(res, expected)
-
-    def test_condense_bazel_output_leaves_non_bazel_output_alone(self) -> None:
-        """Verifies output that doesn't come from Bazel isn't modified."""
-        output = "Loading: foo\n\n\n[1/2] something\nerror: bad"
-        self.assertEqual(fint_build.condense_bazel_output(output), output)
-
-    def test_condense_bazel_output_without_error(self) -> None:
-        """Verifies non-noise lines are kept if there is no error."""
-        output = "\n".join(
-            [
-                "INFO: Invocation ID: abc",
-                "Loading: 5 packages loaded",
-                "WARNING: something is off",
-                "some tool failed",
-            ]
-        )
-        self.assertEqual(
-            fint_build.condense_bazel_output(output),
-            "WARNING: something is off\nsome tool failed",
-        )
-
-    def test_condense_bazel_output_multiple_commands(self) -> None:
-        """Verifies errors following each elided command are preserved."""
-        output = "\n".join(
-            [
-                "INFO: Invocation ID: abc",
-                "ERROR: first failed",
-                "  (cd /out/execroot/_main && \\",
-                "  exec env - \\",
-                "  clang -c a.cc)",
-                "a.cc:1:2: error: first error",
-                "INFO: Invocation ID: def",
-                "ERROR: second failed",
-                "  (cd /out/execroot/_main && \\",
-                "  clang -c b.cc)",
-                "# Configuration: 1234",
-                "b.cc:1:2: error: second error",
-            ]
-        )
-        expected = "\n".join(
-            [
-                "ERROR: first failed",
-                "  (command elided)",
-                "a.cc:1:2: error: first error",
-                "ERROR: second failed",
-                "  (command elided)",
-                "b.cc:1:2: error: second error",
-            ]
-        )
-        self.assertEqual(fint_build.condense_bazel_output(output), expected)
-
-    def test_condense_bazel_output_crlf(self) -> None:
-        """Verifies CRLF line endings are handled."""
-        output = (
-            "INFO: Invocation ID: abc\r\nLoading: 5 packages\r\nERROR: bad\r\n"
-        )
-        self.assertEqual(
-            fint_build.condense_bazel_output(output), "ERROR: bad\n"
-        )
-
-    def test_condense_bazel_output_unterminated_command(self) -> None:
-        """Verifies output is left alone if it ends partway through a command."""
-        output = "\n".join(
-            [
-                "INFO: Invocation ID: abc",
-                "ERROR: foo failed",
-                "  (cd /out/execroot/_main && \\",
-                "  exec env - \\",
-            ]
-        )
-        self.assertEqual(fint_build.condense_bazel_output(output), output)
-
-    def test_parse_file_handling(self) -> None:
-        """Verifies parse_ninja_failures correctly loads files and delegates."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            errors_json_path = (
-                pathlib.Path(tmp_dir) / fint_build.NINJA_ERRORS_JSON
-            )
-
-            # Malformed JSON
-            errors_json_path.write_text("{invalid")
-            self.assertIsNone(fint_build.parse_ninja_failures(errors_json_path))
-
-            # Non-existent file
-            self.assertIsNone(
-                fint_build.parse_ninja_failures(
-                    pathlib.Path("/non/existent/file")
-                )
-            )
-
-            # Valid file
-            mock_data = {
-                "version": 1,
-                "failures": [
-                    {
-                        "artifacts": ["bin/foo"],
-                        "exit_code": 1,
-                        "output": "error",
-                    }
-                ],
-            }
-            errors_json_path.write_text(json.dumps(mock_data))
-            res = fint_build.parse_ninja_failures(errors_json_path)
-            self.assertEqual(res, "FAILED: [code=1] bin/foo\n\nerror")
-
-
 class RunGnCheckTest(unittest.TestCase):
     """Tests the run_gn_check helper function."""
 
@@ -1966,10 +1656,10 @@ class MainExecutionTest(unittest.TestCase):
 
     @mock.patch.object(subprocess, "run")
     @mock.patch.object(signal_utils, "SignalManagedProcess")
-    def test_main_writes_build_artifacts_json_with_ninja_error_logging_output(
+    def test_main_writes_build_artifacts_json_with_use_failure_summary(
         self, mock_managed: MagicMock, mock_run: MagicMock
     ) -> None:
-        """Verifies that main writes build_artifacts.json with a parsed failure summary when ninja_error_logging_output is present."""
+        """Verifies that main writes build_artifacts.json with a failure summary when use_failure_summary is present."""
         with tempfile.TemporaryDirectory() as artifact_dir, tempfile.TemporaryDirectory() as build_dir:
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix=".textproto", delete=False
@@ -1985,21 +1675,13 @@ class MainExecutionTest(unittest.TestCase):
                 )
                 context_path = context_file.name
 
-            errors_json_path = os.path.join(
-                build_dir, fint_build.NINJA_ERRORS_JSON
+            failure_summary_path = os.path.join(
+                build_dir, "failure_summary.txt"
             )
-            mock_errors_data = {
-                "version": 1,
-                "failures": [
-                    {
-                        "artifacts": ["out/default/foo.o"],
-                        "exit_code": 1,
-                        "output": "FAILED: foo.o\nsome compiler error output\nline 2",
-                    }
-                ],
-            }
-            with open(errors_json_path, "w") as f:
-                json.dump(mock_errors_data, f)
+            with open(failure_summary_path, "w") as f:
+                f.write(
+                    "FAILED: out/default/foo.o\nsome compiler error output\nline 2"
+                )
 
             try:
                 # Mock failed build command execution
@@ -2013,8 +1695,8 @@ class MainExecutionTest(unittest.TestCase):
                     static_path,
                     "--context",
                     context_path,
-                    "--ninja-error-logging-output",
-                    errors_json_path,
+                    "--use-failure-summary",
+                    failure_summary_path,
                     "--",
                     "ninja",
                     "target",
@@ -2035,7 +1717,7 @@ class MainExecutionTest(unittest.TestCase):
                     manifest_content = json.loads(f.read())
                 self.assertIn("ninjaDurationSeconds", manifest_content)
                 self.assertIn(
-                    "FAILED: [code=1] out/default/foo.o",
+                    "FAILED: out/default/foo.o",
                     manifest_content["failureSummary"],
                 )
                 self.assertIn(

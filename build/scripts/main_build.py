@@ -1152,7 +1152,6 @@ class FuchsiaBuildContext(object):
         context_path: pathlib.Path | None = None,
         print_artifact_dir: bool = False,
         print_job_count: bool = False,
-        ninja_error_logging_output: pathlib.Path | None = None,
         ninja_action_metrics_output: pathlib.Path | None = None,
     ) -> Iterable[str]:
         """Constructs and yields command-line arguments for executing fint_build.py.
@@ -1164,7 +1163,6 @@ class FuchsiaBuildContext(object):
               artifact directory path and exits instead of running the build.
             print_job_count: If True, appends the query flag to print the
               job_count value and exits instead of running the build.
-            ninja_error_logging_output: Path where Ninja should write its error logs (ninja_errors.json).
             ninja_action_metrics_output: Path where Ninja should write its action metrics (ninja_action_metrics.json).
         """
         yield from self.fint_build_cmd_prefix
@@ -1185,9 +1183,6 @@ class FuchsiaBuildContext(object):
         elif print_job_count:
             yield "--print-job-count"
         else:
-            if ninja_error_logging_output:
-                yield "--ninja-error-logging-output"
-                yield str(ninja_error_logging_output)
             if ninja_action_metrics_output:
                 yield "--ninja-action-metrics-output"
                 yield str(ninja_action_metrics_output)
@@ -1195,7 +1190,6 @@ class FuchsiaBuildContext(object):
 
     def fint_build_cmd(
         self,
-        ninja_error_logging_output: pathlib.Path | None = None,
         ninja_action_metrics_output: pathlib.Path | None = None,
     ) -> Iterable[str]:
         """Constructs and yields command-line arguments for standard Fint build execution."""
@@ -1204,7 +1198,6 @@ class FuchsiaBuildContext(object):
         yield from self._fint_wrapper_cmd(
             static_path=self.config.fint_params_path,
             context_path=self.config.fint_context_path,
-            ninja_error_logging_output=ninja_error_logging_output,
             ninja_action_metrics_output=ninja_action_metrics_output,
         )
 
@@ -1784,7 +1777,6 @@ class BuildInvocation(object):
 
         fint_cmd = list(
             context.fint_build_cmd(
-                ninja_error_logging_output=self.ninja_errors_path,
                 ninja_action_metrics_output=(
                     self.ninja_action_metrics_path
                     if command_type == "ninja"
