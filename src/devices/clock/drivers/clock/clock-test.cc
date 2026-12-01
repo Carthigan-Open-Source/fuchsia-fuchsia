@@ -17,6 +17,8 @@
 #include <format>
 #include <optional>
 
+#include <bind/fuchsia/cpp/bind.h>
+
 #include "src/lib/testing/predicates/status.h"
 
 namespace {
@@ -333,6 +335,21 @@ TEST_F(ClockTest, ConfigureClocks) {
   EXPECT_FALSE(clocks[5].enabled.has_value());
   EXPECT_FALSE(clocks[5].rate_hz.has_value());
   EXPECT_FALSE(clocks[5].input_idx.has_value());
+
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+    ASSERT_EQ(node.children().count("clock-init"), 1ul);
+    std::vector<fuchsia_driver_framework::NodeProperty2> properties =
+        node.children().at("clock-init").GetProperties();
+    bool has_service = false;
+    for (const auto& prop : properties) {
+      if (prop.key() == bind_fuchsia::SERVICE) {
+        ASSERT_TRUE(prop.value().string_value().has_value());
+        EXPECT_EQ(prop.value().string_value().value(), "fuchsia.clock.Init");
+        has_service = true;
+      }
+    }
+    EXPECT_TRUE(has_service);
+  });
 }
 
 TEST_F(ClockTest, ConfigureClocksError) {

@@ -699,6 +699,21 @@ TEST_F(GpioTest, Init) {
   EXPECT_EQ(pin_state(3).alt_function, 3ul);
   EXPECT_EQ(pin_state(3).drive_strength, 2000ul);
 
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+    ASSERT_EQ(node.children().count("gpio-init"), 1ul);
+    std::vector<fuchsia_driver_framework::NodeProperty2> properties =
+        node.children().at("gpio-init").GetProperties();
+    bool has_service = false;
+    for (const auto& prop : properties) {
+      if (prop.key() == bind_fuchsia::SERVICE) {
+        ASSERT_TRUE(prop.value().string_value().has_value());
+        EXPECT_EQ(prop.value().string_value().value(), "fuchsia.gpio.Init");
+        has_service = true;
+      }
+    }
+    EXPECT_TRUE(has_service);
+  });
+
   EXPECT_TRUE(driver_test().StopDriver().is_ok());
 }
 
@@ -723,7 +738,18 @@ TEST_F(GpioTest, InitWithoutPins) {
 
   driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
     EXPECT_EQ(node.children().count("gpio"), 1ul);
-    EXPECT_EQ(node.children().count("gpio-init"), 1ul);
+    ASSERT_EQ(node.children().count("gpio-init"), 1ul);
+    std::vector<fuchsia_driver_framework::NodeProperty2> properties =
+        node.children().at("gpio-init").GetProperties();
+    bool has_service = false;
+    for (const auto& prop : properties) {
+      if (prop.key() == bind_fuchsia::SERVICE) {
+        ASSERT_TRUE(prop.value().string_value().has_value());
+        EXPECT_EQ(prop.value().string_value().value(), "fuchsia.gpio.Init");
+        has_service = true;
+      }
+    }
+    EXPECT_TRUE(has_service);
   });
 
   EXPECT_TRUE(driver_test().StopDriver().is_ok());

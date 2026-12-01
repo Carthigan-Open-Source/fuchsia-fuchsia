@@ -86,6 +86,7 @@ test("clock-test-bin") {
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/testing/mock-ddk",
     "//src/lib/ddk:ddk-metadata-headers",
     "//src/lib/fxl/test:gtest_main",

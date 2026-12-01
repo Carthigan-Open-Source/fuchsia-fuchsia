@@ -425,7 +425,9 @@ zx::result<> ClockDriver::Start(fdf::DriverContext context) {
     }
 
     auto props = std::vector{
-        fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK)};
+        fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
+        fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
+    };
 
     auto result = AddChild("clock-init", props, {});
     if (result.is_error()) {

@@ -65,6 +65,7 @@ zx::result<> PwmInitDriver::Start(fdf::DriverContext context) {
 
   auto properties = std::vector{
       fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
   };
 
   auto result = AddChild(name(), properties, compat_server_.CreateOffers2());

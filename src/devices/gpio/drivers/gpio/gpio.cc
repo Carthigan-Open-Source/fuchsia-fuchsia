@@ -1103,6 +1103,7 @@ std::unique_ptr<GpioInitDevice> GpioInitDevice::Create(
 
   std::vector<fuchsia_driver_framework::NodeProperty2> props{
       fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
       fdf::MakeProperty2(bind_fuchsia::ID, controller_id),
   };
 
