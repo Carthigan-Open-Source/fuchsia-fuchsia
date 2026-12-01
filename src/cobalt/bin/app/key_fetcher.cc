@@ -4,13 +4,18 @@
 
 #include "src/cobalt/bin/app/key_fetcher.h"
 
+#include <fcntl.h>
 #include <lib/async/cpp/time.h>
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/syscalls.h>
 
 #include <algorithm>
 #include <chrono>
+#include <string>
+#include <string_view>
 #include <utility>
+
+#include <fbl/unique_fd.h>
 
 #include "src/lib/files/directory.h"
 #include "src/lib/files/file.h"
@@ -23,6 +28,17 @@ namespace {
 constexpr char kPublicKeysFilename[] = "public_keys.pb";
 constexpr auto kHttpFetchTimeout = std::chrono::seconds(30);
 constexpr int64_t kHttpOk = 200;
+
+// Writes |data| to |filename| in |dir|, creating |dir| if needed. A failed write
+// leaves any existing file intact.
+bool ReplaceFileAtomically(const std::string& dir, const std::string& filename,
+                           std::string_view data) {
+  if (!files::CreateDirectory(dir)) {
+    return false;
+  }
+  fbl::unique_fd dir_fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY));
+  return dir_fd.is_valid() && files::WriteFileInTwoPhases(dir_fd.get(), filename, data);
+}
 
 bool IsKeysetExpired(const util::ParsedKeyset& keyset, int64_t now_secs) {
   return now_secs >= keyset.shuffler_key().expiration_timestamp_secs() ||
@@ -266,7 +282,7 @@ KeyFetchStatus KeyFetcher::FetchAndCachePublicKeys() {
     return KeyFetchStatus::kExpiredKey;
   }
 
-  if (!files::CreateDirectory(cache_dir_) || !files::WriteFile(cache_file_path_, pb_bytes)) {
+  if (!ReplaceFileAtomically(cache_dir_, kPublicKeysFilename, pb_bytes)) {
     FX_LOGS(ERROR) << "KeyFetcher: Failed to write public keys to " << cache_file_path_;
   }
 

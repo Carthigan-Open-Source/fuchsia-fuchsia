@@ -4,6 +4,7 @@
 
 #include "src/cobalt/bin/app/key_fetcher.h"
 
+#include <fcntl.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <string>
 #include <utility>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
 #include "src/cobalt/bin/app/utils.h"
@@ -466,6 +468,62 @@ TEST_F(KeyFetcherTest, ScheduledFetchPersistsToDiskAndUpdatesMakers) {
   EXPECT_EQ(cached_bytes, pb_bytes);
 }
 
+TEST_F(KeyFetcherTest, ScheduledFetchReplacesExistingDiskCache) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  const std::string fetched_pb_bytes = BuildPublicKeysBytes(
+      kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex, kUpdatedExpirationSecs);
+  auto stub_http_client = std::make_unique<StubHTTPClient>(
+      lib::HTTPResponse(fetched_pb_bytes, Status::OkStatus(), kHttpOk));
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     ImmediateScheduleOptions());
+
+  const std::string cached_pb_bytes =
+      BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex, kValidExpirationSecs);
+  ASSERT_TRUE(files::WriteFile(fetcher.cache_file_path(), cached_pb_bytes));
+  fbl::unique_fd prior_cache_fd(open(fetcher.cache_file_path().c_str(), O_RDONLY));
+  ASSERT_TRUE(prior_cache_fd.is_valid());
+  ASSERT_TRUE(fetcher.LoadKeysFromDiskCache());
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kSuccess);
+  std::string cached_bytes;
+  ASSERT_TRUE(files::ReadFileToString(fetcher.cache_file_path(), &cached_bytes));
+  EXPECT_EQ(cached_bytes, fetched_pb_bytes);
+  std::string prior_fd_bytes;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(prior_cache_fd.get(), &prior_fd_bytes));
+  EXPECT_EQ(prior_fd_bytes, cached_pb_bytes);
+}
+
+TEST_F(KeyFetcherTest, ScheduledFetchCreatesMissingCacheDirectory) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  const std::string pb_bytes = BuildPublicKeysBytes(
+      kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex, kUpdatedExpirationSecs);
+  auto stub_http_client =
+      std::make_unique<StubHTTPClient>(lib::HTTPResponse(pb_bytes, Status::OkStatus(), kHttpOk));
+  const std::string missing_cache_dir = files::JoinPath(kTestCacheDir, "missing/keys");
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, missing_cache_dir, kTestPublicKeysUrl,
+                     ImmediateScheduleOptions());
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kSuccess);
+  std::string cached_bytes;
+  ASSERT_TRUE(files::ReadFileToString(fetcher.cache_file_path(), &cached_bytes));
+  EXPECT_EQ(cached_bytes, pb_bytes);
+}
+
 TEST_F(KeyFetcherTest, LoadKeysFromDiskCacheDoesNotNotifyStatusObserver) {
   FakeSystemClock clock(kInitialTimeSecs);
   util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
@@ -603,8 +661,33 @@ TEST_F(KeyFetcherTest, ScheduledFetchDiskWriteFailureStillAppliesKeysInMemory) {
                      &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
                      ImmediateScheduleOptions());
 
-  // Make cache_file_path() a directory so files::WriteFile fails.
+  // Make cache_file_path() a directory so writing the cache file fails.
   ASSERT_TRUE(files::CreateDirectory(fetcher.cache_file_path()));
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kSuccess);
+  EXPECT_EQ(fetcher.consecutive_fetch_failures(), 0u);
+  EXPECT_EQ(shuffler_maker.key_index(), kFetchedShufflerKeyIndex);
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+}
+
+TEST_F(KeyFetcherTest, ScheduledFetchCacheDirCreationFailureStillAppliesKeysInMemory) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  const std::string pb_bytes = BuildPublicKeysBytes(
+      kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex, kUpdatedExpirationSecs);
+  auto stub_http_client =
+      std::make_unique<StubHTTPClient>(lib::HTTPResponse(pb_bytes, Status::OkStatus(), kHttpOk));
+  const std::string blocked_cache_dir = files::JoinPath(kTestCacheDir, "blocked_dir");
+  ASSERT_TRUE(files::WriteFile(blocked_cache_dir, "not-a-directory"));
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, blocked_cache_dir, kTestPublicKeysUrl,
+                     ImmediateScheduleOptions());
 
   fetcher.OnSystemClockBecomesAccurate();
   RunLoopUntilIdle();
