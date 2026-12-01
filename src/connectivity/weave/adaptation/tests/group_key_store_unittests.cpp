@@ -106,6 +106,33 @@ TEST_F(GroupKeyStoreTest, InitializeWithExistingStore) {
   EXPECT_EQ(key_count, 1);
 }
 
+TEST_F(GroupKeyStoreTest, InitializeRemovesStaleIndexEntries) {
+  // Two consecutive stale entries ensure the second is not skipped when the
+  // first is removed from the index.
+  const uint32_t stale_key_id_1 = kTestKeyId;
+  const uint32_t stale_key_id_2 = kTestKeyId + 1;
+  const uint32_t valid_key_id = kTestKeyId + 2;
+  uint32_t test_key_ids[] = {stale_key_id_1, stale_key_id_2, valid_key_id};
+  uint8_t test_key_data[kWeaveAppGroupKeySize + sizeof(uint32_t)] = {};
+  EXPECT_EQ(EnvironmentConfig::WriteConfigValueBin(EnvironmentConfig::kConfigKey_GroupKeyIndex,
+                                                   reinterpret_cast<uint8_t*>(test_key_ids),
+                                                   sizeof(test_key_ids)),
+            WEAVE_NO_ERROR);
+  EXPECT_EQ(
+      EnvironmentConfig::WriteConfigValueBin("gk-00001004", test_key_data, sizeof(test_key_data)),
+      WEAVE_NO_ERROR);
+
+  EXPECT_EQ(group_key_store().Init(), WEAVE_NO_ERROR);
+
+  uint32_t key_ids[kMaxGroupKeys] = {};
+  uint8_t key_count = 0;
+  EXPECT_EQ(
+      group_key_store().EnumerateGroupKeys(WeaveKeyId::kNone, key_ids, kMaxGroupKeys, key_count),
+      WEAVE_NO_ERROR);
+  EXPECT_EQ(key_count, 1);
+  EXPECT_EQ(key_ids[0], valid_key_id);
+}
+
 TEST_F(GroupKeyStoreTest, StoreAndRetrieveKey) {
   const WeaveGroupKey test_key = CreateGroupKey(kTestKeyId, 0, kWeaveAppGroupKeySize, 0xABCDEF);
   EXPECT_EQ(group_key_store().StoreGroupKey(test_key), WEAVE_NO_ERROR);

@@ -45,16 +45,11 @@ WEAVE_ERROR GroupKeyStoreImpl::Init() {
   size_t key_count = index_size / sizeof(uint32_t);
   key_index_.insert(key_index_.begin(), std::begin(key_index_raw),
                     std::begin(key_index_raw) + key_count);
-  for (auto& key_id : key_index_) {
+  std::erase_if(key_index_, [](uint32_t key_id) {
     char formed_key_name[kGroupKeyNameMaxSize + 1];
     FormKeyName(key_id, formed_key_name, sizeof(formed_key_name));
-    if (!EnvironmentConfig::ConfigValueExists(formed_key_name)) {
-      error = RemoveKeyFromIndex(key_id);
-      if (error != WEAVE_NO_ERROR) {
-        return error;
-      }
-    }
-  }
+    return !EnvironmentConfig::ConfigValueExists(formed_key_name);
+  });
   return StoreKeyIndex();
 }
 
