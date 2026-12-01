@@ -8,7 +8,7 @@ In practice, there will probably only be one instance of this rule, at
 //sdk:version_history, but we'll give it its own macro for tidiness.
 """
 
-load("//build/bazel/rules/idk/private:idk_atom.bzl", "idk_atom")
+load("//build/bazel/rules/idk/private:idk_atom.bzl", "ConfigurableInfo", "idk_atom")
 load(
     "//build/bazel/rules/idk/private:idk_common.bzl",
     "json_encode_dict_values",
@@ -19,15 +19,13 @@ def _sdk_version_history_gen_impl(ctx):
 
     args = ctx.actions.args()
     args.add("--input", ctx.file.source)
-    args.add("--daily-commit-hash-file", ctx.file._daily_commit_hash_file)
-    args.add("--daily-commit-timestamp-file", ctx.file._daily_commit_stamp_file)
+    args.add("--build-info-json", ctx.file._build_info_json)
     args.add("--output", output_file)
 
     ctx.actions.run(
         inputs = [
             ctx.file.source,
-            ctx.file._daily_commit_hash_file,
-            ctx.file._daily_commit_stamp_file,
+            ctx.file._build_info_json,
         ],
         outputs = [output_file],
         executable = ctx.executable._tool,
@@ -36,9 +34,20 @@ def _sdk_version_history_gen_impl(ctx):
         progress_message = "Preprocessing SDK version history for {}".format(ctx.label),
     )
 
+    additional_prebuild_info_values = {
+        "source": ctx.file.source.path,
+        "build_info_json": "build_info_config.json",
+    }
+
     return [
         DefaultInfo(
             files = depset([output_file]),
+        ),
+        ConfigurableInfo(
+            api_contents_map = {},
+            api_contents_map_files = [],
+            files_map = {"version_history.json": output_file},
+            additional_prebuild_info_values = json_encode_dict_values(additional_prebuild_info_values),
         ),
     ]
 
@@ -50,14 +59,9 @@ _sdk_version_history_gen = rule(
             mandatory = True,
             allow_single_file = True,
         ),
-        "_daily_commit_hash_file": attr.label(
-            doc = "The daily commit hash file.",
-            default = "//build/info:jiri_generated/integration_daily_commit_hash.txt",
-            allow_single_file = True,
-        ),
-        "_daily_commit_stamp_file": attr.label(
-            doc = "The daily commit stamp/timestamp file.",
-            default = "//build/info:jiri_generated/integration_daily_commit_stamp.txt",
+        "_build_info_json": attr.label(
+            doc = "The build_info_config.json file containing daily commit hash and timestamp.",
+            default = "//build/info:build_info_config_json",
             allow_single_file = True,
         ),
         "_tool": attr.label(
@@ -76,16 +80,6 @@ def _sdk_version_history_impl(name, source, category, id, visibility):
         visibility = visibility,
     )
 
-    files_map = {
-        "version_history.json": ":" + name,
-    }
-
-    additional_prebuild_info_values = {
-        "source": "sdk/version_history.json",
-        "daily_commit_hash_file": "build/info/jiri_generated/integration_daily_commit_hash.txt",
-        "daily_commit_timestamp_file": "build/info/jiri_generated/integration_daily_commit_stamp.txt",
-    }
-
     idk_atom(
         name = name + "_idk",
         idk_name = name,
@@ -95,8 +89,7 @@ def _sdk_version_history_impl(name, source, category, id, visibility):
         category = category,
         stable = True,
         api_area = "Unknown",
-        files_map = files_map,
-        additional_prebuild_info = json_encode_dict_values(additional_prebuild_info_values),
+        configurable_info = ":" + name,
         target_compatible_with = ["@platforms//os:fuchsia"],
         visibility = visibility,
     )

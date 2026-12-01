@@ -688,21 +688,51 @@ class PrebuildMap(object):
             with path.open() as f:
                 return reader(f)
 
-        version_history = read_file_with(
-            self._build_dir / prebuild["source"], lambda f: json.load(f)
-        )
+        assert self._build_dir is not None
+        source_path = self._build_dir / prebuild["source"]
+        if not source_path.is_file() and self._fuchsia_source_dir is not None:
+            source_candidate = self._fuchsia_source_dir / prebuild["source"]
+            if source_candidate.is_file():
+                source_path = source_candidate
 
-        daily_commit_hash = read_file_with(
-            self._build_dir / prebuild["daily_commit_hash_file"],
-            lambda f: f.read().strip(),
-        )
+        version_history = read_file_with(source_path, lambda f: json.load(f))
 
-        daily_commit_timestamp = read_file_with(
-            self._build_dir / prebuild["daily_commit_timestamp_file"],
-            lambda f: datetime.datetime.fromtimestamp(
-                int(f.read().strip()), datetime.UTC
-            ),
-        )
+        if "build_info_json" in prebuild:
+            # LINT.IfChange(build_info_config_json)
+            build_info = read_file_with(
+                self._build_dir / prebuild["build_info_json"],
+                lambda f: json.load(f),
+            )
+            daily_commit_hash = str(
+                build_info["integration_daily_commit_hash"]
+            ).strip()
+            daily_commit_stamp = str(
+                build_info["integration_daily_commit_stamp"]
+            ).strip()
+            # LINT.ThenChange(//build/regenerator.py:build_info_config_json)
+            if not daily_commit_hash:
+                raise ValueError(
+                    f"integration_daily_commit_hash is empty in {prebuild['build_info_json']}!"
+                )
+            if not daily_commit_stamp:
+                raise ValueError(
+                    f"integration_daily_commit_stamp is empty in {prebuild['build_info_json']}!"
+                )
+            daily_commit_timestamp = datetime.datetime.fromtimestamp(
+                int(daily_commit_stamp), datetime.UTC
+            )
+        else:
+            daily_commit_hash = read_file_with(
+                self._build_dir / prebuild["daily_commit_hash_file"],
+                lambda f: f.read().strip(),
+            )
+
+            daily_commit_timestamp = read_file_with(
+                self._build_dir / prebuild["daily_commit_timestamp_file"],
+                lambda f: datetime.datetime.fromtimestamp(
+                    int(f.read().strip()), datetime.UTC
+                ),
+            )
 
         generate_version_history.replace_special_abi_revisions(
             version_history, daily_commit_hash, daily_commit_timestamp

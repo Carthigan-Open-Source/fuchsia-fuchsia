@@ -20,6 +20,7 @@
 # on infra builders.
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime, timezone
@@ -32,13 +33,15 @@ def main() -> int:
         description="Tool for extracting the latest commit date and hash from integration.git"
     )
     parser.add_argument(
+        "--build-info-json",
+        help="Path to build_info_config.json containing integration commit hash and stamp.",
+    )
+    parser.add_argument(
         "--input-hash-file",
-        required=True,
         help="Path to input commit hash file.",
     )
     parser.add_argument(
         "--input-stamp-file",
-        required=True,
         help="Path to input commit stamp file.",
     )
     parser.add_argument(
@@ -58,17 +61,48 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    with open(args.input_hash_file) as f:
-        latest_commit_hash = f.read().strip()
-        assert (
-            latest_commit_hash != ""
-        ), f"Input hash file is empty!: {args.input_hash_file}"
+    if args.build_info_json is not None:
+        if (
+            args.input_hash_file is not None
+            or args.input_stamp_file is not None
+        ):
+            parser.error(
+                "--build-info-json cannot be combined with --input-hash-file or --input-stamp-file"
+            )
+        # LINT.IfChange(build_info_config_json)
+        with open(args.build_info_json) as f:
+            build_info = json.load(f)
+        latest_commit_hash = str(build_info["integration_commit_hash"]).strip()
+        latest_commit_date_unix = str(
+            build_info["integration_commit_stamp"]
+        ).strip()
+        # LINT.ThenChange(//build/regenerator.py:build_info_config_json)
+        if not latest_commit_hash:
+            raise ValueError(
+                f"integration_commit_hash is empty in {args.build_info_json}!"
+            )
+        if not latest_commit_date_unix:
+            raise ValueError(
+                f"integration_commit_stamp is empty in {args.build_info_json}!"
+            )
+    else:
+        if args.input_hash_file is None or args.input_stamp_file is None:
+            parser.error(
+                "Either --build-info-json or both --input-hash-file and --input-stamp-file are required"
+            )
+        with open(args.input_hash_file) as f:
+            latest_commit_hash = f.read().strip()
+        if not latest_commit_hash:
+            raise ValueError(
+                f"Input hash file is empty!: {args.input_hash_file}"
+            )
 
-    with open(args.input_stamp_file) as f:
-        latest_commit_date_unix = f.read().strip()
-        assert (
-            latest_commit_date_unix != ""
-        ), f"Input stamp file is empty!: {args.input_stamp_file}"
+        with open(args.input_stamp_file) as f:
+            latest_commit_date_unix = f.read().strip()
+        if not latest_commit_date_unix:
+            raise ValueError(
+                f"Input stamp file is empty!: {args.input_stamp_file}"
+            )
 
     latest_commit_date = datetime.fromtimestamp(
         int(latest_commit_date_unix), timezone.utc

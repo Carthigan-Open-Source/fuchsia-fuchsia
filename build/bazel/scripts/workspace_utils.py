@@ -521,6 +521,13 @@ def record_fuchsia_workspace(
         os.path.join(gn_output_dir, "icu_build_config.json"),
     )
 
+    # LINT.IfChange(build_info_config_json)
+    generated.record_symlink(
+        "workspace/fuchsia_build_generated/build_info_config.json",
+        gn_output_dir / "build_info_config.json",
+    )
+    # LINT.ThenChange(//build/regenerator.py:build_info_config_json)
+
     # LINT.IfChange
     generated.record_symlink(
         "workspace/fuchsia_build_generated/args.json",

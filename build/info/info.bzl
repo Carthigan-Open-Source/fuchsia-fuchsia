@@ -24,10 +24,8 @@ def _gen_latest_date_and_timestamp_impl(ctx):
 
     # Build command line arguments.
     cmd_args = [
-        "--input-hash-file",
-        ctx.file._commit_hash_file.path,
-        "--input-stamp-file",
-        ctx.file._commit_stamp_file.path,
+        "--build-info-json",
+        ctx.file._build_info_json.path,
         "--timestamp-file",
         stamp_file.path,
         "--date-file",
@@ -45,12 +43,11 @@ def _gen_latest_date_and_timestamp_impl(ctx):
         arguments = cmd_args,
         outputs = outputs,
         inputs = [
-            ctx.file._commit_hash_file,
-            ctx.file._commit_stamp_file,
+            ctx.file._build_info_json,
         ],
         execution_requirements = {
             # No need to remote this action.
-            "local": "1",
+            "no-remote": "1",
         },
     )
 
@@ -65,13 +62,9 @@ gen_latest_date_and_timestamp = rule(
             allow_single_file = True,
             default = "//build/info:gen_latest_commit_date.py",
         ),
-        "_commit_hash_file": attr.label(
+        "_build_info_json": attr.label(
             allow_single_file = True,
-            default = "//build/info:jiri_generated/integration_commit_hash.txt",
-        ),
-        "_commit_stamp_file": attr.label(
-            allow_single_file = True,
-            default = "//build/info:jiri_generated/integration_commit_stamp.txt",
+            default = "//build/info:build_info_config_json",
         ),
     } | PY_TOOLCHAIN_ATTRS,
 )

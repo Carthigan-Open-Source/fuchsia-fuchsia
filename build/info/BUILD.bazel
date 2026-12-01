@@ -6,11 +6,9 @@ load(":info.bzl", "gen_latest_date_and_timestamp", "get_build_info_version", "ge
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    [
-        "jiri_generated/integration_daily_commit_hash.txt",
-        "jiri_generated/integration_daily_commit_stamp.txt",
-    ],
+alias(
+    name = "build_info_config_json",
+    actual = "//:fuchsia_build_generated/build_info_config.json",
     visibility = [
         "//build/sdk:__subpackages__",
         "//sdk:__subpackages__",
@@ -34,14 +32,6 @@ package_group(
 # public targets defined below.
 gen_latest_date_and_timestamp(
     name = "latest_date_and_timestamp",
-
-    # This cannot run properly in a sandbox as it will access
-    # //:integration/.git/ content in unpredictable ways and
-    # there is no way to compute which exact set of inputs in
-    # advance. The alternative is to expose all of the directory,
-    # which creates a ton of symlinks in the sandbox, which is
-    # slow and has no practical benefit.
-    tags = ["local"],
 )
 
 get_timestamp_file(

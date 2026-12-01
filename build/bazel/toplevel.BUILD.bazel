@@ -133,6 +133,7 @@ exports_files(
 
     # build/info
     [
+        "fuchsia_build_generated/build_info_config.json",
         "fuchsia_build_generated/git",
         "fuchsia_build_generated/jiri_snapshot.xml",
     ] + [

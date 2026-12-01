@@ -100,10 +100,14 @@ class BazelSourcePathMapper:
                 # Bazel artifact path, not a source file.
                 return ""
 
-            if path == "fuchsia_build_generated/jiri_snapshot.xml":
-                # jiri_snapshot.xml is a symlink in fuchsia_build_generated/ pointing
-                # to .jiri_root/update_history/latest in the Fuchsia checkout. Resolve
-                # it with realpath() below so Ninja depfiles track Jiri updates.
+            if path in (
+                "fuchsia_build_generated/jiri_snapshot.xml",
+                "fuchsia_build_generated/build_info_config.json",
+            ):
+                # These symlinks in fuchsia_build_generated/ point to files
+                # outside the Bazel workspace (.jiri_root/update_history/latest
+                # and $BUILD_DIR/build_info_config.json). Resolve them with
+                # realpath() below so Ninja depfiles track updates.
                 path = f"{self._workspace_prefix}{path}"
 
             elif self._is_workspace_generated_file(path):

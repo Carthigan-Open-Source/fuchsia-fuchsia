@@ -153,6 +153,23 @@ class BazelSourcePathMapperTest(unittest.TestCase):
             ".jiri_root/update_history/latest",
         )
 
+        # fuchsia_build_generated/build_info_config.json is a symlink to
+        # $BUILD_DIR/build_info_config.json and should resolve to that path.
+        build_info_json = self.build_dir / "build_info_config.json"
+        build_info_json.write_text("{}\n")
+        build_info_link = (
+            self.bazel_paths.workspace
+            / "fuchsia_build_generated"
+            / "build_info_config.json"
+        )
+        build_info_link.symlink_to(build_info_json)
+        self.assertEqual(
+            self.mapper.resolve_path(
+                "fuchsia_build_generated/build_info_config.json"
+            ),
+            "out/build_dir/build_info_config.json",
+        )
+
     def test_resolve_execroot_source(self) -> None:
         execroot_source = f"{self.bazel_paths.execroot}/src/foo/bar.cc"
         self.assertEqual(

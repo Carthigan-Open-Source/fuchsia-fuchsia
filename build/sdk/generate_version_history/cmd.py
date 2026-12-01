@@ -22,9 +22,14 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--build-info-json",
+        type=pathlib.Path,
+        help="Path to build_info_config.json containing daily commit hash and timestamp.",
+    )
+
+    parser.add_argument(
         "--daily-commit-hash-file",
         type=pathlib.Path,
-        required=True,
         help=(
             "File containing the hash of the latest commit to integration.git "
             "before today, as a hexadecimal UTF-8 string."
@@ -34,7 +39,6 @@ def main() -> None:
     parser.add_argument(
         "--daily-commit-timestamp-file",
         type=pathlib.Path,
-        required=True,
         help=(
             "File containing the commit timestamp of the latest commit to "
             "integration.git before today, as a decimal UNIX timestamp."
@@ -50,14 +54,44 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.build_info_json is not None:
+        if (
+            args.daily_commit_hash_file is not None
+            or args.daily_commit_timestamp_file is not None
+        ):
+            parser.error(
+                "--build-info-json cannot be combined with "
+                "--daily-commit-hash-file or --daily-commit-timestamp-file"
+            )
+        # LINT.IfChange(build_info_config_json)
+        with args.build_info_json.open() as f:
+            build_info = json.load(f)
+        daily_commit_hash = str(
+            build_info["integration_daily_commit_hash"]
+        ).strip()
+        daily_commit_timestamp = datetime.datetime.fromtimestamp(
+            int(str(build_info["integration_daily_commit_stamp"]).strip()),
+            datetime.UTC,
+        )
+        # LINT.ThenChange(//build/regenerator.py:build_info_config_json)
+    else:
+        if (
+            args.daily_commit_hash_file is None
+            or args.daily_commit_timestamp_file is None
+        ):
+            parser.error(
+                "Either --build-info-json or both --daily-commit-hash-file "
+                "and --daily-commit-timestamp-file are required"
+            )
+        with args.daily_commit_hash_file.open() as f:
+            daily_commit_hash = f.read().strip()
+        with args.daily_commit_timestamp_file.open() as f:
+            daily_commit_timestamp = datetime.datetime.fromtimestamp(
+                int(f.read().strip()), datetime.UTC
+            )
+
     with args.input.open() as f:
         version_history = json.load(f)
-    with args.daily_commit_hash_file.open() as f:
-        daily_commit_hash = f.read().strip()
-    with args.daily_commit_timestamp_file.open() as f:
-        daily_commit_timestamp = datetime.datetime.fromtimestamp(
-            int(f.read().strip()), datetime.UTC
-        )
 
     generate_version_history.replace_special_abi_revisions(
         version_history, daily_commit_hash, daily_commit_timestamp

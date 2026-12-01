@@ -915,6 +915,96 @@ sdk://pkg/fuchsia.simple must specify an API area. Valid areas: \\['Bluetooth', 
                 "host_x64/ffx-test-tool.json",
             )
 
+    def test_generate_meta_file_contents_version_history_build_info_json(
+        self,
+    ) -> None:
+        source_dir = Path(self.tmpdir.name) / "fuchsia"
+        areas_rel = Path("docs/contribute/governance/areas/_areas.yaml")
+        (source_dir / areas_rel).parent.mkdir(parents=True)
+        (source_dir / areas_rel).symlink_to(self.source_dir / areas_rel)
+
+        version_history_source = source_dir / "sdk" / "version_history.json"
+        version_history_source.parent.mkdir(parents=True)
+        version_history_source.write_text(
+            json.dumps(
+                {
+                    "data": {
+                        "name": "Platform version map",
+                        "type": "version_history",
+                        "api_levels": {
+                            "26": {
+                                "abi_revision": "0xB5D2EBDA9DA50585",
+                                "phase": "supported",
+                            },
+                        },
+                        "special_api_levels": {
+                            "NEXT": {
+                                "abi_revision": "GENERATED_BY_BUILD",
+                                "as_u32": 4291821568,
+                            },
+                            "HEAD": {
+                                "abi_revision": "GENERATED_BY_BUILD",
+                                "as_u32": 4292870144,
+                            },
+                            "PLATFORM": {
+                                "abi_revision": "GENERATED_BY_BUILD",
+                                "as_u32": 4293918720,
+                            },
+                        },
+                    },
+                    "schema_id": "https://fuchsia.dev/schema/version_history.json",
+                }
+            )
+        )
+
+        build_dir = Path(self.tmpdir.name) / "external" / "out" / "1234"
+        build_dir.mkdir(parents=True)
+        build_info_path = build_dir / "build_info_config.json"
+        build_info_path.write_text(
+            json.dumps(
+                {
+                    "integration_commit_hash": "a" * 40,
+                    "integration_commit_stamp": "1743287242",
+                    "integration_daily_commit_hash": "f38d07d42dc84e2971bd1b827431fa24b54fd472",
+                    "integration_daily_commit_stamp": "1743200842",
+                }
+            )
+        )
+        manifest: list[AtomInfo] = [
+            self._COLLECTION_INFO,
+            {
+                "atom_id": "sdk://version_history",
+                "atom_label": "//sdk:version_history_idk",
+                "atom_type": "version_history",
+                "category": "partner",
+                "meta_dest": "version_history.json",
+                "prebuild_info": {
+                    "source": "sdk/version_history.json",
+                    "build_info_json": "build_info_config.json",
+                },
+                "atom_files": [],
+                "is_stable": True,
+            },
+        ]
+
+        generator = IdkGenerator(manifest, build_dir, source_dir)
+        ret_code, files_read = generator.GenerateMetaFileContents()
+        self.assertEqual(ret_code, 0)
+        self.assertEqual(
+            files_read,
+            {
+                str(version_history_source.resolve()),
+                str(build_info_path.resolve()),
+            },
+        )
+        version_history = generator._meta_files["version_history.json"]
+        self.assertNotEqual(
+            version_history["data"]["special_api_levels"]["HEAD"][
+                "abi_revision"
+            ],
+            "GENERATED_BY_BUILD",
+        )
+
 
 class RelativeToWalkUpTest(unittest.TestCase):
     def test_relative_to_walk_up(self) -> None:
