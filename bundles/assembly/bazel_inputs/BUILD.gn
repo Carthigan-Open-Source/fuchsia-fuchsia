@@ -175,8 +175,7 @@ group("display_drivers_base") {
 }
 
 group("pwm_driver") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/devices/pwm/drivers/pwm:package" ]
+  deps = []
 }
 
 group("power_driver") {

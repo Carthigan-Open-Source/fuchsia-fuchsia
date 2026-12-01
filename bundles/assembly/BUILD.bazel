@@ -313,7 +313,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/pwm/drivers/pwm:package",
+            "package_target": "//src/devices/pwm/drivers/pwm:package",
             "driver_components": ["meta/pwm.cm"],
         },
     ],
