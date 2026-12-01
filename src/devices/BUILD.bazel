@@ -9,6 +9,7 @@ test_suite(
     tests = [
         "//src/devices/adc/drivers/adc:host_tests",
         "//src/devices/adc/drivers/aml-saradc:host_tests",
+        "//src/devices/block/drivers/ftl:host_tests",
         "//src/devices/block/drivers/nvme:host_tests",
         "//src/devices/block/drivers/ramdisk:host_tests",
         "//src/devices/board/drivers/astro/post-init:host_tests",
