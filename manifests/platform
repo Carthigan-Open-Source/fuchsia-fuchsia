@@ -18,9 +18,6 @@
     <hook name="install-environment"
           project="fuchsia"
           action="scripts/devshell/lib/add_symlink_to_bin.sh"/>
-    <hook name="create-build-info-files"
-          project="fuchsia"
-          action="build/info/create_jiri_hook_files.sh"/>
     <hook name="install-protobuf-py3"
           project="fuchsia"
           action="tools/build/scripts/extract_protobuf_py3_wheel.sh"/>

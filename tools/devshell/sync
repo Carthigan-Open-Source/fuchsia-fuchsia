@@ -234,7 +234,7 @@ if [[ "${vendor_google}" == true ]] && cipd_packages_skipped; then
 fi
 
 # Update JIRI_HEAD directly via git, since `jiri update` skips repos that are
-# not declared as Jiri projects. Hooks (e.g. create_jiri_hook_files.sh) and
+# not declared as Jiri projects. Build regeneration (build/regenerator.py) and
 # tools reference JIRI_HEAD.
 git update-ref JIRI_HEAD HEAD || exit $?
 if [[ "${vendor_google}" == true ]]; then
@@ -246,7 +246,6 @@ fi
 # LINT.IfChange(platform_hooks)
 declare -ra platform_hooks=(
   "scripts/devshell/lib/add_symlink_to_bin.sh"
-  "build/info/create_jiri_hook_files.sh"
   "tools/build/scripts/extract_protobuf_py3_wheel.sh"
 )
 # LINT.ThenChange(//manifests/platform:platform_hooks)
