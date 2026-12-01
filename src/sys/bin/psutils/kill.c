@@ -30,7 +30,7 @@ int main(int argc, const char** argv) {
 
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
-    if ((arg[0] == 'p' || arg[1] == 'j') && (arg[1] == ':')) {
+    if ((arg[0] == 'p' || arg[0] == 'j') && (arg[1] == ':')) {
       // Skip leading "p:" or "j:".
       arg += 2;
     }
