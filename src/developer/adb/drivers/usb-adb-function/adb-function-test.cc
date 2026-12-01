@@ -44,6 +44,9 @@ class UsbAdbTestHelper {
   }
   static async_dispatcher_t* dispatcher(UsbAdbDevice& device) { return device.dispatcher(); }
   static bool CancelAllCompleted(const UsbAdbDevice& device) { return device.CancelAllCompleted(); }
+  static bool DisableEndpointsCompleted(const UsbAdbDevice& device) {
+    return device.DisableEndpointsCompleted();
+  }
   static bool AllRequestsReturned(UsbAdbDevice& device) { return device.AllRequestsReturned(); }
   static bool InternalPoolsFull(UsbAdbDevice& device) {
     return device.bulk_out_ep_.RequestsFull() && device.bulk_in_ep_.RequestsFull();
@@ -348,18 +351,40 @@ class AdbFakeUsb
       fidl::internal::NaturalCompleter<
           fuchsia_hardware_usb_function::UsbFunction::DisableEndpoint>::Sync& completer) override {
     {
-      std::lock_guard<std::mutex> _(lock_);
+      std::scoped_lock _(lock_);
       disabled_endpoints_.push_back(request.endpoint_address());
+      if (hold_disable_endpoint_) {
+        delayed_disable_endpoints_.emplace_back(request.endpoint_address(), completer.ToAsync());
+        return;
+      }
     }
     Base::DisableEndpoint(request, completer);
   }
 
+  void ReleaseDisableEndpoints() {
+    decltype(delayed_disable_endpoints_) delayed;
+    {
+      std::scoped_lock _(lock_);
+      delayed = std::move(delayed_disable_endpoints_);
+      delayed_disable_endpoints_.clear();
+    }
+    for (auto& [ep_addr, completer] : delayed) {
+      this->fake_endpoint(ep_addr).DisableAndCancelAll();
+      completer.Reply(fit::ok());
+    }
+  }
+
+  void set_hold_disable_endpoint(bool hold) {
+    std::scoped_lock _(lock_);
+    hold_disable_endpoint_ = hold;
+  }
+
   std::vector<uint8_t> disabled_endpoints() const {
-    std::lock_guard<std::mutex> _(lock_);
+    std::scoped_lock _(lock_);
     return disabled_endpoints_;
   }
   void clear_disabled_endpoints() {
-    std::lock_guard<std::mutex> _(lock_);
+    std::scoped_lock _(lock_);
     disabled_endpoints_.clear();
   }
 
@@ -413,6 +438,11 @@ class AdbFakeUsb
   fit::callback<void()> on_deconfigured_ __TA_GUARDED(lock_);
   zx_status_t alloc_resources_status_ __TA_GUARDED(lock_) = ZX_OK;
   zx_status_t configure_status_ __TA_GUARDED(lock_) = ZX_OK;
+  bool hold_disable_endpoint_ __TA_GUARDED(lock_) = false;
+  std::vector<
+      std::pair<uint8_t, fidl::internal::NaturalCompleter<
+                             fuchsia_hardware_usb_function::UsbFunction::DisableEndpoint>::Async>>
+      delayed_disable_endpoints_ __TA_GUARDED(lock_);
   bool omit_endpoints_ __TA_GUARDED(lock_) = false;
   bool fail_configure_endpoint_ __TA_GUARDED(lock_) = false;
   std::optional<uint8_t> fail_configure_endpoint_addr_ __TA_GUARDED(lock_);
@@ -615,6 +645,12 @@ class UsbAdbTest : public testing::Test {
       return;
     }
     driver_test_.runtime().RunUntilIdle();
+    driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+      if (env.fake_dev_.has_value()) {
+        env.fake_dev_->set_hold_disable_endpoint(false);
+        env.fake_dev_->ReleaseDisableEndpoints();
+      }
+    });
     CancelAllUsbRequestsOnDeconfigure();
     EXPECT_TRUE(driver_test_.StopDriver().is_ok());
     driver_stopped_ = true;
@@ -1709,10 +1745,13 @@ TEST_F(UsbAdbTest, IsConfiguredReflectsDeconfigureState) {
   });
   WaitForState(State::kStoppingForReconnect);
 
-  // 1. DisableEndpoint should have been called immediately upon stop request:
-  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
-    auto eps = env.fake_dev_->disabled_endpoints();
-    EXPECT_EQ(eps.size(), 2u);
+  // 1. DisableEndpoint should be dispatched upon stop request while CancelAll is still pending:
+  driver_test_.runtime().RunUntil([&] {
+    size_t disabled_count = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      disabled_count = env.fake_dev_->disabled_endpoints().size();
+    });
+    return disabled_count == 2u;
   });
 
   // 2. Deconfigure() should NOT have been called yet while CancelAll is pending:
@@ -3494,6 +3533,197 @@ TEST_F(UsbAdbTest, StartAdbWithPeerClosedChannelWhileOnlineReturnsCanceled) {
   driver_test_.RunInEnvironmentTypeContext(
       [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
 
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, StopCompleteWaitsForAsyncDisableEndpoint) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { env.fake_dev_->set_hold_disable_endpoint(true); });
+
+  std::atomic<bool> stop_done = false;
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  async_client->StopAdb().Then([&](auto& result) {
+    EXPECT_TRUE(result.ok()) << result.FormatDescription();
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+    stop_done = true;
+  });
+
+  WaitForState(State::kStoppingForReconnect);
+  handler.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  // CancelAll completes immediately, while both DisableEndpoint calls remain held.
+  driver_test_.runtime().RunUntil([&] {
+    bool cancel_done = false;
+    driver_test_.RunInDriverContext([&](UsbAdbDevice& dev) {
+      cancel_done =
+          UsbAdbTestHelper::CancelAllCompleted(dev) && UsbAdbTestHelper::AllRequestsReturned(dev);
+    });
+    size_t disabled_count = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      disabled_count = env.fake_dev_->disabled_endpoints().size();
+    });
+    return cancel_done && disabled_count == 2u;
+  });
+  driver_test_.RunInDriverContext([](UsbAdbDevice& dev) {
+    EXPECT_FALSE(UsbAdbTestHelper::DisableEndpointsCompleted(dev));
+    EXPECT_EQ(UsbAdbTestHelper::state(dev), State::kStoppingForReconnect);
+  });
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
+  EXPECT_FALSE(stop_done.load());
+
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->set_hold_disable_endpoint(false);
+    env.fake_dev_->ReleaseDisableEndpoints();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load(); });
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+
+  usb_impl = {};
+  async_client = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, StopAdbDuringPendingReconfigureDeconfiguresUsb) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { env.fake_dev_->set_hold_disable_endpoint(true); });
+
+  std::atomic<bool> unconfigured_done = false;
+  std::atomic<bool> reconfigured_done = false;
+  auto iface_client_end = iface_client_.TakeClientEnd();
+  fidl::WireClient async_iface(std::move(iface_client_end),
+                               fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  // 1. SetConfigured(false) moves the driver into kStoppingForReconnect.
+  async_iface->SetConfigured(false, fuchsia_hardware_usb_descriptor::wire::UsbSpeed::kHigh)
+      .Then([&](auto& result) {
+        EXPECT_TRUE(result.ok()) << result.FormatDescription();
+        if (result.ok()) {
+          EXPECT_TRUE(result->is_ok());
+        }
+        unconfigured_done = true;
+      });
+  WaitForState(State::kStoppingForReconnect);
+
+  // 2. Host sends SetConfigured(true) while still in kStoppingForReconnect, queueing a post-stop
+  // endpoint reconfiguration.
+  async_iface->SetConfigured(true, fuchsia_hardware_usb_descriptor::wire::UsbSpeed::kHigh)
+      .Then([&](auto& result) {
+        EXPECT_TRUE(result.ok()) << result.FormatDescription();
+        if (result.ok()) {
+          EXPECT_TRUE(result->is_ok());
+        }
+        reconfigured_done = true;
+      });
+  driver_test_.runtime().RunUntil([&] { return reconfigured_done.load(); });
+
+  // 3. StopAdb() arrives before DisableEndpoint finishes. Because the host believes the interface
+  // is configured, StopAdb() promotes the post-stop action to a USB reset and deconfigures USB
+  // once DisableEndpoint finishes.
+  std::atomic<bool> stop_done = false;
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  async_client->StopAdb().Then([&](auto& result) {
+    EXPECT_TRUE(result.ok()) << result.FormatDescription();
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+    stop_done = true;
+  });
+  handler.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t disabled_count = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      disabled_count = env.fake_dev_->disabled_endpoints().size();
+    });
+    return disabled_count == 2u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->set_hold_disable_endpoint(false);
+    env.fake_dev_->ReleaseDisableEndpoints();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load() && unconfigured_done.load(); });
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+
+  usb_impl = {};
+  async_client = {};
+  async_iface = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
+TEST_F(UsbAdbTest, UsbFunctionPeerCloseDuringDisableEndpointDoesNotCrash) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { env.fake_dev_->set_hold_disable_endpoint(true); });
+
+  std::atomic<bool> stop_done = false;
+  auto dev_client_end = client_.TakeClientEnd();
+  fidl::WireClient async_client(std::move(dev_client_end),
+                                fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  async_client->StopAdb().Then([&](auto& result) {
+    EXPECT_TRUE(result.ok()) << result.FormatDescription();
+    if (result.ok()) {
+      EXPECT_TRUE(result->is_ok());
+    }
+    stop_done = true;
+  });
+
+  WaitForState(State::kStoppingForReconnect);
+  handler.expected_statuses_.emplace(0);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  driver_test_.runtime().RunUntil([&] {
+    size_t disabled_count = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      disabled_count = env.fake_dev_->disabled_endpoints().size();
+    });
+    return disabled_count == 2u;
+  });
+
+  // Closing the UsbFunction server channel while async DisableEndpoint calls are in flight tears
+  // down the client transport before invoking DisableEndpoint callbacks -> CheckUsbStopComplete().
+  iface_client_ = {};
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.usb_function_bindings_.RemoveAll();
+    env.fake_dev_->fake_endpoint(kBulkOutEp).DisableAndCancelAll();
+    env.fake_dev_->fake_endpoint(kBulkInEp).DisableAndCancelAll();
+  });
+
+  driver_test_.runtime().RunUntil([&] { return stop_done.load(); });
+  WaitForState(State::kAwaitingUsbConnection);
+
+  usb_impl = {};
+  async_client = {};
   ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
 }
 

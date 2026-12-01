@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 #include <usb/peripheral.h>
 #include <usb/request-cpp.h>
@@ -104,8 +105,9 @@ void UsbAdbDevice::OnAdbClientUnbound() {
     PurgeOfflineQueues();
     return;
   }
-  if (state_ == State::kOnline && !usb_disconnect_observed_) {
-    reset_usb_on_stop_ = true;
+  if ((state_ == State::kOnline && !usb_disconnect_observed_) ||
+      post_stop_action_ == PostStopAction::kReconfigure) {
+    post_stop_action_ = PostStopAction::kResetUsb;
     RecordEvent("reset_usb_on_stop");
   }
   ResetOrStopUsb(State::kStoppingForReconnect);
@@ -211,8 +213,9 @@ void UsbAdbDevice::StopAdb(StopAdbCompleter::Sync& completer) {
   }
 
   stop_completers_.push_back(completer.ToAsync());
-  if (state_ == State::kOnline && !usb_disconnect_observed_) {
-    reset_usb_on_stop_ = true;
+  if ((state_ == State::kOnline && !usb_disconnect_observed_) ||
+      post_stop_action_ == PostStopAction::kReconfigure) {
+    post_stop_action_ = PostStopAction::kResetUsb;
     RecordEvent("reset_usb_on_stop");
   }
   ResetOrStopUsb(State::kStoppingForReconnect);
@@ -314,31 +317,39 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
 
   // Disconnect USB by disabling endpoints if previously online.
   // TODO(b/417808660): Replace logs with Inspect once the bug is fixed.
-  zx_status_t disable_status = ZX_OK;
+  disable_endpoints_status_ = ZX_OK;
   if (was_online) {
     zxlogf(INFO, "Disconnecting from USB by disabling endpoints");
+    pending_disable_endpoints_ += 2;
     for (const uint8_t ep_addr : {bulk_out_addr(), bulk_in_addr()}) {
-      fidl::Result result = function_->DisableEndpoint({ep_addr});
-      if (result.is_error()) {
-        const zx_status_t error = result.error_value().is_framework_error()
-                                      ? result.error_value().framework_error().status()
-                                      : result.error_value().domain_error();
-        if (error == ZX_ERR_PEER_CLOSED || error == ZX_ERR_CANCELED ||
-            error == ZX_ERR_IO_NOT_PRESENT) {
-          zxlogf(INFO, "DisableEndpoint on 0x%x: hardware endpoint is inactive during teardown",
-                 ep_addr);
-        } else {
-          zxlogf(WARNING, "Failed to disable endpoint 0x%x: %s", ep_addr,
-                 result.error_value().FormatDescription().c_str());
-          if (disable_status == ZX_OK) {
-            disable_status = error;
-          }
-        }
-      }
+      function_->DisableEndpoint({ep_addr}).Then(
+          [this, ep_addr](fidl::Result<ffunction::UsbFunction::DisableEndpoint>& result) {
+            if (result.is_error()) {
+              const zx_status_t error = result.error_value().is_framework_error()
+                                            ? result.error_value().framework_error().status()
+                                            : result.error_value().domain_error();
+              if (error == ZX_ERR_PEER_CLOSED || error == ZX_ERR_CANCELED ||
+                  error == ZX_ERR_IO_NOT_PRESENT) {
+                zxlogf(INFO,
+                       "DisableEndpoint on 0x%x: hardware endpoint is inactive during teardown",
+                       ep_addr);
+              } else {
+                zxlogf(WARNING, "Failed to disable endpoint 0x%x: %s", ep_addr,
+                       result.error_value().FormatDescription().c_str());
+                if (disable_endpoints_status_ == ZX_OK) {
+                  disable_endpoints_status_ = error;
+                }
+              }
+            }
+            ZX_ASSERT(pending_disable_endpoints_ > 0);
+            if (--pending_disable_endpoints_ == 0) {
+              RecordEvent("DisableEndpoints complete");
+              CheckUsbStopComplete();
+            }
+          });
     }
-    RecordEvent("DisableEndpoints complete");
+    return;
   }
-  disable_endpoints_status_ = disable_status;
 
   CheckUsbStopComplete();
 }
@@ -680,7 +691,7 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
             // and tears down the client's session. If a bus disconnect is already in progress, the
             // SetConfigured(false) that follows handles it instead.
             if (!usb_disconnect_observed_) {
-              reset_usb_on_stop_ = true;
+              post_stop_action_ = PostStopAction::kResetUsb;
               RecordEvent("reset_usb_on_stop");
             }
 
@@ -816,50 +827,42 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
       zxlogf(WARNING, "Received request to enable endpoints while unbinding driver");
       return zx::error(ZX_ERR_BAD_STATE);
     case State::kStoppingForReconnect:
-      zxlogf(INFO,
-             "Enabling endpoints requested while stopping for reconnect; queuing reconfiguration");
-      pending_reconfigure_ = true;
+      if (post_stop_action_ != PostStopAction::kResetUsb) {
+        zxlogf(
+            INFO,
+            "Enabling endpoints requested while stopping for reconnect; queuing reconfiguration");
+        post_stop_action_ = PostStopAction::kReconfigure;
+      }
       return zx::ok();
     case State::kAwaitingUsbConnection:
       zxlogf(INFO, "Enabling USB endpoints");
       break;
   }
 
-  fuchsia_hardware_usb_function::EndpointConfiguration ep_config_out;
-  {
-    fuchsia_hardware_usb_function::EndpointDescriptor desc;
-    desc.bm_attributes(descriptors_.bulk_out_ep.bm_attributes);
-    desc.w_max_packet_size(le16toh(descriptors_.bulk_out_ep.w_max_packet_size));
-    desc.b_interval(descriptors_.bulk_out_ep.b_interval);
-    ep_config_out.descriptor(std::move(desc));
+  fidl::Arena arena;
+  auto configure_ep = [&](const usb_endpoint_descriptor_t& ep, const char* name) -> zx::result<> {
+    auto ep_config = ffunction::wire::EndpointConfiguration::Builder(arena)
+                         .descriptor(ffunction::wire::EndpointDescriptor{
+                             .bm_attributes = ep.bm_attributes,
+                             .w_max_packet_size = le16toh(ep.w_max_packet_size),
+                             .b_interval = ep.b_interval,
+                         })
+                         .Build();
+    fidl::WireResult result =
+        function_.wire_sync()->ConfigureEndpoint(ep.b_endpoint_address, ep_config);
+    if (!result.ok() || result->is_error()) {
+      zx_status_t status = result.ok() ? result->error_value() : result.status();
+      zxlogf(WARNING, "Failed to Config %s ep: %s", name, zx_status_get_string(status));
+      return zx::error(status);
+    }
+    return zx::ok();
+  };
+  if (zx::result<> result = configure_ep(descriptors_.bulk_out_ep, "BULK OUT"); result.is_error()) {
+    return result;
   }
-  fidl::Result result_out = function_->ConfigureEndpoint(
-      {descriptors_.bulk_out_ep.b_endpoint_address, std::move(ep_config_out)});
-  if (result_out.is_error()) {
-    zxlogf(WARNING, "Failed to Config BULK OUT ep: %s",
-           result_out.error_value().FormatDescription().c_str());
-    return zx::error(result_out.error_value().is_domain_error()
-                         ? result_out.error_value().domain_error()
-                         : result_out.error_value().framework_error().status());
-  }
-
-  fuchsia_hardware_usb_function::EndpointConfiguration ep_config_in;
-  {
-    fuchsia_hardware_usb_function::EndpointDescriptor desc;
-    desc.bm_attributes(descriptors_.bulk_in_ep.bm_attributes);
-    desc.w_max_packet_size(le16toh(descriptors_.bulk_in_ep.w_max_packet_size));
-    desc.b_interval(descriptors_.bulk_in_ep.b_interval);
-    ep_config_in.descriptor(std::move(desc));
-  }
-  fidl::Result result_in = function_->ConfigureEndpoint(
-      {descriptors_.bulk_in_ep.b_endpoint_address, std::move(ep_config_in)});
-  if (result_in.is_error()) {
-    zxlogf(WARNING, "Failed to Config BULK IN ep: %s",
-           result_in.error_value().FormatDescription().c_str());
-    (void)function_->DisableEndpoint({descriptors_.bulk_out_ep.b_endpoint_address});
-    return zx::error(result_in.error_value().is_domain_error()
-                         ? result_in.error_value().domain_error()
-                         : result_in.error_value().framework_error().status());
+  if (zx::result<> result = configure_ep(descriptors_.bulk_in_ep, "BULK IN"); result.is_error()) {
+    (void)function_.wire_sync()->DisableEndpoint(descriptors_.bulk_out_ep.b_endpoint_address);
+    return result;
   }
 
   bulk_out_inspect_.SetCancelled(false);
@@ -927,8 +930,7 @@ void UsbAdbDevice::SetConfigured(SetConfiguredRequest& request,
     return;
   }
 
-  pending_reconfigure_ = false;
-  reset_usb_on_stop_ = false;
+  post_stop_action_ = PostStopAction::kNone;
   switch (state_) {
     case State::kAwaitingUsbConnection:
       // It's normal to receive SetConfigured(false) while the connection is
@@ -976,17 +978,18 @@ void UsbAdbDevice::CheckUsbStopComplete() {
 
   // Teardown barrier: do not reply to held `SetConfigured(false)` / `StopAdb()` completers or tear
   // down `usb_function_binding_` until DWC3 has returned every in-flight bulk IN/OUT request VMO
-  // (`AllRequestsReturned()`) and acknowledged both endpoint `CancelAll()` calls
-  // (`CancelAllCompleted()`).
-  if (!AllRequestsReturned() || !CancelAllCompleted()) {
-    // Still waiting for outstanding USB requests to return and CancelAll calls to complete.
+  // (`AllRequestsReturned()`), acknowledged both endpoint `CancelAll()` calls
+  // (`CancelAllCompleted()`), and completed both `DisableEndpoint()` calls
+  // (`DisableEndpointsCompleted()`).
+  if (!AllRequestsReturned() || !CancelAllCompleted() || !DisableEndpointsCompleted()) {
+    // Still waiting for outstanding USB requests, CancelAll calls, or DisableEndpoint calls.
     // TODO(b/417808660): Replace logs with Inspect once the bug is fixed.
     zxlogf(
         INFO,
-        "Not all USB requests complete (in_inflight:%zu/%zu out_inflight:%zu/%zu) or CancelAll complete (in:%d out:%d)",
+        "Not all USB stop steps complete (in_inflight:%zu/%zu out_inflight:%zu/%zu cancel_in:%d cancel_out:%d pending_disable:%u)",
         bulk_in_ep_.GetInFlightCount(), bulk_in_ep_.GetTotalCount(),
         bulk_out_ep_.GetInFlightCount(), bulk_out_ep_.GetTotalCount(), bulk_in_cancelled_,
-        bulk_out_cancelled_);
+        bulk_out_cancelled_, pending_disable_endpoints_);
     return;
   }
 
@@ -1000,9 +1003,10 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   // Passive host bus resets and cable disconnects keep `usb_function_binding_` intact in
   // `usb-peripheral` (`should_deconfigure_usb == false`), avoiding controller bounce loops while
   // unplugging. `Deconfigure()` is strictly reserved for explicit daemon stops
-  // (`reset_usb_on_stop_`) and driver unbind (`kStoppingForUnbind`).
-  const bool should_deconfigure_usb = (state_ == State::kStoppingForUnbind) || reset_usb_on_stop_;
-  reset_usb_on_stop_ = false;
+  // (`PostStopAction::kResetUsb`) and driver unbind (`kStoppingForUnbind`).
+  const PostStopAction post_stop_action = std::exchange(post_stop_action_, PostStopAction::kNone);
+  const bool should_deconfigure_usb =
+      (state_ == State::kStoppingForUnbind) || (post_stop_action == PostStopAction::kResetUsb);
 
   if (adb_binding_.has_value()) {
     auto result = fidl::WireSendEvent(*adb_binding_)->OnStatusChanged(fadb::StatusFlags(0));
@@ -1026,10 +1030,11 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   }
 
   if (should_deconfigure_usb && usb_function_binding_.has_value()) {
-    fidl::Result deconfigure = function_->Deconfigure();
-    if (deconfigure.is_error()) {
-      zxlogf(ERROR, "Failed to deconfigure: %s",
-             deconfigure.error_value().FormatDescription().c_str());
+    fidl::WireResult deconfigure = function_.wire_sync()->Deconfigure();
+    if (!deconfigure.ok()) {
+      zxlogf(WARNING, "Failed to deconfigure: %s", deconfigure.FormatDescription().c_str());
+    } else if (deconfigure->is_error()) {
+      zxlogf(ERROR, "Failed to deconfigure: %s", zx_status_get_string(deconfigure->error_value()));
     }
     usb_function_binding_.reset();
   }
@@ -1055,10 +1060,6 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   }
 
   if (should_deconfigure_usb) {
-    // Any pending_reconfigure_ from the old usb_function_binding_ is invalidated by
-    // Deconfigure() and the subsequent USB bus reset; the host will issue a fresh
-    // SetConfigured(true) once re-enumeration completes.
-    pending_reconfigure_ = false;
     zxlogf(INFO, "Restarting USB connection.");
     if (zx::result<> result = StartUsb(); result.is_error()) {
       zxlogf(WARNING, "Restarting USB connection failed: %s", result.status_string());
@@ -1067,10 +1068,11 @@ void UsbAdbDevice::CheckUsbStopComplete() {
     }
   } else {
     SetState(State::kAwaitingUsbConnection);
-    if (pending_reconfigure_) {
-      pending_reconfigure_ = false;
+    if (post_stop_action == PostStopAction::kReconfigure) {
       zxlogf(INFO, "Applying pending reconfiguration after stop complete");
-      (void)EnableEndpoints();
+      if (zx::result<> result = EnableEndpoints(); result.is_error()) {
+        zxlogf(ERROR, "Failed to apply pending reconfiguration: %s", result.status_string());
+      }
     }
   }
 
@@ -1137,7 +1139,6 @@ zx::result<> UsbAdbDevice::Start(fdf::DriverContext context) {
     zxlogf(ERROR, "Failed to connect fidl protocol");
     return client.take_error();
   }
-  function_.Bind(std::move(*client));
 
   zx::result bulk_out_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
   if (bulk_out_endpoints.is_error()) {
@@ -1160,7 +1161,7 @@ zx::result<> UsbAdbDevice::Start(fdf::DriverContext context) {
   alloc_req.interface_count(1);
   alloc_req.endpoints(std::move(resources));
 
-  fidl::Result alloc_result = function_->AllocResources(std::move(alloc_req));
+  fidl::Result alloc_result = fidl::Call(*client)->AllocResources(std::move(alloc_req));
   if (alloc_result.is_error()) {
     zxlogf(ERROR, "AllocResources failed: %s",
            alloc_result.error_value().FormatDescription().c_str());
@@ -1168,6 +1169,7 @@ zx::result<> UsbAdbDevice::Start(fdf::DriverContext context) {
                          ? alloc_result.error_value().framework_error().status()
                          : alloc_result.error_value().domain_error());
   }
+  function_.Bind(std::move(*client), dispatcher());
 
   auto& response = alloc_result.value();
   descriptors_.adb_intf.b_interface_number = response.interface_nums()[0];
@@ -1243,20 +1245,15 @@ zx::result<> UsbAdbDevice::StartUsb() {
         RecordEvent("usb_function_disconnected: unbind");
       });
 
-  std::vector<uint8_t> descriptors_buffer(sizeof(descriptors_));
-  memcpy(descriptors_buffer.data(), &descriptors_, sizeof(descriptors_));
-
-  fidl::Request<fuchsia_hardware_usb_function::UsbFunction::Configure> config_req;
-  config_req.configuration(std::move(descriptors_buffer));
-  config_req.iface(std::move(iface_endpoints->client));
-
-  fidl::Result config_res = function_->Configure(std::move(config_req));
-  if (config_res.is_error()) {
-    zxlogf(WARNING, "Configure failed: %s", config_res.error_value().FormatDescription().c_str());
+  fidl::WireResult config_res = function_.wire_sync()->Configure(
+      fidl::VectorView<uint8_t>::FromExternal(reinterpret_cast<uint8_t*>(&descriptors_),
+                                              sizeof(descriptors_)),
+      std::move(iface_endpoints->client));
+  if (!config_res.ok() || config_res->is_error()) {
+    zx_status_t status = config_res.ok() ? config_res->error_value() : config_res.status();
+    zxlogf(WARNING, "Configure failed: %s", zx_status_get_string(status));
     usb_function_binding_.reset();
-    return zx::error(config_res.error_value().is_framework_error()
-                         ? config_res.error_value().framework_error().status()
-                         : config_res.error_value().domain_error());
+    return zx::error(status);
   }
 
   SetState(State::kAwaitingUsbConnection);

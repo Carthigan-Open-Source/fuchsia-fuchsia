@@ -97,7 +97,7 @@ enum class State : uint8_t {
 
   // In kStoppingForReconnect, we wait for all outstanding USB requests to be completed.
   // Once they have been:
-  // - If the stop was initiated by ADB while online (reset_usb_on_stop_ is true),
+  // - If the stop was initiated by ADB while online (post_stop_action_ is kResetUsb),
   //   we call function_.Deconfigure() and StartUsb() (function_.Configure()) to
   //   bounce the USB connection for adbd re-enumeration, move to
   //   kAwaitingUsbConnection, and then reply to StopAdb() and complete any
@@ -242,7 +242,7 @@ class UsbAdbDevice : public fdf::DriverBase2,
   // previous host session after an in-place session reset, and must not reach the new one.
   bool IsStaleTx(const std::vector<uint8_t>& data);
 
-  fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunction> function_;
+  fidl::Client<fuchsia_hardware_usb_function::UsbFunction> function_;
   // Owning ServerBinding for USB function interface.
   std::optional<fidl::ServerBinding<fuchsia_hardware_usb_function::UsbFunctionInterface>>
       usb_function_binding_;
@@ -319,11 +319,20 @@ class UsbAdbDevice : public fdf::DriverBase2,
   // Queue of pending and in-flight transfer requests awaiting BULK IN transmission completion.
   std::deque<txn_req_t> tx_pending_reqs_;
 
+  enum class PostStopAction : uint8_t {
+    // Wait in kAwaitingUsbConnection for the host to configure the interface.
+    kNone,
+    // Re-enable endpoints immediately because the host sent SetConfigured(true) while stopping.
+    kReconfigure,
+    // Call Deconfigure() + StartUsb() to force host re-enumeration for a new ADB session.
+    kResetUsb,
+  };
+
   bool bulk_in_cancelled_ = false;
   bool bulk_out_cancelled_ = false;
   zx_status_t disable_endpoints_status_ = ZX_OK;
-  bool pending_reconfigure_ = false;
-  bool reset_usb_on_stop_ = false;
+  uint32_t pending_disable_endpoints_ = 0;
+  PostStopAction post_stop_action_ = PostStopAction::kNone;
   bool usb_disconnect_observed_ = false;
 
   // Whether the host has sent anything since the endpoints were last enabled.
@@ -347,6 +356,7 @@ class UsbAdbDevice : public fdf::DriverBase2,
   bool awaiting_new_session_tx_ = false;
 
   bool CancelAllCompleted() const { return bulk_in_cancelled_ && bulk_out_cancelled_; }
+  bool DisableEndpointsCompleted() const { return pending_disable_endpoints_ == 0; }
   bool AllRequestsReturned() {
     bool bulk_in_ready = bulk_in_ep_.RequestsFull() || !bulk_in_ep_.client().is_valid();
     bool bulk_out_ready = bulk_out_ep_.RequestsFull() || !bulk_out_ep_.client().is_valid();
