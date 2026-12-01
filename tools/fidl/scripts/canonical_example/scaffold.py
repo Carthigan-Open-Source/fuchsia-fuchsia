@@ -742,7 +742,7 @@ def implement(name, binding, protocol, series, fresh):
     if not os.path.exists(variant_root_gn_file_path):
         raise StepError(
             "Cannot scaffold %s binding for '%s/%s' because root BUILD.gn file %s does not exist"
-            % (binding, variant, variant_root_gn_file_path)
+            % (binding, series, variant, variant_root_gn_file_path)
         )
 
     # Build the subs, and ensure that the to-be-replaced TODO.md still exists.
