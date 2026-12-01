@@ -236,22 +236,6 @@ class MultiBootDataset(object):
             yield SingleBootDataset(os.path.join(by_boot_dir, name))
 
 
-# Takes a list of values that are collected from consecutive runs of a
-# test.  For libperftest tests, those are test runs within a process.
-#
-# Returns the mean of the values, but excluding the first run.  We treat
-# the initial run as a warmup run.  The initial run is often slower than
-# later runs, so it would skew the mean if we included it.  The
-# RoundTrip_*_MultiProcess tests are an extreme case, because the first run
-# waits for a subprocess to start up.  See https://fxbug.dev/42097154.
-def MeanExcludingWarmup(values: Sequence[float]) -> float:
-    # Some tests report a single value per process run.  For those tests,
-    # we use that value and don't discard it.
-    if len(values) == 1:
-        return values[0]
-    return Mean(values[1:])
-
-
 def FormatTestName(results: dict[str, Any]) -> str:
     return "%s: %s" % (results["test_suite"], results["label"])
 
@@ -297,7 +281,7 @@ def StatsFromBootDatasets(
         results_for_boot = {}
         for process_dataset in boot_dataset.GetProcessDatasets():
             for test_case in process_dataset:
-                new_value = MeanExcludingWarmup(test_case["values"])
+                new_value = Mean(test_case["values"])
                 name = FormatTestName(test_case)
                 results_for_boot.setdefault(name, []).append(new_value)
                 units_map.setdefault(name, set()).add(test_case["unit"])

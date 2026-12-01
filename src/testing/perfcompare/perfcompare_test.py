@@ -208,11 +208,6 @@ def GenerateTestData(mean: float, stddev: float) -> list[float]:
     return [x * stddev + mean for x in TEST_VALUES]
 
 
-# This is an example of a slow running time value for an initial run of a
-# test.  This should be skipped by the software under test.
-SLOW_INITIAL_RUN = [1e6]
-
-
 # Returns the output of the "compare_perf" subcommand when run on the
 # given directories.
 def ComparePerf(dir_paths: list[str], expected_sample_size: int = 100) -> str:
@@ -281,8 +276,7 @@ def GenerateData(
     # not exceed the number of values in TEST_VALUES.
     return [
         [
-            SLOW_INITIAL_RUN
-            + GenerateValues(mean_within_process, stddev_across_iters, 4)
+            GenerateValues(mean_within_process, stddev_across_iters, 4)
             for mean_within_process in GenerateValues(
                 mean_within_boot, stddev_across_processes, 4
             )
@@ -485,7 +479,7 @@ class PerfCompareTest(TempDirTestCase):
                             "label": test_name,
                             "test_suite": "fuchsia.example",
                             "unit": unit,
-                            "values": SLOW_INITIAL_RUN + values,
+                            "values": values,
                         }
                     ],
                 )
@@ -508,7 +502,7 @@ class PerfCompareTest(TempDirTestCase):
                                 "label": test_name,
                                 "test_suite": "fuchsia.example",
                                 "unit": unit,
-                                "values": SLOW_INITIAL_RUN + [value],
+                                "values": [value],
                             }
                         ],
                     )
