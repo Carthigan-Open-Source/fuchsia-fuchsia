@@ -1104,10 +1104,8 @@ void DoExec(pid_t *out) {
     ASSERT_EQ(ptrace(PTRACE_TRACEME, 0, 0, 0), 0) << strerror(errno);
     raise(SIGSTOP);
 
-    std::string test_binary = test_helper::GetTestResourcePath("ptrace_test_exec_child");
+    std::string test_binary = test_helper::GetTestResourcePath("exit_zero");
     char *const argv[] = {const_cast<char *>(test_binary.c_str()), nullptr};
-
-    // execv happens without releasing futex, so futex's FUTEX_OWNER_DIED bit is set.
     execve(test_binary.c_str(), argv, nullptr);
     // Should not get here.
     _exit(kBadExitStatus);

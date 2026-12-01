@@ -1159,7 +1159,7 @@ TEST(SignalHandling, ChildExecResetsExitSignal) {
 
     test_helper::CloneHelper test_clone_helper;
     pid_t child_pid = test_clone_helper.runInClonedChild(SIGUSR1, []() {
-      std::string binary_name = "ptrace_test_exec_child";
+      std::string binary_name = "exit_zero";
       std::string binary_path = GetBinaryPath(binary_name);
       char *const argv[] = {binary_name.data(), nullptr};
 
