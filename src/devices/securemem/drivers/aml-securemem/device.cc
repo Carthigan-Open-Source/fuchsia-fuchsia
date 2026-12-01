@@ -190,6 +190,7 @@ void AmlogicSecureMemDevice::GetSecureMemoryPhysicalAddress(
   auto result = GetSecureMemoryPhysicalAddress(std::move(request->secure_mem));
   if (result.is_error()) {
     completer.Reply(result.error(), static_cast<zx_paddr_t>(0));
+    return;
   }
 
   completer.Reply(ZX_OK, result.value());

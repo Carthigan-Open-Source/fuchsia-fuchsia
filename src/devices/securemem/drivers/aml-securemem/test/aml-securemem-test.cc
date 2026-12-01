@@ -26,6 +26,8 @@
 #include "device.h"
 #include "src/devices/testing/mock-ddk/mock-device.h"
 
+namespace {
+
 class FakeSysmem : public fidl::testing::WireTestBase<fuchsia_hardware_sysmem::Sysmem> {
  public:
   void RegisterHeap(RegisterHeapRequestView request,
@@ -236,6 +238,8 @@ class AmlogicSecureMemTest : public zxtest::Test {
 
   amlogic_secure_mem::AmlogicSecureMemDevice* dev() { return dev_; }
 
+  async_dispatcher_t* driver_dispatcher() { return dispatcher_->async_dispatcher(); }
+
   async_patterns::TestDispatcherBound<FakeSysmem>& sysmem() { return sysmem_; }
   async_patterns::TestDispatcherBound<FakeTee>& tee() { return tee_; }
 
@@ -262,6 +266,30 @@ TEST_F(AmlogicSecureMemTest, GetSecureMemoryPhysicalAddressBadVmo) {
   ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
 
   ASSERT_TRUE(dev()->GetSecureMemoryPhysicalAddress(std::move(vmo)).is_error());
+}
+
+TEST_F(AmlogicSecureMemTest, FidlGetSecureMemoryPhysicalAddressBadVmo) {
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_securemem::Device>::Create();
+  libsync::Completion unbound;
+  async::PostTask(driver_dispatcher(), [&] {
+    fidl::BindServer(driver_dispatcher(), std::move(endpoints.server), dev(),
+                     [&](auto*, fidl::UnbindInfo, auto) { unbound.Signal(); });
+  });
+
+  {
+    fidl::WireSyncClient client(std::move(endpoints.client));
+    auto result = client->GetSecureMemoryPhysicalAddress(std::move(vmo));
+    EXPECT_OK(result.status());
+    if (result.ok()) {
+      EXPECT_STATUS(result->s, ZX_ERR_WRONG_TYPE);
+    }
+  }
+  // Closing the client unbinds the server, which must happen before TearDown() releases the
+  // device.
+  unbound.Wait();
 }
 
 // Verifies that out-of-bounds physical range modifications are rejected by IsWithinAllowedHeap()
@@ -335,3 +363,5 @@ TEST_F(AmlogicSecureMemTest, OutOfBoundsSecureHeapRangeRejected) {
       [&](FakeTee* tee) { after_out_of_bounds_count = tee->app().invoke_command_count(); });
   EXPECT_EQ(after_out_of_bounds_count, after_in_bounds_count);
 }
+
+}  // namespace

@@ -44,6 +44,11 @@ zx_status_t CodecClientAgl::Init(fidl::ClientEnd<fuchsia_hardware_audio::Codec> 
     zxlogf(ERROR, "Failed to call signal processing get element: %s", elements.status_string());
     return elements.status();
   }
+  if (elements->is_error()) {
+    zxlogf(ERROR, "Signal processing get element returned error: %s",
+           zx_status_get_string(elements->error_value()));
+    return elements->error_value();
+  }
   for (auto& i : elements->value()->processing_elements) {
     if (i.has_id() && i.has_type() &&
         i.type() == fuchsia_hardware_audio_signalprocessing::ElementType::kAutomaticGainLimiter) {
@@ -179,6 +184,7 @@ zx_status_t NelsonBrownoutProtection::Init(
     zxlogf(ERROR, "Failed to start thread: %s", zx_status_get_string(status));
     return status;
   }
+  thread_started_ = true;
 
   return ZX_OK;
 }

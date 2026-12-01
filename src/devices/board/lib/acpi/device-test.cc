@@ -28,6 +28,8 @@
 #include "src/devices/testing/mock-ddk/mock-device.h"
 #include "third_party/acpica/src/source/include/actypes.h"
 
+namespace {
+
 class NotifyHandlerServer : public fidl::WireServer<fuchsia_hardware_acpi::NotifyHandler> {
  public:
   using Callback = std::function<void(uint32_t, HandleCompleter::Sync& completer)>;
@@ -1669,6 +1671,107 @@ TEST_F(AcpiDeviceTest, TestSetWakeDeviceWithPowerResources) {
   ASSERT_EQ(mock_power_device2->sta(), 1);
 }
 
+TEST_F(AcpiDeviceTest, TestSetWakeDevicePowerResourceFailure) {
+  ACPI_HANDLE power_resource_handle = AddPowerResource("POW1", 0, 0);
+  acpi::test::Device* mock_power_device = acpi_.GetDeviceRoot()->FindByPath("\\POW1");
+  mock_power_device->AddMethodCallback(
+      "_ON", [](const std::optional<std::vector<ACPI_OBJECT>>&) { return acpi::error(AE_ERROR); });
+
+  auto wake_dev = std::make_unique<acpi::test::Device>("WAKD");
+
+  ACPI_HANDLE hnd = wake_dev.get();
+
+  wake_dev->AddMethodCallback(
+      "_PRW", [power_resource_handle](const std::optional<std::vector<ACPI_OBJECT>>&) {
+        static std::array<ACPI_OBJECT, 3> objects = {
+            ACPI_OBJECT{.Integer = {.Type = ACPI_TYPE_INTEGER, .Value = 24}},
+            ACPI_OBJECT{.Integer = {.Type = ACPI_TYPE_INTEGER, .Value = 4}},
+            ACPI_OBJECT{
+                .Reference = {.Type = ACPI_TYPE_LOCAL_REFERENCE, .ActualType = ACPI_TYPE_POWER},
+            },
+        };
+        // Set the handle on every call, as it differs if the test is repeated.
+        objects[2].Reference.Handle = power_resource_handle;
+        ACPI_OBJECT* retval = static_cast<ACPI_OBJECT*>(AcpiOsAllocate(sizeof(*retval)));
+        retval->Package.Type = ACPI_TYPE_PACKAGE;
+        retval->Package.Count = objects.size();
+        retval->Package.Elements = objects.data();
+        return acpi::ok(acpi::UniquePtr<ACPI_OBJECT>(retval));
+      });
+
+  acpi_.GetDeviceRoot()->AddChild(std::move(wake_dev));
+
+  SetUpFidlServer(std::make_unique<acpi::Device>(Args(hnd)));
+
+  ASSERT_EQ(AE_OK, acpi_.DiscoverWakeGpes().status_value());
+  auto& wake_gpes = acpi_.GetWakeGpes();
+  ASSERT_EQ(1, wake_gpes.size());
+  auto& gpe = wake_gpes[0];
+
+  fidl_client_->SetWakeDevice(3).Then([&](auto& result) {
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    ASSERT_EQ(result->error_value(), fuchsia_hardware_acpi::wire::Status::kError);
+    QuitLoop();
+  });
+  RunLoop();
+
+  // Neither the GPE nor the power resource is left enabled.
+  ASSERT_FALSE(gpe.enabled);
+  ASSERT_EQ(mock_power_device->sta(), 0);
+}
+
+TEST_F(AcpiDeviceTest, TestSetWakeDeviceGpeFailure) {
+  ACPI_HANDLE power_resource_handle = AddPowerResource("POW1", 0, 0);
+  acpi::test::Device* mock_power_device = acpi_.GetDeviceRoot()->FindByPath("\\POW1");
+  int on_calls = 0;
+  mock_power_device->AddMethodCallback(
+      "_ON", [&on_calls, mock_power_device](const std::optional<std::vector<ACPI_OBJECT>>&) {
+        ++on_calls;
+        mock_power_device->SetSta(1);
+        return acpi::ok(acpi::UniquePtr<ACPI_OBJECT>());
+      });
+
+  auto wake_dev = std::make_unique<acpi::test::Device>("WAKD");
+
+  ACPI_HANDLE hnd = wake_dev.get();
+
+  wake_dev->AddMethodCallback(
+      "_PRW", [power_resource_handle](const std::optional<std::vector<ACPI_OBJECT>>&) {
+        static std::array<ACPI_OBJECT, 3> objects = {
+            ACPI_OBJECT{.Integer = {.Type = ACPI_TYPE_INTEGER, .Value = 24}},
+            ACPI_OBJECT{.Integer = {.Type = ACPI_TYPE_INTEGER, .Value = 4}},
+            ACPI_OBJECT{
+                .Reference = {.Type = ACPI_TYPE_LOCAL_REFERENCE, .ActualType = ACPI_TYPE_POWER},
+            },
+        };
+        // Set the handle on every call, as it differs if the test is repeated.
+        objects[2].Reference.Handle = power_resource_handle;
+        ACPI_OBJECT* retval = static_cast<ACPI_OBJECT*>(AcpiOsAllocate(sizeof(*retval)));
+        retval->Package.Type = ACPI_TYPE_PACKAGE;
+        retval->Package.Count = objects.size();
+        retval->Package.Elements = objects.data();
+        return acpi::ok(acpi::UniquePtr<ACPI_OBJECT>(retval));
+      });
+
+  acpi_.GetDeviceRoot()->AddChild(std::move(wake_dev));
+
+  SetUpFidlServer(std::make_unique<acpi::Device>(Args(hnd)));
+
+  // Without DiscoverWakeGpes(), the mock fails to set the GPE's wake mask.
+  fidl_client_->SetWakeDevice(3).Then([&](auto& result) {
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_error());
+    ASSERT_EQ(result->error_value(), fuchsia_hardware_acpi::wire::Status::kType);
+    QuitLoop();
+  });
+  RunLoop();
+
+  // The power resource was turned on, then back off.
+  EXPECT_EQ(on_calls, 1);
+  EXPECT_EQ(mock_power_device->sta(), 0);
+}
+
 TEST_F(AcpiDeviceTest, TestSetWakeDeviceUnsupportedSleepState) {
   auto wake_dev = std::make_unique<acpi::test::Device>("WAKD");
 
@@ -1801,8 +1904,6 @@ TEST_F(AcpiDeviceTest, TestSetWakeDeviceWrongEventInfoType) {
   RunLoop();
 }
 
-namespace {
-
 // Adds a disabled device with one _CRS I/O port range.
 acpi::test::Device* AddDisabledDeviceWithPort(acpi::test::MockAcpi& acpi) {
   auto test_dev = std::make_unique<acpi::test::Device>("RTC_");
@@ -1820,8 +1921,6 @@ acpi::test::Device* AddDisabledDeviceWithPort(acpi::test::MockAcpi& acpi) {
   acpi.GetDeviceRoot()->AddChild(std::move(test_dev));
   return hnd;
 }
-
-}  // namespace
 
 TEST_F(AcpiDeviceTest, TestGetPioOnDisabledDevice) {
   acpi::test::Device* hnd = AddDisabledDeviceWithPort(acpi_);
@@ -1859,3 +1958,5 @@ TEST_F(AcpiDeviceTest, TestGetPioWhenStaEnabled) {
   });
   RunLoop();
 }
+
+}  // namespace

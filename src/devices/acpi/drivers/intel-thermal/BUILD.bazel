@@ -96,5 +96,7 @@ fx_cc_test_binary(
 
 fx_unittest_package(
     name = "intel-thermal-tests",
+    # IntelThermalTest.GetCurrentTempError makes the driver log an error.
+    max_log_severity = "ERROR",
     unit_tests = [":intel-thermal-unit-tests"],
 )

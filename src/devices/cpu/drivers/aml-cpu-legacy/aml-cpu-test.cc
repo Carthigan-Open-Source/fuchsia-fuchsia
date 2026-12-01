@@ -26,6 +26,7 @@
 #include "src/devices/testing/mock-ddk/mock-device.h"
 
 namespace amlogic_cpu {
+namespace {
 
 // Fake MMIO  that exposes CPU version.
 class FakeMmio {
@@ -449,6 +450,13 @@ TEST_F(AmlCpuTestFixture, TestSetCurrentOperatingPoint) {
   }
 }
 
+TEST_F(AmlCpuTestFixture, TestSetCurrentOperatingPointOutOfRange) {
+  auto resp = cpu_client_->SetCurrentOperatingPoint(kFakeOperatingPoints.count);
+  ASSERT_OK(resp.status());
+  ASSERT_TRUE(resp->is_error());
+  EXPECT_EQ(resp->error_value(), ZX_ERR_OUT_OF_RANGE);
+}
+
 TEST_F(AmlCpuTestFixture, TestSetCpuInfo) {
   uint32_t test_cpu_version = 0x28200b02;
   dut_->SetCpuInfo(test_cpu_version);
@@ -501,4 +509,5 @@ TEST_F(AmlCpuTestFixture, TestGetRelativePerformance) {
   }
 }
 
+}  // namespace
 }  // namespace amlogic_cpu

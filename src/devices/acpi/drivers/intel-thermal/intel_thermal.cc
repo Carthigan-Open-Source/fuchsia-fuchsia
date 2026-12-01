@@ -215,6 +215,7 @@ void IntelThermal::GetTemperatureCelsius(GetTemperatureCelsiusCompleter::Sync& c
   auto temp = EvaluateInteger("_TMP");
   if (temp.is_error()) {
     completer.Reply(temp.status_value(), 0);
+    return;
   }
 
   completer.Reply(ZX_OK, DecikelvinToCelsius(temp.value()));

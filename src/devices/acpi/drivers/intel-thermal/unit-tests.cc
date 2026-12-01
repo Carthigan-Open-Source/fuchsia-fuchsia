@@ -18,9 +18,10 @@
 
 #define EPSILON 0.001
 #define ASSERT_FLOAT_EQ(float1, float2) \
-  ASSERT_LT(fabsf(float1 - float2), EPSILON, "Expected |" #float1 " - " #float2 "| < 0.001.")
+  ASSERT_LT(fabsf((float1) - (float2)), EPSILON, "Expected |" #float1 " - " #float2 "| < 0.001.")
 
 namespace intel_thermal {
+namespace {
 
 namespace facpi = fuchsia_hardware_acpi::wire;
 
@@ -93,9 +94,13 @@ class IntelThermalTest : public InspectTestHelper, public zxtest::Test {
       completer.ReplySuccess(facpi::EncodedObject::WithObject(
           arena_, facpi::Object::WithIntegerVal(arena_, crit_temp_dK_)));
     } else if (object == "_TMP") {
+      if (tmp_error_.has_value()) {
+        completer.ReplyError(*tmp_error_);
+        return;
+      }
       completer.ReplySuccess(facpi::EncodedObject::WithObject(
           arena_, facpi::Object::WithIntegerVal(arena_, cur_temp_dK_)));
-    } else if (object.substr(0, 3) == "PAT" && object.size() == 4) {
+    } else if (object.starts_with("PAT") && object.size() == 4) {
       ASSERT_EQ(object[3], '0');
       completer.ReplySuccess(facpi::EncodedObject());
     } else {
@@ -121,6 +126,8 @@ class IntelThermalTest : public InspectTestHelper, public zxtest::Test {
   uint64_t passive_temp_dK_ = 2932;  // ~20C
   uint64_t crit_temp_dK_ = 3532;     // ~80C
   uint64_t cur_temp_dK_ = 2852;      // ~12C
+  // If set, evaluating _TMP fails with this status.
+  std::optional<facpi::Status> tmp_error_;
   std::optional<uint64_t> trip_point_;
 
   fidl::Arena<> arena_;
@@ -164,6 +171,13 @@ TEST_F(IntelThermalTest, GetCurrentTemp) {
   ASSERT_FLOAT_EQ(temp.value().temp, 12.05f);
 }
 
+TEST_F(IntelThermalTest, GetCurrentTempError) {
+  tmp_error_ = facpi::Status::kError;
+  auto temp = thermal_client_->GetTemperatureCelsius();
+  ASSERT_OK(temp.status());
+  ASSERT_NOT_OK(temp.value().status);
+}
+
 TEST_F(IntelThermalTest, GetInfo) {
   {
     auto info = thermal_client_->GetInfo();
@@ -197,4 +211,5 @@ TEST_F(IntelThermalTest, GetInfo) {
     ASSERT_EQ(info.value().info->state, fuchsia_hardware_thermal::wire::kThermalStateTripViolation);
   }
 }
+}  // namespace
 }  // namespace intel_thermal

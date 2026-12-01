@@ -1055,6 +1055,7 @@ zx_status_t AmlRawNand::Bind() {
       ddk::GetMetadataIfExists<fuchsia_boot_metadata::PartitionMap>(parent(), "pdev");
   if (metadata.is_error()) {
     zxlogf(ERROR, "Failed to get partition map: %s", metadata.status_string());
+    return metadata.status_value();
   }
   if (metadata.value().has_value()) {
     zx_status_t status = partition_map_metadata_server_.SetMetadata(metadata.value().value());

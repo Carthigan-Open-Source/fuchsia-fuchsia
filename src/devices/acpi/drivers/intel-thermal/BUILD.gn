@@ -110,4 +110,9 @@ fuchsia_unittest_package("intel-thermal-tests") {
   package_name = "intel-thermal-tests-gn"
   component_name = "intel-thermal-tests"
   deps = [ ":intel-thermal-unit-tests" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

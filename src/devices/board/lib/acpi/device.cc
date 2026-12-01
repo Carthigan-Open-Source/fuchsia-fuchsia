@@ -1146,12 +1146,6 @@ void Device::SetWakeDevice(SetWakeDeviceRequestView request,
     return;
   }
 
-  auto status = acpi_->SetGpeWakeMask(gpe_dev, gpe_num, true);
-  if (status.is_error()) {
-    completer.ReplyError(fuchsia_hardware_acpi::wire::Status(status.error_value()));
-    return;
-  }
-
   zxlogf(INFO, "Deepest sleep state that device can wake system from: %llu",
          prw_result->Package.Elements[1].Integer.Value);
 
@@ -1179,6 +1173,16 @@ void Device::SetWakeDevice(SetWakeDeviceRequestView request,
     zxlogf(ERROR, "Failed to reference power resources for ACPI device: %s",
            zx_status_get_string(zx_status));
     completer.ReplyError(fuchsia_hardware_acpi::wire::Status::kError);
+    return;
+  }
+
+  // Enable the GPE for wake only after referencing the power resources, so that failing either
+  // step leaves the wake configuration unchanged.
+  auto status = acpi_->SetGpeWakeMask(gpe_dev, gpe_num, true);
+  if (status.is_error()) {
+    manager_->DereferencePowerResources(power_resources);
+    completer.ReplyError(fuchsia_hardware_acpi::wire::Status(status.error_value()));
+    return;
   }
   completer.ReplySuccess();
 }

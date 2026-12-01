@@ -50,7 +50,9 @@ class NelsonBrownoutProtection : public DeviceType {
   ~NelsonBrownoutProtection() {
     alert_interrupt_.destroy();
     run_thread_ = false;
-    thrd_join(thread_, nullptr);
+    if (thread_started_) {
+      thrd_join(thread_, nullptr);
+    }
   }
 
   void DdkRelease() { delete this; }
@@ -61,6 +63,8 @@ class NelsonBrownoutProtection : public DeviceType {
   int Thread();
 
   thrd_t thread_;
+  // Set once Init() starts thread_, which Init() can fail before doing.
+  bool thread_started_ = false;
   CodecClientAgl codec_;
   fidl::WireSyncClient<fuchsia_hardware_power_sensor::Device> power_sensor_;
   fidl::ClientEnd<fuchsia_hardware_gpio::Gpio> alert_gpio_;

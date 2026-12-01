@@ -49,6 +49,10 @@ zx_status_t PipeIo::SetupPipe() {
     zxlogf(ERROR, "%s: GetBti failed: %s", __func__, result.status_string());
     return result.status();
   }
+  if (result->is_error()) {
+    zxlogf(ERROR, "%s: GetBti failed: %s", __func__, zx_status_get_string(result->error_value()));
+    return result->error_value();
+  }
   bti_ = std::move(result->value()->bti);
 
   std::unique_ptr<dma_buffer::BufferFactory> buffer_factory = dma_buffer::CreateBufferFactory();
@@ -81,6 +85,11 @@ zx_status_t PipeIo::SetupPipe() {
     zxlogf(ERROR, "%s: Create pipe failed: %s", __func__, create_result.status_string());
     return create_result.status();
   }
+  if (create_result->is_error()) {
+    zxlogf(ERROR, "%s: Create pipe failed: %s", __func__,
+           zx_status_get_string(create_result->error_value()));
+    return create_result->error_value();
+  }
   id_ = create_result->value()->id;
   zx::vmo vmo = std::move(create_result->value()->vmo);
 
@@ -88,6 +97,11 @@ zx_status_t PipeIo::SetupPipe() {
   if (!set_event_result.ok()) {
     zxlogf(ERROR, "%s: SetEvent failed: %s", __func__, set_event_result.status_string());
     return set_event_result.status();
+  }
+  if (set_event_result->is_error()) {
+    zxlogf(ERROR, "%s: SetEvent failed: %s", __func__,
+           zx_status_get_string(set_event_result->error_value()));
+    return set_event_result->error_value();
   }
 
   status = cmd_buffer_.Map(std::move(vmo), 0, 0, ZX_VM_PERM_READ | ZX_VM_PERM_WRITE);

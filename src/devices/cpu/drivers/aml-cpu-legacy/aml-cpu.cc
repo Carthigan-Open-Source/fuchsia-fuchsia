@@ -262,6 +262,7 @@ void AmlCpu::GetOperatingPointInfo(GetOperatingPointInfoRequestView request,
   if (status != ZX_OK) {
     zxlogf(ERROR, "%s: Failed to get Thermal operating points, st = %d", __func__, status);
     completer.ReplyError(status);
+    return;
   }
 
   // Make sure that the opp is in bounds?
@@ -284,6 +285,7 @@ void AmlCpu::SetCurrentOperatingPoint(SetCurrentOperatingPointRequestView reques
   zx_status_t status = SetCurrentOperatingPointInternal(request->requested_opp, &out_opp);
   if (status != ZX_OK) {
     completer.ReplyError(status);
+    return;
   }
   completer.ReplySuccess(out_opp);
 }
@@ -308,6 +310,7 @@ void AmlCpu::GetOperatingPointCount(GetOperatingPointCountCompleter::Sync& compl
   if (status != ZX_OK) {
     zxlogf(ERROR, "%s: Failed to get Thermal operating points, st = %d", __func__, status);
     completer.ReplyError(status);
+    return;
   }
 
   completer.ReplySuccess(opps.count);
