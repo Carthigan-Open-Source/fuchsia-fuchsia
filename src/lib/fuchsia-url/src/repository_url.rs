@@ -24,7 +24,7 @@ impl RepositoryUrl {
 
     /// Parse a "fuchsia-pkg://" URL that locates a package repository.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
-        let UrlParts { scheme, host, path, hash, resource } = UrlParts::parse(url)?;
+        let UrlParts { scheme, host, path, hash, resource, .. } = UrlParts::parse(url)?;
         let scheme = scheme.ok_or(ParseError::MissingScheme)?;
         let host = host.ok_or(ParseError::MissingHost)?;
         if path.is_some() {

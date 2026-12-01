@@ -50,7 +50,6 @@ pub use crate::resource::{Resource, ResourcePathError};
 
 use crate::host::Host;
 use percent_encoding::{AsciiSet, CONTROLS};
-use std::sync::LazyLock;
 
 /// The [WHATWG fragment percent-encode set](<https://url.spec.whatwg.org/#fragment-percent-encode-set>)
 /// plus `%` and `#` so that percent-decoded [`Resource`] paths round-trip losslessly.
@@ -64,13 +63,6 @@ const FRAGMENT: &AsciiSet =
 /// the characters of [`FRAGMENT`]. Non-ASCII characters, which percent-encoding always encodes,
 /// must also be percent-encoded.
 const FRAGMENT_MUST_PERCENT_ENCODE: &[u8] = b" \"#%<>`";
-
-const RELATIVE_SCHEME: &str = "relative";
-
-/// A default base URL from which to parse relative component URL
-/// components.
-static RELATIVE_BASE: LazyLock<url::Url> =
-    LazyLock::new(|| url::Url::parse(&format!("{RELATIVE_SCHEME}:///")).unwrap());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scheme {
@@ -117,6 +109,12 @@ struct UrlParts {
     path: Option<Path>,
     hash: Option<Hash>,
     resource: Option<Resource>,
+    /// Whether the URL has no scheme or host and begins with `/`, which relative URLs do not
+    /// support.
+    is_relative_with_leading_slash: bool,
+    /// Whether the URL has no scheme or host and its path, without any leading `/`s, is `.` or
+    /// `..`, in which case `path` is `None`.
+    relative_dot_segment: bool,
 }
 
 impl UrlParts {
@@ -155,89 +153,45 @@ impl UrlParts {
                     path: if path.is_empty() { None } else { Some(path.parse()?) },
                     hash: query.map(parse_query).transpose()?,
                     resource: fragment.map(parse_fragment).transpose()?,
+                    is_relative_with_leading_slash: false,
+                    relative_dot_segment: false,
                 })
             }
-            None => {
-                let url = RELATIVE_BASE.join(input)?;
-                if url.port().is_some() {
-                    return Err(ParseError::CannotContainPort);
-                }
-                if !url.username().is_empty() {
-                    return Err(ParseError::CannotContainUsername);
-                }
-                if url.password().is_some() {
-                    return Err(ParseError::CannotContainPassword);
-                }
-                let host =
-                    url.host_str().filter(|s| !s.is_empty()).map(Host::parse_str).transpose()?;
-                Self::from_scheme_host_and_url(None, host, &url, query, fragment)
-            }
+            None => Self::from_relative(before_query, query, fragment),
         }
     }
-    /// `query` and `fragment` are the raw (not yet percent-decoded) `?<query>` and `#<fragment>`
-    /// of the URL that `url` was parsed from.
-    fn from_scheme_host_and_url(
-        scheme: Option<Scheme>,
-        host: Option<Host>,
-        url: &url::Url,
+    /// Parses a URL without a scheme from the raw (not yet normalized) `before_query`, the part of
+    /// the URL before any `?<query>` or `#<fragment>`, and its raw `query` and `fragment`.
+    ///
+    /// Unlike resolving the URL against a base URL with the `url` crate, this neither silently
+    /// strips leading `/`s nor resolves `.` and `..` path segments. Instead, it records leading
+    /// `/`s and standalone `.` and `..` segments so that relative URLs can reject them while
+    /// absolute URL types still report `ParseError::MissingScheme`.
+    fn from_relative(
+        before_query: &str,
         query: Option<&str>,
         fragment: Option<&str>,
     ) -> Result<Self, ParseError> {
-        // When parsing URLs, there are three kinds of scheme that affect the parsed host and path:
-        //   * File: file
-        //   * SpecialNotFile: http, https, ws, wss, ftp
-        //   * NotSpecial: <anything else>
-        // https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/rust_crates/vendor/url-2.3.1/src/parser.rs;l=152-168;drc=5d413711388939e4a532a0ab8bfb331e6044ee02
-        //
-        // | input         | host | path   | cannot-be-a-base | stringified   |
-        // |---------------+------+--------+------------------+---------------|
-        // | file:text     |      | /text  | false            | file:///text  |
-        // | file:/text    |      | /text  | false            | file:///text  |
-        // | file://text   | text | /      | false            | file://text/  |
-        // | file://text/  | text | /      | false            | file://text/  |
-        // | file://text// | text | /      | false            | file://text/  |
-        // | file:///text  |      | /text  | false            | file:///text  |
-        // | file:///text/ |      | /text/ | false            | file:///text/ |
-        // |               |      |        |                  |               |
-        // | http:text     | text | /      | false            | http://text/  |
-        // | http:/text    | text | /      | false            | http://text/  |
-        // | http://text   | text | /      | false            | http://text/  |
-        // | http://text/  | text | /      | false            | http://text/  |
-        // | http://text// | text | //     | false            | http://text// |
-        // | http:///text  | text | /      | false            | http://text/  |
-        // | http:///text/ | text | /      | false            | http://text/  |
-        // |               |      |        |                  |               |
-        // | else:text     |      | text   | true             | else:text     |
-        // | else:/text    |      | /text  | false            | else:/text    |
-        // | else://text   | text |        | false            | else://text   |
-        // | else://text/  | text | /      | false            | else://text/  |
-        // | else://text// | text | //     | false            | else://text// |
-        // | else:///text  |      | /text  | false            | else:///text  |
-        // | else:///text/ |      | /text/ | false            | else:///text/ |
-        //
-        // Fuchsia uses URLs to encode:
-        //   * scheme: which resolver should CM use
-        //   * host: which package store should the resolver use
-        //   * path: which package from the package store
-        //   * hash: exactly specify the package instead of using the store's path -> hash mapping
-        //   * resource: which file in the package
-        //
-        // Because the path is used to identify a package (some named thing in a collection) and
-        // we have control over how the things are allowed to be named, we simplify the situation
-        // by ignoring the leading slash (i.e. if the path is just a slash we treat the path as
-        // absent and if the path starts with a slash we trim the slash) and requiring that packages
-        // do not start with a slash.
-        let path = if url.path().is_empty() || url.path() == "/" {
-            None
-        } else {
-            Some(url.path().strip_prefix("/").unwrap_or_else(|| url.path()).parse()?)
+        // A `//<authority>` prefix makes `before_query` an RFC 3986 network-path reference.
+        let network_path = before_query
+            .strip_prefix("//")
+            .map(|after_slashes| after_slashes.split_once('/').unwrap_or((after_slashes, "")))
+            .filter(|(authority, _)| !authority.is_empty());
+        let (host, path) = match network_path {
+            Some((authority, path)) => (parse_authority(authority)?, path),
+            None => (None, before_query.trim_start_matches('/')),
         };
-
-        let hash = query.map(parse_query).transpose()?;
-
-        let resource = fragment.map(parse_fragment).transpose()?;
-
-        Ok(Self { scheme, host, path, hash, resource })
+        let is_relative_with_leading_slash = host.is_none() && before_query.starts_with('/');
+        let relative_dot_segment = host.is_none() && (path == "." || path == "..");
+        Ok(Self {
+            scheme: None,
+            host,
+            path: if path.is_empty() || relative_dot_segment { None } else { Some(path.parse()?) },
+            hash: query.map(parse_query).transpose()?,
+            resource: fragment.map(parse_fragment).transpose()?,
+            is_relative_with_leading_slash,
+            relative_dot_segment,
+        })
     }
 }
 
@@ -338,18 +292,6 @@ fn parse_fragment(fragment: &str) -> Result<Resource, ParseError> {
     Resource::try_from(resource.into_owned()).map_err(ParseError::InvalidResourcePath)
 }
 
-/// After all other checks, ensure the input string does not change when joined
-/// with the `RELATIVE_BASE` URL, and then removing the base (inverse-join()).
-fn validate_inverse_relative_url(input: &str) -> Result<(), ParseError> {
-    let relative_url = RELATIVE_BASE.join(input)?;
-    let unbased = RELATIVE_BASE.make_relative(&relative_url);
-    if Some(input) == unbased.as_deref() {
-        Ok(())
-    } else {
-        Err(ParseError::InvalidRelativePath(input.to_string(), unbased))?
-    }
-}
-
 /// Validates the raw (not yet percent-decoded) `?<query>` of a URL and parses its package hash.
 ///
 /// The query must consist of exactly one `hash=<hash>` parameter, where `<hash>` is 64 lowercase
@@ -407,77 +349,6 @@ pub type AbsolutePackageUrl =
 
 // Supertrait for sealing traits in this crate.
 trait Sealer {}
-
-#[cfg(test)]
-mod test_validate_inverse_relative_url {
-    use super::*;
-    use assert_matches::assert_matches;
-
-    macro_rules! test_err {
-        (
-            $(
-                $test_name:ident => {
-                    path = $path:expr,
-                    some_unbased = $some_unbased:expr,
-                }
-            )+
-        ) => {
-            $(
-                #[test]
-                fn $test_name() {
-                    let err = ParseError::InvalidRelativePath(
-                        $path.to_string(),
-                        $some_unbased.map(|s: &str| s.to_string()),
-                    );
-                    assert_matches!(
-                        validate_inverse_relative_url($path),
-                        Err(e) if e == err,
-                        "the url {:?}; expected = {:?}",
-                        $path, err
-                    );
-                }
-            )+
-        }
-    }
-
-    test_err! {
-        err_slash_prefix => {
-            path = "/name",
-            some_unbased = Some("name"),
-        }
-        err_three_slashes_prefix => {
-            path = "///name",
-            some_unbased = Some("name"),
-        }
-        err_slash_prefix_with_resource => {
-            path = "/name#resource",
-            some_unbased = Some("name#resource"),
-        }
-        err_three_slashes_prefix_and_resource => {
-            path = "///name#resource",
-            some_unbased = Some("name#resource"),
-        }
-        err_masks_host_must_be_empty_err => {
-            path = "//example.org/name",
-            some_unbased = None,
-        }
-        err_dot_masks_missing_name_err => {
-            path = ".",
-            some_unbased = Some(""),
-        }
-        err_dot_dot_masks_missing_name_err => {
-            path = "..",
-            some_unbased = Some(""),
-        }
-    }
-
-    #[test]
-    fn success() {
-        for path in ["name", "other3-name", "name#resource", "name#reso%09urce"] {
-            let () = validate_inverse_relative_url(path).unwrap();
-        }
-    }
-}
 
 #[cfg(test)]
 mod test_url_parts {
@@ -793,6 +664,8 @@ mod test_url_parts {
                             path: $path.map(|s| s.parse::<Path>().unwrap()),
                             hash: $hash,
                             resource: $resource,
+                            is_relative_with_leading_slash: false,
+                            relative_dot_segment: false,
                         }
                     )
                 }
@@ -911,24 +784,8 @@ mod test_url_parts {
             hash = None,
             resource = None,
         }
-        ok_relative_path_single_segment_leading_slash => {
-            url =  "/name",
-            scheme = None,
-            host = None,
-            path = Some("name"),
-            hash = None,
-            resource = None,
-        }
         ok_relative_path_multiple_segment => {
             url =  "name/variant/other",
-            scheme = None,
-            host = None,
-            path = Some("name/variant/other"),
-            hash = None,
-            resource = None,
-        }
-        ok_relative_path_multiple_segment_leading_slash => {
-            url =  "/name/variant/other",
             scheme = None,
             host = None,
             path = Some("name/variant/other"),
@@ -1232,6 +1089,254 @@ mod test_path {
                     character: c
                 })) if c == character,
                 "input: {url:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_relative {
+    use super::*;
+    use crate::errors::PackagePathSegmentError;
+    use assert_matches::assert_matches;
+
+    #[test]
+    fn url_parts_for_network_paths_leading_slashes_and_dot_segments() {
+        // Scheme-less `//<authority>` inputs are network-path references with a host.
+        for (input, host, path) in [
+            ("//a", "a", None),
+            ("//example.org/", "example.org", None),
+            ("//example.org/pkg/0", "example.org", Some("pkg/0")),
+        ] {
+            let parts = UrlParts::parse(input).unwrap();
+            assert_eq!(parts.scheme, None, "input: {input:?}");
+            assert_eq!(
+                parts.host,
+                Some(Host::parse(host.to_string()).unwrap()),
+                "input: {input:?}"
+            );
+            assert_eq!(parts.path, path.map(|p| p.parse().unwrap()), "input: {input:?}");
+            assert!(!parts.is_relative_with_leading_slash, "input: {input:?}");
+            assert!(!parts.relative_dot_segment, "input: {input:?}");
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::HostMustBeEmpty),
+                "input: {input:?}"
+            );
+        }
+
+        // Leading slashes on relative paths are not part of the path.
+        for (input, path) in [
+            ("/pkg", "pkg"),
+            ("///pkg", "pkg"),
+            ("////pkg", "pkg"),
+            ("///pkg/sub", "pkg/sub"),
+            ("/name/variant/other", "name/variant/other"),
+        ] {
+            let parts = UrlParts::parse(input).unwrap();
+            assert_eq!(parts.host, None, "input: {input:?}");
+            assert_eq!(parts.path, Some(path.parse().unwrap()), "input: {input:?}");
+            assert!(parts.is_relative_with_leading_slash, "input: {input:?}");
+            assert!(!parts.relative_dot_segment, "input: {input:?}");
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+        }
+
+        // Dot segments, with or without leading slashes, have no path.
+        for (input, leading_slash) in [
+            (".", false),
+            ("..", false),
+            ("/.", true),
+            ("/..", true),
+            ("///.", true),
+            ("///..", true),
+        ] {
+            let parts = UrlParts::parse(input).unwrap();
+            assert_eq!(parts.path, None, "input: {input:?}");
+            assert_eq!(parts.is_relative_with_leading_slash, leading_slash, "input: {input:?}");
+            assert!(parts.relative_dot_segment, "input: {input:?}");
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::MissingName),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                RelativeComponentUrl::parse(&format!("{input}#res")),
+                Err(ParseError::MissingName),
+                "input: {input:?}"
+            );
+        }
+
+        // Slashes-only inputs have no path and are rejected like any other leading-slash input.
+        for input in ["/", "//", "///", "////"] {
+            let parts = UrlParts::parse(input).unwrap();
+            assert_eq!(parts.scheme, None, "input: {input:?}");
+            assert_eq!(parts.host, None, "input: {input:?}");
+            assert_eq!(parts.path, None, "input: {input:?}");
+            assert!(parts.is_relative_with_leading_slash, "input: {input:?}");
+            assert!(!parts.relative_dot_segment, "input: {input:?}");
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                RelativeComponentUrl::parse(&format!("{input}#res")),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                PackageUrl::parse(input).map(|_| ()),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                AbsolutePackageUrl::parse(input),
+                Err(ParseError::MissingScheme),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                FuchsiaPkgAbsolutePackageUrl::parse(input),
+                Err(ParseError::MissingScheme),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_slash_relative_urls_return_absolute_path_not_supported() {
+        for input in ["/foo", "/foo/0", "/a/b/c", "///foo/0"] {
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                FuchsiaPkgPackageUrl::parse(input),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                PackageUrl::parse(input).map(|_| ()),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+        }
+        for input in ["/foo#meta/a.cm", "/foo/0#meta/a.cm", "/a/b/c#meta/a.cm"] {
+            assert_matches!(
+                RelativeComponentUrl::parse(input),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                FuchsiaPkgComponentUrl::parse(input),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+            assert_matches!(
+                ComponentUrl::parse(input).map(|_| ()),
+                Err(ParseError::AbsolutePathNotSupported),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_network_path_authorities() {
+        assert_matches!(
+            FuchsiaPkgPackageUrl::parse("//:@/name"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(FuchsiaPkgPackageUrl::parse("//\t/name"), Err(ParseError::InvalidHost));
+        assert_matches!(
+            RelativePackageUrl::parse("//example.org:/name"),
+            Err(ParseError::InvalidHost)
+        );
+        assert_matches!(
+            RelativePackageUrl::parse("//@example.org/name"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(
+            RelativePackageUrl::parse("//example.org:99999"),
+            Err(ParseError::CannotContainPort)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_network_path_paths() {
+        for (input, expected) in [
+            ("//example.org/.", PackagePathSegmentError::DotSegment),
+            ("//example.org/..", PackagePathSegmentError::DotDotSegment),
+            ("//example.org//pkg", PackagePathSegmentError::Empty),
+            ("//example.org/pkg/", PackagePathSegmentError::Empty),
+            ("//example.org/pkg/.", PackagePathSegmentError::DotSegment),
+            ("//example.org/pkg/..", PackagePathSegmentError::DotDotSegment),
+            ("//example.org/Bad", PackagePathSegmentError::InvalidCharacter { character: 'B' }),
+            ("//example.org/ pkg", PackagePathSegmentError::InvalidCharacter { character: ' ' }),
+            ("//example.org/na\tme", PackagePathSegmentError::InvalidCharacter { character: '\t' }),
+        ] {
+            assert_matches!(
+                UrlParts::parse(input),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {input:?}"
+            );
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {input:?}"
+            );
+            assert_matches!(
+                FuchsiaPkgAbsolutePackageUrl::parse(input),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_dot_segments_and_invalid_characters() {
+        for (input, expected) in [
+            ("./name", PackagePathSegmentError::DotSegment),
+            ("../name", PackagePathSegmentError::DotDotSegment),
+            ("name/.", PackagePathSegmentError::DotSegment),
+            ("name/..", PackagePathSegmentError::DotDotSegment),
+            (" name", PackagePathSegmentError::InvalidCharacter { character: ' ' }),
+            ("name\n", PackagePathSegmentError::InvalidCharacter { character: '\n' }),
+            ("na\tme", PackagePathSegmentError::InvalidCharacter { character: '\t' }),
+            (" //:@/name", PackagePathSegmentError::InvalidCharacter { character: ' ' }),
+            ("/\\:@/name", PackagePathSegmentError::InvalidCharacter { character: '\\' }),
+            ("\\/:@/name", PackagePathSegmentError::InvalidCharacter { character: '\\' }),
+            ("/\t/:@/name", PackagePathSegmentError::InvalidCharacter { character: '\t' }),
+            (" //example.org:/name", PackagePathSegmentError::InvalidCharacter { character: ' ' }),
+            (" //example.org:99999", PackagePathSegmentError::InvalidCharacter { character: ' ' }),
+            (
+                "/\t/example.org:/name",
+                PackagePathSegmentError::InvalidCharacter { character: '\t' },
+            ),
+        ] {
+            assert_matches!(
+                RelativePackageUrl::parse(input),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {input:?}"
+            );
+            assert_matches!(
+                FuchsiaPkgPackageUrl::parse(input),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {input:?}"
+            );
+            let component_url = format!("{input}#meta/a.cm");
+            assert_matches!(
+                RelativeComponentUrl::parse(&component_url),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {component_url:?}"
+            );
+            assert_matches!(
+                FuchsiaPkgComponentUrl::parse(&component_url),
+                Err(ParseError::InvalidPathSegment(e)) if e == expected,
+                "input: {component_url:?}"
             );
         }
     }

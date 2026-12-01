@@ -17,19 +17,16 @@ pub struct RelativeComponentUrl {
 }
 
 impl RelativeComponentUrl {
-    pub(crate) fn from_parts(parts: UrlParts) -> Result<Self, ParseError> {
-        let UrlParts { scheme, host, path, hash, resource } = parts;
-        let package =
-            RelativePackageUrl::from_parts(UrlParts { scheme, host, path, hash, resource: None })?;
+    pub(crate) fn from_parts(mut parts: UrlParts) -> Result<Self, ParseError> {
+        let resource = parts.resource.take();
+        let package = RelativePackageUrl::from_parts(parts)?;
         let resource = resource.ok_or(ParseError::MissingResource)?;
         Ok(Self { package, resource })
     }
 
     /// Parse a relative component URL.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
-        let relative_component_url = Self::from_parts(UrlParts::parse(url)?)?;
-        let () = crate::validate_inverse_relative_url(url)?;
-        Ok(relative_component_url)
+        Self::from_parts(UrlParts::parse(url)?)
     }
 
     /// The package URL of this URL (this URL without the resource path).
@@ -101,13 +98,7 @@ mod tests {
             ("fuchsia-pkg:///name#resource", ParseError::CannotContainScheme),
             ("fuchsia-pkg://name#resource", ParseError::CannotContainScheme),
             ("//example.org/name#resource", ParseError::HostMustBeEmpty),
-            (
-                "///name#resource",
-                ParseError::InvalidRelativePath(
-                    "///name#resource".to_string(),
-                    Some("name#resource".to_string()),
-                ),
-            ),
+            ("///name#resource", ParseError::AbsolutePathNotSupported),
             (
                 "nAme#resource",
                 ParseError::InvalidPathSegment(PackagePathSegmentError::InvalidCharacter {
@@ -123,12 +114,10 @@ mod tests {
                 "name#resource/",
                 ParseError::InvalidResourcePath(ResourcePathError::PathEndsWithSlash),
             ),
+            ("/name#resource", ParseError::AbsolutePathNotSupported),
             (
-                "/name#resource",
-                ParseError::InvalidRelativePath(
-                    "/name#resource".to_string(),
-                    Some("name#resource".to_string()),
-                ),
+                "./name#resource",
+                ParseError::InvalidPathSegment(PackagePathSegmentError::DotSegment),
             ),
             ("name#..", ParseError::InvalidResourcePath(ResourcePathError::NameIsDotDot)),
             (

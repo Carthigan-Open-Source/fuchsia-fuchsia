@@ -17,12 +17,26 @@ pub struct RelativePackageUrl {
 
 impl RelativePackageUrl {
     pub(crate) fn from_parts(parts: UrlParts) -> Result<Self, ParseError> {
-        let UrlParts { scheme, host, path, hash, resource } = parts;
+        let UrlParts {
+            scheme,
+            host,
+            path,
+            hash,
+            resource,
+            is_relative_with_leading_slash,
+            relative_dot_segment,
+        } = parts;
         if scheme.is_some() {
             return Err(ParseError::CannotContainScheme);
         }
         if host.is_some() {
             return Err(ParseError::HostMustBeEmpty);
+        }
+        if relative_dot_segment {
+            return Err(ParseError::MissingName);
+        }
+        if is_relative_with_leading_slash {
+            return Err(ParseError::AbsolutePathNotSupported);
         }
         if hash.is_some() {
             return Err(ParseError::CannotContainHash);
@@ -42,10 +56,7 @@ impl RelativePackageUrl {
 
     /// Parse a relative package URL.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
-        let parts = UrlParts::parse(url)?;
-        let relative_package_url = Self::from_parts(parts)?;
-        let () = crate::validate_inverse_relative_url(url)?;
-        Ok(relative_package_url)
+        Self::from_parts(UrlParts::parse(url)?)
     }
 }
 
@@ -125,20 +136,17 @@ mod tests {
             ("fuchsia-pkg://name", ParseError::CannotContainScheme),
             ("fuchsia-pkg:///name", ParseError::CannotContainScheme),
             ("//example.org/name", ParseError::HostMustBeEmpty),
-            (
-                "///name",
-                ParseError::InvalidRelativePath("///name".to_string(), Some("name".to_string())),
-            ),
+            ("///name", ParseError::AbsolutePathNotSupported),
             ("example.org/name", ParseError::RelativePathCannotSpecifyVariant),
             ("fuchsia-pkg://example.org/name", ParseError::CannotContainScheme),
             ("name/variant", ParseError::RelativePathCannotSpecifyVariant),
             ("name#resource", ParseError::CannotContainResource),
-            (
-                "/name",
-                ParseError::InvalidRelativePath("/name".to_string(), Some("name".to_string())),
-            ),
+            ("/name", ParseError::AbsolutePathNotSupported),
+            ("/", ParseError::AbsolutePathNotSupported),
+            ("/name#resource", ParseError::AbsolutePathNotSupported),
             (".", ParseError::MissingName),
             ("..", ParseError::MissingName),
+            ("/.", ParseError::MissingName),
             (
                 "name?hash=0000000000000000000000000000000000000000000000000000000000000000",
                 ParseError::CannotContainHash,

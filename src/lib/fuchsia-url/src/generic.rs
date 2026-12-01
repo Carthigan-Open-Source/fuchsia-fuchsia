@@ -131,7 +131,7 @@ where
     }
 
     fn try_from_parts(parts: crate::UrlParts) -> Result<Self, crate::ParseError> {
-        let crate::UrlParts { scheme, host, path, hash, resource } = parts;
+        let crate::UrlParts { scheme, host, path, hash, resource, .. } = parts;
         let scheme = SCHEME::try_from_part(scheme.ok_or(crate::ParseError::MissingScheme)?)?;
         let host = HOST::try_from_part(host)?;
         let path = PATH::try_from_part(path)?;
@@ -250,7 +250,7 @@ where
     }
 
     fn try_from_parts(parts: crate::UrlParts) -> Result<Self, crate::ParseError> {
-        let crate::UrlParts { scheme, host, path, hash, resource } = parts;
+        let crate::UrlParts { scheme, host, path, hash, resource, .. } = parts;
         let scheme = SCHEME::try_from_part(scheme.ok_or(crate::ParseError::MissingScheme)?)?;
         let host = HOST::try_from_part(host)?;
         let path = PATH::try_from_part(path)?;

@@ -26,7 +26,7 @@ impl BuiltinUrl {
     }
 
     fn try_from_parts(
-        UrlParts { scheme, host, path, hash, resource }: UrlParts,
+        UrlParts { scheme, host, path, hash, resource, .. }: UrlParts,
     ) -> Result<Self, ParseError> {
         if scheme.ok_or(ParseError::MissingScheme)? != Scheme::Builtin {
             return Err(ParseError::InvalidScheme);
