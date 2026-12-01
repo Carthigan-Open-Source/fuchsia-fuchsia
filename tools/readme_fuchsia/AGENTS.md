@@ -110,6 +110,10 @@ Maintain this list of all documentation files under `//tools/readme_fuchsia/`:
     -   [`docs/architecture.md`](docs/architecture.md): Dependency boundaries,
         package internals, reflection-driven schema rules, SHAC and
         `check-licenses` integration, and concern ownership.
+-   **Component Developer Guides**:
+    -   [`cmd/README.md`](cmd/README.md): CLI binary package (`execute`,
+        `options`, `commandSpecs`, exit codes, and SHAC JSON findings wire
+        contract).
 -   **User Guides (`docs/users/`)**:
     -   [`docs/users/cli.md`](docs/users/cli.md): `fx readme_fuchsia`
         subcommands (`validate`, `format`, `get`, `set`, `add`), flags,

@@ -16,7 +16,8 @@ depends only on the Go standard library.
     -   `//tools/readme_fuchsia:readme_fuchsia_lib` (`package readme_fuchsia`):
         Go standard library only. Visible solely to
         `//tools/check-licenses:__pkg__` and package-local targets.
-    -   `//tools/readme_fuchsia:main` (`package main` in `cmd/main.go`) and
+    -   `//tools/readme_fuchsia:main` (`package main` under `cmd/`, see
+        [`cmd/README.md`](../cmd/README.md)) and
         `//tools/readme_fuchsia:readme_fuchsia_bin`: Depends on
         `:readme_fuchsia_lib` and Go stdlib.
     -   `//tools/readme_fuchsia:readme_fuchsia` (`BUILD.gn` `bazel_host_tool`):
@@ -68,17 +69,19 @@ depends only on the Go standard library.
     `HasMissingLicenseException` or default checkout lookup), and on-disk
     existence of referenced license, non-license, and generated notice files,
     tagging every `Finding` with a typed `FindingCode`.
--   **`cmd/main.go`**: Standalone CLI entrypoint implementing `validate`,
-    `format`, `get`, `set`, `add`, and `help`, `//`-prefixed Fuchsia path
-    resolution, `--block` selection/creation, and `--findings_file` JSON output.
+-   **`cmd/`** ([`cmd/README.md`](../cmd/README.md)): Standalone CLI binary
+    package split by command (`main.go`, `validate_cmd.go`, `format_cmd.go`,
+    `fields_cmd.go`) over injectable `options` (`stdout`, `stderr`,
+    `fuchsiaDir`), `//`-prefixed path resolution, `--block` selection/creation,
+    `commandSpecs()` introspection, and `--findings-file` JSON output.
 -   **`assets/allowlist.json`**: Public SHAC exclusion list (`ignored_prefixes`
     and `ignored_files`) read by `//scripts/shac/readme_fuchsia.star`.
 -   **`README.fuchsia.template`**: Annotated starter template for authors
     creating new `README.fuchsia` files.
--   **`BUILD.bazel` & `BUILD.gn`**: Bazel definitions (`readme_fuchsia_lib`,
-    `main`, `readme_fuchsia_bin`, `readme_fuchsia_test`, `main_test`, and
-    `tests` exported to `//tools:host_tests`) plus the GN `bazel_host_tool`
-    bridge.
+-   **`BUILD.bazel` & `BUILD.gn`**: Bazel definitions (`tests`,
+    `readme_fuchsia_lib`, `main`, `readme_fuchsia_bin`, `readme_fuchsia_test`,
+    and `main_test`, with `:tests` exported to `//tools:host_tests`) plus the
+    GN `bazel_host_tool` bridge.
 
 ## 3. Reflection-Driven Schema Mechanics
 
@@ -130,9 +133,9 @@ or `formatter.go`.
     files and filters out paths matching `assets/allowlist.json`.
 2.  For each remaining file, SHAC executes
     `readme_fuchsia validate -findings_file <tempfile> <file>`.
-3.  `cmd/main.go` runs `ParseFile` -> `ResolveProjectRoot` -> `Validate` and
+3.  `cmd/validate_cmd.go` runs `ParseFile` -> `ValidateWithOptions` and
     serializes all returned `Finding` values as a JSON array to `<tempfile>`.
-4.  SHAC decodes each `Finding` (`filepath`, `line`, `end_line`, `col`,
+4.  SHAC decodes each `Finding` (`code`, `filepath`, `line`, `end_line`, `col`,
     `end_col`, `level`, `message`, `replacements`) and emits inline Gerrit
     findings with optional auto-fix suggestions.
 
@@ -195,10 +198,11 @@ or `formatter.go`.
 
 -   **Library unit tests (`readme_fuchsia_test`)**: `fields_test.go`,
     `formatter_test.go`, `parser_test.go`, `validate_test.go`.
--   **CLI tests (`main_test`)**: `cmd/main_test.go` (covering `validate`
-    success/failure messages, `--findings_file` JSON output, `set`/`add`/`get`
-    single- and multi-block flows, `//` path resolution, and policy-exception
-    handling).
+-   **CLI tests (`main_test`)**: `cmd/main_test.go` (covering usage/help exit
+    codes, `validate` success/failure messages, `--allow-missing-license`,
+    `--findings_file` JSON output, `format` stdout/in-place modes,
+    `set`/`add`/`get` single- and multi-block flows, `//` path resolution,
+    policy-exception handling, and `commandSpecs()`).
 -   **Suite registration**: Both test targets are grouped in `:tests` and
     registered in `//tools:host_tests`.
 

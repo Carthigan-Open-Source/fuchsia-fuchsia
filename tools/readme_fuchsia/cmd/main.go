@@ -5,351 +5,257 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strconv"
+	"sort"
 	"strings"
-
-	"go.fuchsia.dev/fuchsia/tools/readme_fuchsia"
 )
 
-func printUsage() {
-	fmt.Fprintf(os.Stderr, "Usage: %s <command> [args...]\n", os.Args[0])
-	fmt.Fprintf(os.Stderr, "Commands: validate, format, get, set, add, help\n")
+const (
+	exitOK    = 0
+	exitError = 1
+	exitUsage = 2
+)
+
+// options configures CLI execution I/O and environment overrides.
+type options struct {
+	programName string
+	stdout      io.Writer
+	stderr      io.Writer
+
+	// fuchsiaDir overrides the FUCHSIA_DIR environment variable for resolving
+	// "//"-prefixed paths and workspace metadata. When empty, execute falls
+	// back to os.Getenv("FUCHSIA_DIR").
+	fuchsiaDir string
 }
 
-func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
-	}
-
-	command := os.Args[1]
-	switch command {
-	case "help", "-h", "--help":
-		printUsage()
-		os.Exit(0)
-	case "validate":
-		if err := runValidate(os.Args[2:]); err != nil {
-			if err.Error() != "" {
-				fmt.Fprintln(os.Stderr, err)
-			}
-			os.Exit(1)
-		}
-	case "format":
-		if err := runFormat(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	case "get":
-		if err := runGet(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	case "set":
-		if err := runSet(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	case "add":
-		if err := runAdd(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", command)
-		printUsage()
-		os.Exit(1)
-	}
+// commandSpec describes a registered CLI subcommand and its supported flags.
+type commandSpec struct {
+	name  string
+	usage string
+	flags []string
 }
 
-func resolveReadmePath(path string) string {
-	if strings.HasPrefix(path, "//") {
-		fuchsiaDir := os.Getenv("FUCHSIA_DIR")
-		rel := strings.TrimPrefix(path, "//")
-		if fuchsiaDir != "" {
-			return filepath.Join(fuchsiaDir, rel)
-		}
-		return rel
-	}
-	return path
+type commandDef struct {
+	name      string
+	usage     string
+	flagNames func() []string
+	run       func(args []string, opts options) error
 }
 
-func selectBlock(readmes *[]*readme_fuchsia.Readme, blockSpec string, allowCreate bool) (*readme_fuchsia.Readme, error) {
-	if len(*readmes) == 0 {
-		if allowCreate && (blockSpec == "" || blockSpec == "0") {
-			newReadme := &readme_fuchsia.Readme{}
-			*readmes = append(*readmes, newReadme)
-			return newReadme, nil
-		} else if !allowCreate {
-			return nil, errors.New("no projects found in README.fuchsia")
-		}
-	}
-
-	if blockSpec == "" {
-		return (*readmes)[0], nil
-	}
-
-	if idx, err := strconv.Atoi(blockSpec); err == nil {
-		if idx < 0 || idx > len(*readmes) || (idx == len(*readmes) && !allowCreate) {
-			return nil, fmt.Errorf("block index %d out of range (found %d blocks)", idx, len(*readmes))
-		}
-		if idx == len(*readmes) {
-			newReadme := &readme_fuchsia.Readme{}
-			*readmes = append(*readmes, newReadme)
-			return newReadme, nil
-		}
-		return (*readmes)[idx], nil
-	}
-
-	for _, r := range *readmes {
-		if strings.EqualFold(r.Name, blockSpec) {
-			return r, nil
-		}
-	}
-
-	if allowCreate {
-		newReadme := &readme_fuchsia.Readme{Name: blockSpec}
-		*readmes = append(*readmes, newReadme)
-		return newReadme, nil
-	}
-
-	return nil, fmt.Errorf("no block found matching %q", blockSpec)
+// usageError indicates invalid CLI arguments, flags, or command usage.
+type usageError struct {
+	err error
 }
 
-func runValidate(args []string) error {
-	fs := flag.NewFlagSet("validate", flag.ExitOnError)
-	projectRoot := fs.String("project-root", "", "Optional override for the project's physical location")
-	allowMissingLicense := fs.Bool("allow-missing-license", false, "Allow missing license/license file")
-	findingsFile := fs.String("findings_file", "", "Optional path to write structured JSON findings")
-	fs.StringVar(findingsFile, "findings-file", "", "Alias for -findings_file")
-
-	fs.Parse(args)
-
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: validate [--project-root <dir>] [--allow-missing-license] [--findings_file <path>] <path/to/README.fuchsia>")
+func (e *usageError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
 	}
-
-	readmePath := resolveReadmePath(fs.Arg(0))
-
-	readmes, err := readme_fuchsia.ParseFile(readmePath)
-	if err != nil {
-		return fmt.Errorf("failed to parse %s: %w", readmePath, err)
-	}
-
-	root := readme_fuchsia.ResolveProjectRoot(*projectRoot, readmePath)
-	errs := readme_fuchsia.ValidateWithOptions(readmes, readme_fuchsia.ValidateOptions{
-		ProjectRoot:         root,
-		AllowMissingLicense: *allowMissingLicense,
-	})
-
-	if *findingsFile != "" {
-		findings := []readme_fuchsia.Finding{}
-		for _, err := range errs {
-			if f, ok := err.(readme_fuchsia.Finding); ok {
-				if f.FilePath == "" {
-					f.FilePath = readmePath
-				}
-				findings = append(findings, f)
-			} else {
-				findings = append(findings, readme_fuchsia.Finding{
-					FilePath: readmePath,
-					Level:    "error",
-					Message:  err.Error(),
-				})
-			}
-		}
-
-		data, marshalErr := json.MarshalIndent(findings, "", "  ")
-		if marshalErr != nil {
-			return fmt.Errorf("failed to marshal findings: %w", marshalErr)
-		}
-		if dir := filepath.Dir(*findingsFile); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return fmt.Errorf("failed to create directory for findings file: %w", err)
-			}
-		}
-		if err := os.WriteFile(*findingsFile, append(data, '\n'), 0644); err != nil {
-			return fmt.Errorf("failed to write findings file: %w", err)
-		}
-	}
-
-	if len(errs) > 0 {
-		fmt.Fprintf(os.Stderr, "validation failed for %s\n", readmePath)
-		for _, err := range errs {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		}
-		return errors.New("")
-	}
-
-	fmt.Printf("Validation passed for %s\n", readmePath)
-	return nil
+	return e.err.Error()
 }
 
-func runFormat(args []string) error {
-	fs := flag.NewFlagSet("format", flag.ExitOnError)
-	stdout := fs.Bool("stdout", false, "Print formatted content to stdout instead of modifying the file in-place")
-	fs.Parse(args)
-
-	if fs.NArg() > 1 {
-		return fmt.Errorf("usage: format [--stdout] [path/to/README.fuchsia]")
-	}
-
-	readmePath := "README.fuchsia"
-	if fs.NArg() == 1 {
-		readmePath = fs.Arg(0)
-	}
-	readmePath = resolveReadmePath(readmePath)
-
-	readmes, err := readme_fuchsia.ParseFile(readmePath)
-	if err != nil {
-		return fmt.Errorf("failed to parse %s: %w", readmePath, err)
-	}
-
-	formatted := readme_fuchsia.Format(readmes)
-
-	if *stdout {
-		fmt.Print(formatted)
+func (e *usageError) Unwrap() error {
+	if e == nil {
 		return nil
 	}
-
-	err = os.WriteFile(readmePath, []byte(formatted), 0644)
-	if err != nil {
-		return fmt.Errorf("failed to write formatted content to %s: %w", readmePath, err)
-	}
-
-	fmt.Printf("Formatted %s\n", readmePath)
-	return nil
+	return e.err
 }
 
-func runGet(args []string) error {
-	fs := flag.NewFlagSet("get", flag.ExitOnError)
-	block := fs.String("block", "", "Target block by index (0-based) or project Name (default is first block)")
-	fs.Parse(args)
-
-	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return fmt.Errorf("usage: get [--block <index|name>] <field> [path/to/README.fuchsia]")
-	}
-
-	field := fs.Arg(0)
-	readmePath := "README.fuchsia"
-	if fs.NArg() == 2 {
-		readmePath = fs.Arg(1)
-	}
-	readmePath = resolveReadmePath(readmePath)
-
-	readmes, err := readme_fuchsia.ParseFile(readmePath)
-	if err != nil {
-		return fmt.Errorf("failed to parse %s: %w", readmePath, err)
-	}
-
-	readme, err := selectBlock(&readmes, *block, false)
-	if err != nil {
-		return fmt.Errorf("failed to select block in %s: %w", readmePath, err)
-	}
-	val, ok := readme.GetField(field)
-	if !ok {
-		return fmt.Errorf("field %q not found in %s", field, readmePath)
-	}
-
-	fmt.Println(val)
-	return nil
+func usageErrorf(format string, args ...any) error {
+	return &usageError{err: fmt.Errorf(format, args...)}
 }
 
-func runSet(args []string) error {
-	fs := flag.NewFlagSet("set", flag.ExitOnError)
-	block := fs.String("block", "", "Target block by index (0-based) or project Name (default is first block)")
-	fs.Parse(args)
+var silentError = errors.New("")
 
-	if fs.NArg() < 2 || fs.NArg() > 3 {
-		return fmt.Errorf("usage: set [--block <index|name>] <field> <value> [path/to/README.fuchsia]")
+func main() {
+	programName := "readme_fuchsia"
+	if len(os.Args) > 0 && os.Args[0] != "" {
+		programName = os.Args[0]
 	}
-
-	field := fs.Arg(0)
-	value := fs.Arg(1)
-	readmePath := "README.fuchsia"
-	if fs.NArg() == 3 {
-		readmePath = fs.Arg(2)
+	var args []string
+	if len(os.Args) > 1 {
+		args = os.Args[1:]
 	}
-	readmePath = resolveReadmePath(readmePath)
+	os.Exit(execute(args, options{
+		programName: programName,
+		stdout:      os.Stdout,
+		stderr:      os.Stderr,
+	}))
+}
 
-	readmes, err := readme_fuchsia.ParseFile(readmePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			readmes = []*readme_fuchsia.Readme{}
-		} else {
-			return fmt.Errorf("failed to parse %s: %w", readmePath, err)
+func commands() []commandDef {
+	return []commandDef{
+		{
+			name:      "validate",
+			usage:     validateUsage,
+			flagNames: func() []string { return flagSetNames(newValidateFlagSet(io.Discard).fs) },
+			run:       runValidate,
+		},
+		{
+			name:      "format",
+			usage:     formatUsage,
+			flagNames: func() []string { return flagSetNames(newFormatFlagSet(io.Discard).fs) },
+			run:       runFormat,
+		},
+		{
+			name:      "get",
+			usage:     getUsage,
+			flagNames: func() []string { return flagSetNames(newBlockFlagSet("get", io.Discard).fs) },
+			run:       runGet,
+		},
+		{
+			name:      "set",
+			usage:     setUsage,
+			flagNames: func() []string { return flagSetNames(newBlockFlagSet("set", io.Discard).fs) },
+			run:       runSet,
+		},
+		{
+			name:      "add",
+			usage:     addUsage,
+			flagNames: func() []string { return flagSetNames(newBlockFlagSet("add", io.Discard).fs) },
+			run:       runAdd,
+		},
+		{
+			name:      "help",
+			usage:     "help",
+			flagNames: func() []string { return nil },
+			run: func(_ []string, opts options) error {
+				printUsage(opts.stdout, opts.programName)
+				return nil
+			},
+		},
+	}
+}
+
+// commandSpecs returns the sorted-flag metadata for every supported subcommand.
+func commandSpecs() []commandSpec {
+	defs := commands()
+	specs := make([]commandSpec, 0, len(defs))
+	for _, d := range defs {
+		specs = append(specs, commandSpec{
+			name:  d.name,
+			usage: d.usage,
+			flags: d.flagNames(),
+		})
+	}
+	return specs
+}
+
+func flagSetNames(fs *flag.FlagSet) []string {
+	var names []string
+	fs.VisitAll(func(f *flag.Flag) {
+		names = append(names, f.Name)
+	})
+	sort.Strings(names)
+	return names
+}
+
+func normalizeOptions(opts options) options {
+	if opts.programName == "" {
+		opts.programName = "readme_fuchsia"
+	}
+	if opts.stdout == nil {
+		opts.stdout = os.Stdout
+	}
+	if opts.stderr == nil {
+		opts.stderr = os.Stderr
+	}
+	if opts.fuchsiaDir == "" {
+		opts.fuchsiaDir = os.Getenv("FUCHSIA_DIR")
+	}
+	if opts.fuchsiaDir != "" {
+		if abs, err := filepath.Abs(opts.fuchsiaDir); err == nil {
+			opts.fuchsiaDir = abs
 		}
 	}
+	return opts
+}
 
-	readme, err := selectBlock(&readmes, *block, true)
-	if err != nil {
-		return fmt.Errorf("failed to select block in %s: %w", readmePath, err)
+func printUsage(w io.Writer, programName string) {
+	specs := commandSpecs()
+	names := make([]string, 0, len(specs))
+	for _, s := range specs {
+		names = append(names, s.name)
 	}
-	err = readme.SetField(field, value)
-	if err != nil {
-		return fmt.Errorf("failed to set field %q: %w", field, err)
+	fmt.Fprintf(w, "Usage: %s <command> [args...]\n", programName)
+	fmt.Fprintf(w, "Commands: %s\n", strings.Join(names, ", "))
+	for _, s := range specs {
+		fmt.Fprintf(w, "  %s\n", s.usage)
+	}
+}
+
+// execute parses args and runs the matching subcommand, returning a process exit code.
+func execute(args []string, opts options) int {
+	opts = normalizeOptions(opts)
+
+	if len(args) == 0 {
+		printUsage(opts.stderr, opts.programName)
+		return exitUsage
 	}
 
-	formatted := readme_fuchsia.Format(readmes)
-	if err := os.MkdirAll(filepath.Dir(readmePath), 0755); err != nil {
-		return fmt.Errorf("failed to create directory for %s: %w", readmePath, err)
-	}
-	err = os.WriteFile(readmePath, []byte(formatted), 0644)
-	if err != nil {
-		return fmt.Errorf("failed to write to %s: %w", readmePath, err)
+	command := args[0]
+	if command == "-h" || command == "--help" {
+		printUsage(opts.stdout, opts.programName)
+		return exitOK
 	}
 
+	for _, d := range commands() {
+		if d.name != command {
+			continue
+		}
+		err := d.run(args[1:], opts)
+		if err == nil {
+			return exitOK
+		}
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		var uErr *usageError
+		if errors.As(err, &uErr) {
+			if uErr.Error() != "" {
+				fmt.Fprintln(opts.stderr, uErr.Error())
+			}
+			return exitUsage
+		}
+		if err != silentError && err.Error() != "" {
+			fmt.Fprintln(opts.stderr, err)
+		}
+		return exitError
+	}
+
+	fmt.Fprintf(opts.stderr, "Unknown command: %s\n", command)
+	printUsage(opts.stderr, opts.programName)
+	return exitUsage
+}
+
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return flag.ErrHelp
+		}
+		// flag.FlagSet already wrote the parse error to its configured output.
+		return &usageError{}
+	}
 	return nil
 }
 
-func runAdd(args []string) error {
-	fs := flag.NewFlagSet("add", flag.ExitOnError)
-	block := fs.String("block", "", "Target block by index (0-based) or project Name (default is first block)")
-	fs.Parse(args)
-
-	if fs.NArg() < 2 || fs.NArg() > 3 {
-		return fmt.Errorf("usage: add [--block <index|name>] <field> <value> [path/to/README.fuchsia]")
-	}
-
-	field := fs.Arg(0)
-	value := fs.Arg(1)
-	readmePath := "README.fuchsia"
-	if fs.NArg() == 3 {
-		readmePath = fs.Arg(2)
-	}
-	readmePath = resolveReadmePath(readmePath)
-
-	readmes, err := readme_fuchsia.ParseFile(readmePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			readmes = []*readme_fuchsia.Readme{}
-		} else {
-			return fmt.Errorf("failed to parse %s: %w", readmePath, err)
+func resolveReadmePath(path, fuchsiaDir string) string {
+	if strings.HasPrefix(path, "//") {
+		if fuchsiaDir == "" {
+			fuchsiaDir = os.Getenv("FUCHSIA_DIR")
 		}
+		if fuchsiaDir != "" {
+			if abs, err := filepath.Abs(fuchsiaDir); err == nil {
+				fuchsiaDir = abs
+			}
+			return filepath.Join(fuchsiaDir, strings.TrimPrefix(path, "//"))
+		}
+		return strings.TrimPrefix(path, "//")
 	}
-
-	readme, err := selectBlock(&readmes, *block, true)
-	if err != nil {
-		return fmt.Errorf("failed to select block in %s: %w", readmePath, err)
-	}
-	err = readme.AddField(field, value)
-	if err != nil {
-		return fmt.Errorf("failed to add field %q: %w", field, err)
-	}
-
-	formatted := readme_fuchsia.Format(readmes)
-	if err := os.MkdirAll(filepath.Dir(readmePath), 0755); err != nil {
-		return fmt.Errorf("failed to create directory for %s: %w", readmePath, err)
-	}
-	err = os.WriteFile(readmePath, []byte(formatted), 0644)
-	if err != nil {
-		return fmt.Errorf("failed to write to %s: %w", readmePath, err)
-	}
-
-	return nil
+	return path
 }
