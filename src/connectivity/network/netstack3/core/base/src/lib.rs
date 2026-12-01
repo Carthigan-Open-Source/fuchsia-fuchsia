@@ -118,9 +118,9 @@ pub use tcp::timestamp::{
 pub use test_only::TestOnlyPartialEq;
 pub use time::local_timer_heap::LocalTimerHeap;
 pub use time::{
-    AtomicInstant, BootTimer, CoreTimerContext, HandleableTimer, Instant, InstantBindingsTypes,
-    InstantContext, IntoCoreTimerCtx, MonotonicTimer, NestedIntoCoreTimerCtx, TimerBindingsTypes,
-    TimerContext, TimerHandler, TimerType, WakeTimer,
+    AtomicInstant, CoreTimerContext, HandleableTimer, Instant, InstantBindingsTypes,
+    InstantContext, IntoCoreTimerCtx, NestedIntoCoreTimerCtx, TimerBindingsTypes, TimerContext,
+    TimerHandler,
 };
 pub use uninstantiable::{Uninstantiable, UninstantiableWrapper};
 pub use work_queue::WorkQueueReport;
@@ -218,7 +218,7 @@ pub mod testutil {
     pub use crate::sync::lock_impl;
     pub use crate::time::testutil::{
         FakeAtomicInstant, FakeInstant, FakeInstantCtx, FakeTimerCtx, FakeTimerCtxExt, FakeTimerId,
-        FakeTimerType, InstantAndData, WithFakeTimerContext,
+        InstantAndData, WithFakeTimerContext,
     };
     pub use addr::{TEST_ADDRS_V4, TEST_ADDRS_V6, TestAddrs, TestDualStackIpExt, TestIpExt};
     pub use benchmarks::{Bencher, RealBencher, TestBencher};

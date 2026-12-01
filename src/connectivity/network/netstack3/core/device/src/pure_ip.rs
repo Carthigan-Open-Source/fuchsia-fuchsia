@@ -12,10 +12,9 @@ use net_types::ip::{Ip, IpVersion, Ipv4, Ipv6, Mtu};
 use netstack3_base::sync::{Mutex, RwLock};
 use netstack3_base::{
     BroadcastIpExt, ChecksumOffloadSpec, CoreTimerContext, Device, DeviceIdContext, GsoInfo,
-    MonotonicTimer, NetworkParsingContext, NetworkSerializer, ReceivableFrameMeta,
-    RecvFrameContext, RecvIpFrameMeta, ResourceCounterContext, SendFrameError,
-    SendFrameErrorReason, SendableFrameMeta, TimerContext, TxMetadataBindingsTypes,
-    WeakDeviceIdentifier,
+    NetworkParsingContext, NetworkSerializer, ReceivableFrameMeta, RecvFrameContext,
+    RecvIpFrameMeta, ResourceCounterContext, SendFrameError, SendFrameErrorReason,
+    SendableFrameMeta, TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
 };
 use netstack3_ip::{DeviceIpLayerMetadata, IpPacketDestination};
 use packet::BufferMut;
@@ -133,7 +132,7 @@ impl DeviceStateSpec for PureIpDevice {
 
     fn new_device_state<
         CC: CoreTimerContext<Self::TimerId<CC::WeakDeviceId>, BC> + DeviceIdContext<Self>,
-        BC: DeviceLayerTypes + TimerContext<MonotonicTimer>,
+        BC: DeviceLayerTypes + TimerContext,
     >(
         _bindings_ctx: &mut BC,
         _self_id: CC::WeakDeviceId,

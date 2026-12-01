@@ -100,7 +100,7 @@ use crate::bindings::socket::queue::NoSpace;
 use crate::bindings::sockets_fidl::SocketDestructionDispatcher;
 use crate::bindings::stats_sampler::StatsSampler;
 use crate::bindings::sync::CoreRwLock;
-use crate::bindings::time::{AtomicStackTime, BootStackTime, StackTime};
+use crate::bindings::time::{AtomicStackTime, StackTime};
 use crate::bindings::util::{ScopeExt as _, fidl_mark_domain_to_core};
 use net_types::SpecifiedAddr;
 use net_types::ethernet::Mac;
@@ -130,9 +130,8 @@ use netstack3_core::udp::{
 };
 use netstack3_core::{
     CoreTxMetadata, DeferredResourceRemovalContext, EventContext, InstantBindingsTypes,
-    InstantContext, IpExt, MatcherBindingsTypes, MonotonicTimer, RngContext, StackState,
-    StackStateBuilder, TimerBindingsTypes, TimerContext, TimerId, TimerType,
-    TxMetadataBindingsTypes, neighbor,
+    InstantContext, IpExt, MatcherBindingsTypes, RngContext, StackState, StackStateBuilder,
+    TimerBindingsTypes, TimerContext, TimerId, TxMetadataBindingsTypes, neighbor,
 };
 
 pub(crate) use inspect::InspectPublisher;
@@ -490,16 +489,11 @@ where
 impl InstantBindingsTypes for BindingsCtx {
     type Instant = StackTime;
     type AtomicInstant = AtomicStackTime;
-    type BootInstant = BootStackTime;
 }
 
 impl InstantContext for BindingsCtx {
     fn now(&self) -> StackTime {
         StackTime::now()
-    }
-
-    fn boot_now(&self) -> BootStackTime {
-        BootStackTime::now()
     }
 }
 
@@ -557,33 +551,33 @@ impl RngContext for BindingsCtx {
 }
 
 impl TimerBindingsTypes for BindingsCtx {
-    type Timer<T: TimerType> = timers::Timer<TimerId<BindingsCtx>, T>;
+    type Timer = timers::Timer<TimerId<BindingsCtx>>;
     type DispatchId = TimerId<BindingsCtx>;
     type UniqueTimerId = timers::UniqueTimerId<TimerId<BindingsCtx>>;
 }
 
-impl TimerContext<MonotonicTimer> for BindingsCtx {
-    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<MonotonicTimer> {
+impl TimerContext for BindingsCtx {
+    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
         self.timers.new_timer(id)
     }
 
     fn schedule_timer_instant(
         &mut self,
         time: Self::Instant,
-        timer: &mut Self::Timer<MonotonicTimer>,
+        timer: &mut Self::Timer,
     ) -> Option<Self::Instant> {
         timer.schedule(time.into_fuchsia_time()).map(Into::into)
     }
 
-    fn cancel_timer(&mut self, timer: &mut Self::Timer<MonotonicTimer>) -> Option<Self::Instant> {
+    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
         timer.cancel().map(Into::into)
     }
 
-    fn scheduled_instant(&self, timer: &mut Self::Timer<MonotonicTimer>) -> Option<Self::Instant> {
+    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
         timer.scheduled_time().map(Into::into)
     }
 
-    fn unique_timer_id(&self, timer: &Self::Timer<MonotonicTimer>) -> Self::UniqueTimerId {
+    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
         timer.unique_id()
     }
 }

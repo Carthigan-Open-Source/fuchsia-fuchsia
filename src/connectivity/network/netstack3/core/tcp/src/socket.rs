@@ -57,11 +57,11 @@ use netstack3_base::{
     EitherDeviceId, ExistsError, HandleableTimer, IcmpErrorCode, Inspector, InspectorDeviceExt,
     InspectorExt, InstantBindingsTypes, InstantContext, IpDeviceAddr, IpExt,
     IpSocketPropertiesMatcher, LocalAddressError, Mark, MarkDomain, Marks, MatcherBindingsTypes,
-    MonotonicTimer, Mss, OwnedOrRefsBidirectionalConverter, Payload, PortAllocImpl,
-    ReferenceNotifiers, ReferenceNotifiersExt as _, RemoveResourceResultWithContext,
-    ResourceCounterContext as _, RngContext, Segment, SeqNum, SettingsContext,
-    SocketDiagnosticsSeed, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext,
-    TxMetadataBindingsTypes, WeakDeviceIdentifier, ZonedAddressError,
+    Mss, OwnedOrRefsBidirectionalConverter, Payload, PortAllocImpl, ReferenceNotifiers,
+    ReferenceNotifiersExt as _, RemoveResourceResultWithContext, ResourceCounterContext as _,
+    RngContext, Segment, SeqNum, SettingsContext, SocketDiagnosticsSeed, StrongDeviceIdentifier,
+    TimerBindingsTypes, TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    ZonedAddressError,
 };
 use netstack3_filter::{FilterIpExt, SocketOpsFilterBindingContext, TransportTuple, Tuple};
 use netstack3_hashmap::{HashMap, hash_map};
@@ -524,7 +524,7 @@ pub trait TcpSocketDestructionContext: ReferenceNotifiers + InstantContext {
 pub trait TcpBindingsContext<D>:
     Sized
     + DeferredResourceRemovalContext
-    + TimerContext<MonotonicTimer>
+    + TimerContext
     + RngContext
     + TcpBindingsTypes
     + SocketOpsFilterBindingContext<D>
@@ -537,7 +537,7 @@ pub trait TcpBindingsContext<D>:
 impl<D, BC> TcpBindingsContext<D> for BC where
     BC: Sized
         + DeferredResourceRemovalContext
-        + TimerContext<MonotonicTimer>
+        + TimerContext
         + RngContext
         + TcpBindingsTypes
         + SocketOpsFilterBindingContext<D>
@@ -1662,7 +1662,7 @@ pub enum TcpSocketStateInner<I: DualStackIpExt, D: WeakDeviceIdentifier, BT: Tcp
     Unbound(Unbound<D, BT::ListenerNotifierOrProvidedBuffers>),
     Bound(BoundState<I, D, BT>),
     Listener(Listener<I, D, BT>),
-    Connected { conn: I::ConnectionAndAddr<D, BT>, timer: BT::Timer<MonotonicTimer> },
+    Connected { conn: I::ConnectionAndAddr<D, BT>, timer: BT::Timer },
 }
 
 struct TcpPortAlloc<'a, I: DualStackIpExt, D: WeakDeviceIdentifier, BT: TcpBindingsTypes>(
@@ -3101,7 +3101,7 @@ where
                                 ConnIpAddr<<WireI as Ip>::Addr, NonZeroU16, NonZeroU16>,
                                 CC::WeakDeviceId,
                             >,
-                            timer: &mut BC::Timer<MonotonicTimer>,
+                            timer: &mut BC::Timer,
                         ) -> bool
                         where
                             SockI: DualStackIpExt,
@@ -3253,7 +3253,7 @@ where
                                 ConnIpAddr<<WireI as Ip>::Addr, NonZeroU16, NonZeroU16>,
                                 CC::WeakDeviceId,
                             >,
-                            timer: &mut BC::Timer<MonotonicTimer>,
+                            timer: &mut BC::Timer,
                             shutdown_type: ShutdownType,
                         ) -> Result<(), NoConnection>
                         where
@@ -3846,7 +3846,7 @@ where
                         ConnIpAddr<<WireI as Ip>::Addr, NonZeroU16, NonZeroU16>,
                         CC::WeakDeviceId,
                     >,
-                    timer: &mut BC::Timer<MonotonicTimer>,
+                    timer: &mut BC::Timer,
                 ) -> bool
                 where
                     SockI: DualStackIpExt,
@@ -4963,7 +4963,7 @@ fn abort_socket<WireI, SockI, DC, BC>(
     sock_id: &TcpSocketId<SockI, DC::WeakDeviceId, BC>,
     demux_id: &WireI::DemuxSocketId<DC::WeakDeviceId, BC>,
     socket_options: &SocketOptions,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
     conn: &mut Connection<SockI, WireI, DC::WeakDeviceId, BC>,
     conn_addr: &ConnAddr<ConnIpAddr<WireI::Addr, NonZeroU16, NonZeroU16>, DC::WeakDeviceId>,
     reason: ConnectionError,
@@ -5009,7 +5009,7 @@ fn do_send_inner_and_then_handle_newly_closed<SockI, WireI, CC, BC>(
     conn: &mut Connection<SockI, WireI, CC::WeakDeviceId, BC>,
     limit: DoSendLimit,
     addr: &ConnAddr<ConnIpAddr<WireI::Addr, NonZeroU16, NonZeroU16>, CC::WeakDeviceId>,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
     core_ctx: &mut CC,
     bindings_ctx: &mut BC,
 ) where
@@ -5032,7 +5032,7 @@ fn handle_newly_closed<I, D, CC, BC>(
     newly_closed: NewlyClosed,
     demux_id: &I::DemuxSocketId<D, BC>,
     addr: &ConnAddr<ConnIpAddr<I::Addr, NonZeroU16, NonZeroU16>, D>,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
 ) where
     I: DualStackIpExt,
     D: WeakDeviceIdentifier,
@@ -5053,7 +5053,7 @@ fn do_send_inner<SockI, WireI, CC, BC>(
     conn: &mut Connection<SockI, WireI, CC::WeakDeviceId, BC>,
     limit: DoSendLimit,
     addr: &ConnAddr<ConnIpAddr<WireI::Addr, NonZeroU16, NonZeroU16>, CC::WeakDeviceId>,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
     core_ctx: &mut CC,
     bindings_ctx: &mut BC,
 ) -> NewlyClosed
@@ -6242,8 +6242,7 @@ mod tests {
 
     /// Delegate implementation to internal thing.
     impl<D: FakeStrongDeviceId> TimerBindingsTypes for TcpBindingsCtx<D> {
-        type Timer<T: netstack3_base::TimerType> =
-            <FakeTimerCtx<TcpTimerId<D::Weak, Self>> as TimerBindingsTypes>::Timer<T>;
+        type Timer = <FakeTimerCtx<TcpTimerId<D::Weak, Self>> as TimerBindingsTypes>::Timer;
         type DispatchId =
             <FakeTimerCtx<TcpTimerId<D::Weak, Self>> as TimerBindingsTypes>::DispatchId;
         type UniqueTimerId =
@@ -6254,7 +6253,6 @@ mod tests {
     impl<D: FakeStrongDeviceId> InstantBindingsTypes for TcpBindingsCtx<D> {
         type Instant = FakeInstant;
         type AtomicInstant = FakeAtomicInstant;
-        type BootInstant = FakeInstant;
     }
 
     impl<D: FakeStrongDeviceId> SocketOpsFilterBindingContext<D> for TcpBindingsCtx<D> {
@@ -6268,41 +6266,31 @@ mod tests {
         fn now(&self) -> FakeInstant {
             self.timers.now()
         }
-
-        fn boot_now(&self) -> FakeInstant {
-            self.timers.boot_now()
-        }
     }
 
     /// Delegate implementation to internal thing.
-    impl<D: FakeStrongDeviceId> TimerContext<MonotonicTimer> for TcpBindingsCtx<D> {
-        fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<MonotonicTimer> {
+    impl<D: FakeStrongDeviceId> TimerContext for TcpBindingsCtx<D> {
+        fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
             self.timers.new_timer(id)
         }
 
         fn schedule_timer_instant(
             &mut self,
             time: Self::Instant,
-            timer: &mut Self::Timer<MonotonicTimer>,
+            timer: &mut Self::Timer,
         ) -> Option<Self::Instant> {
             self.timers.schedule_timer_instant(time, timer)
         }
 
-        fn cancel_timer(
-            &mut self,
-            timer: &mut Self::Timer<MonotonicTimer>,
-        ) -> Option<Self::Instant> {
+        fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
             self.timers.cancel_timer(timer)
         }
 
-        fn scheduled_instant(
-            &self,
-            timer: &mut Self::Timer<MonotonicTimer>,
-        ) -> Option<Self::Instant> {
+        fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
             self.timers.scheduled_instant(timer)
         }
 
-        fn unique_timer_id(&self, timer: &Self::Timer<MonotonicTimer>) -> Self::UniqueTimerId {
+        fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
             self.timers.unique_timer_id(timer)
         }
     }

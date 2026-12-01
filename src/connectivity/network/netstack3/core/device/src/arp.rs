@@ -13,8 +13,8 @@ use net_types::ip::{Ip, Ipv4, Ipv4Addr};
 use net_types::{NonMulticastAddr, SpecifiedAddr, UnicastAddr, Witness as _};
 use netstack3_base::{
     CoreTimerContext, Counter, CounterContext, DeviceIdContext, EventContext, FrameDestination,
-    InstantBindingsTypes, LinkDevice, MonotonicTimer, NetworkSerializer, SendFrameContext,
-    SendFrameError, TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    InstantBindingsTypes, LinkDevice, NetworkSerializer, SendFrameContext, SendFrameError,
+    TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
 };
 use netstack3_ip::nud::{
     self, ConfirmationFlags, DynamicNeighborUpdateSource, LinkResolutionContext, NudBindingsTypes,
@@ -110,7 +110,7 @@ pub trait ArpSenderContext<D: ArpDevice, BC: ArpBindingsContext<D, Self::DeviceI
 
 /// The execution context for the ARP protocol provided by bindings.
 pub trait ArpBindingsContext<D: ArpDevice, DeviceId>:
-    TimerContext<MonotonicTimer>
+    TimerContext
     + LinkResolutionContext<D>
     + EventContext<nud::Event<D::Address, DeviceId, Ipv4, <Self as InstantBindingsTypes>::Instant>>
     + TxMetadataBindingsTypes
@@ -120,7 +120,7 @@ pub trait ArpBindingsContext<D: ArpDevice, DeviceId>:
 impl<
     DeviceId,
     D: ArpDevice,
-    BC: TimerContext<MonotonicTimer>
+    BC: TimerContext
         + LinkResolutionContext<D>
         + EventContext<
             nud::Event<D::Address, DeviceId, Ipv4, <Self as InstantBindingsTypes>::Instant>,
@@ -701,7 +701,7 @@ pub struct ArpState<D: ArpDevice, BT: NudBindingsTypes<D>> {
     pub(crate) nud: NudState<Ipv4, D, BT>,
 }
 
-impl<D: ArpDevice, BC: NudBindingsTypes<D> + TimerContext<MonotonicTimer>> ArpState<D, BC> {
+impl<D: ArpDevice, BC: NudBindingsTypes<D> + TimerContext> ArpState<D, BC> {
     /// Creates a new `ArpState` for `device_id`.
     pub fn new<
         DeviceId: WeakDeviceIdentifier,

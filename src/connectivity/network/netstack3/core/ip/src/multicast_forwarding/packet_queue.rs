@@ -13,7 +13,7 @@ use lru::LruCache;
 use net_types::ip::{Ip, IpVersionMarker};
 use netstack3_base::{
     CoreTimerContext, Inspectable, Inspector, Instant as _, LocalFrameDestination, Marks,
-    MonotonicTimer, StrongDeviceIdentifier as _, WeakDeviceIdentifier,
+    StrongDeviceIdentifier as _, WeakDeviceIdentifier,
 };
 use packet::{Buf, ParseBufferMut};
 use packet_formats::ip::IpPacket;
@@ -74,7 +74,7 @@ pub struct MulticastForwardingPendingPackets<
     /// is lock protected, which prevents method calls on it from racing. E.g.
     /// no overlapping calls to [`Self::try_queue_packet`], [`Self::remove`],
     /// or [`Self::run_garbage_collection`].
-    gc_timer: BT::Timer<MonotonicTimer>,
+    gc_timer: BT::Timer,
 }
 
 impl<I: IpLayerIpExt, D: WeakDeviceIdentifier, BC: MulticastForwardingBindingsContext<I, D::Strong>>

@@ -517,7 +517,7 @@ mod tests {
     use alloc::vec;
 
     use crate::testutil::{FakeFrameCtx, FakeTimerCtx};
-    use crate::{MonotonicTimer, SendFrameContext as _, TimerContext};
+    use crate::{SendFrameContext as _, TimerContext as _};
 
     // Define some fake contexts and links specifically to test the fake
     // network timers implementation.
@@ -621,74 +621,24 @@ mod tests {
 
         let (mut t1, mut t4, mut t5) =
             net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| {
-                (
-                    TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 1),
-                    TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 4),
-                    TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 5),
-                )
+                (timer_ctx.new_timer(1), timer_ctx.new_timer(4), timer_ctx.new_timer(5))
             });
 
         net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(1),
-                    &mut t1
-                ),
-                None
-            );
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(4),
-                    &mut t4
-                ),
-                None
-            );
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(5),
-                    &mut t5
-                ),
-                None
-            );
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(1), &mut t1), None);
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(4), &mut t4), None);
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(5), &mut t5), None);
         });
 
         let (mut t2, mut t3, mut t6) =
             net.with_context(2, |FakeNetworkTestCtx { timer_ctx, .. }| {
-                (
-                    TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 2),
-                    TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 3),
-                    TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 6),
-                )
+                (timer_ctx.new_timer(2), timer_ctx.new_timer(3), timer_ctx.new_timer(6))
             });
 
         net.with_context(2, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(2),
-                    &mut t2
-                ),
-                None
-            );
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(3),
-                    &mut t3
-                ),
-                None
-            );
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(5),
-                    &mut t6
-                ),
-                None
-            );
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(2), &mut t2), None);
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(3), &mut t3), None);
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(5), &mut t6), None);
         });
 
         // No timers fired before.
@@ -726,43 +676,18 @@ mod tests {
     fn until_idle() {
         let mut net = new_fake_network_with_latency(None);
 
-        let mut t1 = net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 1)
-        });
+        let mut t1 =
+            net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| timer_ctx.new_timer(1));
         net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(1),
-                    &mut t1
-                ),
-                None
-            );
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(1), &mut t1), None);
         });
 
         let (mut t2, mut t3) = net.with_context(2, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            (
-                TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 2),
-                TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 3),
-            )
+            (timer_ctx.new_timer(2), timer_ctx.new_timer(3))
         });
         net.with_context(2, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(2),
-                    &mut t2
-                ),
-                None
-            );
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_secs(3),
-                    &mut t3
-                ),
-                None
-            );
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(2), &mut t2), None);
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_secs(3), &mut t3), None);
         });
 
         while !net.step().is_idle() && net.context(1).fired_timers.len() < 1
@@ -779,44 +704,19 @@ mod tests {
         let mut net = new_fake_network_with_latency(Some(Duration::from_millis(5)));
 
         // 1 sends 2 a request and schedules a timer.
-        let mut t11 = net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 1)
-        });
+        let mut t11 =
+            net.with_context(1, |FakeNetworkTestCtx { timer_ctx, .. }| timer_ctx.new_timer(1));
         net.with_context(1, |FakeNetworkTestCtx { frame_ctx, timer_ctx, .. }| {
             frame_ctx.push((), FakeNetworkTestCtx::request());
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_millis(3),
-                    &mut t11
-                ),
-                None
-            );
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_millis(3), &mut t11), None);
         });
         // 2 schedules some timers.
         let (mut t21, mut t22) = net.with_context(2, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            (
-                TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 1),
-                TimerContext::<MonotonicTimer>::new_timer(timer_ctx, 2),
-            )
+            (timer_ctx.new_timer(1), timer_ctx.new_timer(2))
         });
         net.with_context(2, |FakeNetworkTestCtx { timer_ctx, .. }| {
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_millis(7),
-                    &mut t22
-                ),
-                None
-            );
-            assert_eq!(
-                TimerContext::<MonotonicTimer>::schedule_timer(
-                    timer_ctx,
-                    Duration::from_millis(10),
-                    &mut t21
-                ),
-                None
-            );
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_millis(7), &mut t22), None);
+            assert_eq!(timer_ctx.schedule_timer(Duration::from_millis(10), &mut t21), None);
         });
 
         // Order of expected events is as follows:

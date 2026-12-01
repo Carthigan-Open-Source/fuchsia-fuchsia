@@ -17,7 +17,7 @@ use netstack3_base::sync::{Mutex, RwLock};
 use netstack3_base::{
     BroadcastIpExt, ChecksumOffloadSpec, CoreTimerContext, Device, DeviceIdContext,
     ErrorAndSerializer, EventContext, FrameDestination, GsoInfo, HandleableTimer, LinkDevice,
-    MonotonicTimer, NestedIntoCoreTimerCtx, NetworkParsingContext, NetworkSerializer, PacketType,
+    NestedIntoCoreTimerCtx, NetworkParsingContext, NetworkSerializer, PacketType,
     ReceivableFrameMeta, RecvFrameContext, RecvIpFrameMeta, ResourceCounterContext, RngContext,
     SendFrameError, SendFrameErrorReason, SendableFrameMeta, TimerContext, TimerHandler,
     TxMetadataBindingsTypes, WeakDeviceIdentifier, WrapBroadcastMarker,
@@ -50,10 +50,10 @@ const ETHERNET_HDR_LEN_NO_TAG_U32: u32 = ETHERNET_HDR_LEN_NO_TAG as u32;
 
 /// The execution context for an Ethernet device provided by bindings.
 pub trait EthernetIpLinkDeviceBindingsContext:
-    RngContext + TimerContext<MonotonicTimer> + DeviceLayerTypes + TxMetadataBindingsTypes
+    RngContext + TimerContext + DeviceLayerTypes + TxMetadataBindingsTypes
 {
 }
-impl<BC: RngContext + TimerContext<MonotonicTimer> + DeviceLayerTypes + TxMetadataBindingsTypes>
+impl<BC: RngContext + TimerContext + DeviceLayerTypes + TxMetadataBindingsTypes>
     EthernetIpLinkDeviceBindingsContext for BC
 {
 }
@@ -929,7 +929,7 @@ impl DeviceStateSpec for EthernetLinkDevice {
 
     fn new_device_state<
         CC: CoreTimerContext<Self::TimerId<CC::WeakDeviceId>, BC> + DeviceIdContext<Self>,
-        BC: DeviceLayerTypes + TimerContext<MonotonicTimer>,
+        BC: DeviceLayerTypes + TimerContext,
     >(
         bindings_ctx: &mut BC,
         self_id: CC::WeakDeviceId,

@@ -38,8 +38,8 @@ use netstack3_base::{
     InstantBindingsTypes, InstantContext, IpDeviceAddr, LinkDevice, LocalFrameDestination,
     MarkDomain, Marks, MatcherBindingsTypes, NetworkParsingContext, NotFoundError, PacketType,
     ReferenceNotifiers, RemoveResourceResult, RemoveResourceResultWithContext, RngContext,
-    SocketDiagnosticsSeed, TimerBindingsTypes, TimerContext, TimerHandler, TimerType,
-    TxMetadataBindingsTypes, WorkQueueReport,
+    SocketDiagnosticsSeed, TimerBindingsTypes, TimerContext, TimerHandler, TxMetadataBindingsTypes,
+    WorkQueueReport,
 };
 use netstack3_datagram::PendingDatagramSocketError;
 use netstack3_device::ethernet::{
@@ -906,39 +906,30 @@ impl WithFakeFrameContext<DispatchedFrame> for FakeBindingsCtx {
 impl InstantBindingsTypes for FakeBindingsCtx {
     type Instant = FakeInstant;
     type AtomicInstant = FakeAtomicInstant;
-    type BootInstant = FakeInstant;
 }
 
 impl InstantContext for FakeBindingsCtx {
     fn now(&self) -> FakeInstant {
         self.with_inner(|ctx| ctx.now())
     }
-
-    fn boot_now(&self) -> FakeInstant {
-        self.with_inner(|ctx| ctx.boot_now())
-    }
 }
 
 impl TimerBindingsTypes for FakeBindingsCtx {
-    type Timer<T: TimerType> = <FakeTimerCtx<TimerId<Self>> as TimerBindingsTypes>::Timer<T>;
+    type Timer = <FakeTimerCtx<TimerId<Self>> as TimerBindingsTypes>::Timer;
     type DispatchId = TimerId<Self>;
     type UniqueTimerId = <FakeTimerCtx<TimerId<Self>> as TimerBindingsTypes>::UniqueTimerId;
 }
 
-impl<T> TimerContext<T> for FakeBindingsCtx
-where
-    T: TimerType<Instant<Self> = FakeInstant, Instant<FakeTimerCtx<TimerId<Self>>> = FakeInstant>,
-    FakeTimerCtx<TimerId<Self>>: TimerContext<T>,
-{
-    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<T> {
-        self.with_inner_mut(|ctx| TimerContext::<T>::new_timer(&mut ctx.timers, id))
+impl TimerContext for FakeBindingsCtx {
+    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
+        self.with_inner_mut(|ctx| ctx.new_timer(id))
     }
 
     fn schedule_timer_instant(
         &mut self,
-        time: FakeInstant,
-        timer: &mut Self::Timer<T>,
-    ) -> Option<FakeInstant> {
+        time: Self::Instant,
+        timer: &mut Self::Timer,
+    ) -> Option<Self::Instant> {
         // Filter out conntrack GC timers. We don't need conntrack GC in most
         // tests, and this causes issues with tests that are expecting the
         // netstack to quiesce.
@@ -950,21 +941,19 @@ where
             }
             _ => {}
         }
-        self.with_inner_mut(|ctx| {
-            TimerContext::<T>::schedule_timer_instant(&mut ctx.timers, time, timer)
-        })
+        self.with_inner_mut(|ctx| ctx.schedule_timer_instant(time, timer))
     }
 
-    fn cancel_timer(&mut self, timer: &mut Self::Timer<T>) -> Option<FakeInstant> {
-        self.with_inner_mut(|ctx| TimerContext::<T>::cancel_timer(&mut ctx.timers, timer))
+    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
+        self.with_inner_mut(|ctx| ctx.cancel_timer(timer))
     }
 
-    fn scheduled_instant(&self, timer: &mut Self::Timer<T>) -> Option<FakeInstant> {
-        self.with_inner(|ctx| TimerContext::<T>::scheduled_instant(&ctx.timers, timer))
+    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
+        self.with_inner_mut(|ctx| ctx.scheduled_instant(timer))
     }
 
-    fn unique_timer_id(&self, timer: &Self::Timer<T>) -> Self::UniqueTimerId {
-        self.with_inner(|ctx| TimerContext::<T>::unique_timer_id(&ctx.timers, timer))
+    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
+        self.with_inner_mut(|ctx| ctx.unique_timer_id(timer))
     }
 }
 

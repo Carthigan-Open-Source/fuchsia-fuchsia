@@ -5,7 +5,6 @@
 use std::cmp;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
-use std::marker::PhantomData;
 use std::sync::atomic::{self, AtomicI64, AtomicUsize};
 use std::sync::{Arc, Weak};
 
@@ -13,7 +12,6 @@ use async_utils::futures::YieldToExecutorOnce;
 use fuchsia_async as fasync;
 use futures::{FutureExt, StreamExt as _};
 use log::{trace, warn};
-use netstack3_core::MonotonicTimer;
 
 use crate::bindings::sync::CoreMutex;
 use crate::bindings::util::{NeedsDataNotifier, NeedsDataWatcher, ScopeExt as _};
@@ -78,7 +76,7 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
     }
 
     /// Creates a new timer with identifier `dispatch` on this `dispatcher`.
-    pub(crate) fn new_timer(&self, dispatch: T) -> Timer<T, MonotonicTimer> {
+    pub(crate) fn new_timer(&self, dispatch: T) -> Timer<T> {
         let _: usize = self.inner.timer_count.fetch_add(1, atomic::Ordering::SeqCst);
         Timer {
             heap: Arc::clone(&self.inner),
@@ -88,7 +86,6 @@ impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T> {
                 gc_generation: AtomicUsize::new(0),
             }),
             _no_clone: NoCloneGuard,
-            _timer_type: PhantomData,
         }
     }
 
@@ -397,17 +394,11 @@ struct TimerState<T> {
 /// This type is preventing [`Timer`] from evolving poorly and deriving `Clone`.
 struct NoCloneGuard;
 
-/// A timer handle created by [`TimerDispatcher`].
-///
-/// `T` is the dispatch ID yielded when the timer fires, and `TT` is the
-/// [`TimerType`](netstack3_core::TimerType) marker identifying the timer's
-/// timeline and wake behavior.
-pub(crate) struct Timer<T, TT> {
+pub(crate) struct Timer<T> {
     state: Arc<TimerState<T>>,
     heap: Arc<TimerDispatcherInner<T>>,
     /// This type must not become Clone, see explanation in [`Timer::schedule`].
     _no_clone: NoCloneGuard,
-    _timer_type: PhantomData<fn() -> TT>,
 }
 
 pub(crate) struct UniqueTimerId<T>(Weak<TimerState<T>>);
@@ -422,12 +413,12 @@ impl<T> PartialEq for UniqueTimerId<T> {
 
 impl<T> Eq for UniqueTimerId<T> {}
 
-impl<T, TT> Debug for Timer<T, TT> {
+impl<T> Debug for Timer<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Many structs in core that use timers are self-referential so we need
         // to be careful in the Debug impl here, especially around the opaque
         // type T.
-        let Self { state, heap: _, _no_clone: _, _timer_type: _ } = self;
+        let Self { state, heap: _, _no_clone: _ } = self;
         let TimerState { scheduled, dispatch: _, gc_generation: _ } = &**state;
         let scheduled = ScheduledInstant::new(fasync::MonotonicInstant::from_nanos(
             scheduled.load(atomic::Ordering::Relaxed),
@@ -436,14 +427,14 @@ impl<T, TT> Debug for Timer<T, TT> {
     }
 }
 
-impl<T, TT> Drop for Timer<T, TT> {
+impl<T> Drop for Timer<T> {
     fn drop(&mut self) {
         let _: Option<ScheduledInstant> = self.cancel();
         let _: usize = self.heap.timer_count.fetch_sub(1, atomic::Ordering::SeqCst);
     }
 }
 
-impl<T, TT> Timer<T, TT> {
+impl<T> Timer<T> {
     pub(crate) fn schedule(&mut self, when: fasync::MonotonicInstant) -> Option<ScheduledInstant> {
         let prev = self.state.scheduled.swap(when.into_nanos(), atomic::Ordering::SeqCst);
         let prev = fasync::MonotonicInstant::from_nanos(prev);

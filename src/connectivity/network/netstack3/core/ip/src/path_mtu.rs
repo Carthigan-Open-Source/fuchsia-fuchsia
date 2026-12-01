@@ -14,7 +14,7 @@ use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersionMarker, Ipv4Mtu, Ipv6
 use netstack3_base::socket::SocketIpAddr;
 use netstack3_base::{
     CoreTimerContext, HandleableTimer, IcmpIpExt, Icmpv4ErrorCode, Icmpv6ErrorCode, Instant,
-    InstantBindingsTypes, IpDeviceAddr, MonotonicTimer, TimerBindingsTypes, TimerContext,
+    InstantBindingsTypes, IpDeviceAddr, TimerBindingsTypes, TimerContext,
 };
 use packet_formats::icmp::{IcmpDestUnreachable, Icmpv4DestUnreachableCode};
 
@@ -65,8 +65,8 @@ pub trait PmtuBindingsTypes: TimerBindingsTypes + InstantBindingsTypes {}
 impl<BT> PmtuBindingsTypes for BT where BT: TimerBindingsTypes + InstantBindingsTypes {}
 
 /// The bindings execution context for path MTU discovery.
-trait PmtuBindingsContext: PmtuBindingsTypes + TimerContext<MonotonicTimer> {}
-impl<BC> PmtuBindingsContext for BC where BC: PmtuBindingsTypes + TimerContext<MonotonicTimer> {}
+trait PmtuBindingsContext: PmtuBindingsTypes + TimerContext {}
+impl<BC> PmtuBindingsContext for BC where BC: PmtuBindingsTypes + TimerContext {}
 
 /// A handler for incoming PMTU events.
 ///
@@ -90,7 +90,7 @@ pub trait PmtuHandler<I: Ip, BC> {
 
 fn maybe_schedule_timer<BC: PmtuBindingsContext>(
     bindings_ctx: &mut BC,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
     cache_is_empty: bool,
 ) {
     // Only attempt to create the next maintenance task if we still have
@@ -186,10 +186,10 @@ impl<M, I: Instant> PmtuCacheData<M, I> {
 /// A path MTU cache.
 pub struct PmtuCache<I: Ip, BT: PmtuBindingsTypes> {
     cache: LruCache<PmtuCacheKey<I::Addr>, PmtuCacheData<I::Mtu, BT::Instant>>,
-    timer: BT::Timer<MonotonicTimer>,
+    timer: BT::Timer,
 }
 
-impl<I: Ip, BC: PmtuBindingsTypes + TimerContext<MonotonicTimer>> PmtuCache<I, BC> {
+impl<I: Ip, BC: PmtuBindingsTypes + TimerContext> PmtuCache<I, BC> {
     pub(crate) fn new<CC: CoreTimerContext<PmtuTimerId<I>, BC>>(bindings_ctx: &mut BC) -> Self {
         Self {
             cache: LruCache::new(MAX_ENTRIES),

@@ -66,7 +66,7 @@ impl DeviceStateSpec for BlackholeDevice {
     fn new_device_state<
         CC: netstack3_base::CoreTimerContext<Self::TimerId<CC::WeakDeviceId>, BC>
             + netstack3_base::DeviceIdContext<Self>,
-        BC: crate::DeviceLayerTypes + netstack3_base::TimerContext<netstack3_base::MonotonicTimer>,
+        BC: crate::DeviceLayerTypes + netstack3_base::TimerContext,
     >(
         _bindings_ctx: &mut BC,
         _self_id: CC::WeakDeviceId,

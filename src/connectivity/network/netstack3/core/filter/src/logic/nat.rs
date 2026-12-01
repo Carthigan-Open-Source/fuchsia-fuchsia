@@ -1254,7 +1254,7 @@ mod tests {
     use net_types::ip::{AddrSubnet, Ipv4};
     use netstack3_base::testutil::FakeMatcherDeviceId;
     use netstack3_base::{
-        IntoCoreTimerCtx, Mark, MarkDomain, MarkMatcher, MarkMatchers, Marks, MonotonicTimer,
+        IntoCoreTimerCtx, Mark, MarkDomain, MarkMatcher, MarkMatchers, Marks,
         NetworkSerializationContext, PacketType, TimerContext,
     };
     use packet::{EmptyBuf, NestablePacketBuilder as _, NestableSerializer as _, Serializer};
@@ -1293,7 +1293,7 @@ mod tests {
 
     impl<I, A, BC> ConnectionExclusive<I, NatConfig<I, A, BC>, BC>
     where
-        BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
+        BC: FilterBindingsTypes + TimerContext,
         I: FilterIpExt,
     {
         fn from_packet<P: IpPacket<I>>(bindings_ctx: &BC, packet: &P) -> Self {
@@ -1307,7 +1307,7 @@ mod tests {
 
     impl<A, BC> ConnectionExclusive<Ipv4, NatConfig<Ipv4, A, BC>, BC>
     where
-        BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
+        BC: FilterBindingsTypes + TimerContext,
     {
         fn with_reply_tuple(bindings_ctx: &BC, which: ReplyTuplePort, port: u16) -> Self {
             Self::from_packet(bindings_ctx, &packet_with_port(which, port).reply())

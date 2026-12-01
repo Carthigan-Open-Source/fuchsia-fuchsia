@@ -20,7 +20,7 @@ use net_types::ip::{
 };
 use netstack3_base::{
     AnyDevice, CoreTimerContext, DeviceIdContext, EventContext, HandleableTimer,
-    InstantBindingsTypes, IpAddressId as _, IpDeviceAddressIdContext, MonotonicTimer, RngContext,
+    InstantBindingsTypes, IpAddressId as _, IpDeviceAddressIdContext, RngContext,
     StrongDeviceIdentifier as _, TimerBindingsTypes, TimerContext, WeakDeviceIdentifier,
 };
 use packet_formats::icmp::ndp::NeighborSolicitation;
@@ -402,7 +402,7 @@ pub enum DadState<I: DadIpExt, BT: DadBindingsTypes> {
     /// period.
     Announcing {
         /// The timer used to schedule DAD operations in the future.
-        timer: BT::Timer<MonotonicTimer>,
+        timer: BT::Timer,
         /// Announcing state specific to the given IP version.
         ip_specific_state: I::AnnouncingState,
     },
@@ -415,7 +415,7 @@ pub enum DadState<I: DadIpExt, BT: DadBindingsTypes> {
         /// are no more probes to send and DAD may resolve.
         dad_transmits_remaining: Option<NonZeroU16>,
         /// The timer used to schedule DAD operations in the future.
-        timer: BT::Timer<MonotonicTimer>,
+        timer: BT::Timer,
         /// Probing state specific to the given IP version.
         ip_specific_state: I::TentativeState,
         /// The (optional) delay to wait before starting to send DAD probes.
@@ -511,15 +511,12 @@ impl<BT> DadBindingsTypes for BT where BT: TimerBindingsTypes + InstantBindingsT
 
 /// The bindings execution context for DAD.
 pub trait DadBindingsContext<I: Ip, D>:
-    DadBindingsTypes
-    + TimerContext<MonotonicTimer>
-    + EventContext<IpDeviceEvent<D, I, Self::Instant>>
-    + RngContext
+    DadBindingsTypes + TimerContext + EventContext<IpDeviceEvent<D, I, Self::Instant>> + RngContext
 {
 }
 impl<I: Ip, D, BC> DadBindingsContext<I, D> for BC where
     BC: DadBindingsTypes
-        + TimerContext<MonotonicTimer>
+        + TimerContext
         + EventContext<IpDeviceEvent<D, I, Self::Instant>>
         + RngContext
 {
@@ -836,7 +833,7 @@ fn run_tentative_step<
     addr: &CC::AddressId,
     retrans_timer_data: &I::RetransmitTimerData,
     dad_transmits_remaining: &mut Option<NonZeroU16>,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
     ip_specific_state: &mut I::TentativeState,
     probe_wait: &mut Option<Duration>,
 ) -> (Option<I::SendData>, DadStateChangeFromTentative<I>) {
@@ -960,12 +957,12 @@ enum DadStateChangeFromAnnouncing {
 /// Returns the `Ipv4DadSendData` for the announcement that should be sent, and
 /// [`DadStateChangeFromAnnouncing`] if the state machine needs to transition
 /// into a new new state.
-fn run_ipv4_announcing_step<BC: TimerContext<MonotonicTimer>>(
+fn run_ipv4_announcing_step<BC: TimerContext>(
     bindings_ctx: &mut BC,
     device_id: impl Debug,
     addr: Ipv4Addr,
     ip_specific_state: &mut Ipv4AnnouncingDadState,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
 ) -> (Ipv4DadSendData, DadStateChangeFromAnnouncing) {
     let Ipv4AnnouncingDadState { announcements_remaining } = ip_specific_state;
 
@@ -994,9 +991,9 @@ fn run_ipv4_announcing_step<BC: TimerContext<MonotonicTimer>>(
 }
 
 /// Schedules a [`DadTimer`], panicking if it was already scheduled.
-fn schedule_dad_timer<BC: TimerContext<MonotonicTimer>>(
+fn schedule_dad_timer<BC: TimerContext>(
     bindings_ctx: &mut BC,
-    timer: &mut BC::Timer<MonotonicTimer>,
+    timer: &mut BC::Timer,
     duration: Duration,
     addr: impl Debug,
     device_id: impl Debug,
@@ -2336,8 +2333,7 @@ mod tests {
         skip_probe_wait::<I>(core_ctx, bindings_ctx);
 
         assert_matches!(core_ctx.state.state, DadState::Tentative { .. });
-        let unique_timer_id =
-            TimerContext::<MonotonicTimer>::unique_timer_id(bindings_ctx, &old_timer);
+        let unique_timer_id = bindings_ctx.unique_timer_id(&old_timer);
         old_timer.dispatch_id.handle(core_ctx, bindings_ctx, unique_timer_id);
         assert_matches!(core_ctx.state.state, DadState::Tentative { .. });
 
@@ -2348,12 +2344,8 @@ mod tests {
             DadState::Tentative { timer, .. } => timer.clone()
         );
         // Pretend we're firing this thing.
-        assert_matches!(
-            TimerContext::<MonotonicTimer>::cancel_timer(bindings_ctx, &mut new_timer),
-            Some(_)
-        );
-        let unique_timer_id =
-            TimerContext::<MonotonicTimer>::unique_timer_id(bindings_ctx, &new_timer);
+        assert_matches!(bindings_ctx.cancel_timer(&mut new_timer), Some(_));
+        let unique_timer_id = bindings_ctx.unique_timer_id(&new_timer);
         new_timer.dispatch_id.handle(core_ctx, bindings_ctx, unique_timer_id);
         match I::VERSION {
             IpVersion::V4 => assert_matches!(core_ctx.state.state, DadState::Announcing { .. }),

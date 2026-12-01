@@ -30,10 +30,9 @@ use netstack3_base::{
     AnyDevice, AssignedAddrIpExt, Counter, CounterCollectionSpec, DeferredResourceRemovalContext,
     DeviceIdContext, EventContext, ExistsError, HandleableTimer, Instant, InstantBindingsTypes,
     InstantContext, IpAddressId, IpDeviceAddr, IpDeviceAddressIdContext, IpExt, Ipv4DeviceAddr,
-    Ipv6DeviceAddr, MonotonicTimer, NetworkSerializer, NotFoundError,
-    RemoveResourceResultWithContext, ResourceCounterContext, RngContext, SendFrameError,
-    StrongDeviceIdentifier, TimerContext, TimerHandler, TxMetadataBindingsTypes,
-    WeakDeviceIdentifier, WeakIpAddressId,
+    Ipv6DeviceAddr, NetworkSerializer, NotFoundError, RemoveResourceResultWithContext,
+    ResourceCounterContext, RngContext, SendFrameError, StrongDeviceIdentifier, TimerContext,
+    TimerHandler, TxMetadataBindingsTypes, WeakDeviceIdentifier, WeakIpAddressId,
 };
 use netstack3_filter::ProofOfEgressCheck;
 use packet::BufferMut;
@@ -503,7 +502,7 @@ impl<DeviceId, I: Ip, Instant> IpDeviceEvent<DeviceId, I, Instant> {
 pub trait IpDeviceBindingsContext<I: IpDeviceIpExt, D: StrongDeviceIdentifier>:
     IpDeviceStateBindingsTypes
     + DeferredResourceRemovalContext
-    + TimerContext<MonotonicTimer>
+    + TimerContext
     + RngContext
     + EventContext<IpDeviceEvent<D, I, <Self as InstantBindingsTypes>::Instant>>
 {
@@ -513,7 +512,7 @@ impl<
     I: IpDeviceIpExt,
     BC: IpDeviceStateBindingsTypes
         + DeferredResourceRemovalContext
-        + TimerContext<MonotonicTimer>
+        + TimerContext
         + RngContext
         + EventContext<IpDeviceEvent<D, I, <Self as InstantBindingsTypes>::Instant>>,
 > IpDeviceBindingsContext<I, D> for BC

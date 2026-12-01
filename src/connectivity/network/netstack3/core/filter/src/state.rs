@@ -17,7 +17,7 @@ use derivative::Derivative;
 use net_types::ip::{GenericOverIp, Ip};
 use netstack3_base::{
     CoreTimerContext, GsoInfo, Inspectable, InspectableValue, Inspector as _, MarkDomain, Marks,
-    MatcherBindingsTypes, MonotonicTimer, PacketType, TimerContext,
+    MatcherBindingsTypes, PacketType, TimerContext,
 };
 use packet_formats::ip::IpExt;
 
@@ -529,7 +529,7 @@ pub struct State<I: IpExt, A, BT: FilterBindingsTypes> {
 impl<I, A, BC> State<I, A, BC>
 where
     I: IpExt,
-    BC: FilterBindingsTypes + TimerContext<MonotonicTimer>,
+    BC: FilterBindingsTypes + TimerContext,
 {
     /// Create a new State.
     pub fn new<CC: CoreTimerContext<FilterTimerId<I>, BC>>(bindings_ctx: &mut BC) -> Self {

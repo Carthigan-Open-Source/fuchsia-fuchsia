@@ -75,117 +75,42 @@ pub trait AtomicInstant<I: Instant>: Debug {
     fn store_max(&self, instant: I, ordering: Ordering);
 }
 
-/// Trait defining the `Instant` types provided by bindings' [`InstantContext`]
+/// Trait defining the `Instant` type provided by bindings' [`InstantContext`]
 /// implementation.
 ///
-/// It is a separate trait from `InstantContext` so the types stand by
-/// themselves to be stored at rest in core structures.
+/// It is a separate trait from `InstantContext` so the type stands by itself to
+/// be stored at rest in core structures.
 pub trait InstantBindingsTypes {
-    /// The type of an instant on the monotonic timeline.
+    /// The type of an instant in time.
     ///
-    /// Monotonic time pauses while the system is suspended. This type may
-    /// represent real-world monotonic time or may be faked in testing using a
-    /// fake clock.
+    /// All time is measured using `Instant`s, including scheduling timers
+    /// through [`TimerContext`]. This type may represent some sort of
+    /// real-world time (e.g., [`std::time::Instant`]), or may be faked in
+    /// testing using a fake clock.
     type Instant: Instant + 'static;
 
     /// An atomic representation of [`Self::Instant`].
     type AtomicInstant: AtomicInstant<Self::Instant>;
-
-    /// The type of an instant on the boot timeline.
-    ///
-    /// Boot time continues advancing while the system is suspended.
-    type BootInstant: Instant + 'static;
 }
 
-/// A context that provides access to monotonic and boot clocks.
+/// A context that provides access to a monotonic clock.
 pub trait InstantContext: InstantBindingsTypes {
-    /// Returns the current monotonic instant.
+    /// Returns the current instant.
     ///
     /// `now` guarantees that two subsequent calls to `now` will return
     /// monotonically non-decreasing values.
     fn now(&self) -> Self::Instant;
 
-    /// Returns the current monotonic instant, as an [`Self::AtomicInstant`].
+    /// Returns the current instant, as an [`Self::AtomicInstant`].
     fn now_atomic(&self) -> Self::AtomicInstant {
         Self::AtomicInstant::new(self.now())
-    }
-
-    /// Returns the current boot instant.
-    ///
-    /// Unlike [`Self::now`], the boot timeline continues advancing while the
-    /// system is suspended.
-    fn boot_now(&self) -> Self::BootInstant;
-}
-
-mod private {
-    pub trait Sealed {}
-}
-
-/// Marker trait for the type of a timer.
-pub trait TimerType: private::Sealed {
-    /// The instant type used by timers of this type.
-    type Instant<BT: InstantBindingsTypes + ?Sized>: Instant + 'static;
-
-    /// Whether timers of this type wake the system from suspension when they
-    /// expire.
-    const WAKES_SYSTEM: bool;
-
-    /// Returns the current instant on this timer's timeline.
-    fn now<BC: InstantContext + ?Sized>(ctx: &BC) -> Self::Instant<BC>;
-}
-
-/// Marker type for timers on the monotonic timeline.
-///
-/// Monotonic timers do not advance while the system is suspended and do not
-/// wake the system.
-pub enum MonotonicTimer {}
-
-impl private::Sealed for MonotonicTimer {}
-impl TimerType for MonotonicTimer {
-    type Instant<BT: InstantBindingsTypes + ?Sized> = BT::Instant;
-    const WAKES_SYSTEM: bool = false;
-
-    fn now<BC: InstantContext + ?Sized>(ctx: &BC) -> BC::Instant {
-        ctx.now()
-    }
-}
-
-/// Marker type for timers on the boot timeline.
-///
-/// Boot timers continue advancing while the system is suspended, but do not
-/// wake the system when they expire.
-pub enum BootTimer {}
-
-impl private::Sealed for BootTimer {}
-impl TimerType for BootTimer {
-    type Instant<BT: InstantBindingsTypes + ?Sized> = BT::BootInstant;
-    const WAKES_SYSTEM: bool = false;
-
-    fn now<BC: InstantContext + ?Sized>(ctx: &BC) -> BC::BootInstant {
-        ctx.boot_now()
-    }
-}
-
-/// Marker type for wake timers on the boot timeline.
-///
-/// Wake timers continue advancing while the system is suspended and wake the
-/// system when they expire.
-pub enum WakeTimer {}
-
-impl private::Sealed for WakeTimer {}
-impl TimerType for WakeTimer {
-    type Instant<BT: InstantBindingsTypes + ?Sized> = BT::BootInstant;
-    const WAKES_SYSTEM: bool = true;
-
-    fn now<BC: InstantContext + ?Sized>(ctx: &BC) -> BC::BootInstant {
-        ctx.boot_now()
     }
 }
 
 /// Opaque types provided by bindings used by [`TimerContext`].
 pub trait TimerBindingsTypes {
-    /// State for a timer of type `T` created through [`TimerContext`].
-    type Timer<T: TimerType>: Debug + Send + Sync;
+    /// State for a timer created through [`TimerContext`].
+    type Timer: Debug + Send + Sync;
     /// The type used to dispatch fired timers from bindings to core.
     type DispatchId: Clone;
     /// A value that uniquely identifiers a `Timer`. It is given along with the
@@ -196,7 +121,7 @@ pub trait TimerBindingsTypes {
 }
 
 /// A context providing time scheduling to core.
-pub trait TimerContext<T: TimerType>: InstantContext + TimerBindingsTypes {
+pub trait TimerContext: InstantContext + TimerBindingsTypes {
     /// Creates a new timer that dispatches `id` back to core when fired.
     ///
     /// Creating a new timer is an expensive operation and should be used
@@ -204,24 +129,24 @@ pub trait TimerContext<T: TimerType>: InstantContext + TimerBindingsTypes {
     /// schedule/reschedule it as needed. For modules with very dynamic timers,
     /// a [`LocalTimerHeap`] tied to a larger `Timer` might be a better
     /// alternative than creating many timers.
-    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<T>;
+    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer;
 
     /// Schedule a timer to fire at some point in the future.
     /// Returns the previously scheduled instant, if this timer was scheduled.
     fn schedule_timer_instant(
         &mut self,
-        time: T::Instant<Self>,
-        timer: &mut Self::Timer<T>,
-    ) -> Option<T::Instant<Self>>;
+        time: Self::Instant,
+        timer: &mut Self::Timer,
+    ) -> Option<Self::Instant>;
 
     /// Like [`schedule_timer_instant`] but schedules a time for `duration` in
     /// the future.
     fn schedule_timer(
         &mut self,
         duration: Duration,
-        timer: &mut Self::Timer<T>,
-    ) -> Option<T::Instant<Self>> {
-        self.schedule_timer_instant(T::now(self).checked_add(duration).unwrap(), timer)
+        timer: &mut Self::Timer,
+    ) -> Option<Self::Instant> {
+        self.schedule_timer_instant(self.now().checked_add(duration).unwrap(), timer)
     }
 
     /// Cancel a timer.
@@ -236,16 +161,16 @@ pub trait TimerContext<T: TimerType>: InstantContext + TimerBindingsTypes {
     /// scheduled this timer. If `Some` is observed, however, then the
     /// `TimerContext` guarantees this `timer` will *not* fire until
     ///[`schedule_timer_instant`] is called to reschedule it.
-    fn cancel_timer(&mut self, timer: &mut Self::Timer<T>) -> Option<T::Instant<Self>>;
+    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant>;
 
     /// Get the instant a timer will fire, if one is scheduled.
-    fn scheduled_instant(&self, timer: &mut Self::Timer<T>) -> Option<T::Instant<Self>>;
+    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant>;
 
     /// Retrieves the timer id for `timer`.
     ///
     /// This can be used with [`TimerHandler::handle_timer`] to match a
     /// [`Self::Timer`] instance with a firing event.
-    fn unique_timer_id(&self, timer: &Self::Timer<T>) -> Self::UniqueTimerId;
+    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId;
 }
 
 /// A handler for timer firing events.
@@ -299,9 +224,9 @@ pub trait CoreTimerContext<T, BT: TimerBindingsTypes> {
     fn convert_timer(dispatch_id: T) -> BT::DispatchId;
 
     /// A helper function to create a new timer with the provided dispatch id.
-    fn new_timer<TT: TimerType>(bindings_ctx: &mut BT, dispatch_id: T) -> BT::Timer<TT>
+    fn new_timer(bindings_ctx: &mut BT, dispatch_id: T) -> BT::Timer
     where
-        BT: TimerContext<TT>,
+        BT: TimerContext,
     {
         bindings_ctx.new_timer(Self::convert_timer(dispatch_id))
     }
