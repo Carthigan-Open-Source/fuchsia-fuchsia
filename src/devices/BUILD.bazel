@@ -69,6 +69,7 @@ test_suite(
         "//src/devices/power/bin/odpm-util:tests",
         "//src/devices/power/bin/power-stats-util:tests",
         "//src/devices/power/drivers/fusb302:target_tests",
+        "//src/devices/pwm/bin/pwmctl:tests",
         "//src/devices/pwm/drivers/aml-pwm-init:target_tests",
         "//src/devices/pwm/drivers/pwm:target_tests",
         "//src/devices/radar/bin/radar-proxy:tests",
