@@ -783,19 +783,39 @@ When Bazel tests are exported to the GN build:
 
 ### Local development and `fx coverage`
 
-When running coverage locally at desk, uncommitted binaries have newly generated
-Build IDs that are not present on debuginfod servers.
+When developing or running coverage locally at desk, uncommitted binaries have
+newly generated Build IDs that are not present on debuginfod servers.
 
-To support local symbol correlation, `fx coverage` runs:
+1. **`fx build --host|--fuchsia_platform @//...`** (also invoked by `fx test`):
+   Attaches
+   `--aspects=//build/bazel/debug_symbols:aspects.bzl%generate_manifest`,
+   `--output_groups=+debug_symbol_files,+debug_symbol_manifest`, and
+   `--build_event_json_file=<bep_file>`, then runs:
 
-```bash
-python3 ${FUCHSIA_DIR}/build/bazel/scripts/copy_bazel_debug_symbols.py ${FUCHSIA_BUILD_DIR}
-```
+   ```none {:.devsite-disable-click-to-copy}
+   ./scripts/fuchsia-vendored-python -S \
+     "${FUCHSIA_DIR}/build/bazel/scripts/copy_bazel_debug_symbols.py" \
+     --bep-file <bep_file> "${FUCHSIA_BUILD_DIR}"
+   ```
 
-This script reads `bazel_host_tests.debug_symbols.json`, computes the GNU Build
-ID for each ELF binary, and copies or symlinks the unstripped binary into
-`${root_build_dir}/.build-id/xx/yyyyyyyy.debug`. Tooling such as `ffx coverage`
-and `llvm-profdata` then resolves these binaries via `.symbol-index.json`.
+   This populates `${root_build_dir}/.build-id/xx/yyyyyyyy.debug` directly
+   from the targets built in that Bazel invocation (including shared libraries
+   and non-test binaries).
+
+2. **`fx coverage` fallback (`--no-build` / `--test-output-dir`)**: When tests
+   are not freshly rebuilt via `fx build`, `fx coverage` runs:
+
+   ```none {:.devsite-disable-click-to-copy}
+   ./scripts/fuchsia-vendored-python -S \
+     "${FUCHSIA_DIR}/build/bazel/scripts/copy_bazel_debug_symbols.py" \
+     "${FUCHSIA_BUILD_DIR}"
+   ```
+
+   In this mode, the script reads `bazel_host_tests.debug_symbols.json` and
+   `bazel_device_tests.debug_symbols.json`, computes the GNU Build ID for each
+   ELF binary, and copies any missing unstripped binaries into
+   `${root_build_dir}/.build-id/xx/yyyyyyyy.debug` so `ffx coverage` and
+   `llvm-profdata` can resolve them via `.symbol-index.json`.
 
 ### FAQ
 

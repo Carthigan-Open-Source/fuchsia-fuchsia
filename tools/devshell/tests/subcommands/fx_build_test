@@ -209,12 +209,15 @@ EOF
 
   # fuchsia-vendored-python is used to run helper scripts like count-ninja-actions.py.
   # Make it a pass-through to the real host python in the test environment,
-  # except for bazel_test_packages.py, which needs a real Bazel output base, so
-  # its invocations are only recorded.
+  # except for bazel_test_packages.py and copy_bazel_debug_symbols.py, which
+  # need a real Bazel output base, so their invocations are only recorded.
   cat > "${BT_TEMP_DIR}/scripts/fuchsia-vendored-python.mock_side_effects" <<EOF
 for arg in "\$@"; do
   if [[ "\$arg" == */build/bazel/scripts/bazel_test_packages.py ]]; then
     echo "\$@" >> "${BT_TEMP_DIR}/bazel_test_packages.calls"
+    exit 0
+  elif [[ "\$arg" == */build/bazel/scripts/copy_bazel_debug_symbols.py ]]; then
+    echo "\$@" >> "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
     exit 0
   fi
 done
@@ -558,9 +561,13 @@ TEST_fx-build-with-bazel-label-with-config-host() {
     BT_EXPECT_FAIL grep -q "ninja" stdout.txt
     BT_EXPECT grep -q "bazel" stdout.txt
     BT_EXPECT grep -q "build" stdout.txt
+    BT_EXPECT grep -q -e "--aspects=//build/bazel/debug_symbols:aspects.bzl%generate_manifest" stdout.txt
+    BT_EXPECT grep -q -e "--output_groups=+debug_symbol_files,+debug_symbol_manifest" stdout.txt
+    BT_EXPECT grep -q -e "--build_event_json_file=" stdout.txt
     BT_EXPECT grep -q -e "--config=host" stdout.txt
     BT_EXPECT grep -q -e "--override_repository=gn_targets+=.*/build/bazel/tests_json.gn_targets" stdout.txt
     BT_EXPECT grep -q -e "@//src/foo" stdout.txt
+    BT_EXPECT grep -q -e "--bep-file" "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
     # Only device test packages are exported.
     BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/bazel_test_packages.calls"
 }
@@ -592,9 +599,13 @@ TEST_fx-build-with-bazel-label-after-fuchsia-platform() {
     BT_EXPECT grep -q -e "build/bazel/target_tests:target_tests.bazel_inputs" stdout.txt
     BT_EXPECT grep -q "bazel" stdout.txt
     BT_EXPECT grep -q "build" stdout.txt
+    BT_EXPECT grep -q -e "--aspects=//build/bazel/debug_symbols:aspects.bzl%generate_manifest" stdout.txt
+    BT_EXPECT grep -q -e "--output_groups=+debug_symbol_files,+debug_symbol_manifest" stdout.txt
+    BT_EXPECT grep -q -e "--build_event_json_file=" stdout.txt
     BT_EXPECT grep -q -e "--config=fuchsia_platform" stdout.txt
     BT_EXPECT grep -q -e "--override_repository=gn_targets+=.*/build/bazel/tests_json.gn_targets" stdout.txt
     BT_EXPECT grep -q -e "@//src/foo" stdout.txt
+    BT_EXPECT grep -q -e "--bep-file" "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
     # The packages that Bazel rebuilt are exported for `fx test`.
     BT_EXPECT grep -q -e "--incremental" "${BT_TEMP_DIR}/bazel_test_packages.calls"
 }
@@ -618,6 +629,40 @@ TEST_fx-build-export-test-package-requires-fuchsia-platform() {
     BT_EXPECT_FILE_CONTAINS stderr.txt "ERROR: --export-test-package requires --fuchsia_platform."
 }
 
+TEST_fx-build-with-bazel-failure-skips-debug-symbols() {
+    setup_build_test
+    local -r fail_tmp="${BT_TEMP_DIR}/bazel_fail_tmp"
+    mkdir -p "${fail_tmp}"
+    echo "1" > "${bazel}.mock_status"
+    BT_EXPECT_FAIL env TMPDIR="${fail_tmp}" "${fx}" build --host @//src/foo ">" stdout.txt "2>" stderr.txt
+    BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
+    BT_EXPECT_EQ "$(find "${fail_tmp}" -name 'fx_build_bazel_bep.*')" ""
+}
+
+TEST_fx-build-with-bazel-caller-bep-file() {
+    setup_build_test
+    export FX_BUILD_DRY_RUN=1
+    local -r bep_tmp="${BT_TEMP_DIR}/bazel_caller_tmp"
+    local -r caller_bep_eq="${bep_tmp}/caller_eq.json"
+    local -r caller_bep_arg="${bep_tmp}/caller_arg.json"
+    mkdir -p "${bep_tmp}"
+    touch "${caller_bep_eq}" "${caller_bep_arg}"
+
+    BT_EXPECT env TMPDIR="${bep_tmp}" "${fx}" build --host @//src/foo -- "--build_event_json_file=${caller_bep_eq}" ">" stdout_eq.txt
+    BT_EXPECT_EQ "$(grep -v '\[main_build\.py\] Running: ' stdout_eq.txt | grep -o -e "--build_event_json_file" | wc -l)" "1"
+    BT_EXPECT grep -q -e "--build_event_json_file=${caller_bep_eq}" stdout_eq.txt
+    BT_EXPECT grep -q -e "--bep-file ${caller_bep_eq}" "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
+    BT_EXPECT_FILE_EXISTS "${caller_bep_eq}"
+    BT_EXPECT_EQ "$(find "${bep_tmp}" -name 'fx_build_bazel_bep.*')" ""
+
+    : > "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
+    BT_EXPECT env TMPDIR="${bep_tmp}" "${fx}" build --host @//src/foo -- --build_event_json_file "${caller_bep_arg}" ">" stdout_arg.txt
+    BT_EXPECT_EQ "$(grep -v '\[main_build\.py\] Running: ' stdout_arg.txt | grep -o -e "--build_event_json_file" | wc -l)" "1"
+    BT_EXPECT grep -q -e "--build_event_json_file ${caller_bep_arg}" stdout_arg.txt
+    BT_EXPECT grep -q -e "--bep-file ${caller_bep_arg}" "${BT_TEMP_DIR}/copy_bazel_debug_symbols.calls"
+    BT_EXPECT_FILE_EXISTS "${caller_bep_arg}"
+    BT_EXPECT_EQ "$(find "${bep_tmp}" -name 'fx_build_bazel_bep.*')" ""
+}
 TEST_fx-build-with-bazel-label-before-fuchsia-platform() {
     setup_build_test
     export FX_BUILD_DRY_RUN=1

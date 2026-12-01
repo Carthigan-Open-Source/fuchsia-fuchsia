@@ -107,8 +107,14 @@ function main() {
     echo "Using existing test output directory: ${test_output_dir}"
   fi
 
-  # Ensure debug symbols for pure Bazel tests are registered into .build-id/ before exporting coverage.
-  "${PREBUILT_PYTHON3}" "${FUCHSIA_DIR}/build/bazel/scripts/copy_bazel_debug_symbols.py" "${FUCHSIA_BUILD_DIR}" 2>/dev/null || true
+  # Ensure debug symbols for pure Bazel tests are registered into .build-id/ before exporting coverage
+  # (covering runs with --no-build or --test-output-dir when `fx build` was not just invoked).
+  if [[ -f "${FUCHSIA_BUILD_DIR}/bazel_host_tests.debug_symbols.json" || \
+        -f "${FUCHSIA_BUILD_DIR}/bazel_device_tests.debug_symbols.json" ]]; then
+    "${FUCHSIA_DIR}/scripts/fuchsia-vendored-python" -S \
+      "${FUCHSIA_DIR}/build/bazel/scripts/copy_bazel_debug_symbols.py" \
+      "${FUCHSIA_BUILD_DIR}"
+  fi
 
   # Check if any .profraw files were generated before invoking ffx coverage.
   if [[ -z "$(find "${test_output_dir}" -name "*.profraw" -print -quit)" ]]; then
