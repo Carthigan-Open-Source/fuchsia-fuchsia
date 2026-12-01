@@ -37,17 +37,6 @@ MsdVsiDevice::~MsdVsiDevice() { Shutdown(); }
 bool MsdVsiDevice::Shutdown() {
   CHECK_THREAD_NOT_CURRENT(device_thread_id_);
 
-  DisableInterrupts();
-
-  stop_interrupt_thread_ = true;
-  if (interrupt_) {
-    interrupt_->Signal();
-  }
-  if (interrupt_thread_.joinable()) {
-    interrupt_thread_.join();
-    DLOG("Joined interrupt thread");
-  }
-
   stop_device_thread_ = true;
 
   if (device_request_semaphore_) {
@@ -59,6 +48,12 @@ bool MsdVsiDevice::Shutdown() {
     device_thread_.join();
     DLOG("joined");
     device_thread_id_ = nullptr;
+  }
+
+  DisableInterrupts();
+
+  if (interrupt_ && device_port_) {
+    interrupt_->Unbind(device_port_.get());
   }
 
   // Ensure hardware is idle.
@@ -182,7 +177,22 @@ bool MsdVsiDevice::Init(void* device_handle) {
   constexpr uint32_t kFirstSequenceNumber = 0x1;
   sequencer_ = std::make_unique<Sequencer>(kFirstSequenceNumber);
 
+  device_port_ = magma::PlatformPort::Create();
+  if (!device_port_) {
+    MAGMA_LOG(ERROR, "Failed to create device port");
+    return false;
+  }
+
   device_request_semaphore_ = magma::PlatformSemaphore::Create();
+  if (!device_request_semaphore_) {
+    MAGMA_LOG(ERROR, "Failed to create device request semaphore");
+    return false;
+  }
+  if (!device_request_semaphore_->WaitAsync(device_port_.get(),
+                                            device_request_semaphore_->global_id())) {
+    MAGMA_LOG(ERROR, "Failed to bind device request semaphore to port");
+    return false;
+  }
 
   interrupt_ = platform_device_->platform_device()->RegisterInterrupt(kInterruptIndex);
   if (!interrupt_) {
@@ -195,6 +205,11 @@ bool MsdVsiDevice::Init(void* device_handle) {
   bool reset = HardwareReset();
   if (!reset) {
     MAGMA_LOG(ERROR, "Failed to reset hardware");
+    return false;
+  }
+
+  if (!interrupt_->Bind(device_port_.get(), interrupt_->global_id())) {
+    MAGMA_LOG(ERROR, "Failed to bind interrupt to device port");
     return false;
   }
 
@@ -245,6 +260,8 @@ void MsdVsiDevice::KillCurrentContext() {
 }
 
 void MsdVsiDevice::Reset() {
+  DisableInterrupts();
+
   if (!HardwareReset()) {
     MAGMA_LOG(ERROR, "HardwareReset failed! Aborting to prevent DMA corruption.");
     // This is not know to occur.
@@ -299,7 +316,7 @@ void MsdVsiDevice::HangCheckTimeout() {
   DumpToString(&dump, false /* fault_present */);
 
   MAGMA_LOG(WARNING, "Suspected NPU hang:");
-  MAGMA_LOG(WARNING, "last_interrupt_timestamp %lu", last_interrupt_timestamp_.load());
+  MAGMA_LOG(WARNING, "last_interrupt_timestamp %lu", last_interrupt_timestamp_);
   MAGMA_LOG(WARNING, "Power state %u", static_cast<unsigned int>(power_state_));
 
   for (auto& str : dump) {
@@ -314,7 +331,6 @@ void MsdVsiDevice::HangCheckTimeout() {
 void MsdVsiDevice::StartDeviceThread() {
   DASSERT(!device_thread_.joinable());
   device_thread_ = std::thread([this] { this->DeviceThreadLoop(); });
-  interrupt_thread_ = std::thread([this] { this->InterruptThreadLoop(); });
 }
 
 int MsdVsiDevice::DeviceThreadLoop() {
@@ -348,9 +364,21 @@ int MsdVsiDevice::DeviceThreadLoop() {
       }
     }
 
-    magma::Status status = device_request_semaphore_->Wait(timeout.count());
+    uint64_t key = 0;
+    uint64_t timestamp = 0;
+    uint64_t timeout_ms =
+        timeout > std::chrono::milliseconds::zero() ? static_cast<uint64_t>(timeout.count()) : 0;
+    magma::Status status = device_port_->Wait(&key, timeout_ms, &timestamp);
     switch (status.get()) {
       case MAGMA_STATUS_OK:
+        if (key == interrupt_->global_id()) {
+          HandleInterrupt(timestamp);
+        } else if (key == device_request_semaphore_->global_id()) {
+          ProcessDeviceRequests();
+        } else {
+          MAGMA_LOG(WARNING, "Unexpected port key: 0x%lx", key);
+          DASSERT(false);
+        }
         break;
       case MAGMA_STATUS_TIMED_OUT: {
         // Check that there are no pending device requests.
@@ -371,22 +399,9 @@ int MsdVsiDevice::DeviceThreadLoop() {
         HangCheckTimeout();
       } break;
       default:
-        MAGMA_LOG(WARNING, "device_request_semaphore_ Wait failed: %d", status.get());
+        MAGMA_LOG(WARNING, "device_port_ Wait failed: %d", status.get());
         DASSERT(false);
         // TODO(https://fxbug.dev/42120893): handle wait errors.
-    }
-
-    while (true) {
-      lock.lock();
-      if (!device_request_list_.size()) {
-        lock.unlock();
-        break;
-      }
-
-      auto request = std::move(device_request_list_.front());
-      device_request_list_.pop_front();
-      lock.unlock();
-      request->ProcessAndReply(this);
     }
   }
 
@@ -394,69 +409,53 @@ int MsdVsiDevice::DeviceThreadLoop() {
   return 0;
 }
 
-void MsdVsiDevice::EnqueueDeviceRequest(std::unique_ptr<DeviceRequest> request) {
-  std::unique_lock<std::mutex> lock(device_request_mutex_);
+void MsdVsiDevice::HandleInterrupt(uint64_t timestamp) {
+  CHECK_THREAD_IS_CURRENT(device_thread_id_);
+  last_interrupt_timestamp_ = timestamp;
 
-  // Interrupts are higher priority and placed at the front of the queue in FIFO order
-  if (request->RequestType() == InterruptRequest::kRequestType) {
-    if (device_request_list_.empty()) {
-      device_request_list_.emplace_front(std::move(request));
-    } else {
-      for (auto it = device_request_list_.begin();; ++it) {
-        if (it == device_request_list_.end()) {
-          device_request_list_.emplace_back(std::move(request));
-          break;
-        } else if (it->get()->RequestType() != InterruptRequest::kRequestType) {
-          device_request_list_.emplace(it, std::move(request));
-          break;
-        }
-      }
-    }
-  } else {
-    device_request_list_.emplace_back(std::move(request));
+  // In the field (b/280363833) we observe a crash while reading from IrqAck,
+  // which indicates the hardware is suspended. Ensure power is on before reading.
+  if (power_state() != PowerState::kOn) {
+    MAGMA_LOG(ERROR, "Processing Interrupt with power state 0x%x",
+              static_cast<unsigned int>(power_state()));
+    PowerOn();
   }
-
-  device_request_semaphore_->Signal();
+  auto irqack = registers::IrqAck::Get().ReadFrom(register_io_.get());
+  // A stale interrupt packet queued onto device_port_ before Reset() may wake the device thread
+  // after hardware reset has already cleared IrqAck. Re-arm the interrupt and ignore it.
+  if (irqack.reg_value() == 0) {
+    DLOG("Ignoring empty IrqAck (e.g. stale pre-reset interrupt packet)");
+    num_empty_interrupts_++;
+    interrupt_->Ack();
+    return;
+  }
+  ProcessInterrupt(std::move(irqack));
+  interrupt_->Ack();
 }
 
-int MsdVsiDevice::InterruptThreadLoop() {
-  magma::PlatformThreadHelper::SetCurrentThreadName("VSI InterruptThread");
-  DLOG("VSI Interrupt thread started");
+void MsdVsiDevice::ProcessDeviceRequests() {
+  CHECK_THREAD_IS_CURRENT(device_thread_id_);
+  device_request_semaphore_->Reset();
+  device_request_semaphore_->WaitAsync(device_port_.get(), device_request_semaphore_->global_id());
 
-  const char* kRoleName = "fuchsia.graphics.drivers.msd-vsi-vip.vsi-interrupt";
-  if (!magma::PlatformThreadHelper::SetRole(platform_device_->platform_device()->GetDeviceHandle(),
-                                            kRoleName)) {
-    MAGMA_LOG(ERROR, "Failed to set interrupt thread role: %s", kRoleName);
-    return 0;
-  }
-
-  while (!stop_interrupt_thread_) {
-    interrupt_->Wait();
-
-    if (stop_interrupt_thread_) {
+  std::unique_lock<std::mutex> lock(device_request_mutex_, std::defer_lock);
+  while (!stop_device_thread_) {
+    lock.lock();
+    if (device_request_list_.empty()) {
+      lock.unlock();
       break;
     }
-
-    last_interrupt_timestamp_ = magma::get_monotonic_ns();
-
-    // In the field (b/280363833) we observe a crash while reading from IrqAck,
-    // which indicates the hardware is suspended. This should not be possible
-    // because we should not be suspending the hardware while there is work in
-    // in progress. To prevent the crash we do PowerOn() here as a temporary measure
-    // to reduce the impact of having the driver crash in the field.
-    if (power_state() != PowerState::kOn) {
-      MAGMA_LOG(ERROR, "Processing Interrupt with power state 0x%x",
-                static_cast<unsigned int>(power_state()));
-      PowerOn();
-    }
-    auto irqack = registers::IrqAck::Get().ReadFrom(register_io_.get());
-    interrupt_->Complete();
-
-    auto request = std::make_unique<InterruptRequest>(std::move(irqack));
-    EnqueueDeviceRequest(std::move(request));
+    auto request = std::move(device_request_list_.front());
+    device_request_list_.pop_front();
+    lock.unlock();
+    request->ProcessAndReply(this);
   }
-  DLOG("VSI Interrupt thread exiting");
-  return 0;
+}
+
+void MsdVsiDevice::EnqueueDeviceRequest(std::unique_ptr<DeviceRequest> request) {
+  std::unique_lock<std::mutex> lock(device_request_mutex_);
+  device_request_list_.emplace_back(std::move(request));
+  device_request_semaphore_->Signal();
 }
 
 magma::Status MsdVsiDevice::ProcessInterrupt(registers::IrqAck irq_status) {

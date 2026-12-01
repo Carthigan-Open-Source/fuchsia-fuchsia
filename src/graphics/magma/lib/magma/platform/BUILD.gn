@@ -558,6 +558,7 @@ source_set("port") {
     "//src/graphics/drivers/msd-arm-mali/src:*",
     "//src/graphics/drivers/msd-arm-mali/tests/hardware:*",
     "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:*",
+    "//src/graphics/drivers/msd-vsi-vip/src:*",
     "//src/graphics/magma/tests/unit_tests:*",
   ]
   public_deps = [ ":port_header" ]

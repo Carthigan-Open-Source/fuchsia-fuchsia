@@ -6,6 +6,7 @@
 #define SRC_GRAPHICS_DRIVERS_MSD_VSI_VIP_SRC_MSD_VSI_DEVICE_H_
 
 #include <lib/magma/platform/platform_bus_mapper.h>
+#include <lib/magma/platform/platform_port.h>
 #include <lib/magma/platform/platform_semaphore.h>
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma/util/thread.h>
@@ -217,7 +218,8 @@ class MsdVsiDevice : public msd::Device,
 
   void EnqueueDeviceRequest(std::unique_ptr<DeviceRequest> request);
 
-  int InterruptThreadLoop();
+  void HandleInterrupt(uint64_t timestamp);
+  void ProcessDeviceRequests();
   magma::Status ProcessInterrupt(registers::IrqAck irq_status);
   magma::Status ProcessDumpStatusToLog();
   void ProcessRequestBacklog();
@@ -319,10 +321,9 @@ class MsdVsiDevice : public msd::Device,
   // The context of the last command buffer that was linked to the ringbuffer to be executed.
   std::weak_ptr<MsdVsiContext> prev_executed_context_;
 
-  std::thread interrupt_thread_;
+  std::unique_ptr<magma::PlatformPort> device_port_;
   std::unique_ptr<magma::PlatformInterrupt> interrupt_;
-  std::atomic_uint64_t last_interrupt_timestamp_{};
-  std::atomic_bool stop_interrupt_thread_{false};
+  uint64_t last_interrupt_timestamp_ = 0;
 
   std::thread device_thread_;
   std::unique_ptr<magma::PlatformThreadId> device_thread_id_;
@@ -331,7 +332,7 @@ class MsdVsiDevice : public msd::Device,
   std::unique_ptr<Sequencer> sequencer_;
   std::unique_ptr<GpuProgress> progress_;
 
-  enum RequestType : uint8_t { kBatchRequest, kDumpRequest, kInterruptRequest, kResetRequest };
+  enum RequestType : uint8_t { kBatchRequest, kDumpRequest, kResetRequest };
 
   class BatchRequest : public DeviceRequest {
    public:
@@ -362,25 +363,6 @@ class MsdVsiDevice : public msd::Device,
     magma::Status Process(MsdVsiDevice* device) override {
       return device->ProcessDumpStatusToLog();
     }
-  };
-
-  class InterruptRequest : public DeviceRequest {
-   public:
-    explicit InterruptRequest(const registers::IrqAck irq_status)
-        : irq_status_(std::move(irq_status)) {}
-
-    const registers::IrqAck& irq_status() const { return irq_status_; }
-
-    static constexpr uint8_t kRequestType = kInterruptRequest;
-    uint8_t RequestType() override { return kRequestType; }
-
-   protected:
-    magma::Status Process(MsdVsiDevice* device) override {
-      return device->ProcessInterrupt(std::move(irq_status_));
-    }
-
-   private:
-    const registers::IrqAck irq_status_;
   };
 
   class ResetRequest : public DeviceRequest {
@@ -414,6 +396,7 @@ class MsdVsiDevice : public msd::Device,
 
   // For testing and debugging purposes.
   uint32_t num_events_completed_ = 0;
+  std::atomic_uint32_t num_empty_interrupts_{0};
 
   friend class TestMsdVsiDevice;
   friend class TestCommandBuffer;
@@ -441,13 +424,12 @@ class MsdVsiDevice : public msd::Device,
   friend class TestExec_ReleaseMappingOnConnectionTeardown_Test;
   friend class TestEvents;
   friend class TestEvents_AllocAndFree_Test;
+  friend class TestEvents_StaleInterruptAfterReset_Test;
   friend class TestEvents_Submit_Test;
   friend class TestEvents_WriteSameEvent_Test;
   friend class TestEvents_WriteUnorderedEventIds_Test;
   friend class TestFaultRecovery_ManyBatches_Test;
   friend class TestFaultRecovery_MultipleContexts_Test;
-  friend class TestIrqQueue_EmptyQueue_Test;
-  friend class TestIrqQueue_Queue_Test;
   friend class TestSuspend_SubmitBatchCheckSuspend_Test;
   friend class MsdVsiDeviceTest_FetchEngineDma_Test;
   friend class MsdVsiDeviceTest_LoadAddressSpace_Test;

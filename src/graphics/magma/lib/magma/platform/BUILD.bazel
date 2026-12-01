@@ -215,6 +215,7 @@ fx_cc_library(
         "//src/graphics/drivers/msd-arm-mali/src:__pkg__",
         "//src/graphics/drivers/msd-arm-mali/tests/hardware:__pkg__",
         "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/src:__pkg__",
         "//src/graphics/magma/tests/unit_tests:__pkg__",
     ],
     deps = [":port_header"],

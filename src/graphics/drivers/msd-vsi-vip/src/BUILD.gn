@@ -52,6 +52,7 @@ source_set("src") {
     "//src/graphics/magma/lib/magma/platform:device_dfv2",
     "//src/graphics/magma/lib/magma/platform:event",
     "//src/graphics/magma/lib/magma/platform:logger",
+    "//src/graphics/magma/lib/magma/platform:port",
     "//src/graphics/magma/lib/magma/platform:semaphore",
     "//src/graphics/magma/lib/magma/platform:thread",
     "//src/graphics/magma/lib/magma/util:macros",
