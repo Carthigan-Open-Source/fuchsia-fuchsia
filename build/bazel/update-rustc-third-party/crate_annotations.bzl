@@ -243,6 +243,29 @@ CRATE_ANNOTATIONS = {
                 },
             ),
         ),
+        crate.annotation(
+            version = "0.32.0",
+            gen_build_script = False,
+            rustc_flags = crate.select(
+                common = [],
+                selects = {
+                    "@platforms//os:linux": [
+                        "--cfg=linux",
+                        "--cfg=linux_android",
+                    ],
+                    "@platforms//os:freebsd": [
+                        "--cfg=bsd",
+                        "--cfg=freebsd",
+                        "--cfg=freebsdlike",
+                    ],
+                    "@platforms//os:macos": [
+                        "--cfg=apple_targets",
+                        "--cfg=bsd",
+                        "--cfg=macos",
+                    ],
+                },
+            ),
+        ),
     ],
     "num-rational": [
         crate.annotation(
@@ -622,9 +645,9 @@ CRATE_ANNOTATIONS = {
     ],
     "zip": [
         crate.annotation(
-            version = "9.5.1",
+            version = "9.6.0",
             rustc_env = {
-                "CARGO_PKG_VERSION": "9.5.1",
+                "CARGO_PKG_VERSION": "9.6.0",
             },
         ),
     ],

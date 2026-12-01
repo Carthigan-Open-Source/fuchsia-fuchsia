@@ -388,7 +388,7 @@ term_grid = "0.2.0"
 tokio = { version = "=1.54.1", default-features = false }
 tokio-stream = "0.1.19"
 xattr = "1.7.0"
-zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2"] }
 # keep-sorted end
 
 # For crates we don't want to vendor, follow instructions at
@@ -868,6 +868,30 @@ rustflags = [
 ]
 
 [gn.package.nix."0.31.3".platform."cfg(target_os = \"macos\")"]
+rustflags = [
+  "--cfg=apple_targets",
+  "--cfg=bsd",
+  "--cfg=macos",
+]
+
+[gn.package.nix."0.32.0"]
+visibility = [
+  "//third_party/rust_crates/compat/icu:*",":*"]
+
+[gn.package.nix."0.32.0".platform."cfg(target_os = \"linux\")"]
+rustflags = [
+  "--cfg=linux",
+  "--cfg=linux_android",
+]
+
+[gn.package.nix."0.32.0".platform."cfg(target_os = \"freebsd\")"]
+rustflags = [
+  "--cfg=bsd",
+  "--cfg=freebsd",
+  "--cfg=freebsdlike",
+]
+
+[gn.package.nix."0.32.0".platform."cfg(target_os = \"macos\")"]
 rustflags = [
   "--cfg=apple_targets",
   "--cfg=bsd",
@@ -1408,8 +1432,8 @@ rustflags = [ "--cfg=zerocopy_derive_union_into_bytes" ]
 [gn.package.zeroize."1.9.1"]
 group_visibility = { import = "//third_party/rust_crates/visibility.gni", variable = "zeroize_visibility" }
 
-[gn.package.zip."9.5.1"]
-env_vars = [ "CARGO_PKG_VERSION=9.5.1" ]
+[gn.package.zip."9.6.0"]
+env_vars = [ "CARGO_PKG_VERSION=9.6.0" ]
 
 [gn.package.zmij."1.0.23"]
 rustflags = ["--cfg=opt_level=\\\"s\\\""]
