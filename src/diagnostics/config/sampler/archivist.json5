@@ -323,6 +323,12 @@
                     metric_type: "Occurrence",
                     selector: "bootstrap/archivist:root/archive_accessor_stats/lowpan:connections_opened",
                 },
+                {
+                    event_codes: [],
+                    metric_name: "syslog_buffer_duration_at_capacity_monotonic",
+                    metric_type: "Integer",
+                    selector: "bootstrap/archivist:root/global_analytics/logs/buffer_duration:monotonic_duration_at_capacity_mins",
+                },
             ],
             poll_rate_sec: 1800,
         },
