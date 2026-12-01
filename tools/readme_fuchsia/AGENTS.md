@@ -98,7 +98,9 @@ public `README.fuchsia` syntax reference see
 
 ## Documentation Index
 
-Maintain this list of all documentation files under `//tools/readme_fuchsia/`:
+Maintain this list of all documentation files under `//tools/readme_fuchsia/`
+(and register any new Markdown file in `docs_contract_test_data` in
+[`BUILD.bazel`](BUILD.bazel) so `:docs_contract_test` validates it):
 
 -   **Top-Level & Architecture**:
     -   [`README.md`](README.md): Tool entry point and quickstart router.

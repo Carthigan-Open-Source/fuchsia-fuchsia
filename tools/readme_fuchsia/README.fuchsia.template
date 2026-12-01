@@ -7,6 +7,7 @@ Upstream Git: <Deprecated: URL to the upstream git repository. Use 'URL' if poss
 Revision: <Required if URL is set: Git revision/commit hash>
 Upstream Revision: <Deprecated: Upstream commit hash if different from Revision. Use 'Revision' if possible>
 Security Critical: <Required: 'yes' or 'no'>
+First Party: <Optional: 'yes' or 'no'>
 License Android Compatible: <Optional: 'yes' or 'no'>
 Location: <Required for sub-projects: Relative path to the sub-project directory>
 

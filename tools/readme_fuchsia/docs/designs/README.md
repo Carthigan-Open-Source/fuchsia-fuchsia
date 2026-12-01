@@ -14,4 +14,5 @@ non-trivial changes to `//tools/readme_fuchsia/`.
 -   **No Markdown tables**: Use nested or bold lead-in bullet lists so diffs
     stay clean and reviewable.
 -   **Keep the index synchronized**: Add each new design document under
-    **Design Documents (`docs/designs/`)** in [`AGENTS.md`](../../AGENTS.md).
+    **Design Documents (`docs/designs/`)** in [`AGENTS.md`](../../AGENTS.md)
+    and to `docs_contract_test_data` in [`BUILD.bazel`](../../BUILD.bazel).

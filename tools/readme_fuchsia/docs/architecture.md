@@ -80,8 +80,8 @@ depends only on the Go standard library.
     creating new `README.fuchsia` files.
 -   **`BUILD.bazel` & `BUILD.gn`**: Bazel definitions (`tests`,
     `readme_fuchsia_lib`, `main`, `readme_fuchsia_bin`, `readme_fuchsia_test`,
-    and `main_test`, with `:tests` exported to `//tools:host_tests`) plus the
-    GN `bazel_host_tool` bridge.
+    `main_test`, and `docs_contract_test`, with `:tests` exported to
+    `//tools:host_tests`) plus the GN `bazel_host_tool` bridge.
 
 ## 3. Reflection-Driven Schema Mechanics
 
@@ -203,7 +203,12 @@ or `formatter.go`.
     `--findings_file` JSON output, `format` stdout/in-place modes,
     `set`/`add`/`get` single- and multi-block flows, `//` path resolution,
     policy-exception handling, and `commandSpecs()`).
--   **Suite registration**: Both test targets are grouped in `:tests` and
+-   **Contract tests (`docs_contract_test`)**: `cmd/docs_contract_test.go`
+    (verifying `README.fuchsia.template` matches `Readme` struct order with
+    zero unknown fields, all Markdown docs are indexed in `AGENTS.md` and free
+    of Markdown tables, and every documented `fx readme_fuchsia` command and
+    flag resolves against `commandSpecs()`).
+-   **Suite registration**: All test targets are grouped in `:tests` and
     registered in `//tools:host_tests`.
 
 Run all tests with:

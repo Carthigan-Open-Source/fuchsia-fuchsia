@@ -25,6 +25,10 @@ end-user usage.
     code, `--findings_file` JSON output, `--block` selection, `//` path
     resolution, and policy-exception validation via injectable buffers without
     mutating global stdio.
+-   **`docs_contract_test.go`**: Host contract tests verifying
+    `README.fuchsia.template` parity with `Readme`, Markdown table and
+    `AGENTS.md` Documentation Index invariants, and live CLI command/flag
+    accuracy against `commandSpecs()`.
 
 ## Component Internals & Concerns
 
@@ -59,4 +63,5 @@ end-user usage.
 
 ```bash
 fx bazel test --config=host //tools/readme_fuchsia:main_test
+fx bazel test --config=host //tools/readme_fuchsia:docs_contract_test
 ```

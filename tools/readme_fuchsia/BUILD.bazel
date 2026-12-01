@@ -6,12 +6,14 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
     tests = [
+        ":docs_contract_test",
         ":main_test",
         ":readme_fuchsia_test",
     ],
@@ -75,6 +77,38 @@ host_go_test(
     srcs = ["cmd/main_test.go"],
     embed = [":main"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":readme_fuchsia_lib",
+    ],
+)
+
+host_test_data_map(
+    name = "docs_contract_test_data",
+    testonly = True,
+    files_map = {
+        "docs_contract_test_data/" + f: f
+        for f in [
+            "AGENTS.md",
+            "README.fuchsia.template",
+            "README.md",
+            "cmd/README.md",
+            "docs/architecture.md",
+            "docs/designs/README.md",
+            "docs/ontology.md",
+            "docs/users/cli.md",
+        ]
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "docs_contract_test",
+    srcs = ["cmd/docs_contract_test.go"],
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [
+        ":docs_contract_test_data",
+    ],
     deps = [
         ":readme_fuchsia_lib",
     ],
