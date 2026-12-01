@@ -2454,7 +2454,7 @@ impl From<Ipv6Addr> for net::Ipv6Addr {
     }
 }
 
-impl Display for Ipv6Addr {
+impl Ipv6Addr {
     /// Formats an IPv6 address according to [RFC 5952].
     ///
     /// Where RFC 5952 leaves decisions up to the implementation, this function
@@ -2594,12 +2594,27 @@ impl Display for Ipv6Addr {
     }
 }
 
-impl Debug for Ipv6Addr {
+impl redactor::Redactable for Ipv6Addr {
     #[inline]
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
-        Display::fmt(self, f)
+    fn fmt_unredacted(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt(f)
+    }
+
+    #[inline]
+    fn fmt_redacted(
+        &self,
+        redactor: &dyn redactor::Redactor,
+        f: &mut Formatter<'_>,
+    ) -> fmt::Result {
+        Self::from_bytes(redactor.redact_ipv6_addr(self.0)).fmt(f)?;
+        f.write_str(redactor::REDACTED_MARKER)
     }
 }
+
+// `Display` and `Debug` both go through the global redactor (if one has been
+// installed), to prevent leaking the raw address in sensitive contexts.
+redactor::impl_display_via_redactable!(Ipv6Addr);
+redactor::impl_debug_via_redactable!(Ipv6Addr);
 
 /// The source address from an IPv6 packet.
 ///
