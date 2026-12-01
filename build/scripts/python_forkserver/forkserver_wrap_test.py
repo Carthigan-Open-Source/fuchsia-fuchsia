@@ -41,7 +41,9 @@ def on_signal(signum, frame):
     sys.exit(128 + signum)
 for s in (signal.SIGINT, signal.SIGTERM):
     signal.signal(s, on_signal)
-(d / "tool_ready").write_text(str(os.getpid()))
+# Rename into place so tool_ready is never seen empty.
+(d / "tool_ready.tmp").write_text(str(os.getpid()))
+os.replace(d / "tool_ready.tmp", d / "tool_ready")
 while True:
     time.sleep(0.05)
 '''
