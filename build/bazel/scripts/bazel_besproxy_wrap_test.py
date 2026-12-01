@@ -87,39 +87,6 @@ class GenerateBesproxyPrefixTest(unittest.TestCase):
         ]
         self.assertEqual(res, expected)
 
-    def test_prefix_with_rbe_and_resultstore_sockets(self) -> None:
-        env = {
-            bazel_invocation.ENV_BAZEL_RBE_SOCKET: "/tmp/rbe.sock",
-            bazel_invocation.ENV_BAZEL_RESULTSTORE_SOCKET: "/tmp/rs.sock",
-            bazel_invocation.ENV_RESULTSTORE_BAZEL: "resultstore_infra",
-            auth_env.ENV_RS_AUTH_TYPE: "none",
-        }
-        res = list(
-            bazel_besproxy_wrap._generate_besproxy_prefix(
-                fuchsia_dir=self.fuchsia_dir,
-                log_dir=self.log_dir,
-                env=env,
-            )
-        )
-        expected = [
-            str(self.rsclient_bin / "besproxy-wrap.sh"),
-            "--besproxy",
-            str(self.rsclient_bin / "besproxy"),
-            "--log-dir",
-            str(self.log_dir / "besproxy"),
-            "--besproxy_options",
-            "--cas_backend=remotebuildexecution.googleapis.com:443",
-            "--cas_proxy=unix:///tmp/rbe.sock",
-            "--cas_tls_server_name=remotebuildexecution.googleapis.com",
-            "--service_no_auth",
-            "--bes_backend=buildeventservice.googleapis.com:443",
-            "--bes_proxy=unix:///tmp/rs.sock",
-            "--bes_tls_server_name=buildeventservice.googleapis.com",
-            "--",
-            str(self.rsclient_bin / "rs-bazel.sh"),
-        ]
-        self.assertEqual(res, expected)
-
     def test_prefix_with_bes_socket(self) -> None:
         env = {
             bazel_invocation.ENV_BAZEL_RBE_SOCKET: "/tmp/rbe.sock",

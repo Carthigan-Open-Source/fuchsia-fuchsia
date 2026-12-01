@@ -218,7 +218,7 @@ class FuchsiaBuildConfig(object):
       fint_context_path: path to Fint context parameters if Fint wrapping is triggered
       output_metadata_json: path to write the structured metadata JSON of build artifacts
       remote_proxy_socket: path to the local RBE proxy socket if passed via CLI
-      resultstore_proxy_socket: path to the local ResultStore proxy socket for rsproxy (deprecated for Bazel)
+      resultstore_proxy_socket: path to the local ResultStore proxy socket for rsproxy
       bes_proxy_socket: path to the local Build Event Service (BES) proxy socket for Bazel
       resultstore_instance: the target ResultStore instance name
       cas_instance: the target CAS instance name
@@ -937,7 +937,6 @@ class FuchsiaBuildContext(object):
         env.update(
             bazel_inv.socket_env_vars(
                 rbe_socket=self.config.remote_proxy_socket,
-                resultstore_socket=self.config.resultstore_proxy_socket,
                 bes_socket=self.config.bes_proxy_socket,
             )
         )
@@ -2475,7 +2474,7 @@ def _main_arg_parser() -> argparse.ArgumentParser:
         "--resultstore-proxy-socket",
         type=pathlib.Path,
         default=None,
-        help="Path to the local ResultStore proxy socket for rsproxy (deprecated for Bazel).",
+        help="Path to the local ResultStore proxy socket for rsproxy.",
     )
     parser.add_argument(
         "--bes-proxy-socket",

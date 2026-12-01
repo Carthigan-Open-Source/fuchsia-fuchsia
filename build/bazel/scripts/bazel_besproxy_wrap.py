@@ -112,9 +112,7 @@ def _generate_besproxy_prefix(
         besproxy_opts.append(
             "--bes_backend=buildeventservice.googleapis.com:443"
         )
-        bes_socket = env.get(bazel_invocation.ENV_BAZEL_BES_SOCKET) or env.get(
-            bazel_invocation.ENV_BAZEL_RESULTSTORE_SOCKET
-        )
+        bes_socket = env.get(bazel_invocation.ENV_BAZEL_BES_SOCKET)
         if bes_socket:
             if not bes_socket.startswith("unix://"):
                 bes_socket = f"unix://{bes_socket}"
