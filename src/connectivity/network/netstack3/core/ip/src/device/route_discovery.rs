@@ -14,7 +14,8 @@ use net_types::LinkLocalUnicastAddr;
 use net_types::ip::{Ipv6Addr, Subnet};
 use netstack3_base::{
     AnyDevice, CoreTimerContext, DeviceIdContext, HandleableTimer, InstantBindingsTypes,
-    LocalTimerHeap, TimerBindingsTypes, TimerContext, TokenBucket, WeakDeviceIdentifier,
+    LocalTimerHeap, MonotonicTimer, TimerBindingsTypes, TimerContext, TokenBucket,
+    WeakDeviceIdentifier,
 };
 use netstack3_hashmap::HashMap;
 use netstack3_hashmap::hash_map::Entry;
@@ -182,11 +183,11 @@ impl<BT> Ipv6RouteDiscoveryBindingsTypes for BT where BT: TimerBindingsTypes + I
 
 /// The bindings execution context for IPv6 route discovery.
 pub trait Ipv6RouteDiscoveryBindingsContext:
-    Ipv6RouteDiscoveryBindingsTypes + TimerContext
+    Ipv6RouteDiscoveryBindingsTypes + TimerContext<MonotonicTimer>
 {
 }
 impl<BC> Ipv6RouteDiscoveryBindingsContext for BC where
-    BC: Ipv6RouteDiscoveryBindingsTypes + TimerContext
+    BC: Ipv6RouteDiscoveryBindingsTypes + TimerContext<MonotonicTimer>
 {
 }
 

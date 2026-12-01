@@ -22,7 +22,7 @@ use net_types::ip::{AddrSubnet, Ip as _, IpAddress, Ipv6, Ipv6Addr, Subnet};
 use netstack3_base::{
     AnyDevice, CoreTimerContext, Counter, CounterContext, DeviceIdContext, DeviceIdentifier,
     EventContext, ExistsError, HandleableTimer, Instant, InstantBindingsTypes, InstantContext,
-    LocalTimerHeap, NotFoundError, RngContext, TimerBindingsTypes, TimerContext,
+    LocalTimerHeap, MonotonicTimer, NotFoundError, RngContext, TimerBindingsTypes, TimerContext,
     WeakDeviceIdentifier,
 };
 use packet_formats::icmp::ndp::NonZeroNdpLifetime;
@@ -80,7 +80,7 @@ pub struct SlaacState<BT: SlaacBindingsTypes> {
     timers: LocalTimerHeap<InnerSlaacTimerId, (), BT>,
 }
 
-impl<BC: SlaacBindingsTypes + TimerContext> SlaacState<BC> {
+impl<BC: SlaacBindingsTypes + TimerContext<MonotonicTimer>> SlaacState<BC> {
     /// Constructs a new SLAAC state for `device_id`.
     pub fn new<D: WeakDeviceIdentifier, CC: CoreTimerContext<SlaacTimerId<D>, BC>>(
         bindings_ctx: &mut BC,
@@ -269,12 +269,15 @@ impl<BT> SlaacBindingsTypes for BT where BT: InstantBindingsTypes + TimerBinding
 
 /// The bindings execution context for SLAAC.
 pub trait SlaacBindingsContext<D>:
-    RngContext + TimerContext + EventContext<IpDeviceEvent<D, Ipv6, Self::Instant>> + SlaacBindingsTypes
+    RngContext
+    + TimerContext<MonotonicTimer>
+    + EventContext<IpDeviceEvent<D, Ipv6, Self::Instant>>
+    + SlaacBindingsTypes
 {
 }
 impl<D, BC> SlaacBindingsContext<D> for BC where
     BC: RngContext
-        + TimerContext
+        + TimerContext<MonotonicTimer>
         + EventContext<IpDeviceEvent<D, Ipv6, Self::Instant>>
         + SlaacBindingsTypes
 {

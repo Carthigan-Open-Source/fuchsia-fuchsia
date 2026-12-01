@@ -11,8 +11,9 @@ use log::debug;
 use net_types::ip::{Ipv4, Ipv6};
 use netstack3_base::{
     AnyDevice, ContextPair, CoreTimerContext, CounterContext, Device, DeviceIdAnyCompatContext,
-    DeviceIdContext, Inspector, RecvFrameContext, ReferenceNotifiers, ReferenceNotifiersExt as _,
-    RemoveResourceResultWithContext, ResourceCounterContext, TimerContext,
+    DeviceIdContext, Inspector, MonotonicTimer, RecvFrameContext, ReferenceNotifiers,
+    ReferenceNotifiersExt as _, RemoveResourceResultWithContext, ResourceCounterContext,
+    TimerContext,
 };
 use netstack3_ip::device::{
     IpDeviceBindingsContext, IpDeviceConfigurationContext, IpDeviceTimerId,
@@ -514,9 +515,15 @@ where
 
 /// A marker trait for all the bindings context traits required to fulfill the
 /// [`DeviceApi`].
-pub trait DeviceApiBindingsContext: DeviceLayerTypes + ReferenceNotifiers + TimerContext {}
+pub trait DeviceApiBindingsContext:
+    DeviceLayerTypes + ReferenceNotifiers + TimerContext<MonotonicTimer>
+{
+}
 
-impl<O> DeviceApiBindingsContext for O where O: DeviceLayerTypes + ReferenceNotifiers + TimerContext {}
+impl<O> DeviceApiBindingsContext for O where
+    O: DeviceLayerTypes + ReferenceNotifiers + TimerContext<MonotonicTimer>
+{
+}
 
 /// A marker trait with traits required to tie the device layer with the IP
 /// layer to fulfill [`DeviceApi`].

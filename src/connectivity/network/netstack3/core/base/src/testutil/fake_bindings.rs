@@ -13,9 +13,9 @@ use crate::testutil::{
     FakeInstant, FakeTimerCtx, WithFakeTimerContext,
 };
 use crate::{
-    ContextProvider, DeferredResourceRemovalContext, EventContext, InstantBindingsTypes,
-    InstantContext, MatcherBindingsTypes, ReferenceNotifiers, RngContext, TimerBindingsTypes,
-    TimerContext,
+    BootTimer, ContextProvider, DeferredResourceRemovalContext, EventContext, InstantBindingsTypes,
+    InstantContext, MatcherBindingsTypes, MonotonicTimer, ReferenceNotifiers, RngContext,
+    TimerBindingsTypes, TimerContext, WakeTimer,
 };
 
 /// A test helper used to provide an implementation of a bindings context.
@@ -93,6 +93,7 @@ impl<TimerId, Event: Debug, State, FrameMeta> InstantBindingsTypes
 {
     type Instant = FakeInstant;
     type AtomicInstant = FakeAtomicInstant;
+    type BootInstant = FakeInstant;
 }
 
 impl<TimerId, Event: Debug, State, FrameMeta> InstantContext
@@ -101,43 +102,64 @@ impl<TimerId, Event: Debug, State, FrameMeta> InstantContext
     fn now(&self) -> Self::Instant {
         self.timers.now()
     }
+
+    fn boot_now(&self) -> Self::BootInstant {
+        self.timers.boot_now()
+    }
 }
 
 impl<Id: Debug + PartialEq + Clone + Send + Sync, Event: Debug, State, FrameMeta> TimerBindingsTypes
     for FakeBindingsCtx<Id, Event, State, FrameMeta>
 {
-    type Timer = <FakeTimerCtx<Id> as TimerBindingsTypes>::Timer;
+    type Timer<T: crate::TimerType> = <FakeTimerCtx<Id> as TimerBindingsTypes>::Timer<T>;
     type DispatchId = <FakeTimerCtx<Id> as TimerBindingsTypes>::DispatchId;
     type UniqueTimerId = <FakeTimerCtx<Id> as TimerBindingsTypes>::UniqueTimerId;
 }
 
-impl<Id: Debug + PartialEq + Clone + Send + Sync, Event: Debug, State, FrameMeta> TimerContext
-    for FakeBindingsCtx<Id, Event, State, FrameMeta>
-{
-    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
-        self.timers.new_timer(id)
-    }
+// Use concrete impls per `TimerType` instead of a blanket `impl<..., T> TimerContext<T>` with
+// GAT equality bounds, which causes severe rustc trait-solver compile-time regressions when
+// downstream crates combine multiple `TimerContext` bounds.
+macro_rules! impl_fake_bindings_timer_context {
+    ($timer_type:ty) => {
+        impl<Id: Debug + PartialEq + Clone + Send + Sync, Event: Debug, State, FrameMeta>
+            TimerContext<$timer_type> for FakeBindingsCtx<Id, Event, State, FrameMeta>
+        {
+            fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<$timer_type> {
+                TimerContext::<$timer_type>::new_timer(&mut self.timers, id)
+            }
 
-    fn schedule_timer_instant(
-        &mut self,
-        time: Self::Instant,
-        timer: &mut Self::Timer,
-    ) -> Option<Self::Instant> {
-        self.timers.schedule_timer_instant(time, timer)
-    }
+            fn schedule_timer_instant(
+                &mut self,
+                time: FakeInstant,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                TimerContext::<$timer_type>::schedule_timer_instant(&mut self.timers, time, timer)
+            }
 
-    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.timers.cancel_timer(timer)
-    }
+            fn cancel_timer(
+                &mut self,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                TimerContext::<$timer_type>::cancel_timer(&mut self.timers, timer)
+            }
 
-    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.timers.scheduled_instant(timer)
-    }
+            fn scheduled_instant(
+                &self,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                TimerContext::<$timer_type>::scheduled_instant(&self.timers, timer)
+            }
 
-    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
-        self.timers.unique_timer_id(timer)
-    }
+            fn unique_timer_id(&self, timer: &Self::Timer<$timer_type>) -> Self::UniqueTimerId {
+                TimerContext::<$timer_type>::unique_timer_id(&self.timers, timer)
+            }
+        }
+    };
 }
+
+impl_fake_bindings_timer_context!(MonotonicTimer);
+impl_fake_bindings_timer_context!(BootTimer);
+impl_fake_bindings_timer_context!(WakeTimer);
 
 impl<Id, Event: Debug, State, FrameMeta> EventContext<Event>
     for FakeBindingsCtx<Id, Event, State, FrameMeta>

@@ -10,7 +10,10 @@ use core::time::Duration;
 
 use netstack3_hashmap::{HashMap, hash_map};
 
-use crate::{CoreTimerContext, Instant, InstantBindingsTypes, TimerBindingsTypes, TimerContext};
+use crate::{
+    CoreTimerContext, Instant, InstantBindingsTypes, MonotonicTimer, TimerBindingsTypes,
+    TimerContext,
+};
 
 /// A local timer heap that keeps timers for core modules.
 ///
@@ -23,14 +26,14 @@ use crate::{CoreTimerContext, Instant, InstantBindingsTypes, TimerBindingsTypes,
 /// be `Clone` and the implementation assumes that the clone is cheap.
 #[derive(Debug)]
 pub struct LocalTimerHeap<K, V, BT: TimerBindingsTypes + InstantBindingsTypes> {
-    next_wakeup: BT::Timer,
+    next_wakeup: BT::Timer<MonotonicTimer>,
     heap: KeyedHeap<K, V, BT::Instant>,
 }
 
 impl<K, V, BC> LocalTimerHeap<K, V, BC>
 where
     K: Hash + Eq + Clone,
-    BC: TimerContext,
+    BC: TimerContext<MonotonicTimer>,
 {
     /// Creates a new `LocalTimerHeap` with wakeup dispatch ID `dispatch_id`.
     pub fn new(bindings_ctx: &mut BC, dispatch_id: BC::DispatchId) -> Self {
@@ -428,7 +431,7 @@ mod testutil {
     where
         K: Hash + Eq + Clone + Debug,
         V: Debug + Eq + Clone + PartialEq,
-        BC: TimerContext,
+        BC: TimerContext<MonotonicTimer>,
     {
         /// Asserts installed timers with an iterator of `(key, value, instant)`
         /// tuples.
@@ -526,42 +529,53 @@ mod tests {
     impl InstantBindingsTypes for FakeTimerCtx {
         type Instant = FakeInstant;
         type AtomicInstant = FakeAtomicInstant;
+        type BootInstant = FakeInstant;
     }
 
     impl InstantContext for FakeTimerCtx {
         fn now(&self) -> Self::Instant {
             self.instant.now()
         }
+
+        fn boot_now(&self) -> Self::BootInstant {
+            self.instant.boot_now()
+        }
     }
 
     impl TimerBindingsTypes for FakeTimerCtx {
-        type Timer = FakeTimer;
+        type Timer<T: crate::TimerType> = FakeTimer;
         type DispatchId = ();
         type UniqueTimerId = !;
     }
 
-    impl TimerContext for FakeTimerCtx {
-        fn new_timer(&mut self, (): Self::DispatchId) -> Self::Timer {
+    impl TimerContext<MonotonicTimer> for FakeTimerCtx {
+        fn new_timer(&mut self, (): Self::DispatchId) -> Self::Timer<MonotonicTimer> {
             FakeTimer::default()
         }
 
         fn schedule_timer_instant(
             &mut self,
             time: Self::Instant,
-            timer: &mut Self::Timer,
+            timer: &mut Self::Timer<MonotonicTimer>,
         ) -> Option<Self::Instant> {
             timer.scheduled.replace(time)
         }
 
-        fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
+        fn cancel_timer(
+            &mut self,
+            timer: &mut Self::Timer<MonotonicTimer>,
+        ) -> Option<Self::Instant> {
             timer.scheduled.take()
         }
 
-        fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
+        fn scheduled_instant(
+            &self,
+            timer: &mut Self::Timer<MonotonicTimer>,
+        ) -> Option<Self::Instant> {
             timer.scheduled.clone()
         }
 
-        fn unique_timer_id(&self, _: &Self::Timer) -> Self::UniqueTimerId {
+        fn unique_timer_id(&self, _: &Self::Timer<MonotonicTimer>) -> Self::UniqueTimerId {
             unimplemented!()
         }
     }

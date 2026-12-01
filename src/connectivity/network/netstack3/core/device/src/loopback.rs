@@ -15,10 +15,10 @@ use net_types::ip::{Ipv4, Ipv6, Mtu};
 use netstack3_base::sync::{BindingsSyncTypes, Mutex};
 use netstack3_base::{
     AnyDevice, BroadcastIpExt, ChecksumOffloadSpec, ChecksumRxOffloading, CoreTimerContext, Device,
-    DeviceIdAnyCompatContext, DeviceIdContext, FrameDestination, NetworkParsingContext,
-    NetworkSerializer, PacketType, RecvFrameContext, RecvIpFrameMeta, ResourceCounterContext,
-    SendFrameError, SendFrameErrorReason, SendableFrameMeta, StrongDeviceIdentifier, TimerContext,
-    TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    DeviceIdAnyCompatContext, DeviceIdContext, FrameDestination, MonotonicTimer,
+    NetworkParsingContext, NetworkSerializer, PacketType, RecvFrameContext, RecvIpFrameMeta,
+    ResourceCounterContext, SendFrameError, SendFrameErrorReason, SendableFrameMeta,
+    StrongDeviceIdentifier, TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
 };
 use netstack3_ip::{DeviceIpLayerMetadata, IpCounters, IpPacketDestination};
 use packet::{Buf, Buffer as _, BufferMut, FragmentedBuffer as _, NestablePacketBuilder as _};
@@ -85,7 +85,7 @@ impl DeviceStateSpec for LoopbackDevice {
 
     fn new_device_state<
         CC: CoreTimerContext<Self::TimerId<CC::WeakDeviceId>, BC> + DeviceIdContext<Self>,
-        BC: DeviceLayerTypes + TimerContext,
+        BC: DeviceLayerTypes + TimerContext<MonotonicTimer>,
     >(
         _bindings_ctx: &mut BC,
         _self_id: CC::WeakDeviceId,

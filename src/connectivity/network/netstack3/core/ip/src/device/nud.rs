@@ -21,9 +21,9 @@ use netstack3_base::socket::{SocketIpAddr, SocketIpAddrExt as _};
 use netstack3_base::{
     AddressResolutionFailed, AnyDevice, CoreTimerContext, Counter, CounterContext, DeviceIdContext,
     ErrorAndSerializer, EventContext, HandleableTimer, Instant, InstantBindingsTypes, LinkDevice,
-    LinkDeviceAddress, LocalTimerHeap, NetworkSerializationContext, NetworkSerializer,
-    SendFrameError, SendFrameErrorReason, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext,
-    TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    LinkDeviceAddress, LocalTimerHeap, MonotonicTimer, NetworkSerializationContext,
+    NetworkSerializer, SendFrameError, SendFrameErrorReason, StrongDeviceIdentifier,
+    TimerBindingsTypes, TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
 };
 use netstack3_hashmap::hash_map::{Entry, HashMap, OccupiedEntry};
 use packet::{
@@ -1721,11 +1721,11 @@ enum NudTimerType {
 /// A wrapper for [`LocalTimerHeap`] that we can attach NUD helpers to.
 #[derive(Debug)]
 pub(crate) struct TimerHeap<I: Ip, BT: TimerBindingsTypes + InstantBindingsTypes> {
-    gc: BT::Timer,
+    gc: BT::Timer<MonotonicTimer>,
     neighbor: LocalTimerHeap<SpecifiedAddr<I::Addr>, NudEvent, BT>,
 }
 
-impl<I: Ip, BC: TimerContext> TimerHeap<I, BC> {
+impl<I: Ip, BC: TimerContext<MonotonicTimer>> TimerHeap<I, BC> {
     fn new<
         DeviceId: WeakDeviceIdentifier,
         L: LinkDevice,
@@ -1851,7 +1851,9 @@ impl<I: Ip, D: LinkDevice, BT: NudBindingsTypes<D>> NudState<I, D, BT> {
     }
 }
 
-impl<I: Ip, D: LinkDevice, BC: NudBindingsTypes<D> + TimerContext> NudState<I, D, BC> {
+impl<I: Ip, D: LinkDevice, BC: NudBindingsTypes<D> + TimerContext<MonotonicTimer>>
+    NudState<I, D, BC>
+{
     /// Constructs a new `NudState` for `device_id`.
     pub fn new<
         DeviceId: WeakDeviceIdentifier,
@@ -1870,7 +1872,7 @@ impl<I: Ip, D: LinkDevice, BC: NudBindingsTypes<D> + TimerContext> NudState<I, D
 
 /// The bindings context for NUD.
 pub trait NudBindingsContext<I: Ip, D: LinkDevice, DeviceId>:
-    TimerContext
+    TimerContext<MonotonicTimer>
     + LinkResolutionContext<D>
     + EventContext<Event<D::Address, DeviceId, I, <Self as InstantBindingsTypes>::Instant>>
     + NudBindingsTypes<D>
@@ -1881,7 +1883,7 @@ impl<
     I: Ip,
     D: LinkDevice,
     DeviceId,
-    BC: TimerContext
+    BC: TimerContext<MonotonicTimer>
         + LinkResolutionContext<D>
         + EventContext<Event<D::Address, DeviceId, I, <Self as InstantBindingsTypes>::Instant>>
         + NudBindingsTypes<D>,

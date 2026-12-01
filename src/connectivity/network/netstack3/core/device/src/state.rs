@@ -11,8 +11,8 @@ use lock_order::lock::{OrderedLockAccess, OrderedLockRef};
 use net_types::ip::{Ipv4, Ipv6};
 use netstack3_base::sync::{RwLock, WeakRc};
 use netstack3_base::{
-    ChecksumOffloadSpec, CoreTimerContext, Device, DeviceIdContext, Inspectable, TimerContext,
-    WeakDeviceIdentifier,
+    ChecksumOffloadSpec, CoreTimerContext, Device, DeviceIdContext, Inspectable, MonotonicTimer,
+    TimerContext, WeakDeviceIdentifier,
 };
 use netstack3_ip::RawMetric;
 use netstack3_ip::device::{DualStackIpDeviceState, IpDeviceTimerId};
@@ -38,7 +38,7 @@ pub trait DeviceStateSpec: Device + Sized + Send + Sync + 'static {
     /// Creates a new device state from the given properties.
     fn new_device_state<
         CC: CoreTimerContext<Self::TimerId<CC::WeakDeviceId>, BC> + DeviceIdContext<Self>,
-        BC: DeviceLayerTypes + TimerContext,
+        BC: DeviceLayerTypes + TimerContext<MonotonicTimer>,
     >(
         bindings_ctx: &mut BC,
         self_id: CC::WeakDeviceId,
@@ -95,7 +95,7 @@ pub struct IpLinkDeviceStateInner<T, BT: DeviceLayerTypes> {
     pub counters: DeviceCounters,
 }
 
-impl<T, BC: DeviceLayerTypes + TimerContext> IpLinkDeviceStateInner<T, BC> {
+impl<T, BC: DeviceLayerTypes + TimerContext<MonotonicTimer>> IpLinkDeviceStateInner<T, BC> {
     /// Create a new `IpLinkDeviceState` with a link-specific state `link`.
     pub fn new<
         D: WeakDeviceIdentifier,

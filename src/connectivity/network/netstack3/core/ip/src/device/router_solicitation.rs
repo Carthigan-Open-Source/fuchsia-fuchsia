@@ -14,9 +14,9 @@ use derivative::Derivative;
 use net_types::UnicastAddr;
 use net_types::ip::{Ipv6, Ipv6Addr};
 use netstack3_base::{
-    AnyDevice, CoreTimerContext, DeviceIdContext, HandleableTimer, NetworkPartialSerializer,
-    NetworkSerializer, RngContext, StrongDeviceIdentifier as _, TimerBindingsTypes, TimerContext,
-    TimerHandler, WeakDeviceIdentifier,
+    AnyDevice, CoreTimerContext, DeviceIdContext, HandleableTimer, MonotonicTimer,
+    NetworkPartialSerializer, NetworkSerializer, RngContext, StrongDeviceIdentifier as _,
+    TimerBindingsTypes, TimerContext, TimerHandler, WeakDeviceIdentifier,
 };
 use packet::{EitherSerializer, EmptyBuf, InnerPacketBuilder as _};
 use packet_formats::icmp::IcmpPacket;
@@ -74,7 +74,7 @@ impl<D: WeakDeviceIdentifier> RsTimerId<D> {
 pub struct RsState<BT: RsBindingsTypes> {
     solicitations_sent: u8,
     received_valid_ra: bool,
-    timer: Option<BT::Timer>,
+    timer: Option<BT::Timer<MonotonicTimer>>,
 }
 
 /// The execution context for router solicitation.
@@ -127,8 +127,8 @@ pub trait RsBindingsTypes: TimerBindingsTypes {}
 impl<BT> RsBindingsTypes for BT where BT: TimerBindingsTypes {}
 
 /// The bindings execution context for router solicitation.
-pub trait RsBindingsContext: RngContext + TimerContext {}
-impl<BC> RsBindingsContext for BC where BC: RngContext + TimerContext {}
+pub trait RsBindingsContext: RngContext + TimerContext<MonotonicTimer> {}
+impl<BC> RsBindingsContext for BC where BC: RngContext + TimerContext<MonotonicTimer> {}
 
 /// An implementation of Router Solicitation.
 pub trait RsHandler<BC: RsBindingsTypes>:

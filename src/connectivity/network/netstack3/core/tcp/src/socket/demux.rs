@@ -18,8 +18,9 @@ use netstack3_base::socket::{
 };
 use netstack3_base::{
     BidirectionalConverter as _, Control, CounterContext, CtxPair, EitherDeviceId, GsoInfo,
-    IpDeviceAddr, Marks, Mss, NotFoundError, PacketType, Payload, Segment, SegmentHeader,
-    SegmentablePayload, SeqNum, StrongDeviceIdentifier, VerifiedTcpSegment, WeakDeviceIdentifier,
+    IpDeviceAddr, Marks, MonotonicTimer, Mss, NotFoundError, PacketType, Payload, Segment,
+    SegmentHeader, SegmentablePayload, SeqNum, StrongDeviceIdentifier, VerifiedTcpSegment,
+    WeakDeviceIdentifier,
 };
 use netstack3_filter::{
     FilterIpExt, SocketIngressFilterResult, SocketOpsFilter, TransportPacketSerializer,
@@ -760,7 +761,7 @@ fn try_handle_incoming_for_connection<SockI, WireI, CC, BC, DC>(
     demux_id: WireI::DemuxSocketId<CC::WeakDeviceId, BC>,
     socket_options: &SocketOptions,
     conn: &mut Connection<SockI, WireI, CC::WeakDeviceId, BC>,
-    timer: &mut BC::Timer,
+    timer: &mut BC::Timer<MonotonicTimer>,
     incoming: Segment<&[u8]>,
 ) -> ConnectionIncomingSegmentDisposition
 where

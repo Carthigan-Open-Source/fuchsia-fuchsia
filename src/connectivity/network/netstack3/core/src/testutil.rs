@@ -34,12 +34,12 @@ use netstack3_base::testutil::{
     FakeTimerId, MonotonicIdentifier, TestAddrs, WithFakeFrameContext, WithFakeTimerContext,
 };
 use netstack3_base::{
-    AddressResolutionFailed, CtxPair, DeferredResourceRemovalContext, EventContext,
+    AddressResolutionFailed, BootTimer, CtxPair, DeferredResourceRemovalContext, EventContext,
     InstantBindingsTypes, InstantContext, IpDeviceAddr, LinkDevice, LocalFrameDestination,
-    MarkDomain, Marks, MatcherBindingsTypes, NetworkParsingContext, NotFoundError, PacketType,
-    ReferenceNotifiers, RemoveResourceResult, RemoveResourceResultWithContext, RngContext,
-    SocketDiagnosticsSeed, TimerBindingsTypes, TimerContext, TimerHandler, TxMetadataBindingsTypes,
-    WorkQueueReport,
+    MarkDomain, Marks, MatcherBindingsTypes, MonotonicTimer, NetworkParsingContext, NotFoundError,
+    PacketType, ReferenceNotifiers, RemoveResourceResult, RemoveResourceResultWithContext,
+    RngContext, SocketDiagnosticsSeed, TimerBindingsTypes, TimerContext, TimerHandler, TimerType,
+    TxMetadataBindingsTypes, WakeTimer, WorkQueueReport,
 };
 use netstack3_datagram::PendingDatagramSocketError;
 use netstack3_device::ethernet::{
@@ -906,56 +906,95 @@ impl WithFakeFrameContext<DispatchedFrame> for FakeBindingsCtx {
 impl InstantBindingsTypes for FakeBindingsCtx {
     type Instant = FakeInstant;
     type AtomicInstant = FakeAtomicInstant;
+    type BootInstant = FakeInstant;
 }
 
 impl InstantContext for FakeBindingsCtx {
     fn now(&self) -> FakeInstant {
         self.with_inner(|ctx| ctx.now())
     }
+
+    fn boot_now(&self) -> FakeInstant {
+        self.with_inner(|ctx| ctx.boot_now())
+    }
 }
 
 impl TimerBindingsTypes for FakeBindingsCtx {
-    type Timer = <FakeTimerCtx<TimerId<Self>> as TimerBindingsTypes>::Timer;
+    type Timer<T: TimerType> = <FakeTimerCtx<TimerId<Self>> as TimerBindingsTypes>::Timer<T>;
     type DispatchId = TimerId<Self>;
     type UniqueTimerId = <FakeTimerCtx<TimerId<Self>> as TimerBindingsTypes>::UniqueTimerId;
 }
 
-impl TimerContext for FakeBindingsCtx {
-    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer {
-        self.with_inner_mut(|ctx| ctx.new_timer(id))
-    }
-
-    fn schedule_timer_instant(
-        &mut self,
-        time: Self::Instant,
-        timer: &mut Self::Timer,
-    ) -> Option<Self::Instant> {
-        // Filter out conntrack GC timers. We don't need conntrack GC in most
-        // tests, and this causes issues with tests that are expecting the
-        // netstack to quiesce.
-        match timer.dispatch_id.0 {
-            TimerIdInner::IpLayer(IpLayerTimerId::FilterTimerv4(FilterTimerId::ConntrackGc(_)))
-            | TimerIdInner::IpLayer(IpLayerTimerId::FilterTimerv6(FilterTimerId::ConntrackGc(_))) =>
-            {
-                return None;
+// Use concrete impls per `TimerType` instead of a blanket `impl<T> TimerContext<T>` with
+// self-referential GAT equality bounds, which causes severe rustc trait-solver compile-time
+// regressions when multiple `TimerContext` bounds are combined.
+macro_rules! impl_core_fake_bindings_timer_context {
+    ($timer_type:ty) => {
+        impl TimerContext<$timer_type> for FakeBindingsCtx {
+            fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<$timer_type> {
+                self.with_inner_mut(|ctx| {
+                    TimerContext::<$timer_type>::new_timer(&mut ctx.timers, id)
+                })
             }
-            _ => {}
+
+            fn schedule_timer_instant(
+                &mut self,
+                time: FakeInstant,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                // Filter out conntrack GC timers. We don't need conntrack GC in most
+                // tests, and this causes issues with tests that are expecting the
+                // netstack to quiesce.
+                match timer.dispatch_id.0 {
+                    TimerIdInner::IpLayer(IpLayerTimerId::FilterTimerv4(
+                        FilterTimerId::ConntrackGc(_),
+                    ))
+                    | TimerIdInner::IpLayer(IpLayerTimerId::FilterTimerv6(
+                        FilterTimerId::ConntrackGc(_),
+                    )) => {
+                        return None;
+                    }
+                    _ => {}
+                }
+                self.with_inner_mut(|ctx| {
+                    TimerContext::<$timer_type>::schedule_timer_instant(
+                        &mut ctx.timers,
+                        time,
+                        timer,
+                    )
+                })
+            }
+
+            fn cancel_timer(
+                &mut self,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                self.with_inner_mut(|ctx| {
+                    TimerContext::<$timer_type>::cancel_timer(&mut ctx.timers, timer)
+                })
+            }
+
+            fn scheduled_instant(
+                &self,
+                timer: &mut Self::Timer<$timer_type>,
+            ) -> Option<FakeInstant> {
+                self.with_inner(|ctx| {
+                    TimerContext::<$timer_type>::scheduled_instant(&ctx.timers, timer)
+                })
+            }
+
+            fn unique_timer_id(&self, timer: &Self::Timer<$timer_type>) -> Self::UniqueTimerId {
+                self.with_inner(|ctx| {
+                    TimerContext::<$timer_type>::unique_timer_id(&ctx.timers, timer)
+                })
+            }
         }
-        self.with_inner_mut(|ctx| ctx.schedule_timer_instant(time, timer))
-    }
-
-    fn cancel_timer(&mut self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.with_inner_mut(|ctx| ctx.cancel_timer(timer))
-    }
-
-    fn scheduled_instant(&self, timer: &mut Self::Timer) -> Option<Self::Instant> {
-        self.with_inner_mut(|ctx| ctx.scheduled_instant(timer))
-    }
-
-    fn unique_timer_id(&self, timer: &Self::Timer) -> Self::UniqueTimerId {
-        self.with_inner_mut(|ctx| ctx.unique_timer_id(timer))
-    }
+    };
 }
+
+impl_core_fake_bindings_timer_context!(MonotonicTimer);
+impl_core_fake_bindings_timer_context!(BootTimer);
+impl_core_fake_bindings_timer_context!(WakeTimer);
 
 impl TxMetadataBindingsTypes for FakeBindingsCtx {
     type TxMetadata = CoreTxMetadata<Self>;
