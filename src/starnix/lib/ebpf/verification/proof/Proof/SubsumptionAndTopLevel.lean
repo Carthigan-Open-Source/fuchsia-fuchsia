@@ -2642,10 +2642,11 @@ theorem visit_any_forward
               have hnext1_valid : CompCtxValid env vc1.counter.bv.toNat next1 := by
                 by_cases hinv : sig.invalidate_array_bounds
                 · simp only [hinv, ↓reduceIte] at hinv_bm
-                  obtain ⟨bm, hbm_cl, _, hbm_valid⟩ := BoundsMap_clear_spec vc1.counter.bv.toNat next.array_bounds
-                  rw [bind_ok_eq hbm_cl] at hinv_bm
+                  obtain ⟨ctx_inv, hinv_ok, _, _, _, _, _, hinv_valid⟩ :=
+                    ComputationContext_invalidate_array_bounds_spec hnext_valid
+                  rw [hinv_ok] at hinv_bm
                   cases ok_inj hinv_bm
-                  exact ⟨hnext_valid.1, hnext_valid.2.1, hbm_valid, hnext_valid.2.2.2⟩
+                  exact hinv_valid
                 · simp only [hinv, Bool.false_eq_true, ↓reduceIte] at hinv_bm
                   cases ok_inj hinv_bm
                   exact hnext_valid

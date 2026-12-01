@@ -1566,6 +1566,206 @@ theorem Stack_retain_spec {env : ExecEnv} {vCounter : Nat}
           rw [BitVec.getLsbD_and, hmf, Bool.and_false]
         simp [hand, hmf]
 
+def pureIsArrayPtr : verifier.Type → Bool
+  | .PtrToArray _ _ => true
+  | .PtrToEndArray _ => true
+  | .NullOr _ inner => pureIsArrayPtr inner
+  | .Releasable _ inner => pureIsArrayPtr inner
+  | _ => false
+
+theorem Type_is_array_ptr_spec (t : verifier.Type) :
+    verifier.Type.is_array_ptr t = ok (pureIsArrayPtr t) := by
+  induction t with
+  | NullOr _ inner ih =>
+    rw [verifier.Type.is_array_ptr.eq_def]
+    simpa [pureIsArrayPtr] using ih
+  | Releasable _ inner ih =>
+    rw [verifier.Type.is_array_ptr.eq_def]
+    simpa [pureIsArrayPtr] using ih
+  | _ =>
+    rw [verifier.Type.is_array_ptr.eq_def]
+    rfl
+
+private theorem Stack_clear_array_pointers_loop_spec {env : ExecEnv} {vCounter : Nat}
+    {self : verifier.Stack} (hs : StackValid env vCounter self) :
+    ∀ (n : Nat) (km : Std.U64) (dpos bidx : Std.Usize),
+      64 - bidx.val = n →
+      bidx.val ≤ 64 →
+      dpos.val = popcountRange self.mask.bv bidx.val →
+      (∀ slot < 64,
+        km.bv.getLsbD slot =
+          (decide (slot < bidx.val) && self.mask.bv.getLsbD slot &&
+            !pureIsArrayPtr (stackSlotType self slot))) →
+      ∃ out : Std.U64,
+        verifier.Stack.clear_array_pointers_loop self.mask self.data km dpos bidx = ok out ∧
+        (∀ slot < 64,
+          out.bv.getLsbD slot =
+            (self.mask.bv.getLsbD slot && !pureIsArrayPtr (stackSlotType self slot))) := by
+  intro n
+  induction n with
+  | zero =>
+    intro km dpos bidx hrem hle _ hkm
+    have hb64 : bidx.val = 64 := by omega
+    have hnlt : ¬ (bidx < 64#usize) := by
+      change ¬ (bidx.val < (64#usize).val); rw [usize_const_val_64]; omega
+    unfold verifier.Stack.clear_array_pointers_loop
+    rw [loop_unfold_step]
+    unfold verifier.Stack.clear_array_pointers_loop.body
+    simp only [hnlt, ↓reduceIte, bind_ok]
+    refine ⟨km, rfl, fun slot hslot => ?_⟩
+    have hspec := hkm slot hslot
+    have hslt : decide (slot < bidx.val) = true := by simp [hb64, hslot]
+    simpa [hslt] using hspec
+  | succ k ih =>
+    intro km dpos bidx hrem hle hdpos hkm
+    have hlt64 : bidx.val < 64 := by omega
+    have hlt_u : bidx < 64#usize := by
+      change bidx.val < (64#usize).val; rwa [usize_const_val_64]
+    have hmax64 := usize_max_ge_64
+    rw [UScalar.max_USize_eq] at hmax64
+    obtain ⟨bidx1, hbidx1, hbidx1_val⟩ := usize_add_eq_ok bidx 1#usize (by
+      rw [usize_one_val]; omega)
+    rw [usize_one_val] at hbidx1_val
+    unfold verifier.Stack.clear_array_pointers_loop
+    rw [loop_unfold_step]
+    unfold verifier.Stack.clear_array_pointers_loop.body
+    simp only [hlt_u, ↓reduceIte]
+    rw [bind_ok_eq (Stack_bit_spec hlt64)]
+    simp only [lift_eq_ok, bind_ok]
+    by_cases hbs : self.mask.bv.getLsbD bidx.val = true
+    · have hnz1 : (self.mask &&& ⟨(1#64) <<< bidx.val⟩ != 0#u64) = true := by
+        rw [bne_iff_ne, ne_eq, u64_and_bit_eq_zero_iff self.mask hlt64]; simp [hbs]
+      simp only [hnz1, ↓reduceIte]
+      have hdpos_lt : dpos.val < self.data.val.length := by
+        rw [hdpos, hs.1]; exact stackPos_lt_popcount64 self.mask.bv hlt64 hbs
+      obtain ⟨dpos1, hdpos1, hdpos1_val⟩ := usize_add_eq_ok dpos 1#usize (by
+        rw [usize_one_val]
+        have := popcountRange_le self.mask.bv bidx.val
+        omega)
+      rw [usize_one_val] at hdpos1_val
+      have hslot_eq : stackSlotType self bidx.val = self.data.val[dpos.val]'hdpos_lt := by
+        unfold stackSlotType stackPos
+        simp only [hbs, ↓reduceIte, ← hdpos]
+        exact List.getD_eq_getElem self.data.val _ hdpos_lt
+      let b1 := pureIsArrayPtr (self.data.val[dpos.val]'hdpos_lt)
+      let km1 : Std.U64 := if b1 then km else km ||| ⟨(1#64) <<< bidx.val⟩
+      have hbranch :
+          (do
+            let t ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice verifier.Type)
+              self.data dpos
+            let b_arr ← verifier.Type.is_array_ptr t
+            let keep_mask2 ← if b_arr then ok km else ok (km ||| ⟨(1#64) <<< bidx.val⟩)
+            let data_pos2 ← dpos + 1#usize
+            ok (keep_mask2, data_pos2)) = ok (km1, dpos1) := by
+        rw [bind_ok_eq (vec_index_usize_eq_ok self.data dpos hdpos_lt),
+            bind_ok_eq (Type_is_array_ptr_spec _)]
+        change (do
+          let keep_mask2 ← if b1 then ok km else ok (km ||| ⟨(1#64) <<< bidx.val⟩)
+          let data_pos2 ← dpos + 1#usize
+          ok (keep_mask2, data_pos2)) = ok (km1, dpos1)
+        cases hb1 : b1 <;> simp only [km1, hb1, ↓reduceIte, Bool.false_eq_true, bind_ok] <;>
+          rw [bind_ok_eq hdpos1]
+      rw [bind_pair_ok_eq hbranch, bind_ok_eq hbidx1]
+      simp only [bind_ok]
+      obtain ⟨out, hout, hout_spec⟩ := ih km1 dpos1 bidx1 (by omega) (by omega)
+        (by rw [hbidx1_val, popcountRange, hbs, hdpos1_val, hdpos]; simp)
+        (fun slot hslot => by
+          have hkm_s := hkm slot hslot
+          by_cases hslt : slot < bidx.val
+          · have hne : slot ≠ bidx.val := by omega
+            have hlt1 : slot < bidx1.val := by omega
+            have hkm1_s : km1.bv.getLsbD slot = km.bv.getLsbD slot := by
+              dsimp only [km1]
+              cases b1
+              · change (km.bv ||| ((1#64) <<< bidx.val)).getLsbD slot = km.bv.getLsbD slot
+                rw [BitVec.getLsbD_or, bv64_one_shl_getLsbD hlt64 hslot]
+                simp [hne]
+              · rfl
+            rw [hkm1_s, hkm_s]
+            simp [hslt, hlt1]
+          · by_cases hseq : slot = bidx.val
+            · subst hseq
+              have hlt1 : bidx.val < bidx1.val := by omega
+              have hkm_self : km.bv.getLsbD bidx.val = false := by simpa using hkm_s
+              dsimp only [km1]
+              rw [hslot_eq]
+              cases hb1 : b1
+              · change (km.bv ||| ((1#64) <<< bidx.val)).getLsbD bidx.val = _
+                rw [BitVec.getLsbD_or, bv64_one_shl_getLsbD hlt64 hlt64]
+                simp [hlt1, hbs, hb1, b1]
+              · simp [hkm_self, hlt1, hbs, hb1, b1]
+            · have hgt1 : ¬ (slot < bidx1.val) := by omega
+              have hkm_gt : km.bv.getLsbD slot = false := by simp [hslt] at hkm_s; exact hkm_s
+              dsimp only [km1]
+              cases b1
+              · change (km.bv ||| ((1#64) <<< bidx.val)).getLsbD slot = _
+                rw [BitVec.getLsbD_or, bv64_one_shl_getLsbD hlt64 hslot]
+                simp [hkm_gt, hseq, hgt1]
+              · simp [hkm_gt, hgt1])
+      unfold verifier.Stack.clear_array_pointers_loop verifier.Stack.clear_array_pointers_loop.body
+        at hout
+      simp only [lift_eq_ok, bind_ok] at hout
+      exact ⟨out, hout, hout_spec⟩
+    · have hbsf : self.mask.bv.getLsbD bidx.val = false := Bool.eq_false_iff.mpr hbs
+      have hz1 : (self.mask &&& ⟨(1#64) <<< bidx.val⟩ != 0#u64) = false := by
+        rw [bne_eq_false_iff_eq, u64_and_bit_eq_zero_iff self.mask hlt64]; exact hbsf
+      simp only [hz1, Bool.false_eq_true, ↓reduceIte]
+      rw [bind_pair_ok_eq rfl, bind_ok_eq hbidx1]
+      simp only [bind_ok]
+      obtain ⟨out, hout, hout_spec⟩ := ih km dpos bidx1 (by omega) (by omega)
+        (by rw [hbidx1_val, popcountRange, hbsf, hdpos]; simp)
+        (fun slot hslot => by
+          have hkm_s := hkm slot hslot
+          by_cases hslt : slot < bidx.val
+          · have hlt1 : slot < bidx1.val := by omega
+            simpa [hslt, hlt1] using hkm_s
+          · by_cases hseq : slot = bidx.val
+            · subst hseq
+              simp [hbsf] at hkm_s ⊢
+              exact hkm_s
+            · have hgt1 : ¬ (slot < bidx1.val) := by omega
+              simp [hslt, hgt1] at hkm_s ⊢
+              exact hkm_s)
+      unfold verifier.Stack.clear_array_pointers_loop verifier.Stack.clear_array_pointers_loop.body
+        at hout
+      simp only [lift_eq_ok, bind_ok] at hout
+      exact ⟨out, hout, hout_spec⟩
+
+theorem Stack_clear_array_pointers_spec {env : ExecEnv} {vCounter : Nat}
+    {self : verifier.Stack} (hs : StackValid env vCounter self) :
+    ∃ s' : verifier.Stack,
+      verifier.Stack.clear_array_pointers self = ok s' ∧
+      StackValid env vCounter s' ∧
+      (∀ slot < 64,
+        stackSlotType s' slot =
+          if pureIsArrayPtr (stackSlotType self slot) then
+            .ScalarValue uninitScalar64
+          else
+            stackSlotType self slot) := by
+  unfold verifier.Stack.clear_array_pointers
+  by_cases hm0 : self.mask = 0#u64
+  · simp only [hm0, ↓reduceIte]
+    refine ⟨self, rfl, hs, fun slot _ => ?_⟩
+    have hbit0 : self.mask.bv.getLsbD slot = false := by
+      rw [hm0]; exact BitVec.getLsbD_zero
+    simp [stackSlotType, hbit0, pureIsArrayPtr]
+  · simp only [hm0, ↓reduceIte]
+    obtain ⟨km, hloop, hkm⟩ := Stack_clear_array_pointers_loop_spec hs 64 0#u64 0#usize 0#usize
+      (by rw [usize_const_val_0]) (by rw [usize_const_val_0]; omega)
+      (by simp [popcountRange])
+      (fun slot _ => by simp [BitVec.getLsbD_zero])
+    rw [bind_ok_eq hloop]
+    obtain ⟨s', hret, hs'_valid, hs'_slot⟩ := Stack_retain_spec hs km
+    refine ⟨s', hret, hs'_valid, fun slot hslot => ?_⟩
+    rw [hs'_slot slot hslot, hkm slot hslot]
+    by_cases hbs : self.mask.bv.getLsbD slot = true
+    · simp only [hbs, Bool.true_and]
+      cases hparr : pureIsArrayPtr (stackSlotType self slot) <;> simp
+    · have hbsf : self.mask.bv.getLsbD slot = false := Bool.eq_false_iff.mpr hbs
+      have huninit : stackSlotType self slot = .ScalarValue uninitScalar64 := by
+        simp [stackSlotType, hbsf]
+      simp [hbsf, huninit, pureIsArrayPtr]
+
 /-! ## 3. `Stack` Sub-Word & Range Memory Operations (`load`, `store`, `read_data_ptr`, `write_data_ptr`) -/
 
 theorem StackValid_slot_valid {env : ExecEnv} {vCounter : Nat}

@@ -3188,4 +3188,144 @@ TEST_F(BpfTestBase, VerifierRejectsUnboundedBackwardLoop) {
   EXPECT_THAT(fd.get(), SyscallFailsWithErrno(E2BIG));
 }
 
+TEST_F(BpfTestBase, SkbPullDataInvalidatesPacketPointers) {
+  // Stale `data` (r7) and `data_end` (r8) held in registers across `bpf_skb_pull_data` must be
+  // invalidated so the program cannot re-establish packet bounds and dereference stale `data`.
+  bpf_insn stale_regs_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // r7 = skb->data; r8 = skb->data_end
+      BPF_LOAD_OFFSET(7, 6, static_cast<int16_t>(offsetof(__sk_buff, data))),
+      BPF_LOAD_OFFSET(8, 6, static_cast<int16_t>(offsetof(__sk_buff, data_end))),
+      // bpf_skb_pull_data(skb, 8)
+      BPF_MOV_REG(1, 6),
+      BPF_MOV_IMM(2, 8),
+      BPF_CALL_EXTERNAL(BPF_FUNC_skb_pull_data),
+      // Attempt to re-check stale r7/r8 and read *(uint8_t*)r7.
+      BPF_MOV_REG(9, 7),
+      BPF_ADD_IMM(9, 4),
+      bpf_insn{
+          .code = BPF_JMP | BPF_JGT | BPF_X,
+          .dst_reg = 9,
+          .src_reg = 8,
+          .off = 1,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd stale_regs_fd =
+      TryLoadProgram(stale_regs_prog, std::size(stale_regs_prog), BPF_PROG_TYPE_SCHED_ACT, 0);
+  EXPECT_THAT(stale_regs_fd.get(), SyscallFailsWithErrno(EACCES));
+
+  // Spilled `data` ([r10 - 8]) and `data_end` ([r10 - 16]) on the stack must likewise be
+  // invalidated across `bpf_skb_pull_data`.
+  bpf_insn stale_stack_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // Spill skb->data and skb->data_end to the stack.
+      BPF_LOAD_OFFSET(2, 6, static_cast<int16_t>(offsetof(__sk_buff, data))),
+      BPF_LOAD_OFFSET(3, 6, static_cast<int16_t>(offsetof(__sk_buff, data_end))),
+      bpf_insn{
+          .code = BPF_STX | BPF_MEM | BPF_DW,
+          .dst_reg = 10,
+          .src_reg = 2,
+          .off = -8,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_STX | BPF_MEM | BPF_DW,
+          .dst_reg = 10,
+          .src_reg = 3,
+          .off = -16,
+          .imm = 0,
+      },
+      // bpf_skb_pull_data(skb, 8)
+      BPF_MOV_REG(1, 6),
+      BPF_MOV_IMM(2, 8),
+      BPF_CALL_EXTERNAL(BPF_FUNC_skb_pull_data),
+      // Reload stale pointers from the stack, re-check, and read *(uint8_t*)r7.
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_DW,
+          .dst_reg = 7,
+          .src_reg = 10,
+          .off = -8,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_DW,
+          .dst_reg = 8,
+          .src_reg = 10,
+          .off = -16,
+          .imm = 0,
+      },
+      BPF_MOV_REG(9, 7),
+      BPF_ADD_IMM(9, 4),
+      bpf_insn{
+          .code = BPF_JMP | BPF_JGT | BPF_X,
+          .dst_reg = 9,
+          .src_reg = 8,
+          .off = 1,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd stale_stack_fd =
+      TryLoadProgram(stale_stack_prog, std::size(stale_stack_prog), BPF_PROG_TYPE_SCHED_ACT, 0);
+  EXPECT_THAT(stale_stack_fd.get(), SyscallFailsWithErrno(EACCES));
+
+  // Reloading fresh `data` and `data_end` from `r6` (`__sk_buff*`) after `bpf_skb_pull_data`
+  // must verify and load successfully.
+  bpf_insn fresh_reload_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // Load initial skb->data and skb->data_end before calling skb_pull_data.
+      BPF_LOAD_OFFSET(7, 6, static_cast<int16_t>(offsetof(__sk_buff, data))),
+      BPF_LOAD_OFFSET(8, 6, static_cast<int16_t>(offsetof(__sk_buff, data_end))),
+      // bpf_skb_pull_data(skb, 8)
+      BPF_MOV_REG(1, 6),
+      BPF_MOV_IMM(2, 8),
+      BPF_CALL_EXTERNAL(BPF_FUNC_skb_pull_data),
+      // Reload fresh skb->data and skb->data_end from r6, bounds-check, and read *(uint8_t*)r7.
+      BPF_LOAD_OFFSET(7, 6, static_cast<int16_t>(offsetof(__sk_buff, data))),
+      BPF_LOAD_OFFSET(8, 6, static_cast<int16_t>(offsetof(__sk_buff, data_end))),
+      BPF_MOV_REG(9, 7),
+      BPF_ADD_IMM(9, 4),
+      bpf_insn{
+          .code = BPF_JMP | BPF_JGT | BPF_X,
+          .dst_reg = 9,
+          .src_reg = 8,
+          .off = 1,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd fresh_reload_fd =
+      LoadProgram(fresh_reload_prog, std::size(fresh_reload_prog), BPF_PROG_TYPE_SCHED_ACT, 0);
+  EXPECT_TRUE(fresh_reload_fd.is_valid());
+}
+
 }  // namespace

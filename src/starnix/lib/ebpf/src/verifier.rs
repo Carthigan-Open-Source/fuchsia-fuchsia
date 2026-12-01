@@ -2603,4 +2603,348 @@ mod tests {
         let hit = tie_cache.find_greater_or_equal(&query).expect("dominating entry expected");
         assert_eq!(hit.dependencies, deps_new);
     }
+
+    #[test]
+    fn test_stack_clear_array_pointers() {
+        let mut empty = Stack::default();
+        empty.clear_array_pointers();
+        assert_eq!(empty.mask, 0);
+        assert!(empty.data.is_empty());
+
+        let arr_id = new_memory_id();
+        let struct_type = Type::PtrToStruct {
+            id: new_memory_id(),
+            offset: 0.into(),
+            descriptor: Box::new(StructDescriptor { fields: vec![] }),
+        };
+
+        // Stack with no array pointers is untouched.
+        let mut no_arrays = Stack::default();
+        no_arrays.set(0, Type::from(7));
+        no_arrays.set(63, struct_type.clone());
+        let expected_no_arrays = no_arrays.clone();
+        no_arrays.clear_array_pointers();
+        assert_eq!(no_arrays, expected_no_arrays);
+
+        // Stack with only array pointers becomes empty.
+        let mut all_arrays = Stack::default();
+        all_arrays.set(1, Type::PtrToArray { id: arr_id.clone(), offset: 0.into() });
+        all_arrays.set(12, Type::PtrToEndArray { id: arr_id.clone() });
+        all_arrays.clear_array_pointers();
+        assert_eq!(all_arrays.mask, 0);
+        assert!(all_arrays.data.is_empty());
+
+        // Mixed stack removes PtrToArray / PtrToEndArray (including wrapped forms) while preserving
+        // all unrelated slots (including NullOr / Releasable wrapping non-array types) and
+        // compacting `data` to match `mask`.
+        let null_or_struct =
+            Type::NullOr { id: new_memory_id(), inner: Box::new(struct_type.clone()) };
+        let releasable_struct =
+            Type::Releasable { id: new_memory_id(), inner: Box::new(struct_type.clone()) };
+        let mut mixed = Stack::default();
+        mixed.set(0, Type::from(11));
+        mixed.set(2, Type::PtrToArray { id: arr_id.clone(), offset: 4.into() });
+        mixed.set(5, struct_type.clone());
+        mixed.set(9, Type::PtrToEndArray { id: arr_id.clone() });
+        mixed.set(
+            15,
+            Type::NullOr {
+                id: new_memory_id(),
+                inner: Box::new(Type::PtrToArray { id: arr_id.clone(), offset: 0.into() }),
+            },
+        );
+        mixed.set(20, null_or_struct.clone());
+        mixed.set(
+            25,
+            Type::Releasable {
+                id: new_memory_id(),
+                inner: Box::new(Type::PtrToArray { id: arr_id.clone(), offset: 0.into() }),
+            },
+        );
+        mixed.set(30, releasable_struct.clone());
+        mixed.set(63, Type::from(99));
+        mixed.clear_array_pointers();
+
+        assert_eq!(
+            mixed.mask,
+            (1u64 << 0) | (1u64 << 5) | (1u64 << 20) | (1u64 << 30) | (1u64 << 63)
+        );
+        assert_eq!(
+            mixed.data,
+            vec![
+                Type::from(11),
+                struct_type.clone(),
+                null_or_struct.clone(),
+                releasable_struct.clone(),
+                Type::from(99),
+            ]
+        );
+        assert_eq!(mixed.get(0), &Type::from(11));
+        assert_eq!(mixed.get(2), &Type::UNINITIALIZED);
+        assert_eq!(mixed.get(5), &struct_type);
+        assert_eq!(mixed.get(9), &Type::UNINITIALIZED);
+        assert_eq!(mixed.get(15), &Type::UNINITIALIZED);
+        assert_eq!(mixed.get(20), &null_or_struct);
+        assert_eq!(mixed.get(25), &Type::UNINITIALIZED);
+        assert_eq!(mixed.get(30), &releasable_struct);
+        assert_eq!(mixed.get(63), &Type::from(99));
+    }
+
+    #[test]
+    fn test_invalidate_array_bounds_clears_packet_pointers() {
+        static CTX_ID: std::sync::LazyLock<MemoryId> = std::sync::LazyLock::new(new_memory_id);
+        static DATA_ID: std::sync::LazyLock<MemoryId> = std::sync::LazyLock::new(new_memory_id);
+        static INVALIDATING_HELPER: std::sync::LazyLock<HelperDefinition> =
+            std::sync::LazyLock::new(|| HelperDefinition {
+                index: 1,
+                name: "invalidate_pkt",
+                signature: FunctionSignatureBuilder {
+                    args: vec![Type::StructParameter { id: CTX_ID.clone() }],
+                    return_value: Type::UNKNOWN_SCALAR,
+                    invalidate_array_bounds: true,
+                }
+                .build(),
+            });
+        static PRESERVING_HELPER: std::sync::LazyLock<HelperDefinition> =
+            std::sync::LazyLock::new(|| HelperDefinition {
+                index: 2,
+                name: "preserve_pkt",
+                signature: FunctionSignatureBuilder {
+                    args: vec![Type::StructParameter { id: CTX_ID.clone() }],
+                    return_value: Type::UNKNOWN_SCALAR,
+                    invalidate_array_bounds: false,
+                }
+                .build(),
+            });
+
+        let make_ctx = || {
+            let ctx_type = Type::PtrToStruct {
+                id: CTX_ID.clone(),
+                offset: 0.into(),
+                descriptor: Box::new(StructDescriptor {
+                    fields: vec![
+                        FieldDescriptor {
+                            offset: 0,
+                            field_type: FieldType::PtrToArray {
+                                is_32_bit: false,
+                                id: DATA_ID.clone(),
+                            },
+                        },
+                        FieldDescriptor {
+                            offset: 8,
+                            field_type: FieldType::PtrToEndArray {
+                                is_32_bit: false,
+                                id: DATA_ID.clone(),
+                            },
+                        },
+                    ],
+                }),
+            };
+            CallingContext {
+                args: vec![ctx_type],
+                helpers: HashMap::from([(1, &*INVALIDATING_HELPER), (2, &*PRESERVING_HELPER)]),
+                ..Default::default()
+            }
+        };
+
+        // 1. Stale `data` (`r6`) and `data_end` (`r7`) held across an `invalidate_array_bounds`
+        // helper call must NOT allow re-establishing bounds to read out of bounds if the helper
+        // shrank the packet.
+        let stale_both_regs_oob = vec![
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 1, 8, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 80),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 72, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_program(stale_both_regs_oob, make_ctx(), &mut NullVerifierLogger).unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::InvalidComparison, pc: Some(5) }
+        );
+
+        // 2. Stale `data` (`r6`) compared against freshly reloaded `data_end` (`r7`) must be
+        // rejected (prevents UAF if the helper reallocated the packet buffer).
+        let stale_data_fresh_end_cmp = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 9, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_program(stale_data_fresh_end_cmp, make_ctx(), &mut NullVerifierLogger)
+                .unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::InvalidComparison, pc: Some(6) }
+        );
+
+        // 3. Stale `data` (`r6`) dereferenced directly after `invalidate_array_bounds` must fail
+        // with `LoadFromNonPointer`.
+        let stale_data_deref = vec![
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 1, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 2, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_program(stale_data_deref, make_ctx(), &mut NullVerifierLogger).unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::LoadFromNonPointer, pc: Some(6) }
+        );
+
+        // 4. Subtracting stale `data` (`r6`) from freshly reloaded `data_end` (`r7`) must NOT
+        // yield an initialized scalar (prevents KASLR pointer-delta leak across reallocation).
+        let stale_data_sub_fresh_end = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 9, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 0, 7, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_SUB | BPF_X, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_program(stale_data_sub_fresh_end, make_ctx(), &mut NullVerifierLogger)
+                .unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::InvalidReturnValue, pc: Some(6) }
+        );
+
+        // 5. Freshly reloaded `data` (`r6`) compared against stale `data_end` (`r7`) must be
+        // rejected.
+        let fresh_data_stale_end_cmp = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 8, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 9, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_program(fresh_data_stale_end_cmp, make_ctx(), &mut NullVerifierLogger)
+                .unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::InvalidComparison, pc: Some(6) }
+        );
+
+        // 6. Spilled `data` (`[r10 - 8]`) and `data_end` (`[r10 - 16]`) on the stack must be
+        // cleared by `invalidate_array_bounds` while unrelated spilled slots (`ctx` at `[r10 - 24]`
+        // and scalar `42` at `[r10 - 32]`) remain readable.
+        let spill_prelude = vec![
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 3, 1, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 42),
+            EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 2, -8, 0),
+            EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 3, -16, 0),
+            EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 1, -24, 0),
+            EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 4, -32, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+        ];
+
+        let mut reload_spilled_data = spill_prelude.clone();
+        reload_spilled_data.extend([
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 10, -8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]);
+        assert_eq!(
+            verify_program(reload_spilled_data, make_ctx(), &mut NullVerifierLogger).unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::UninitializedStackRead, pc: Some(8) }
+        );
+
+        let mut reload_spilled_end = spill_prelude.clone();
+        reload_spilled_end.extend([
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 10, -16, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]);
+        assert_eq!(
+            verify_program(reload_spilled_end, make_ctx(), &mut NullVerifierLogger).unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::UninitializedStackRead, pc: Some(8) }
+        );
+
+        // Unrelated spilled `ctx` (`[r10 - 24]`) and scalar (`[r10 - 32]`) survive invalidation,
+        // and reloading fresh `data` + `data_end` from the spilled `ctx` succeeds.
+        let mut reload_unrelated_and_fresh_pkt = spill_prelude;
+        reload_unrelated_and_fresh_pkt.extend([
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 9, 10, -24, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 10, -32, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 9, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(
+            verify_program(reload_unrelated_and_fresh_pkt, make_ctx(), &mut NullVerifierLogger)
+                .is_ok()
+        );
+
+        // 7. Valid reload of both `data` and `data_end` from callee-saved `r9` after an
+        // invalidating helper call succeeds.
+        let valid_reload_after_invalidate = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 9, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 9, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 9, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 9, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 9, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 1, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            verify_program(valid_reload_after_invalidate, make_ctx(), &mut NullVerifierLogger)
+                .is_ok()
+        );
+
+        // 8. A helper with `invalidate_array_bounds: false` preserves `data`, `data_end`, spilled
+        // array pointers, and cached bounds.
+        let non_invalidating_helper_preserves_ptrs = vec![
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 7, 1, 8, 0),
+            EbpfInstruction::new(BPF_STX | BPF_MEM | BPF_DW, 10, 6, -8, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 8),
+            EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 8, 7, 4, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 2),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 10, -8, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 2, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            verify_program(
+                non_invalidating_helper_preserves_ptrs,
+                make_ctx(),
+                &mut NullVerifierLogger
+            )
+            .is_ok()
+        );
+    }
 }

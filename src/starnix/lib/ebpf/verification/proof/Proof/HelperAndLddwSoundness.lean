@@ -15,7 +15,7 @@ backward relational 2-safety termination (`SemTerminatesIn`) for:
 2. External helper calls (`BpfVisitor.call_external`: `CoreCallingContext.find_helper`,
    `DependencyTracker.call_external`, `Type.stack_input_size`,
    `Type.match_parameter_type` across all 13 `ParamTypeMatches` constructors,
-   `BoundsMap.clear` on `invalidate_array_bounds`, and
+   `ComputationContext.invalidate_array_bounds` on `invalidate_array_bounds`, and
    `ComputationContext.resolve_return_value` across all 6 `ReturnTypeMatches`
    cases).
 -/
@@ -4473,10 +4473,11 @@ theorem visit_callExternal_forward
           have hnext1_valid : CompCtxValid env vc1.counter.bv.toNat next1 := by
             by_cases hinv : sig.invalidate_array_bounds
             · simp only [hinv, ↓reduceIte] at hinv_bm
-              obtain ⟨bm, hbm_cl, _, hbm_valid⟩ := BoundsMap_clear_spec vc1.counter.bv.toNat next.array_bounds
-              rw [bind_ok_eq hbm_cl] at hinv_bm
+              obtain ⟨ctx_inv, hinv_ok, _, _, _, _, _, hinv_valid⟩ :=
+                ComputationContext_invalidate_array_bounds_spec hnext_valid
+              rw [hinv_ok] at hinv_bm
               cases ok_inj hinv_bm
-              exact ⟨hnext_valid.1, hnext_valid.2.1, hbm_valid, hnext_valid.2.2.2⟩
+              exact hinv_valid
             · simp only [hinv, Bool.false_eq_true, ↓reduceIte] at hinv_bm
               cases ok_inj hinv_bm
               exact hnext_valid
@@ -4589,24 +4590,35 @@ theorem visit_callExternal_backward
           rcases bind_eq_ok hcall' with ⟨next1, hinv_bm, hcall'⟩
           have hnext1_info :
               next1.pc = next.pc ∧
-              next1.registers = next.registers ∧
-              next1.stack = next.stack ∧
               next1.resources = next.resources ∧
               CompCtxValid env vc1.counter.bv.toNat next1 ∧
+              (∀ r (hr : r < 10),
+                (next1.registers.val[r]'(by rw [array10_len]; exact hr)) =
+                  if sig.invalidate_array_bounds &&
+                      pureIsArrayPtr (next.registers.val[r]'(by rw [array10_len]; exact hr)) then
+                    .ScalarValue uninitScalar64
+                  else
+                    next.registers.val[r]'(by rw [array10_len]; exact hr)) ∧
+              (∀ slot < 64,
+                stackSlotType next1.stack slot =
+                  if sig.invalidate_array_bounds &&
+                      pureIsArrayPtr (stackSlotType next.stack slot) then
+                    .ScalarValue uninitScalar64
+                  else
+                    stackSlotType next.stack slot) ∧
               (if sig.invalidate_array_bounds then next1.array_bounds.entries.val = []
                else next1.array_bounds = next.array_bounds) := by
             by_cases hinv : sig.invalidate_array_bounds
-            · simp only [hinv, ↓reduceIte] at hinv_bm ⊢
-              obtain ⟨bm, hbm_cl, hbm_empty, hbm_valid⟩ :=
-                BoundsMap_clear_spec vc1.counter.bv.toNat next.array_bounds
-              rw [bind_ok_eq hbm_cl] at hinv_bm
+            · simp only [hinv, ↓reduceIte, Bool.true_and] at hinv_bm ⊢
+              obtain ⟨ctx_inv, hinv_ok, hpc_inv, hres_inv, hbm_empty, hregs_inv, hstk_inv,
+                hinv_valid⟩ := ComputationContext_invalidate_array_bounds_spec hnext_valid
+              rw [hinv_ok] at hinv_bm
               cases ok_inj hinv_bm
-              exact ⟨rfl, rfl, rfl, rfl,
-                ⟨hnext_valid.1, hnext_valid.2.1, hbm_valid, hnext_valid.2.2.2⟩, hbm_empty⟩
-            · simp only [hinv, Bool.false_eq_true, ↓reduceIte] at hinv_bm ⊢
+              exact ⟨hpc_inv, hres_inv, hinv_valid, hregs_inv, hstk_inv, hbm_empty⟩
+            · simp only [hinv, Bool.false_eq_true, ↓reduceIte, Bool.false_and] at hinv_bm ⊢
               cases ok_inj hinv_bm
-              exact ⟨rfl, rfl, rfl, rfl, hnext_valid, rfl⟩
-          rcases hnext1_info with ⟨hpc_n1, hregs_n1, hstk_n1, hres_n1, hnext1_valid, hbm_n1_cond⟩
+              exact ⟨rfl, rfl, hnext_valid, fun _ _ => rfl, fun _ _ => rfl, rfl⟩
+          rcases hnext1_info with ⟨hpc_n1, hres_n1, hnext1_valid, hregs_n1, hstk_n1, hbm_n1_cond⟩
           rcases bind_eq_ok hcall' with ⟨p_ret, hres_ret, _⟩
           rcases p_ret with ⟨r1, p_ret2⟩
           rcases p_ret2 with ⟨vc2, next2⟩
@@ -4797,27 +4809,44 @@ theorem visit_callExternal_backward
                     · have hge6 : 6 ≤ r := by omega
                       have hlen_ctx : r < ctx.registers.val.length := by rw [array10_len]; exact hr
                       have hn3_r : (next3.registers.val[r]'(by rw [array10_len]; exact hr)) =
-                          (ctx.registers.val[r]'hlen_ctx) := by
-                        simp only [hregs_n3, show (0#u8).val = 0 from rfl,
-                          List.getElem_set_ne (Ne.symm hr0),
-                          hregs_n2, hregs_n1, hregs_next, hacc0.regs_eq]
+                          if sig.invalidate_array_bounds &&
+                              pureIsArrayPtr (ctx.registers.val[r]'hlen_ctx) then
+                            .ScalarValue uninitScalar64
+                          else
+                            ctx.registers.val[r]'hlen_ctx := by
+                        have hn2_eq : (next3.registers.val[r]'(by rw [array10_len]; exact hr)) =
+                            (next1.registers.val[r]'(by rw [array10_len]; exact hr)) := by
+                          simp only [hregs_n3, show (0#u8).val = 0 from rfl,
+                            List.getElem_set_ne (Ne.symm hr0), hregs_n2]
+                        rw [hn2_eq, hregs_n1 r hr]
+                        simp only [hregs_next, hacc0.regs_eq]
                       rw [hn3_r]
-                      have hb0 : (r == 0) = false := beq_false_of_ne hr0
-                      have hb15 : (decide (1 ≤ r) && decide (r ≤ 5)) = false := by
-                        simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
-                      dsimp only [st₁', st₂', regs₁', regs₂', bumpWorldStep]
-                      simp only [hb0, hb15, Bool.false_eq_true, ↓reduceIte]
-                      have ht_valid := hctx_vc1.1 _ (List.getElem_mem hlen_ctx)
-                      exact TypeRel2_congr ht_valid hag' hres_ag' hnull_ag'
-                        (fun _ _ _ => hwf_arr_bound _)
-                        (hrg0 r hr hlen_ctx (h6_9_live r hr hge6 hd))
+                      by_cases hclr :
+                          (sig.invalidate_array_bounds &&
+                            pureIsArrayPtr (ctx.registers.val[r]'hlen_ctx)) = true
+                      · simp only [hclr, ↓reduceIte, TypeRel2]
+                      · simp only [hclr, Bool.false_eq_true, ↓reduceIte]
+                        have hb0 : (r == 0) = false := beq_false_of_ne hr0
+                        have hb15 : (decide (1 ≤ r) && decide (r ≤ 5)) = false := by
+                          simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+                        dsimp only [st₁', st₂', regs₁', regs₂', bumpWorldStep]
+                        simp only [hb0, hb15, Bool.false_eq_true, ↓reduceIte]
+                        have ht_valid := hctx_vc1.1 _ (List.getElem_mem hlen_ctx)
+                        exact TypeRel2_congr ht_valid hag' hres_ag' hnull_ag'
+                          (fun _ _ _ => hwf_arr_bound _)
+                          (hrg0 r hr hlen_ctx (h6_9_live r hr hge6 hd))
                 · intro s hs hd
                   dsimp only [st₁', st₂', succ, bumpWorldStep]
-                  rw [hstk_n3, hstk_n2, hstk_n1]
-                  have hst_valid := stackSlotType_valid hacc_out.stk_valid s hs
-                  exact StackSlotRel2_congr hst_valid hag' hres_ag' hnull_ag'
-                    (fun _ _ _ => hwf_arr_bound _)
-                    (hacc_out.stk_rel2 s hs hd)
+                  rw [hstk_n3, hstk_n2, hstk_n1 s hs]
+                  by_cases hclr :
+                      (sig.invalidate_array_bounds &&
+                        pureIsArrayPtr (stackSlotType next.stack s)) = true
+                  · simp only [hclr, ↓reduceIte, StackSlotRel2]
+                  · simp only [hclr, Bool.false_eq_true, ↓reduceIte]
+                    have hst_valid := stackSlotType_valid hacc_out.stk_valid s hs
+                    exact StackSlotRel2_congr hst_valid hag' hres_ag' hnull_ag'
+                      (fun _ _ _ => hwf_arr_bound _)
+                      (hacc_out.stk_rel2 s hs hd)
               have halloc' : (bumpWorldStep wrldFinal₁).nextAllocId + 3 * F < 2 ^ 63 := by
                 simp only [bumpWorldStep]
                 rw [hwb_alloc] at hwf_alloc_le

@@ -618,6 +618,167 @@ theorem StateRel2Deps_update_array_bounds
   · exact hbound_le
   · exact hbnds m b hold
 
+private theorem ComputationContext_invalidate_array_bounds_loop_spec
+    (n : Nat) (a : Std.Array verifier.Type 10#usize) (i : Std.Usize)
+    (hn : 10 - i.val = n) (hle : i.val ≤ 10) :
+    ∃ aOut : Std.Array verifier.Type 10#usize,
+      verifier.ComputationContext.invalidate_array_bounds_loop a i = ok aOut ∧
+      (∀ j (hj10 : j < 10),
+        (aOut.val[j]'(by rw [array10_len]; exact hj10)) =
+          if i.val ≤ j then
+            if pureIsArrayPtr (a.val[j]'(by rw [array10_len]; exact hj10)) then
+              .ScalarValue uninitScalar64
+            else
+              a.val[j]'(by rw [array10_len]; exact hj10)
+          else
+            a.val[j]'(by rw [array10_len]; exact hj10)) := by
+  induction n generalizing a i with
+  | zero =>
+    have hi10 : i.val = 10 := by omega
+    unfold verifier.ComputationContext.invalidate_array_bounds_loop
+    rw [loop_unfold_step]
+    unfold verifier.ComputationContext.invalidate_array_bounds_loop.body
+    simp only [lift]
+    have hcast : (UScalar.cast .Usize api.GENERAL_REGISTER_COUNT).val = 10 := by
+      rw [uscalar_cast_usize_of_u8_val, general_register_count_val]
+    have hnlt : ¬ (i < UScalar.cast .Usize api.GENERAL_REGISTER_COUNT) := by
+      intro hc; have : i.val < (UScalar.cast .Usize api.GENERAL_REGISTER_COUNT).val := hc; omega
+    simp only [bind_ok, hnlt, ↓reduceIte]
+    refine ⟨a, rfl, fun j hj10 => ?_⟩
+    have hnj : ¬ (i.val ≤ j) := by omega
+    simp [hnj]
+  | succ k ih =>
+    have hilt10 : i.val < 10 := by omega
+    unfold verifier.ComputationContext.invalidate_array_bounds_loop
+    rw [loop_unfold_step]
+    have hcast : (UScalar.cast .Usize api.GENERAL_REGISTER_COUNT).val = 10 := by
+      rw [uscalar_cast_usize_of_u8_val, general_register_count_val]
+    have hlt : i < UScalar.cast .Usize api.GENERAL_REGISTER_COUNT := by
+      show i.val < _; omega
+    have hlt10u : i < 10#usize := by
+      change i.val < (10#usize).val; rw [usize_const_val_10]; exact hilt10
+    have hmax : 10 ≤ Usize.max := by have := usize_65536_le_max; omega
+    obtain ⟨i2, hi2, hi2_val⟩ := usize_add_eq_ok i 1#usize (by rw [usize_one_val]; omega)
+    rw [usize_one_val] at hi2_val
+    cases hparr : pureIsArrayPtr (a.val[i.val]'(by rw [array10_len]; exact hilt10)) with
+    | true =>
+      set a1 : Std.Array verifier.Type 10#usize :=
+        Std.Array.set a i (a.val[i.val]'(by rw [array10_len]; exact hilt10))
+      set a2 : Std.Array verifier.Type 10#usize :=
+        Std.Array.set a1 i (.ScalarValue uninitScalar64)
+      have hbody : verifier.ComputationContext.invalidate_array_bounds_loop.body a i =
+          ok (ControlFlow.cont (a2, i2)) := by
+        unfold verifier.ComputationContext.invalidate_array_bounds_loop.body
+        simp only [lift, bind_ok, hlt, ↓reduceIte]
+        rw [bind_ok_eq (array_index_usize_10_ok a i hilt10),
+          bind_ok_eq (Type_is_array_ptr_spec _)]
+        have hma : massert ((¬ pureIsArrayPtr (a.val[i.val]'(by rw [array10_len]; exact hilt10))) ||
+            (i < 10#usize)) = ok () := by
+          simp [massert, hlt10u]
+        rw [bind_ok_eq hma, hparr]
+        simp only [↓reduceIte]
+        rw [bind_pair_ok_eq (array_index_mut_usize_10_ok a i hilt10)]
+        change (do
+          let t2 ← verifier.Type.UNINITIALIZED
+          let a2 ← Std.Array.update a1 i t2
+          let i2 ← i + 1#usize
+          ok (ControlFlow.cont (a2, i2))) = ok (ControlFlow.cont (a2, i2))
+        rw [bind_ok_eq Type_UNINITIALIZED_eq,
+          bind_ok_eq (array_update_10_ok a1 i (.ScalarValue uninitScalar64) hilt10),
+          bind_ok_eq hi2]
+      simp only [hbody, bind_ok]
+      obtain ⟨aOut, hloop, haOut⟩ := ih a2 i2 (by omega) (by omega)
+      unfold verifier.ComputationContext.invalidate_array_bounds_loop at hloop
+      refine ⟨aOut, hloop, fun j hj10 => ?_⟩
+      rw [haOut j hj10]
+      by_cases hji : j = i.val
+      · subst hji
+        have hle_self : i.val ≤ i.val := Nat.le_refl _
+        have hnle2 : ¬ (i2.val ≤ i.val) := by omega
+        simp only [hnle2, hle_self, hparr, ↓reduceIte, a2, Std.Array.set_val_eq,
+          List.getElem_set_self]
+      · by_cases hij : i.val ≤ j
+        · have hij2 : i2.val ≤ j := by omega
+          simp only [hij2, hij, ↓reduceIte, a2, a1, Std.Array.set_val_eq,
+            List.getElem_set_ne (Ne.symm hji)]
+        · have hnij2 : ¬ (i2.val ≤ j) := by omega
+          simp only [hnij2, hij, ↓reduceIte, a2, a1, Std.Array.set_val_eq,
+            List.getElem_set_ne (Ne.symm hji)]
+    | false =>
+      have hbody : verifier.ComputationContext.invalidate_array_bounds_loop.body a i =
+          ok (ControlFlow.cont (a, i2)) := by
+        unfold verifier.ComputationContext.invalidate_array_bounds_loop.body
+        simp only [lift, bind_ok, hlt, ↓reduceIte]
+        rw [bind_ok_eq (array_index_usize_10_ok a i hilt10),
+          bind_ok_eq (Type_is_array_ptr_spec _)]
+        have hma : massert ((¬ pureIsArrayPtr (a.val[i.val]'(by rw [array10_len]; exact hilt10))) ||
+            (i < 10#usize)) = ok () := by
+          simp [massert, hparr]
+        rw [bind_ok_eq hma, hparr]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        rw [bind_ok_eq hi2]
+      simp only [hbody, bind_ok]
+      obtain ⟨aOut, hloop, haOut⟩ := ih a i2 (by omega) (by omega)
+      unfold verifier.ComputationContext.invalidate_array_bounds_loop at hloop
+      refine ⟨aOut, hloop, fun j hj10 => ?_⟩
+      rw [haOut j hj10]
+      by_cases hji : j = i.val
+      · subst hji
+        have hle_self : i.val ≤ i.val := Nat.le_refl _
+        have hnle2 : ¬ (i2.val ≤ i.val) := by omega
+        simp only [hnle2, hle_self, hparr, Bool.false_eq_true, ↓reduceIte]
+      · by_cases hij : i.val ≤ j
+        · have hij2 : i2.val ≤ j := by omega
+          simp only [hij2, hij, ↓reduceIte]
+        · have hnij2 : ¬ (i2.val ≤ j) := by omega
+          simp only [hnij2, hij, ↓reduceIte]
+
+theorem ComputationContext_invalidate_array_bounds_spec
+    {env : ExecEnv} {vCounter : Nat} {self : verifier.ComputationContext}
+    (hvalid : CompCtxValid env vCounter self) :
+    ∃ ctx' : verifier.ComputationContext,
+      verifier.ComputationContext.invalidate_array_bounds self = ok ctx' ∧
+      ctx'.pc = self.pc ∧
+      ctx'.resources = self.resources ∧
+      ctx'.array_bounds.entries.val = [] ∧
+      (∀ r (hr : r < 10),
+        (ctx'.registers.val[r]'(by rw [array10_len]; exact hr)) =
+          if pureIsArrayPtr (self.registers.val[r]'(by rw [array10_len]; exact hr)) then
+            .ScalarValue uninitScalar64
+          else
+            self.registers.val[r]'(by rw [array10_len]; exact hr)) ∧
+      (∀ slot < 64,
+        stackSlotType ctx'.stack slot =
+          if pureIsArrayPtr (stackSlotType self.stack slot) then
+            .ScalarValue uninitScalar64
+          else
+            stackSlotType self.stack slot) ∧
+      CompCtxValid env vCounter ctx' := by
+  unfold verifier.ComputationContext.invalidate_array_bounds
+  obtain ⟨bm, hbm, hbm_empty, hbm_valid⟩ := BoundsMap_clear_spec vCounter self.array_bounds
+  obtain ⟨aOut, hloop, haOut⟩ := ComputationContext_invalidate_array_bounds_loop_spec 10
+    self.registers 0#usize (by rw [usize_const_val_0]) (by rw [usize_const_val_0]; omega)
+  obtain ⟨sOut, hsOut, hs_valid, hs_slot⟩ := Stack_clear_array_pointers_spec hvalid.2.1
+  rw [bind_ok_eq hbm, bind_ok_eq hloop, bind_ok_eq hsOut]
+  have hregs_eq : ∀ r (hr : r < 10),
+      (aOut.val[r]'(by rw [array10_len]; exact hr)) =
+        if pureIsArrayPtr (self.registers.val[r]'(by rw [array10_len]; exact hr)) then
+          .ScalarValue uninitScalar64
+        else
+          self.registers.val[r]'(by rw [array10_len]; exact hr) := by
+    intro r hr
+    have h0le : (0#usize).val ≤ r := by rw [usize_const_val_0]; exact Nat.zero_le r
+    simpa [h0le] using haOut r hr
+  refine ⟨{ self with registers := aOut, stack := sOut, array_bounds := bm },
+    rfl, rfl, rfl, hbm_empty, hregs_eq, hs_slot, ?_, hs_valid, hbm_valid, hvalid.2.2.2⟩
+  intro t ht
+  obtain ⟨r, hr_len, rfl⟩ := List.mem_iff_getElem.mp ht
+  have hr : r < 10 := by rw [array10_len] at hr_len; exact hr_len
+  rw [hregs_eq r hr]
+  split
+  · exact uninitScalar64_valid
+  · exact hvalid.1 _ (List.getElem_mem (by rw [array10_len]; exact hr))
+
 private theorem ComputationContext_set_null_loop_spec
     (null_id : MemoryId) (is_null : Bool) (n : Nat)
     (self : verifier.ComputationContext) (i : Std.Usize)

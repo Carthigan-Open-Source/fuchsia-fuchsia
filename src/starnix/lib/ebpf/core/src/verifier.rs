@@ -1435,6 +1435,15 @@ impl Type {
         }
     }
 
+    /// Return true if `self` is (or wraps) a `PtrToArray` or `PtrToEndArray`.
+    pub fn is_array_ptr(&self) -> bool {
+        match self {
+            Self::PtrToArray { .. } | Self::PtrToEndArray { .. } => true,
+            Self::NullOr { inner, .. } | Self::Releasable { inner, .. } => (**inner).is_array_ptr(),
+            _ => false,
+        }
+    }
+
     /// Return true if `self` is a subtype of `super_type`.
     pub fn is_subtype(&self, super_type: &Type) -> bool {
         match (self, super_type) {
@@ -3227,6 +3236,27 @@ impl Stack {
         self.mask &= mask;
     }
 
+    /// Clears any spilled `PtrToArray` or `PtrToEndArray` slots from the stack.
+    pub fn clear_array_pointers(&mut self) {
+        if self.mask == 0 {
+            return;
+        }
+        let mut keep_mask = 0u64;
+        let mut data_pos = 0usize;
+        let mut bit_idx = 0usize;
+        while bit_idx < 64 {
+            let b = Self::bit(bit_idx);
+            if (self.mask & b) != 0 {
+                if !self.data[data_pos].is_array_ptr() {
+                    keep_mask |= b;
+                }
+                data_pos += 1;
+            }
+            bit_idx += 1;
+        }
+        self.retain(keep_mask);
+    }
+
     fn extract_sub_value(value: u64, offset: usize, byte_count: usize) -> u64 {
         if byte_count == 0 || offset >= 8 {
             return 0;
@@ -3653,6 +3683,20 @@ impl ComputationContext {
 
     pub fn update_array_bounds(&mut self, id: MemoryId, new_bound: ScalarValueData) {
         self.array_bounds.update_max(id, new_bound.min());
+    }
+
+    /// Invalidates all cached array bounds and clears any `PtrToArray` or `PtrToEndArray`
+    /// pointers in registers and spilled stack slots (matching Linux's `clear_all_pkt_pointers`).
+    pub fn invalidate_array_bounds(&mut self) {
+        self.array_bounds.clear();
+        let mut i = 0usize;
+        while i < (GENERAL_REGISTER_COUNT as usize) {
+            if self.registers[i].is_array_ptr() {
+                self.registers[i] = Type::UNINITIALIZED;
+            }
+            i += 1;
+        }
+        self.stack.clear_array_pointers();
     }
 
     fn get_map_schema(&self, argument: u8) -> Result<MapSchema, VerifierErrorKind> {
@@ -6603,7 +6647,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         let return_value = signature.return_value.clone();
         let invalidate_array_bounds = signature.invalidate_array_bounds;
         if invalidate_array_bounds {
-            next.array_bounds.clear();
+            next.invalidate_array_bounds();
         }
         let value = match self.resolve_return_value(context, &return_value, &mut next) {
             Ok(v) => v,
