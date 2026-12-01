@@ -87,20 +87,42 @@ template("host_script_test_data") {
   }
 }
 
-# Template for defining a host test which runs a testscript.
+# Template for defining a host test which runs a testscript or a list of test
+# scripts.
 #
 # Parameters
 #   test_script
-#       Required: this is the root relative path of the test script to execute.
-#         The path cannot be absolute since the paths are not consistent from desktop builds,
-#         and the CQ test environment.
+#       Optional (mutually exclusive with test_script_list): this is the root relative path of the
+#       test script to execute. The path cannot be absolute since the paths are not consistent from
+#       desktop builds, and the CQ test environment.
+#   test_script_list
+#       Optional (mutually exclusive with test_script): root relative path to a newline-separated
+#       list of test scripts to run in parallel using test_script_runner.
+#   test_script_runner
+#       Required when test_script_list is set: root relative path to the runner executable invoked
+#       for each entry in test_script_list.
 #   test_root
 #       Optional: this is the root relative path to use as the CWD when running the test script.
-#       This must be a part of the path of test_script.
+#       This must be a part of the path of test_script (or test_script_runner / test_script_list).
 #
 #   Standard GN parameters: data_deps
 template("host_script_test") {
-  assert(defined(invoker.test_script), "test_script is required.")
+  assert(defined(invoker.test_script) || defined(invoker.test_script_list),
+         "Either test_script or test_script_list is required.")
+  assert(!(defined(invoker.test_script) && defined(invoker.test_script_list)),
+         "test_script and test_script_list are mutually exclusive.")
+  if (defined(invoker.test_script)) {
+    assert(invoker.test_script != "", "test_script must not be empty.")
+    assert(!defined(invoker.test_script_runner),
+           "test_script_runner cannot be set without test_script_list.")
+  }
+  if (defined(invoker.test_script_list)) {
+    assert(invoker.test_script_list != "",
+           "test_script_list must not be empty.")
+    assert(
+        defined(invoker.test_script_runner) && invoker.test_script_runner != "",
+        "test_script_runner must be set and non-empty when test_script_list is set.")
+  }
 
   # Only build this for host targets
   if (!is_linux) {
@@ -117,10 +139,19 @@ template("host_script_test") {
                                "environments",
                                "test_root",
                                "test_script",
+                               "test_script_list",
+                               "test_script_runner",
                                "visibility",
                              ])
       binary_path = "${root_out_dir}/host_runner"
-      args = [ "-testscript=${test_script}" ]
+      if (defined(test_script_list)) {
+        args = [
+          "-runner=${test_script_runner}",
+          "-scriptlist=${test_script_list}",
+        ]
+      } else {
+        args = [ "-testscript=${test_script}" ]
+      }
       if (defined(test_root)) {
         args += [ "--testroot=${test_root}" ]
       }

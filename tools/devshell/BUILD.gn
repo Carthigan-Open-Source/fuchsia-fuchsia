@@ -91,6 +91,7 @@ group("tests") {
     "//tools/devshell/fx_cli:tests($host_toolchain)",
     "//tools/devshell/lib:tests($host_toolchain)",
     "//tools/devshell/python:tests($host_toolchain)",
+    "//tools/devshell/test_runner:tests($host_toolchain)",
   ]
 }
 
@@ -357,7 +358,7 @@ host_script_test_data("fx_bash_tests") {
     {
       source_base_dir = target_out_dir
       target_base_dir = "tools/devshell"
-      files = [ "${target_out_dir}/run_fx_bash_tests_driver.sh" ]
+      files = [ "${target_out_dir}/fx_bash_tests.list" ]
     },
     {
       source_base_dir = "//prebuilt"
@@ -365,22 +366,19 @@ host_script_test_data("fx_bash_tests") {
       files = [ "//prebuilt/third_party/jq/${host_platform}/bin/jq" ]
     },
   ]
-  data_deps = [ ":run_fx_bash_tests_driver" ]
+  data_deps = [ ":fx_bash_tests_list" ]
 }
 
-generated_file("run_fx_bash_tests_driver") {
-  outputs = [ "${target_out_dir}/run_fx_bash_tests_driver.sh" ]
-  contents =
-      read_file("//tools/devshell/tests/lib/script_header.sh", "list lines")
-  foreach(s, test_scripts) {
-    contents += [ "tools/devshell/script_runner.sh $s" ]
-  }
+generated_file("fx_bash_tests_list") {
+  outputs = [ "${target_out_dir}/fx_bash_tests.list" ]
+  contents = test_scripts
 }
 
 # This is the entrypoint for the fx script tests.
 host_script_test("fx_script_tests") {
-  # Script path is relative to $testroot
+  # Script paths are relative to the host_runner directory.
   test_root = "fx_bash_tests"
-  test_script = "fx_bash_tests/tools/devshell/run_fx_bash_tests_driver.sh"
+  test_script_runner = "fx_bash_tests/tools/devshell/script_runner.sh"
+  test_script_list = "fx_bash_tests/tools/devshell/fx_bash_tests.list"
   data_deps = [ ":fx_bash_tests" ]
 }

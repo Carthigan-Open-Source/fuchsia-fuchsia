@@ -4,6 +4,7 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -16,4 +17,13 @@ go_binary_host_tool(
         "//tools/devshell:__subpackages__",
         "//vendor:__subpackages__",
     ],
+)
+
+host_go_test(
+    name = "host_runner_tests",
+    srcs = [
+        "main.go",
+        "main_test.go",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
 )

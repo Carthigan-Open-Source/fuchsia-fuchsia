@@ -5,6 +5,8 @@
 # Test driver for Bash script tests
 
 import("//build/bazel/bazel_host_tool.gni")
+import("//build/go/go_library.gni")
+import("//build/go/go_test.gni")
 
 bazel_host_tool("host_runner") {
   visibility = [
@@ -13,4 +15,22 @@ bazel_host_tool("host_runner") {
   ]
   bazel_target = ":host_runner"
   bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/host_runner_/host_runner"
+}
+
+if (is_host) {
+  go_library("host_runner_lib") {
+    sources = [
+      "main.go",
+      "main_test.go",
+    ]
+  }
+
+  go_test("host_runner_tests") {
+    embed = [ ":host_runner_lib" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":host_runner_tests($host_toolchain)" ]
 }
