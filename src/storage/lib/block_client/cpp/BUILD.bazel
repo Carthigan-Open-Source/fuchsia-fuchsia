@@ -86,3 +86,25 @@ fx_cc_library(
         "//conditions:default": [],
     }),
 )
+
+fx_cc_library(
+    name = "remote_rebindable_block_device",
+    srcs = ["remote_rebindable_block_device.cc"],
+    hdrs = ["remote_rebindable_block_device.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio",
+    ],
+    # Uses unguarded Zircon/FIDL headers and depends on Fuchsia-only `:cpp`.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/block/bin/gpt:__pkg__",
+        "//src/storage/gpt/test:__pkg__",
+    ],
+    deps = [
+        ":cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)

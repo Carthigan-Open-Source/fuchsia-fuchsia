@@ -10,20 +10,7 @@ group("tests") {
   deps = [ ":block_client_test_pkg" ]
 }
 
-static_library("remote_rebindable_block_device") {
-  public = [ "remote_rebindable_block_device.h" ]
-  sources = [ "remote_rebindable_block_device.cc" ]
-
-  public_deps = [ ":cpp" ]
-  deps = [
-    "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-    "//sdk/lib/fdio",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm migrate
 static_library("fake_device") {
   testonly = true
   public = [ "fake_block_device.h" ]
@@ -45,6 +32,7 @@ static_library("fake_device") {
   ]
 }
 
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm migrate
 test("block_client_unit_test") {
   if (is_fuchsia) {
     fdio_config = [ "//build/config/fuchsia:fdio_config" ]
@@ -73,6 +61,7 @@ test("block_client_unit_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
 test("block_client_ramdisk_test") {
   sources = [ "ramdisk_test.cc" ]
   deps = [
@@ -83,16 +72,19 @@ test("block_client_ramdisk_test") {
   ]
 }
 
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm migrate
 fuchsia_unittest_component("block_client_unit_test_component") {
   component_name = "block_client_unit_test"
   deps = [ ":block_client_unit_test" ]
 }
 
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
 fuchsia_unittest_component("block_client_ramdisk_test_component") {
   component_name = "block_client_ramdisk_test"
   deps = [ ":block_client_ramdisk_test" ]
 }
 
+# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/storage/fvm:fvm, //src/storage/testing/driver_test_realm:driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
 fuchsia_test_package("block_client_test_pkg") {
   package_name = "block_client_tests"
   test_components = [
@@ -183,5 +175,26 @@ if (is_fuchsia) {
     if (is_fuchsia) {
       public_deps += [ "//zircon/system/ulib/zx" ]
     }
+  }
+}
+if (is_fuchsia) {
+  static_library("remote_rebindable_block_device") {
+    sources = [ "remote_rebindable_block_device.cc" ]
+    public = [ "remote_rebindable_block_device.h" ]
+    deps = [
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//sdk/lib/fdio",
+    ]
+    visibility = [
+      ":*",
+      "//src/devices/block/bin/gpt:*",
+      "//src/storage/gpt/test:*",
+    ]
+    public_deps = [
+      ":cpp",
+      "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+      "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+      "//zircon/system/ulib/zx",
+    ]
   }
 }
