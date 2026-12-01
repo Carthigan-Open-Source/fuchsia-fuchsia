@@ -6,7 +6,6 @@ library fuchsia.camera;
 
 extend uint fuchsia.BIND_PROTOCOL {
   CAMERA_SENSOR_2 = 0x43,
-  MIPICSI = 0x69,
   GDC = 0x6A,
   GE2D = 0x6B,
 };

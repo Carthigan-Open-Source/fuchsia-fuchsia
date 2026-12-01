@@ -25,8 +25,8 @@
 namespace camera {
 // |AmlMipiDevice| is spawned by the driver in |aml_mipi.cc|
 // to which the IMX 277 Sensor driver binds to.
-// This class provides the ZX_PROTOCOL_MIPICSI ops for all of it's
-// children.
+// This class serves the `fuchsia.hardware.mipicsi.Device` FIDL protocol
+// for its children.
 class AmlMipiDevice;
 using DeviceType = ddk::Device<AmlMipiDevice>;
 
