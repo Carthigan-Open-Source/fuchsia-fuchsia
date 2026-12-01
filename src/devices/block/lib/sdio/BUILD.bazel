@@ -4,23 +4,33 @@
 
 # sdio library that can be shared across sdmmc drivers
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
-    name = "sdio",
+# <lib/sdio/hw.h> includes <lib/sdmmc/hw.h>, which GN library_headers exposes
+# via public_deps.
+# @bazel2gn:raw_attribute:public_deps = [ "//src/devices/block/lib/sdmmc" ]
+fx_cc_library_headers(
+    name = "sdio_headers",
     hdrs = [
         "include/lib/sdio/hw.h",
     ],
-    includes = [
-        "include",
-    ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
+    # fx_cc_library_headers uses deps for public header dependencies; GN
+    # library_headers uses public_deps (emitted above).
+    # @bazel2gn:skip
     deps = [
         "//src/devices/block/lib/sdmmc",
     ],
+)
+
+fx_cc_library(
+    name = "sdio",
+    visibility = [
+        "//src/devices/block/drivers/aml-sdmmc:__pkg__",
+        "//src/devices/block/drivers/sdmmc:__pkg__",
+    ],
+    deps = [":sdio_headers"],
+    alwayslink = True,
 )

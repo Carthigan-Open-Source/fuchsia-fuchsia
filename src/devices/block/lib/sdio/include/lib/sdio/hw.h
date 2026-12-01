@@ -2,13 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_DEVICES_BLOCK_LIB_SDIO_INCLUDE_LIB_SDIO_SDIO_H_
-#define SRC_DEVICES_BLOCK_LIB_SDIO_INCLUDE_LIB_SDIO_SDIO_H_
+#ifndef SRC_DEVICES_BLOCK_LIB_SDIO_INCLUDE_LIB_SDIO_HW_H_
+#define SRC_DEVICES_BLOCK_LIB_SDIO_INCLUDE_LIB_SDIO_HW_H_
 
 #include <lib/sdmmc/hw.h>
 #include <zircon/compiler.h>
-
-#include <lib/ddk/device.h>
 
 #define SDIO_IO_RW_DIRECT 52
 #define SDIO_IO_RW_DIRECT_EXTENDED 53
@@ -152,7 +150,7 @@
 #define SDIO_DRV_STRENGTH_TYPE_C 2
 #define SDIO_DRV_STRENGTH_TYPE_D 3
 
-#define SDIO_CIA_FBR_BASE_ADDR(f) ((f)*0x100)
+#define SDIO_CIA_FBR_BASE_ADDR(f) ((f) * 0x100)
 #define SDIO_CIA_FBR_STD_IF_CODE_ADDR 0x00
 #define SDIO_CIA_FBR_STD_IF_CODE_LOC 0
 #define SDIO_CIA_FBR_STD_IF_CODE_MASK 0x0f
@@ -196,4 +194,4 @@ static const uint32_t sdio_cis_tpl_funce_tran_speed_val[16] = {
 static const uint32_t sdio_cis_tpl_funce_tran_speed_unit[8] = {1, 10, 100, 1000,
                                                                0, 0,  0,   0};  // Kbit/sec
 
-#endif  // SRC_DEVICES_BLOCK_LIB_SDIO_INCLUDE_LIB_SDIO_SDIO_H_
+#endif  // SRC_DEVICES_BLOCK_LIB_SDIO_INCLUDE_LIB_SDIO_HW_H_

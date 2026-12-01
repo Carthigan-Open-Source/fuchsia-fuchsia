@@ -4,20 +4,26 @@
 
 # sdmmc library that can be shared across sdmmc drivers
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
-    name = "sdmmc",
+fx_cc_library_headers(
+    name = "sdmmc_headers",
     hdrs = [
         "include/lib/sdmmc/hw.h",
     ],
-    includes = [
-        "include",
+)
+
+fx_cc_library(
+    name = "sdmmc",
+    visibility = [
+        "//src/devices/block/drivers/aml-sdmmc:__pkg__",
+        "//src/devices/block/drivers/sdhci:__pkg__",
+        "//src/devices/block/drivers/sdmmc:__pkg__",
+        "//src/devices/block/lib/sdio:__pkg__",
     ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":sdmmc_headers"],
+    alwayslink = True,
 )
