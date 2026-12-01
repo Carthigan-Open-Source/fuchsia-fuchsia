@@ -437,27 +437,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiver.Connected",
-        "strictness": "flexible",
-        "ordinal": "743746974264391976",
-        "direction": "one_way",
-        "request": "fuchsia.bluetooth.bredr/ConnectionReceiverConnectedRequest"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiver.OnRevoke",
-        "strictness": "flexible",
-        "ordinal": "699003561870387409",
-        "direction": "event"
-    },
-    {
-        "kind": "protocol",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiver",
-        "openness": "open",
-        "transport": "channel"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.bluetooth.bredr/ConnectionReceiver2.Connected",
         "strictness": "flexible",
         "ordinal": "6929937737919587550",
@@ -499,29 +478,6 @@
     {
         "kind": "table",
         "name": "fuchsia.bluetooth.bredr/ConnectionReceiver2ConnectedRequest",
-        "resourceness": "resource"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiverConnectedRequest.channel",
-        "ordinal": "2",
-        "type": "fuchsia.bluetooth.bredr/Channel"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiverConnectedRequest.peer_id",
-        "ordinal": "1",
-        "type": "fuchsia.bluetooth/PeerId"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiverConnectedRequest.protocol",
-        "ordinal": "3",
-        "type": "vector<fuchsia.bluetooth.bredr/ProtocolDescriptor>:255"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.bluetooth.bredr/ConnectionReceiverConnectedRequest",
         "resourceness": "resource"
     },
     {
@@ -938,12 +894,6 @@
         "name": "fuchsia.bluetooth.bredr/ProfileAdvertiseRequest.parameters",
         "ordinal": "3",
         "type": "fuchsia.bluetooth/ChannelParameters"
-    },
-    {
-        "kind": "table/member",
-        "name": "fuchsia.bluetooth.bredr/ProfileAdvertiseRequest.receiver",
-        "ordinal": "2",
-        "type": "client_end:fuchsia.bluetooth.bredr/ConnectionReceiver"
     },
     {
         "kind": "table/member",
