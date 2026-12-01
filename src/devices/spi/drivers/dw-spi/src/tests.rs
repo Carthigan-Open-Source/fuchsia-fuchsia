@@ -17,8 +17,8 @@ use fake_powerdomain::FakePowerDomain;
 use fake_reset::FakeReset;
 use fdf_component::testing::harness::{DriverUnderTest, TestHarness};
 use fdf_component::{
-    Driver, HealthAlert, HealthCheckError, HealthCheckRequest, HealthCheckResponse,
-    HealthCondition, HealthDiagnosticItem, HealthDiagnosticValue, HealthStatus, ServiceInstance,
+    HealthAlert, HealthCheckError, HealthCheckRequest, HealthCheckResponse, HealthCondition,
+    HealthDiagnosticItem, HealthDiagnosticValue, HealthStatus, ServiceInstance,
 };
 use fdf_fidl;
 use fidl::Serializable;
@@ -1162,7 +1162,6 @@ async fn test_suspend_and_resume() {
 
     let dispatcher = fdf_fidl::FidlExecutor::from(harness.dispatcher().clone());
     let started_driver = harness.start_driver().await.expect("Failed to start driver");
-    let driver = started_driver.get_driver().expect("Failed to get driver instance");
 
     let read_u32 = |offset: usize| -> u32 {
         let mut bytes = [0u8; 4];
@@ -1188,7 +1187,7 @@ async fn test_suspend_and_resume() {
     assert_eq!(read_u32(0x08), 0x1); // SSIENR
 
     // Trigger system_suspend() and verify resource states and register values.
-    driver.system_suspend().await.expect("system_suspend failed");
+    started_driver.suspend_driver().await.expect("system_suspend failed");
 
     assert!(!powerdomain.enabled());
     assert!(!clock_bus.enabled());
@@ -1207,7 +1206,7 @@ async fn test_suspend_and_resume() {
     write_u32(0x08, 0x0); // SSIENR
 
     // Trigger system_resume(). Resume is lazy, so nothing is powered until the next transfer.
-    driver.system_resume(None).await.expect("system_resume failed");
+    started_driver.resume_driver(None).await.expect("system_resume failed");
 
     assert!(!powerdomain.enabled());
     assert!(!clock_bus.enabled());
@@ -1516,6 +1515,7 @@ struct StartedRuntimePm<'a> {
     env: &'a mut RuntimePmFakes,
     started_driver: DriverUnderTest<'a, DwSpiDriver>,
     client: fidl_next::Client<fspiimpl::SpiImpl, fdf_fidl::DriverChannel>,
+    inspector: fuchsia_inspect::Inspector,
 }
 
 impl Deref for StartedRuntimePm<'_> {
@@ -1533,12 +1533,26 @@ impl DerefMut for StartedRuntimePm<'_> {
 }
 
 impl StartedRuntimePm<'_> {
-    fn driver(&self) -> &DwSpiDriver {
-        self.started_driver.get_driver().expect("Failed to get driver instance")
+    async fn is_powered(&self) -> bool {
+        self.started_driver.run_on_driver(async |driver| driver.device.is_powered()).await
     }
 
-    fn device(&self) -> &DwSpiDevice {
-        &self.driver().device
+    async fn set_autosuspend_delay(&self, delay: Option<zx::MonotonicDuration>) {
+        self.started_driver
+            .run_on_driver(async move |driver| driver.device.set_autosuspend_delay(delay).await)
+            .await
+    }
+
+    async fn set_interrupt_timeout(&self, timeout: zx::MonotonicDuration) {
+        self.started_driver
+            .run_on_driver(async move |driver| driver.device.set_interrupt_timeout(timeout).await)
+            .await
+    }
+
+    async fn force_runtime_suspend(&self) {
+        self.started_driver
+            .run_on_driver(async |driver| force_runtime_suspend(&driver.device).await)
+            .await
     }
 
     async fn transfer(&self) {
@@ -1669,7 +1683,8 @@ impl RuntimePmEnv {
         let dispatcher = fdf_fidl::FidlExecutor::from(self.harness.dispatcher().clone());
         let started_driver = self.harness.start_driver().await.expect("Failed to start driver");
         let client = connect_spi(&started_driver, &dispatcher);
-        StartedRuntimePm { env: &mut self.fakes, started_driver, client }
+        let inspector = started_driver.run_on_driver(async |driver| driver.inspector.clone()).await;
+        StartedRuntimePm { env: &mut self.fakes, started_driver, client, inspector }
     }
 }
 
@@ -1718,9 +1733,9 @@ async fn wait_for_runtime_suspend(device: &DwSpiDevice) {
 /// Enables autosuspend with a short delay and waits for the device to runtime suspend, then
 /// disables autosuspend again so that the rest of the test is not timing sensitive.
 async fn force_runtime_suspend(device: &DwSpiDevice) {
-    device.set_autosuspend_delay(Some(zx::MonotonicDuration::from_millis(1)));
+    device.set_autosuspend_delay(Some(zx::MonotonicDuration::from_millis(1))).await;
     wait_for_runtime_suspend(device).await;
-    device.set_autosuspend_delay(None);
+    device.set_autosuspend_delay(None).await;
 }
 
 #[fuchsia::test]
@@ -1728,13 +1743,13 @@ async fn test_runtime_suspend_after_idle_following_start() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
     let drv = env.start().await;
 
-    assert!(drv.device().is_powered());
+    assert!(drv.is_powered().await);
     assert!(drv.powerdomain.enabled());
     assert!(drv.clock_bus.enabled());
     assert!(drv.clock_regs.enabled());
     assert_eq!(drv.pin_states.current_state(), "default");
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
 
     // No votes are held once the bus has been idle for the autosuspend delay, and the controller
     // was quiesced before power was removed.
@@ -1755,7 +1770,7 @@ async fn test_transfer_powers_up_and_reinitializes_after_runtime_suspend() {
     let mut drv = env.start().await;
     assert!(drv.reset.take_toggled());
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert!(!drv.powerdomain.enabled());
 
     // Simulate volatile register state loss while the power domain is off.
@@ -1765,7 +1780,7 @@ async fn test_transfer_powers_up_and_reinitializes_after_runtime_suspend() {
 
     drv.transfer().await;
 
-    assert!(drv.device().is_powered());
+    assert!(drv.is_powered().await);
     assert_eq!(drv.powerdomain.enable_calls(), 2);
     assert!(drv.powerdomain.enabled());
     assert!(drv.clock_bus.enabled());
@@ -1779,7 +1794,7 @@ async fn test_transfer_powers_up_and_reinitializes_after_runtime_suspend() {
     assert_eq!(read_reg(&drv.mapping, 0x08), 0x1); // SSIENR
 
     // The controller runtime suspends again once the bus is idle.
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert!(!drv.powerdomain.enabled());
     assert_eq!(drv.powerdomain.disable_calls(), 2);
 
@@ -1793,7 +1808,7 @@ async fn test_back_to_back_transfers_do_not_power_cycle() {
     let drv = env.start().await;
 
     // Long enough that the timer never fires between the transfers below.
-    drv.device().set_autosuspend_delay(Some(zx::MonotonicDuration::from_seconds(60)));
+    drv.set_autosuspend_delay(Some(zx::MonotonicDuration::from_seconds(60))).await;
 
     for _ in 0..3 {
         drv.transfer().await;
@@ -1815,13 +1830,13 @@ async fn test_system_suspend_while_runtime_suspended() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
     let drv = env.start().await;
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
 
-    drv.driver().system_suspend().await.expect("system_suspend failed");
-    drv.driver().system_resume(None).await.expect("system_resume failed");
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
+    drv.started_driver.resume_driver(None).await.expect("system_resume failed");
 
     // Neither system suspend nor resume touched any vote.
-    assert!(!drv.device().is_powered());
+    assert!(!drv.is_powered().await);
     assert_eq!(drv.powerdomain.enable_calls(), 1);
     assert_eq!(drv.powerdomain.disable_calls(), 1);
     assert!(!drv.clock_bus.enabled());
@@ -1837,9 +1852,9 @@ async fn test_system_suspend_while_runtime_powered_cancels_autosuspend() {
     let drv = env.start().await;
 
     // Arm the autosuspend timer, then system suspend before it fires.
-    drv.device().set_autosuspend_delay(Some(zx::MonotonicDuration::from_millis(20)));
-    drv.driver().system_suspend().await.expect("system_suspend failed");
-    assert!(!drv.device().is_powered());
+    drv.set_autosuspend_delay(Some(zx::MonotonicDuration::from_millis(20))).await;
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
+    assert!(!drv.is_powered().await);
     assert!(!drv.powerdomain.enabled());
 
     // The cancelled autosuspend timer must not release the votes a second time.
@@ -1861,7 +1876,7 @@ async fn test_interrupt_controller_vote_ordering() {
     assert!(drv.interrupt_controller.enabled());
 
     // It is released after the clocks and before the power domain.
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert_eq!(take_log(&drv.log), vec!["irq.disable", "pd.disable"]);
     assert!(!drv.interrupt_controller.enabled());
 
@@ -1882,7 +1897,7 @@ async fn test_power_up_failure_rolls_back() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Served);
     let drv = env.start().await;
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     take_log(&drv.log);
 
     // Make the interrupt controller vote fail. The transfer fails and the power domain is
@@ -1891,14 +1906,14 @@ async fn test_power_up_failure_rolls_back() {
     let result = drv.client.exchange_vector(0, vec![1u8, 2, 3]).await.expect("FIDL call failed");
     assert_eq!(result.unwrap_err(), zx::Status::BAD_STATE);
 
-    assert!(!drv.device().is_powered());
+    assert!(!drv.is_powered().await);
     assert_eq!(take_log(&drv.log), vec!["pd.enable", "pd.disable"]);
     drv.assert_votes_released();
 
     // The next transfer powers up successfully.
     drv.interrupt_controller.set_enable_error(None);
     drv.transfer().await;
-    assert!(drv.device().is_powered());
+    assert!(drv.is_powered().await);
     assert_eq!(take_log(&drv.log), vec!["pd.enable", "irq.enable"]);
 
     drv.stop().await;
@@ -1911,20 +1926,20 @@ async fn test_transfer_rejected_while_system_suspended() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
     let drv = env.start().await;
 
-    drv.driver().system_suspend().await.expect("system_suspend failed");
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
     assert!(!drv.powerdomain.enabled());
 
     // A request that reaches the driver after system suspend (e.g. one that was read before the
     // dispatcher was paused) must not take the power votes across suspend.
     let result = drv.client.exchange_vector(0, vec![1u8, 2, 3]).await.expect("FIDL call failed");
     assert_eq!(result.unwrap_err(), zx::Status::BAD_STATE);
-    assert!(!drv.device().is_powered());
+    assert!(!drv.is_powered().await);
     assert!(!drv.powerdomain.enabled());
     assert_eq!(drv.powerdomain.enable_calls(), 1);
 
-    drv.driver().system_resume(None).await.expect("system_resume failed");
+    drv.started_driver.resume_driver(None).await.expect("system_resume failed");
     drv.transfer().await;
-    assert!(drv.device().is_powered());
+    assert!(drv.is_powered().await);
 
     drv.stop().await;
 }
@@ -2014,8 +2029,8 @@ async fn test_power_down_failure_forgets_vote_skips_mmio_and_latches_health() {
     drv.powerdomain.set_disable_error(Some(zx::Status::TIMED_OUT));
     take_log(&drv.log);
 
-    force_runtime_suspend(drv.device()).await;
-    assert!(!drv.device().is_powered());
+    drv.force_runtime_suspend().await;
+    assert!(!drv.is_powered().await);
     assert!(!drv.clock_regs.enabled());
     assert!(!drv.clock_bus.enabled());
     assert!(!drv.interrupt_controller.enabled());
@@ -2062,8 +2077,8 @@ async fn test_power_down_failure_forgets_vote_skips_mmio_and_latches_health() {
     expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 1);
 
     // Neither system_suspend, a failed power-up, nor health_check retries Disable or touches MMIO.
-    drv.driver().system_suspend().await.expect("system_suspend failed");
-    drv.driver().system_resume(None).await.expect("system_resume failed");
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
+    drv.started_driver.resume_driver(None).await.expect("system_resume failed");
     assert_eq!(drv.powerdomain.disable_calls(), 1);
 
     drv.clock_bus.set_enable_error(Some(zx::Status::IO));
@@ -2089,7 +2104,7 @@ async fn test_power_down_failure_forgets_vote_skips_mmio_and_latches_health() {
 
     // Subsequent clean runtime suspend and stop release only the new vote; the leaked vote stays at
     // 1 and SPI_POWER_RELEASE_FAILED remains latched while SPI_POWER_UP_FAILED was cleared.
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert_eq!(drv.powerdomain.ref_count(), 1);
     assert_eq!(drv.powerdomain.disable_calls(), 3);
     expect_health(
@@ -2105,17 +2120,19 @@ async fn test_power_down_failure_forgets_vote_skips_mmio_and_latches_health() {
     assert_eq!(env.powerdomain.disable_calls(), 3);
 }
 
-async fn read_runtime_pm_property(driver: &DwSpiDriver, name: &str) -> InspectProperty {
-    let hierarchy =
-        fuchsia_inspect::reader::read(&driver.inspector).await.expect("Failed to read inspect");
+async fn read_runtime_pm_property(
+    inspector: &fuchsia_inspect::Inspector,
+    name: &str,
+) -> InspectProperty {
+    let hierarchy = fuchsia_inspect::reader::read(inspector).await.expect("Failed to read inspect");
     hierarchy
         .get_property_by_path(&["runtime_pm", name])
         .unwrap_or_else(|| panic!("Missing runtime_pm/{name}"))
         .clone()
 }
 
-async fn read_runtime_pm_uint(driver: &DwSpiDriver, name: &str) -> u64 {
-    match read_runtime_pm_property(driver, name).await {
+async fn read_runtime_pm_uint(inspector: &fuchsia_inspect::Inspector, name: &str) -> u64 {
+    match read_runtime_pm_property(inspector, name).await {
         InspectProperty::Uint(_, v) => v,
         other => panic!("Unexpected runtime_pm/{name}: {other:?}"),
     }
@@ -2127,31 +2144,31 @@ async fn test_inspect_runtime_pm() {
     let drv = env.start().await;
 
     assert!(matches!(
-        read_runtime_pm_property(drv.driver(), "powered").await,
+        read_runtime_pm_property(&drv.inspector, "powered").await,
         InspectProperty::Bool(_, true)
     ));
     assert!(matches!(
-        read_runtime_pm_property(drv.driver(), "irq_controller_vote").await,
+        read_runtime_pm_property(&drv.inspector, "irq_controller_vote").await,
         InspectProperty::Bool(_, true)
     ));
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_count").await, 1);
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_down_count").await, 0);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_up_count").await, 1);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_down_count").await, 0);
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert!(matches!(
-        read_runtime_pm_property(drv.driver(), "powered").await,
+        read_runtime_pm_property(&drv.inspector, "powered").await,
         InspectProperty::Bool(_, false)
     ));
     assert!(matches!(
-        read_runtime_pm_property(drv.driver(), "irq_controller_vote").await,
+        read_runtime_pm_property(&drv.inspector, "irq_controller_vote").await,
         InspectProperty::Bool(_, false)
     ));
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_down_count").await, 1);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_down_count").await, 1);
 
     drv.interrupt_controller.set_enable_error(Some(zx::Status::BAD_STATE));
     let result = drv.client.exchange_vector(0, vec![1u8]).await.expect("FIDL call failed");
     assert_eq!(result.unwrap_err(), zx::Status::BAD_STATE);
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_failures").await, 1);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_up_failures").await, 1);
 
     drv.stop().await;
 }
@@ -2162,13 +2179,13 @@ async fn test_missing_sleep_state_is_only_requested_once() {
     let drv = env.start().await;
 
     for _ in 0..3 {
-        force_runtime_suspend(drv.device()).await;
+        drv.force_runtime_suspend().await;
         assert_eq!(drv.pin_states.current_state(), "sleep");
         assert_eq!(drv.pin_states_no_sleep.current_state(), "default");
         drv.transfer().await;
         assert_eq!(drv.pin_states_no_sleep.current_state(), "default");
     }
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
 
     // "pin-states-0" was only asked for its missing sleep state once; "pin-states-1" still gets it
     // on every power-down.
@@ -2189,9 +2206,9 @@ async fn test_system_suspend_release_failure_is_not_fatal() {
     // while the clock remains prepared.
     drv.clock_regs.set_disable_error(Some(zx::Status::IO));
     take_log(&drv.log);
-    drv.driver().system_suspend().await.expect("system_suspend failed");
-    assert!(!drv.device().is_powered());
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_down_failures").await, 1);
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
+    assert!(!drv.is_powered().await);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_down_failures").await, 1);
     assert!(drv.powerdomain.enabled());
     assert_eq!(drv.powerdomain.disable_calls(), 0);
     assert!(take_log(&drv.log).is_empty());
@@ -2210,7 +2227,7 @@ async fn test_system_suspend_release_failure_is_not_fatal() {
 
     // The next transfer after resume takes fresh votes without retrying the failed Disable.
     drv.clock_regs.set_disable_error(None);
-    drv.driver().system_resume(None).await.expect("system_resume failed");
+    drv.started_driver.resume_driver(None).await.expect("system_resume failed");
     drv.transfer().await;
     // The leaked registers-clock vote is still counted by the provider (along with the kept domain
     // vote).
@@ -2239,7 +2256,7 @@ async fn test_initial_divider_restored_after_runtime_suspend() {
     assert_eq!(read_reg(&drv.mapping, 0x14), 0x8); // BAUDR
 
     // Power-down clears BAUDR, and the register contents are lost with the power domain.
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert_eq!(read_reg(&drv.mapping, 0x14), 0x0); // BAUDR
     write_reg(&drv.mapping, 0xf0, 0x0); // RX_SAMPLE_DLY
 
@@ -2255,7 +2272,7 @@ async fn test_initial_divider_restored_after_runtime_suspend() {
 async fn test_interrupt_timeout_aborts_transfer() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
     let drv = env.start().await;
-    drv.device().set_interrupt_timeout(zx::MonotonicDuration::from_millis(10));
+    drv.set_interrupt_timeout(zx::MonotonicDuration::from_millis(10)).await;
 
     // The interrupt never fires (for example because the interrupt controller lost its state),
     // so the transfer fails instead of waiting forever.
@@ -2270,14 +2287,14 @@ async fn test_interrupt_timeout_aborts_transfer() {
     assert_eq!(read_reg(&drv.mapping, 0x08), 0x1); // SSIENR
     assert_eq!(read_reg(&drv.mapping, 0x10), 0x0); // SER
     assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
-    assert!(drv.device().is_powered());
+    assert!(drv.is_powered().await);
 
     // The next transfer works.
-    drv.device().set_interrupt_timeout(INTERRUPT_TIMEOUT);
+    drv.set_interrupt_timeout(INTERRUPT_TIMEOUT).await;
     drv.transfer().await;
 
     // The controller still runtime suspends once the bus is idle.
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     assert!(!drv.powerdomain.enabled());
 
     drv.stop().await;
@@ -2293,8 +2310,8 @@ async fn test_clock_disable_failure_keeps_power_domain_and_never_retries() {
     // the domain never powers off under a still-prepared clock, and system_suspend() while already
     // unpowered does not retry either release.
     drv.clock_regs.set_disable_error(Some(zx::Status::TIMED_OUT));
-    force_runtime_suspend(drv.device()).await;
-    assert!(!drv.device().is_powered());
+    drv.force_runtime_suspend().await;
+    assert!(!drv.is_powered().await);
     assert!(drv.powerdomain.enabled());
     assert_eq!(drv.powerdomain.ref_count(), 1);
     assert_eq!(drv.powerdomain.disable_calls(), 0);
@@ -2304,8 +2321,8 @@ async fn test_clock_disable_failure_keeps_power_domain_and_never_retries() {
     assert!(take_log(&drv.log).is_empty());
 
     drv.clock_regs.set_disable_error(None);
-    drv.driver().system_suspend().await.expect("system_suspend failed");
-    drv.driver().system_resume(None).await.expect("system_resume failed");
+    drv.started_driver.suspend_driver().await.expect("system_suspend failed");
+    drv.started_driver.resume_driver(None).await.expect("system_resume failed");
     assert!(take_log(&drv.log).is_empty());
     assert_eq!(drv.clock_regs.disable_calls(), 1);
     assert_eq!(drv.powerdomain.disable_calls(), 0);
@@ -2321,8 +2338,8 @@ async fn test_clock_disable_failure_keeps_power_domain_and_never_retries() {
     assert_eq!(drv.clock_bus.ref_count(), 1);
 
     drv.clock_bus.set_disable_error(Some(zx::Status::TIMED_OUT));
-    force_runtime_suspend(drv.device()).await;
-    assert!(!drv.device().is_powered());
+    drv.force_runtime_suspend().await;
+    assert!(!drv.is_powered().await);
     assert_eq!(drv.powerdomain.disable_calls(), 0);
     assert_eq!(drv.powerdomain.ref_count(), 2);
     assert_eq!(drv.clock_regs.ref_count(), 1);
@@ -2365,7 +2382,7 @@ async fn test_health_check_power_up_rollback_reset_and_pin_state_failures() {
         Err(HealthCheckError::NotSupported)
     );
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
 
     // 2. Power-up failure on registers clock Enable with clean rollback latches only
     // SPI_POWER_UP_FAILED.
@@ -2438,7 +2455,7 @@ async fn test_health_check_power_up_rollback_reset_and_pin_state_failures() {
     // 6. Failing to release the interrupt controller power domain vote on power-down also updates
     // SPI_POWER_RELEASE_FAILED while still disabling the controller's own power domain.
     drv.interrupt_controller.set_disable_error(Some(zx::Status::IO));
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     drv.interrupt_controller.set_disable_error(None);
     let resp = expect_health(
         &drv.started_driver,
@@ -2464,7 +2481,7 @@ async fn test_sleep_pin_state_error_latches_power_release_failed() {
     env.pin_states_no_sleep.set_state_error("sleep", Some(zx::Status::IO));
     let drv = env.start().await;
 
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     // Votes were still released despite the sleep pin-state failure.
     drv.assert_votes_released();
 
@@ -2487,13 +2504,13 @@ async fn test_power_up_latency_stats() {
     let drv = env.start().await;
 
     // Initial power-up at start records latency without counting as a transfer wait.
-    let last_1 = read_runtime_pm_uint(drv.driver(), "last_power_up_ns").await;
-    let max_1 = read_runtime_pm_uint(drv.driver(), "max_power_up_ns").await;
-    let total_1 = read_runtime_pm_uint(drv.driver(), "total_power_up_ns").await;
+    let last_1 = read_runtime_pm_uint(&drv.inspector, "last_power_up_ns").await;
+    let max_1 = read_runtime_pm_uint(&drv.inspector, "max_power_up_ns").await;
+    let total_1 = read_runtime_pm_uint(&drv.inspector, "total_power_up_ns").await;
     assert!(last_1 > 0);
     assert_eq!(max_1, last_1);
     assert_eq!(total_1, last_1);
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_waits").await, 0);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_up_waits").await, 0);
 
     let resp =
         expect_health(&drv.started_driver, HealthCheckRequest::Ping, HealthStatus::Ok, &[]).await;
@@ -2504,18 +2521,18 @@ async fn test_power_up_latency_stats() {
 
     // A transfer while already powered does not wait for or record another power-up.
     drv.transfer().await;
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_waits").await, 0);
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "last_power_up_ns").await, last_1);
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "total_power_up_ns").await, total_1);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_up_waits").await, 0);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "last_power_up_ns").await, last_1);
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "total_power_up_ns").await, total_1);
 
     // After runtime suspend, the first transfer waits for a power-up and updates latency stats.
-    force_runtime_suspend(drv.device()).await;
+    drv.force_runtime_suspend().await;
     drv.transfer().await;
 
-    let last_2 = read_runtime_pm_uint(drv.driver(), "last_power_up_ns").await;
-    let max_2 = read_runtime_pm_uint(drv.driver(), "max_power_up_ns").await;
-    let total_2 = read_runtime_pm_uint(drv.driver(), "total_power_up_ns").await;
-    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_waits").await, 1);
+    let last_2 = read_runtime_pm_uint(&drv.inspector, "last_power_up_ns").await;
+    let max_2 = read_runtime_pm_uint(&drv.inspector, "max_power_up_ns").await;
+    let total_2 = read_runtime_pm_uint(&drv.inspector, "total_power_up_ns").await;
+    assert_eq!(read_runtime_pm_uint(&drv.inspector, "power_up_waits").await, 1);
     assert!(last_2 > 0);
     assert!(max_2 >= last_2);
     assert_eq!(max_2, std::cmp::max(max_1, last_2));

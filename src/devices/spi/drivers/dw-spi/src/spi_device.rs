@@ -392,15 +392,15 @@ impl DwSpiDevice {
     /// Changes the autosuspend delay. `None` disables autosuspend. If the controller is powered,
     /// the autosuspend timer is re-armed with the new delay.
     #[cfg(test)]
-    pub fn set_autosuspend_delay(&self, delay: Option<zx::MonotonicDuration>) {
-        let mut inner = futures::executor::block_on(self.inner.lock());
+    pub async fn set_autosuspend_delay(&self, delay: Option<zx::MonotonicDuration>) {
+        let mut inner = self.inner.lock().await;
         inner.autosuspend_delay = delay;
         self.schedule_autosuspend(&mut inner);
     }
 
     #[cfg(test)]
-    pub fn set_interrupt_timeout(&self, timeout: zx::MonotonicDuration) {
-        futures::executor::block_on(self.inner.lock()).interrupt_timeout = timeout;
+    pub async fn set_interrupt_timeout(&self, timeout: zx::MonotonicDuration) {
+        self.inner.lock().await.interrupt_timeout = timeout;
     }
 
     #[cfg(test)]
