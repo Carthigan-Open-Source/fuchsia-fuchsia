@@ -11,7 +11,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/syscalls/smc.h>
 
-#include <bind/fuchsia/amlogic/platform/meson/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-meson/g12a-clk.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
@@ -146,9 +145,7 @@ zx_status_t Astro::VideoInit() {
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeAcceptBindRule(
-                  bind_fuchsia::ID,
-                  bind_fuchsia_amlogic_platform_meson::G12A_CLK_ID_CLK_DOS_GCLK_VDEC),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, g12a_clk::CLK_DOS_GCLK_VDEC),
           },
       .properties =
           {
@@ -161,8 +158,7 @@ zx_status_t Astro::VideoInit() {
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                                      bind_fuchsia_amlogic_platform_meson::G12A_CLK_ID_CLK_DOS),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, g12a_clk::CLK_DOS),
           },
       .properties =
           {

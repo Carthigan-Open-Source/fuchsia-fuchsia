@@ -10,7 +10,6 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/meson/cpp/bind.h>
 #include <bind/fuchsia/arm/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-common/aml-registers.h>
@@ -120,8 +119,7 @@ zx_status_t Astro::MaliInit() {
         .bind_rules =
             {
                 fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-                fdf::MakeAcceptBindRule(
-                    bind_fuchsia::ID, bind_fuchsia_amlogic_platform_meson::G12A_CLK_ID_CLK_GP0_PLL),
+                fdf::MakeAcceptBindRule(bind_fuchsia::ID, g12a_clk::CLK_GP0_PLL),
             },
         .properties =
             {

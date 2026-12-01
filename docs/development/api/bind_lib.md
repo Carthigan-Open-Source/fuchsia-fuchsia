@@ -34,10 +34,10 @@ Bind libraries can be scoped down further by specific hardware or functionality
 through namespace nesting. For instance, a high level bind library for Amlogic
 hardware would have the namespace `fuchsia.amlogic.platform`.
 
-If we want a bind library for the Amlogic Meson lineup, we can define it in the
-`fuchsia.amlogic.platform.meson` namespace. If we want a bind library for
-Amlogic hardware with display functionality, we can define it in the namespace
-`fuchsia.amlogic.platform.display`.
+If we want a bind library for a specific SoC lineup, we can define it in the
+`fuchsia.example.platform.soc` namespace. If we want a bind library for
+hardware with display functionality, we can define it in the namespace
+`fuchsia.example.platform.display`.
 
 ### Hardware functionality
 

@@ -12,7 +12,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
-#include <bind/fuchsia/amlogic/platform/meson/cpp/bind.h>
 #include <bind/fuchsia/arm/platform/cpp/bind.h>
 #include <bind/fuchsia/camera/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
@@ -331,9 +330,7 @@ zx_status_t Sherlock::CameraInit() {
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeAcceptBindRule(
-                  bind_fuchsia::ID,
-                  bind_fuchsia_amlogic_platform_meson::G12B_CLK_ID_CLK_CAM_INCK_24M),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, g12b_clk::G12B_CLK_CAM_INCK_24M),
           },
       .properties =
           {
