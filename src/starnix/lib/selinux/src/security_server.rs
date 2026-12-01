@@ -20,6 +20,7 @@ use crate::{
     ObjectClass, PerThreadCache, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
 };
 use anyhow::Context as _;
+use crossbeam_utils::CachePadded;
 use fuchsia_rcu::{RcuDroppable, RcuOptionArc, RcuReadScope};
 use starnix_logging::log_info;
 use starnix_sync::{
@@ -96,21 +97,11 @@ impl PolicySeqNo {
     pub const OTHER: Self = Self(1);
 }
 
-pub struct SecurityServer {
-    /// Shared access vector cache.
-    access_vector_cache: AccessVectorCache,
-
-    /// Serializes policy loads, boolean changes, enforcing mode changes, AVC resets, and status
-    /// publication.
-    state: LockDepMutex<SecurityServerState, SeLinuxStatusLock>,
-
+/// Read-mostly policy and enforcement state queried on permission-check fast paths, padded to its
+/// own cache line to prevent false sharing with lock acquisitions or sibling fields.
+struct ReadMostlyState {
     /// Currently active policy and its per-policy SID table, read lock-free via RCU.
     active_policy: RcuOptionArc<ActivePolicy>,
-
-    /// Canonical strings for all dynamic SIDs allocated across policy loads.
-    ///
-    /// Locked when minting new SIDs into `active_policy.sid_table` or replacing `active_policy`.
-    portable_sids: LockDepMutex<PortableSidTable, SeLinuxSecurityServerStateLock>,
 
     /// True if the security server is enforcing, rather than permissive.
     is_enforcing: LockGuarded<AtomicBool, SecurityServerState>,
@@ -119,6 +110,33 @@ pub struct SecurityServer {
     /// of complete new policies, and modifications to a previously loaded
     /// policy, e.g. by committing new values to conditional booleans in it.
     policy_change_count: LockGuarded<AtomicU32, SecurityServerState>,
+}
+
+impl Default for ReadMostlyState {
+    fn default() -> Self {
+        Self {
+            active_policy: RcuOptionArc::default(),
+            is_enforcing: LockGuarded::new(AtomicBool::new(false)),
+            policy_change_count: LockGuarded::new(AtomicU32::new(0)),
+        }
+    }
+}
+
+pub struct SecurityServer {
+    /// Read-mostly policy and enforcement state queried on every permission check.
+    read_mostly: CachePadded<ReadMostlyState>,
+
+    /// Shared access vector cache.
+    access_vector_cache: AccessVectorCache,
+
+    /// Serializes policy loads, boolean changes, enforcing mode changes, AVC resets, and status
+    /// publication.
+    state: LockDepMutex<SecurityServerState, SeLinuxStatusLock>,
+
+    /// Canonical strings for all dynamic SIDs allocated across policy loads.
+    ///
+    /// Locked when minting new SIDs into `active_policy.sid_table` or replacing `active_policy`.
+    portable_sids: LockDepMutex<PortableSidTable, SeLinuxSecurityServerStateLock>,
 
     /// Optional set of exceptions to apply to access checks, via `ExceptionsConfig`.
     exceptions: Vec<String>,
@@ -144,12 +162,10 @@ impl SecurityServer {
         }
 
         Arc::new(Self {
+            read_mostly: CachePadded::new(ReadMostlyState::default()),
             access_vector_cache: AccessVectorCache::default(),
             state: LockDepMutex::new(SecurityServerState::default()),
-            active_policy: RcuOptionArc::default(),
             portable_sids: LockDepMutex::new(PortableSidTable::default()),
-            is_enforcing: LockGuarded::new(AtomicBool::new(false)),
-            policy_change_count: LockGuarded::new(AtomicU32::new(0)),
             exceptions,
             allow_unimplemented,
         })
@@ -188,7 +204,7 @@ impl SecurityServer {
     /// reload then the "unlabeled" context is returned instead.
     pub fn sid_to_security_context(&self, sid: SecurityId) -> Option<Vec<u8>> {
         let scope = RcuReadScope::new();
-        let active_policy = self.active_policy.as_ref(&scope)?;
+        let active_policy = self.read_mostly.active_policy.as_ref(&scope)?;
         let context = active_policy.sid_table.sid_to_security_context(&scope, sid);
         Some(active_policy.parsed.serialize_security_context(context))
     }
@@ -239,7 +255,7 @@ impl SecurityServer {
 
             let portable_sids = self.portable_sids.lock();
             let sid_table = SidTable::new(&parsed, &portable_sids);
-            self.active_policy.update(Some(Arc::new(ActivePolicy {
+            self.read_mostly.active_policy.update(Some(Arc::new(ActivePolicy {
                 parsed,
                 sid_table,
                 exceptions,
@@ -253,20 +269,20 @@ impl SecurityServer {
     /// Returns true if a policy has been loaded.
     pub fn has_policy(&self) -> bool {
         let scope = RcuReadScope::new();
-        self.active_policy.as_ref(&scope).is_some()
+        self.read_mostly.active_policy.as_ref(&scope).is_some()
     }
 
     /// Returns the size in bytes of the active binary policy, or `None` if no policy is loaded.
     pub fn binary_policy_size(&self) -> Option<usize> {
         let scope = RcuReadScope::new();
-        let active_policy = self.active_policy.as_ref(&scope)?;
+        let active_policy = self.read_mostly.active_policy.as_ref(&scope)?;
         Some(active_policy.binary_policy_size)
     }
 
     /// Returns the active policy in binary form, or `None` if no policy has yet been loaded.
     pub fn get_binary_policy(&self) -> Option<PolicyData> {
         let scope = RcuReadScope::new();
-        let active_policy = self.active_policy.as_ref(&scope)?;
+        let active_policy = self.read_mostly.active_policy.as_ref(&scope)?;
         let mut bytes = Vec::with_capacity(active_policy.binary_policy_size);
         active_policy
             .parsed
@@ -278,19 +294,20 @@ impl SecurityServer {
     /// Set to enforcing mode if `enforce` is true, permissive mode otherwise.
     pub fn set_enforcing(&self, enforcing: bool) {
         self.with_mut_state_and_update_status(|state| {
-            self.is_enforcing.write(state).store(enforcing, Ordering::Release);
+            self.read_mostly.is_enforcing.write(state).store(enforcing, Ordering::Release);
         });
     }
 
     pub fn is_enforcing(&self) -> bool {
-        self.is_enforcing.load(Ordering::Acquire)
+        self.read_mostly.is_enforcing.load(Ordering::Acquire)
     }
 
     /// Returns true if the policy requires unknown class / permissions to be
     /// denied. Defaults to true until a policy is loaded.
     pub fn deny_unknown(&self) -> bool {
         let scope = RcuReadScope::new();
-        self.active_policy
+        self.read_mostly
+            .active_policy
             .as_ref(&scope)
             .is_none_or(|p| p.parsed.handle_unknown() != HandleUnknown::Allow)
     }
@@ -299,7 +316,8 @@ impl SecurityServer {
     /// rejected. Defaults to false until a policy is loaded.
     pub fn reject_unknown(&self) -> bool {
         let scope = RcuReadScope::new();
-        self.active_policy
+        self.read_mostly
+            .active_policy
             .as_ref(&scope)
             .is_some_and(|p| p.parsed.handle_unknown() == HandleUnknown::Reject)
     }
@@ -308,7 +326,7 @@ impl SecurityServer {
     /// loaded policy.
     pub fn conditional_booleans(&self) -> Vec<String> {
         let scope = RcuReadScope::new();
-        let Some(active_policy) = self.active_policy.as_ref(&scope) else {
+        let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
             return Vec::new();
         };
         active_policy
@@ -324,7 +342,7 @@ impl SecurityServer {
     pub fn get_boolean(&self, name: &str) -> Result<(bool, bool), ()> {
         let state = self.state.lock();
         let scope = RcuReadScope::new();
-        let active_policy = self.active_policy.as_ref(&scope).ok_or(())?;
+        let active_policy = self.read_mostly.active_policy.as_ref(&scope).ok_or(())?;
         let active = active_policy
             .parsed
             .conditional_booleans()
@@ -339,7 +357,7 @@ impl SecurityServer {
     pub fn set_pending_boolean(&self, name: &str, value: bool) -> Result<(), ()> {
         let mut state = self.state.lock();
         let scope = RcuReadScope::new();
-        let active_policy = self.active_policy.as_ref(&scope).ok_or(())?;
+        let active_policy = self.read_mostly.active_policy.as_ref(&scope).ok_or(())?;
         if active_policy.parsed.conditional_booleans().get_by_name(name.as_bytes()).is_none() {
             return Err(());
         }
@@ -351,7 +369,7 @@ impl SecurityServer {
     pub fn commit_pending_booleans(&self) {
         self.with_mut_state_and_reset_cache(|state| {
             let scope = RcuReadScope::new();
-            let Some(active_policy) = self.active_policy.as_ref(&scope) else {
+            let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
                 return;
             };
             let mut parsed = active_policy.parsed.clone();
@@ -361,7 +379,7 @@ impl SecurityServer {
             let sid_table = SidTable::new(&parsed, &portable_sids);
             let exceptions = active_policy.exceptions.clone();
             let binary_policy_size = active_policy.binary_policy_size;
-            self.active_policy.update(Some(Arc::new(ActivePolicy {
+            self.read_mostly.active_policy.update(Some(Arc::new(ActivePolicy {
                 parsed,
                 sid_table,
                 exceptions,
@@ -373,7 +391,7 @@ impl SecurityServer {
     /// Returns whether a standard policy capability is enabled in the loaded policy.
     pub fn is_policycap_enabled(&self, policy_cap: PolicyCap) -> bool {
         let scope = RcuReadScope::new();
-        let Some(policy) = self.active_policy.as_ref(&scope) else {
+        let Some(policy) = self.read_mostly.active_policy.as_ref(&scope) else {
             return false;
         };
         policy.parsed.has_policycap(policy_cap)
@@ -392,7 +410,8 @@ impl SecurityServer {
     /// Returns a snapshot of the SID table hash distribution statistics.
     pub fn sid_table_hash_stats(&self) -> HashStats {
         let scope = RcuReadScope::new();
-        self.active_policy
+        self.read_mostly
+            .active_policy
             .as_ref(&scope)
             .map(|policy| policy.sid_table.hash_stats(&scope))
             .unwrap_or_default()
@@ -404,7 +423,7 @@ impl SecurityServer {
     /// callers that reset cached state upon observing a changed [`PolicySeqNo`] execute an
     /// `Ordering::Acquire` fence before querying [`SecurityServer`].
     pub fn policy_seqno(&self) -> PolicySeqNo {
-        PolicySeqNo(self.policy_change_count.load(Ordering::Relaxed))
+        PolicySeqNo(self.read_mostly.policy_change_count.load(Ordering::Relaxed))
     }
 
     /// Returns the list of all class names.
@@ -558,7 +577,8 @@ impl SecurityServer {
     /// Returns whether a policy is loaded and defines any `genfscon` statements for `fs_type`.
     pub fn has_genfscon_for_fs(&self, fs_type: NullessByteStr<'_>) -> bool {
         let scope = RcuReadScope::new();
-        self.active_policy
+        self.read_mostly
+            .active_policy
             .as_ref(&scope)
             .is_some_and(|policy| policy.parsed.has_genfscon_for_fs(fs_type))
     }
@@ -632,14 +652,14 @@ impl SecurityServer {
         // Use `Ordering::Release` so that any reader observing the incremented sequence number
         // (and executing an `Ordering::Acquire` fence on `PerThreadCache` reset) is guaranteed
         // to observe both the updated `active_policy` and the reset `access_vector_cache`.
-        self.policy_change_count.write(&locked_state).fetch_add(1, Ordering::Release);
+        self.read_mostly.policy_change_count.write(&locked_state).fetch_add(1, Ordering::Release);
         self.update_status(&mut locked_state);
     }
 
     fn update_status(&self, state: &mut SecurityServerState) {
         let new_value = SeLinuxStatus {
             is_enforcing: self.is_enforcing(),
-            change_count: self.policy_change_count.load(Ordering::Relaxed),
+            change_count: self.read_mostly.policy_change_count.load(Ordering::Relaxed),
             deny_unknown: self.deny_unknown(),
         };
         if let Some(status_publisher) = &mut state.status_publisher {
@@ -666,7 +686,7 @@ impl SecurityServer {
     }
 
     fn expect_active_policy<'a>(&self, scope: &'a RcuReadScope) -> &'a ActivePolicy {
-        self.active_policy.as_ref(scope).expect("policy should be loaded")
+        self.read_mostly.active_policy.as_ref(scope).expect("policy should be loaded")
     }
 
     fn compute_create_sid_uncached(
@@ -716,8 +736,11 @@ impl SecurityServer {
         // Initially assume that the computed context will most likely already have a SID assigned,
         // so that the operation can be completed via RCU without taking any lock.
         let scope = RcuReadScope::new();
-        let active_policy =
-            self.active_policy.as_ref(&scope).ok_or_else(|| anyhow::anyhow!("no policy loaded"))?;
+        let active_policy = self
+            .read_mostly
+            .active_policy
+            .as_ref(&scope)
+            .ok_or_else(|| anyhow::anyhow!("no policy loaded"))?;
         let Some(context) = compute_context(&scope, active_policy)? else {
             return Ok(None);
         };
@@ -732,8 +755,11 @@ impl SecurityServer {
         // new policy having been loaded before the writer lock was acquired, recompute `context`
         // against the new policy state.
         let mut portable_sids = self.portable_sids.lock();
-        let current_policy =
-            self.active_policy.as_ref(&scope).expect("policy cannot be unloaded once loaded");
+        let current_policy = self
+            .read_mostly
+            .active_policy
+            .as_ref(&scope)
+            .expect("policy cannot be unloaded once loaded");
         let context = if !std::ptr::eq(active_policy, current_policy) {
             let Some(context) = compute_context(&scope, current_policy)? else {
                 return Ok(None);
@@ -766,7 +792,7 @@ impl SecurityServer {
         target_class: ClassId,
     ) -> AccessDecision {
         let scope = RcuReadScope::new();
-        let Some(active_policy) = self.active_policy.as_ref(&scope) else {
+        let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
             // All permissions are allowed when no policy is loaded, regardless of enforcing state.
             return AccessDecision::allow(AccessVector::ALL);
         };
@@ -787,7 +813,7 @@ impl Query for SecurityServer {
         target_class: KernelClass,
     ) -> KernelAccessDecision {
         let scope = RcuReadScope::new();
-        let Some(active_policy) = self.active_policy.as_ref(&scope) else {
+        let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
             return KernelAccessDecision::ALLOW_ALL;
         };
         let (source_context, target_context) =
@@ -823,7 +849,7 @@ impl Query for SecurityServer {
         xperms_prefix: u8,
     ) -> KernelXpermsAccessDecision {
         let scope = RcuReadScope::new();
-        let Some(active_policy) = self.active_policy.as_ref(&scope) else {
+        let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
             // All permissions are allowed when no policy is loaded, regardless of enforcing state.
             return KernelXpermsAccessDecision::ALLOW_ALL;
         };
@@ -919,6 +945,27 @@ pub(crate) mod tests {
             security_server.load_policy(policy_bytes).map_err(|e| format!("{:?}", e))
         );
         security_server
+    }
+
+    #[test]
+    fn read_mostly_state_is_cache_line_isolated() {
+        let server = SecurityServer::new_default();
+        let read_mostly_addr = std::ptr::addr_of!(server.read_mostly) as usize;
+        let state_addr = std::ptr::addr_of!(server.state) as usize;
+        let portable_sids_addr = std::ptr::addr_of!(server.portable_sids) as usize;
+        let pad_align = std::mem::align_of::<CachePadded<()>>();
+
+        assert_eq!(read_mostly_addr % pad_align, 0);
+        assert_eq!(std::mem::size_of_val(&server.read_mostly), pad_align);
+        let read_mostly_end = read_mostly_addr + pad_align;
+        assert!(
+            state_addr + std::mem::size_of_val(&server.state) <= read_mostly_addr
+                || state_addr >= read_mostly_end
+        );
+        assert!(
+            portable_sids_addr + std::mem::size_of_val(&server.portable_sids) <= read_mostly_addr
+                || portable_sids_addr >= read_mostly_end
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::task::{CurrentTask, TaskPersistentInfo};
 use crate::vfs::FsNode;
 use crate::vfs::{DirEntry, FileHandle, FileObject, FileSystem, FileSystemOps};
 use audit::{Auditable, audit_decision};
+use crossbeam::utils::CachePadded;
 use indexmap::IndexSet;
 use selinux::permission_check::PermissionCheck;
 use selinux::policy::{FsUseType, XpermsKind};
@@ -404,7 +405,7 @@ pub(super) fn kernel_init_security(
         server,
         pending_file_systems: LockDepMutex::default(),
         selinuxfs_null: OnceLock::default(),
-        has_policy: false.into(),
+        has_policy: CachePadded::new(AtomicBool::new(false)),
         policy_bytes,
         _inspect_node: inspect_node,
     }
@@ -422,8 +423,9 @@ pub(super) struct KernelState {
     pub(super) pending_file_systems:
         LockDepMutex<IndexSet<WeakKey<FileSystem>>, SeLinuxPendingFileSystemsLock>,
 
-    /// True when the `server` has a policy loaded.
-    has_policy: AtomicBool,
+    /// True when the `server` has a policy loaded, padded to its own cache line to avoid false
+    /// sharing with concurrent `Kernel` mutations (such as `next_file_object_id`).
+    has_policy: CachePadded<AtomicBool>,
 
     /// Stashed reference to "/sys/fs/selinux/null" used for replacing inaccessible file descriptors
     /// with a null file.
