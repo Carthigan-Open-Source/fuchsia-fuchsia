@@ -34,6 +34,12 @@ class LdStartupSpawnProcessTests : public ::testing::Test, public LdLoadZirconPr
 
   int64_t Run();
 
+  // The service sends the bootstrap messages without giving us the channel.
+  // We could use the FIDL protocol directly to use CreateWithoutStarting and
+  // then drain and resend the dynamic linker message, but it's not worth the
+  // hassle since other test fixtures test the few cases using this already.
+  void RunWithCustomBootstrap() = delete;
+
   template <class... Reports>
   void LoadAndFail(std::string_view name, Reports&&... reports) {
     ASSERT_NO_FATAL_FAILURE(StartupLoadAndFail(*this, name, std::forward<Reports>(reports)...));
