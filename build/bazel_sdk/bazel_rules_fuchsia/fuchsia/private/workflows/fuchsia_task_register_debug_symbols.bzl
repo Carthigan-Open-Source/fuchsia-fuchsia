@@ -11,6 +11,7 @@ load(
 load("//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
 load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION", "get_fuchsia_sdk_toolchain")
 load(":fuchsia_shell_task.bzl", "shell_task_rule")
+load(":utils.bzl", "get_ffx_subtool_runfiles")
 
 def _fuchsia_task_register_debug_symbols_impl(ctx, make_shell_task):
     sdk = get_fuchsia_sdk_toolchain(ctx)
@@ -31,6 +32,7 @@ def _fuchsia_task_register_debug_symbols_impl(ctx, make_shell_task):
         ] + list(build_id_dirs) + [
             "--build-dirs",
         ] + list(build_dirs),
+        runfiles = get_ffx_subtool_runfiles(sdk, ("debug",)),
     )
 
 (

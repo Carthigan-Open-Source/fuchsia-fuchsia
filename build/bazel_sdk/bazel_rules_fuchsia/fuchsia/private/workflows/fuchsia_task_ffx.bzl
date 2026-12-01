@@ -7,18 +7,35 @@
 load("//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
 load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION", "get_fuchsia_sdk_toolchain")
 load(":fuchsia_shell_task.bzl", "shell_task_rule")
+load(":utils.bzl", "get_ffx_subtool_runfiles")
 
 def ffx_task_rule(*, implementation, toolchains = [], attrs = {}, **kwargs):
     """Starlark higher-order rule for creating ffx-based tasks."""
 
     def _fuchsia_task_ffx_impl(ctx, make_shell_task):
         sdk = get_fuchsia_sdk_toolchain(ctx)
+        sdk_ffx_runfiles = get_ffx_subtool_runfiles(
+            sdk,
+            (
+                "assembly",
+                "component",
+                "debug",
+                "driver",
+                "emu",
+                "package",
+                "product",
+                "repository",
+                "scrutiny",
+                "session",
+                "test",
+            ),
+        )
 
-        def _make_ffx_task(prepend_args = [], *runfiles):
+        def _make_ffx_task(prepend_args = [], runfiles = []):
             return make_shell_task(
                 [ctx.attr._run_ffx, "--ffx", sdk.ffx] + prepend_args,
                 default_argument_scope = "global",
-                *runfiles
+                runfiles = sdk_ffx_runfiles + list(runfiles),
             )
 
         return implementation(ctx, _make_ffx_task)

@@ -9,6 +9,7 @@ load("//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
 load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION", "get_fuchsia_sdk_toolchain")
 load("//fuchsia/private:providers.bzl", "FuchsiaPackageGroupInfo")
 load(":fuchsia_task.bzl", "fuchsia_task_rule")
+load(":utils.bzl", "get_ffx_subtool_runfiles")
 
 def _fuchsia_task_publish_impl(ctx, make_fuchsia_task):
     sdk = get_fuchsia_sdk_toolchain(ctx)
@@ -25,14 +26,13 @@ def _fuchsia_task_publish_impl(ctx, make_fuchsia_task):
     return make_fuchsia_task(
         task_runner = ctx.attr._publish_packages_tool,
 
-        # NOTE: make_fuchsia_task() collects all File instances in prepend_args
-        # as runfiles, and the `ffx publish` command does not depend on other
-        # host tools at run time, so a `runfiles` attribute is not necessary.
+        # NOTE: make_fuchsia_task() collects all File instances in prepend_args as runfiles.
         prepend_args = [
             "--ffx",
             sdk.ffx,
             "--package",
         ] + far_files + repo_name_args,
+        runfiles = get_ffx_subtool_runfiles(sdk, ("repository",)),
     )
 
 (

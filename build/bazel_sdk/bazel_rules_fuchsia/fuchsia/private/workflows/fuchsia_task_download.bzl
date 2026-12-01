@@ -8,6 +8,7 @@ load("//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
 load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION", "get_fuchsia_sdk_toolchain")
 load(":fuchsia_shell_task.bzl", "shell_task_rule")
 load(":providers.bzl", "FuchsiaProductBundleInfo")
+load(":utils.bzl", "get_ffx_subtool_runfiles")
 
 def get_product_bundle_dir(ctx):
     """Returns the local path or cache directory for a product bundle target.
@@ -48,6 +49,7 @@ def _fuchsia_task_download_impl(ctx, make_shell_task):
             pb.product_bundle,
             output_dir,
         ],
+        runfiles = get_ffx_subtool_runfiles(sdk, ("product",)),
     )
 
 _fuchsia_task_download, _fuchsia_task_download_for_test, fuchsia_task_download = shell_task_rule(

@@ -1587,6 +1587,7 @@ def _generate_sdk_constants(runtime, manifests):
     host_cpu_names_set = {}
     target_cpu_names_set = {}
     all_cc_source_targets_map = {}
+    all_ffx_tools_map = {}
     for manifest_obj in manifests:
         root = manifest_obj.get("root")
         manifest_path = manifest_obj.get("manifest")
@@ -1614,6 +1615,23 @@ def _generate_sdk_constants(runtime, manifests):
                 target = "//{}".format(meta_obj["root"])
             all_cc_source_targets_map[target] = meta_obj["headers"]
 
+        all_ffx_tool_metas = [
+            part["meta"]
+            for part in json_obj["parts"]
+            if part["type"] in ["ffx_tool"]
+        ]
+
+        for meta_path in all_ffx_tool_metas:
+            meta_obj = runtime.json_decode(
+                repo_ctx.read(_path_in_root(repo_ctx, root, meta_path)),
+            )
+            tool_name = meta_obj["name"]
+            if meta_obj.get("target_files"):
+                for arch in meta_obj["target_files"]:
+                    all_ffx_tools_map["//tools:{}/ffx_tools/{}".format(arch, tool_name)] = None
+            if meta_obj.get("files"):
+                all_ffx_tools_map["//tools:{}/ffx_tools/{}".format(host_cpu, tool_name)] = None
+
     # Pretty-print the cc_source_targets dictionary to make
     # generated_constants.bzl easier to read.
     all_cc_source_targets_map_pp = "{\n"
@@ -1625,6 +1643,7 @@ def _generate_sdk_constants(runtime, manifests):
     target_cpu_names = sorted(target_cpu_names_set.keys())
 
     constants = runtime.make_struct(
+        ffx_tools = sorted(all_ffx_tools_map.keys()),
         host_cpus = host_cpu_names,
         target_cpus = target_cpu_names,
     )

@@ -9,6 +9,7 @@ load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION",
 load(":fuchsia_shell_task.bzl", "shell_task_rule")
 load(":fuchsia_task_download.bzl", "get_product_bundle_dir")
 load(":providers.bzl", "FuchsiaProductBundleInfo")
+load(":utils.bzl", "get_ffx_subtool_runfiles")
 
 def _fuchsia_task_emu_impl(ctx, make_shell_task):
     sdk = get_fuchsia_sdk_toolchain(ctx)
@@ -21,13 +22,12 @@ def _fuchsia_task_emu_impl(ctx, make_shell_task):
             pb_path,
         ],
         runfiles = [
-            sdk.sdk_manifest,
             sdk.aemu_runfiles,
             sdk.fvm,
             sdk.fvm_manifest,
             sdk.zbi,
             sdk.zbi_manifest,
-        ],
+        ] + get_ffx_subtool_runfiles(sdk, ("emu",)),
     )
 
 _fuchsia_task_emu, _fuchsia_task_emu_for_test, fuchsia_task_emu = shell_task_rule(

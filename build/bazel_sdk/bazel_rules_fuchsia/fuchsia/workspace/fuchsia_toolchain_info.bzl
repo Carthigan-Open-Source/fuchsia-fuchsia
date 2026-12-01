@@ -23,18 +23,33 @@ def _fuchsia_toolchain_info_impl(ctx):
         ffx_assembly = ctx.executable.ffx_assembly or None,
         ffx_assembly_fho_meta = ctx.file.ffx_assembly_fho_meta or None,
         ffx_assembly_manifest = ctx.file.ffx_assembly_manifest or None,
+        ffx_component = ctx.executable.ffx_component or None,
+        ffx_component_fho_meta = ctx.file.ffx_component_fho_meta or None,
+        ffx_component_manifest = ctx.file.ffx_component_manifest or None,
+        ffx_debug = ctx.executable.ffx_debug or None,
+        ffx_debug_fho_meta = ctx.file.ffx_debug_fho_meta or None,
+        ffx_debug_manifest = ctx.file.ffx_debug_manifest or None,
         ffx_driver = ctx.executable.ffx_driver or None,
         ffx_driver_fho_meta = ctx.file.ffx_driver_fho_meta or None,
         ffx_driver_manifest = ctx.file.ffx_driver_manifest or None,
+        ffx_emu = ctx.executable.ffx_emu or None,
+        ffx_emu_fho_meta = ctx.file.ffx_emu_fho_meta or None,
+        ffx_emu_manifest = ctx.file.ffx_emu_manifest or None,
         ffx_package = ctx.executable.ffx_package or None,
         ffx_package_fho_meta = ctx.file.ffx_package_fho_meta or None,
         ffx_package_manifest = ctx.file.ffx_package_manifest or None,
         ffx_product = ctx.executable.ffx_product or None,
         ffx_product_fho_meta = ctx.file.ffx_product_fho_meta or None,
         ffx_product_manifest = ctx.file.ffx_product_manifest or None,
+        ffx_repository = ctx.executable.ffx_repository or None,
+        ffx_repository_fho_meta = ctx.file.ffx_repository_fho_meta or None,
+        ffx_repository_manifest = ctx.file.ffx_repository_manifest or None,
         ffx_scrutiny = ctx.executable.ffx_scrutiny or None,
         ffx_scrutiny_fho_meta = ctx.file.ffx_scrutiny_fho_meta or None,
         ffx_scrutiny_manifest = ctx.file.ffx_scrutiny_manifest or None,
+        ffx_session = ctx.executable.ffx_session or None,
+        ffx_session_fho_meta = ctx.file.ffx_session_fho_meta or None,
+        ffx_session_manifest = ctx.file.ffx_session_manifest or None,
         ffx_test = ctx.executable.ffx_test or None,
         ffx_test_fho_meta = ctx.file.ffx_test_fho_meta or None,
         ffx_test_manifest = ctx.file.ffx_test_manifest or None,
@@ -60,7 +75,21 @@ def _fuchsia_toolchain_info_impl(ctx):
         sdk_manifest = ctx.file.sdk_manifest,
     )]
 
-fuchsia_toolchain_info = rule(
+_FFX_SUBTOOLS = [
+    "assembly",
+    "component",
+    "debug",
+    "driver",
+    "emu",
+    "package",
+    "product",
+    "repository",
+    "scrutiny",
+    "session",
+    "test",
+]
+
+_fuchsia_toolchain_info = rule(
     implementation = _fuchsia_toolchain_info_impl,
     doc = """
 Fuchsia toolchain info rule, to be passed to the native `toolchain` rule.
@@ -150,6 +179,34 @@ included in the Fuchsia IDK.
             doc = "ffx-assembly tool metadata.",
             allow_single_file = True,
         ),
+        "ffx_component": attr.label(
+            doc = "ffx-component tool executable.",
+            cfg = "exec",
+            executable = True,
+            allow_single_file = True,
+        ),
+        "ffx_component_fho_meta": attr.label(
+            doc = "ffx-component tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_component_manifest": attr.label(
+            doc = "ffx-component tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_debug": attr.label(
+            doc = "ffx-debug tool executable.",
+            cfg = "exec",
+            executable = True,
+            allow_single_file = True,
+        ),
+        "ffx_debug_fho_meta": attr.label(
+            doc = "ffx-debug tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_debug_manifest": attr.label(
+            doc = "ffx-debug tool metadata.",
+            allow_single_file = True,
+        ),
         "ffx_driver": attr.label(
             doc = "ffx-driver tool executable.",
             cfg = "exec",
@@ -162,6 +219,20 @@ included in the Fuchsia IDK.
         ),
         "ffx_driver_manifest": attr.label(
             doc = "ffx-driver tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_emu": attr.label(
+            doc = "ffx-emu tool executable.",
+            cfg = "exec",
+            executable = True,
+            allow_single_file = True,
+        ),
+        "ffx_emu_fho_meta": attr.label(
+            doc = "ffx-emu tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_emu_manifest": attr.label(
+            doc = "ffx-emu tool metadata.",
             allow_single_file = True,
         ),
         "ffx_package": attr.label(
@@ -192,6 +263,20 @@ included in the Fuchsia IDK.
             doc = "ffx-product tool metadata.",
             allow_single_file = True,
         ),
+        "ffx_repository": attr.label(
+            doc = "ffx-repository tool executable.",
+            cfg = "exec",
+            executable = True,
+            allow_single_file = True,
+        ),
+        "ffx_repository_fho_meta": attr.label(
+            doc = "ffx-repository tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_repository_manifest": attr.label(
+            doc = "ffx-repository tool metadata.",
+            allow_single_file = True,
+        ),
         "ffx_scrutiny": attr.label(
             doc = "ffx-scrutiny tool executable.",
             cfg = "exec",
@@ -204,6 +289,20 @@ included in the Fuchsia IDK.
         ),
         "ffx_scrutiny_manifest": attr.label(
             doc = "ffx-scrutiny tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_session": attr.label(
+            doc = "ffx-session tool executable.",
+            cfg = "exec",
+            executable = True,
+            allow_single_file = True,
+        ),
+        "ffx_session_fho_meta": attr.label(
+            doc = "ffx-session tool metadata.",
+            allow_single_file = True,
+        ),
+        "ffx_session_manifest": attr.label(
+            doc = "ffx-session tool metadata.",
             allow_single_file = True,
         ),
         "ffx_test": attr.label(
@@ -347,3 +446,28 @@ included in the Fuchsia IDK.
     },
     provides = [platform_common.ToolchainInfo],
 )
+
+def fuchsia_toolchain_info(*, name, exec_cpu, ffx_tools = [], **kwargs):
+    """Defines a Fuchsia toolchain info target.
+
+    Args:
+        name: The target name.
+        exec_cpu: The exec cpu configuration (for example, `"x64"` or `"arm64"`).
+        ffx_tools: Available `ffx_tools` target labels from `sdk_constants.ffx_tools`.
+            For each supported subtool present in `ffx_tools`, populates the
+            corresponding `ffx_<tool>`, `ffx_<tool>_fho_meta`, and
+            `ffx_<tool>_manifest` attributes unless explicitly provided.
+        **kwargs: Additional attributes passed to `_fuchsia_toolchain_info`.
+    """
+    prefix = "//tools:%s/ffx_tools/ffx-" % exec_cpu
+    for subtool in _FFX_SUBTOOLS:
+        target = prefix + subtool
+        if target in ffx_tools:
+            kwargs.setdefault("ffx_" + subtool, target)
+            kwargs.setdefault("ffx_" + subtool + "_fho_meta", target + ".json")
+            kwargs.setdefault("ffx_" + subtool + "_manifest", target + "-meta.json")
+    _fuchsia_toolchain_info(
+        name = name,
+        exec_cpu = exec_cpu,
+        **kwargs
+    )
