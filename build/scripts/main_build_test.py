@@ -2503,7 +2503,7 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
         config = main_build.FuchsiaBuildConfig.from_args(args)
         self.assertFalse(config.summarize_failures)
 
-        # 2. Infra / Fint build: default is False until enabled by default
+        # 2. Infra / Fint build: default is True
         args_fint = parser.parse_args(
             [
                 "--build-dir",
@@ -2514,23 +2514,23 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
             ]
         )
         config_fint = main_build.FuchsiaBuildConfig.from_args(args_fint)
-        self.assertFalse(config_fint.summarize_failures)
+        self.assertTrue(config_fint.summarize_failures)
 
-        # 3. Explicit override in Fint: --summarize-failures enables it
-        args_fint_enabled = parser.parse_args(
+        # 3. Explicit override in Fint: --no-summarize-failures disables it
+        args_fint_disabled = parser.parse_args(
             [
                 "--build-dir",
                 "/tmp/build",
                 "--fint-params-path",
                 "/path/to/params.textproto",
-                "--summarize-failures",
+                "--no-summarize-failures",
                 "ninja",
             ]
         )
-        config_fint_enabled = main_build.FuchsiaBuildConfig.from_args(
-            args_fint_enabled
+        config_fint_disabled = main_build.FuchsiaBuildConfig.from_args(
+            args_fint_disabled
         )
-        self.assertTrue(config_fint_enabled.summarize_failures)
+        self.assertFalse(config_fint_disabled.summarize_failures)
 
         # 4. Explicit override in local build: --summarize-failures enables it
         args_local_enabled = parser.parse_args(

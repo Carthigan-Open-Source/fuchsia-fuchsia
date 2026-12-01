@@ -261,17 +261,10 @@ class FuchsiaBuildConfig(object):
         rbe_casfs_val = (
             args.rbe_casfs if args.rbe_casfs is not None else default_rbe_casfs
         )
-        # TODO(b/573624782): Enable failure summarization by default when running
-        # under Fint (infra):
-        #   summarize_failures_val = (
-        #       args.summarize_failures
-        #       if args.summarize_failures is not None
-        #       else bool(args.fint_params_path)
-        #   )
         summarize_failures_val = (
             args.summarize_failures
             if args.summarize_failures is not None
-            else False
+            else bool(args.fint_params_path)
         )
 
         return FuchsiaBuildConfig(
@@ -2410,10 +2403,11 @@ def _main_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--summarize-failures",
         action="store_true",
-        default=False,
+        default=None,
         help=(
             "Generate a structured report and failure summary upon build completion "
-            f"under the build log directory ({top_build_wrap.FAILURE_SUMMARY_RELPATH})."
+            f"under the build log directory ({top_build_wrap.FAILURE_SUMMARY_RELPATH}). "
+            "Defaults to True when running under Fint (infra), and False otherwise."
         ),
     )
     parser.add_argument(
