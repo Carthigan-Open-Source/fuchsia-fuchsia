@@ -35,7 +35,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 ffx_plugin("ffx_bluetooth_peer") {
   sources = [ "src/lib.rs" ]
   args_deps = [
-    "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
+    "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust_common",
     "//src/developer/ffx/core:lib",
     "//src/developer/ffx/tools/bluetooth/common:ffx_bluetooth_common",
     "//third_party/rust_crates:argh",

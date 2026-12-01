@@ -4,7 +4,7 @@
 
 use argh::{ArgsInfo, FromArgs};
 use ffx_core::ffx_command;
-use fidl_fuchsia_bluetooth_sys::TechnologyType;
+use fidl_fuchsia_bluetooth_sys_common::TechnologyType;
 use std::str::FromStr;
 
 #[ffx_command()]
