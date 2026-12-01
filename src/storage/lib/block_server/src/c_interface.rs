@@ -20,6 +20,13 @@ use std::sync::Arc;
 /// cbindgen:no-export
 pub type Session = callback_interface::Session<InterfaceAdapter>;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSeverity {
+    Info = 0,
+    Warn = 1,
+}
+
 #[repr(C)]
 pub struct Callbacks {
     /// An opaque context object retained by this library.  The library will pass this back into all
@@ -45,18 +52,22 @@ pub struct Callbacks {
     /// shutdown.
     pub on_requests:
         unsafe extern "C" fn(context: *mut c_void, requests: *mut Request, request_count: usize),
-    /// Logs `message` to the implementation's logger.  The implementation must not retain
-    /// references to `message`.
-    pub log: unsafe extern "C" fn(context: *mut c_void, message: *const c_char, message_len: usize),
+    /// Logs `message` at `severity` to the implementation's logger.  The implementation must not
+    /// retain references to `message`.
+    pub log: unsafe extern "C" fn(
+        context: *mut c_void,
+        severity: LogSeverity,
+        message: *const c_char,
+        message_len: usize,
+    ),
 }
 
 impl Callbacks {
-    #[allow(dead_code)]
-    fn log(&self, msg: &str) {
+    fn log(&self, severity: LogSeverity, msg: &str) {
         let msg = msg.as_bytes();
         // SAFETY: This is safe if `context` and `log` are good.
         unsafe {
-            (self.log)(self.context, msg.as_ptr() as *const c_char, msg.len());
+            (self.log)(self.context, severity, msg.as_ptr() as *const c_char, msg.len());
         }
     }
 }
@@ -117,6 +128,10 @@ impl callback_interface::Interface for InterfaceAdapter {
                 c_requests.len(),
             )
         }
+    }
+
+    fn log_warn(&self, message: &str) {
+        self.callbacks.log(LogSeverity::Warn, message);
     }
 }
 
@@ -567,6 +582,7 @@ mod tests {
 
     struct TestContext {
         req_tx: mpsc::Sender<ReceivedRequest>,
+        log_tx: mpsc::Sender<(LogSeverity, String)>,
         server_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
         session_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     }
@@ -634,13 +650,29 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn test_log(_context: *mut c_void, _message: *const c_char, _len: usize) {}
+    unsafe extern "C" fn test_log(
+        context: *mut c_void,
+        severity: LogSeverity,
+        message: *const c_char,
+        message_len: usize,
+    ) {
+        // SAFETY: `context` points to a live `TestContext`, and `message` points to `message_len`
+        // valid bytes for the duration of this call.
+        let (ctx, bytes) = unsafe {
+            (
+                &*(context as *const TestContext),
+                std::slice::from_raw_parts(message as *const u8, message_len),
+            )
+        };
+        let _ = ctx.log_tx.send((severity, String::from_utf8_lossy(bytes).into_owned()));
+    }
 
     struct MapperReadHarness {
         ctx: Arc<TestContext>,
         ctx_raw: *const TestContext,
         server_slot: Arc<Mutex<Option<SendMutPtr<BlockServer>>>>,
         req_rx: mpsc::Receiver<ReceivedRequest>,
+        log_rx: mpsc::Receiver<(LogSeverity, String)>,
         inflight_req: ReceivedRequest,
         reader_thread: std::thread::JoinHandle<(Result<(), zx::Status>, Vec<u8>)>,
         _mapper_proxy: fblock::MapperProxy,
@@ -653,8 +685,10 @@ mod tests {
             const PAGE_SIZE: u64 = 4096;
 
             let (req_tx, req_rx) = mpsc::channel();
+            let (log_tx, log_rx) = mpsc::channel();
             let ctx = Arc::new(TestContext {
                 req_tx,
+                log_tx,
                 server_thread: Mutex::new(None),
                 session_threads: Mutex::new(Vec::new()),
             });
@@ -706,6 +740,7 @@ mod tests {
                 ctx_raw,
                 server_slot,
                 req_rx,
+                log_rx,
                 inflight_req,
                 reader_thread,
                 _mapper_proxy: mapper_proxy,
@@ -811,6 +846,40 @@ mod tests {
 
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         shutdown_thread.join().unwrap();
+        let (read_res, _) = harness.finish();
+        assert_eq!(read_res, Err(zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_logs_warn_via_callback() {
+        let harness = MapperReadHarness::start().await;
+        let orchestrator = {
+            let guard = harness.server_slot.lock();
+            let server_ptr = guard.as_ref().unwrap().0;
+            // SAFETY: `server_ptr` stays valid while `server_slot` is locked.
+            unsafe { (&*server_ptr).orchestrator.clone() }
+        };
+
+        let wait_thread = std::thread::spawn(move || {
+            orchestrator.session_manager.terminate_with_warn_interval(Duration::from_millis(10));
+        });
+
+        let (severity, logged) = harness.log_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(severity, LogSeverity::Warn);
+        assert!(
+            logged.contains("Still waiting for block sessions to terminate during shutdown"),
+            "unexpected log message: {logged}"
+        );
+
+        harness.send_reply(harness.inflight_req.request_id, Err(zx::Status::IO));
+        wait_thread.join().unwrap();
+
+        let server = harness.server_slot.lock().take().expect("server already freed");
+        // SAFETY: `server_slot` is cleared and `wait_thread` has joined, so no concurrent calls
+        // can access `server.0`.
+        unsafe {
+            block_server_delete(server.0);
+        }
         let (read_res, _) = harness.finish();
         assert_eq!(read_res, Err(zx::Status::IO));
     }

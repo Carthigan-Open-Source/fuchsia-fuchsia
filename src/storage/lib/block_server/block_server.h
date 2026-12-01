@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <vector>
 
@@ -96,7 +97,7 @@ class Interface {
   virtual void OnRequests(std::span<Request>) = 0;
 
   // Called for log messages.
-  virtual void Log(std::string_view msg) const {}
+  virtual void Log(fdf::LogSeverity severity, std::string_view msg) const {}
 };
 
 // Helper class for drivers to use when implementing the block server interface. Simplifies
@@ -111,7 +112,9 @@ class DriverInterface : public Interface {
 
   void StartThread(std::unique_ptr<Thread> thread) final;
   void OnNewSession(std::unique_ptr<Session> session) final;
-  void Log(std::string_view msg) const final { logger().log(fdf::LogSeverity::INFO, "{}", msg); }
+  void Log(fdf::LogSeverity severity, std::string_view msg) const final {
+    logger().log(severity, std::source_location::current(), "{}", msg);
+  }
 
   // The logger to use for log messages. By default uses the global logger instance.
   virtual fdf::Logger& logger() const {

@@ -17,29 +17,33 @@ namespace block_server {
 BlockServer::BlockServer(const PartitionInfo& info, Interface* interface)
     : interface_(interface),
       server_(block_server_new(
-          &info, internal::Callbacks{
-                     .context = this,
-                     .start_thread =
-                         [](void* context, const void* arg) {
-                           reinterpret_cast<BlockServer*>(context)->interface_->StartThread(
-                               std::unique_ptr<Thread>(new Thread(arg)));
-                         },
-                     .on_new_session =
-                         [](void* context, const internal::Session* session) {
-                           reinterpret_cast<BlockServer*>(context)->interface_->OnNewSession(
-                               std::unique_ptr<Session>(new Session(session)));
-                         },
-                     .on_requests =
-                         [](void* context, Request* requests, uintptr_t request_count) {
-                           reinterpret_cast<BlockServer*>(context)->interface_->OnRequests(
-                               std::span<Request>(requests, request_count));
-                         },
-                     .log =
-                         [](void* context, const char* msg, size_t len) {
-                           reinterpret_cast<BlockServer*>(context)->interface_->Log(
-                               std::string_view(msg, len));
-                         },
-                 })) {
+          &info,
+          internal::Callbacks{
+              .context = this,
+              .start_thread =
+                  [](void* context, const void* arg) {
+                    reinterpret_cast<BlockServer*>(context)->interface_->StartThread(
+                        std::unique_ptr<Thread>(new Thread(arg)));
+                  },
+              .on_new_session =
+                  [](void* context, const internal::Session* session) {
+                    reinterpret_cast<BlockServer*>(context)->interface_->OnNewSession(
+                        std::unique_ptr<Session>(new Session(session)));
+                  },
+              .on_requests =
+                  [](void* context, Request* requests, uintptr_t request_count) {
+                    reinterpret_cast<BlockServer*>(context)->interface_->OnRequests(
+                        std::span<Request>(requests, request_count));
+                  },
+              .log =
+                  [](void* context, internal::LogSeverity severity, const char* msg, size_t len) {
+                    fdf::LogSeverity fdf_severity = severity == internal::LogSeverity::Warn
+                                                        ? fdf::LogSeverity::WARN
+                                                        : fdf::LogSeverity::INFO;
+                    reinterpret_cast<BlockServer*>(context)->interface_->Log(
+                        fdf_severity, std::string_view(msg, len));
+                  },
+          })) {
   ZX_ASSERT_MSG(server_, "Failed to create block server");
 }
 

@@ -143,6 +143,11 @@ struct Request {
   zx::unowned<zx::vmo> vmo;
 };
 
+enum class LogSeverity : uint8_t {
+  Info = 0,
+  Warn = 1,
+};
+
 struct Callbacks {
   /// An opaque context object retained by this library.  The library will pass this back into all
   /// callbacks.  The memory pointed to by `context` must last until [`block_server_delete`] is
@@ -166,9 +171,9 @@ struct Callbacks {
   /// [`block_server_delete`] is called.  Note that a reply must be sent for every request before
   /// shutdown.
   void (*on_requests)(void *context, Request *requests, uintptr_t request_count);
-  /// Logs `message` to the implementation's logger.  The implementation must not retain
-  /// references to `message`.
-  void (*log)(void *context, const char *message, uintptr_t message_len);
+  /// Logs `message` at `severity` to the implementation's logger.  The implementation must not
+  /// retain references to `message`.
+  void (*log)(void *context, LogSeverity severity, const char *message, uintptr_t message_len);
 };
 
 using ShutdownCallback = void (*)(void *);

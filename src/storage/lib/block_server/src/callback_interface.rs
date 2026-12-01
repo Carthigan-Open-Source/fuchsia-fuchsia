@@ -23,6 +23,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use storage_device::buffer::OwnedBuffer;
 
 pub mod block_service;
@@ -78,6 +79,14 @@ pub trait Interface: Send + Sync + Unpin + 'static {
         delivery_queue: zx::Vmo,
     ) -> Result<Verifier, zx::Status> {
         Verifier::new(delivery_queue)
+    }
+
+    /// Logs a warning diagnostic message. By default, emits via `log::warn!`.
+    ///
+    /// Implementations without a Rust `log` logger (such as C++ drivers) override this to forward
+    /// warnings through their host logger.
+    fn log_warn(&self, message: &str) {
+        log::warn!("{message}");
     }
 }
 
@@ -350,8 +359,14 @@ impl<I: Interface + ?Sized> SessionManager<I> {
         }
     }
 
+    const SHUTDOWN_WAIT_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
     /// Terminates the session manager.  Blocks until all sessions have terminated.
     pub fn terminate(&self) {
+        self.terminate_with_warn_interval(Self::SHUTDOWN_WAIT_WARN_INTERVAL);
+    }
+
+    pub(crate) fn terminate_with_warn_interval(&self, warn_interval: Duration) {
         {
             // We must drop references to sessions whilst we're not holding the lock for
             // `open_sessions` because `Session::drop` needs to take that same lock.
@@ -365,7 +380,22 @@ impl<I: Interface + ?Sized> SessionManager<I> {
             }
         }
         let mut guard = self.inner.lock();
-        self.no_open_sessions_condvar.wait_while(&mut guard, |s| !s.open_sessions.is_empty());
+        while !guard.open_sessions.is_empty() {
+            if self.no_open_sessions_condvar.wait_for(&mut guard, warn_interval).timed_out()
+                && !guard.open_sessions.is_empty()
+            {
+                let message = format!(
+                    "Still waiting for block sessions to terminate during shutdown \
+                     (open_sessions={})",
+                    guard.open_sessions.len(),
+                );
+                // Release `inner` before invoking the host logger callback to avoid holding
+                // internal mutexes across external FFI code.
+                drop(guard);
+                self.interface.log_warn(&message);
+                guard = self.inner.lock();
+            }
+        }
     }
 }
 
@@ -2081,5 +2111,70 @@ mod tests {
         // Dropping the unpolled future must clean up its `open_sessions` entry so `terminate()`
         // returns immediately.
         fasync::unblock(move || session_manager.terminate()).await;
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_logs_periodic_warning_while_session_stalled() {
+        struct LoggingInterface {
+            inner: MockInterface,
+            warn_tx: mpsc::Sender<String>,
+        }
+
+        impl Interface for LoggingInterface {
+            type Orchestrator = SessionManager<Self>;
+
+            fn get_info(&self) -> Cow<'_, super::super::DeviceInfo> {
+                self.inner.get_info()
+            }
+
+            fn spawn_session(&self, session: Arc<Session<Self>>) {
+                std::thread::spawn(move || session.run());
+            }
+
+            fn on_requests(&self, requests: &[Request]) {
+                self.inner.on_requests(requests);
+            }
+
+            fn log_warn(&self, message: &str) {
+                let _ = self.warn_tx.send(message.to_string());
+            }
+        }
+
+        let (req_tx, req_rx) = mpsc::channel();
+        let (warn_tx, warn_rx) = mpsc::channel();
+        let interface = Arc::new(LoggingInterface { inner: MockInterface::new(req_tx), warn_tx });
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let scope = fasync::Scope::new();
+        let (mapper_proxy, mapper_stream) = create_proxy_and_stream::<fblock::MapperMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_mapper_requests(mapper_stream).await;
+        });
+
+        let (_mapper_session_proxy, paged_vmo) = open_mapped_vmo(&mapper_proxy).await;
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            paged_vmo.read(&mut buf, 0)
+        });
+
+        let req = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.cancel().await;
+
+        let sm_for_term = session_manager.clone();
+        let term_thread = std::thread::spawn(move || {
+            sm_for_term.terminate_with_warn_interval(Duration::from_millis(10));
+        });
+
+        let warn_msg = warn_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            warn_msg.contains("Still waiting for block sessions to terminate during shutdown"),
+            "unexpected warn message: {warn_msg}"
+        );
+
+        session_manager.complete_request(req.request_id, Err(zx::Status::IO));
+        term_thread.join().unwrap();
+        assert_eq!(reader_thread.join().unwrap(), Err(zx::Status::IO));
     }
 }
