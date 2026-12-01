@@ -6,6 +6,8 @@
 #include <lib/ddk/debug.h>
 #include <lib/driver-unit-test/utils.h>
 
+#include <bind/fuchsia/cpp/bind.h>
+
 #include "src/camera/drivers/hw_accel/ge2d/ge2d.h"
 
 namespace ge2d {
@@ -17,7 +19,10 @@ zx_status_t Ge2dBind(void* ctx, zx_device_t* device) {
     return status;
   }
 
-  status = ge2d_device->DdkAdd(ddk::DeviceAddArgs("ge2d"));
+  zx_device_str_prop_t str_props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,ge2d"),
+  };
+  status = ge2d_device->DdkAdd(ddk::DeviceAddArgs("ge2d").set_str_props(str_props));
   if (status != ZX_OK) {
     zxlogf(ERROR, "Could not add ge2d device");
     return status;

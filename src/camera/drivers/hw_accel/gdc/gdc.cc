@@ -17,6 +17,7 @@
 
 #include <memory>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <fbl/auto_lock.h>
 
@@ -594,7 +595,10 @@ zx_status_t GdcBind(void* ctx, zx_device_t* device) {
     return status;
   }
 
-  status = gdc_device->DdkAdd(ddk::DeviceAddArgs("gdc"));
+  zx_device_str_prop_t str_props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,gdc"),
+  };
+  status = gdc_device->DdkAdd(ddk::DeviceAddArgs("gdc").set_str_props(str_props));
   if (status != ZX_OK) {
     zxlogf(ERROR, "Could not add gdc device");
     return status;

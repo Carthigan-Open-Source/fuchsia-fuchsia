@@ -15,6 +15,7 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddk/metadata/camera.h>
 #include <fbl/auto_lock.h>
 #include <safemath/safe_conversions.h>
@@ -683,7 +684,12 @@ zx_status_t Imx227Device::CreateAndBind(void* /*ctx*/, zx_device_t* parent) {
     return status;
   }
 
-  status = device->DdkAdd(ddk::DeviceAddArgs("imx227").set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE));
+  zx_device_str_prop_t str_props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
+  };
+  status = device->DdkAdd(ddk::DeviceAddArgs("imx227")
+                              .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE)
+                              .set_str_props(str_props));
   if (status != ZX_OK) {
     zxlogf(ERROR, "imx227: Could not add imx227 sensor device: %d", status);
     return status;

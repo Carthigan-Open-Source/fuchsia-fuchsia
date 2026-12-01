@@ -43,6 +43,7 @@ source_set("lib") {
   deps = [
     ":imx227_bind",
     "//sdk/banjo/fuchsia.hardware.camera:fuchsia.hardware.camera_banjo_cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddk:ddk-metadata-headers",
     "//zircon/system/ulib/fzl",

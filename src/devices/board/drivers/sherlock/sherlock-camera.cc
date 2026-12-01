@@ -467,6 +467,7 @@ zx_status_t Sherlock::CameraInit() {
           {
               fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
                                  bind_fuchsia_camera::BIND_PROTOCOL_CAMERA_SENSOR_2),
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,camera-sensor2"),
           },
   }};
 
