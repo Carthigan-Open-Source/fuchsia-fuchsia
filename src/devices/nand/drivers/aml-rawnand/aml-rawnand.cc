@@ -28,6 +28,7 @@
 #include <optional>
 #include <utility>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/device.h>
 #include <ddktl/metadata_server.h>
 #include <ddktl/suspend-txn.h>
@@ -1040,11 +1041,15 @@ zx_status_t AmlRawNand::Bind() {
 
   std::array fidl_service_offers = {
       ddk::MetadataServer<fuchsia_boot_metadata::PartitionMap>::kFidlServiceName};
+  zx_device_str_prop_t str_props[] = {
+      ddk::MakeStrProperty(bind_fuchsia::COMPATIBLE, "fuchsia,raw-nand"),
+  };
 
   ddk::DeviceAddArgs add_args{"aml-raw_nand"};
   add_args.forward_metadata(parent(), DEVICE_METADATA_PRIVATE)
       .set_outgoing_dir(client.TakeChannel())
-      .set_fidl_service_offers(fidl_service_offers);
+      .set_fidl_service_offers(fidl_service_offers)
+      .set_str_props(str_props);
 
   zx::result metadata =
       ddk::GetMetadataIfExists<fuchsia_boot_metadata::PartitionMap>(parent(), "pdev");

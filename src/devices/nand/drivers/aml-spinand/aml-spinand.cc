@@ -16,6 +16,8 @@
 
 #include <cstddef>
 
+#include <bind/fuchsia/cpp/bind.h>
+
 namespace amlspinand {
 
 AmlSpiNand::AmlSpiNand() : fdf::DriverBase2("aml-spinand") {}
@@ -102,7 +104,7 @@ zx::result<> AmlSpiNand::Start(fdf::DriverContext context) {
 
   auto offers = compat_server_.CreateOffers2();
   std::vector<fuchsia_driver_framework::NodeProperty2> properties = {
-      fdf::MakeProperty2("fuchsia.BIND_PROTOCOL", static_cast<uint32_t>(ZX_PROTOCOL_RAW_NAND)),
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,raw-nand"),
   };
   auto child_result = AddChild(name(), properties, offers);
   if (child_result.is_error()) {

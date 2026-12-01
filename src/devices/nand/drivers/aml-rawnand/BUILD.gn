@@ -53,6 +53,7 @@ source_set("common") {
   ]
   deps = [
     "//sdk/lib/driver/platform-device/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
   public_deps = [

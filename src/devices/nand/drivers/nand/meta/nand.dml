@@ -8,7 +8,7 @@
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         allowed_scheduler_roles: [ "fuchsia.devices.nand.drivers.nand.device" ],
-        bind: { protocol: "fuchsia.rawnand.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,raw-nand" },
     },
     capabilities: [
         { service: "fuchsia.boot.metadata.PartitionMap" },

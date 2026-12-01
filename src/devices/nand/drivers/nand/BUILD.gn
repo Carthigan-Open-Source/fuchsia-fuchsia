@@ -14,7 +14,7 @@ driver_bind_rules("nand-bind") {
   dml_label = ":nand-dml"
   bind_output = "nand.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia.rawnand" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {
