@@ -487,15 +487,10 @@ counterparts in `//build/devicetree/devicetree.gni` and
 *   `resource()` supports both `src` + `dest` (converted to single-element
     `sources` and `outputs` lists in GN) and `sources` +
     `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
-<<<<<<< HEAD
-    refers to an output of a `compiled_action()`, `write_file()`, `dtb()`, or
-    `devicetree()` in the same `BUILD.bazel`, `bazel2gn` rewrites it to the
-    corresponding `$target_gen_dir/...` or `$target_out_dir/...` path and adds
-=======
-    refers to an output of a `compiled_action()` or `copy_file()` in the same
-    `BUILD.bazel`, `bazel2gn` rewrites it to `"$target_gen_dir/<out>"` and adds
->>>>>>> d962a72d921af0308248dc42618e188f6f7ec09e ([bazel2gn] Convert copy_file to copy)
-    the generating target to `deps`.
+    refers to an output of a `compiled_action()`, `copy_file()`, `write_file()`,
+    `dtb()`, or `devicetree()` in the same `BUILD.bazel`, `bazel2gn` rewrites
+    it to the corresponding `$target_gen_dir/...` or `$target_out_dir/...` path
+    and adds the generating target to `deps`.
 *   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
     directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or
     `resource_group()` with `srcs` and `dest`) converts to GN `resource()` with
