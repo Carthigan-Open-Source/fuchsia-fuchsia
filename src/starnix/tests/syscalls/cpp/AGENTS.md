@@ -73,3 +73,11 @@ matchers or fixtures (read each header directly for current APIs):
   `GTEST_SKIP()`-emitting helpers leave `testing::Test::HasFailure()` false, so
   a child spawned via `ForkHelper` or `CloneHelper` exits `0` and silently
   passes rather than skipping or failing.
+- **Avoid wall-clock sleeps (`usleep` or short `poll` timeouts) for thread
+  synchronization or timestamp advancement**: Under CI, AEMU virtualization, and
+  sanitizer load, fixed sleeps race scheduler delays (silently bypassing
+  blocking/wakeup paths under test) or wake before coarse kernel jiffy ticks
+  update `atime`/`mtime`. Synchronize with child/background threads using
+  blocking kernel primitives or process-state polling helpers in
+  `test_helper.h`, and backdate file timestamps deterministically with
+  `utimensat()` before operations expected to advance `atime`/`mtime`.
