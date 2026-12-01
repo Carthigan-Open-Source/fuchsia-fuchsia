@@ -298,7 +298,7 @@ zx::result<std::vector<block_t>> VnodeF2fs::GetAddresses(const std::vector<pgoff
   LockedPage dnode_page;
   for (uint32_t iter = 0; iter < indices.size(); ++iter) {
     if (zx::result data_blkaddr = LookupExtentCacheBlock(indices[iter]); data_blkaddr.is_ok()) {
-      ZX_DEBUG_ASSERT(data_blkaddr.value() != kNullAddr || data_blkaddr.value() != kNewAddr);
+      ZX_DEBUG_ASSERT(IsValidBlockAddr(data_blkaddr.value()));
       data_block_addresses[iter] = data_blkaddr.value();
       continue;
     }
@@ -349,7 +349,7 @@ zx::result<std::vector<block_t>> VnodeF2fs::FindAddresses(const std::vector<pgof
 
   for (uint32_t iter = 0; iter < indices.size(); ++iter) {
     if (zx::result data_blkaddr = LookupExtentCacheBlock(indices[iter]); data_blkaddr.is_ok()) {
-      ZX_DEBUG_ASSERT(data_blkaddr.value() != kNullAddr || data_blkaddr.value() != kNewAddr);
+      ZX_DEBUG_ASSERT(IsValidBlockAddr(data_blkaddr.value()));
       data_block_addresses[iter] = data_blkaddr.value();
       continue;
     }

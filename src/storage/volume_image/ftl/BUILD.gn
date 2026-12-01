@@ -83,6 +83,7 @@ source_set("ftl-image") {
     ":raw-nand-image-utils",
     "//src/storage/volume_image/utils:block-utils",
     "//zircon/system/ulib/fbl",
+    "//zircon/third_party/ulib/safemath",
   ]
 }
 

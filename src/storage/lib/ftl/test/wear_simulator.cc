@@ -62,6 +62,26 @@ constexpr size_t NandSize(uint32_t block_count) {
   return static_cast<size_t>(block_count) * kPagesPerBlock * (kPageSize + kSpareBytes);
 }
 
+// Shrinks |size| in kPageSize increments until the resulting uncompressed blob layout fits within
+// |space| bytes on disk.
+zx::result<std::pair<size_t, std::unique_ptr<blobfs::BlobLayout>>> FitBlobLayoutToSpace(
+    size_t size, size_t space) {
+  while (true) {
+    auto layout = blobfs::BlobLayout::CreateFromSizes(
+        blobfs::BlobLayoutFormat::kCompactMerkleTreeAtEnd, size, size, kPageSize);
+    if (layout.is_error()) {
+      return layout.take_error();
+    }
+    if (layout->TotalBlockCount() * kPageSize <= space) {
+      return zx::ok(std::make_pair(size, std::move(*layout)));
+    }
+    if (size <= kPageSize) {
+      return zx::error(ZX_ERR_NO_SPACE);
+    }
+    size -= kPageSize;
+  }
+}
+
 constexpr size_t WearSize(uint32_t block_count) {
   return static_cast<size_t>(block_count) * sizeof(uint32_t);
 }
@@ -448,14 +468,10 @@ void WearSimulator::FillBlobfs(size_t space) {
     }
 
     // Make sure that the actual size on disk is within bounds.
-    auto layout = blobfs::BlobLayout::CreateFromSizes(
-        blobfs::BlobLayoutFormat::kCompactMerkleTreeAtEnd, size, size, kPageSize);
-    while (layout->TotalBlockCount() * kPageSize > space) {
-      size -= kPageSize;
-      ASSERT_NE(size, 0ul);
-      auto layout = blobfs::BlobLayout::CreateFromSizes(
-          blobfs::BlobLayoutFormat::kCompactMerkleTreeAtEnd, size, size, kPageSize);
-    }
+    auto fitted = FitBlobLayoutToSpace(size, space);
+    ASSERT_TRUE(fitted.is_ok()) << fitted.status_string();
+    auto [fitted_size, layout] = std::move(*fitted);
+    size = fitted_size;
 
     auto blob = fbl::MakeArray<uint8_t>(size);
     memset(blob.get(), 0x55, blob.size());
@@ -468,7 +484,7 @@ void WearSimulator::FillBlobfs(size_t space) {
     blobfs::TestBlobData blob_data(std::move(blob));
     auto delivery_blob = blobfs::TestDeliveryBlob::CreateUncompressed(blob_data);
     // Ensure that nothing got compressed.
-    ASSERT_GE(delivery_blob.data().size(), blob.size());
+    ASSERT_GE(delivery_blob.data().size(), size);
     ASSERT_TRUE(mount_->blob_creator.CreateAndWriteBlob(delivery_blob).is_ok());
     space -= layout->TotalBlockCount() * kPageSize;
   }
@@ -665,6 +681,19 @@ void WearSimulator::ExportImage() {
       offset += written;
     }
   }
+}
+
+TEST(Wear, FitBlobLayoutToSpaceShrinksOversizedBlob) {
+  // A 257-page blob requires 2 Merkle tree blocks (259 blocks total), exceeding 258 pages;
+  // shrinking by 1 page yields a 256-page blob with 1 Merkle tree block (257 blocks total).
+  constexpr size_t kSpace = 258 * kPageSize;
+  constexpr size_t kInitialSize = 257 * kPageSize;
+  auto fitted = FitBlobLayoutToSpace(kInitialSize, kSpace);
+  ASSERT_TRUE(fitted.is_ok()) << fitted.status_string();
+  const auto& [size, layout] = *fitted;
+  EXPECT_EQ(size, 256 * kPageSize);
+  EXPECT_EQ(layout->TotalBlockCount(), 257u);
+  EXPECT_EQ(layout->FileSize(), size);
 }
 
 // Test disabled because it isn't meant to run as part of CI. Meant for local experimentation.

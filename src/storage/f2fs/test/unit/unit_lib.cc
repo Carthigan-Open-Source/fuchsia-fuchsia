@@ -9,6 +9,8 @@
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+#include <safemath/checked_math.h>
+#include <safemath/safe_conversions.h>
 #include <zstd/zstd.h>
 
 #include "src/storage/f2fs/f2fs.h"
@@ -81,22 +83,28 @@ void F2fsFakeDevTestFixture::LoadImage() {
   ASSERT_TRUE(fd.is_valid());
 
   struct stat s;
-  fstat(fd.get(), &s);
+  ASSERT_EQ(fstat(fd.get(), &s), 0);
+  ASSERT_GT(s.st_size, 0);
 
-  size_t compressed_size = s.st_size;
+  size_t compressed_size = safemath::checked_cast<size_t>(s.st_size);
   auto compressed = std::make_unique<char[]>(compressed_size);
   size_t iter = 0;
   while (iter < compressed_size) {
-    size_t cur = read(fd.get(), &(compressed[iter]), compressed_size - iter);
-    iter += cur;
+    ssize_t cur = read(fd.get(), &compressed[iter], compressed_size - iter);
+    ASSERT_GT(cur, 0);
+    iter += safemath::checked_cast<size_t>(cur);
   }
 
-  size_t uncompressed_size = block_count_ * block_size_;
+  size_t uncompressed_size = safemath::CheckMul(block_count_, block_size_).ValueOrDie();
   auto uncompressed = std::make_unique<char[]>(uncompressed_size);
-  ZSTD_decompress(uncompressed.get(), uncompressed_size, compressed.get(), compressed_size);
+  size_t decompressed_size =
+      ZSTD_decompress(uncompressed.get(), uncompressed_size, compressed.get(), compressed_size);
+  ASSERT_FALSE(ZSTD_isError(decompressed_size)) << ZSTD_getErrorName(decompressed_size);
+  ASSERT_EQ(decompressed_size, uncompressed_size);
 
   for (uint32_t i = 0; i < uncompressed_size / bc_->BlockSize(); ++i) {
-    ASSERT_EQ(bc_->Writeblk(i, uncompressed.get() + i * bc_->BlockSize()), ZX_OK);
+    size_t offset = safemath::CheckMul<size_t>(i, bc_->BlockSize()).ValueOrDie();
+    ASSERT_EQ(bc_->Writeblk(i, uncompressed.get() + offset), ZX_OK);
   }
 
   if (run_fsck_) {

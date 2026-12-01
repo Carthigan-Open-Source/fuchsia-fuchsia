@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <iterator>
+#include <limits>
 #include <string>
 #include <variant>
 
@@ -750,6 +751,357 @@ TEST(FtlImageTest, FtlImageWriteWithBiggerSizeThanMappingAndWithFillingMapsZeroe
   CheckMapPage(map_page,
                view.subspan(expected_map_page_offset, RawNandImageGetAdjustedPageSize(options)),
                options);
+}
+
+void ExpectFtlImageWriteError(const RawNandOptions& options,
+                              const std::vector<AddressMap>& mappings) {
+  auto volume_descriptor = MakeVolumeDescriptor();
+  AddressDescriptor address_descriptor;
+  address_descriptor.mappings = mappings;
+  auto reader = std::make_unique<FakeReader>(volume_descriptor.block_size);
+  auto partition = Partition(volume_descriptor, address_descriptor, std::move(reader));
+
+  FakeWriter writer;
+  EXPECT_TRUE(FtlImageWrite(options, partition, &writer).is_error());
+  EXPECT_TRUE(writer.pages().empty());
+}
+
+TEST(FtlImageTest, FtlImageWriteWithInvalidOptionsIsError) {
+  struct Case {
+    const char* name;
+    RawNandOptions options;
+  };
+  constexpr uint64_t kMaxMappingsPerPagePlusOne =
+      (uint64_t{std::numeric_limits<uint32_t>::max()} + 1) * sizeof(uint32_t);
+  const std::vector<Case> cases = {
+      {
+          .name = "page_size == 0",
+          .options =
+              {
+                  .page_size = 0,
+                  .page_count = 100,
+                  .pages_per_block = 4,
+                  .oob_bytes_size = 16,
+              },
+      },
+      {
+          .name = "page_size < sizeof(uint32_t)",
+          .options =
+              {
+                  .page_size = 3,
+                  .page_count = 100,
+                  .pages_per_block = 4,
+                  .oob_bytes_size = 16,
+              },
+      },
+      {
+          .name = "pages_per_block == 0",
+          .options =
+              {
+                  .page_size = 16,
+                  .page_count = 100,
+                  .pages_per_block = 0,
+                  .oob_bytes_size = 16,
+              },
+      },
+      {
+          .name = "mappings_per_page > UINT32_MAX",
+          .options =
+              {
+                  .page_size = kMaxMappingsPerPagePlusOne,
+                  .page_count = 1,
+                  .pages_per_block = 1,
+                  .oob_bytes_size = 16,
+              },
+      },
+      {
+          .name = "page_count rounding overflows uint32_t",
+          .options =
+              {
+                  .page_size = 16,
+                  .page_count = std::numeric_limits<uint32_t>::max(),
+                  .pages_per_block = 4,
+                  .oob_bytes_size = 16,
+              },
+      },
+      // mappings_per_page and rounded_page_count fit in uint32_t, so that
+      // validation reaches the erase block size check.
+      {
+          .name = "erase block size overflows uint64_t",
+          .options =
+              {
+                  .page_size = 0x200000000ULL,
+                  .page_count = 1,
+                  .pages_per_block = 0x80000000U,
+                  .oob_bytes_size = 16,
+              },
+      },
+      {
+          .name = "volume plus map block offsets overflow uint64_t",
+          .options =
+              {
+                  .page_size = 0x200000000ULL - 16,
+                  .page_count = 0x7fffffffU,
+                  .pages_per_block = 1,
+                  .oob_bytes_size = 16,
+              },
+      },
+  };
+  const std::vector<AddressMap> mappings = {{.source = 0, .target = 0, .count = 16}};
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ExpectFtlImageWriteError(test_case.options, mappings);
+  }
+}
+
+TEST(FtlImageTest, FtlImageWriteWithMinimumPageSizeIsOk) {
+  RawNandOptions options;
+  options.oob_bytes_size = 16;
+  options.page_size = sizeof(uint32_t);
+  options.page_count = 10;
+  options.pages_per_block = 2;
+
+  auto volume_descriptor = MakeVolumeDescriptor();
+  AddressDescriptor address_descriptor;
+  address_descriptor.mappings = {{.source = 0, .target = 8, .count = 4}};
+  MapPage map_page = {
+      .logical_number = 2,
+      .entries = std::vector<uint32_t>(1, 0),
+  };
+
+  auto reader = std::make_unique<FakeReader>(volume_descriptor.block_size);
+  auto partition = Partition(volume_descriptor, address_descriptor, std::move(reader));
+
+  uint64_t adjusted_page_size = RawNandImageGetAdjustedPageSize(options);
+  uint64_t expected_map_page_offset =
+      fbl::round_up(uint64_t{1}, options.pages_per_block) * adjusted_page_size;
+  uint64_t written_content_size = expected_map_page_offset + adjusted_page_size;
+
+  FakeWriter writer;
+  auto write_result = FtlImageWrite(options, partition, &writer);
+  ASSERT_TRUE(write_result.is_ok()) << write_result.error();
+  ASSERT_THAT(writer.pages(), testing::SizeIs(written_content_size));
+
+  auto view = std::span<const uint8_t>(writer.pages());
+  CheckVolumePagesInMapping(partition.address().mappings[0], options, 2, 0, partition.reader(),
+                            writer.pages());
+  CheckMapPage(map_page, view.subspan(expected_map_page_offset, adjusted_page_size), options);
+}
+
+TEST(FtlImageTest, FtlImageWriteWithOverflowingMappingTargetAndCountIsError) {
+  const RawNandOptions options = {
+      .page_size = 16,
+      .page_count = 100,
+      .pages_per_block = 4,
+      .oob_bytes_size = 16,
+  };
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  struct Case {
+    const char* name;
+    AddressMap mapping;
+  };
+  const std::vector<Case> cases = {
+      {
+          .name = "direct target + count overflow",
+          .mapping = {.source = 0, .target = kMax - 8, .count = 16},
+      },
+      {
+          .name = "target + count overflows page_size round_up",
+          .mapping = {.source = 0, .target = kMax - 8, .count = 8},
+      },
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ExpectFtlImageWriteError(options, {test_case.mapping});
+  }
+}
+
+TEST(FtlImageTest, FtlImageWriteWithOverflowingMappingTargetAndSizeIsError) {
+  const RawNandOptions options = {
+      .page_size = 16,
+      .page_count = 100,
+      .pages_per_block = 4,
+      .oob_bytes_size = 16,
+  };
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  struct Case {
+    const char* name;
+    AddressMap mapping;
+  };
+  const std::vector<Case> cases = {
+      {
+          .name = "direct target + size overflow",
+          .mapping = {.source = 0, .target = 128, .count = 16, .size = kMax - 64},
+      },
+      {
+          .name = "target + size overflows page_size round_up",
+          .mapping = {.source = 0, .target = 128, .count = 16, .size = kMax - 128},
+      },
+      {
+          .name = "count == 0 with overflowing target + size",
+          .mapping = {.source = 0, .target = 128, .count = 0, .size = kMax - 128},
+      },
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ExpectFtlImageWriteError(options, {test_case.mapping});
+  }
+}
+
+TEST(FtlImageTest, FtlImageWriteWithEmptyMappingAtMaxTargetIsOk) {
+  RawNandOptions options;
+  options.oob_bytes_size = 16;
+  options.page_size = 16;
+  options.page_count = 100;
+  options.pages_per_block = 4;
+
+  auto volume_descriptor = MakeVolumeDescriptor();
+  AddressDescriptor address_descriptor;
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  address_descriptor.mappings = {{.source = 0, .target = kMax, .count = 0}};
+  auto reader = std::make_unique<FakeReader>(volume_descriptor.block_size);
+  auto partition = Partition(volume_descriptor, address_descriptor, std::move(reader));
+
+  FakeWriter writer;
+  auto write_result = FtlImageWrite(options, partition, &writer);
+  ASSERT_TRUE(write_result.is_ok()) << write_result.error();
+  EXPECT_TRUE(writer.pages().empty());
+}
+
+TEST(FtlImageTest, FtlImageWriteWithOverflowingMappingSourceAndCountIsError) {
+  const RawNandOptions options = {
+      .page_size = 16,
+      .page_count = 100,
+      .pages_per_block = 4,
+      .oob_bytes_size = 16,
+  };
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  ExpectFtlImageWriteError(options, {{.source = kMax - 8, .target = 128, .count = 16}});
+}
+
+TEST(FtlImageTest, FtlImageWriteWithOutOfRangeLogicalPageIsError) {
+  const RawNandOptions options = {
+      .page_size = 16,
+      .page_count = 100,
+      .pages_per_block = 4,
+      .oob_bytes_size = 16,
+  };
+  RawNandOptions zero_pages_options = options;
+  zero_pages_options.page_count = 0;
+
+  const uint64_t overflow_target =
+      (uint64_t{std::numeric_limits<uint32_t>::max()} + 1) * options.page_size;
+  struct Case {
+    const char* name;
+    RawNandOptions options;
+    AddressMap mapping;
+  };
+  const std::vector<Case> cases = {
+      {
+          .name = "written logical page exceeds uint32_t",
+          .options = options,
+          .mapping = {.source = 0, .target = overflow_target, .count = 16},
+      },
+      {
+          .name = "page count exceeds uint32_t starting at logical page 0",
+          .options = options,
+          .mapping = {.source = 0, .target = 0, .count = overflow_target + 16},
+      },
+      {
+          .name = "zero-filled logical page exceeds uint32_t",
+          .options = options,
+          .mapping =
+              {
+                  .source = 0,
+                  .target = overflow_target,
+                  .count = 0,
+                  .size = 16,
+                  .options = {{EnumAsString(AddressMapOption::kFill), 0}},
+              },
+      },
+      {
+          .name = "filled size total_page_count exceeds uint32_t",
+          .options = options,
+          .mapping =
+              {
+                  .source = 0,
+                  .target = 128,
+                  .count = 16,
+                  .size = overflow_target + 16,
+                  .options = {{EnumAsString(AddressMapOption::kFill), 0}},
+              },
+      },
+      {
+          .name = "unfilled size exceeds options.page_count",
+          .options = options,
+          .mapping = {.source = 32, .target = 128, .count = 16, .size = 100 * options.page_size},
+      },
+      {
+          .name = "mapped logical page reaches options.page_count",
+          .options = options,
+          .mapping = {.source = 0, .target = 100 * options.page_size, .count = 16},
+      },
+      {
+          .name = "non-empty mapping with options.page_count == 0",
+          .options = zero_pages_options,
+          .mapping = {.source = 0, .target = 0, .count = 16},
+      },
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ExpectFtlImageWriteError(test_case.options, {test_case.mapping});
+  }
+}
+
+TEST(FtlImageTest, FtlImageWriteWithSmallerSizeThanCountUsesCountIsOk) {
+  RawNandOptions options;
+  options.oob_bytes_size = 16;
+  options.page_size = 16;
+  options.page_count = 100;
+  options.pages_per_block = 4;
+
+  auto volume_descriptor = MakeVolumeDescriptor();
+  AddressDescriptor address_descriptor;
+  address_descriptor.mappings = {
+      {
+          .source = 32,
+          .target = 128,
+          .count = 32,
+          .size = 16,
+          .options = {{EnumAsString(AddressMapOption::kFill), 0}},
+      },
+  };
+  MapPage map_page = {
+      .logical_number = 2,
+      .entries = {0, 1, kFtlUnsetPageMapping, kFtlUnsetPageMapping},
+  };
+
+  auto reader = std::make_unique<FakeReader>(volume_descriptor.block_size);
+  auto partition = Partition(volume_descriptor, address_descriptor, std::move(reader));
+
+  uint64_t expected_volume_page_count = 2;
+  uint64_t expected_map_pages = 1;
+  uint64_t adjusted_page_size = RawNandImageGetAdjustedPageSize(options);
+  uint64_t expected_map_page_offset =
+      fbl::round_up(expected_volume_page_count, options.pages_per_block) * adjusted_page_size;
+  uint64_t written_content_size =
+      expected_map_page_offset + (expected_map_pages * adjusted_page_size);
+
+  FakeWriter writer;
+  auto write_result = FtlImageWrite(options, partition, &writer);
+  ASSERT_TRUE(write_result.is_ok()) << write_result.error();
+  ASSERT_THAT(writer.pages(), testing::SizeIs(written_content_size));
+
+  auto view = std::span<const uint8_t>(writer.pages());
+  CheckVolumePagesInMapping(partition.address().mappings[0], options, 8, 0, partition.reader(),
+                            writer.pages());
+
+  uint64_t skipped_offset = expected_volume_page_count * adjusted_page_size;
+  auto not_written_contents =
+      view.subspan(skipped_offset, expected_map_page_offset - skipped_offset);
+  EXPECT_THAT(not_written_contents, testing::Each(testing::Eq(0xFF)));
+
+  CheckMapPage(map_page, view.subspan(expected_map_page_offset, adjusted_page_size), options);
 }
 
 }  // namespace

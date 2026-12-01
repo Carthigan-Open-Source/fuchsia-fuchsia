@@ -102,7 +102,7 @@ TEST_F(ExtentCacheTest, UpdateExtentCache) {
   ASSERT_EQ(largest_extent_info.blk_addr, page_or.value().GetPage<NodePage>().GetBlockAddr(0));
 }
 
-TEST_F(ExtentCacheTest, LookupExtentCache) {
+TEST_F(ExtentCacheTest, LookupExtentCache) TA_NO_THREAD_SAFETY_ANALYSIS {
   DisableFsck();
 
   constexpr pgoff_t kTestPgOff = 10;
@@ -122,6 +122,12 @@ TEST_F(ExtentCacheTest, LookupExtentCache) {
           .is_ok());
 
   block_addresses_or = file_->FindAddresses(kTestPgOff, kTestLen);
+  ASSERT_TRUE(block_addresses_or.is_ok());
+  for (uint32_t i = 0; i < kTestLen; ++i) {
+    ASSERT_EQ(block_addresses_or.value()[i], kTestBlkaddr + i);
+  }
+
+  block_addresses_or = file_->GetAddresses(kTestPgOff, kTestLen);
   ASSERT_TRUE(block_addresses_or.is_ok());
   for (uint32_t i = 0; i < kTestLen; ++i) {
     ASSERT_EQ(block_addresses_or.value()[i], kTestBlkaddr + i);
