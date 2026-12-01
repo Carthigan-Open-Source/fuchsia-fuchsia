@@ -47,8 +47,8 @@ use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::{errno, error};
 use std::cell::Ref;
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// Empty permission set to pass to `has_file_permissions()`.
 const NO_PERMISSIONS: CommonFsNodePermissionSet = CommonFsNodePermissionSet::empty();
@@ -413,8 +413,8 @@ pub(super) fn kernel_init_security(
 
 /// The global SELinux security structures, held by the `Kernel`.
 pub(super) struct KernelState {
-    // Owning reference to the SELinux `SecurityServer`.
-    pub(super) server: Arc<SecurityServer>,
+    /// SELinux security server instance.
+    pub(super) server: SecurityServer,
 
     /// Set of [`create::vfs::FileSystem`]s that have been constructed, and must be labeled as soon
     /// as a policy is loaded into the `server`. Insertion order is retained, via use of `IndexSet`,

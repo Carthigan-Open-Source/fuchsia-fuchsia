@@ -147,12 +147,12 @@ pub struct SecurityServer {
 
 impl SecurityServer {
     /// Returns an instance with default configuration and no exceptions.
-    pub fn new_default() -> Arc<Self> {
+    pub fn new_default() -> Self {
         Self::new(String::new(), Vec::new())
     }
 
     /// Returns an instance with the specified options and exceptions configured.
-    pub fn new(options: String, exceptions: Vec<String>) -> Arc<Self> {
+    pub fn new(options: String, exceptions: Vec<String>) -> Self {
         let mut allow_unimplemented = false;
         for option in options.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match option {
@@ -161,18 +161,17 @@ impl SecurityServer {
             }
         }
 
-        Arc::new(Self {
+        Self {
             read_mostly: CachePadded::new(ReadMostlyState::default()),
             access_vector_cache: AccessVectorCache::default(),
             state: LockDepMutex::new(SecurityServerState::default()),
             portable_sids: LockDepMutex::new(PortableSidTable::default()),
             exceptions,
             allow_unimplemented,
-        })
+        }
     }
 
-    /// Converts a shared pointer to [`SecurityServer`] to a [`PermissionCheck`] without consuming
-    /// the pointer.
+    /// Returns a [`PermissionCheck`] borrowing this [`SecurityServer`] and `local_cache`.
     pub fn as_permission_check<'a>(
         self: &'a Self,
         local_cache: &'a PerThreadCache,
@@ -937,7 +936,7 @@ pub(crate) mod tests {
     const MINIMAL_BINARY_POLICY: &[u8] =
         include_bytes!("../testdata/policies/prebuilt/minimal_policy");
 
-    pub(crate) fn security_server_with_tests_policy() -> Arc<SecurityServer> {
+    pub(crate) fn security_server_with_tests_policy() -> SecurityServer {
         let policy_bytes = TESTS_BINARY_POLICY.to_vec();
         let security_server = SecurityServer::new_default();
         assert_eq!(

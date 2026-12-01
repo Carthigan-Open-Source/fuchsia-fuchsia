@@ -67,7 +67,7 @@ fn populate_sid_table(server: &SecurityServer) {
 }
 
 /// Creates a [`SecurityServer`] with `aosp_sepolicy` loaded and [`populate_sid_table`] applied.
-fn new_populated_security_server() -> Arc<SecurityServer> {
+fn new_populated_security_server() -> SecurityServer {
     let server = SecurityServer::new_default();
     let _ = server.load_policy(POLICY_BYTES.to_vec()).unwrap();
     populate_sid_table(&server);
