@@ -3,10 +3,12 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -14,6 +16,7 @@
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+#include <linux/magic.h>
 
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -320,6 +323,58 @@ TEST(MountTest, NfsNotSupported) {
   EXPECT_THAT(
       mount("none", mount_dir.path().c_str(), "nfs", /* mountflags = */ 0, /* data = */ nullptr),
       SyscallFailsWithErrno(ENODEV));
+}
+
+// Verifies that `umount2(".")` with `cwd` pinned to an underlying permitted mount root still
+// checks `filesystem { unmount }` against the stacked overmount (`selinuxfs`).
+TEST(MountTest, UnmountOvermountDeniedViaDot) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  ASSERT_THAT(mount("tmpfs", mount_dir.path().c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_under = fit::defer([&] { umount2(mount_dir.path().c_str(), MNT_DETACH); });
+
+  fbl::unique_fd under_fd(open(mount_dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  ASSERT_TRUE(under_fd.is_valid()) << "errno: " << errno;
+
+  ASSERT_THAT(mount("selinuxfs", mount_dir.path().c_str(), "selinuxfs", 0, nullptr),
+              SyscallSucceeds());
+  auto cleanup_over = fit::defer([&] { umount2(mount_dir.path().c_str(), MNT_DETACH); });
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_mount_unmount_tmpfs_only_t:s0", [&] {
+    ASSERT_THAT(fchdir(under_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(umount2(".", MNT_DETACH), SyscallFailsWithErrno(EACCES));
+  }));
+
+  struct statfs st{};
+  ASSERT_THAT(statfs(mount_dir.path().c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(static_cast<unsigned long>(st.f_type), static_cast<unsigned long>(SELINUX_MAGIC));
+}
+
+// Verifies that `umount2(".")` with `cwd` pinned to a non-root directory that was subsequently
+// overmounted succeeds when unmounting the overmounted filesystem is allowed.
+TEST(MountTest, UnmountOvermountedNonRootCwdAllowed) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  fbl::unique_fd dir_fd(open(mount_dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  ASSERT_TRUE(dir_fd.is_valid()) << "errno: " << errno;
+
+  ASSERT_THAT(mount("tmpfs", mount_dir.path().c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(mount_dir.path().c_str(), MNT_DETACH); });
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_mount_unmount_tmpfs_only_t:s0", [&] {
+    ASSERT_THAT(fchdir(dir_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(umount2(".", MNT_DETACH), SyscallSucceeds());
+  }));
+
+  EXPECT_TRUE(MountOptionsFor(mount_dir.path()).empty());
 }
 
 }  // namespace

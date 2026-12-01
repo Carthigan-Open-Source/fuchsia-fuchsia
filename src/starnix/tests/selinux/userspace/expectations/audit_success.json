@@ -1226,6 +1226,12 @@
             ]
         },
         {
+            "name": "MountTest.UnmountOvermountDeniedViaDot",
+            "audit_expectations": [
+                "avc:  denied  { unmount } for scontext=test_u:test_r:test_mount_unmount_tmpfs_only_t:s0 tcontext=system_u:object_r:selinuxfs_t:s0 tclass=filesystem permissive=0"
+            ]
+        },
+        {
             "name": "MountTest.WithContextOption",
             "audit_expectations": []
         },
