@@ -89,7 +89,7 @@ class File {
   }
 
   template <typename T, ReadArrayFromFileAllocator<T> Allocator>
-  auto ReadArrayFromFile(off_t offset, Allocator&& allocator, size_t count) {
+  auto ReadArrayFromFile(Offset offset, Allocator&& allocator, size_t count) {
     auto result = std::forward<Allocator>(allocator)(count);
     if (result) {
       std::span<T> data = *result;
@@ -110,7 +110,7 @@ class File {
     using namespace std::string_view_literals;
     auto read = Read(handle_, offset, std::as_writable_bytes(data));
     if (read.is_error()) {
-      // FileOffset takes an unsigned type, but off_t is signed.
+      // FileOffset takes an unsigned type, but Offset may be signed.
       // No value passed to Read should be negative.
       auto diagnose = [offset = static_cast<UnsignedOffset>(offset), bytes = data.size_bytes(),
                        this]<typename Error>(Error&& error) {

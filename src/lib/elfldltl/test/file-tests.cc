@@ -183,6 +183,22 @@ TYPED_TEST(ElfldltlFileTests, ReadFromFile) {
 
   std::optional<int> got = file.template ReadFromFile<int>(0);
   EXPECT_THAT(got, Optional(Eq(i)));
+
+#ifdef __Fuchsia__
+  if constexpr (std::is_same_v<TypeParam, TestVmoFile>) {
+    elfldltl::VmoFile deduced_invalid{diag};
+    static_assert(std::is_same_v<decltype(deduced_invalid), typename TestFixture::OkFileT>);
+    elfldltl::VmoFile deduced{file.release(), diag};
+    static_assert(std::is_same_v<decltype(deduced), typename TestFixture::OkFileT>);
+    EXPECT_THAT(deduced.template ReadFromFile<int>(0), Optional(Eq(i)));
+  } else if constexpr (std::is_same_v<TypeParam, TestUnownedVmoFile>) {
+    elfldltl::UnownedVmoFile deduced_invalid{diag};
+    static_assert(std::is_same_v<decltype(deduced_invalid), typename TestFixture::OkFileT>);
+    elfldltl::UnownedVmoFile deduced{file.borrow(), diag};
+    static_assert(std::is_same_v<decltype(deduced), typename TestFixture::OkFileT>);
+    EXPECT_THAT(deduced.template ReadFromFile<int>(0), Optional(Eq(i)));
+  }
+#endif
 }
 
 TYPED_TEST(ElfldltlFileTests, ReadArrayFromFile) {

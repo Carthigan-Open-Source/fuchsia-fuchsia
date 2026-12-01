@@ -39,11 +39,6 @@ inline fit::result<ZirconError> ReadUnownedVmo(const zx::unowned_vmo& vmo, uint6
   return ReadVmo(*vmo, offset, buffer);
 }
 
-template <typename T>
-inline T DefaultConstruct() {
-  return {};
-}
-
 }  // namespace internal
 
 template <class Diagnostics>
@@ -64,9 +59,13 @@ class VmoFile : public VmoFileBase<Diagnostics> {
   zx::unowned_vmo borrow() const { return this->get().borrow(); }
 };
 
-// Deduction guide.
+// Deduction guides.
+
 template <class Diagnostics>
-VmoFile(zx::vmo vmo, Diagnostics&& diagnostics) -> VmoFile<Diagnostics>;
+VmoFile(zx::vmo vmo, Diagnostics& diagnostics) -> VmoFile<Diagnostics>;
+
+template <class Diagnostics>
+VmoFile(Diagnostics& diagnostics) -> VmoFile<Diagnostics>;
 
 template <class Diagnostics>
 class UnownedVmoFile : public UnownedVmoFileBase<Diagnostics> {
@@ -84,9 +83,13 @@ class UnownedVmoFile : public UnownedVmoFileBase<Diagnostics> {
   zx::unowned_vmo borrow() const { return this->get()->borrow(); }
 };
 
-// Deduction guide.
+// Deduction guides.
+
 template <class Diagnostics>
-UnownedVmoFile(zx::unowned_vmo vmo, Diagnostics&& diagnostics) -> UnownedVmoFile<Diagnostics>;
+UnownedVmoFile(zx::unowned_vmo vmo, Diagnostics& diagnostics) -> UnownedVmoFile<Diagnostics>;
+
+template <class Diagnostics>
+UnownedVmoFile(Diagnostics& diagnostics) -> UnownedVmoFile<Diagnostics>;
 
 }  // namespace elfldltl
 
