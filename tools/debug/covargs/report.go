@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -31,6 +32,577 @@ type DiffMapping map[string]LineMapping
 // LineMapping maps the old line number to the new one within a single file.
 type LineMapping map[int]int
 
+var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
+type diffHunk struct {
+	oldStart int
+	oldCount int
+	newStart int
+	newCount int
+}
+
+// ExtractMaxLines returns the maximum line number referenced by segments or
+// function regions for each relative file path in export.
+func ExtractMaxLines(export *llvm.Export, base string) map[string]int {
+	maxLines := make(map[string]int)
+	if export == nil {
+		return maxLines
+	}
+	baseAbs, err := filepath.Abs(base)
+	if err != nil {
+		return maxLines
+	}
+	record := func(filename string, lineNum int) {
+		if lineNum <= 0 {
+			return
+		}
+		rel, ok := relPathUnderBase(baseAbs, filename)
+		if !ok {
+			return
+		}
+		if lineNum > maxLines[rel] {
+			maxLines[rel] = lineNum
+		}
+	}
+	for _, d := range export.Data {
+		for _, f := range d.Files {
+			if len(f.Segments) == 0 {
+				continue
+			}
+			record(f.Filename, f.Segments[len(f.Segments)-1].LineNumber)
+		}
+		for _, fn := range d.Functions {
+			for _, r := range fn.Regions {
+				if r.FileID >= 0 && r.FileID < len(fn.Filenames) {
+					record(fn.Filenames[r.FileID], r.LineEnd)
+				}
+			}
+		}
+	}
+	return maxLines
+}
+
+func relPathUnderBase(baseAbs, filename string) (string, bool) {
+	abs, err := filepath.Abs(filename)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(baseAbs, abs)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// ParseGitDiffMapping parses zero-context unified diff output (must be
+// generated with `--unified=0` / `-U0`, e.g.,
+// `git diff -U0 <rebased> <unrebased>`) and builds a DiffMapping translating
+// line numbers from the rebased working tree to the un-rebased patchset.
+// Non-zero context diffs are not supported because hunk headers alone determine
+// modified line ranges. Files not present in maxLines are skipped.
+func ParseGitDiffMapping(diffOutput string, maxLines map[string]int) (DiffMapping, error) {
+	mapping := make(DiffMapping)
+	fileHunks := make(map[string][]diffHunk)
+	var fileOrder []string
+	var currentFile string
+	inHeader := false
+
+	for _, rawLine := range strings.Split(diffOutput, "\n") {
+		if strings.HasPrefix(rawLine, "diff --git ") {
+			inHeader = true
+			currentFile = ""
+			continue
+		}
+		if inHeader && strings.HasPrefix(rawLine, "--- ") {
+			source := strings.TrimSpace(strings.TrimPrefix(rawLine, "--- "))
+			if source == "/dev/null" {
+				currentFile = ""
+			} else {
+				currentFile = strings.TrimPrefix(source, "a/")
+			}
+			continue
+		}
+		if inHeader && strings.HasPrefix(rawLine, "+++ ") {
+			inHeader = false
+			target := strings.TrimSpace(strings.TrimPrefix(rawLine, "+++ "))
+			if target == "/dev/null" {
+				if currentFile != "" {
+					if _, ok := maxLines[currentFile]; ok {
+						mapping[currentFile] = make(LineMapping)
+					}
+				}
+				currentFile = ""
+			} else if currentFile != "" {
+				if _, ok := maxLines[currentFile]; ok {
+					if _, exists := fileHunks[currentFile]; !exists {
+						fileOrder = append(fileOrder, currentFile)
+						fileHunks[currentFile] = nil
+					}
+				} else {
+					currentFile = ""
+				}
+			}
+			continue
+		}
+		if currentFile == "" || !strings.HasPrefix(rawLine, "@@ ") {
+			continue
+		}
+		inHeader = false
+		m := hunkHeaderRe.FindStringSubmatch(rawLine)
+		if m == nil {
+			return nil, fmt.Errorf("malformed hunk header: %q", rawLine)
+		}
+		oldStart, err := strconv.Atoi(m[1])
+		if err != nil {
+			return nil, err
+		}
+		oldCount := 1
+		if m[2] != "" {
+			oldCount, err = strconv.Atoi(m[2])
+			if err != nil {
+				return nil, err
+			}
+		}
+		newStart, err := strconv.Atoi(m[3])
+		if err != nil {
+			return nil, err
+		}
+		newCount := 1
+		if m[4] != "" {
+			newCount, err = strconv.Atoi(m[4])
+			if err != nil {
+				return nil, err
+			}
+		}
+		fileHunks[currentFile] = append(fileHunks[currentFile], diffHunk{
+			oldStart: oldStart,
+			oldCount: oldCount,
+			newStart: newStart,
+			newCount: newCount,
+		})
+	}
+
+	for _, rel := range fileOrder {
+		maxLine, ok := maxLines[rel]
+		if !ok {
+			continue
+		}
+		hunks := fileHunks[rel]
+		lm := make(LineMapping)
+		oldCur, newCur := 1, 1
+		for _, h := range hunks {
+			if oldCur > maxLine {
+				break
+			}
+			if h.oldCount == 0 {
+				for oldCur <= h.oldStart && oldCur <= maxLine {
+					lm[oldCur] = newCur
+					oldCur++
+					newCur++
+				}
+				newCur = h.newStart + h.newCount
+			} else {
+				for oldCur < h.oldStart && oldCur <= maxLine {
+					lm[oldCur] = newCur
+					oldCur++
+					newCur++
+				}
+				oldCur = h.oldStart + h.oldCount
+				if h.newCount == 0 {
+					newCur = h.newStart + 1
+				} else {
+					newCur = h.newStart + h.newCount
+				}
+			}
+		}
+		for oldCur <= maxLine {
+			lm[oldCur] = newCur
+			oldCur++
+			newCur++
+		}
+		mapping[rel] = lm
+	}
+
+	return mapping, nil
+}
+
+// ComputeGitDiffMapping runs `git diff --no-ext-diff --no-renames --unified=0`
+// between rebasedRev and unrebasedRev in repoDir and parses hunk headers into a
+// DiffMapping keyed by paths relative to baseDir. Both rebasedRev and
+// unrebasedRev should include the CL patchset so the diff captures only the
+// upstream changes between the two bases. If repoDir is empty, baseDir is used.
+func ComputeGitDiffMapping(baseDir, repoDir, rebasedRev, unrebasedRev string, maxLines map[string]int) (*DiffMapping, error) {
+	if len(maxLines) == 0 {
+		empty := make(DiffMapping)
+		return &empty, nil
+	}
+	if repoDir == "" {
+		repoDir = baseDir
+	}
+	baseAbs, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving base directory %q: %w", baseDir, err)
+	}
+	repoAbs, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving diff repo directory %q: %w", repoDir, err)
+	}
+	repoRel, err := filepath.Rel(baseAbs, repoAbs)
+	if err != nil || !filepath.IsLocal(repoRel) {
+		return nil, fmt.Errorf("diff repo %q is not within base directory %q", repoDir, baseDir)
+	}
+	repoRel = filepath.ToSlash(repoRel)
+
+	repoMaxLines := maxLines
+	if repoRel != "." {
+		prefix := repoRel + "/"
+		repoMaxLines = make(map[string]int)
+		for rel, maxLine := range maxLines {
+			normalized := filepath.ToSlash(rel)
+			if strings.HasPrefix(normalized, prefix) {
+				repoMaxLines[strings.TrimPrefix(normalized, prefix)] = maxLine
+			}
+		}
+		if len(repoMaxLines) == 0 {
+			empty := make(DiffMapping)
+			return &empty, nil
+		}
+	}
+
+	args := []string{
+		"-c",
+		"core.quotePath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-renames",
+		"--no-color",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
+		"--relative",
+		"--unified=0",
+		rebasedRev,
+		unrebasedRev,
+		"--",
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("git", args...)
+	cmd.Dir = repoAbs
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git diff %s %s (%s): %w", rebasedRev, unrebasedRev, strings.TrimSpace(stderr.String()), err)
+	}
+	repoMapping, err := ParseGitDiffMapping(stdout.String(), repoMaxLines)
+	if err != nil {
+		return nil, err
+	}
+	if repoRel == "." {
+		return &repoMapping, nil
+	}
+	mapping := make(DiffMapping, len(repoMapping))
+	for rel, lm := range repoMapping {
+		mapping[repoRel+"/"+rel] = lm
+	}
+	return &mapping, nil
+}
+
+// RemapSegments translates LLVM coverage segments from rebased line numbers to
+// un-rebased line numbers according to mapping, preserving carried-over region
+// state across mapped lines while preventing coverage from leaking into
+// unmapped gaps.
+func RemapSegments(segments []llvm.Segment, mapping LineMapping) []llvm.Segment {
+	remapped := make([]llvm.Segment, 0, len(segments))
+	if len(segments) == 0 || len(mapping) == 0 {
+		return remapped
+	}
+
+	lastOldLine := segments[len(segments)-1].LineNumber
+	nextSegIdx := 0
+
+	var origWrapped *llvm.Segment
+	var emittedWrapped *llvm.Segment
+	lastEmittedLine := 0
+	lastEmittedSegLine := 0
+
+	appendSeg := func(s llvm.Segment) {
+		remapped = append(remapped, s)
+		lastEmittedSegLine = s.LineNumber
+	}
+
+	for oldLine := 1; oldLine <= lastOldLine; oldLine++ {
+		var origLineSegs []llvm.Segment
+		for nextSegIdx < len(segments) && segments[nextSegIdx].LineNumber == oldLine {
+			origLineSegs = append(origLineSegs, segments[nextSegIdx])
+			nextSegIdx++
+		}
+
+		newLine, ok := mapping[oldLine]
+		if !ok || newLine <= 0 {
+			if len(origLineSegs) > 0 {
+				seg := origLineSegs[len(origLineSegs)-1]
+				origWrapped = &seg
+			}
+			continue
+		}
+
+		emittedActive := emittedWrapped != nil && emittedWrapped.HasCount
+		origActive := origWrapped != nil && origWrapped.HasCount
+
+		// Terminate any active emitted region across unmapped gaps in the
+		// target file so unmapped lines do not inherit carried-over counts.
+		if emittedActive && lastEmittedLine > 0 && newLine > lastEmittedLine+1 {
+			closing := llvm.Segment{
+				LineNumber:    lastEmittedLine + 1,
+				ColumnNumber:  1,
+				Count:         0,
+				HasCount:      false,
+				IsRegionEntry: true,
+				IsGapRegion:   false,
+			}
+			appendSeg(closing)
+			emittedWrapped = &closing
+			emittedActive = false
+		}
+
+		origStartsSkipped := len(origLineSegs) > 0 && !origLineSegs[0].HasCount && origLineSegs[0].IsRegionEntry
+		origStartsNewRegion := false
+		for _, s := range origLineSegs {
+			if s.HasCount && s.IsRegionEntry {
+				origStartsNewRegion = true
+				break
+			}
+		}
+		origCoverable := !origStartsSkipped && (origActive || origStartsNewRegion)
+
+		// If the active emitted region no longer matches the original
+		// carried-over state at newLine, close it before emitting newLine.
+		if emittedActive && (!origActive || origWrapped.Count != emittedWrapped.Count) {
+			if !origCoverable {
+				if !origStartsSkipped {
+					closing := llvm.Segment{
+						LineNumber:    newLine,
+						ColumnNumber:  1,
+						Count:         0,
+						HasCount:      false,
+						IsRegionEntry: true,
+						IsGapRegion:   false,
+					}
+					appendSeg(closing)
+					emittedWrapped = &closing
+					emittedActive = false
+				}
+			} else if emittedWrapped.Count == 0 {
+				// Avoid mutating lastEmittedLine when it ended in an uncovered
+				// region (Count == 0), as appending a closing segment there
+				// would truncate its trailing UncoveredBlocks range ({col, -1}).
+				// Entering newLine with w.Count == 0 cannot inflate newLine's
+				// count; when !origActive and newLine's first segment starts
+				// after column 1, close at (newLine, 1) so leading columns are
+				// not marked uncovered. When origActive (with Count > 0), the
+				// synthetic entry emitted at (newLine, 1) below supersedes it.
+				if !origActive && (len(origLineSegs) == 0 || origLineSegs[0].ColumnNumber > 1) {
+					closing := llvm.Segment{
+						LineNumber:    newLine,
+						ColumnNumber:  1,
+						Count:         0,
+						HasCount:      false,
+						IsRegionEntry: false,
+						IsGapRegion:   false,
+					}
+					appendSeg(closing)
+					emittedWrapped = &closing
+					emittedActive = false
+				}
+			} else {
+				// emittedWrapped.Count > 0, so lastEmittedLine did not end in
+				// an uncovered block; closing on lastEmittedLine resets w.Count
+				// to 0 before newLine so a larger count cannot leak into newLine.
+				closeCol := 1
+				if len(remapped) > 0 && remapped[len(remapped)-1].LineNumber == lastEmittedLine {
+					closeCol = remapped[len(remapped)-1].ColumnNumber + 1
+				}
+				closing := llvm.Segment{
+					LineNumber:    lastEmittedLine,
+					ColumnNumber:  closeCol,
+					Count:         0,
+					HasCount:      false,
+					IsRegionEntry: false,
+					IsGapRegion:   false,
+				}
+				appendSeg(closing)
+				emittedWrapped = &closing
+				emittedActive = false
+			}
+		}
+
+		// Re-establish an active original carried-over region at column 1 of
+		// newLine if the emitted stream does not already carry the same state.
+		if origActive && !origStartsSkipped && (!emittedActive || emittedWrapped.Count != origWrapped.Count) {
+			synth := llvm.Segment{
+				LineNumber:    newLine,
+				ColumnNumber:  1,
+				Count:         origWrapped.Count,
+				HasCount:      true,
+				IsRegionEntry: true,
+				IsGapRegion:   false,
+			}
+			appendSeg(synth)
+			emittedWrapped = &synth
+			emittedActive = true
+		}
+
+		for _, s := range origLineSegs {
+			s.LineNumber = newLine
+			appendSeg(s)
+		}
+		if len(origLineSegs) > 0 {
+			last := origLineSegs[len(origLineSegs)-1]
+			last.LineNumber = newLine
+			origWrapped = &last
+			emittedWrapped = &last
+		}
+
+		lastEmittedLine = newLine
+	}
+
+	// Close any trailing active region when the original stream ended closed so
+	// downstream LLVM JSON consumers do not carry the count to EOF, or emit a
+	// synthetic segment on lastEmittedLine if the original stream ended open
+	// and lastEmittedLine had no segments of its own.
+	if emittedWrapped != nil && emittedWrapped.HasCount {
+		if origWrapped != nil && !origWrapped.HasCount {
+			appendSeg(llvm.Segment{
+				LineNumber:    lastEmittedLine + 1,
+				ColumnNumber:  1,
+				Count:         0,
+				HasCount:      false,
+				IsRegionEntry: true,
+				IsGapRegion:   false,
+			})
+		} else if lastEmittedLine > lastEmittedSegLine {
+			appendSeg(llvm.Segment{
+				LineNumber:    lastEmittedLine,
+				ColumnNumber:  1,
+				Count:         emittedWrapped.Count,
+				HasCount:      true,
+				IsRegionEntry: true,
+				IsGapRegion:   false,
+			})
+		}
+	}
+
+	return remapped
+}
+
+func remapRegionLineSpan(lineStart, lineEnd int, lm LineMapping) (newStart, newEnd int, startClamped, endClamped, ok bool) {
+	if s, exists := lm[lineStart]; exists && s > 0 {
+		newStart = s
+	} else {
+		startClamped = true
+		for l := lineStart + 1; l <= lineEnd; l++ {
+			if s, exists := lm[l]; exists && s > 0 {
+				newStart = s
+				break
+			}
+		}
+	}
+	if newStart == 0 {
+		return 0, 0, false, false, false
+	}
+	if e, exists := lm[lineEnd]; exists && e > 0 {
+		newEnd = e
+	} else {
+		endClamped = true
+		for l := lineEnd - 1; l >= lineStart; l-- {
+			if e, exists := lm[l]; exists && e > 0 {
+				newEnd = e
+				break
+			}
+		}
+	}
+	if newEnd < newStart {
+		return 0, 0, false, false, false
+	}
+	return newStart, newEnd, startClamped, endClamped, true
+}
+
+// RemapExport rewrites file segment and function region line numbers in export
+// in place using mapping, translating rebased checkout line numbers back to the
+// un-rebased revision. Files and functions mapped to an empty LineMapping
+// (e.g., files absent from the un-rebased revision) are omitted.
+func RemapExport(export *llvm.Export, base string, mapping DiffMapping) error {
+	if export == nil || len(mapping) == 0 {
+		return nil
+	}
+	baseAbs, err := filepath.Abs(base)
+	if err != nil {
+		return err
+	}
+	for i := range export.Data {
+		remappedFiles := make([]llvm.File, 0, len(export.Data[i].Files))
+		for _, f := range export.Data[i].Files {
+			if rel, ok := relPathUnderBase(baseAbs, f.Filename); ok {
+				if lm, hasMap := mapping[rel]; hasMap {
+					if len(lm) == 0 {
+						continue
+					}
+					f.Segments = RemapSegments(f.Segments, lm)
+				}
+			}
+			remappedFiles = append(remappedFiles, f)
+		}
+		export.Data[i].Files = remappedFiles
+
+		if len(export.Data[i].Functions) > 0 {
+			remappedFuncs := make([]llvm.Function, 0, len(export.Data[i].Functions))
+			for _, fn := range export.Data[i].Functions {
+				if len(fn.Filenames) > 0 {
+					if rel, ok := relPathUnderBase(baseAbs, fn.Filenames[0]); ok {
+						if lm, hasMap := mapping[rel]; hasMap && len(lm) == 0 {
+							continue
+						}
+					}
+				}
+				if len(fn.Regions) > 0 {
+					remappedRegions := make([]llvm.Region, 0, len(fn.Regions))
+					for _, r := range fn.Regions {
+						if r.FileID >= 0 && r.FileID < len(fn.Filenames) {
+							if rel, ok := relPathUnderBase(baseAbs, fn.Filenames[r.FileID]); ok {
+								if lm, hasMap := mapping[rel]; hasMap {
+									if len(lm) == 0 {
+										continue
+									}
+									ns, ne, sc, ec, mapped := remapRegionLineSpan(r.LineStart, r.LineEnd, lm)
+									if !mapped {
+										continue
+									}
+									r.LineStart = ns
+									r.LineEnd = ne
+									if sc {
+										r.ColumnStart = 1
+									}
+									if ec {
+										r.ColumnEnd = 1
+									}
+								}
+							}
+						}
+						remappedRegions = append(remappedRegions, r)
+					}
+					if len(remappedRegions) == 0 {
+						continue
+					}
+					fn.Regions = remappedRegions
+				}
+				remappedFuncs = append(remappedFuncs, fn)
+			}
+			export.Data[i].Functions = remappedFuncs
+		}
+	}
+	return nil
+}
+
 type line struct {
 	line, count int
 }
@@ -43,6 +615,9 @@ type blockData map[int][]block
 func extractData(segments []llvm.Segment) (lineData, blockData) {
 	var ld lineData
 	bd := blockData{}
+	if len(segments) == 0 {
+		return ld, bd
+	}
 
 	// The most recent segment that starts from a previous line.
 	var w *llvm.Segment
@@ -102,7 +677,7 @@ func extractData(segments []llvm.Segment) (lineData, blockData) {
 		isBlockNotCovered := (w != nil && w.HasCount) && w.Count == 0
 		for _, s := range lineSegments {
 			columnEnd := s.ColumnNumber
-			if isBlockNotCovered {
+			if isBlockNotCovered && columnEnd > columnStart {
 				bd[s.LineNumber] = append(bd[s.LineNumber], block{columnStart, columnEnd - 1})
 			}
 			isBlockNotCovered = s.HasCount && s.Count == 0
@@ -126,7 +701,7 @@ func rebaseData(lines lineData, blocks blockData, mapping LineMapping) (lineData
 		ld = append(ld, line{mapping[l.line], l.count})
 	}
 
-	var bd blockData
+	bd := make(blockData)
 	for i, b := range blocks {
 		if _, ok := mapping[i]; !ok {
 			continue
@@ -206,21 +781,26 @@ func getRevision(path string) (string, int64, error) {
 }
 
 func convertFile(file llvm.File, base string, mapping *DiffMapping) (*codecoverage.File, error) {
-	if file.Segments == nil {
+	if len(file.Segments) == 0 {
 		return nil, nil
 	}
 
 	// The filename is expected to be relative to the current working
 	// directory. However, in the report, we need to make it relative to the
 	// base directory of the source tree.
+	baseAbs, err := filepath.Abs(base)
+	if err != nil {
+		return nil, err
+	}
 	abs, err := filepath.Abs(file.Filename)
 	if err != nil {
 		return nil, err
 	}
-	rel, err := filepath.Rel(base, abs)
+	rel, err := filepath.Rel(baseAbs, abs)
 	if err != nil {
 		return nil, err
 	}
+	rel = filepath.ToSlash(rel)
 
 	ld, bd := extractData(file.Segments)
 	sort.Slice(ld, func(i, j int) bool {
@@ -381,6 +961,9 @@ func ConvertFiles(export *llvm.Export, base string, mapping *DiffMapping) ([]*co
 				file, err := convertFile(f, base, mapping)
 				if err != nil {
 					return err
+				}
+				if file == nil {
+					return nil
 				}
 				mu.Lock()
 				files = append(files, file)

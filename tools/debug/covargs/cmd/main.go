@@ -63,6 +63,9 @@ var (
 	saveTemps         string
 	basePath          string
 	diffMappingFile   string
+	rebasedRevision   string
+	unrebasedRevision string
+	diffRepo          string
 	compilationDir    string
 	pathRemapping     flagmisc.StringsValue
 	srcFiles          flagmisc.StringsValue
@@ -98,6 +101,9 @@ func init() {
 	flag.StringVar(&reportDir, "report-dir", "", "the directory to save the report to")
 	flag.StringVar(&basePath, "base", "", "base path for source tree")
 	flag.StringVar(&diffMappingFile, "diff-mapping", "", "path to diff mapping file")
+	flag.StringVar(&rebasedRevision, "rebased-revision", "", "rebased git revision (with patchset applied) on which coverage was collected, used with -unrebased-revision to compute line mapping")
+	flag.StringVar(&unrebasedRevision, "unrebased-revision", "", "un-rebased git revision (with patchset applied) to map line numbers to, used with -rebased-revision")
+	flag.StringVar(&diffRepo, "diff-repo", "", "git repository directory to run git diff in for line mapping (defaults to -base)")
 	flag.StringVar(&compilationDir, "compilation-dir", "", "the directory used as a base for relative coverage mapping paths, passed through to llvm-cov")
 	flag.Var(&pathRemapping, "path-equivalence", "<from>,<to> remapping of source file paths passed through to llvm-cov")
 	flag.Var(&srcFiles, "src-file", "path to a source file to generate coverage for. If provided, only coverage for these files will be generated.\n"+
@@ -596,31 +602,80 @@ func exportCoverageData(ctx context.Context, mergedProfileFile string, covFile s
 		return fmt.Errorf("failed to export: %w", err)
 	}
 
+	return writeAndReportCoverage(b.Bytes(), tempDir)
+}
+
+func validateDiffMappingFlags() error {
+	if diffMappingFile != "" && (rebasedRevision != "" || unrebasedRevision != "" || diffRepo != "") {
+		return fmt.Errorf("cannot specify -diff-mapping together with -rebased-revision, -unrebased-revision, or -diff-repo")
+	}
+	if (rebasedRevision == "") != (unrebasedRevision == "") {
+		return fmt.Errorf("-rebased-revision and -unrebased-revision must be specified together")
+	}
+	if diffRepo != "" && rebasedRevision == "" {
+		return fmt.Errorf("-diff-repo requires -rebased-revision and -unrebased-revision")
+	}
+	return nil
+}
+
+func writeAndReportCoverage(rawExport []byte, tempDir string) error {
 	coverageFilename := filepath.Join(tempDir, "coverage.json")
-	if err := os.WriteFile(coverageFilename, b.Bytes(), 0644); err != nil {
+	hasMapping := diffMappingFile != "" || unrebasedRevision != ""
+
+	var export llvm.Export
+	if coverageReport || hasMapping {
+		if err := json.Unmarshal(rawExport, &export); err != nil {
+			return fmt.Errorf("failed to load the exported file: %w", err)
+		}
+	}
+
+	var mapping *covargs.DiffMapping
+	var err error
+	if diffMappingFile != "" {
+		file, err := os.Open(diffMappingFile)
+		if err != nil {
+			return fmt.Errorf("cannot open %q: %w", diffMappingFile, err)
+		}
+		defer file.Close()
+
+		mapping = &covargs.DiffMapping{}
+		if err := json.NewDecoder(file).Decode(mapping); err != nil {
+			return fmt.Errorf("failed to load the diff mapping file: %w", err)
+		}
+	} else if unrebasedRevision != "" {
+		repoDir := diffRepo
+		if repoDir == "" {
+			repoDir = basePath
+		}
+		maxLines := covargs.ExtractMaxLines(&export, basePath)
+		mapping, err = covargs.ComputeGitDiffMapping(basePath, repoDir, rebasedRevision, unrebasedRevision, maxLines)
+		if err != nil {
+			return fmt.Errorf("failed to compute git diff mapping: %w", err)
+		}
+	}
+
+	coverageBytes := rawExport
+	if mapping != nil && len(*mapping) > 0 {
+		if err := covargs.RemapExport(&export, basePath, *mapping); err != nil {
+			return fmt.Errorf("failed to remap exported coverage data: %w", err)
+		}
+		coverageBytes, err = json.Marshal(&export)
+		if err != nil {
+			return fmt.Errorf("failed to marshal remapped coverage data: %w", err)
+		}
+	}
+	if err := os.WriteFile(coverageFilename, coverageBytes, 0644); err != nil {
 		return fmt.Errorf("writing coverage %q: %w", coverageFilename, err)
 	}
 
 	if coverageReport {
-		var export llvm.Export
-		if err := json.NewDecoder(&b).Decode(&export); err != nil {
-			return fmt.Errorf("failed to load the exported file: %w", err)
+		convertMapping := mapping
+		if mapping != nil {
+			// export was already remapped in place above; pass an empty non-nil
+			// mapping so ConvertFiles does not double-remap or invoke git log.
+			convertMapping = &covargs.DiffMapping{}
 		}
-
-		var mapping *covargs.DiffMapping
-		if diffMappingFile != "" {
-			file, err := os.Open(diffMappingFile)
-			if err != nil {
-				return fmt.Errorf("cannot open %q: %w", diffMappingFile, err)
-			}
-			defer file.Close()
-
-			if err := json.NewDecoder(file).Decode(mapping); err != nil {
-				return fmt.Errorf("failed to load the diff mapping file: %w", err)
-			}
-		}
-
-		files, err := covargs.ConvertFiles(&export, basePath, mapping)
+		files, err := covargs.ConvertFiles(&export, basePath, convertMapping)
 		if err != nil {
 			return fmt.Errorf("failed to convert files: %w", err)
 		}
@@ -636,6 +691,9 @@ func exportCoverageData(ctx context.Context, mergedProfileFile string, covFile s
 func process(ctx context.Context) error {
 	if len(debuginfodServers) > 0 && len(buildIDDirPaths) > 0 {
 		return fmt.Errorf("cannot specify both -debuginfod-server and -build-id-dir at the same time")
+	}
+	if err := validateDiffMappingFlags(); err != nil {
+		return err
 	}
 
 	llvmProfDataVersions := make(map[string]string)

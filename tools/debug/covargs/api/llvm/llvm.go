@@ -51,6 +51,10 @@ type Segment struct {
 	IsGapRegion   bool
 }
 
+func (s Segment) MarshalJSON() ([]byte, error) {
+	return json.Marshal([]any{s.LineNumber, s.ColumnNumber, s.Count, s.HasCount, s.IsRegionEntry, s.IsGapRegion})
+}
+
 func (s *Segment) UnmarshalJSON(buf []byte) error {
 	tmp := []any{&s.LineNumber, &s.ColumnNumber, &s.Count, &s.HasCount, &s.IsRegionEntry, &s.IsGapRegion}
 	wantLen := len(tmp)
@@ -79,6 +83,10 @@ type Region struct {
 	FileID         int
 	ExpandedFileID int
 	Kind           int
+}
+
+func (r Region) MarshalJSON() ([]byte, error) {
+	return json.Marshal([]any{r.LineStart, r.ColumnStart, r.LineEnd, r.ColumnEnd, r.ExecutionCount, r.FileID, r.ExpandedFileID, r.Kind})
 }
 
 func (r *Region) UnmarshalJSON(buf []byte) error {
