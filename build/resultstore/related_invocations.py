@@ -7,12 +7,18 @@
 
 import dataclasses
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Self
 
 # Internal environment variables for related invocations and hierarchy propagation.
 _ENV_PARENT_BUILD_ID = "RESULTSTORE_PARENT_BUILD_ID"
 _ENV_PARENT_BUILD_LINK = "RESULTSTORE_PARENT_BUILD_LINK"
 _ENV_SIBLING_BUILDS_LINK = "RESULTSTORE_SIBLING_BUILDS_LINK"
+
+# Internal environment variables for parent action lineage propagation.
+# Callers should interact via ParentLineage rather than using these directly.
+_ENV_PARENT_ACTION_ID = "RESULTSTORE_PARENT_ACTION_ID"
+_ENV_PARENT_ACTION_IDS_FILE = "RESULTSTORE_PARENT_ACTION_IDS_FILE"
 
 # Set by main_build.py (or inherited from developer environment).
 # LINT.IfChange(fx_build_uuid)
@@ -59,8 +65,128 @@ def _sub_builds_query_link(results_url: str, invocation_id: str) -> str:
 
 
 @dataclasses.dataclass(frozen=True)
+class ParentLineage:
+    """Encapsulates parent invocation and parent action ancestry for tool delegation.
+
+    Whereas InvocationLinkage models the resolved ResultStore UI navigation links
+    and BES metadata for an invocation, ParentLineage models the runtime causal
+    provenance linking a child invocation back to the delegating parent action(s)
+    that triggered it.
+
+    Buildminder and proxy daemons (besproxy, rsproxy) consume this lineage via
+    CLI flags (--parent_invocation_id, --parent_action_id, --parent_action_ids_file)
+    to stamp InvocationAttributes.lineage on the JobStatus wire protocol. This allows
+    Buildminder to fold delegating parent wrapper actions (such as Ninja actions
+    requesting delayed Bazel batches or IDK sub-ninja builds) into the root-cause
+    sub-build failure.
+
+    Attributes:
+        parent_invocation_id: The UUID of the enclosing parent build invocation.
+        parent_action_id: A single parent action output path (e.g. stamp file)
+            that triggered this child invocation (1:1 relationship).
+        parent_action_ids_file: Path to a file listing parent action output paths
+            when a batch of parent actions triggers a single child invocation (N:1).
+    """
+
+    parent_invocation_id: str | None = None
+    parent_action_id: str | None = None
+    parent_action_ids_file: str | None = None
+
+    @classmethod
+    def from_environ(cls, env: Mapping[str, str]) -> Self:
+        """Extracts lineage from environment variables."""
+        return cls(
+            parent_invocation_id=env.get(_ENV_PARENT_BUILD_ID) or None,
+            parent_action_id=env.get(_ENV_PARENT_ACTION_ID) or None,
+            parent_action_ids_file=env.get(_ENV_PARENT_ACTION_IDS_FILE) or None,
+        )
+
+    def to_proxy_cli_options(self) -> Sequence[str]:
+        """Formats proxy CLI options for rsproxy or besproxy."""
+        flag_values = (
+            ("--parent_invocation_id", self.parent_invocation_id),
+            ("--parent_action_id", self.parent_action_id),
+            ("--parent_action_ids_file", self.parent_action_ids_file),
+        )
+        return tuple(f"{flag}={value}" for flag, value in flag_values if value)
+
+    def to_environ(self, clear_unset_actions: bool = False) -> dict[str, str]:
+        """Encodes lineage into environment variables for child processes.
+
+        Args:
+            clear_unset_actions: When True, sets unset parent action variables
+                to empty strings so overlaying onto an existing environment
+                clears stale inherited values.
+        """
+        env: dict[str, str] = {}
+        if self.parent_invocation_id:
+            env[_ENV_PARENT_BUILD_ID] = self.parent_invocation_id
+        if self.parent_action_id:
+            env[_ENV_PARENT_ACTION_ID] = self.parent_action_id
+        elif clear_unset_actions:
+            env[_ENV_PARENT_ACTION_ID] = ""
+        if self.parent_action_ids_file:
+            env[_ENV_PARENT_ACTION_IDS_FILE] = self.parent_action_ids_file
+        elif clear_unset_actions:
+            env[_ENV_PARENT_ACTION_IDS_FILE] = ""
+        return env
+
+
+def sanitize_child_environ(
+    env: Mapping[str, str],
+    child_invocation_id: str | None = None,
+) -> dict[str, str]:
+    """Returns a sanitized child environment with parent action lineage cleared.
+
+    Args:
+        env: The parent or ambient environment mapping.
+        child_invocation_id: If non-empty, sets RESULTSTORE_PARENT_BUILD_ID
+            to this ID so grandchildren see the child invocation as their parent,
+            and updates RESULTSTORE_PARENT_BUILD_LINK and RESULTSTORE_SIBLING_BUILDS_LINK
+            if a ResultStore URL is configured (or removes them if stale).
+
+    Returns:
+        A new environment dictionary with action variables removed and parent ID updated.
+    """
+    child_env = dict(env)
+    if child_invocation_id:
+        parent_changed = (
+            child_env.get(_ENV_PARENT_BUILD_ID) != child_invocation_id
+        )
+        child_env[_ENV_PARENT_BUILD_ID] = child_invocation_id
+        results_url = child_env.get(ENV_RESULTS_URL, "").rstrip("/")
+        if results_url:
+            child_env[_ENV_PARENT_BUILD_LINK] = _parent_build_link(
+                results_url, child_invocation_id
+            )
+            child_env[_ENV_SIBLING_BUILDS_LINK] = _sub_builds_query_link(
+                results_url, child_invocation_id
+            )
+        elif parent_changed:
+            child_env.pop(_ENV_PARENT_BUILD_LINK, None)
+            child_env.pop(_ENV_SIBLING_BUILDS_LINK, None)
+    child_env.pop(_ENV_PARENT_ACTION_ID, None)
+    child_env.pop(_ENV_PARENT_ACTION_IDS_FILE, None)
+    return child_env
+
+
+@dataclasses.dataclass(frozen=True)
 class InvocationLinkage:
-    """The resolved telemetry identity, child environment, and BES metadata for an invocation."""
+    """The resolved telemetry identity, child environment, and BES metadata for an invocation.
+
+    Whereas ParentLineage tracks causal parent-action provenance for failure folding,
+    InvocationLinkage represents the telemetry and navigation state produced by resolve()
+    to link this invocation into the ResultStore web UI hierarchy and search index.
+
+    Attributes:
+        invocation_id: The canonical UUID established for this invocation.
+        child_env: Environment variables prepared for child processes (such as
+            RESULTSTORE_PARENT_BUILD_ID, RESULTSTORE_PARENT_BUILD_LINK, and
+            RESULTSTORE_SIBLING_BUILDS_LINK) to propagate the web hierarchy downward.
+        metadata: Key-value pairs uploaded to the Cloud ResultStore / BES backend
+            (via --bes_metadata or --build_metadata) to enable query links, parent
+            hyperlinks, and sibling build exploration in the ResultStore UI.
+    """
 
     invocation_id: str
     child_env: dict[str, str]
@@ -137,6 +263,11 @@ def resolve(
         )
     if sub_builds_link:
         child_env[_ENV_SIBLING_BUILDS_LINK] = sub_builds_link
+
+    if _ENV_PARENT_ACTION_ID in env:
+        child_env[_ENV_PARENT_ACTION_ID] = ""
+    if _ENV_PARENT_ACTION_IDS_FILE in env:
+        child_env[_ENV_PARENT_ACTION_IDS_FILE] = ""
 
     # Construct metadata
     metadata: dict[str, str] = {}

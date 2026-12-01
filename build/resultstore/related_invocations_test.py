@@ -180,6 +180,157 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
             "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-child-id-555",
         )
 
+    def test_resolve_clears_parent_action_variables(self) -> None:
+        env = {
+            rel._ENV_PARENT_BUILD_ID: "fake-parent-id-888",
+            rel._ENV_PARENT_ACTION_ID: "obj/build/bazel/tests.stamp",
+            rel._ENV_PARENT_ACTION_IDS_FILE: "/path/to/parent_actions.txt",
+            rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
+        }
+        linkage = rel.resolve(env, invocation_id="child-subbuild-1")
+        self.assertEqual(linkage.child_env[rel._ENV_PARENT_ACTION_ID], "")
+        self.assertEqual(linkage.child_env[rel._ENV_PARENT_ACTION_IDS_FILE], "")
+
+
+class ParentLineageTest(unittest.TestCase):
+    def test_from_environ(self) -> None:
+        env = {
+            rel._ENV_PARENT_BUILD_ID: "parent-build-123",
+            rel._ENV_PARENT_ACTION_ID: "obj/foo.stamp",
+            rel._ENV_PARENT_ACTION_IDS_FILE: "/tmp/actions.txt",
+        }
+        lineage = rel.ParentLineage.from_environ(env)
+        self.assertEqual(lineage.parent_invocation_id, "parent-build-123")
+        self.assertEqual(lineage.parent_action_id, "obj/foo.stamp")
+        self.assertEqual(lineage.parent_action_ids_file, "/tmp/actions.txt")
+
+    def test_from_empty_environ(self) -> None:
+        lineage = rel.ParentLineage.from_environ({})
+        self.assertIsNone(lineage.parent_invocation_id)
+        self.assertIsNone(lineage.parent_action_id)
+        self.assertIsNone(lineage.parent_action_ids_file)
+        self.assertSequenceEqual(lineage.to_proxy_cli_options(), ())
+
+    def test_from_environ_normalizes_empty_strings_to_none(self) -> None:
+        env = {
+            rel._ENV_PARENT_BUILD_ID: "",
+            rel._ENV_PARENT_ACTION_ID: "",
+            rel._ENV_PARENT_ACTION_IDS_FILE: "",
+        }
+        lineage = rel.ParentLineage.from_environ(env)
+        self.assertIsNone(lineage.parent_invocation_id)
+        self.assertIsNone(lineage.parent_action_id)
+        self.assertIsNone(lineage.parent_action_ids_file)
+        self.assertSequenceEqual(lineage.to_proxy_cli_options(), ())
+
+    def test_to_proxy_cli_options(self) -> None:
+        lineage = rel.ParentLineage(
+            parent_invocation_id="parent-123",
+            parent_action_id="action-456",
+            parent_action_ids_file="/path/to/file.txt",
+        )
+        self.assertSequenceEqual(
+            lineage.to_proxy_cli_options(),
+            (
+                "--parent_invocation_id=parent-123",
+                "--parent_action_id=action-456",
+                "--parent_action_ids_file=/path/to/file.txt",
+            ),
+        )
+
+    def test_to_environ_default(self) -> None:
+        lineage = rel.ParentLineage(
+            parent_invocation_id="parent-123",
+            parent_action_id="action-456",
+        )
+        env = lineage.to_environ()
+        self.assertEqual(
+            env,
+            {
+                rel._ENV_PARENT_BUILD_ID: "parent-123",
+                rel._ENV_PARENT_ACTION_ID: "action-456",
+            },
+        )
+
+    def test_to_environ_clear_unset_actions(self) -> None:
+        lineage = rel.ParentLineage(
+            parent_invocation_id="parent-123",
+            parent_action_ids_file="/path/to/file.txt",
+        )
+        env = lineage.to_environ(clear_unset_actions=True)
+        self.assertEqual(
+            env,
+            {
+                rel._ENV_PARENT_BUILD_ID: "parent-123",
+                rel._ENV_PARENT_ACTION_ID: "",
+                rel._ENV_PARENT_ACTION_IDS_FILE: "/path/to/file.txt",
+            },
+        )
+
+    def test_sanitize_child_environ_without_child_id(self) -> None:
+        env = {
+            rel._ENV_PARENT_BUILD_ID: "old-parent-1",
+            rel._ENV_PARENT_ACTION_ID: "action-1",
+            rel._ENV_PARENT_ACTION_IDS_FILE: "/path/file",
+            "OTHER_VAR": "val",
+        }
+        sanitized = rel.sanitize_child_environ(env)
+        self.assertEqual(
+            sanitized,
+            {
+                rel._ENV_PARENT_BUILD_ID: "old-parent-1",
+                "OTHER_VAR": "val",
+            },
+        )
+
+    def test_sanitize_child_environ_updates_parent_id_and_recomputes_links(
+        self,
+    ) -> None:
+        env = {
+            rel._ENV_PARENT_BUILD_ID: "old-parent-1",
+            rel._ENV_PARENT_ACTION_ID: "action-1",
+            rel._ENV_PARENT_ACTION_IDS_FILE: "/path/file",
+            rel.ENV_RESULTS_URL: "http://go/results",
+            rel._ENV_PARENT_BUILD_LINK: "http://go/results/old-parent-1",
+            rel._ENV_SIBLING_BUILDS_LINK: "http://go/results/?q=PARENT_BUILD_ID:old-parent-1",
+            "OTHER_VAR": "val",
+        }
+        sanitized = rel.sanitize_child_environ(
+            env, child_invocation_id="new-parent-2"
+        )
+        self.assertEqual(
+            sanitized,
+            {
+                rel._ENV_PARENT_BUILD_ID: "new-parent-2",
+                rel.ENV_RESULTS_URL: "http://go/results",
+                rel._ENV_PARENT_BUILD_LINK: "http://go/results/new-parent-2",
+                rel._ENV_SIBLING_BUILDS_LINK: "http://go/results/?q=PARENT_BUILD_ID:new-parent-2",
+                "OTHER_VAR": "val",
+            },
+        )
+
+    def test_sanitize_child_environ_clears_stale_links_when_no_results_url(
+        self,
+    ) -> None:
+        env = {
+            rel._ENV_PARENT_BUILD_ID: "old-parent-1",
+            rel._ENV_PARENT_ACTION_ID: "action-1",
+            rel._ENV_PARENT_ACTION_IDS_FILE: "/path/file",
+            rel._ENV_PARENT_BUILD_LINK: "http://go/results/old-parent-1",
+            rel._ENV_SIBLING_BUILDS_LINK: "http://go/results/?q=PARENT_BUILD_ID:old-parent-1",
+            "OTHER_VAR": "val",
+        }
+        sanitized = rel.sanitize_child_environ(
+            env, child_invocation_id="new-parent-2"
+        )
+        self.assertEqual(
+            sanitized,
+            {
+                rel._ENV_PARENT_BUILD_ID: "new-parent-2",
+                "OTHER_VAR": "val",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
