@@ -27,7 +27,7 @@ def check_devfs_node(dut: fuchsia_device.FuchsiaDevice, path: str) -> bool:
     full_path = f"/dev/{path}"
     _LOGGER.debug("Checking existence of devfs node '%s'...", full_path)
     try:
-        dut.ffx.run_shell_cmd(f"ls {full_path}")
+        dut.ffx.run_ssh_cmd(f"ls {full_path}")
         return True
     except ffx_errors.FfxCommandError:
         return False

@@ -25,6 +25,7 @@ from honeydew.affordances.connectivity.wlan.utils.errors import (
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
 )
+from honeydew.transports.ffx.types import MachineFormat
 from iperf.iperf_server import IPerfResult, IPerfServerOverSsh
 from legacy_access_point.ap_lib.hostapd_ap_preset import create_ap_preset
 from legacy_access_point.ap_lib.hostapd_security import (
@@ -529,10 +530,11 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         for attempt in range(max_attempts):
             try:
                 output = await asyncio.to_thread(
-                    self.dut.ffx.run_shell_cmd,
-                    cmd=cmd,
+                    self.dut.ffx.run,
+                    cmd=["target", "ssh", cmd],
                     timeout=iperf_timeout,
                     log_status_on_failure=False,
+                    machine=MachineFormat.RAW,
                 )
                 break
             except Exception as e:

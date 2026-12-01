@@ -45,7 +45,7 @@ class _FuchsiaCmds:
     ]
 
     @staticmethod
-    def display_power_shell_command(power_on: bool) -> str:
+    def display_power_ssh_command(power_on: bool) -> str:
         state = "on" if power_on else "off"
         return f"display-tweak panel --power {state}"
 
@@ -165,8 +165,8 @@ class SystemPowerStateControllerUsingUsbCli(
             self._device_name,
         )
         try:
-            self._ffx.run_shell_cmd(
-                _FuchsiaCmds.display_power_shell_command(power_on=power_on)
+            self._ffx.run_ssh_cmd(
+                _FuchsiaCmds.display_power_ssh_command(power_on=power_on)
             )
         except errors.HoneydewError as err:
             _LOGGER.warning("Failed to power %s display panel: %s", state, err)

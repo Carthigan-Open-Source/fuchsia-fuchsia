@@ -111,7 +111,7 @@ class ThroughputTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
     async def _run_iperf_client(self, args: list[str]) -> str:
         cmd = f"iperf3 {' '.join(args)}"
-        return await asyncio.to_thread(self.dut.ffx.run_shell_cmd, cmd=cmd)
+        return await asyncio.to_thread(self.dut.ffx.run_ssh_cmd, cmd=cmd)
 
     async def run_channel_performance(
         self, test: throughput_utils.TestParams

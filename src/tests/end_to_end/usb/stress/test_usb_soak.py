@@ -157,7 +157,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
             "detected.",
         )
         ssh_out = await asyncio.to_thread(
-            self.dut.ffx.run_shell_cmd,
+            self.dut.ffx.run_ssh_cmd,
             cmd="echo usb_soak_cdc_ok",
         )
         asserts.assert_in(

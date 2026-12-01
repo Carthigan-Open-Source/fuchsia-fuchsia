@@ -53,7 +53,7 @@ class SuspendResumeConnectionTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             device.device_name,
         )
         try:
-            device.ffx.run_shell_cmd(f"display-tweak panel --power {state}")
+            device.ffx.run_ssh_cmd(f"display-tweak panel --power {state}")
         except Exception as e:  # pylint: disable=broad-except
             logger.warning("Failed to power %s display panel: %s", state, e)
 

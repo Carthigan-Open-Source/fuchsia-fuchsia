@@ -219,11 +219,7 @@ def generate_result(
 class IperfServer:
     def __init__(self, ffx: FFX) -> None:
         self._process: subprocess.Popen[bytes] = ffx.popen(
-            [
-                "target",
-                "shell",
-                f"iperf3 --server --port {LISTEN_PORT} --json",
-            ],
+            ["target", "ssh", f"iperf3 --server --port {LISTEN_PORT} --json"],
             text=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -409,7 +405,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
         server = IperfServer(self.dut.ffx)
         while True:
             try:
-                output = self.dut.ffx.run_shell_cmd(
+                output = self.dut.ffx.run_ssh_cmd(
                     cmd=f"iperf3 -n 1 -c 127.0.0.1 -p {LISTEN_PORT}",
                 )
                 asserts.assert_not_in(
@@ -514,7 +510,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
 
     def _cleanup_iperf_tasks(self) -> None:
         try:
-            self.dut.ffx.run_shell_cmd(
+            self.dut.ffx.run_ssh_cmd(
                 cmd="killall iperf3",
             )
         except Exception:  # pylint: disable=broad-except

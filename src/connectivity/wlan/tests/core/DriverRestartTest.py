@@ -49,7 +49,7 @@ class DriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         initial_boot_id = await self.dut.boot_id()
         try:
             logger.info("Restarting WLAN driver...")
-            processes = self.dut.ffx.run_shell_cmd("ps")
+            processes = self.dut.ffx.run_ssh_cmd("ps")
             wlan_driver_process = None
             keywords = ["iwlwifi", "realtek", "brcmfmac", "bcmdhd"]
             for line in processes.splitlines():
@@ -63,14 +63,14 @@ class DriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             if wlan_driver_process:
                 logger.info(
-                    f"Detected running DFv2 WLAN process: {wlan_driver_process}. Killing via target shell..."
+                    f"Detected running DFv2 WLAN process: {wlan_driver_process}. Killing via SSH..."
                 )
-                self.dut.ffx.run_shell_cmd(f'killall "{wlan_driver_process}*"')
+                self.dut.ffx.run_ssh_cmd(f'killall "{wlan_driver_process}*"')
             elif "driver-host-#wlan" in processes:
                 logger.info(
-                    "Detected named DFv2 driver host: driver-host-#wlan. Killing via target shell..."
+                    "Detected named DFv2 driver host: driver-host-#wlan. Killing via SSH..."
                 )
-                self.dut.ffx.run_shell_cmd("killall driver-host-#wlan")
+                self.dut.ffx.run_ssh_cmd("killall driver-host-#wlan")
             else:
                 raise RuntimeError(
                     "Could not find any running WLAN driver process to restart!"

@@ -1021,9 +1021,9 @@ class FfxTests(unittest.TestCase):
         "run",
         autospec=True,
     )
-    def test_ffx_run_shell_cmd(self, mock_ffx_run: mock.Mock) -> None:
-        """Test case for ffx.run_shell_cmd()"""
-        self.ffx_obj_with_ip.run_shell_cmd(
+    def test_ffx_run_ssh_cmd(self, mock_ffx_run: mock.Mock) -> None:
+        """Test case for ffx.run_ssh_cmd()"""
+        self.ffx_obj_with_ip.run_ssh_cmd(
             cmd="killall iperf3",
             capture_output=True,
         )
@@ -1032,13 +1032,12 @@ class FfxTests(unittest.TestCase):
             self.ffx_obj_with_ip,
             [
                 "target",
-                "shell",
+                "ssh",
                 "killall iperf3",
             ],
             timeout=None,
             capture_output=True,
             machine=MachineFormat.RAW,
-            log_status_on_failure=True,
         )
 
     @mock.patch.object(
@@ -1330,19 +1329,18 @@ class FfxTests(unittest.TestCase):
         )
 
     @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
-    def test_ffx_run_shell_cmd_with_timeout(
+    def test_ffx_run_ssh_cmd_with_timeout(
         self, mock_ffx_run: mock.Mock
     ) -> None:
-        """Test case for ffx.run_shell_cmd() forwarding the timeout."""
-        self.ffx_obj_with_ip.run_shell_cmd(cmd="killall iperf3", timeout=10)
+        """Test case for ffx.run_ssh_cmd() forwarding the timeout."""
+        self.ffx_obj_with_ip.run_ssh_cmd(cmd="killall iperf3", timeout=10)
 
         mock_ffx_run.assert_called_once_with(
             self.ffx_obj_with_ip,
-            ["target", "shell", "killall iperf3"],
+            ["target", "ssh", "killall iperf3"],
             timeout=10,
             capture_output=True,
             machine=MachineFormat.RAW,
-            log_status_on_failure=True,
         )
 
     @mock.patch.object(

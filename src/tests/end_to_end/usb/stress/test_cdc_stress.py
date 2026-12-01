@@ -322,7 +322,7 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 # Stream large payload over SSH across link-local virtual Ethernet IP
                 large_payload = "CDC_STRAIN_TEST_" + ("X" * 10000)
                 ssh_output = await asyncio.to_thread(
-                    self.dut.ffx.run_shell_cmd,
+                    self.dut.ffx.run_ssh_cmd,
                     f"echo '{large_payload}'",
                 )
             except Exception as e:
@@ -369,7 +369,7 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             )
             try:
                 ssh_output = await asyncio.to_thread(
-                    self.dut.ffx.run_shell_cmd,
+                    self.dut.ffx.run_ssh_cmd,
                     f'printf "X%{expected_bytes - 2}sX" ""',
                 )
             except Exception as e:
@@ -709,7 +709,7 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
             # Verify network connectivity is fully functional after recovery
             ssh_check = await asyncio.to_thread(
-                self.dut.ffx.run_shell_cmd, "echo 'cdc_recovered'"
+                self.dut.ffx.run_ssh_cmd, "echo 'cdc_recovered'"
             )
             asserts.assert_in(
                 "cdc_recovered",

@@ -398,7 +398,7 @@ class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
         pkg_url = driver_url.split("#")[0]
         try:
             _LOGGER.info("Pre-resolving package blobs for %s...", pkg_url)
-            self.dut.ffx.run_shell_cmd(f"pkgctl resolve {pkg_url}")
+            self.dut.ffx.run_ssh_cmd(f"pkgctl resolve {pkg_url}")
         except (honeydew_errors.HoneydewError, OSError) as resolve_err:
             _LOGGER.warning("pkgctl resolve returned: %s", resolve_err)
 

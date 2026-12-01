@@ -346,29 +346,25 @@ class FFX(transport.Transport):
         """
 
     @abc.abstractmethod
-    def run_shell_cmd(
+    def run_ssh_cmd(
         self,
         cmd: str,
         capture_output: bool = True,
         timeout: float | None = None,
-        log_status_on_failure: bool = True,
     ) -> str:
-        """Executes and returns the output of `ffx -t target shell <cmd>`.
+        """Executes and returns the output of `ffx -t target ssh <cmd>`.
 
         Args:
-            cmd: Shell command to run on target.
+            cmd: SSH command to run.
             capture_output: When True, the stdout/err from the command will be
                 captured and returned. When False, the output of the command
                 will be streamed to stdout/err accordingly and it won't be
                 returned. Defaults to True.
             timeout: Maximum time in seconds to wait for the FFX command to
                 finish. If None (default), no time limit is applied.
-            log_status_on_failure: Whether to run diagnostic triage
-                ('ffx target status') if the command fails or times out.
-                Defaults to True.
 
         Returns:
-            Output of `ffx -t target shell <cmd>` when capture_output is set to
+            Output of `ffx -t target ssh <cmd>` when capture_output is set to
             True, otherwise an empty string.
 
         Raises:

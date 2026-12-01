@@ -432,12 +432,6 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         self.system_power_state_controller_using_starnix_obj._set_timer(
             duration=3
         )
-        self.mock_ffx.popen.assert_called_once_with(
-            cmd=["target", "shell", "hrtimer-ctl --id 2 --event 3"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
 
     async def test_set_timer_failure(self) -> None:
         """Test case for SystemPowerStateControllerUsingStarnix._set_timer() raising

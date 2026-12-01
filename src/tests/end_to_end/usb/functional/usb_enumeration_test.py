@@ -26,7 +26,7 @@ class UsbEnumerationTest(fuchsia_base_test.FuchsiaBaseTest):
         """Verifies 'lsusb' detects a device when in host mode."""
 
         _LOGGER.info("Executing 'lsusb' command on target...")
-        lsusb_output = self.dut.ffx.run_shell_cmd("lsusb")
+        lsusb_output = self.dut.ffx.run_ssh_cmd("lsusb")
         _LOGGER.info(f"lsusb output:\n{lsusb_output}")
 
         is_host = self._is_operating_mode_supported(_USB_HOST_API_NAME)
@@ -75,7 +75,7 @@ class UsbEnumerationTest(fuchsia_base_test.FuchsiaBaseTest):
     def test_usb_cli_diagnostics(self) -> None:
         """Verifies 'usb-cli diagnostics' runs successfully and returns diagnostics."""
         _LOGGER.info("Executing 'usb-cli diagnostics' command on target...")
-        output = self.dut.ffx.run_shell_cmd("usb-cli diagnostics")
+        output = self.dut.ffx.run_ssh_cmd("usb-cli diagnostics")
         _LOGGER.info(f"usb-cli diagnostics output:\n{output}")
 
         asserts.assert_in(
