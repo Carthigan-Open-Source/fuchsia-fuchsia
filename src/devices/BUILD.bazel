@@ -49,6 +49,7 @@ test_suite(
         "//src/devices/block/lib/scsi/tests",
         "//src/devices/block/tests/rpmb-integration-test:tests",
         "//src/devices/board/lib/dml-config:tests",
+        "//src/devices/bus/drivers/platform:tests",
         "//src/devices/clock/lib/clocktree/tests:clocktree_test",
         "//src/devices/gpio/bin/gpioutil:gpioutil-test",
         "//src/devices/i2c/lib/i2c-channel:i2c-channel-test",

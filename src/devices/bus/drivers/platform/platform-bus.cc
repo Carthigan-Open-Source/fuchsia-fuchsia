@@ -23,7 +23,7 @@
 #include <zircon/process.h>
 #include <zircon/status.h>
 #include <zircon/syscalls/iommu.h>
-#include <zircon/system/public/zircon/syscalls-next.h>
+#include <zircon/syscalls-next.h>
 
 #include <optional>
 #include <string>

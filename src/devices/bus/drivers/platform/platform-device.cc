@@ -16,7 +16,7 @@
 #include <lib/zircon-internal/align.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls/resource.h>
-#include <zircon/system/public/zircon/syscalls-next.h>
+#include <zircon/syscalls-next.h>
 
 #include <algorithm>
 #include <unordered_set>
