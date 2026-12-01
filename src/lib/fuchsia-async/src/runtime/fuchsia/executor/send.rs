@@ -4,7 +4,7 @@
 
 use super::common::{Executor, ExecutorTime};
 use super::scope::ScopeHandle;
-use fuchsia_sync::{Condvar, Mutex};
+use fuchsia_sync::oneshot::{Oneshot, RecvTimeoutError};
 
 use crate::runtime::instrument::TaskInstrument;
 use futures::FutureExt;
@@ -84,15 +84,12 @@ impl SendExecutor {
     {
         assert!(self.inner.is_real_time(), "Error: called `run` on an executor using fake time");
 
-        let pair = Arc::new((Mutex::new(None), Condvar::new()));
-        let pair2 = pair.clone();
+        let mut done = std::pin::pin!(Oneshot::new());
+        let (tx, mut rx) = done.as_mut().split();
 
         // Spawn a future which will set the result upon completion.
         let task = self.root_scope.new_task(future.map(move |fut_result| {
-            let (lock, cvar) = &*pair2;
-            let mut result = lock.lock();
-            *result = Some(fut_result);
-            cvar.notify_one();
+            let _ = tx.send(fut_result);
         }));
         task.detach();
         assert!(self.root_scope.insert_task(task, false));
@@ -102,45 +99,44 @@ impl SendExecutor {
         self.create_worker_threads();
 
         // Wait until the signal the future has completed.
-        let (lock, cvar) = &*pair;
-        let mut result = lock.lock();
-        if result.is_none() {
-            let mut last_polled = 0;
-            let mut last_tasks_ready = false;
-            loop {
-                // This timeout is chosen to be quite high since it impacts all processes that have
-                // multi-threaded async executors, and it exists to workaround arguably misbehaving
-                // users (see the comment below).
-                cvar.wait_for(&mut result, Duration::from_millis(250));
-                if result.is_some() {
-                    break;
+        let mut last_polled = 0;
+        let mut last_tasks_ready = false;
+        let result = loop {
+            // This timeout is chosen to be quite high since it impacts all processes that have
+            // multi-threaded async executors, and it exists to workaround arguably misbehaving
+            // users (see the comment below).
+            match rx.recv_for(Duration::from_millis(250)) {
+                Ok(result) => break result,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.join_all();
+                    panic!("Main future dropped without completing");
                 }
-                let polled = self.inner.polled.load(Ordering::Relaxed);
-                let tasks_ready = !self.inner.ready_tasks.is_empty();
-                if polled == last_polled && last_tasks_ready && tasks_ready {
-                    // If this log message is printed, it most likely means that a task has blocked
-                    // making a reentrant synchronous call that doesn't involve a port message being
-                    // processed by this same executor. This can arise even if you would expect
-                    // there to normally be other port messages involved. One example (that has
-                    // actually happened): spawn a task to service a fuchsia.io connection, then try
-                    // and synchronously connect to that service. If the task hasn't had a chance to
-                    // run, then the async channel might not be registered with the executor, and so
-                    // sending messages to the channel doesn't trigger a port message. Typically,
-                    // the way to solve these issues is to run the service in a different executor
-                    // (which could be the same or a different process).
-                    eprintln!("Tasks might be stalled!");
-                    self.inner.wake_one_thread();
-                }
-                last_polled = polled;
-                last_tasks_ready = tasks_ready;
             }
-        }
+            let polled = self.inner.polled.load(Ordering::Relaxed);
+            let tasks_ready = !self.inner.ready_tasks.is_empty();
+            if polled == last_polled && last_tasks_ready && tasks_ready {
+                // If this log message is printed, it most likely means that a task has blocked
+                // making a reentrant synchronous call that doesn't involve a port message being
+                // processed by this same executor. This can arise even if you would expect
+                // there to normally be other port messages involved. One example (that has
+                // actually happened): spawn a task to service a fuchsia.io connection, then try
+                // and synchronously connect to that service. If the task hasn't had a chance to
+                // run, then the async channel might not be registered with the executor, and so
+                // sending messages to the channel doesn't trigger a port message. Typically,
+                // the way to solve these issues is to run the service in a different executor
+                // (which could be the same or a different process).
+                eprintln!("Tasks might be stalled!");
+                self.inner.wake_one_thread();
+            }
+            last_polled = polled;
+            last_tasks_ready = tasks_ready;
+        };
 
         // Spin down worker threads
         self.join_all();
 
-        // Unwrap is fine because of the check to `is_none` above.
-        result.take().unwrap()
+        result
     }
 
     #[doc(hidden)]
@@ -244,9 +240,7 @@ mod tests {
     use super::SendExecutorBuilder;
     use crate::{Task, Timer};
 
-    use fuchsia_sync::{Condvar, Mutex};
     use futures::channel::oneshot;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -257,24 +251,17 @@ mod tests {
             Timer::new(zx::MonotonicDuration::from_millis(10)).await;
 
             let (tx, rx) = oneshot::channel();
-            let pair = Arc::new((Mutex::new(false), Condvar::new()));
-            let pair2 = pair.clone();
+            let (done_tx, done_rx) = fuchsia_sync::oneshot::channel();
 
             let _task = Task::spawn(async move {
                 // Send a notification to the other task.
                 tx.send(()).unwrap();
                 // Now block the thread waiting for the result.
-                let (lock, cvar) = &*pair;
-                let mut done = lock.lock();
-                while !*done {
-                    cvar.wait(&mut done);
-                }
+                done_rx.recv().unwrap();
             });
 
             rx.await.unwrap();
-            let (lock, cvar) = &*pair2;
-            *lock.lock() = true;
-            cvar.notify_one();
+            done_tx.send(()).unwrap();
         });
     }
 
