@@ -29,36 +29,55 @@ pub fn parse_full_session<'a>(
     Ok((records, parser.take_warnings()))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReaderState {
+    Active,
+    Eof,
+    Stopped,
+}
+
 #[derive(Debug)]
 pub struct SessionParser<R> {
     buffer: Vec<u8>,
+    /// Number of valid, unread bytes at the front of `buffer`.
+    valid_len: usize,
     reader: R,
     resolver: ResolveCtx,
-    reader_is_eof: bool,
+    state: ReaderState,
     have_seen_magic_number: bool,
     parsed_bytes: Vec<u8>,
     record_range: std::ops::Range<usize>,
+    /// Number of bytes of the session consumed so far, including skipped records.
+    offset: u64,
 }
 
 impl<R: std::io::Read> SessionParser<R> {
     pub fn new(reader: R) -> Self {
-        Self {
-            buffer: vec![],
-            reader,
-            resolver: ResolveCtx::new(),
-            reader_is_eof: false,
-            have_seen_magic_number: false,
-            parsed_bytes: vec![],
-            record_range: Default::default(),
-        }
+        Self::from_reader(reader)
     }
 }
 
 impl<R> SessionParser<R> {
+    fn from_reader(reader: R) -> Self {
+        Self {
+            buffer: vec![],
+            valid_len: 0,
+            reader,
+            resolver: ResolveCtx::new(),
+            state: ReaderState::Active,
+            have_seen_magic_number: false,
+            parsed_bytes: vec![],
+            record_range: Default::default(),
+            offset: 0,
+        }
+    }
+
     pub fn take_warnings(&self) -> Vec<ParseWarning> {
         self.resolver.take_warnings()
     }
 
+    /// Returns the bytes consumed by the last call to `next()`. If that call returned an error for
+    /// a record that was skipped, this includes the skipped record.
     pub fn parsed_bytes(&self) -> &[u8] {
         return &self.parsed_bytes;
     }
@@ -67,29 +86,31 @@ impl<R> SessionParser<R> {
         self.record_range.clone()
     }
 
+    fn consume_buffer(&mut self, len: usize) {
+        // Remember which bytes within self.parsed_bytes represent the record we're parsing.
+        self.record_range = self.parsed_bytes.len()..self.parsed_bytes.len() + len;
+        self.parsed_bytes.extend(&self.buffer[..len]);
+        self.offset += len as u64;
+        self.buffer.copy_within(len..self.valid_len, 0);
+        self.valid_len -= len;
+    }
+
     fn parse_next(&mut self) -> ParseOutcome {
-        match RawTraceRecord::parse(&self.buffer) {
-            Ok((rem, ParsedWithOriginalBytes { parsed: raw_record, bytes })) => {
-                // Remember which bytes within self.parsed_bytes represent the record we're parsing.
-                self.record_range = self.parsed_bytes.len()..self.parsed_bytes.len() + bytes.len();
-                self.parsed_bytes.extend(bytes);
+        match RawTraceRecord::parse(&self.buffer[..self.valid_len]) {
+            Ok((_rem, ParsedWithOriginalBytes { parsed: raw_record, bytes })) => {
+                let parsed_len = bytes.len();
 
                 // Make sure the first record we encounter is the magic number record.
                 if raw_record.is_magic_number() {
                     self.have_seen_magic_number = true;
-                } else {
-                    if !self.have_seen_magic_number {
-                        return ParseOutcome::Error(ParseError::MissingMagicNumber);
-                    }
                 }
-
-                // Resolve the record to end our borrow on the buffer before rotating it.
-                let resolve_res = TraceRecord::resolve(&mut self.resolver, raw_record);
-                // Update our buffer based on how much was unused to parse this record.
-                let unused_len = rem.len();
-                let parsed_len = self.buffer.len() - unused_len;
-                self.buffer.copy_within(parsed_len.., 0);
-                self.buffer.truncate(unused_len);
+                let resolve_res = if self.have_seen_magic_number {
+                    // Resolve the record to end our borrow on the buffer before rotating it.
+                    TraceRecord::resolve(&mut self.resolver, raw_record)
+                } else {
+                    Err(ParseError::MissingMagicNumber)
+                };
+                self.consume_buffer(parsed_len);
 
                 match resolve_res {
                     // Updated resolution state but don't have any logical records to return,
@@ -100,8 +121,16 @@ impl<R> SessionParser<R> {
                 }
             }
             Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
-                self.buffer = vec![];
-                ParseOutcome::Error(e)
+                // Skip the bad record using the size from its header so that the next record can
+                // still be parsed.
+                match RawTraceRecord::size_bytes(&self.buffer[..self.valid_len]) {
+                    Ok(size_bytes) if size_bytes > 0 && size_bytes <= self.valid_len => {
+                        self.consume_buffer(size_bytes);
+                        ParseOutcome::Error(e)
+                    }
+                    // Without a usable size there's no way to find where the next record starts.
+                    _ => ParseOutcome::Error(self.stop(e)),
+                }
             }
             Err(nom::Err::Incomplete(needed)) => {
                 ParseOutcome::NeedMoreBytes(match needed {
@@ -112,6 +141,15 @@ impl<R> SessionParser<R> {
                 })
             }
         }
+    }
+
+    /// Stops parsing and returns the final error, which reports how far into the session parsing
+    /// got.
+    fn stop(&mut self, cause: ParseError) -> ParseError {
+        self.buffer = vec![];
+        self.valid_len = 0;
+        self.state = ReaderState::Stopped;
+        ParseError::Stopped { parsed_bytes: self.offset, cause: Box::new(cause) }
     }
 }
 
@@ -124,19 +162,36 @@ enum ParseOutcome {
 
 // We use a macro here because it's difficult to abstract over sync vs. async for read callbacks.
 macro_rules! fill_buffer {
-    ($self:ident, $original_len:ident, $needed:ident, $bytes_read:expr) => {{
-        if $self.reader_is_eof {
-            // We already reached the end of the reader and still failed to parse, so
-            // this iterator is done.
-            return None;
-        } else {
-            let $original_len = $self.buffer.len();
-            $self.buffer.resize($original_len + $needed, 0);
-            let bytes_read = $bytes_read;
-            if bytes_read == 0 {
-                $self.reader_is_eof = true;
+    ($self:ident, $read_buf:ident, $needed:ident, $read_result:expr) => {{
+        match $self.state {
+            ReaderState::Stopped => return None,
+            ReaderState::Eof => {
+                // We already reached the end of the reader and still failed to parse, so
+                // this iterator is done.
+                if $self.valid_len == 0 {
+                    return None;
+                }
+                // The leftover bytes are the start of a record that was cut off.
+                return Some(Err($self.stop(ParseError::TruncatedRecord)));
             }
-            $self.buffer.truncate($original_len + bytes_read);
+            ReaderState::Active => {
+                // Cap per-read growth so a corrupted or truncated 32-bit large record header
+                // cannot trigger a multi-gigabyte upfront allocation before EOF is observed.
+                const MAX_READ_CHUNK: usize = 1024 * 1024;
+                let target_len = $self.valid_len + $needed.min(MAX_READ_CHUNK);
+                if $self.buffer.len() < target_len {
+                    $self.buffer.resize(target_len, 0);
+                }
+                let $read_buf = &mut $self.buffer[$self.valid_len..target_len];
+                let bytes_read = match $read_result {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(ParseError::Io(e))),
+                };
+                if bytes_read == 0 {
+                    $self.state = ReaderState::Eof;
+                }
+                $self.valid_len += bytes_read;
+            }
         }
     }};
 }
@@ -144,23 +199,19 @@ macro_rules! fill_buffer {
 impl<R: std::io::Read> Iterator for SessionParser<R> {
     type Item = Result<TraceRecord, ParseError>;
     fn next(&mut self) -> Option<Self::Item> {
+        if self.state == ReaderState::Stopped {
+            return None;
+        }
         // Clear out previously parsed bytes
         self.parsed_bytes.clear();
+        self.record_range = 0..0;
         loop {
             match self.parse_next() {
                 ParseOutcome::GotRecord(r) => return Some(Ok(r)),
                 ParseOutcome::Error(e) => return Some(Err(e)),
                 ParseOutcome::Continue => continue,
                 ParseOutcome::NeedMoreBytes(needed) => {
-                    fill_buffer!(
-                        self,
-                        original_len,
-                        needed,
-                        match self.reader.read(&mut self.buffer[original_len..]) {
-                            Ok(b) => b,
-                            Err(e) => return Some(Err(ParseError::Io(e))),
-                        }
-                    );
+                    fill_buffer!(self, read_buf, needed, self.reader.read(read_buf));
                 }
             }
         }
@@ -175,15 +226,7 @@ impl<R: AsyncRead + Send + Unpin + 'static> SessionParser<R> {
         // Bounce the records through a channel to avoid a Stream impl and all the pinning.
         let (mut send, recv) = futures::channel::mpsc::channel(1);
         let pump_task = fuchsia_async::Task::spawn(async move {
-            let mut parser = Self {
-                buffer: vec![],
-                reader,
-                resolver: ResolveCtx::new(),
-                reader_is_eof: false,
-                have_seen_magic_number: false,
-                parsed_bytes: vec![],
-                record_range: Default::default(),
-            };
+            let mut parser = Self::from_reader(reader);
 
             while let Some(next) = parser.next_async().await {
                 if send.send(next).await.is_err() {
@@ -199,23 +242,19 @@ impl<R: AsyncRead + Send + Unpin + 'static> SessionParser<R> {
     }
 
     pub async fn next_async(&mut self) -> Option<Result<TraceRecord, ParseError>> {
+        if self.state == ReaderState::Stopped {
+            return None;
+        }
         // Clear out previously parsed bytes
         self.parsed_bytes.clear();
+        self.record_range = 0..0;
         loop {
             match self.parse_next() {
                 ParseOutcome::GotRecord(r) => return Some(Ok(r)),
                 ParseOutcome::Error(e) => return Some(Err(e)),
                 ParseOutcome::Continue => continue,
                 ParseOutcome::NeedMoreBytes(needed) => {
-                    fill_buffer!(
-                        self,
-                        original_len,
-                        needed,
-                        match self.reader.read(&mut self.buffer[original_len..]).await {
-                            Ok(b) => b,
-                            Err(e) => return Some(Err(ParseError::Io(e))),
-                        }
-                    );
+                    fill_buffer!(self, read_buf, needed, self.reader.read(read_buf).await);
                 }
             }
         }
@@ -403,6 +442,7 @@ mod tests {
     use std::num::NonZero;
 
     use super::*;
+    use crate::blob::BlobType;
     use crate::event::{EventPayload, EventRecord};
     use crate::fxt_builder::FxtBuilder;
     use crate::scheduling::{LegacyContextSwitchEvent, SchedulingRecord, ThreadState};
@@ -505,18 +545,13 @@ mod tests {
         session.extend(invalid_record);
         session.extend(&SIMPLE_TRACE_FXT[8..]);
         let mut parser = SessionParser::new(std::io::Cursor::new(session));
-        let mut records = vec![];
-        let mut had_error_record = false;
-        while let Some(record) = parser.next() {
-            match record {
-                Ok(record) => records.push(record),
-                Err(_) => had_error_record = true,
-            }
-        }
-        // We want to test that even after seeing an invalid record, we still parse the rest of the
-        // session.
-        assert_eq!(records, expected_simple_trace_records().0);
-        assert_eq!(had_error_record, true);
+
+        // A zero size gives no way to find the next record, so parsing stops with an error that
+        // reports how much of the session was parsed.
+        let error = parser.next().expect("should return an error").unwrap_err();
+        assert_stopped(error, 8, |cause| matches!(cause, ParseError::InvalidSize));
+        assert!(parser.next().is_none());
+        assert!(parser.next().is_none());
     }
 
     #[fuchsia::test]
@@ -544,9 +579,26 @@ mod tests {
 
         for byte in final_record {
             session.push(byte);
-            assert_eq!(
-                parse_full_session(&session).expect("should parse without final incomplete record"),
-                expected_simple_trace_records(),
+
+            // Every complete record is returned, followed by one error for the truncated one.
+            let mut parser = SessionParser::new(std::io::Cursor::new(&session));
+            let mut records = vec![];
+            let error = loop {
+                match parser.next().expect("should end with an error") {
+                    Ok(record) => records.push(record),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(records, expected_simple_trace_records().0);
+            assert_stopped(error, SIMPLE_TRACE_FXT.len() as u64, |cause| {
+                matches!(cause, ParseError::TruncatedRecord)
+            });
+            assert!(parser.next().is_none());
+
+            assert_stopped(
+                parse_full_session(&session).unwrap_err(),
+                SIMPLE_TRACE_FXT.len() as u64,
+                |cause| matches!(cause, ParseError::TruncatedRecord),
             );
         }
 
@@ -567,6 +619,326 @@ mod tests {
             parse_full_session(&session).unwrap(),
             (expected_with_final_record, expected_warnings)
         );
+    }
+
+    /// Returns a blob record whose inline name claims to be longer than the whole record.
+    fn blob_with_name_past_end_of_record() -> Vec<u8> {
+        let mut header = crate::blob::BlobHeader::empty();
+        header.set_name_ref(fxt_layout::StringRefHeader::inline(100).bits());
+        header.set_payload_len(0);
+        header.set_blob_format_type(BlobType::Perfetto.into());
+        FxtBuilder::new(header).atom(b"name").build().as_bytes().to_vec()
+    }
+
+    /// Returns the magic number record, then `bad_record`, then the rest of the simple trace.
+    fn simple_trace_with_record_after_magic(bad_record: &[u8]) -> Vec<u8> {
+        let mut session = SIMPLE_TRACE_FXT[..8].to_vec();
+        session.extend_from_slice(bad_record);
+        session.extend_from_slice(&SIMPLE_TRACE_FXT[8..]);
+        session
+    }
+
+    /// Asserts that `error` is `ParseError::Stopped` with the given byte count, a `source()`
+    /// implementation, and a cause that satisfies `check_cause`.
+    fn assert_stopped(
+        error: ParseError,
+        expected_parsed_bytes: u64,
+        check_cause: impl FnOnce(&ParseError) -> bool,
+    ) {
+        assert!(std::error::Error::source(&error).is_some(), "Stopped should expose #[source]");
+        match error {
+            ParseError::Stopped { parsed_bytes, cause } => {
+                assert_eq!(parsed_bytes, expected_parsed_bytes);
+                assert!(check_cause(&cause), "unexpected cause: {cause:?}");
+            }
+            other => panic!("expected ParseError::Stopped, got {other:?}"),
+        }
+    }
+
+    #[fuchsia::test]
+    fn malformed_blob_in_middle_is_skipped() {
+        let bad_record = blob_with_name_past_end_of_record();
+        let session = simple_trace_with_record_after_magic(&bad_record);
+        let mut parser = SessionParser::new(std::io::Cursor::new(session));
+
+        let error = parser.next().expect("should return an error").unwrap_err();
+        assert!(matches!(error, ParseError::InvalidSize), "unexpected error: {error:?}");
+        // The magic number record and the skipped record were both consumed by this call.
+        assert_eq!(&parser.parsed_bytes()[..8], &SIMPLE_TRACE_FXT[..8]);
+        assert_eq!(&parser.parsed_bytes()[8..], &bad_record[..]);
+        assert_eq!(parser.record_range(), 8..8 + bad_record.len());
+
+        let records = parser.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records, expected_simple_trace_records().0);
+    }
+
+    #[fuchsia::test]
+    fn skipped_record_counts_toward_parsed_bytes_when_stopped() {
+        let bad_record = blob_with_name_past_end_of_record();
+        let mut bad_records = bad_record.clone();
+        bad_records.extend_from_slice(&[0u8; 8]);
+        let session = simple_trace_with_record_after_magic(&bad_records);
+        let mut parser = SessionParser::new(std::io::Cursor::new(session));
+
+        let error = parser.next().expect("should return an error").unwrap_err();
+        assert!(matches!(error, ParseError::InvalidSize), "unexpected error: {error:?}");
+
+        // The zero-size record stops parsing right after the magic number and the skipped record.
+        let error = parser.next().expect("should return an error").unwrap_err();
+        let expected_parsed_bytes = 8 + bad_record.len() as u64;
+        assert_eq!(expected_parsed_bytes, 24);
+        assert_stopped(error, expected_parsed_bytes, |cause| {
+            matches!(cause, ParseError::InvalidSize)
+        });
+        assert!(parser.next().is_none());
+    }
+
+    #[fuchsia::test]
+    fn skipped_record_is_returned_in_parsed_bytes() {
+        // Put the bad record right after a record that is returned on its own, so that the call
+        // returning the error consumes only the bad record.
+        let bad_record = blob_with_name_past_end_of_record();
+        let mut session = SIMPLE_TRACE_FXT.to_vec();
+        session.extend_from_slice(&bad_record);
+        session.extend_from_slice(&SIMPLE_TRACE_FXT[8..]);
+        let mut parser = SessionParser::new(std::io::Cursor::new(session));
+
+        let mut records = vec![];
+        let mut errors = 0;
+        while let Some(record) = parser.next() {
+            match record {
+                Ok(record) => records.push(record),
+                Err(e) => {
+                    assert!(matches!(e, ParseError::InvalidSize), "unexpected error: {e:?}");
+                    assert_eq!(parser.parsed_bytes(), &bad_record[..]);
+                    assert_eq!(parser.record_range(), 0..bad_record.len());
+                    errors += 1;
+                }
+            }
+        }
+        assert_eq!(errors, 1);
+        let expected = expected_simple_trace_records().0;
+        assert_eq!(records, [expected.clone(), expected].concat());
+    }
+
+    #[fuchsia::test]
+    fn large_record_that_fails_to_parse_is_skipped_by_32_bit_size() {
+        const SIZE_WORDS: usize = 0x1000;
+        let mut header = crate::blob::LargeBlobHeader::empty();
+        header.set_large_record_type(1); // Large blob without metadata.
+        header.set_blob_format_type(BlobType::Data.into());
+        header.set_size_words(SIZE_WORDS as u32);
+        let header_word = u64::from_le_bytes(crate::header::TraceHeader::to_le_bytes(&header));
+        // A 12-bit size field would read as zero for this record.
+        assert_eq!(header_word & 0xFFF0, 0);
+
+        let mut words = vec![0u64; SIZE_WORDS];
+        words[0] = header_word;
+        words[1] = 0; // Format header: empty category and name.
+        words[2] = (SIZE_WORDS * 8) as u64; // Blob size is larger than the record.
+        let bad_record = words.as_bytes();
+
+        let session = simple_trace_with_record_after_magic(bad_record);
+        let mut parser = SessionParser::new(std::io::Cursor::new(session));
+
+        let error = parser.next().expect("should return an error").unwrap_err();
+        assert!(matches!(error, ParseError::InvalidSize), "unexpected error: {error:?}");
+        assert_eq!(&parser.parsed_bytes()[8..], bad_record);
+
+        let records = parser.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records, expected_simple_trace_records().0);
+    }
+
+    #[fuchsia::test]
+    fn truncated_large_record_header_stops_without_large_allocation() {
+        let mut header = crate::blob::LargeBlobHeader::empty();
+        header.set_large_record_type(1);
+        header.set_blob_format_type(BlobType::Data.into());
+        header.set_size_words(u32::MAX);
+        let header_bytes = crate::header::TraceHeader::to_le_bytes(&header);
+
+        let mut session = SIMPLE_TRACE_FXT[..8].to_vec();
+        session.extend_from_slice(&header_bytes);
+        let mut parser = SessionParser::new(std::io::Cursor::new(session));
+
+        let error = parser.next().expect("should return an error").unwrap_err();
+        assert_stopped(error, 8, |cause| matches!(cause, ParseError::TruncatedRecord));
+        assert!(parser.next().is_none());
+    }
+
+    #[fuchsia::test]
+    fn records_before_magic_number_are_errors() {
+        let mut header = crate::event::EventHeader::empty();
+        header.set_thread_ref(1);
+        let event = FxtBuilder::new(header).atom(42u64.to_le_bytes()).build();
+        let event = event.as_bytes();
+        let mut session = event.to_vec();
+        session.extend_from_slice(SIMPLE_TRACE_FXT);
+        let mut parser = SessionParser::new(std::io::Cursor::new(session));
+
+        let error = parser.next().expect("should return an error").unwrap_err();
+        assert!(matches!(error, ParseError::MissingMagicNumber), "unexpected error: {error:?}");
+        assert_eq!(parser.parsed_bytes(), event);
+
+        // The record before the magic number is consumed, so parsing continues after it.
+        let records = parser.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records, expected_simple_trace_records().0);
+    }
+
+    struct FailOnceReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        fail_at: usize,
+        failed: bool,
+    }
+
+    impl std::io::Read for FailOnceReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.failed && self.pos >= self.fail_at {
+                self.failed = true;
+                return Err(std::io::Error::other("transient read error"));
+            }
+            let end =
+                if !self.failed { self.fail_at.min(self.data.len()) } else { self.data.len() };
+            let available = &self.data[self.pos..end];
+            let to_copy = available.len().min(buf.len());
+            buf[..to_copy].copy_from_slice(&available[..to_copy]);
+            self.pos += to_copy;
+            Ok(to_copy)
+        }
+    }
+
+    impl futures::AsyncRead for FailOnceReader<'_> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(std::io::Read::read(self.get_mut(), buf))
+        }
+    }
+
+    #[fuchsia::test]
+    fn sync_reader_io_error_does_not_corrupt_buffer() {
+        // Test both at a record boundary (8, right after the magic number) and mid-record (12,
+        // with 4 buffered prefix bytes that must survive the transient error).
+        for fail_at in [8, 12] {
+            let reader = FailOnceReader { data: SIMPLE_TRACE_FXT, pos: 0, fail_at, failed: false };
+            let mut parser = SessionParser::new(reader);
+
+            let error = parser.next().expect("should return an error").unwrap_err();
+            assert!(matches!(error, ParseError::Io(_)), "fail_at={fail_at}: {error:?}");
+
+            // Continuing after a transient I/O error must not see artificial zero bytes or lose
+            // buffered prefix bytes.
+            let records = parser.collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(records, expected_simple_trace_records().0, "fail_at={fail_at}");
+        }
+    }
+
+    /// Parses `session` with `SessionParser::new_async`, feeding it a few bytes at a time.
+    async fn parse_async(session: Vec<u8>) -> Vec<Result<TraceRecord, ParseError>> {
+        let (mut send_chunks, recv_chunks) = futures::channel::mpsc::unbounded();
+        let (records, parse_task) = SessionParser::new_async(recv_chunks.into_async_read());
+        for chunk in session.chunks(3) {
+            send_chunks.send(Ok(chunk.to_vec())).await.unwrap();
+        }
+        drop(send_chunks);
+        let records = records.collect::<Vec<_>>().await;
+        assert_eq!(parse_task.await, vec![]);
+        records
+    }
+
+    #[fuchsia::test]
+    async fn async_malformed_blob_in_middle_is_skipped() {
+        let session = simple_trace_with_record_after_magic(&blob_with_name_past_end_of_record());
+        let mut results = parse_async(session).await.into_iter();
+
+        let error = results.next().expect("should return an error").unwrap_err();
+        assert!(matches!(error, ParseError::InvalidSize), "unexpected error: {error:?}");
+        let records = results.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records, expected_simple_trace_records().0);
+    }
+
+    #[fuchsia::test]
+    async fn async_zero_size_record_stops_parsing() {
+        let session = simple_trace_with_record_after_magic(&[0u8; 8]);
+        let mut results = parse_async(session).await.into_iter();
+
+        let error = results.next().expect("should return an error").unwrap_err();
+        assert_stopped(error, 8, |cause| matches!(cause, ParseError::InvalidSize));
+        assert!(results.next().is_none());
+    }
+
+    #[fuchsia::test]
+    async fn async_zero_size_record_stops_without_waiting_for_eof() {
+        let (mut send_chunks, recv_chunks) = futures::channel::mpsc::unbounded();
+        let (mut records, parse_task) = SessionParser::new_async(recv_chunks.into_async_read());
+
+        send_chunks.send(Ok(SIMPLE_TRACE_FXT[..8].to_vec())).await.unwrap();
+        send_chunks.send(Ok(vec![0u8; 8])).await.unwrap();
+
+        // Keep `send_chunks` open: the parser must report `Stopped` and end the stream without
+        // waiting for the writer to close.
+        let error = records.next().await.expect("should return an error").unwrap_err();
+        assert_stopped(error, 8, |cause| matches!(cause, ParseError::InvalidSize));
+        assert!(records.next().await.is_none());
+        assert_eq!(parse_task.await, vec![]);
+        drop(send_chunks);
+    }
+
+    #[fuchsia::test]
+    async fn async_reader_io_error_does_not_corrupt_buffer() {
+        for fail_at in [8, 12] {
+            let reader = FailOnceReader { data: SIMPLE_TRACE_FXT, pos: 0, fail_at, failed: false };
+            let (records, parse_task) = SessionParser::new_async(reader);
+
+            let mut results = records.collect::<Vec<_>>().await.into_iter();
+            let error = results.next().expect("should return an error").unwrap_err();
+            assert!(matches!(error, ParseError::Io(_)), "fail_at={fail_at}: {error:?}");
+            let parsed = results.collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(parsed, expected_simple_trace_records().0, "fail_at={fail_at}");
+            assert_eq!(parse_task.await, vec![]);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn async_next_is_cancel_safe_mid_record() {
+        use futures::FutureExt;
+
+        let (mut send_chunks, recv_chunks) = futures::channel::mpsc::unbounded();
+        let mut parser = SessionParser::from_reader(recv_chunks.into_async_read());
+
+        // Deliver the 8-byte magic record plus 4 bytes of the next record, then cancel
+        // `next_async()` while it is suspended waiting for the rest of that record.
+        send_chunks.send(Ok(SIMPLE_TRACE_FXT[..12].to_vec())).await.unwrap();
+        assert!(parser.next_async().now_or_never().is_none(), "should be pending mid-record");
+
+        // Feed the remaining bytes and verify resuming `next_async()` parses cleanly without
+        // zero-byte corruption.
+        send_chunks.send(Ok(SIMPLE_TRACE_FXT[12..].to_vec())).await.unwrap();
+        drop(send_chunks);
+
+        let mut records = vec![];
+        while let Some(res) = parser.next_async().await {
+            records.push(res.unwrap());
+        }
+        assert_eq!(records, expected_simple_trace_records().0);
+    }
+
+    #[fuchsia::test]
+    async fn async_truncated_trailing_record_stops_parsing() {
+        let mut session = SIMPLE_TRACE_FXT.to_vec();
+        // The header of a two word event record, without the second word.
+        session.extend_from_slice(&((2u64 << 4) | 4).to_le_bytes());
+        let mut results = parse_async(session).await;
+
+        let error = results.pop().expect("should return results").unwrap_err();
+        let records = results.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records, expected_simple_trace_records().0);
+        assert_stopped(error, SIMPLE_TRACE_FXT.len() as u64, |cause| {
+            matches!(cause, ParseError::TruncatedRecord)
+        });
     }
 
     fn expected_simple_trace_records() -> (Vec<TraceRecord>, Vec<ParseWarning>) {

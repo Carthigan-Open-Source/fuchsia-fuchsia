@@ -28,8 +28,8 @@ impl<R: std::io::Read> TraceIterator<R> {
     }
 }
 
-impl TraceIterator<std::io::Cursor<Vec<u8>>> {
-    fn from_bytes(bytes: Vec<u8>) -> Self {
+impl<'a> TraceIterator<std::io::Cursor<&'a [u8]>> {
+    fn from_bytes(bytes: &'a [u8]) -> Self {
         TraceIterator::new(std::io::Cursor::new(bytes))
     }
 }
@@ -72,11 +72,15 @@ impl RecordBytes {
 /// The function takes the parsed event record and its raw bytes and returns the original bytes
 /// or serialized words.
 /// This allows the function to examine the event record and modify it if needed.
+///
+/// If parsing stops early (`ParseError::Stopped`), the remaining unparsed bytes are appended
+/// unchanged and a warning is returned.
 fn process_event_records<F: FnMut(fxt::EventRecord, Vec<u8>) -> RecordBytes>(
-    input: Vec<u8>,
+    input: &[u8],
     mut process: F,
-) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
+) -> Result<(Vec<u8>, Option<String>)> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut stopped_warning = None;
     for r in TraceIterator::from_bytes(input) {
         match r {
             (Ok(TraceRecord::Event(event_record)), parsed_bytes, record_range) => {
@@ -89,10 +93,23 @@ fn process_event_records<F: FnMut(fxt::EventRecord, Vec<u8>) -> RecordBytes>(
                 };
                 output.extend_from_slice(process(event_record, record).as_bytes());
             }
+            (Err(fxt::ParseError::Stopped { parsed_bytes: offset, cause }), parsed_bytes, _) => {
+                output.extend_from_slice(&parsed_bytes);
+                let tail_start = usize::try_from(offset).unwrap_or(input.len()).min(input.len());
+                let tail = &input[tail_start..];
+                output.extend_from_slice(tail);
+                stopped_warning = Some(format!(
+                    "{}WARNING: stopped processing trace after {offset} bytes ({cause}); \
+                     preserving {} trailing byte(s) unmodified{}",
+                    color::Fg(color::Yellow),
+                    tail.len(),
+                    style::Reset
+                ));
+            }
             (_, parsed_bytes, _) => output.extend_from_slice(&parsed_bytes),
         }
     }
-    Ok(output)
+    Ok((output, stopped_warning))
 }
 
 /// Process a trace file.
@@ -133,11 +150,12 @@ pub fn process_trace_file(
     };
 
     // Read the trace into memory.
-    let trace = std::fs::read(&trace_file)?;
+    let mut trace = std::fs::read(&trace_file)?;
 
     // Process all of the event records.
     let mut modified = false;
-    let mut trace: Vec<u8> = process_event_records(trace, |event_record, parsed_bytes| {
+    let stopped_warning;
+    (trace, stopped_warning) = process_event_records(&trace, |event_record, parsed_bytes| {
         // This closure runs over every event record.
 
         // Count the event categories.
@@ -159,6 +177,9 @@ pub fn process_trace_file(
             RecordBytes::Raw(parsed_bytes)
         }
     })?;
+    if let Some(warning) = stopped_warning {
+        warning_list.push(warning);
+    }
 
     // Check that the categories which were specified were actually captured.
     if let Some(category_counter) = &mut category_counter {
@@ -193,7 +214,7 @@ pub fn process_trace_file(
 
         // If there are flows to fix up then run through the trace again:
         if !flow_state.is_empty() {
-            trace = process_event_records(trace, |event_record, parsed_bytes| {
+            (trace, _) = process_event_records(&trace, |event_record, parsed_bytes| {
                 let mut record = RecordBytes::Raw(parsed_bytes);
                 // If this is a flow event...
                 if let Some((flow_id, flow_stage)) = event_flow_info(&event_record) {
@@ -518,12 +539,14 @@ mod test {
         let mut trace = magic.to_vec();
         trace.extend_from_slice(event.as_bytes());
 
-        let unchanged = process_event_records(trace.clone(), |_, bytes| RecordBytes::Raw(bytes))
-            .expect("processing raw event");
+        let (unchanged, warning) =
+            process_event_records(&trace, |_, bytes| RecordBytes::Raw(bytes))
+                .expect("processing raw event");
         assert_eq!(unchanged, trace);
+        assert!(warning.is_none());
 
         let mut visited = false;
-        let rewritten = process_event_records(trace, |_, bytes| {
+        let (rewritten, warning) = process_event_records(&trace, |_, bytes| {
             visited = true;
             let (_, mut event) = RawEventRecord::parse(&bytes).expect("parsing event");
             event.name = StringRef::Inline("renamed");
@@ -531,9 +554,36 @@ mod test {
         })
         .expect("processing serialized event");
         assert!(visited);
+        assert!(warning.is_none());
         assert_eq!(&rewritten[..magic.len()], &magic);
         let (_, event) = RawEventRecord::parse(&rewritten[magic.len()..]).unwrap();
         assert_eq!(event.name, StringRef::Inline("renamed"));
+    }
+
+    #[fuchsia::test]
+    async fn test_process_event_records_preserves_tail_on_stopped() {
+        use fxt::event::EventHeader;
+        use fxt::fxt_builder::FxtBuilder;
+
+        let magic = [0x10, 0x00, 0x04, 0x46, 0x78, 0x54, 0x16, 0x00];
+        let mut header = EventHeader::empty();
+        header.set_event_type(0); // Instant event
+        header.set_thread_ref(1);
+        let event = FxtBuilder::new(header).atom(42u64.to_le_bytes()).build();
+        let zero_word = [0u8; 8];
+        let trailing = [0xAAu8; 16];
+
+        let mut trace = magic.to_vec();
+        trace.extend_from_slice(event.as_bytes());
+        trace.extend_from_slice(&zero_word);
+        trace.extend_from_slice(&trailing);
+
+        let (output, warning) = process_event_records(&trace, |_, bytes| RecordBytes::Raw(bytes))
+            .expect("stopped trace should preserve tail");
+        assert_eq!(output, trace);
+        let warning = warning.expect("should warn when parsing stops early");
+        assert!(warning.contains("stopped processing trace"), "unexpected warning: {warning}");
+        assert!(warning.contains("24 trailing byte(s)"), "unexpected warning: {warning}");
     }
 
     #[fuchsia::test]

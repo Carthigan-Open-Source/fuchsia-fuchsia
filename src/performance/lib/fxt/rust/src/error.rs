@@ -46,6 +46,19 @@ pub enum ParseError {
     /// We encountered an invalid length for a record.
     #[error("invalid length prefix encountered")]
     InvalidSize,
+
+    /// The trace session ended in the middle of a record.
+    #[error("trace session ended in the middle of a record")]
+    TruncatedRecord,
+
+    /// We stopped parsing before the end of the trace session because we couldn't find where the
+    /// next record starts. None of the bytes after `parsed_bytes` were parsed.
+    #[error("stopped parsing trace session after {parsed_bytes} bytes: {cause}")]
+    Stopped {
+        parsed_bytes: u64,
+        #[source]
+        cause: Box<ParseError>,
+    },
 }
 
 impl nom::error::ParseError<&[u8]> for ParseError {

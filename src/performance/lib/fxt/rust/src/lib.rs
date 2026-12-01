@@ -177,14 +177,28 @@ const LARGE_RECORD_TYPE: u8 = 15;
 pub const MAX_RECORD_SIZE_WORDS: usize = 0xFFF;
 
 impl<'a> RawTraceRecord<'a> {
-    fn parse(buf: &'a [u8]) -> ParseResult<'a, ParsedWithOriginalBytes<'a, Self>> {
-        use nom::combinator::map;
-        let base_header = BaseTraceHeader::parse(buf)?.1;
+    /// Returns the base header and declared size in bytes of the record starting at `buf`. Large
+    /// records store their size in bits 4..35 of the header instead of bits 4..15.
+    fn header_and_size_bytes(
+        buf: &'a [u8],
+    ) -> Result<(BaseTraceHeader, usize), nom::Err<ParseError>> {
+        let (_, base_header) = BaseTraceHeader::parse(buf)?;
         let size_bytes = if base_header.raw_type() == LARGE_RECORD_TYPE {
             crate::blob::LargeBlobHeader::parse(buf)?.1.size_words() as usize * 8
         } else {
             base_header.size_words() as usize * 8
         };
+        Ok((base_header, size_bytes))
+    }
+
+    /// Returns the size in bytes of the record starting at `buf`, as declared by its header.
+    fn size_bytes(buf: &'a [u8]) -> Result<usize, nom::Err<ParseError>> {
+        Self::header_and_size_bytes(buf).map(|(_, size_bytes)| size_bytes)
+    }
+
+    fn parse(buf: &'a [u8]) -> ParseResult<'a, ParsedWithOriginalBytes<'a, Self>> {
+        use nom::combinator::map;
+        let (base_header, size_bytes) = Self::header_and_size_bytes(buf)?;
         if size_bytes == 0 {
             return Err(nom::Err::Failure(ParseError::InvalidSize));
         }
@@ -217,7 +231,13 @@ impl<'a> RawTraceRecord<'a> {
             LOG_RECORD_TYPE => map(RawLogRecord::parse, |l| Self::Log(l)).parse(buf),
             LARGE_RECORD_TYPE => map(RawLargeBlobRecord::parse, |l| Self::LargeBlob(l)).parse(buf),
             raw_type => Ok((&[][..], Self::Unknown { raw_type })),
-        }?;
+        }
+        // The whole record is in `buf`, so running out of input here means that one of its fields
+        // claims to extend past the end of the record.
+        .map_err(|e| match e {
+            nom::Err::Incomplete(_) => nom::Err::Failure(ParseError::InvalidSize),
+            e => e,
+        })?;
 
         Ok((rem, ParsedWithOriginalBytes { parsed, bytes: buf }))
     }
@@ -233,7 +253,9 @@ impl<'a> RawTraceRecord<'a> {
 /// Take the first `unpadded_len` bytes from a buffer, returning a suffix beginning at the next
 /// world-aligned region and discarding padding bytes.
 fn take_n_padded<'a>(unpadded_len: usize, buf: &'a [u8]) -> ParseResult<'a, &'a [u8]> {
-    let padded_len = unpadded_len + word_padding(unpadded_len);
+    let padded_len = unpadded_len
+        .checked_add(word_padding(unpadded_len))
+        .ok_or(nom::Err::Failure(ParseError::InvalidSize))?;
     if padded_len > buf.len() {
         return Err(nom::Err::Incomplete(nom::Needed::Size(
             NonZero::new(padded_len - buf.len()).unwrap(),
@@ -274,5 +296,11 @@ mod tests {
         let (trailing, parsed) = take_n_padded(6, &[5, 5, 5, 5, 5, 5, 0, 0, 1, 1, 1, 1]).unwrap();
         assert_eq!(parsed, [5, 5, 5, 5, 5, 5]);
         assert_eq!(trailing, [1, 1, 1, 1],);
+    }
+
+    #[test]
+    fn take_overflowing_len_returns_invalid_size() {
+        let err = take_n_padded(usize::MAX, &[]).unwrap_err();
+        assert!(matches!(err, nom::Err::Failure(ParseError::InvalidSize)), "unexpected: {err:?}");
     }
 }
