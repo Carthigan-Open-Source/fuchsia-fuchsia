@@ -164,7 +164,7 @@
         },
         "PciBind": {
             "type": "object",
-            "description": "PCI bus bind rules matching vendor, device, class, subclass, interface, revision, and topology.",
+            "description": "PCI bus bind rules matching vendor, device, class, subclass, interface, and topology.",
             "properties": {
                 "vid": {
                     "$ref": "#/definitions/RuleValue",
@@ -186,10 +186,6 @@
                     "$ref": "#/definitions/RuleValue",
                     "description": "PCI Programming Interface Code (e.g. '0x01'). Matches fuchsia.BIND_PCI_INTERFACE."
                 },
-                "revision": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Device Revision ID (e.g. '0x04'). Matches fuchsia.BIND_PCI_REVISION."
-                },
                 "topo": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "PCI Bus Topology (e.g. '0x05'). Matches fuchsia.BIND_PCI_TOPO."
@@ -199,7 +195,7 @@
         },
         "UsbBind": {
             "type": "object",
-            "description": "USB bus bind rules matching vendor, product, class, subclass, protocol, and interface number.",
+            "description": "USB bus bind rules matching vendor, product, class, subclass, and protocol.",
             "properties": {
                 "vid": {
                     "$ref": "#/definitions/RuleValue",
@@ -220,14 +216,6 @@
                 "protocol": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "USB Protocol Code (e.g. 0). Matches fuchsia.BIND_USB_PROTOCOL."
-                },
-                "interface_number": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "USB Interface Number (e.g. 1). Matches fuchsia.BIND_USB_INTERFACE_NUMBER."
-                },
-                "interface": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "Alias for interface_number."
                 },
                 "bind_protocol": {
                     "type": "string",

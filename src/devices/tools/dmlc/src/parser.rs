@@ -19,7 +19,6 @@ pub struct PciBind {
     pub class: Option<Value>,
     pub subclass: Option<Value>,
     pub interface: Option<Value>,
-    pub revision: Option<Value>,
     pub topo: Option<Value>,
 }
 
@@ -31,8 +30,6 @@ pub struct UsbBind {
     pub class: Option<Value>,
     pub subclass: Option<Value>,
     pub protocol: Option<Value>,
-    #[serde(alias = "interface")]
-    pub interface_number: Option<Value>,
     pub bind_protocol: Option<String>,
 }
 

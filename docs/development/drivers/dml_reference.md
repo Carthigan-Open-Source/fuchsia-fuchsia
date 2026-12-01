@@ -360,7 +360,7 @@ fuchsia.COMPATIBLE == "fuchsia,gpio-buttons";
 
 ### 4.2 PCI bus
 
-PCI devices match on PCI vendor, device, class, subclass, interface, revision, or topology:
+PCI devices match on PCI vendor, device, class, subclass, interface, or topology:
 
 Note: Legacy flat PCI fields (`pci_class`, `pci_subclass`, `pci_interface`) are rejected by `dmlc`. Always use the structured `pci: { ... }` block.
 
@@ -373,7 +373,6 @@ bind: {
     class: "fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL",
     subclass: "0x05",
     interface: "0x01",
-    revision: "0x04",
     topo: "0x05"
   }
 }
@@ -388,13 +387,12 @@ fuchsia.BIND_PCI_DID == 0x1234;
 fuchsia.BIND_PCI_CLASS == fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL;
 fuchsia.BIND_PCI_SUBCLASS == 0x05;
 fuchsia.BIND_PCI_INTERFACE == 0x01;
-fuchsia.BIND_PCI_REVISION == 0x04;
 fuchsia.BIND_PCI_TOPO == 0x05;
 ```
 
 ### 4.3 USB bus
 
-USB interfaces and devices match on USB vendor, product, class, subclass, protocol, and interface number:
+USB interfaces and devices match on USB vendor, product, class, subclass, and protocol:
 
 ```json5
 bind: {
@@ -404,7 +402,6 @@ bind: {
     class: "fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE",
     subclass: "0x02",
     protocol: 0,
-    interface_number: 1,
     bind_protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE"
   }
 }
@@ -419,7 +416,6 @@ fuchsia.BIND_USB_PID == 0x1234;
 fuchsia.BIND_USB_CLASS == fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE;
 fuchsia.BIND_USB_SUBCLASS == 0x02;
 fuchsia.BIND_USB_PROTOCOL == 0;
-fuchsia.BIND_USB_INTERFACE_NUMBER == 1;
 ```
 
 ### 4.4 ACPI bus

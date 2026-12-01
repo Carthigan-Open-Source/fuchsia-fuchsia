@@ -324,7 +324,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
     keys.push(("BIND_PCI_CLASS".to_string(), 0x0102));
     keys.push(("BIND_PCI_SUBCLASS".to_string(), 0x0103));
     keys.push(("BIND_PCI_INTERFACE".to_string(), 0x0104));
-    keys.push(("BIND_PCI_REVISION".to_string(), 0x0105));
     keys.push(("BIND_PCI_TOPO".to_string(), 0x0107));
 
     // usb binding variables at 0x02XX
@@ -334,7 +333,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
     keys.push(("BIND_USB_CLASS".to_string(), 0x0202));
     keys.push(("BIND_USB_SUBCLASS".to_string(), 0x0203));
     keys.push(("BIND_USB_PROTOCOL".to_string(), 0x0204));
-    keys.push(("BIND_USB_INTERFACE_NUMBER".to_string(), 0x0205));
 
     // Platform bus binding variables at 0x03XX
     keys.push(("BIND_PLATFORM_DEV_VID".to_string(), 0x0300));
@@ -400,7 +398,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0102 => Some("fuchsia.BIND_PCI_CLASS"),
         0x0103 => Some("fuchsia.BIND_PCI_SUBCLASS"),
         0x0104 => Some("fuchsia.BIND_PCI_INTERFACE"),
-        0x0105 => Some("fuchsia.BIND_PCI_REVISION"),
         0x0107 => Some("fuchsia.BIND_PCI_TOPO"),
 
         // USB binding variables at 0x02XX.
@@ -409,7 +406,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
         0x0202 => Some("fuchsia.BIND_USB_CLASS"),
         0x0203 => Some("fuchsia.BIND_USB_SUBCLASS"),
         0x0204 => Some("fuchsia.BIND_USB_PROTOCOL"),
-        0x0205 => Some("fuchsia.BIND_USB_INTERFACE_NUMBER"),
 
         // Platform bus binding variables at 0x03XX.
         0x0300 => Some("fuchsia.BIND_PLATFORM_DEV_VID"),
@@ -456,7 +452,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
         "fuchsia.BIND_PCI_CLASS" => Some(0x0102),
         "fuchsia.BIND_PCI_SUBCLASS" => Some(0x0103),
         "fuchsia.BIND_PCI_INTERFACE" => Some(0x0104),
-        "fuchsia.BIND_PCI_REVISION" => Some(0x0105),
         "fuchsia.BIND_PCI_TOPO" => Some(0x0107),
 
         // USB binding variables at 0x02XX.
@@ -465,7 +460,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
         "fuchsia.BIND_USB_CLASS" => Some(0x0202),
         "fuchsia.BIND_USB_SUBCLASS" => Some(0x0203),
         "fuchsia.BIND_USB_PROTOCOL" => Some(0x0204),
-        "fuchsia.BIND_USB_INTERFACE_NUMBER" => Some(0x0205),
 
         // Platform bus binding variables at 0x03XX
         "fuchsia.BIND_PLATFORM_DEV_VID" => Some(0x0300),

@@ -171,8 +171,6 @@ zx_status_t UsbComposite::AddInterface(const usb_interface_descriptor_t* interfa
                          static_cast<uint32_t>((*interface)->usb_subclass())),
       fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
                          static_cast<uint32_t>((*interface)->usb_protocol())),
-      fdf::MakeProperty2(bind_fuchsia::USB_INTERFACE_NUMBER,
-                         static_cast<uint32_t>(interface_desc->b_interface_number)),
   };
 
   return PublishInterface(std::move(*interface), name, std::move(props));
@@ -205,8 +203,6 @@ zx_status_t UsbComposite::AddInterfaceAssoc(const usb_interface_assoc_descriptor
                          static_cast<uint32_t>((*interface)->usb_subclass())),
       fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
                          static_cast<uint32_t>((*interface)->usb_protocol())),
-      fdf::MakeProperty2(bind_fuchsia::USB_INTERFACE_NUMBER,
-                         static_cast<uint32_t>(assoc_desc->b_first_interface)),
   };
 
   return PublishInterface(std::move(*interface), name, std::move(props));

@@ -184,9 +184,6 @@ fn generate_simple_bind_statements_excluding(
         if let Some(interface) = &pci.interface {
             emit_property_rule(&mut content, "fuchsia.BIND_PCI_INTERFACE", interface)?;
         }
-        if let Some(revision) = &pci.revision {
-            emit_property_rule(&mut content, "fuchsia.BIND_PCI_REVISION", revision)?;
-        }
         if let Some(topo) = &pci.topo {
             emit_property_rule(&mut content, "fuchsia.BIND_PCI_TOPO", topo)?;
         }
@@ -212,13 +209,6 @@ fn generate_simple_bind_statements_excluding(
         }
         if let Some(protocol) = &usb.protocol {
             emit_property_rule(&mut content, "fuchsia.BIND_USB_PROTOCOL", protocol)?;
-        }
-        if let Some(interface_number) = &usb.interface_number {
-            emit_property_rule(
-                &mut content,
-                "fuchsia.BIND_USB_INTERFACE_NUMBER",
-                interface_number,
-            )?;
         }
     }
     if let Some(node_name) = &bind.node_name {
@@ -963,7 +953,6 @@ mod tests {
                 class: Some(Value::String("0x01".to_string())),
                 subclass: Some(Value::String("0x02".to_string())),
                 interface: Some(Value::String("0x03".to_string())),
-                revision: Some(Value::String("0x04".to_string())),
                 topo: Some(Value::String("0x05".to_string())),
             }),
             ..Default::default()
@@ -974,7 +963,6 @@ mod tests {
         assert!(content.contains("fuchsia.BIND_PCI_CLASS == 0x01;\n"));
         assert!(content.contains("fuchsia.BIND_PCI_SUBCLASS == 0x02;\n"));
         assert!(content.contains("fuchsia.BIND_PCI_INTERFACE == 0x03;\n"));
-        assert!(content.contains("fuchsia.BIND_PCI_REVISION == 0x04;\n"));
         assert!(content.contains("fuchsia.BIND_PCI_TOPO == 0x05;\n"));
     }
 
@@ -1005,7 +993,6 @@ mod tests {
                 class: Some(Value::String("0x01".to_string())),
                 subclass: Some(Value::String("0x02".to_string())),
                 protocol: Some(Value::Number(0.into())),
-                interface_number: Some(Value::Number(1.into())),
                 bind_protocol: None,
             }),
             ..Default::default()
@@ -1016,7 +1003,6 @@ mod tests {
         assert!(content.contains("fuchsia.BIND_USB_CLASS == 0x01;\n"));
         assert!(content.contains("fuchsia.BIND_USB_SUBCLASS == 0x02;\n"));
         assert!(content.contains("fuchsia.BIND_USB_PROTOCOL == 0;\n"));
-        assert!(content.contains("fuchsia.BIND_USB_INTERFACE_NUMBER == 1;\n"));
     }
 
     #[test]

@@ -17,7 +17,6 @@ struct CompositeInfo {
   uint32_t class_id;
   uint32_t subclass;
   uint32_t program_interface;
-  uint32_t revision_id;
 
   uint32_t segment_group;
   uint32_t bus_id;

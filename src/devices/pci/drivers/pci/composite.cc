@@ -26,7 +26,6 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
       fdf::MakeAcceptBindRule(bind_fuchsia::PCI_CLASS, info.class_id),
       fdf::MakeAcceptBindRule(bind_fuchsia::PCI_SUBCLASS, info.subclass),
       fdf::MakeAcceptBindRule(bind_fuchsia::PCI_INTERFACE, info.program_interface),
-      fdf::MakeAcceptBindRule(bind_fuchsia::PCI_REVISION, info.revision_id),
       fdf::MakeAcceptBindRule(bind_fuchsia::PCI_TOPO, kPciBindTopo),
       fdf::MakeAcceptBindRule(bind_fuchsia_pci::SEGMENT, info.segment_group),
   };
@@ -38,7 +37,6 @@ fuchsia_driver_framework::CompositeNodeSpec CreateCompositeNodeSpec(const Compos
       fdf::MakeProperty2(bind_fuchsia::PCI_CLASS, info.class_id),
       fdf::MakeProperty2(bind_fuchsia::PCI_SUBCLASS, info.subclass),
       fdf::MakeProperty2(bind_fuchsia::PCI_INTERFACE, info.program_interface),
-      fdf::MakeProperty2(bind_fuchsia::PCI_REVISION, info.revision_id),
       fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, kPciBindTopo),
       fdf::MakeProperty2(bind_fuchsia_pci::SEGMENT, info.segment_group),
   };

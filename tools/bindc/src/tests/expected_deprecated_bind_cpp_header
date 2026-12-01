@@ -34,8 +34,6 @@ static const char PCI_SUBCLASS[] = "fuchsia.BIND_PCI_SUBCLASS";
 
 static const char PCI_INTERFACE[] = "fuchsia.BIND_PCI_INTERFACE";
 
-static const char PCI_REVISION[] = "fuchsia.BIND_PCI_REVISION";
-
 static const char PCI_TOPO[] = "fuchsia.BIND_PCI_TOPO";
 
 static const char USB_VID[] = "fuchsia.BIND_USB_VID";
@@ -47,8 +45,6 @@ static const char USB_CLASS[] = "fuchsia.BIND_USB_CLASS";
 static const char USB_SUBCLASS[] = "fuchsia.BIND_USB_SUBCLASS";
 
 static const char USB_PROTOCOL[] = "fuchsia.BIND_USB_PROTOCOL";
-
-static const char USB_INTERFACE_NUMBER[] = "fuchsia.BIND_USB_INTERFACE_NUMBER";
 
 static const char PLATFORM_DEV_VID[] = "fuchsia.BIND_PLATFORM_DEV_VID";
 
