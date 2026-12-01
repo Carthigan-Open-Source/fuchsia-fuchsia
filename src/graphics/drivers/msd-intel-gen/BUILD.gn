@@ -66,8 +66,8 @@ driver_bind_rules("msd_intel_bind") {
   dml_label = ":msd-intel-gen-dml"
   tests = "tests/bind_tests.json"
   deps = [
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.intel.platform",
-    "//src/devices/bind/fuchsia.intel.platform.gpucore",
   ]
 }
 
@@ -75,8 +75,8 @@ driver_bind_rules("msd_intel_test_bind") {
   bind_output = "msd_intel_test.bindbc"
   dml_label = ":msd_intel_test-dml"
   deps = [
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.intel.platform",
-    "//src/devices/bind/fuchsia.intel.platform.gpucore",
   ]
 }
 

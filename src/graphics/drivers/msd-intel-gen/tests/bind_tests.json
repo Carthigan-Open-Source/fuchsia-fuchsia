@@ -1,14 +1,14 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.intel.platform.gpucore.BIND_PROTOCOL.DEVICE"
+            "fuchsia.COMPATIBLE": "\"fuchsia,intel-gpu-core\""
         },
         "expected": "match",
         "name": "Match"
     },
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE"
+            "fuchsia.COMPATIBLE": "\"fuchsia,wrong-compatible\""
         },
         "expected": "abort",
         "name": "No match"

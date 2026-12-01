@@ -37,7 +37,6 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/intel/platform/gpucore/cpp/bind.h>
 #include <ddktl/device.h>
 #include <gtest/gtest.h>
 
@@ -296,11 +295,10 @@ bool IsIntelGpuCoreNode(const DeviceNode& node) {
   return properties.end() !=
          std::find_if(properties.begin(), properties.end(),
                       [](const fuchsia_driver_framework::NodeProperty2& property) {
-                        if (!property.value().int_value().has_value())
+                        if (!property.value().string_value().has_value())
                           return false;
-                        return property.key() == bind_fuchsia::PROTOCOL &&
-                               property.value().int_value().value() ==
-                                   bind_fuchsia_intel_platform_gpucore::BIND_PROTOCOL_DEVICE;
+                        return property.key() == bind_fuchsia::COMPATIBLE &&
+                               property.value().string_value().value() == "fuchsia,intel-gpu-core";
                       });
 }
 

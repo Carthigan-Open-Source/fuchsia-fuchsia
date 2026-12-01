@@ -22,7 +22,6 @@
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/intel/platform/gpucore/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 
 #include "src/graphics/display/drivers/intel-display/intel-display.h"
@@ -295,8 +294,7 @@ zx::result<> IntelDisplayDriver::InitGpuCoreNode(const std::optional<std::string
   }
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> node_properties = {
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
-                         bind_fuchsia_intel_platform_gpucore::BIND_PROTOCOL_DEVICE),
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,intel-gpu-core"),
   };
   const std::vector<fuchsia_driver_framework::Offer> node_offers =
       gpu_compat_server_.CreateOffers2();

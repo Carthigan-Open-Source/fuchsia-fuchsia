@@ -6,6 +6,6 @@
     include: [ "//src/graphics/drivers/msd-intel-gen/meta/msd_intel.shard.cml" ],
     program: {
         binary: "driver/libmsd_intel_test.so",
-        bind: { banjo: "fuchsia.intel.platform.gpucore.BIND_PROTOCOL.DEVICE" },
+        bind: { compat: "fuchsia,intel-gpu-core" },
     },
 }
