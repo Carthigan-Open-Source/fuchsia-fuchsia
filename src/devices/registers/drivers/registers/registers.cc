@@ -303,13 +303,15 @@ zx::result<> RegistersDevice::MapMmio(fuchsia_hardware_registers::Mask::Tag& tag
 }
 
 static zx::result<fuchsia_hardware_registers::Metadata> ConvertMetadata(
-    const registers_metadata::RegistersMetadata& generic) {
+    const registers_metadata::Metadata& generic) {
   fuchsia_hardware_registers::Metadata metadata;
   std::vector<fuchsia_hardware_registers::RegistersMetadataEntry> registers;
 
   for (const auto& r : generic.registers) {
     fuchsia_hardware_registers::RegistersMetadataEntry entry;
-    entry.name(r.name);
+    if (r.name.has_value()) {
+      entry.name(*r.name);
+    }
     entry.mmio_id(r.mmio_id);
 
     std::vector<fuchsia_hardware_registers::MaskEntry> masks;
@@ -370,11 +372,11 @@ zx::result<> RegistersDevice::Start(fdf::DriverContext context) {
     zx::result generic_res = pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>(
         "fuchsia.hardware.registers.Metadata");
     if (generic_res.is_ok()) {
-      auto parsed = registers_metadata::RegistersMetadata::Parse(generic_res.value());
+      auto parsed = registers_metadata::Metadata::Parse(generic_res.value());
       if (parsed) {
         for (const auto& r : parsed->registers) {
-          if (r.id.has_value()) {
-            register_ids_[r.name] = *r.id;
+          if (r.id.has_value() && r.name.has_value()) {
+            register_ids_[*r.name] = *r.id;
           }
         }
         auto converted = ConvertMetadata(*parsed);

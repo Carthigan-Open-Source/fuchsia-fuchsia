@@ -7,72 +7,51 @@
     capabilities: [
         {
             service: "fuchsia.hardware.registers.Service",
-            metadata: {
-                id: "fuchsia.hardware.registers.Metadata",
-                schema: {
-                    $schema: "http://json-schema.org/draft-07/schema#",
+            defs: {
+                MaskEntry: {
                     type: "object",
                     properties: {
-                        registers: {
-                            type: "array",
-                            items: { $ref: "#/definitions/RegistersMetadataEntry" },
-                        },
+                        offset: { type: "uint64" },
+                        size: { type: "uint32" },
+                        mask: { type: "uint64" },
+                        count: { type: "uint32" },
+                        overlap_check: { type: "bool" },
                     },
-                    required: [ "registers" ],
-                    definitions: {
-                        RegistersMetadataEntry: {
-                            type: "object",
-                            properties: {
-                                name: { type: "string" },
-                                id: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                mmio_id: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                masks: {
-                                    type: "array",
-                                    items: { $ref: "#/definitions/MaskEntry" },
-                                },
-                            },
-                            required: [
-                                "masks",
-                                "mmio_id",
-                                "name",
-                            ],
-                        },
-                        MaskEntry: {
-                            type: "object",
-                            properties: {
-                                offset: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                size: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                mask: {
-                                    type: "integer",
-                                    fuchsia_type: "uint64",
-                                },
-                                count: {
-                                    type: "integer",
-                                    fuchsia_type: "uint32",
-                                },
-                                overlap_check: { type: "boolean" },
-                            },
-                            required: [
-                                "mask",
-                                "offset",
-                                "size",
-                            ],
-                        },
-                    },
+                    required: [
+                        "mask",
+                        "offset",
+                        "size",
+                    ],
                 },
             },
+            constraints: {
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                id: { type: "uint32" },
+                mmio_id: { type: "uint32" },
+                masks: {
+                    type: "vector",
+                    element: { ref: "#/defs/MaskEntry" },
+                    max_count: "MAX",
+                },
+            },
+            required: [
+                "masks",
+                "mmio_id",
+            ],
+        },
+        {
+            driver_config: "fuchsia.hardware.registers.Metadata",
+            properties: {
+                registers: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.registers.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+            required: [ "registers" ],
         },
     ],
     use: [
