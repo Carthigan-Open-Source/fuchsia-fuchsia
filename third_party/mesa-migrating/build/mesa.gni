@@ -146,7 +146,7 @@ template("mesa_python_stdout_to_file_action") {
   }
 }
 
-mako_python_path = rebase_path("//third_party/mako")
+mako_python_path = rebase_path("//third_party/mako", root_build_dir)
 
 # Executes a python script with PYTHONPATH=${mako_python_path}
 #
@@ -182,7 +182,7 @@ template("mesa_python_action") {
 
                # Some file that we can use as a signal that the other files
                # in mako_python_path have changed.
-               "${mako_python_path}/doc/build/changelog.rst",
+               "//third_party/mako/doc/build/changelog.rst",
              ] + third_party_mako_srcs
 
     if (defined(invoker.inputs)) {

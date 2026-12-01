@@ -88,7 +88,7 @@ mesa_python_action("spirv_info") {
 
   args = [
     "--json",
-    rebase_path(src_dir) + "/spirv.core.grammar.json",
+    rebase_path(src_dir, root_build_dir) + "/spirv.core.grammar.json",
     "--out-c",
     rebase_path(target_gen_dir, root_build_dir) + "/$out_c",
     "--out-h",
@@ -103,7 +103,7 @@ mesa_python_action("vtn_gather_types") {
   outputs = [ "$target_gen_dir/$output_name" ]
   inputs = [ "$src_dir/spirv.core.grammar.json" ]
   args = [
-    rebase_path(src_dir) + "/spirv.core.grammar.json",
+    rebase_path(src_dir, root_build_dir) + "/spirv.core.grammar.json",
     rebase_path(target_gen_dir, root_build_dir) + "/$output_name",
   ]
 }
@@ -115,7 +115,7 @@ mesa_python_action("vtn_generator_ids_h") {
   outputs = [ "$target_gen_dir/$output_name" ]
   inputs = [ "$src_dir/spir-v.xml" ]
   args = [
-    rebase_path(src_dir) + "/spir-v.xml",
+    rebase_path(src_dir, root_build_dir) + "/spir-v.xml",
     rebase_path(target_gen_dir, root_build_dir) + "/$output_name",
   ]
 }

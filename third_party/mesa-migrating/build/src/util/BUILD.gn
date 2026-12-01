@@ -336,7 +336,7 @@ mesa_python_action("driconf_static") {
   inputs = [ "$src_dir/00-mesa-defaults.conf" ]
   outputs = [ "$target_gen_dir/$output_name" ]
   args = [
-    rebase_path(src_dir) + "/00-mesa-defaults.conf",
+    rebase_path(src_dir, root_build_dir) + "/00-mesa-defaults.conf",
     rebase_path(target_gen_dir, root_build_dir) + "/$output_name",
   ]
 }
