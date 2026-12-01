@@ -98,6 +98,7 @@
                 "fuchsia.net.http.Loader",
                 "fuchsia.paver.Paver",
                 "fuchsia.pkg.http.Client",
+                "fuchsia.update.CommitStatusProvider",
             ],
             from: "parent",
             to: "#pkg-recovery",

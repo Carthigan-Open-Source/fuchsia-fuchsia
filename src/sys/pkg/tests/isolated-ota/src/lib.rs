@@ -65,6 +65,32 @@ impl TestExecutor<TestResult> for IsolatedOtaTestExecutor {
 
         let pkg_component =
             realm_builder.add_child("pkg", "#meta/pkg.cm", ChildOptions::new()).await.unwrap();
+        let null_update_committer = realm_builder
+            .add_child(
+                "null-update-committer",
+                "#meta/null-update-committer.cm",
+                ChildOptions::new(),
+            )
+            .await
+            .unwrap();
+        realm_builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::protocol_by_name("fuchsia.logger.LogSink"))
+                    .from(Ref::parent())
+                    .to(&null_update_committer),
+            )
+            .await
+            .unwrap();
+        realm_builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::protocol_by_name("fuchsia.update.CommitStatusProvider"))
+                    .from(&null_update_committer)
+                    .to(&pkg_component),
+            )
+            .await
+            .unwrap();
         realm_builder
             .add_route(
                 Route::new()

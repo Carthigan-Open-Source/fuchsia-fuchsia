@@ -49,6 +49,11 @@
             to: "#system_recovery",
         },
         {
+            protocol: "fuchsia.update.CommitStatusProvider",
+            from: "#system-update",
+            to: "#system_recovery",
+        },
+        {
             config: [
                 "fuchsia.pkgcache.UseDriverBlobPaging",
                 "fuchsia.recovery.android.TopMargin",

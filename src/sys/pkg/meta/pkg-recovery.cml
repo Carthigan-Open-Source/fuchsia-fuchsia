@@ -23,14 +23,6 @@
             name: "system-updater",
             url: "#meta/system-updater.cm",
         },
-        {
-            // TODO(https://fxbug.dev/42144087) investigate how isolated-ota should work with
-            // commits. GC is traditionally blocked on the previous updated being committed. Here,
-            // we relax this restriction because it does not make sense for recovery, and use a null
-            // system-update-committer that always reports the system is committed.
-            name: "null-update-committer",
-            url: "#meta/null-update-committer.cm",
-        },
     ],
     capabilities: [
         {
@@ -207,6 +199,7 @@
             protocol: [
                 "fuchsia.metrics.MetricEventLoggerFactory",
                 "fuchsia.pkg.http.Client",
+                "fuchsia.update.CommitStatusProvider",
             ],
             from: "parent",
             to: "#pkg-cache",
@@ -243,11 +236,6 @@
         },
 
         // Routes between children
-        {
-            protocol: "fuchsia.update.CommitStatusProvider",
-            from: "#null-update-committer",
-            to: "#pkg-cache",
-        },
         {
             protocol: [ "fuchsia.pkg.PackageCache" ],
             from: "#pkg-cache",

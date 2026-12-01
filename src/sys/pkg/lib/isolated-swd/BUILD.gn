@@ -17,7 +17,6 @@ isolated_swd_components = [
   "//src/sys/pkg/bin/pkg-cache:component",
   "//src/sys/pkg/bin/pkg-resolver:component",
   "//src/sys/pkg/bin/system-updater:component",
-  "//src/sys/pkg/bin/null-update-committer",
 ]
 
 # Stays in GN because `isolated_swd_components` are GN-only.
