@@ -6,7 +6,6 @@
 #include <fidl/fuchsia.device/cpp/wire.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/diagnostics/reader/cpp/archive_reader.h>
 #include <lib/driver-integration-test/fixture.h>
 #include <lib/fdio/directory.h>
@@ -33,9 +32,6 @@ class InspectTestCase : public gtest::RealLoopFixture {
     IsolatedDevmgr::Args args;
     board_test::DeviceEntry dev = {};
     strlcpy(dev.name, kPlatformDeviceName, sizeof(dev.name));
-    dev.vid = PDEV_VID_TEST;
-    dev.pid = PDEV_PID_INSPECT_TEST;
-    dev.did = 0;
     args.device_list.push_back(dev);
 
     ASSERT_EQ(ZX_OK, IsolatedDevmgr::Create(&args, &devmgr_));

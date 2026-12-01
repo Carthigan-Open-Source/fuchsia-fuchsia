@@ -28,7 +28,7 @@ namespace driver_integration_test {
 class IsolatedDevmgr {
  public:
   struct Args {
-    // A list of vid/pid/did triplets to spawn in their own devhosts.
+    // A list of platform devices to spawn in their own devhosts.
     fbl::Vector<board_test::DeviceEntry> device_list;
     std::vector<fuchsia::driver::test::DriverLog> log_level;
 

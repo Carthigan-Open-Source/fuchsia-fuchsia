@@ -4,7 +4,6 @@
 
 #include <fidl/fuchsia.hardware.test/cpp/wire.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver-integration-test/fixture.h>
 #include <lib/fdio/fd.h>
 #include <lib/fdio/fdio.h>
@@ -15,8 +14,8 @@
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
 
-#include <vector>
 #include <sstream>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -60,9 +59,6 @@ TEST(FidlDDKDispatcherTest, SyncTransactionHandleTest) {
 
   board_test::DeviceEntry entry = {};
   strlcpy(entry.name, kPlatformDeviceName, sizeof(entry.name));
-  entry.vid = PDEV_VID_TEST;
-  entry.pid = PDEV_PID_DDKFIDL_TEST;
-  entry.did = PDEV_DID_TEST_DDKFIDL;
   std::ostringstream device_fs;
   device_fs << "sys/platform/" << kPlatformDeviceName << "/ddk-fidl";
   CheckTransaction(entry, device_fs.str().c_str());
@@ -74,9 +70,6 @@ TEST(FidlDDKDispatcherTest, AsyncTransactionHandleTest) {
 
   board_test::DeviceEntry entry = {};
   strlcpy(entry.name, kPlatformDeviceName, sizeof(entry.name));
-  entry.vid = PDEV_VID_TEST;
-  entry.pid = PDEV_PID_DDKFIDL_TEST;
-  entry.did = PDEV_DID_TEST_DDKASYNCFIDL;
   std::ostringstream device_fs;
   device_fs << "sys/platform/" << kPlatformDeviceName << "/ddk-async-fidl";
   CheckTransaction(entry, device_fs.str().c_str());

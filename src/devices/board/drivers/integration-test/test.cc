@@ -11,7 +11,6 @@
 #include <lib/ddk/device.h>
 #include <lib/ddk/driver.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -50,9 +49,6 @@ class TestBoard : public TestBoardType {
                     CreateDeviceCompleter::Sync& completer) override {
     fpbus::Node device = {};
     device.name() = request->entry.name.get();
-    device.vid() = request->entry.vid;
-    device.pid() = request->entry.pid;
-    device.did() = request->entry.did;
     if (!request->entry.name.empty()) {
       device.properties() = {
           {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE,
@@ -145,9 +141,6 @@ zx_status_t TestBoard::FetchAndDeserialize() {
     // Create the device.
     fpbus::Node device = {};
     device.name() = entry.name;
-    device.vid() = entry.vid;
-    device.pid() = entry.pid;
-    device.did() = entry.did;
     if (entry.name[0] != '\0') {
       device.properties() = {
           {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, std::string("fuchsia,") + entry.name)}};

@@ -344,9 +344,6 @@ zx_status_t IsolatedDevmgr::Create(Args* args, IsolatedDevmgr* out) {
     const fidl::WireResult result = client->CreateDevice({
         .name = fidl::StringView::FromExternal(device.name),
         .metadata = fidl::VectorView<uint8_t>::FromExternal(metadata),
-        .vid = device.vid,
-        .pid = device.pid,
-        .did = device.did,
     });
     if (!result.ok()) {
       return result.status();

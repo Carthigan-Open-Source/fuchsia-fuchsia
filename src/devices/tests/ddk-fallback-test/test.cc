@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver-integration-test/fixture.h>
 #include <lib/fdio/directory.h>
 #include <zircon/syscalls.h>
@@ -19,9 +18,6 @@ class FallbackTest : public zxtest::Test {
   void LaunchDevmgr(IsolatedDevmgr::Args args) {
     board_test::DeviceEntry dev = {};
     strlcpy(dev.name, kPlatformDeviceName, sizeof(dev.name));
-    dev.vid = PDEV_VID_TEST;
-    dev.pid = PDEV_PID_FALLBACK_TEST;
-    dev.did = 0;
     args.device_list.push_back(dev);
 
     zx_status_t status = IsolatedDevmgr::Create(&args, &devmgr_);

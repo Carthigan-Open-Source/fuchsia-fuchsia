@@ -15,12 +15,6 @@ static constexpr size_t kNameLengthMax = 32;
 
 struct DeviceEntry {
   char name[kNameLengthMax];
-  // BIND_PLATFORM_DEV_VID`
-  uint32_t vid;
-  // BIND_PLATFORM_DEV_PID`
-  uint32_t pid;
-  // BIND_PLATFORM_DEV_DID`
-  uint32_t did;
 
   // Below metadata is passed on to the device with the
   // fuchsia.board.test/PdevMetadataTypeIdentifier FIDL metadata type identifier.

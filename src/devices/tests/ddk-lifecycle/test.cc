@@ -7,7 +7,6 @@
 #include <fidl/fuchsia.device/cpp/wire.h>
 #include <fidl/fuchsia.hardware.serial/cpp/wire.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver-integration-test/fixture.h>
 #include <lib/fdio/cpp/caller.h>
 #include <lib/fdio/directory.h>
@@ -34,9 +33,6 @@ class LifecycleTest : public zxtest::Test {
 
     board_test::DeviceEntry dev = {};
     strlcpy(dev.name, kPlatformDeviceName, sizeof(dev.name));
-    dev.vid = PDEV_VID_TEST;
-    dev.pid = PDEV_PID_LIFECYCLE_TEST;
-    dev.did = 0;
     args.device_list.push_back(dev);
 
     zx_status_t status = IsolatedDevmgr::Create(&args, &devmgr_);

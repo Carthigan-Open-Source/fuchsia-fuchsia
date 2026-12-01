@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.board.test/cpp/wire.h>
 #include <fidl/fuchsia.device.manager.test/cpp/wire.h>
 #include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver-integration-test/fixture.h>
 #include <lib/fdio/fd.h>
 #include <lib/fdio/fdio.h>
@@ -33,13 +32,10 @@ class IsolatedDevMgrTest : public zxtest::Test {
   static const std::vector<uint8_t> kMetadata2;
   static const board_test::DeviceEntry kDeviceEntry2;
 
-  static board_test::DeviceEntry CreateEntry(const char* name, uint32_t vid, uint32_t pid,
-                                             uint32_t did, cpp20::span<const uint8_t> metadata) {
+  static board_test::DeviceEntry CreateEntry(const char* name,
+                                             cpp20::span<const uint8_t> metadata) {
     board_test::DeviceEntry entry = {};
     strlcpy(entry.name, name, sizeof(entry.name));
-    entry.vid = vid;
-    entry.pid = pid;
-    entry.did = did;
     entry.metadata_size = metadata.size();
     entry.metadata = metadata.data();
     return entry;
@@ -76,13 +72,11 @@ class IsolatedDevMgrTest : public zxtest::Test {
 
 const std::vector<uint8_t> IsolatedDevMgrTest::kMetadata1 = {1, 2, 3, 4, 5};
 const board_test::DeviceEntry IsolatedDevMgrTest::kDeviceEntry1 = IsolatedDevMgrTest::CreateEntry(
-    IsolatedDevMgrTest::kPlatformDeviceName1, PDEV_VID_TEST, PDEV_PID_METADATA_TEST,
-    PDEV_DID_TEST_CHILD_1, IsolatedDevMgrTest::kMetadata1);
+    IsolatedDevMgrTest::kPlatformDeviceName1, IsolatedDevMgrTest::kMetadata1);
 
 const std::vector<uint8_t> IsolatedDevMgrTest::kMetadata2 = {7, 6, 5, 4, 3, 2, 1};
 const board_test::DeviceEntry IsolatedDevMgrTest::kDeviceEntry2 = IsolatedDevMgrTest::CreateEntry(
-    IsolatedDevMgrTest::kPlatformDeviceName2, PDEV_VID_TEST, PDEV_PID_METADATA_TEST,
-    PDEV_DID_TEST_CHILD_2, IsolatedDevMgrTest::kMetadata2);
+    IsolatedDevMgrTest::kPlatformDeviceName2, IsolatedDevMgrTest::kMetadata2);
 
 TEST_F(IsolatedDevMgrTest, MetadataOneDriverTest) {
   // Set the driver arguments.
