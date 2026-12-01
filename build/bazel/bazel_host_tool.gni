@@ -13,6 +13,12 @@ _temp = {
 _host_tools_dir = _temp.host_tools_dir
 _host_tools_base_path_override = _temp.host_tools_base_path_override
 
+_clang_temp = {
+  import("//build/config/clang/clang_prefix.gni")
+}
+_clang_prefix = _clang_temp.clang_prefix
+_rebased_clang_prefix = _clang_temp.rebased_clang_prefix
+
 # Host tool output locations
 #
 # Infra expects every host tool to exist in both the base host toolchain's
@@ -306,12 +312,14 @@ template("bazel_host_tool") {
       }
       not_needed(invoker, "*")
     } else {
-      # Regular build: build the tool with Bazel, then copy the binary and its
-      # companion files from the Bazel output tree into each directory in
-      # `_output_dirs`, where GN dependents and `tool_paths.json` expect them:
-      # this toolchain's `root_out_dir`, `bazel_host_tool_root_out_dir` when a
-      # variant redirects host executables (see "Host tool output locations"
-      # above), and `host_tools_dir` when `install_host_tool` is set.
+      # Regular build: build the unstripped tool with Bazel into
+      # `exe.unstripped/` (matching GN's host toolchain convention so debug
+      # symbols remain available for symbolization), then strip ELF binaries
+      # into each directory in `_output_dirs`, where GN dependents and
+      # `tool_paths.json` expect them: this toolchain's `root_out_dir`,
+      # `bazel_host_tool_root_out_dir` when a variant redirects host
+      # executables (see "Host tool output locations" above), and
+      # `host_tools_dir` when `install_host_tool` is set.
       _output_dirs = [ root_out_dir ]
       if (bazel_host_tool_root_out_dir != root_out_dir) {
         _output_dirs += [ bazel_host_tool_root_out_dir ]
@@ -320,7 +328,12 @@ template("bazel_host_tool") {
         _output_dirs += [ _host_tools_dir ]
       }
 
-      bazel_build_action(target_name) {
+      _main_target = target_name
+      _unstripped_target = "${target_name}.unstripped"
+      _strip_target = "${target_name}.strip"
+      _unstripped_binary = "${root_out_dir}/exe.unstripped/${_output_name}"
+
+      bazel_build_action(_unstripped_target) {
         forward_variables_from(invoker,
                                "*",
                                [
@@ -333,11 +346,11 @@ template("bazel_host_tool") {
                                  "testonly",
                                  "visibility",
                                ])
-        forward_variables_from(invoker,
-                               [
-                                 "testonly",
-                                 "visibility",
-                               ])
+        forward_variables_from(invoker, [ "testonly" ])
+        visibility = [
+          ":${_main_target}",
+          ":${_strip_target}",
+        ]
 
         bazel_config = "host"
 
@@ -354,14 +367,13 @@ template("bazel_host_tool") {
         # `root_out_dir` and `host_tools_dir` directly.
         ninja_base_dir = root_build_dir
 
-        copy_outputs = []
+        copy_outputs = [
+          {
+            bazel = invoker.bazel_output_path
+            ninja = rebase_path(_unstripped_binary, root_build_dir)
+          },
+        ]
         foreach(_dir, _output_dirs) {
-          copy_outputs += [
-            {
-              bazel = invoker.bazel_output_path
-              ninja = rebase_path("${_dir}/${_output_name}", root_build_dir)
-            },
-          ]
           foreach(_companion_file, _companion_files) {
             copy_outputs += [
               {
@@ -372,7 +384,44 @@ template("bazel_host_tool") {
             ]
           }
         }
+      }
 
+      action(_strip_target) {
+        forward_variables_from(invoker, [ "testonly" ])
+        visibility = [ ":${_main_target}" ]
+        script = "//build/bazel/scripts/strip_host_tool.py"
+        inputs = [
+          _unstripped_binary,
+          "${_clang_prefix}/llvm-objcopy",
+        ]
+        outputs = []
+        args = [
+          "--objcopy",
+          "${_rebased_clang_prefix}/llvm-objcopy",
+          "--input",
+          rebase_path(_unstripped_binary, root_build_dir),
+        ]
+        foreach(_dir, _output_dirs) {
+          _stripped_output = "${_dir}/${_output_name}"
+          outputs += [ _stripped_output ]
+          args += [
+            "--output",
+            rebase_path(_stripped_output, root_build_dir),
+          ]
+        }
+        deps = [ ":${_unstripped_target}" ]
+      }
+
+      group(_main_target) {
+        forward_variables_from(invoker,
+                               [
+                                 "testonly",
+                                 "visibility",
+                               ])
+        public_deps = [
+          ":${_strip_target}",
+          ":${_unstripped_target}",
+        ]
         metadata = _metadata
       }
     }

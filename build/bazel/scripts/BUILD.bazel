@@ -15,6 +15,7 @@ exports_files([
     "generate_fx_host_tool.py",
     "generate_host_test_wrapper.py",
     "runfiles_utils.py",
+    "strip_host_tool.py",
 ])
 
 py_library(
@@ -302,4 +303,20 @@ host_py_test(
     srcs = ["update_no_workspace_bazel_vendor_dir_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":update_no_workspace_bazel_vendor_dir"],
+)
+
+# Only needed by strip_host_tool_test in Bazel; GN invokes strip_host_tool.py directly.
+# @bazel2gn:skip
+py_library(
+    name = "strip_host_tool",
+    srcs = ["strip_host_tool.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "strip_host_tool_test",
+    srcs = ["strip_host_tool_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__subpackages__"],
+    deps = [":strip_host_tool"],
 )

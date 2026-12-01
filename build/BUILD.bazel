@@ -16,6 +16,7 @@ test_suite(
         "//build/assembly/tools/mos_tool:host_tests",
         "//build/bazel/scripts:fetch_cipd_prebuilt_test",
         "//build/bazel/scripts:generate_fx_host_tool_test",
+        "//build/bazel/scripts:strip_host_tool_test",
         "//build/fidl/tests:host_tests",
         "//build/go:verify_golden_go_proto_file_test",
         "//build/resultstore:host_tests",

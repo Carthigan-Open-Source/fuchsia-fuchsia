@@ -114,7 +114,7 @@ create_test_atom_info(
     atom_build_deps = [],
     atom_files_map_generated_files = {},
     atom_files_map_source_files = {
-        "tools/x64/ffx_tools/ffx-test-tool": "//build/bazel/bazel_idk/tests:test_ffx_tool_versioned",
+        "tools/x64/ffx_tools/ffx-test-tool": "//build/bazel/bazel_idk/tests:test_ffx_tool_stripped",
         "tools/x64/ffx_tools/ffx-test-tool.json": "//build/bazel/bazel_idk/tests:test_ffx_tool_metadata",
     },
     atoms_depset_as_list = [],

@@ -6,6 +6,7 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool", "go_binary_host_tool", "rustc_binary_host_tool")
+load("//build/bazel/rules/host:strip_binary.bzl", "strip_host_binary")
 load(":idk_atom.bzl", "idk_atom")
 load(
     ":idk_common.bzl",
@@ -54,6 +55,14 @@ def _idk_host_tool_atom_impl(
         testonly = False,
     )
 
+    stripped_tool_name = name + "_stripped"
+    strip_host_binary(
+        name = stripped_tool_name,
+        binary = tool,
+        target_compatible_with = target_compatible_with,
+        visibility = visibility,
+    )
+
     idk_atom(
         name = name,
         idk_name = idk_name,
@@ -63,7 +72,7 @@ def _idk_host_tool_atom_impl(
         category = category,
         stable = True,
         api_area = api_area,
-        files_map = {idk_path: tool},
+        files_map = {idk_path: ":" + stripped_tool_name},
         atom_build_deps = [],
         additional_prebuild_info = json_encode_dict_values(additional_prebuild_info_values),
         visibility = get_atom_visibility(visibility),

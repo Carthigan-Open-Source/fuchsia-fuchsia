@@ -5,6 +5,7 @@
 """Rule for defining IDK ffx subtools."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:strip_binary.bzl", "strip_host_binary")
 load("//src/developer/ffx/build:ffx_tool.bzl", "ffx_tool")
 load(":idk_atom.bzl", "idk_atom")
 load(
@@ -58,6 +59,15 @@ def _idk_ffx_tool_impl(
         testonly = testonly,
     )
 
+    stripped_name = name + "_stripped"
+    strip_host_binary(
+        name = stripped_name,
+        binary = ":" + name + "_versioned",
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = visibility,
+        testonly = testonly,
+    )
+
     idk_atom(
         name = name + "_idk",
         idk_name = idk_name,
@@ -68,7 +78,7 @@ def _idk_ffx_tool_impl(
         stable = True,
         api_area = "Developer",
         files_map = {
-            idk_path: ":" + name + "_versioned",
+            idk_path: ":" + stripped_name,
             metadata_path: ":" + name + "_metadata",
         },
         atom_build_deps = [],

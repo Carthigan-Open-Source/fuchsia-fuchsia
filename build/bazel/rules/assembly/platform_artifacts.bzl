@@ -19,6 +19,11 @@ load(
     "validate_fuchsia_sdk_only",
 )
 load("//build/bazel/platforms/transitions:transitions.bzl", "sdk_to_platform_transition")
+load(
+    "//build/bazel/rules/host:strip_binary.bzl",
+    "STRIP_HOST_BINARY_ATTRS",
+    "strip_host_binary_action",
+)
 
 visibility(["//build/bazel/assembly/assembly_input_bundles", "//bundles/assembly"])
 
@@ -77,8 +82,12 @@ def _platform_artifacts_impl(ctx):
     ]
 
     for tool in host_tools:
-        inputs.append(tool)
-        args.add("--tools", tool)
+        stripped_tool = ctx.actions.declare_file(
+            ctx.label.name + "/stripped_tools/" + tool.basename,
+        )
+        strip_host_binary_action(ctx, src = tool, output = stripped_tool)
+        inputs.append(stripped_tool)
+        args.add("--tools", stripped_tool)
 
     ctx.actions.run(
         inputs = inputs,
@@ -139,7 +148,7 @@ platform_artifacts = rule(
             executable = True,
             cfg = "exec",
         ),
-    } | FUCHSIA_PLATFORM_ONLY_ATTRS,
+    } | FUCHSIA_PLATFORM_ONLY_ATTRS | STRIP_HOST_BINARY_ATTRS,
 )
 
 def _platform_artifacts_from_fuchsia_platform_impl(ctx):
