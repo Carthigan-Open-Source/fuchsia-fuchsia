@@ -17,18 +17,15 @@
 #include <vector>
 
 #include "src/developer/forensics/feedback_data/constants.h"
+#include "src/developer/forensics/feedback_data/system_log_recorder/log_files.h"
 #include "src/developer/forensics/utils/log_format.h"
-#include "src/developer/forensics/utils/numbered_entries.h"
 #include "src/lib/files/directory.h"
 #include "src/lib/files/file.h"
-#include "src/lib/files/path.h"
 
 namespace forensics {
 namespace feedback_data {
 namespace system_log_recorder {
 namespace {
-
-constexpr size_t kFirstFileNumber = 0u;
 
 struct PostProcessResult {
   std::string logs;
@@ -235,10 +232,7 @@ fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_
     return fit::error(ReaderError::kIoError);
   }
 
-  // Only read the files the writer created, which are named after their number. The lower the
-  // number, the older the file.
-  const std::vector<uint64_t> file_nums =
-      GetNumberedEntries(logs_dir, EntryType::kFile, SortOrder::kAscending);
+  const std::vector<LogFile> log_files = GetLogFiles(logs_dir, LogOrder::kOldestFirst);
 
   std::string uncompressed_log;
   uncompressed_log.reserve(max_decompressed_size.ToBytes());
@@ -247,9 +241,8 @@ fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_
   buffer.reserve(max_decompressed_size.ToBytes());
 
   uint64_t total_compressed_log_size{0};
-  for (const uint64_t file_num : file_nums) {
-    const std::string path = files::JoinPath(logs_dir, std::to_string(file_num));
-    if (!files::ReadFileToString(path, &buffer)) {
+  for (const LogFile& log_file : log_files) {
+    if (!files::ReadFileToString(log_file.path, &buffer)) {
       continue;
     }
 
@@ -281,7 +274,7 @@ fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_
   return fit::ok(ConcatenateResult{
       .logs = std::move(post_processed.logs),
       .compression_ratio = static_cast<float>(decimal_ratio) / 10.0f,
-      .is_at_capacity = !file_nums.empty() && file_nums.front() > kFirstFileNumber,
+      .is_at_capacity = !log_files.empty() && log_files.front().number > kFirstLogFileNumber,
       .message_count = post_processed.message_count,
       .deduplicated_message_count = post_processed.deduplicated_message_count,
       .first_timestamp = post_processed.first_timestamp,
@@ -293,12 +286,9 @@ std::optional<zx::time_boot> ApproximateLastTimestamp(const std::string& logs_di
                                                       Decoder* decoder) {
   // Check the files from newest to oldest because the newest file may not have a timestamp yet,
   // e.g., right after the writer started a new file.
-  const std::vector<uint64_t> file_nums =
-      GetNumberedEntries(logs_dir, EntryType::kFile, SortOrder::kDescending);
-  for (const uint64_t file_num : file_nums) {
+  for (const LogFile& log_file : GetLogFiles(logs_dir, LogOrder::kNewestFirst)) {
     std::string encoded_log;
-    if (!files::ReadFileToString(files::JoinPath(logs_dir, std::to_string(file_num)),
-                                 &encoded_log)) {
+    if (!files::ReadFileToString(log_file.path, &encoded_log)) {
       continue;
     }
 

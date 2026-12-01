@@ -45,7 +45,7 @@ source_set("previous_boot_logs") {
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/utils:numbered_entries",
+    "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
     "//src/lib/files",
   ]
 }

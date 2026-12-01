@@ -82,9 +82,6 @@ class SystemLogWriter {
   // boots and the current boot until within |max_num_files_|.
   void StartNewFile();
 
-  // Returns the path the |file_num|'th file created.
-  std::string Path(size_t file_num) const;
-
   // Returns true if a cache purge was detected.
   bool RecreateDirectoryIfCachePurged();
 
@@ -96,7 +93,7 @@ class SystemLogWriter {
   const StorageSize total_log_size_;
   std::unique_ptr<Decoder> decoder_;
 
-  std::deque<size_t> file_queue_;
+  std::deque<uint64_t> file_queue_;
   std::deque<std::string> previous_boot_file_queue_;
 
   bool recovering_from_purge_;

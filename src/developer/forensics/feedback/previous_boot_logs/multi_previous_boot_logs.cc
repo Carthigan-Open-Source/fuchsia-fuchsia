@@ -17,7 +17,7 @@
 
 #include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback/previous_boot_logs/boot_info.h"
-#include "src/developer/forensics/utils/numbered_entries.h"
+#include "src/developer/forensics/feedback_data/system_log_recorder/log_files.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
 
@@ -75,13 +75,14 @@ void MultiPreviousBootLogs::ForceCompletion(const uint64_t ticket, const Error e
 std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
     const zx::time_boot now) {
   // Walk newest-first to keep the most recent boots and accumulate prior-boot uptime as we go.
-  const std::vector<uint64_t> seqs =
-      GetNumberedEntries(previous_logs_dir_, EntryType::kDirectory, SortOrder::kDescending);
+  const std::vector<std::string> boot_dirs =
+      feedback_data::system_log_recorder::GetPreviousBootDirs(
+          previous_logs_dir_, feedback_data::system_log_recorder::LogOrder::kNewestFirst);
 
   zx::duration prior_uptime_sum = zx::sec(0);
   std::vector<RetainedBoot> boots;
 
-  for (const uint64_t seq : seqs) {
+  for (const std::string& dir : boot_dirs) {
     if (boots.size() >= max_previous_boots_) {
       break;
     }
@@ -92,7 +93,6 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
       break;
     }
 
-    std::string dir = files::JoinPath(previous_logs_dir_, std::to_string(seq));
     const std::optional<BootInfo> info = ReadBootInfo(dir);
     if (!info.has_value()) {
       // A missing or corrupt boot_info.json means this boot is invalid (e.g. incomplete rotation),
@@ -102,7 +102,7 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
     }
 
     boots.push_back(RetainedBoot{
-        .dir = std::move(dir),
+        .dir = dir,
         .expires_at = expires_at,
     });
 
@@ -117,8 +117,8 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
   // Delete oldest-to-newest so an invalid or expired newer boot stays on disk as a barrier if
   // deleting an older boot fails or power is lost mid-prune.
   bool deleted_all_invalid = true;
-  for (size_t i = seqs.size(); i > boots.size(); --i) {
-    if (!DeleteBootDir(files::JoinPath(previous_logs_dir_, std::to_string(seqs[i - 1])))) {
+  for (size_t i = boot_dirs.size(); i > boots.size(); --i) {
+    if (!DeleteBootDir(boot_dirs[i - 1])) {
       deleted_all_invalid = false;
       break;
     }
@@ -128,8 +128,7 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
   // no log files left. A log-less boot in the middle must stay so its boot_info.json uptime keeps
   // the age chain intact for older boots that still have logs.
   if (deleted_all_invalid) {
-    while (!boots.empty() &&
-           GetNumberedEntries(boots.back().dir, EntryType::kFile, SortOrder::kAscending).empty()) {
+    while (!boots.empty() && !feedback_data::system_log_recorder::HasLogFiles(boots.back().dir)) {
       if (!DeleteBootDir(boots.back().dir)) {
         break;
       }

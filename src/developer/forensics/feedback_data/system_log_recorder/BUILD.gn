@@ -65,17 +65,29 @@ source_set("src") {
   ]
 
   deps = [
+    ":log_files",
     ":reader",
     "encoding:production",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/utils:numbered_entries",
     "//src/developer/forensics/utils:purge_memory",
     "//src/developer/forensics/utils:vmo",
     "//src/lib/files",
     "//src/lib/fxl",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/trace",
+  ]
+}
+
+source_set("log_files") {
+  sources = [
+    "log_files.cc",
+    "log_files.h",
+  ]
+
+  deps = [
+    "//src/developer/forensics/utils:numbered_entries",
+    "//src/lib/files",
   ]
 }
 
@@ -94,10 +106,10 @@ source_set("reader") {
   ]
 
   deps = [
+    ":log_files",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/utils:logs",
-    "//src/developer/forensics/utils:numbered_entries",
     "//src/lib/files",
     "//src/lib/fsl",
     "//third_party/re2",

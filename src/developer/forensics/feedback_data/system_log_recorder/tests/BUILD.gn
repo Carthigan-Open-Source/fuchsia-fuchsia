@@ -9,6 +9,20 @@ import("//build/testing/cc_test_executable.gni")
 ###############################################################################
 # EXECUTABLES
 ###############################################################################
+cc_test_executable("log_files_unittest_exe") {
+  testonly = true
+
+  sources = [ "log_files_unittest.cc" ]
+
+  deps = [
+    "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/lib/files",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 cc_test_executable("log_message_store_unittest_exe") {
   testonly = true
 
@@ -132,6 +146,13 @@ cc_test_executable("writer_unittest_exe") {
 ###############################################################################
 # COMPONENTS
 ###############################################################################
+fuchsia_unittest_component("log_files_unittest") {
+  deps = [
+    ":log_files_unittest_exe",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+}
+
 fuchsia_unittest_component("log_message_store_unittest") {
   deps = [ ":log_message_store_unittest_exe" ]
 }
@@ -170,6 +191,7 @@ fuchsia_unittest_component("writer_unittest") {
 ###############################################################################
 fuchsia_test_package("system-log-recorder-tests") {
   test_components = [
+    ":log_files_unittest",
     ":log_message_store_unittest",
     ":lz4_encoding_unittest",
     ":reader_unittest",

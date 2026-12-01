@@ -15,19 +15,19 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <utility>
 
+#include "src/developer/forensics/feedback_data/system_log_recorder/log_files.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/reader.h"
-#include "src/developer/forensics/utils/numbered_entries.h"
 #include "src/developer/forensics/utils/vmo.h"
 #include "src/lib/files/directory.h"
-#include "src/lib/files/path.h"
 
 namespace forensics {
 namespace feedback_data {
 namespace system_log_recorder {
 namespace {
 
-// Returns the paths of the log files in the numbered boot directories of |previous_logs_dir|,
+// Returns the paths of the log files in the previous boot directories of |previous_logs_dir|,
 // ordered from the oldest boot to the newest boot and from the oldest file to the newest file
 // within each boot.
 std::deque<std::string> GetPreviousBootFiles(const std::optional<std::string>& previous_logs_dir) {
@@ -36,12 +36,10 @@ std::deque<std::string> GetPreviousBootFiles(const std::optional<std::string>& p
   }
 
   std::deque<std::string> paths;
-  for (const uint64_t seq :
-       GetNumberedEntries(*previous_logs_dir, EntryType::kDirectory, SortOrder::kAscending)) {
-    const std::string boot_dir = files::JoinPath(*previous_logs_dir, std::to_string(seq));
-    for (const uint64_t file_num :
-         GetNumberedEntries(boot_dir, EntryType::kFile, SortOrder::kAscending)) {
-      paths.push_back(files::JoinPath(boot_dir, std::to_string(file_num)));
+  for (const std::string& boot_dir :
+       GetPreviousBootDirs(*previous_logs_dir, LogOrder::kOldestFirst)) {
+    for (LogFile& log_file : GetLogFiles(boot_dir, LogOrder::kOldestFirst)) {
+      paths.push_back(std::move(log_file.path));
     }
   }
 
@@ -70,9 +68,8 @@ SystemLogWriter::SystemLogWriter(const std::string& logs_dir, const size_t max_n
 
   // Get the numbers the previous writer assigned to the files, sorted such that the oldest files
   // will be deleted first. There should only be previous files in case of a component restart.
-  for (const uint64_t file_num :
-       GetNumberedEntries(logs_dir_, EntryType::kFile, SortOrder::kAscending)) {
-    file_queue_.push_back(file_num);
+  for (const LogFile& log_file : GetLogFiles(logs_dir_, LogOrder::kOldestFirst)) {
+    file_queue_.push_back(log_file.number);
   }
 
   StartNewFile();
@@ -115,7 +112,7 @@ void SystemLogWriter::StartNewFile() {
     return;
   }
 
-  const size_t next_file_num = (file_queue_.empty()) ? 0u : file_queue_.back() + 1;
+  const uint64_t next_file_num = file_queue_.empty() ? kFirstLogFileNumber : file_queue_.back() + 1;
   while (previous_boot_file_queue_.size() + file_queue_.size() >= max_num_files_) {
     TRACE_DURATION("feedback:io", "SystemLogWriter::RemoveFile");
     if (!previous_boot_file_queue_.empty()) {
@@ -123,7 +120,7 @@ void SystemLogWriter::StartNewFile() {
       std::remove(previous_boot_file_queue_.front().c_str());
       previous_boot_file_queue_.pop_front();
     } else {
-      std::remove(Path(file_queue_.front()).c_str());
+      std::remove(LogFilePath(logs_dir_, file_queue_.front()).c_str());
       file_queue_.pop_front();
     }
   }
@@ -136,8 +133,8 @@ void SystemLogWriter::StartNewFile() {
   }
 
   TRACE_DURATION("feedback:io", "SystemLogWriter::OpenFile");
-  current_file_descriptor_.reset(
-      open(Path(next_file_num).c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR));
+  current_file_descriptor_.reset(open(LogFilePath(logs_dir_, next_file_num).c_str(),
+                                      O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR));
 }
 
 SystemLogWriter::WriteResult SystemLogWriter::Write(const LogMessageStore::ConsumeResult& result) {
@@ -212,10 +209,6 @@ SystemLogWriter::FlushAndReadLogsResult SystemLogWriter::FlushAndReadLogs(
       }),
       .cache_purged = cache_purged,
   };
-}
-
-std::string SystemLogWriter::Path(const size_t file_num) const {
-  return files::JoinPath(logs_dir_, std::to_string(file_num));
 }
 
 }  // namespace system_log_recorder
