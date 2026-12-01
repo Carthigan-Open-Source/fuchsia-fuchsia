@@ -91,7 +91,7 @@ def _verify_fx_test_realms_impl(ctx):
     test_info = ctx.attr.test[FuchsiaTestInfo]
     actual_realms = {
         c.component_name: c.realm or ""
-        for c in test_info.test_components
+        for c in test_info.packaged_test.test_components
     }
     if actual_realms != ctx.attr.expected_realms:
         fail(
@@ -103,7 +103,7 @@ def _verify_fx_test_realms_impl(ctx):
     return []
 
 verify_fx_test_realms = rule(
-    doc = "Verifies the `realm` values on `FuchsiaTestInfo.test_components` of an `fx_test()` target.",
+    doc = "Verifies the `realm` values on `FuchsiaTestInfo.packaged_test.test_components` of an `fx_test()` target.",
     implementation = _verify_fx_test_realms_impl,
     attrs = {
         "test": attr.label(
@@ -153,7 +153,7 @@ def _verify_fx_test_unstripped_binaries_impl(ctx):
     return []
 
 verify_fx_test_unstripped_binaries = rule(
-    doc = "Verifies `FuchsiaTestInfo.unstripped_binaries`, packaged `dest_paths`, and `DefaultInfo.files` of an `fx_test()` target.",
+    doc = "Verifies `FuchsiaTestInfo.unstripped_binaries`, packaged `dest_paths`, and `DefaultInfo.files` of an `fx_test()` or `fx_bootfs_test()` target.",
     implementation = _verify_fx_test_unstripped_binaries_impl,
     attrs = {
         "test": attr.label(
@@ -163,6 +163,33 @@ verify_fx_test_unstripped_binaries = rule(
         ),
         "expected_basenames": attr.string_list(
             doc = "Expected basenames of the unstripped binaries.",
+            mandatory = True,
+        ),
+    },
+)
+
+def _verify_fx_bootfs_test_info_impl(ctx):
+    test_info = ctx.attr.test[FuchsiaTestInfo]
+    if test_info.bootfs_test == None or test_info.packaged_test != None:
+        fail("Expected FuchsiaTestInfo with `bootfs_test` set and `packaged_test` unset.")
+    if test_info.bootfs_test.test_path != ctx.attr.expected_test_path:
+        fail("Expected test_path '{}', got '{}'.".format(
+            ctx.attr.expected_test_path,
+            test_info.bootfs_test.test_path,
+        ))
+    return []
+
+verify_fx_bootfs_test_info = rule(
+    doc = "Verifies `FuchsiaTestInfo.bootfs_test` of an `fx_bootfs_test()` target.",
+    implementation = _verify_fx_bootfs_test_info_impl,
+    attrs = {
+        "test": attr.label(
+            doc = "The `fx_bootfs_test()` target to verify.",
+            providers = [FuchsiaTestInfo],
+            mandatory = True,
+        ),
+        "expected_test_path": attr.string(
+            doc = "Expected `/boot/test/<name>` path.",
             mandatory = True,
         ),
     },

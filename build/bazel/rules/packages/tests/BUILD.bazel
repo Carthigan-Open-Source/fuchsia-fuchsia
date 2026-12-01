@@ -35,11 +35,13 @@ load("//build/bazel/rules/rust:defs.bzl", "rustc_dylib", "rustc_library", "rustc
 load(
     "//build/bazel/rules/testing:defs.bzl",
     "analysis_failure_test",
+    "verify_fx_bootfs_test_info",
     "verify_fx_test_environments",
     "verify_fx_test_realms",
     "verify_fx_test_unstripped_binaries",
     "verify_runner_shard",
 )
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
     "//build/bazel/rules/testing:fx_test_environment.bzl",
@@ -49,7 +51,11 @@ load(
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 load("//build/testing/environments:device_types.bzl", "device_types")
 load(":fx_bootfs_files_package_test.bzl", "verify_bootfs_files_package")
-load(":fx_test_validation_tests.bzl", "fx_test_validation_tests")
+load(
+    ":fx_test_validation_tests.bzl",
+    "fx_bootfs_test_validation_tests",
+    "fx_test_validation_tests",
+)
 load(":gn_visibility_test.bzl", "gn_visibility_test")
 load(
     ":package_validation_tests.bzl",
@@ -638,14 +644,28 @@ filegroup(
     name = "build_only_tests",
     testonly = True,
     srcs = [
+        ":example_bootfs_test",
+        ":example_bootfs_test_custom",
+        ":example_bootfs_test_rust",
+        ":example_bootfs_test_unconstrained",
         ":example_build_only_test",
         ":example_test",
         ":example_test_with_custom_environments",
         ":example_test_with_environments",
         ":example_test_with_internet_environment",
         ":example_test_with_selected_environments",
+        ":fx_bootfs_test_validation_tests",
         ":fx_test_validation_tests",
         ":package_validation_tests",
+        ":verify_example_bootfs_test",
+        ":verify_example_bootfs_test_custom",
+        ":verify_example_bootfs_test_custom_environments",
+        ":verify_example_bootfs_test_default_environments",
+        ":verify_example_bootfs_test_rust",
+        ":verify_example_bootfs_test_rust_default_environments",
+        ":verify_example_bootfs_test_target_compatible_with",
+        ":verify_example_bootfs_test_unconstrained_target_compatible_with",
+        ":verify_example_bootfs_test_unstripped_binaries",
         ":verify_example_build_only_test",
         ":verify_example_test_default_environments",
         ":verify_example_test_with_custom_environments",
@@ -710,6 +730,7 @@ filegroup(
         ":verify_example_bootfs_files_package_full_target_compatible_with",
         ":verify_example_bootfs_files_package_resources_only",
         ":verify_example_bootfs_files_package_unconstrained_target_compatible_with",
+        ":verify_example_bootfs_test_package",
         ":verify_example_cc_test_unittest_package_unstripped_binaries",
         ":verify_example_cc_test_unstripped_binaries",
         ":verify_example_compiled_manifest_paths",
@@ -2005,4 +2026,146 @@ verify_target_compatible_with(
     name = "verify_example_bootfs_files_package_unconstrained_target_compatible_with",
     expected = [],
     target = ":example_bootfs_files_package_unconstrained",
+)
+
+# Tests `fx_bootfs_test()` with C++ and Rust binaries, default and custom
+# `test_name`, environments, and packaging via
+# `fx_bootfs_files_package(resources = [...])`.
+fx_bootfs_test(
+    name = "example_bootfs_test",
+    binary = ":example_test_bin",
+    build_only = True,
+)
+
+verify_fx_bootfs_test_info(
+    name = "verify_example_bootfs_test",
+    testonly = True,
+    expected_test_path = "/boot/test/example_bootfs_test",
+    test = ":example_bootfs_test",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_bootfs_test_default_environments",
+    testonly = True,
+    expected_build_only = True,
+    expected_environments = [],
+    test = ":example_bootfs_test",
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_bootfs_test_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_bootfs_test",
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_test_target_compatible_with",
+    testonly = True,
+    expected = ["@platforms//os:fuchsia"],
+    target = ":example_bootfs_test",
+)
+
+fx_bootfs_test(
+    name = "example_bootfs_test_custom",
+    binary = ":example_test_bin",
+    environments = ["//build/testing/environments:aemu_env"],
+    tags = ["manual"],
+    test_name = "custom-bootfs-test",
+)
+
+verify_fx_bootfs_test_info(
+    name = "verify_example_bootfs_test_custom",
+    testonly = True,
+    expected_test_path = "/boot/test/custom-bootfs-test",
+    test = ":example_bootfs_test_custom",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_bootfs_test_custom_environments",
+    testonly = True,
+    expected_environments = [
+        {"dimensions": {"device_type": device_types.aemu}},
+    ],
+    test = ":example_bootfs_test_custom",
+)
+
+fx_bootfs_test(
+    name = "example_bootfs_test_rust",
+    binary = ":example_rust_shared_lib_dep_test_bin",
+    tags = ["manual"],
+    test_name = "renamed_rust_bootfs_test",
+)
+
+verify_fx_bootfs_test_info(
+    name = "verify_example_bootfs_test_rust",
+    testonly = True,
+    expected_test_path = "/boot/test/renamed_rust_bootfs_test",
+    test = ":example_bootfs_test_rust",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_bootfs_test_rust_default_environments",
+    testonly = True,
+    expected_environments = [],
+    test = ":example_bootfs_test_rust",
+)
+
+fx_bootfs_test(
+    name = "example_bootfs_test_unconstrained",
+    binary = ":example_test_bin",
+    tags = ["manual"],
+    target_compatible_with = [],
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_test_unconstrained_target_compatible_with",
+    testonly = True,
+    expected = [],
+    target = ":example_bootfs_test_unconstrained",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_test_package",
+    testonly = True,
+    resources = [
+        ":example_bootfs_test",
+        ":example_bootfs_test_rust",
+    ],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_test_package",
+    testonly = True,
+    expected_blob_paths = [
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+        "test/example_bootfs_test",
+        "test/renamed_rust_bootfs_test",
+    ],
+    expected_debug_dest_paths = {
+        "example_rust_shared_lib_dep_test_bin": "test/renamed_rust_bootfs_test",
+        "example_test_bin": "test/example_bootfs_test",
+    },
+    expected_dest_prefixes = [
+        "lib/libstd-",
+    ],
+    expected_dests = [
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+        "test/example_bootfs_test",
+        "test/renamed_rust_bootfs_test",
+    ],
+    expected_package_name = "example_bootfs_test_package",
+    package = ":example_bootfs_test_package",
+)
+
+fx_bootfs_test_validation_tests(
+    name = "fx_bootfs_test_validation_tests",
+    binary = ":example_test_bin",
 )

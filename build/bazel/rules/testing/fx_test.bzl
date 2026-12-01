@@ -38,46 +38,65 @@ load(":fx_test_environment.bzl", "FxTestEnvironmentInfo")
 _PACKAGE_REPOSITORY = "fuchsia.com"
 
 _FUCHSIA_TEST_INFO_FIELDS = {
-    "test_label": "The canonical Bazel label of the fx_test() target. Used by " +
-                  "`fx test` to rebuild the test package on demand.",
+    "test_label": "The canonical Bazel label of the fx_test() or fx_bootfs_test() target. Used as " +
+                  "the test's label in tests.json (and by `fx test` to rebuild fx_test() targets on demand).",
     "os": "The OS of the test, using Fuchsia conventions (always `fuchsia`).",
     "cpu": "The CPU of the test, using Fuchsia conventions.",
     "environments": "A list of environment dicts describing the target environments " +
                     "in which the test should run, or an empty list to use the build's " +
                     "default environments.",
     "build_only": "True if the test should only be built, not run.",
-    "create_no_exception_channel": "True if the test runner should not create an exception channel on the test's job.",
-    "max_log_severity": "The maximum log severity allowed before the test fails.",
-    "min_log_severity": "The minimum severity of logs for the test's components to " +
-                        "emit, or an empty string to use the components' defaults.",
-    "parallel": "The maximum number of test cases to run concurrently, or 0 to use the runner's default.",
-    "package_resolution_timeout_secs": "The timeout in seconds to resolve the test package, or 0 to use the runner's default.",
-    # The fields below are specific to packaged component tests and will
-    # become optional when `fx_test()` is extended to other target test
-    # types (such as boot tests).
-    "package_name": "The name of the Fuchsia package.",
-    "package_manifest": "A File value for the package manifest. Its blob source paths are " +
-                        "relative to the manifest itself, so it can be published from any " +
-                        "working directory.",
-    "test_components": "A list of structs describing each test component in the package, " +
-                       "with `component_name`, `package_url`, and `realm` fields. `realm` " +
-                       "is the non-hermetic test realm moniker to run the component in, or " +
-                       "None if the test is hermetic.",
-    "unstripped_binaries": "A depset of File values for the unstripped ELF binaries in the " +
-                           "test package.",
+    "unstripped_binaries": "A depset of File values for the unstripped ELF binaries of the test.",
+    # Exactly one of the fields below is set, depending on the type of test.
+    "packaged_test": """For `fx_test()` targets, a struct with the following fields, otherwise None:
+
+        package_name: The name of the Fuchsia package.
+        package_manifest: A File value for the package manifest. Its blob source
+            paths are relative to the manifest itself, so it can be published
+            from any working directory.
+        test_components: A list of structs describing each test component in
+            the package, with `component_name`, `package_url`, and `realm`
+            fields. `realm` is the non-hermetic test realm moniker to run the
+            component in, or None if the test is hermetic.
+        create_no_exception_channel: True if the test runner should not create
+            an exception channel on the test's job.
+        max_log_severity: The maximum log severity allowed before the test fails.
+        min_log_severity: The minimum severity of logs for the test's components
+            to emit, or an empty string to use the components' defaults.
+        parallel: The maximum number of test cases to run concurrently, or 0 to
+            use the runner's default.
+        package_resolution_timeout_secs: The timeout in seconds to resolve the
+            test package, or 0 to use the runner's default.
+    """,
+    "bootfs_test": """For `fx_bootfs_test()` targets, a struct with the following fields, otherwise None:
+
+        test_path: The path of the test binary on the device, e.g. `/boot/test/<name>`.
+    """,
 }
 
+_TEST_TYPE_FIELDS = ("packaged_test", "bootfs_test")
+
 def _fuchsia_test_info_init(**kwargs):
-    # FuchsiaTestInfo.cquery reads every field, and reading an unset provider
-    # field makes cquery skip the target while still exiting 0, so require
-    # all fields up front to fail analysis instead.
-    missing = [field for field in _FUCHSIA_TEST_INFO_FIELDS if field not in kwargs]
+    # FuchsiaTestInfo.cquery reads every common field, and reading an unset
+    # provider field makes cquery skip the target while still exiting 0, so
+    # require all fields up front to fail analysis instead.
+    missing = [
+        field
+        for field in _FUCHSIA_TEST_INFO_FIELDS
+        if field not in kwargs and field not in _TEST_TYPE_FIELDS
+    ]
     if missing:
         fail("FuchsiaTestInfo is missing required fields: {}".format(", ".join(missing)))
-    return kwargs
+    test_types = [field for field in _TEST_TYPE_FIELDS if kwargs.get(field) != None]
+    if len(test_types) != 1:
+        fail("FuchsiaTestInfo requires exactly one of {} to be set, got: {}".format(
+            ", ".join(_TEST_TYPE_FIELDS),
+            ", ".join(test_types) or "none",
+        ))
+    return {field: kwargs.get(field) for field in _TEST_TYPE_FIELDS} | kwargs
 
 FuchsiaTestInfo, _new_fuchsia_test_info = provider(
-    doc = "Provider for Bazel device tests visible to Fuchsia test runners (`fx test` and infra).",
+    doc = "Provider for Bazel device tests listed in tests.json for the Fuchsia test runners.",
     fields = _FUCHSIA_TEST_INFO_FIELDS,
     init = _fuchsia_test_info_init,
 )
@@ -90,7 +109,32 @@ FuchsiaTestInfo, _new_fuchsia_test_info = provider(
 # rather than with `providers = [...]`.
 _DEFAULT_ENVIRONMENTS = Label("//build/bazel/rules/testing:default_environments")
 
-def _collect_environments(ctx):
+# The attributes read by `collect_test_environments()`, shared by the device
+# test rules.
+TEST_ENVIRONMENT_ATTRS = {
+    "environments": attr.label_list(
+        doc = "The infra test environments that the test should run in, " +
+              "such as `//build/testing/environments:emu_env` or an " +
+              "`fx_test_environment()` target. If omitted, the test runs " +
+              "in the build's default test environments, exactly like GN " +
+              "tests that don't set `environments`.",
+        default = [_DEFAULT_ENVIRONMENTS],
+    ),
+    "build_only": attr.bool(
+        doc = "True if the test should only be built, not run. Environments must not be specified if this is true.",
+        default = False,
+    ),
+}
+
+def collect_test_environments(ctx):
+    """Collects and deduplicates `FxTestEnvironmentInfo` dicts from `ctx.attr.environments`.
+
+    Args:
+        ctx: Rule context with the attributes of `TEST_ENVIRONMENT_ATTRS`.
+
+    Returns:
+        A list of resolved environment dicts, or an empty list to use default environments.
+    """
     if [t.label for t in ctx.attr.environments] == [_DEFAULT_ENVIRONMENTS]:
         return []
     if ctx.attr.build_only:
@@ -231,17 +275,19 @@ def _fx_test_impl(ctx):
             test_label = ctx.label,
             os = current_platform.os,
             cpu = current_platform.cpu,
-            environments = _collect_environments(ctx),
+            environments = collect_test_environments(ctx),
             build_only = ctx.attr.build_only,
-            create_no_exception_channel = ctx.attr.create_no_exception_channel,
-            max_log_severity = ctx.attr.max_log_severity,
-            min_log_severity = ctx.attr.min_log_severity,
-            parallel = ctx.attr.parallel,
-            package_resolution_timeout_secs = ctx.attr.package_resolution_timeout_secs,
-            package_name = package_info.package_name,
-            package_manifest = package_manifest,
-            test_components = test_component_entries,
             unstripped_binaries = unstripped_binaries,
+            packaged_test = struct(
+                package_name = package_info.package_name,
+                package_manifest = package_manifest,
+                test_components = test_component_entries,
+                create_no_exception_channel = ctx.attr.create_no_exception_channel,
+                max_log_severity = ctx.attr.max_log_severity,
+                min_log_severity = ctx.attr.min_log_severity,
+                parallel = ctx.attr.parallel,
+                package_resolution_timeout_secs = ctx.attr.package_resolution_timeout_secs,
+            ),
         ),
         # Found by //build/bazel/debug_symbols:aspects.bzl so that
         # //build/bazel/target_tests can export the symbols to the GN build.
@@ -302,18 +348,6 @@ fx_test = rule(
             aspects = [collect_debug_symbols_manifest_aspect],
             mandatory = True,
         ),
-        "environments": attr.label_list(
-            doc = "The infra test environments that the test should run in, " +
-                  "such as `//build/testing/environments:emu_env` or an " +
-                  "`fx_test_environment()` target. If omitted, the test runs " +
-                  "in the build's default test environments, exactly like GN " +
-                  "tests that don't set `environments`.",
-            default = [_DEFAULT_ENVIRONMENTS],
-        ),
-        "build_only": attr.bool(
-            doc = "True if the test should only be built, not run. Environments must not be specified if this is true.",
-            default = False,
-        ),
         "create_no_exception_channel": attr.bool(
             doc = "True if the test runner should not create an exception channel on the test's job. Defaults to False.",
             default = False,
@@ -353,5 +387,5 @@ fx_test = rule(
             executable = True,
             cfg = "exec",
         ),
-    } | CURRENT_PLATFORM_INFO_ATTRS,
+    } | TEST_ENVIRONMENT_ATTRS | CURRENT_PLATFORM_INFO_ATTRS,
 )

@@ -72,7 +72,8 @@ def _fuzzer_package_info_test_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)
 
-    test_info = target[FuchsiaTestInfo]
+    test_info = target[FuchsiaTestInfo].packaged_test
+    asserts.true(env, test_info != None, "Expected FuchsiaTestInfo.packaged_test to be set.")
     asserts.equals(env, ctx.attr.expected_package_name, test_info.package_name)
     asserts.equals(env, ctx.attr.expected_max_log_severity, test_info.max_log_severity)
 
@@ -81,7 +82,7 @@ def _fuzzer_package_info_test_impl(ctx):
         asserts.true(
             env,
             expected_url in urls,
-            "Expected component URL '{}' in FuchsiaTestInfo.test_components: {}".format(expected_url, urls),
+            "Expected component URL '{}' in FuchsiaTestInfo.packaged_test.test_components: {}".format(expected_url, urls),
         )
 
     dests = [dest for _, dest in target[DebugSymbolManifestInfo].dest_paths.to_list()]
@@ -103,7 +104,7 @@ fuzzer_package_info_test = analysistest.make(
             default = [],
         ),
         "expected_max_log_severity": attr.string(
-            doc = "Expected `max_log_severity` on `FuchsiaTestInfo`.",
+            doc = "Expected `max_log_severity` on `FuchsiaTestInfo.packaged_test`.",
             default = "ERROR",
         ),
         "expected_package_name": attr.string(
@@ -111,7 +112,7 @@ fuzzer_package_info_test = analysistest.make(
             mandatory = True,
         ),
         "expected_package_urls": attr.string_list(
-            doc = "Expected component URLs in `FuchsiaTestInfo.test_components`.",
+            doc = "Expected component URLs in `FuchsiaTestInfo.packaged_test.test_components`.",
             default = [],
         ),
     },

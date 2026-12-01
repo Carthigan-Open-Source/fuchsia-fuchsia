@@ -81,7 +81,7 @@ _testshard_offer_shard_test = analysistest.make(
 
 def _sharded_fx_test_analysis_test_impl(ctx):
     env = analysistest.begin(ctx)
-    test_info = analysistest.target_under_test(env)[FuchsiaTestInfo]
+    test_info = analysistest.target_under_test(env)[FuchsiaTestInfo].packaged_test
 
     asserts.equals(
         env,

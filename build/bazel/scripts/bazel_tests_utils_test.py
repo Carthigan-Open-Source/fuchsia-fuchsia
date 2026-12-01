@@ -1002,6 +1002,233 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertTrue(tests_json[0]["build_only"])
         self.assertNotIn("environments", tests_json[0])
 
+    def test_generate_bootfs_tests_json(self) -> None:
+        self._setUpDeviceTests(("//fake/bootfs_tests",))
+
+        mock_runner = MockCommandRunner()
+        bootfs_default = {
+            "label": "@@//src/my_bootfs_test:my-bootfs-test",
+            "build_rule": "bootfs_test",
+            "test_path": "/boot/test/my-bootfs-test",
+            "os": "fuchsia",
+            "cpu": "x64",
+            "unstripped_binary_execroot_paths": [
+                "bazel-out/my_bootfs_test/bin/my_bootfs_test_bin",
+            ],
+        }
+        bootfs_custom = {
+            "label": "@@//src/my_bootfs_test:custom-bootfs-test",
+            "build_rule": "bootfs_test",
+            "test_path": "/boot/test/custom-bin",
+            "environments": [{"dimensions": {"device_type": "AEMU"}}],
+            "os": "fuchsia",
+            "cpu": "x64",
+            "unstripped_binary_execroot_paths": [],
+        }
+        bootfs_build_only: dict[str, object] = {
+            "label": "@@//src/my_bootfs_test:build-only-bootfs-test",
+            "build_rule": "bootfs_test",
+            "test_path": "/boot/test/build-only-bootfs-test",
+            "build_only": True,
+            "os": "fuchsia",
+            "cpu": "x64",
+            "unstripped_binary_execroot_paths": [],
+        }
+        mock_runner.push_result(
+            stdout="\n".join(
+                json.dumps(t)
+                for t in (bootfs_default, bootfs_custom, bootfs_build_only)
+            )
+        )
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        self.assertSequenceEqual(
+            tests_json,
+            (
+                {
+                    "environments": [],
+                    "expects_ssh": False,
+                    "test": {
+                        "build_rule": "bootfs_test",
+                        "cpu": "x64",
+                        "label": "@@//src/my_bootfs_test:my-bootfs-test",
+                        "source_label": "//src/my_bootfs_test:my-bootfs-test",
+                        "name": "/boot/test/my-bootfs-test",
+                        "os": "fuchsia",
+                        "path": "/boot/test/my-bootfs-test",
+                        "log_settings": {"max_severity": "WARN"},
+                    },
+                },
+                {
+                    "environments": [{"dimensions": {"device_type": "AEMU"}}],
+                    "expects_ssh": False,
+                    "test": {
+                        "build_rule": "bootfs_test",
+                        "cpu": "x64",
+                        "label": "@@//src/my_bootfs_test:custom-bootfs-test",
+                        "source_label": "//src/my_bootfs_test:custom-bootfs-test",
+                        "name": "/boot/test/custom-bin",
+                        "os": "fuchsia",
+                        "path": "/boot/test/custom-bin",
+                        "log_settings": {"max_severity": "WARN"},
+                    },
+                },
+                {
+                    "build_only": True,
+                    "expects_ssh": False,
+                    "test": {
+                        "build_rule": "bootfs_test",
+                        "cpu": "x64",
+                        "label": "@@//src/my_bootfs_test:build-only-bootfs-test",
+                        "source_label": "//src/my_bootfs_test:build-only-bootfs-test",
+                        "name": "/boot/test/build-only-bootfs-test",
+                        "os": "fuchsia",
+                        "path": "/boot/test/build-only-bootfs-test",
+                        "log_settings": {"max_severity": "WARN"},
+                    },
+                },
+            ),
+        )
+
+        packages_list = (
+            self.bazel_paths.ninja_build_dir / "bazel_test_packages.list"
+        )
+        self.assertEqual(
+            json.loads(packages_list.read_text()),
+            {"content": {"manifests": []}, "version": "1"},
+        )
+
+        manifest_file = (
+            self.bazel_paths.ninja_build_dir
+            / "bazel_device_tests.debug_symbols.json"
+        )
+        execroot_path = "gen/build/bazel/output_base/execroot/_main"
+        self.assertSequenceEqual(
+            json.loads(manifest_file.read_text()),
+            (
+                {
+                    "cpu": "x64",
+                    "debug": f"{execroot_path}/bazel-out/my_bootfs_test/bin/my_bootfs_test_bin",
+                    "label": "@@//src/my_bootfs_test:my-bootfs-test",
+                    "os": "fuchsia",
+                },
+            ),
+        )
+
+    def test_discover_tests_rejects_bootfs_test(self) -> None:
+        mock_runner = self._discover_tests_runner(
+            query_stdout="fx_bootfs_test rule //src/my_bootfs_test:my-bootfs-test\n",
+            host_stdout="",
+            device_stdout="",
+        )
+        with self.assertRaisesRegex(
+            bazel_tests_utils.TestDiscoveryError,
+            re.escape(
+                "'//src/my_bootfs_test:my-bootfs-test' is a bootfs test and "
+                "cannot be run with fx test."
+            ),
+        ):
+            bazel_tests_utils.discover_tests(
+                self.bazel_paths,
+                ("//src/my_bootfs_test:my-bootfs-test",),
+                command_runner=mock_runner,
+            )
+        # Only the `bazel query` for the rule kinds runs, no cquery.
+        self.assertEqual(self.cquery_expressions, {})
+
+    def test_generate_mixed_fx_and_bootfs_tests_json(self) -> None:
+        self._setUpDeviceTests(("//fake/device_tests",))
+
+        mock_runner = MockCommandRunner()
+        fx_test_info = {
+            "label": "@@//src/my_test:my_test",
+            "build_rule": "fx_test",
+            "package_manifest_execroot_path": "bazel-out/my_test/package_manifest.json",
+            "os": "fuchsia",
+            "cpu": "x64",
+            "test_components": [
+                {
+                    "component_name": "my_test",
+                    "package_url": "fuchsia-pkg://fuchsia.com/my-test#meta/my_test.cm",
+                },
+            ],
+            "unstripped_binary_execroot_paths": [
+                "bazel-out/my_test/bin/my_test_bin",
+                "bazel-out/shared/bin/sdk/lib/fdio/libfdio.so",
+            ],
+        }
+        bootfs_info = {
+            "label": "@@//src/my_bootfs_test:my-bootfs-test",
+            "build_rule": "bootfs_test",
+            "test_path": "/boot/test/my-bootfs-test",
+            "os": "fuchsia",
+            "cpu": "x64",
+            "unstripped_binary_execroot_paths": [
+                "bazel-out/my_bootfs_test/bin/my_bootfs_test_bin",
+                "bazel-out/shared/bin/sdk/lib/fdio/libfdio.so",
+            ],
+        }
+        mock_runner.push_result(
+            stdout=json.dumps(fx_test_info) + "\n" + json.dumps(bootfs_info)
+        )
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        self.assertEqual(len(tests_json), 2)
+        self.assertEqual(tests_json[0]["test"]["build_rule"], "fx_test")
+        self.assertEqual(tests_json[1]["test"]["build_rule"], "bootfs_test")
+
+        packages_list = (
+            self.bazel_paths.ninja_build_dir / "bazel_test_packages.list"
+        )
+        self.assertEqual(
+            json.loads(packages_list.read_text()),
+            {
+                "content": {
+                    "manifests": [
+                        export_path_for_manifest(
+                            "bazel-out/my_test/package_manifest.json"
+                        )
+                    ]
+                },
+                "version": "1",
+            },
+        )
+
+        manifest_file = (
+            self.bazel_paths.ninja_build_dir
+            / "bazel_device_tests.debug_symbols.json"
+        )
+        execroot_path = "gen/build/bazel/output_base/execroot/_main"
+        self.assertSequenceEqual(
+            json.loads(manifest_file.read_text()),
+            (
+                {
+                    "cpu": "x64",
+                    "debug": f"{execroot_path}/bazel-out/my_test/bin/my_test_bin",
+                    "label": "@@//src/my_test:my_test",
+                    "os": "fuchsia",
+                },
+                {
+                    "cpu": "x64",
+                    "debug": f"{execroot_path}/bazel-out/shared/bin/sdk/lib/fdio/libfdio.so",
+                    "label": "@@//src/my_test:my_test",
+                    "os": "fuchsia",
+                },
+                {
+                    "cpu": "x64",
+                    "debug": f"{execroot_path}/bazel-out/my_bootfs_test/bin/my_bootfs_test_bin",
+                    "label": "@@//src/my_bootfs_test:my-bootfs-test",
+                    "os": "fuchsia",
+                },
+            ),
+        )
+
     def test_generate_device_tests_json_extra_suite_files(self) -> None:
         self._setUpDeviceTests([])
         group1_file = self.bazel_paths.ninja_build_dir / "group1_suites.txt"
@@ -1586,39 +1813,44 @@ class BazelTestsUtilsTest(unittest.TestCase):
             )
 
     def test_generate_device_tests_json_skips_own_incompatible(self) -> None:
-        self._setUpDeviceTests(("//fake/device_tests",))
-        test_build = self.fuchsia_dir / "src/my_test/BUILD.bazel"
-        test_build.parent.mkdir(parents=True, exist_ok=True)
-        test_build.write_text("# BUILD")
+        for pkg_dir, target, rule_class in (
+            ("src/my_test", "my_test", "fx_test"),
+            ("src/my_bootfs_test", "my-bootfs-test", "fx_bootfs_test"),
+        ):
+            with self.subTest(rule_class=rule_class):
+                self._setUpDeviceTests(("//fake/device_tests",))
+                test_build = self.fuchsia_dir / pkg_dir / "BUILD.bazel"
+                test_build.parent.mkdir(parents=True, exist_ok=True)
+                test_build.write_text("# BUILD")
 
-        mock_runner = MockCommandRunner()
-        mock_runner.push_result(
-            stdout=json.dumps(
-                {
-                    "incompatible": True,
-                    "label": "@@//src/my_test:my_test",
-                }
-            )
-        )
-        mock_runner.push_result(
-            stdout=json.dumps(
-                {
-                    "results": (
-                        _make_jsonproto_rule(
-                            "//src/my_test:my_test",
-                            "fx_test",
-                            ("@platforms//:incompatible",),
-                        ),
+                mock_runner = MockCommandRunner()
+                mock_runner.push_result(
+                    stdout=json.dumps(
+                        {
+                            "incompatible": True,
+                            "label": f"@@//{pkg_dir}:{target}",
+                        }
                     )
-                }
-            )
-        )
+                )
+                mock_runner.push_result(
+                    stdout=json.dumps(
+                        {
+                            "results": (
+                                _make_jsonproto_rule(
+                                    f"//{pkg_dir}:{target}",
+                                    rule_class,
+                                    ("@platforms//:incompatible",),
+                                ),
+                            )
+                        }
+                    )
+                )
 
-        result = bazel_tests_utils.generate_tests_json(
-            self.bazel_paths, command_runner=mock_runner
-        )
-        self.assertSequenceEqual(result.tests, ())
-        self.assertIn(test_build, result.inputs)
+                result = bazel_tests_utils.generate_tests_json(
+                    self.bazel_paths, command_runner=mock_runner
+                )
+                self.assertSequenceEqual(result.tests, ())
+                self.assertIn(test_build, result.inputs)
 
     def test_generate_device_tests_json_fails_on_dep_incompatible(self) -> None:
         self._setUpDeviceTests(("//fake/device_tests",))
@@ -2341,7 +2573,7 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         self.assertIn("--output=streamed_jsonproto", runner.commands[0])
         self.assertNotIn("--keep_going", runner.commands[0])
         self.assertIn(
-            'kind("^(host_test|fx_test|test_suite) rule$", set(//other:t '
+            'kind("^(host_test|fx_test|fx_bootfs_test|test_suite) rule$", set(//other:t '
             "//src/area/... //src/area/flaky/... //src/barriered/...))",
             query,
         )

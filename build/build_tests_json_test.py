@@ -429,6 +429,47 @@ class BuildTestsJsonTest(unittest.TestCase):
             tests[0]["environments"], [{"dimensions": {"device_type": "Vim3"}}]
         )
 
+    def test_bazel_bootfs_tests_get_default_environments(self) -> None:
+        (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
+            "//fake/bootfs_tests"
+        )
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "label": "@@//src/my_bootfs_test:my-bootfs-test",
+                    "build_rule": "bootfs_test",
+                    "test_path": "/boot/test/my-bootfs-test",
+                    "os": "fuchsia",
+                    "cpu": "x64",
+                    "unstripped_binary_execroot_paths": [],
+                }
+            )
+        )
+
+        _, tests = self._test(
+            [],
+            [],
+            [],
+            command_runner=mock_runner,
+            default_test_environments={
+                "target_cpu": "x64",
+                "default_environments": [
+                    {"dimensions": {"device_type": "AEMU"}}
+                ],
+                "allowed_device_types": ["AEMU"],
+                "allowed_host_device_types": [],
+            },
+        )
+
+        self.assertEqual(len(tests), 1)
+        self.assertEqual(tests[0]["expects_ssh"], False)
+        self.assertEqual(tests[0]["test"]["build_rule"], "bootfs_test")
+        self.assertEqual(tests[0]["test"]["path"], "/boot/test/my-bootfs-test")
+        self.assertSequenceEqual(
+            tests[0]["environments"], ({"dimensions": {"device_type": "AEMU"}},)
+        )
+
     def test_bazel_device_tests_custom_environments(self) -> None:
         (self.build_dir / "ungrouped_bazel_target_test_suites.txt").write_text(
             "//fake/device_tests"

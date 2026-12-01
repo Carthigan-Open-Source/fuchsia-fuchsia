@@ -48,8 +48,8 @@ _TARGET_TEST_TARGETS_FILE = "bazel_target_test_targets.txt"
 class _RuleKind(enum.StrEnum):
     """The Bazel rule kinds that test discovery looks for.
 
-    `HOST_TEST` and `DEVICE_TEST` provide FuchsiaHostTestInfo and
-    FuchsiaTestInfo, respectively.
+    `HOST_TEST` provides FuchsiaHostTestInfo, and `DEVICE_TEST` and
+    `BOOTFS_TEST` provide FuchsiaTestInfo.
     """
 
     # TODO(https://fxbug.dev/585649932): Tell E2E tests apart from other host
@@ -59,11 +59,17 @@ class _RuleKind(enum.StrEnum):
     # LINT.IfChange(test_rule_kinds)
     HOST_TEST = "host_test"
     DEVICE_TEST = "fx_test"
+    BOOTFS_TEST = "fx_bootfs_test"
     # LINT.ThenChange(
+    #     //build/bazel/rules/testing/fx_bootfs_test_impl.bzl:fx_bootfs_test_rule_kind,
     #     //build/bazel/rules/testing/fx_test.bzl:fx_test_rule_kind,
     #     //build/bazel/rules/host_tests/host_test_impl.bzl:host_test_rule_kind,
     # )
     TEST_SUITE = "test_suite"
+
+
+# The rule kinds of the tests that run on a Fuchsia device.
+_DEVICE_TEST_KINDS = (_RuleKind.DEVICE_TEST, _RuleKind.BOOTFS_TEST)
 
 
 # Patterns must use normalized package paths (e.g. "//foo", not "@//foo" or
@@ -551,7 +557,7 @@ def generate_tests_json(
     )
 
     def tests_of_kind(
-        suites: Sequence[_GNBazelTestSuite], kind: _RuleKind
+        suites: Sequence[_GNBazelTestSuite], kinds: Collection[_RuleKind]
     ) -> Sequence[str]:
         return tuple(
             sorted(
@@ -559,7 +565,7 @@ def generate_tests_json(
                     test
                     for suite in suites
                     for test in discovered.tests_by_suite[suite]
-                    if discovered.kind_by_label[test] == kind
+                    if discovered.kind_by_label[test] in kinds
                 }
             )
         )
@@ -569,11 +575,11 @@ def generate_tests_json(
     # `bazel_test_suite()` with both doesn't add host tests to every product
     # bundle group that runs its device tests.
     pb_host_tests = tuple(
-        tests_of_kind(host_suites, _RuleKind.HOST_TEST)
+        tests_of_kind(host_suites, (_RuleKind.HOST_TEST,))
         for _, host_suites in pb_suites
     )
     pb_device_tests = tuple(
-        tests_of_kind(target_suites, _RuleKind.DEVICE_TEST)
+        tests_of_kind(target_suites, _DEVICE_TEST_KINDS)
         for target_suites, _ in pb_suites
     )
 
@@ -586,14 +592,14 @@ def generate_tests_json(
     # legacy `host_tests` suite only runs through the group too.
     grouped_host_tests = {
         test for tests in pb_host_tests for test in tests
-    } - set(tests_of_kind(ungrouped_suites, _RuleKind.HOST_TEST))
+    } - set(tests_of_kind(ungrouped_suites, (_RuleKind.HOST_TEST,)))
     host_tests_by_label, host_inputs = _generate_host_tests_json(
         bazel_paths,
         command_runner,
         quiet,
         discovered_tests=sorted(
             {
-                *tests_of_kind(built_suites, _RuleKind.HOST_TEST),
+                *tests_of_kind(built_suites, (_RuleKind.HOST_TEST,)),
                 *(test for tests in pb_host_tests for test in tests),
             }
         ),
@@ -608,10 +614,10 @@ def generate_tests_json(
         command_runner,
         quiet,
         group_suite_files=tuple(pb.suite_file for pb in product_bundle_groups),
-        ungrouped_tests=tests_of_kind(ungrouped_suites, _RuleKind.DEVICE_TEST),
+        ungrouped_tests=tests_of_kind(ungrouped_suites, _DEVICE_TEST_KINDS),
         built_tests=sorted(
             {
-                *tests_of_kind(built_suites, _RuleKind.DEVICE_TEST),
+                *tests_of_kind(built_suites, _DEVICE_TEST_KINDS),
                 *(test for tests in pb_device_tests for test in tests),
             }
         ),
@@ -754,7 +760,7 @@ def _check_incompatible_tests(
     bazel_launcher: BazelLauncher,
     config_flag: str,
     test_kind_desc: str,
-    expected_rule_class: str,
+    expected_rule_classes: Collection[str],
     incompatible_targets: Set[str],
     extra_args: Sequence[str],
 ) -> tuple[Set[str], Set[str]]:
@@ -763,7 +769,7 @@ def _check_incompatible_tests(
     Starlark cquery formatters cannot read `IncompatiblePlatformProvider` reasons
     or `target_compatible_with`, so when any test is incompatible, run a small
     `jsonproto` cquery over just those targets. A test is skipped only when its
-    `ruleClass` matches `expected_rule_class` and its resolved
+    `ruleClass` is in `expected_rule_classes` and its resolved
     `target_compatible_with` contains `@platforms//:incompatible`. Wrong-kind
     tests are returned for the caller to report as missing test info, and tests
     incompatible due to a dependency (or another unsatisfied constraint) fail
@@ -817,7 +823,7 @@ def _check_incompatible_tests(
                 f"Incompatible target '{label}' missing from cquery jsonproto results"
             )
         rule_class, target_constraints = rule_info
-        if rule_class != expected_rule_class:
+        if rule_class not in expected_rule_classes:
             wrong_rule_class.add(label)
         elif "@platforms//:incompatible" in target_constraints:
             own_incompatible.add(label)
@@ -955,7 +961,7 @@ def _generate_host_tests_json(
         bazel_launcher,
         "--config=host",
         "host",
-        _RuleKind.HOST_TEST,
+        (_RuleKind.HOST_TEST,),
         incompatible_targets,
         extra_args=rbe_config_args,
     )
@@ -1131,7 +1137,7 @@ def _generate_device_tests_json(
     built_tests: Sequence[str],
     group_tests: Sequence[Sequence[str]],
 ) -> BazelTestsJson:
-    """Generate tests.json entries for all Bazel fx_test() targets.
+    """Generate tests.json entries for all Bazel fx_test() and fx_bootfs_test() targets.
 
     Also writes `bazel_test_packages.list`, which enumerates the package
     manifests that must be published before the tests can run.
@@ -1150,7 +1156,8 @@ def _generate_device_tests_json(
             labels that `_discover_tests()` found for it.
 
     Returns:
-        The device tests.json entries, one per test component.
+        The device tests.json entries (one per test component for `fx_test()`,
+        or one per target for `fx_bootfs_test()`).
     """
     bazel_launcher = BazelLauncher(bazel_paths.launcher, runner=command_runner)
     starlark_input = _SCRIPT_DIR / "../starlark/FuchsiaTestInfo.cquery"
@@ -1251,7 +1258,7 @@ def _generate_device_tests_json(
         bazel_launcher,
         "--config=fuchsia_platform",
         "device",
-        _RuleKind.DEVICE_TEST,
+        _DEVICE_TEST_KINDS,
         incompatible_targets,
         extra_args=rbe_config_args,
     )
@@ -1273,7 +1280,7 @@ def _generate_device_tests_json(
         raise RuntimeError(
             f"The following Bazel device test targets do not provide FuchsiaTestInfo:\n"
             f"{targets_list}\n"
-            f"Wrap them with fx_test()."
+            f"Wrap them with fx_test() or fx_bootfs_test()."
         )
 
     bazel_device_tests_debug_manifest.write_text(
@@ -1284,7 +1291,7 @@ def _generate_device_tests_json(
         bazel_paths.ninja_build_dir, sorted(set(package_manifests))
     )
 
-    # Without these, adding an `fx_test()` to a suite would leave tests.json and
+    # Without these, adding a test to a suite would leave tests.json and
     # bazel_test_packages.list stale until something else triggers `fx gen`.
     # TODO(https://fxbug.dev/564574581): This misses edits in other packages,
     # e.g. to an `fx_package()`'s `test_components` defined in a different
@@ -1308,8 +1315,8 @@ def _generate_device_tests_json(
             s in tests_by_label or s in skipped_incompatible_labels
             for s in normalized_suites
         ):
-            # `bazel_test_suite()` lists `fx_test()` labels directly, so
-            # there's nothing to expand.
+            # `bazel_test_suite()` lists `fx_test()` or `fx_bootfs_test()`
+            # labels directly, so there's nothing to expand.
             labels = normalized_suites
         else:
             # Expand the whole group in one loading-phase `bazel query`
@@ -1355,10 +1362,108 @@ def _generate_device_tests_json(
     )
 
 
+# LINT.IfChange(device_cquery_output_schema)
+def _make_device_test_spec(
+    cquery_test: Mapping[str, T.Any],
+    test_entry: Mapping[str, T.Any],
+    *,
+    expects_ssh: bool,
+) -> TestSpec:
+    """Build a top-level tests.json entry wrapping a device `test` object."""
+    test_dict: TestSpec = {
+        "expects_ssh": expects_ssh,
+        "test": dict(test_entry),
+    }
+    if cquery_test.get("build_only"):
+        test_dict["build_only"] = True
+    else:
+        # Unlike the host path above, no CPU remapping is needed here:
+        # `CurrentPlatformInfo` already reports Fuchsia's names (x64, arm64,
+        # riscv64) rather than Bazel's (k8, aarch64).
+        #
+        # An empty `environments` list means build_tests_json.py fills in
+        # this build's default environments.
+        test_dict["environments"] = list(cquery_test.get("environments", []))
+    return test_dict
+
+
+def _bootfs_test_specs(
+    cquery_test: Mapping[str, T.Any],
+    label: str,
+    normalized_label: str,
+) -> Sequence[TestSpec]:
+    """Build tests.json entries for an `fx_bootfs_test()` target."""
+    test_path = cquery_test["test_path"]
+    test_entry: dict[str, T.Any] = {
+        "build_rule": "bootfs_test",
+        "cpu": cquery_test["cpu"],
+        "label": label,
+        "source_label": normalized_label,
+        "name": test_path,
+        "os": cquery_test["os"],
+        "path": test_path,
+        "log_settings": {"max_severity": "WARN"},
+    }
+    return (_make_device_test_spec(cquery_test, test_entry, expects_ssh=False),)
+
+
+def _fx_test_specs(
+    cquery_test: Mapping[str, T.Any],
+    label: str,
+    normalized_label: str,
+) -> tuple[Sequence[TestSpec], str]:
+    """Build tests.json entries and exported manifest path for an `fx_test()` target."""
+    # Point consumers at the copy of the package that //build/bazel/target_tests
+    # exports to the Ninja build directory, rather than at the Bazel output
+    # base, where a later Bazel invocation may delete its files.
+    package_manifest = bazel_test_packages.export_path_for_manifest(
+        cquery_test["package_manifest_execroot_path"]
+    )
+    specs: list[TestSpec] = []
+    for test_component in cquery_test["test_components"]:
+        package_url = test_component["package_url"]
+        test_entry: dict[str, T.Any] = {
+            "build_rule": "fx_test",
+            "cpu": cquery_test["cpu"],
+            "label": label,
+            # The source label indicates the location in the tree of the source
+            # code. For labels in the main workspace, ensure they start with
+            # "//".
+            "source_label": normalized_label,
+            "name": package_url,
+            "os": cquery_test["os"],
+            "package_url": package_url,
+            "package_manifests": [package_manifest],
+            # TODO(https://fxbug.dev/564574581): Support overriding other test
+            # spec fields.
+            "log_settings": {
+                "max_severity": cquery_test.get("max_log_severity", "WARN")
+            },
+        }
+        if cquery_test.get("min_log_severity"):
+            test_entry["log_settings"]["min_severity"] = cquery_test[
+                "min_log_severity"
+            ]
+        if test_component.get("realm"):
+            test_entry["realm"] = test_component["realm"]
+        if cquery_test.get("create_no_exception_channel"):
+            test_entry["create_no_exception_channel"] = True
+        if cquery_test.get("parallel"):
+            test_entry["parallel"] = cquery_test["parallel"]
+        if (
+            timeout_secs := cquery_test.get("package_resolution_timeout_secs")
+        ) is not None and timeout_secs > 0:
+            test_entry["package_resolution_timeout_secs"] = timeout_secs
+        specs.append(
+            _make_device_test_spec(cquery_test, test_entry, expects_ssh=True)
+        )
+    return tuple(specs), package_manifest
+
+
 def _parse_device_cquery_output(
     bazel_paths: BazelPaths, stdout: str
 ) -> tuple[
-    dict[str, list[TestSpec]],
+    dict[str, Sequence[TestSpec]],
     list[str],
     set[str],
     set[str],
@@ -1367,13 +1472,14 @@ def _parse_device_cquery_output(
     """Parse the output of a device `cquery` using FuchsiaTestInfo.cquery.
 
     Returns:
-        The tests.json entries keyed by normalized `fx_test()` label (one
-        entry per test component), the package manifests that must be
-        published to run them, the labels of test targets that don't
-        provide FuchsiaTestInfo, the labels of targets marked incompatible
-        with the Fuchsia platform, and the debug manifest entries.
+        The tests.json entries keyed by normalized test label (one entry per
+        test component for `fx_test()`, or one entry for `fx_bootfs_test()`),
+        the package manifests that must be published to run them, the labels of
+        test targets that don't provide FuchsiaTestInfo, the labels of targets
+        marked incompatible with the Fuchsia platform, and the debug manifest
+        entries.
     """
-    tests_by_label: dict[str, list[TestSpec]] = {}
+    tests_by_label: dict[str, Sequence[TestSpec]] = {}
     package_manifests: list[str] = []
     targets_missing_test_info: set[str] = set()
     incompatible_targets: set[str] = set()
@@ -1403,70 +1509,24 @@ def _parse_device_cquery_output(
             )
             continue
 
-        # LINT.IfChange(device_cquery_output_schema)
         label = cquery_test["label"]
         normalized_label = normalize_label(label)
-        # Point consumers at the copy of the package that //build/bazel/target_tests
-        # exports to the Ninja build directory, rather than at the Bazel
-        # output base, where a later Bazel invocation may delete its files.
-        package_manifest = bazel_test_packages.export_path_for_manifest(
-            cquery_test["package_manifest_execroot_path"]
-        )
-        package_manifests.append(package_manifest)
+        build_rule = cquery_test.get("build_rule", "fx_test")
 
-        # Unlike the host path above, no CPU remapping is needed here:
-        # `CurrentPlatformInfo` already reports Fuchsia's names (x64, arm64,
-        # riscv64) rather than Bazel's (k8, aarch64).
-        #
-        # An empty `environments` list means build_tests_json.py fills in
-        # this build's default environments.
-        envs = cquery_test.get("environments", [])
-        target_tests_json: list[TestSpec] = []
-        for test_component in cquery_test["test_components"]:
-            package_url = test_component["package_url"]
-            test_entry: dict[str, T.Any] = {
-                "build_rule": "fx_test",
-                "cpu": cquery_test["cpu"],
-                "label": label,
-                # The source label indicates the location in the tree of
-                # the source code. For labels in the main workspace,
-                # ensure they start with "//".
-                "source_label": normalized_label,
-                "name": package_url,
-                "os": cquery_test["os"],
-                "package_url": package_url,
-                "package_manifests": [package_manifest],
-                # TODO(https://fxbug.dev/564574581): Support overriding
-                # other test spec fields.
-                "log_settings": {
-                    "max_severity": cquery_test.get("max_log_severity", "WARN")
-                },
-            }
-            if cquery_test.get("min_log_severity"):
-                test_entry["log_settings"]["min_severity"] = cquery_test[
-                    "min_log_severity"
-                ]
-            if test_component.get("realm"):
-                test_entry["realm"] = test_component["realm"]
-            if cquery_test.get("create_no_exception_channel"):
-                test_entry["create_no_exception_channel"] = True
-            if cquery_test.get("parallel"):
-                test_entry["parallel"] = cquery_test["parallel"]
-            if (
-                timeout_secs := cquery_test.get(
-                    "package_resolution_timeout_secs"
-                )
-            ) is not None and timeout_secs > 0:
-                test_entry["package_resolution_timeout_secs"] = timeout_secs
-            test_dict: TestSpec = {
-                "expects_ssh": True,
-                "test": test_entry,
-            }
-            if cquery_test.get("build_only"):
-                test_dict["build_only"] = True
-            else:
-                test_dict["environments"] = envs
-            target_tests_json.append(test_dict)
+        target_tests_json: Sequence[TestSpec]
+        if build_rule == "bootfs_test":
+            target_tests_json = _bootfs_test_specs(
+                cquery_test, label, normalized_label
+            )
+        elif build_rule == "fx_test":
+            target_tests_json, package_manifest = _fx_test_specs(
+                cquery_test, label, normalized_label
+            )
+            package_manifests.append(package_manifest)
+        else:
+            raise RuntimeError(
+                f"Unexpected build_rule {build_rule!r} for {label}"
+            )
 
         for unstripped_path in cquery_test.get(
             "unstripped_binary_execroot_paths", []
@@ -1482,9 +1542,9 @@ def _parse_device_cquery_output(
                         unstripped_path,
                     )
                 )
-        # LINT.ThenChange(//build/bazel/starlark/FuchsiaTestInfo.cquery:cquery_output_schema)
         tests_by_label[normalized_label] = target_tests_json
 
+    # LINT.ThenChange(//build/bazel/starlark/FuchsiaTestInfo.cquery:cquery_output_schema)
     return (
         tests_by_label,
         package_manifests,
@@ -1613,6 +1673,12 @@ def discover_tests(
     device_labels: list[str] = []
     for label, expanded in zip(labels, expanded_labels):
         kind = kinds.get(expanded, "non-test")
+        # `fx test` can't run BootFS tests: they have no package URL, and
+        # building the test target doesn't rebuild the ZBI that contains it.
+        if kind == _RuleKind.BOOTFS_TEST:
+            raise TestDiscoveryError(
+                f"'{label}' is a bootfs test and cannot be run with fx test."
+            )
         if kind == _RuleKind.DEVICE_TEST and test_os != "host":
             device_labels.append(expanded)
         elif kind == _RuleKind.HOST_TEST and test_os != "fuchsia":

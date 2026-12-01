@@ -41,33 +41,47 @@ def format(target):
             "error": "missing_fuchsia_test_info",
             "label": str(target.label),
         })
+
+    # LINT.IfChange(cquery_output_schema)
     result = {
-        # LINT.IfChange(cquery_output_schema)
         "label": str(test_info.test_label),
-        # The path below is relative to the Bazel execroot, and must be converted
-        # by the caller into a path relative to the Ninja build directory.
-        "package_manifest_execroot_path": test_info.package_manifest.path,
         "os": test_info.os,
         "cpu": test_info.cpu,
         "environments": test_info.environments,
         "build_only": test_info.build_only,
-        "create_no_exception_channel": test_info.create_no_exception_channel,
-        "max_log_severity": test_info.max_log_severity,
-        "min_log_severity": test_info.min_log_severity,
-        "parallel": test_info.parallel,
-        "package_resolution_timeout_secs": test_info.package_resolution_timeout_secs,
-        "test_components": [
-            {
-                "component_name": component.component_name,
-                "package_url": component.package_url,
-                "realm": component.realm,
-            }
-            for component in test_info.test_components
-        ],
         "unstripped_binary_execroot_paths": [
             f.path
             for f in test_info.unstripped_binaries.to_list()
         ],
-        # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:device_cquery_output_schema)
     }
+
+    # FuchsiaTestInfo sets exactly one of `packaged_test` and `bootfs_test`.
+    packaged_test = test_info.packaged_test
+    if packaged_test:
+        result.update({
+            "build_rule": "fx_test",
+            # The path below is relative to the Bazel execroot, and must be converted
+            # by the caller into a path relative to the Ninja build directory.
+            "package_manifest_execroot_path": packaged_test.package_manifest.path,
+            "create_no_exception_channel": packaged_test.create_no_exception_channel,
+            "max_log_severity": packaged_test.max_log_severity,
+            "min_log_severity": packaged_test.min_log_severity,
+            "parallel": packaged_test.parallel,
+            "package_resolution_timeout_secs": packaged_test.package_resolution_timeout_secs,
+            "test_components": [
+                {
+                    "component_name": component.component_name,
+                    "package_url": component.package_url,
+                    "realm": component.realm,
+                }
+                for component in packaged_test.test_components
+            ],
+        })
+    else:
+        result.update({
+            "build_rule": "bootfs_test",
+            "test_path": test_info.bootfs_test.test_path,
+        })
+
+    # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:device_cquery_output_schema)
     return json.encode(result)

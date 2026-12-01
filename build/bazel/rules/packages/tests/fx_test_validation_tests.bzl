@@ -2,9 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Analysis failure tests for `fx_test()` and test environment validation."""
+"""Analysis failure tests for `fx_test()`, `fx_bootfs_test()`, and test environment validation."""
 
 load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
     "//build/bazel/rules/testing:fx_test_environment.bzl",
@@ -192,6 +193,65 @@ def fx_test_validation_tests(name, *, package, other_dir_package, **kwargs):
         target_under_test = ":{}_negative_resolution_timeout_fx_test".format(name),
         expected_message = "`package_resolution_timeout_secs` must be non-negative",
     ))
+    native.test_suite(
+        name = name,
+        tests = tests,
+        **kwargs
+    )
+
+def fx_bootfs_test_validation_tests(name, binary, **kwargs):
+    """Defines `analysis_failure_test()` targets for invalid `fx_bootfs_test()` invocations.
+
+    Args:
+        name: The name of the `test_suite()` grouping all the failure tests.
+        binary: A valid executable test binary target used as `binary`.
+        **kwargs: Common attributes for the `test_suite()` (e.g. `visibility`).
+    """
+    tests = []
+
+    fx_test_environment(
+        name = name + "_aemu_env",
+        dimensions = _AEMU_DIMENSIONS,
+        tags = ["manual"],
+    )
+
+    fx_bootfs_test(
+        name = name + "_build_only_with_environments_bootfs_test",
+        binary = binary,
+        build_only = True,
+        environments = [":{}_aemu_env".format(name)],
+        tags = ["manual"],
+    )
+    tests.append(_failure_test(
+        name = name + "_build_only_with_environments",
+        target_under_test = ":{}_build_only_with_environments_bootfs_test".format(name),
+        expected_message = "build_only tests should not specify environments",
+    ))
+
+    fx_bootfs_test(
+        name = name + "_empty_environments_bootfs_test",
+        binary = binary,
+        environments = select({"//conditions:default": []}),
+        tags = ["manual"],
+    )
+    tests.append(_failure_test(
+        name = name + "_empty_environments",
+        target_under_test = ":{}_empty_environments_bootfs_test".format(name),
+        expected_message = "`environments` is empty.",
+    ))
+
+    fx_bootfs_test(
+        name = name + "_non_environment_bootfs_test",
+        binary = binary,
+        environments = [binary],
+        tags = ["manual"],
+    )
+    tests.append(_failure_test(
+        name = name + "_non_environment",
+        target_under_test = ":{}_non_environment_bootfs_test".format(name),
+        expected_message = "is not an `fx_test_environment()`.",
+    ))
+
     native.test_suite(
         name = name,
         tests = tests,

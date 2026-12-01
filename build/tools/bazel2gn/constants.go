@@ -227,6 +227,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	// maintained by hand above the bazel2gn sentinel in BUILD.gn.
 	"cml_shard":                           noGNEquivalent,
 	"fx_bootfs_files_package":             noGNEquivalent,
+	"fx_bootfs_test":                      noGNEquivalent,
 	"fx_package":                          noGNEquivalent,
 	"fx_packaged_binary":                  noGNEquivalent,
 	"fx_runner_shard":                     noGNEquivalent,
