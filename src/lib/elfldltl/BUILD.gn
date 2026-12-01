@@ -33,6 +33,7 @@ library_headers("headers") {
     "lib/elfldltl/dwarf/encoding.h",
     "lib/elfldltl/dwarf/section-data.h",
     "lib/elfldltl/dynamic.h",
+    "lib/elfldltl/fidl.h",
     "lib/elfldltl/field.h",
     "lib/elfldltl/file.h",
     "lib/elfldltl/gnu-hash.h",

@@ -34,6 +34,7 @@ fx_cc_library_headers(
         "include/lib/elfldltl/dwarf/section-data.h",
         "include/lib/elfldltl/dynamic.h",
         "include/lib/elfldltl/fd.h",
+        "include/lib/elfldltl/fidl.h",
         "include/lib/elfldltl/field.h",
         "include/lib/elfldltl/file.h",
         "include/lib/elfldltl/gnu-hash.h",

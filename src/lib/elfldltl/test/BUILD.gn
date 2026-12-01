@@ -19,6 +19,7 @@ test("elfldltl-unittests") {
     "diagnostics-tests.cc",
     "dwarf-tests.cc",
     "dynamic-tests.cc",
+    "fidl-tests.cc",
     "field-tests.cc",
     "file-tests.cc",
     "initfini-tests.cc",
@@ -64,6 +65,9 @@ test("elfldltl-unittests") {
 
   if (is_elf) {
     deps += [ ":loader-tests" ]
+  }
+  if (is_fuchsia) {
+    deps += [ "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp" ]
   }
 
   data_deps = [ ":resolve_test_dsos" ]
