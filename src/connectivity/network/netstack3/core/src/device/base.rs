@@ -20,9 +20,9 @@ use net_types::{MulticastAddr, SpecifiedAddr, UnicastAddr, Witness as _, map_ip_
 use netstack3_base::{
     AnyDevice, BroadcastIpExt, ChecksumOffloadSpec, ChecksumRxOffloading, CounterContext,
     DeviceIdContext, ExistsError, IpAddressId, IpDeviceAddressIdContext, Ipv4DeviceAddr,
-    Ipv6DeviceAddr, NetworkSerializer, NotFoundError, ReceivableFrameMeta, RecvIpFrameMeta,
-    ReferenceNotifiersExt, RemoveResourceResultWithContext, ResourceCounterContext, SendFrameError,
-    WeakDeviceIdentifier,
+    Ipv6DeviceAddr, NetworkSerializationContext, NetworkSerializer, NotFoundError,
+    ReceivableFrameMeta, RecvIpFrameMeta, ReferenceNotifiersExt, RemoveResourceResultWithContext,
+    ResourceCounterContext, SendFrameError, WeakDeviceIdentifier,
 };
 use netstack3_device::blackhole::{BlackholeDeviceCounters, BlackholeDeviceId};
 use netstack3_device::ethernet::{
@@ -54,7 +54,7 @@ use netstack3_ip::nud::{
 use netstack3_ip::{
     self as ip, DeviceIpLayerMetadata, IpPacketDestination, IpRoutingDeviceContext, RawMetric,
 };
-use packet::BufferMut;
+use packet::{BufferMut, DynSerializer};
 use packet_formats::ethernet::EthernetIpExt;
 
 use crate::context::prelude::*;
@@ -274,19 +274,15 @@ where
 impl<I: BroadcastIpExt, BC: BindingsContext, L: LockBefore<crate::lock_ordering::FilterState<I>>>
     IpDeviceSendContext<I, BC> for CoreCtx<'_, BC, L>
 {
-    fn send_ip_frame<S>(
+    fn send_ip_frame<'a>(
         &mut self,
         bindings_ctx: &mut BC,
         device: &DeviceId<BC>,
         destination: IpPacketDestination<I, &DeviceId<BC>>,
         ip_layer_metadata: DeviceIpLayerMetadata<BC>,
-        body: S,
+        body: DynSerializer<'a, NetworkSerializationContext>,
         ProofOfEgressCheck { .. }: ProofOfEgressCheck,
-    ) -> Result<(), SendFrameError<S>>
-    where
-        S: NetworkSerializer,
-        S::Buffer: BufferMut,
-    {
+    ) -> Result<(), SendFrameError<DynSerializer<'a, NetworkSerializationContext>>> {
         send_ip_frame(self, bindings_ctx, device, destination, ip_layer_metadata, body)
     }
 }
@@ -299,19 +295,15 @@ impl<
     L: LockBefore<crate::lock_ordering::FilterState<I>>,
 > IpDeviceSendContext<I, BC> for CoreCtxWithIpDeviceConfiguration<'_, Config, L, BC>
 {
-    fn send_ip_frame<S>(
+    fn send_ip_frame<'a>(
         &mut self,
         bindings_ctx: &mut BC,
         device: &DeviceId<BC>,
         destination: IpPacketDestination<I, &DeviceId<BC>>,
         ip_layer_metadata: DeviceIpLayerMetadata<BC>,
-        body: S,
+        body: DynSerializer<'a, NetworkSerializationContext>,
         ProofOfEgressCheck { .. }: ProofOfEgressCheck,
-    ) -> Result<(), SendFrameError<S>>
-    where
-        S: NetworkSerializer,
-        S::Buffer: BufferMut,
-    {
+    ) -> Result<(), SendFrameError<DynSerializer<'a, NetworkSerializationContext>>> {
         let Self { config: _, core_ctx } = self;
         send_ip_frame(core_ctx, bindings_ctx, device, destination, ip_layer_metadata, body)
     }

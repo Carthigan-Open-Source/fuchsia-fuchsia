@@ -9,10 +9,8 @@ use core::cell::RefCell;
 use assert_matches::assert_matches;
 use ip_test_macro::ip_test;
 use netstack3_base::testutil::{MultipleDevicesId, MultipleDevicesIdState, TestIpExt};
-use netstack3_base::{
-    CtxPair, Ipv4IdMode, NetworkSerializationContext, NetworkSerializer, SubnetMatcher,
-};
-use packet::{InnerPacketBuilder as _, NestableSerializer as _};
+use netstack3_base::{CtxPair, Ipv4IdMode, NetworkSerializationContext, SubnetMatcher};
+use packet::{DynSerializer, InnerPacketBuilder as _, NestableSerializer as _};
 use packet_formats::ip::IpProto;
 
 use crate::internal::routing::rules::RuleMatcher;
@@ -82,18 +80,15 @@ impl<I: IpLayerIpExt> IpDeviceMtuContext<I> for FakeCoreCtx<I> {
 }
 
 impl<I: IpLayerIpExt, BC: TxMetadataBindingsTypes> IpDeviceSendContext<I, BC> for FakeCoreCtx<I> {
-    fn send_ip_frame<S>(
+    fn send_ip_frame<'a>(
         &mut self,
         _bindings_ctx: &mut BC,
         _device_id: &Self::DeviceId,
         _destination: IpPacketDestination<I, &Self::DeviceId>,
         _ip_layer_metadata: DeviceIpLayerMetadata<BC>,
-        body: S,
+        body: DynSerializer<'a, NetworkSerializationContext>,
         _egress_proof: filter::ProofOfEgressCheck,
-    ) -> Result<(), netstack3_base::SendFrameError<S>>
-    where
-        S: NetworkSerializer,
-        S::Buffer: BufferMut,
+    ) -> Result<(), netstack3_base::SendFrameError<DynSerializer<'a, NetworkSerializationContext>>>
     {
         let frame = body
             .serialize_vec_outer(&mut NetworkSerializationContext::default())

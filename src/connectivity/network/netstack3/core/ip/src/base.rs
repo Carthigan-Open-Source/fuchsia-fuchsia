@@ -45,9 +45,9 @@ use netstack3_filter::{
 };
 use netstack3_hashmap::HashMap;
 use packet::{
-    Buf, BufferMut, GrowBuffer, LayoutBufferAlloc, NestablePacketBuilder as _, PacketConstraints,
-    ParsablePacket as _, ParseBuffer, ParseBufferMut, ParseMetadata, SerializeError,
-    Serializer as _,
+    Buf, BufferMut, DynSerializer, GrowBuffer, LayoutBufferAlloc, NestablePacketBuilder as _,
+    PacketConstraints, ParsablePacket as _, ParseBuffer, ParseBufferMut, ParseMetadata,
+    SerializeError, Serializer as _,
 };
 use packet_formats::error::{Ipv6ParseError, ParseError};
 use packet_formats::ip::{DscpAndEcn, IpPacket as _, IpPacketBuilder as _};
@@ -3615,12 +3615,19 @@ where
     };
 
     if fits_mtu {
-        return core_ctx
-            .send_ip_frame(bindings_ctx, device, destination, device_ip_layer_metadata, body, proof)
-            .map_err(|ErrorAndSerializer { serializer, error }| IpSendFrameError {
-                serializer: serializer.into_inner(),
-                error: error.into(),
-            });
+        return match core_ctx.send_ip_frame(
+            bindings_ctx,
+            device,
+            destination,
+            device_ip_layer_metadata,
+            DynSerializer::new(&body),
+            proof,
+        ) {
+            Ok(()) => Ok(()),
+            Err(ErrorAndSerializer { serializer: _, error }) => {
+                Err(IpSendFrameError { serializer: body.into_inner(), error: error.into() })
+            }
+        };
     }
 
     // Body doesn't fit MTU, we must fragment this serializer in order to send
@@ -3649,7 +3656,7 @@ where
                     device,
                     destination.clone(),
                     fragment_metadata,
-                    fragment,
+                    DynSerializer::new(&fragment),
                     proof.clone_for_multiple_frames(),
                 ) {
                     Ok(()) => {

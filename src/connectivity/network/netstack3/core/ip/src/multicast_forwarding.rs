@@ -320,11 +320,13 @@ mod testutil {
     use netstack3_base::testutil::{FakeStrongDeviceId, MultipleDevicesId};
     use netstack3_base::{
         CoreTimerContext, CounterContext, CtxPair, Marks, NetworkSerializationContext,
-        NetworkSerializer, ResourceCounterContext,
+        ResourceCounterContext,
     };
     use netstack3_filter::ProofOfEgressCheck;
     use netstack3_hashmap::HashSet;
-    use packet::{BufferMut, InnerPacketBuilder, NestablePacketBuilder as _, Serializer};
+    use packet::{
+        BufferMut, DynSerializer, InnerPacketBuilder, NestablePacketBuilder as _, Serializer,
+    };
     use packet_formats::ip::{IpPacketBuilder, IpProto};
 
     use crate::device::IpDeviceSendContext;
@@ -551,19 +553,18 @@ mod testutil {
     impl<I: IpLayerIpExt, D: FakeStrongDeviceId> IpDeviceSendContext<I, FakeBindingsCtx<I, D>>
         for FakeCoreCtx<I, D>
     {
-        fn send_ip_frame<S>(
+        fn send_ip_frame<'a>(
             &mut self,
             _bindings_ctx: &mut FakeBindingsCtx<I, D>,
             device_id: &D,
             destination: IpPacketDestination<I, &D>,
             _ip_layer_metadata: DeviceIpLayerMetadata<FakeBindingsCtx<I, D>>,
-            _body: S,
+            _body: DynSerializer<'a, NetworkSerializationContext>,
             _egress_proof: ProofOfEgressCheck,
-        ) -> Result<(), netstack3_base::SendFrameError<S>>
-        where
-            S: NetworkSerializer,
-            S::Buffer: BufferMut,
-        {
+        ) -> Result<
+            (),
+            netstack3_base::SendFrameError<DynSerializer<'a, NetworkSerializationContext>>,
+        > {
             let dst = match destination {
                 IpPacketDestination::Multicast(dst) => dst,
                 dst => panic!("unexpected sent packet: destination={dst:?}"),

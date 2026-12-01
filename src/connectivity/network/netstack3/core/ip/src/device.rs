@@ -30,12 +30,12 @@ use netstack3_base::{
     AnyDevice, AssignedAddrIpExt, Counter, CounterCollectionSpec, DeferredResourceRemovalContext,
     DeviceIdContext, EventContext, ExistsError, HandleableTimer, Instant, InstantBindingsTypes,
     InstantContext, IpAddressId, IpDeviceAddr, IpDeviceAddressIdContext, IpExt, Ipv4DeviceAddr,
-    Ipv6DeviceAddr, NetworkSerializer, NotFoundError, RemoveResourceResultWithContext,
+    Ipv6DeviceAddr, NetworkSerializationContext, NotFoundError, RemoveResourceResultWithContext,
     ResourceCounterContext, RngContext, SendFrameError, StrongDeviceIdentifier, TimerContext,
     TimerHandler, TxMetadataBindingsTypes, WeakDeviceIdentifier, WeakIpAddressId,
 };
 use netstack3_filter::ProofOfEgressCheck;
-use packet::BufferMut;
+use packet::{BufferMut, DynSerializer};
 use packet_formats::icmp::IcmpPacket;
 use packet_formats::icmp::mld::MldPacket;
 use packet_formats::icmp::ndp::{NonZeroNdpLifetime, RouterAdvertisement};
@@ -1201,18 +1201,18 @@ pub trait IpDeviceSendContext<I: IpExt, BC: TxMetadataBindingsTypes>:
     DeviceIdContext<AnyDevice>
 {
     /// Sends an IP packet through the device.
-    fn send_ip_frame<S>(
+    ///
+    /// The body is dynamically dispatched so the device egress path is not
+    /// monomorphized per IP layer serializer type.
+    fn send_ip_frame<'a>(
         &mut self,
         bindings_ctx: &mut BC,
         device_id: &Self::DeviceId,
         destination: IpPacketDestination<I, &Self::DeviceId>,
         ip_layer_metadata: DeviceIpLayerMetadata<BC>,
-        body: S,
+        body: DynSerializer<'a, NetworkSerializationContext>,
         egress_proof: ProofOfEgressCheck,
-    ) -> Result<(), SendFrameError<S>>
-    where
-        S: NetworkSerializer,
-        S::Buffer: BufferMut;
+    ) -> Result<(), SendFrameError<DynSerializer<'a, NetworkSerializationContext>>>;
 }
 
 fn enable_ipv6_device_with_config<
