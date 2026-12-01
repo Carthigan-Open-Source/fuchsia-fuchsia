@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component_manifest",
@@ -44,13 +44,11 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# The test needs a custom manifest (tmp storage), which bazel2gn can't
-# translate, so its GN copy is defined by hand in BUILD.gn.
-# @bazel2gn:skip
-fx_cc_binary(
+# This test uses a custom manifest for tmp storage.
+fx_cc_test_binary(
     name = "unittest_bin",
-    testonly = True,
     srcs = ["wav_unittest.cc"],
+    gn_output_name = "audio_lib_wav_unittests",
     tags = ["manual"],
     deps = [
         ":wav",
@@ -58,7 +56,6 @@ fx_cc_binary(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "unittest_bin_packaged",
     testonly = True,
@@ -67,7 +64,6 @@ fx_packaged_binary(
     install_root = "test/",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "audio_lib_wav_unittests_manifest",
     testonly = True,
@@ -80,21 +76,18 @@ fx_component_manifest(
     manifest = "meta/audio_lib_wav_unittests.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "audio_lib_wav_unittests_component",
     compiled_manifest = ":audio_lib_wav_unittests_manifest",
     deps = [":unittest_bin_packaged"],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "audio_lib_wav_unittests_package",
     package_name = "audio_lib_wav_unittests",
     test_components = [":audio_lib_wav_unittests_component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "audio_lib_wav_unittests",
     package = ":audio_lib_wav_unittests_package",
