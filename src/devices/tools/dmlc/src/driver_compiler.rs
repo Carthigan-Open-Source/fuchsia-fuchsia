@@ -1614,7 +1614,7 @@ mod tests {
                             pid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
                             function: 1,
                         },
-                        id: "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO",
+                        id: "fuchsia.test.ID.PRIMARY",
                         nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
                     },
                 },
@@ -1645,7 +1645,7 @@ mod tests {
             "  fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\n",
             "  fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\n",
             "  fuchsia.BIND_SDIO_FUNCTION == 1;\n",
-            "  fuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO;\n",
+            "  fuchsia.ID == fuchsia.test.ID.PRIMARY;\n",
             "  fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n",
             "}\n",
         );

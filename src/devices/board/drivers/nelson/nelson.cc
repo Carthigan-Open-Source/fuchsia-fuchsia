@@ -21,7 +21,6 @@
 
 #include <array>
 
-#include <bind/fuchsia/amlogic/platform/s905d3/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
@@ -241,17 +240,21 @@ zx_status_t Nelson::Create(void* ctx, zx_device_t* parent) {
 }
 
 zx_status_t Nelson::AddPostInitDevice() {
-  constexpr std::array<uint32_t, 9> kPostInitGpios{
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_7,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_8,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_3,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_0,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOAO_PIN_ID_PIN_4,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_11,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_12,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOH_PIN_ID_PIN_8,
-      bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_4,
+  struct PostInitGpio {
+    uint32_t pin;
+    const char* name;
   };
+  constexpr std::array<PostInitGpio, 9> kPostInitGpios{{
+      {GPIO_HW_ID_0, "hw-id-0"},
+      {GPIO_HW_ID_1, "hw-id-1"},
+      {GPIO_HW_ID_2, "hw-id-2"},
+      {GPIO_HW_ID_3, "hw-id-3"},
+      {GPIO_HW_ID_4, "hw-id-4"},
+      {GPIO_DISP_SOC_ID0, "disp-soc-id0"},
+      {GPIO_DISP_SOC_ID1, "disp-soc-id1"},
+      {GPIO_SOC_SELINA_OSC_EN, "selina-osc-en"},
+      {GPIO_TOUCH_SOC_INT_L, "touch-interrupt"},
+  }};
 
   const ddk::BindRule post_init_rules[] = {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.bus.Service"),
@@ -281,14 +284,14 @@ zx_status_t Nelson::AddPostInitDevice() {
   };
   spec.AddParentSpec(gpio_init_rules, gpio_init_properties);
 
-  for (const uint32_t pin : kPostInitGpios) {
+  for (const auto& [pin, name] : kPostInitGpios) {
     const ddk::BindRule gpio_rules[] = {
         ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
         ddk::MakeAcceptBindRule(bind_fuchsia::ID, pin),
     };
     const device_bind_prop_t gpio_properties[] = {
         ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-        ddk::MakeProperty(bind_fuchsia::ID, pin),
+        ddk::MakeProperty(bind_fuchsia::NAME, name),
     };
     spec.AddParentSpec(gpio_rules, gpio_properties);
 

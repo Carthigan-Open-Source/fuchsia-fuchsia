@@ -10,10 +10,10 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/s905d3/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
 #include <ddk/metadata/display.h>
+#include <soc/aml-s905d3/s905d3-gpio.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
 
 #include "post-init.h"
@@ -130,8 +130,7 @@ zx::result<> PostInit::InitDisplay() {
   // Composite binding rules for display driver.
   std::vector<fuchsia_driver_framework::BindRule2> gpio_bind_rules{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_13),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D3_GPIOZ(13))),
   };
 
   std::vector<fuchsia_driver_framework::NodeProperty2> gpio_properties{

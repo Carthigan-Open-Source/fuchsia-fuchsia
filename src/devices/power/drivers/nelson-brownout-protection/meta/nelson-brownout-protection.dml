@@ -14,9 +14,6 @@
         {
             name: "power-sensor",
             service: "fuchsia.hardware.power.sensor.Service",
-            bind: {
-                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO" },
-            },
         },
         {
             name: "codec",

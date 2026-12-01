@@ -12,9 +12,9 @@
 #include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/zx/result.h>
 
-#include <bind/fuchsia/amlogic/platform/s905d3/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
+#include <soc/aml-s905d3/s905d3-gpio.h>
 
 #include "post-init.h"
 
@@ -57,8 +57,7 @@ const std::vector kI2cProperties = {
 
 const std::vector kInterruptRules = {
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                            bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_4),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D3_GPIOZ(4))),
 };
 
 const std::vector kInterruptProperties = {
@@ -68,8 +67,7 @@ const std::vector kInterruptProperties = {
 
 const std::vector kResetRules = {
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                            bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_9),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D3_GPIOZ(9))),
 };
 
 const std::vector kResetProperties = {

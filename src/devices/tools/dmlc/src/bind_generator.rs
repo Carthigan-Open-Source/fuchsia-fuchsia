@@ -1396,18 +1396,18 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
     fn test_generate_bind_file_id_nand_instance_id_and_one_of() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
             "instance_id": 0,
-            "id": "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO",
+            "id": "fuchsia.test.ID.PRIMARY",
             "nand": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
         }))
         .unwrap();
         let content = generate_bind_file("shorthand_driver", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\nfuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO;\nfuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n";
+        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\nfuchsia.ID == fuchsia.test.ID.PRIMARY;\nfuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
         let one_of_bind: DmlBind = serde_json::from_value(serde_json::json!({
             "one_of": [
                 { "instance_id": 0, "vid": [1, 2] },
-                { "id": "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO" },
+                { "id": "fuchsia.test.ID.PRIMARY" },
                 { "nand": "fuchsia.nand.BIND_NAND_CLASS.BBS" },
                 { "nand": ["fuchsia.nand.BIND_NAND_CLASS.FTL", "fuchsia.nand.BIND_NAND_CLASS.TEST"] },
             ]
@@ -1415,7 +1415,7 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         .unwrap();
         let one_of_content =
             generate_bind_file("shorthand_one_of", &one_of_bind, &[], "2026").unwrap();
-        let expected_one_of = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0 {\n    accept fuchsia.BIND_PLATFORM_DEV_VID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO {\n    true;\n} else if fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.BIND_NAND_CLASS {\n      fuchsia.nand.BIND_NAND_CLASS.FTL,\n      fuchsia.nand.BIND_NAND_CLASS.TEST,\n    }\n}\n";
+        let expected_one_of = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0 {\n    accept fuchsia.BIND_PLATFORM_DEV_VID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else if fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.BIND_NAND_CLASS {\n      fuchsia.nand.BIND_NAND_CLASS.FTL,\n      fuchsia.nand.BIND_NAND_CLASS.TEST,\n    }\n}\n";
         assert!(
             one_of_content.ends_with(expected_one_of),
             "Expected:\n{expected_one_of}\n\nGot:\n{one_of_content}"

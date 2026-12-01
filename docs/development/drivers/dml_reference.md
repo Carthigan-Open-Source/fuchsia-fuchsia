@@ -466,12 +466,12 @@ fuchsia.BIND_SDIO_FUNCTION == 1;
 
 Additional high-frequency bind properties have first-class shorthands:
 
-* `id`: Emits `fuchsia.ID` (e.g. `id: "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO"`).
+* `id`: Emits `fuchsia.ID` (e.g. `id: 1`).
 * `nand`: Emits `fuchsia.BIND_NAND_CLASS` (e.g. `nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"`).
 
 ```json5
 bind: {
-  id: "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO",
+  id: 1,
   nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"
 }
 ```
@@ -479,7 +479,7 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO;
+fuchsia.ID == 1;
 fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;
 ```
 

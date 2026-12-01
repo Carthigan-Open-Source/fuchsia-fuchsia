@@ -12,7 +12,6 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/s905d3/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
@@ -194,8 +193,7 @@ zx_status_t Nelson::BrownoutProtectionInit() {
 
   const ddk::BindRule kGpioRules[] = {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      ddk::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d3::GPIOZ_PIN_ID_PIN_10),
+      ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_ALERT_PWR_L)),
   };
 
   const ddk::BindRule kCodecRules[] = {
@@ -208,6 +206,7 @@ zx_status_t Nelson::BrownoutProtectionInit() {
 
   const ddk::BindRule kPowerSensorRules[] = {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.power.sensor.Service"),
+      ddk::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(kPowerSensorDomainAudio)),
   };
 
   const ddk::BindRule kGpioInitRules[] = {
@@ -225,8 +224,7 @@ zx_status_t Nelson::BrownoutProtectionInit() {
 
   const device_bind_prop_t kPowerSensorProperties[] = {
       ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.power.sensor.Service"),
-      ddk::MakeProperty(bind_fuchsia::ID,
-                        bind_fuchsia_amlogic_platform_s905d3::ID_POWER_SENSOR_DOMAIN_AUDIO),
+      ddk::MakeProperty(bind_fuchsia::NAME, "power-sensor"),
   };
 
   const device_bind_prop_t kGpioInitProperties[] = {

@@ -13,10 +13,10 @@
 #include <array>
 #include <cinttypes>
 
-#include <bind/fuchsia/amlogic/platform/s905d3/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
 #include <bind/fuchsia/infineon/platform/cpp/bind.h>
+#include <soc/aml-s905d3/s905d3-gpio.h>
 
 #include "sdk/lib/driver/component/cpp/composite_node_spec.h"
 #include "sdk/lib/driver/component/cpp/node_add_args.h"
@@ -361,8 +361,7 @@ zx::result<> PostInit::AddSelinaCompositeNode(const fdf::Namespace& incoming) {
 
   const std::vector<fuchsia_driver_framework::BindRule2> irq_gpio_rules{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d3::GPIOH_PIN_ID_PIN_3),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D3_GPIOH(3))),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> irq_gpio_properties{
@@ -372,8 +371,7 @@ zx::result<> PostInit::AddSelinaCompositeNode(const fdf::Namespace& incoming) {
 
   const std::vector<fuchsia_driver_framework::BindRule2> reset_gpio_rules{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d3::GPIOH_PIN_ID_PIN_2),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D3_GPIOH(2))),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> reset_gpio_properties{
@@ -383,8 +381,7 @@ zx::result<> PostInit::AddSelinaCompositeNode(const fdf::Namespace& incoming) {
 
   const std::vector<fuchsia_driver_framework::BindRule2> cs_gpio_rules{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_s905d3::GPIOH_PIN_ID_PIN_6),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(S905D3_GPIOH(6))),
   };
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> cs_gpio_properties{

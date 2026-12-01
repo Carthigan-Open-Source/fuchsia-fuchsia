@@ -21,7 +21,7 @@
                 "expected": "match",
                 "device": {
                     "fuchsia.Service": "\"fuchsia.hardware.power.sensor.Service\"",
-                    "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO"
+                    "fuchsia.NAME": "\"power-sensor\""
                 }
             }
         ]
