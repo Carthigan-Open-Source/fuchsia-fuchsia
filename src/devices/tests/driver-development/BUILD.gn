@@ -26,6 +26,7 @@ rustc_test("driver_development_test") {
     "//sdk/lib/device-watcher/rust",
     "//sdk/lib/driver_test_realm/realm_builder/rust",
     "//sdk/rust/zx-status",
+    "//src/devices/bind/fuchsia:fuchsia_rust",
     "//src/devices/bind/fuchsia.test:fuchsia.test_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",

@@ -51,6 +51,7 @@ zx::result<> TestParent::Start(fdf::DriverContext context) {
   // Add grandchild.
   std::vector properties = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_test::BIND_PROTOCOL_PARENT),
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,test-parent"),
   };
   std::vector offers = compat_server_.CreateOffers2();
   zx::result grandchild =

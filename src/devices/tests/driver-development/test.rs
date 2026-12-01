@@ -21,11 +21,17 @@ fn get_no_protocol_property_list() -> Option<[fdf::NodeProperty2; 0]> {
     None
 }
 
-fn get_test_parent_property_list() -> Option<[fdf::NodeProperty2; 1]> {
-    Some([fdf::NodeProperty2 {
-        key: "fuchsia.BIND_PROTOCOL".to_string(),
-        value: fdf::NodePropertyValue::IntValue(bind_fuchsia_test::BIND_PROTOCOL_PARENT),
-    }])
+fn get_test_parent_property_list() -> Option<[fdf::NodeProperty2; 2]> {
+    Some([
+        fdf::NodeProperty2 {
+            key: "fuchsia.BIND_PROTOCOL".to_string(),
+            value: fdf::NodePropertyValue::IntValue(bind_fuchsia_test::BIND_PROTOCOL_PARENT),
+        },
+        fdf::NodeProperty2 {
+            key: bind_fuchsia::COMPATIBLE.to_string(),
+            value: fdf::NodePropertyValue::StringValue("fuchsia,test-parent".to_string()),
+        },
+    ])
 }
 
 fn assert_not_found_error(error: fidl::Error) {
@@ -422,10 +428,7 @@ async fn test_add_test_node() -> Result<()> {
     driver_dev
         .add_test_node(&fdd::TestNodeAddArgs {
             name: Some("test_sample".to_string()),
-            properties: Some(vec![fdf::NodeProperty2 {
-                key: "fuchsia.BIND_PROTOCOL".to_string(),
-                value: fdf::NodePropertyValue::IntValue(bind_fuchsia_test::BIND_PROTOCOL_PARENT),
-            }]),
+            properties: get_test_parent_property_list().map(Vec::from),
             ..Default::default()
         })
         .await?

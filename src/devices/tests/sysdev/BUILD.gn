@@ -22,6 +22,7 @@ fuchsia_cc_driver("sysdev-driver") {
   deps = [
     ":sysdev-bind",
     "//sdk/lib/fdio",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddk",
     "//src/lib/ddktl",
