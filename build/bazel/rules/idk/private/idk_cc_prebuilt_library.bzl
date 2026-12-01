@@ -6,9 +6,6 @@
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
-load("@rules_cc//cc:defs.bzl", "cc_import")
-load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
-load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load(
@@ -19,6 +16,10 @@ load(
     "verify_public_symbols",
 )
 load("//build/bazel/rules/cc:zx_library_utils.bzl", "apply_common_zx_library_modifications")
+load(
+    "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
+    "built_cc_shared_library_import",
+)
 load(
     ":cc_verification.bzl",
     "create_verify_no_duplicate_files_target",
@@ -59,107 +60,6 @@ def get_shared_library_output_name(name, output_name):
 def get_ifs_golden_file_name(output_name):
     return "lib" + output_name + ".ifs"
 
-def _is_dynamic_only(library):
-    """Returns True if `library` represents a dynamic-only `LibraryToLink`.
-
-    Such an entry provides only a dynamic or interface library (for example,
-    from `cc_import()`, including `system_provided = True` stubs where
-    `dynamic_library` is `None` and `interface_library` is set). Checking only
-    whether `dynamic_library` or `interface_library` is set would falsely match
-    `cc_library()` targets: when dynamic linking is enabled
-    (`linkstatic = False`), `@rules_cc`'s `cc_library()` emits both static
-    archives (`static_library` / `pic_static_library`) and a nodeps
-    `dynamic_library` on the same `LibraryToLink`, and that code is already
-    statically linked into the shared library.
-
-    `objects` and `pic_objects` are included as a defensive guard for internal
-    `@rules_cc` entries; they cannot be set without `static_library` /
-    `pic_static_library` via public `@rules_cc` APIs and therefore cannot
-    easily be exercised in tests.
-    """
-    return not (
-        library.static_library or
-        library.pic_static_library or
-        library.objects or
-        library.pic_objects
-    )
-
-def _shared_library_filtered_public_deps_impl(ctx):
-    # The merged `CcInfo` of the public `deps` contains:
-    # * `compilation_context`: The headers, include directories, and `defines`
-    #   of the `deps` and their transitive public dependencies. This is exactly
-    #   what a `cc_library()` would propagate to its dependents, so it is
-    #   forwarded as is, merged with `hdrs_for_internal_use` so internal headers
-    #   included by `hdrs` are available in dependents' compilation sandboxes.
-    #   (`copts` are not part of `CcInfo`, and `local_defines` are not
-    #   propagated to dependents.)
-    # * `linking_context`: The libraries and link flags needed to link the
-    #   `deps`. Only the shared libraries are forwarded (see below).
-    cc_info = cc_common.merge_cc_infos(cc_infos = [dep[CcInfo] for dep in ctx.attr.deps])
-    compilation_context = cc_info.compilation_context
-    if ctx.files.hdrs_for_internal_use:
-        compilation_context = cc_common.merge_compilation_contexts(
-            compilation_contexts = [
-                cc_common.create_compilation_context(
-                    headers = depset(ctx.files.hdrs_for_internal_use),
-                ),
-                compilation_context,
-            ],
-        )
-
-    # Static libraries and object files in `deps` are already linked into the
-    # shared library, so forwarding them would link second copies into
-    # dependents. Shared libraries (e.g., the `cc_import()` of another
-    # `idk_cc_shared_library()`) must be forwarded so that dependents link
-    # against them and have them available at runtime, as they would for a
-    # `cc_library()`.
-    # `user_link_flags` (e.g., `linkopts`) and `additional_inputs` are
-    # intentionally dropped. They apply to the link of the shared library
-    # itself, which has already happened.
-    linker_inputs = []
-    for linker_input in cc_info.linking_context.linker_inputs.to_list():
-        shared_libraries = [
-            library
-            for library in linker_input.libraries
-            if _is_dynamic_only(library)
-        ]
-        if shared_libraries:
-            linker_inputs.append(cc_common.create_linker_input(
-                owner = linker_input.owner,
-                libraries = depset(shared_libraries),
-            ))
-
-    return [CcInfo(
-        compilation_context = compilation_context,
-        linking_context = cc_common.create_linking_context(
-            linker_inputs = depset(linker_inputs, order = "topological"),
-        ),
-    )]
-
-_shared_library_filtered_public_deps = rule(
-    implementation = _shared_library_filtered_public_deps_impl,
-    doc = """Forwards a filtered `CcInfo` of a shared library's public `deps` and internal headers to its in-tree `cc_import()`.
-
-The shared library already contains any static libraries and object files in its
-`deps`, so only their compilation information (e.g., headers), the library's own
-`hdrs_for_internal_use`, and any shared libraries are forwarded. Such shared
-libraries are other `idk_cc_shared_library()` targets, which are needed to link
-and run dependents. Forwarding the full `CcInfo` would link second copies of the
-static libraries into dependents.
-""",
-    attrs = {
-        "deps": attr.label_list(
-            doc = "Public dependencies of the shared library.",
-            providers = [CcInfo],
-        ),
-        "hdrs_for_internal_use": attr.label_list(
-            doc = "Internal headers included by the shared library's public headers.",
-            allow_files = True,
-        ),
-    },
-    provides = [CcInfo],
-)
-
 def _idk_cc_prebuilt_library_impl(
         name,
         prebuilt_library_type,
@@ -180,6 +80,7 @@ def _idk_cc_prebuilt_library_impl(
         no_headers,
         libcxx_linkage,
         ifs_golden_file,
+        aspect_hints,
         testonly,
         visibility,
         friend,  # buildifier: disable=unused-variable - For GN conversion only.
@@ -297,9 +198,9 @@ def _idk_cc_prebuilt_library_impl(
         fail("`libcxx_linkage` ('%s') must be 'none' or 'static'." % libcxx_linkage)
 
     if prebuilt_library_type == "shared":
-        # In-tree code should depend on the `cc_import` target, which exposes
-        # the exported `cc_shared_library`, rather than the `fx_cc_library()`,
-        # which will not be a shared library.
+        # In-tree code should depend on the `built_cc_shared_library_import()`
+        # target, which exposes the exported `fx_cc_shared_library()`, rather
+        # than the `fx_cc_library()`, which will not be a shared library.
         # Give the `fx_cc_library()` a different name to make the base name
         # available for the imported library. `.inner_impl` is chosen to avoid
         # conflicts with `<name>_impl` targets in the same package.
@@ -334,6 +235,7 @@ def _idk_cc_prebuilt_library_impl(
         deps = deps_for_bazel_library,
         implementation_deps = implementation_deps,
         includes = [] if no_headers else [include_base],
+        aspect_hints = aspect_hints,
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
         testonly = testonly,
@@ -369,44 +271,21 @@ def _idk_cc_prebuilt_library_impl(
             visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"],
         )
 
-        # The target and `.so` file above cannot be referenced from targets that
-        # require a `CcInfo` provider and thus cannot be used by in-tree
-        # targets. To support in-tree targets, we must import the shared library
-        # using `cc_import()` and reference that target instead. To make this
-        # transparent to in-tree users, the import's name is `name`.
-        # This target has no impact on the IDK.
-
-        # Bazel 8 does not automatically make the include path relative to the
-        # source root - see https://fxbug.dev/478970857 so we must do so manually.
-        # TODO(https://fxbug.dev/478896548): Make this `include_base` when updating to Bazel 9.
-        import_include_path = native.package_name() + "/" + include_base
-
-        # Make the headers and shared libraries of the library's public `deps`
-        # available to in-tree dependents of the `cc_import()`, as they are for
-        # the `cc_library()`. The `deps` must be filtered to avoid leaking the
-        # static libraries that are already linked into the shared library.
-        # TODO(https://fxbug.dev/579938526): Determine if there is a better way
-        # to handle this.
-        filtered_public_deps_target_name = name + "_filtered_public_deps"
-        _shared_library_filtered_public_deps(
-            name = filtered_public_deps_target_name,
-            # TODO(https://fxbug.dev/584497272): Fix indirect dependencies on
-            # shared object files and remove `runtime_deps`. Currently, it is
-            # incorrectly exposing public headers from those deps to in-tree
-            # consumers of this library.
-            deps = deps_for_bazel_library + runtime_deps,
-            hdrs_for_internal_use = hdrs_for_internal_use,
-            testonly = testonly,
-            visibility = ["//visibility:private"],
-        )
-
-        cc_import(
+        # The `fx_cc_shared_library()` target and its `.so` file cannot be
+        # referenced from targets that require a `CcInfo` provider and thus
+        # cannot be used by in-tree targets. To support in-tree targets, import
+        # the built shared library via `built_cc_shared_library_import()` using
+        # `name` so it is transparent to in-tree users. This target has no
+        # impact on the IDK.
+        built_cc_shared_library_import(
             name = name,
-            hdrs = hdrs_for_bazel_library,
-            includes = [] if no_headers else [import_include_path],
+            cc_library = ":%s" % fx_cc_library_name,
             shared_library = ":%s" % exported_target_name,
-            deps = [":%s" % filtered_public_deps_target_name],
-            aspect_hints = kwargs.get("aspect_hints"),
+            deps = deps_for_bazel_library,
+            aspect_hints = aspect_hints,
+            # TODO(https://fxbug.dev/591925042): Unpack and forward `tags` and
+            # `target_compatible_with` here and to the other subtargets instead
+            # of passing them only to `fx_cc_library()` via `**kwargs`.
             testonly = testonly,
             # In-tree code should depend on the imported shared library.
             visibility = visibility,
@@ -774,9 +653,10 @@ not have a stable ABI. Can be either "none" or "static".""",
             doc = "Unused in Bazel, for GN conversion only.",
             default = [],
         ),
-        # Bazel's `inherit_attrs` skips undocumented built-in `BaseRuleClasses`
-        # attributes such as `aspect_hints`, so it must be declared explicitly
-        # on symbolic macros that accept `aspect_hints` from callers.
+        # TODO(https://fxbug.dev/478896548): Remove once on Bazel 9. In Bazel 8,
+        # `BaseRuleClasses` marks `aspect_hints` undocumented, so `inherit_attrs`
+        # (`StarlarkRuleClassFunctions.java`) skips it; see
+        # https://fxbug.dev/563978780.
         "aspect_hints": attr.label_list(
             doc = "Hints for aspects.",
         ),

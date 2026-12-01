@@ -42,6 +42,13 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`zx_library_utils.bzl`](./zx_library_utils.bzl): Defines internal helper
   functions and attributes for Zircon C++ library macros.
 
+### Private (`private/`)
+
+* [`private/built_cc_shared_library_import.bzl`](./private/built_cc_shared_library_import.bzl):
+  Defines `built_cc_shared_library_import()`, a macro that imports a
+  Bazel-built `fx_cc_shared_library()` via `cc_import()` and augments its
+  `CcInfo` and `DefaultInfo` runfiles using the underlying `fx_cc_library()`.
+
 ## Adding a New Wrapper Macro or Rule
 
 When adding a new Fuchsia wrapper macro or rule equivalent for an upstream

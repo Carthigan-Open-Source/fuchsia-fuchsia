@@ -682,6 +682,7 @@ filegroup(
     testonly = True,
     srcs = [
         ":example_bootfs_files_package_test_component_failure_test",
+        ":example_cc_indirect_shared_lib_unittest_package",
         ":example_cc_test",
         ":example_cc_test_unittest_package",
         ":example_check_includes_disabled_package",
@@ -711,6 +712,7 @@ filegroup(
         ":example_resource_rust_binary_failure_test",
         ":example_restricted_feature_not_allowed_failure_test",
         ":example_rust_dylib_unittest_package",
+        ":example_rust_indirect_shared_lib_unittest_package",
         ":example_rust_shared_lib_dep_unittest_package",
         ":example_rust_unittest_package",
         ":example_shared_name_package_a",
@@ -731,6 +733,7 @@ filegroup(
         ":verify_example_bootfs_files_package_resources_only",
         ":verify_example_bootfs_files_package_unconstrained_target_compatible_with",
         ":verify_example_bootfs_test_package",
+        ":verify_example_cc_indirect_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_cc_test_unittest_package_unstripped_binaries",
         ":verify_example_cc_test_unstripped_binaries",
         ":verify_example_compiled_manifest_paths",
@@ -745,6 +748,7 @@ filegroup(
         ":verify_example_multi_component_test_realms",
         ":verify_example_multi_unittest_package_realms",
         ":verify_example_multi_unittest_package_unstripped_binaries",
+        ":verify_example_rust_indirect_shared_lib_unittest_package_unstripped_binaries",
         ":verify_example_rust_runner_shard",
         ":verify_example_rust_shared_lib_dep_unittest_package_unstripped_binaries",
         ":verify_example_rust_unittest_package_unstripped_binaries",
@@ -897,6 +901,66 @@ verify_fx_test_unstripped_binaries(
         "libfdio.so",
     ],
     test = ":example_rust_shared_lib_dep_unittest_package",
+)
+
+# Tests that shared libraries imported via `built_cc_shared_library_import()`
+# (including public shared-library `deps` and multi-hop private
+# `implementation_deps`, while excluding `system_provided = True` stubs such as
+# `libzircon.so`) are packaged for both C++ binaries and
+# `rustc_test(crate = ...)` packages.
+fx_unittest_package(
+    name = "example_cc_indirect_shared_lib_unittest_package",
+    package_name = "fx-cc-indirect-shared-lib-unittest-package-example",
+    unit_tests = ["//build/bazel/rules/cc/tests/src/shlib_consumer"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_cc_indirect_shared_lib_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "libfdio.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+        "shlib_consumer",
+    ],
+    test = ":example_cc_indirect_shared_lib_unittest_package",
+)
+
+rustc_library(
+    name = "example_rust_indirect_shared_lib_lib",
+    srcs = ["example_test.rs"],
+    edition = "2024",
+    link_deps = ["//build/bazel/rules/cc/tests/src/top_shlib"],
+    tags = ["manual"],
+)
+
+rustc_test(
+    name = "example_rust_indirect_shared_lib_test_bin",
+    crate = ":example_rust_indirect_shared_lib_lib",
+    edition = "2024",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_rust_indirect_shared_lib_unittest_package",
+    package_name = "fx-rust-indirect-shared-lib-unittest-package-example",
+    unit_tests = [":example_rust_indirect_shared_lib_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_rust_indirect_shared_lib_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_rust_indirect_shared_lib_test_bin",
+        "libfdio.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+    ],
+    test = ":example_rust_indirect_shared_lib_unittest_package",
 )
 
 fx_cc_binary(

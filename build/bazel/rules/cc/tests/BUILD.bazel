@@ -5,8 +5,18 @@
 """Tests for the platform Bazel C++ rules and macros."""
 
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+load(
+    "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
+    "built_cc_shared_library_import",
+)
+load(
+    ":built_cc_shared_library_import_test.bzl",
+    "built_cc_shared_library_import_info_test",
+)
 load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -91,13 +101,106 @@ cc_link_stub_from_ifs_file_name_test(
     target_under_test = ":test_stub_with_stub_name",
 )
 
+built_cc_shared_library_import_info_test(
+    name = "top_shlib_info_test",
+    expected_aspect_hints = ["//build/bazel/rules/cc/tests/src/top_shlib:test_aspect_hint"],
+    expected_default_files_basenames = [],
+    expected_defines = [
+        "STATIC_LIB_DEFINE=1",
+        "TOP_SHLIB_DEFINE=1",
+    ],
+    expected_headers = [
+        "internal.h",
+        "shared_lib.h",
+        "static_lib.h",
+        "top_shlib.h",
+    ],
+    expected_linked_interface_only_libs = ["libzircon.so"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libtop_shlib.so",
+        "libshared_lib.so",
+    ],
+    expected_runfile_shared_libs = [
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/top_shlib",
+    unexpected_headers = [
+        "leaf_shlib.h",
+        "mid_shlib.h",
+    ],
+)
+
+# Exercises Bazel 8 runfiles propagation for a raw `cc_import()` in private
+# `implementation_deps`, whose `default_runfiles` are empty on Bazel 8.
+# TODO(https://fxbug.dev/590592070): Mark `system_provided` as
+# `configurable = False` in `cc_link_stub_from_ifs_file()`
+# (`//build/bazel/rules/cc:shared_library.bzl`) so `system_provided = False`
+# works (currently `not system_provided` evaluates a `select()` as `False`),
+# then replace `test_raw_cc_import` (and the direct `cc_import` load) with a
+# `cc_link_stub_from_ifs_file(system_provided = False)` target, update
+# `raw_cc_import_dep_shlib_info_test`'s `expected_runfile_shared_libs`, and add
+# a `cc_link_stub_from_ifs_file_name_test` for it.
+cc_import(
+    name = "test_raw_cc_import",
+    testonly = True,
+    shared_library = ":test_empty_shared_library",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_library(
+    name = "test_raw_cc_import_dep_shlib.inner_impl",
+    testonly = True,
+    implementation_deps = [":test_raw_cc_import"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_shared_library(
+    name = "test_raw_cc_import_dep_shlib_export",
+    testonly = True,
+    shared_lib_name = "libtest_raw_cc_import_dep_shlib.so",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_raw_cc_import_dep_shlib.inner_impl"],
+)
+
+built_cc_shared_library_import(
+    name = "test_raw_cc_import_dep_shlib",
+    testonly = True,
+    cc_library = ":test_raw_cc_import_dep_shlib.inner_impl",
+    shared_library = ":test_raw_cc_import_dep_shlib_export",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+built_cc_shared_library_import_info_test(
+    name = "raw_cc_import_dep_shlib_info_test",
+    expected_default_files_basenames = [],
+    expected_linked_shared_libs_in_topological_order = [
+        "libtest_raw_cc_import_dep_shlib.so",
+    ],
+    expected_runfile_shared_libs = [
+        "libtest_empty_shared.so",
+        "libtest_raw_cc_import_dep_shlib.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_raw_cc_import_dep_shlib",
+)
+
 # Analysis tests to be run in the Fuchsia configuration.
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":raw_cc_import_dep_shlib_info_test",
         ":test_stub_with_lib_prefix_name_test",
         ":test_stub_with_stub_name_name_test",
         ":test_stub_without_lib_prefix_name_test",
+        ":top_shlib_info_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -111,6 +214,7 @@ filegroup(
         ":test_stub_with_lib_prefix.link_stub",
         ":test_stub_with_stub_name.link_stub",
         ":test_stub_without_lib_prefix.link_stub",
+        "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
