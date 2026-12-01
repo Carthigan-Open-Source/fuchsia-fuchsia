@@ -741,7 +741,6 @@
                 "ProcSelfAuxv.EntryPresence",
                 "ProcSelfAuxv.Platform",
                 "ProcTask.VerifyTaskChildren",
-                "ProcTask.VerifyTaskDirNlinks",
                 "ProcSysKernel.RandomizeVaSpace",
                 "ProcSysKernelHostname.MatchesUname",
                 "ProcSysKernelDomainname.MatchesUname",

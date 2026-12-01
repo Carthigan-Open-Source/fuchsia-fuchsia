@@ -102,11 +102,6 @@
                 // TODO(https://fxbug.dev/495916611)
                 "ProcfsTest.ProcSysNetInvalidWriteReturnsEinval",
 
-                // TODO(https://fxbug.dev/559921015): /proc/<pid>/task statically reports st_nlink=2
-                // instead of 2 + thread count.
-                "ProcTaskLinkCountTest.DropsToTwoOnlyAfterReap",
-                "ProcTaskLinkCountTest.ReflectsThreadCount",
-
                 // TODO(https://fxbug.dev/394934526)
                 "PtraceThreadTracerTest.SiblingThreadCannotIssuePtraceCommands",
                 "PtraceThreadTracerTest.TraceeDetachesWhenTracerThreadExits",

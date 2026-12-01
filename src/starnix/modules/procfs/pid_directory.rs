@@ -28,7 +28,7 @@ use starnix_core::vfs::{
     fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
-use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
+use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard};
 
 use starnix_task_command::TaskCommand;
 use starnix_types::time::duration_to_scheduler_clock;
@@ -48,6 +48,9 @@ use starnix_uapi::{
 use std::borrow::Cow;
 use std::ops::{Deref, Range};
 use std::sync::{Arc, Weak};
+
+/// Base link count for a directory (`.` and `..`).
+const BASE_DIR_LINK_COUNT: usize = 2;
 
 /// Static table of entries in `/proc/<pid>` and `/proc/<pid>/task/<tid>`.
 const TASK_ENTRIES: &[(&[u8], FileMode)] = &[
@@ -219,6 +222,9 @@ impl DirEntryOps for TaskChildDirEntryOps {
     }
 }
 
+/// Implements `create_dir_entry_ops`, `check_access`, and read-only directory ops for task
+/// directories (`TaskDirectoryNode` and `TaskListDirectory`). Implementors provide their own
+/// `fetch_and_refresh_info` to refresh node metadata on stat.
 macro_rules! task_dir_impl_readonly {
     () => {
         // Used for `/proc/<pid>` and `/proc/<pid>/task/<tid>`, whose parents (`ProcDirectory` and
@@ -254,19 +260,6 @@ macro_rules! task_dir_impl_readonly {
             )
         }
 
-        fn fetch_and_refresh_info<'a>(
-            &self,
-            node: &FsNode,
-            current_task: &CurrentTask,
-            info: &'a DynamicLockDepRwLock<FsNodeInfo>,
-            _flags: StatxFlags,
-        ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-            if let Some(target_task) = resolve_visible_task(&self.target, current_task, node)? {
-                update_task_node_info(node, &target_task);
-            }
-            Ok(info.read())
-        }
-
         fs_node_impl_dir_readonly_ops!();
     };
 }
@@ -280,6 +273,19 @@ impl FsNodeOps for TaskDirectoryNode {
     // because `/proc/<pid>`'s `check_access` already enforces `hidepid`.
     fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
         Some(Box::new(TaskChildDirEntryOps { target: self.target.clone() }))
+    }
+
+    fn fetch_and_refresh_info<'a>(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+        _flags: StatxFlags,
+    ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+        if let Some(target_task) = resolve_visible_task(&self.target, current_task, node)? {
+            update_task_node_info(node, &target_task);
+        }
+        Ok(info.read())
     }
 
     fn create_file_ops(
@@ -1248,6 +1254,36 @@ impl TaskListDirectory {
 
 impl FsNodeOps for TaskListDirectory {
     task_dir_impl_readonly!();
+
+    fn fetch_and_refresh_info<'a>(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+        _flags: StatxFlags,
+    ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+        let target_task = resolve_visible_task(&self.target, current_task, node)?;
+        let link_count = match &target_task {
+            Some(target_task) => {
+                update_task_node_info(node, target_task);
+                let tg = target_task.thread_group().read();
+                // On Linux, an exited thread-group leader stays a zombie counted in `nr_threads`
+                // until the whole group is reaped, whereas `ThreadGroup::remove` drops every
+                // exiting thread (including the leader) from `tasks` immediately.
+                let tasks_count = tg.tasks_count() + usize::from(!tg.contains_task(tg.leader()));
+                BASE_DIR_LINK_COUNT.saturating_add(tasks_count)
+            }
+            None => BASE_DIR_LINK_COUNT,
+        };
+        let guard = info.read();
+        if guard.link_count == link_count {
+            return Ok(guard);
+        }
+        drop(guard);
+        let mut guard = info.write();
+        guard.link_count = link_count;
+        Ok(LockDepWriteGuard::downgrade(guard))
+    }
 
     fn create_file_ops(
         &self,
@@ -2236,6 +2272,7 @@ mod tests {
     use starnix_core::vfs::{
         FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer,
     };
+    use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SIG_IGN, gid_t, sigaction_t, uid_t};
@@ -3778,6 +3815,69 @@ mod tests {
 
             std::mem::drop(child_tg);
             std::mem::drop(leader);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_task_list_directory_link_count_thread_and_leader_exit() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let task_path = format!("/proc/{}/task", child.get_pid());
+            let held = lookup_no_follow(current_task, &task_path).expect("lookup /proc/<pid>/task");
+            let stat_nlink = || held.entry.node.stat(current_task).expect("stat").st_nlink;
+
+            assert_eq!(stat_nlink(), 3);
+
+            // Spawning and exiting a non-leader thread updates st_nlink synchronously.
+            let t1 =
+                child.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            let t2 =
+                child.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            assert_eq!(stat_nlink(), 5);
+            t2.write().set_exiting(ExitStatus::Exit(0));
+            drop(t2);
+            assert_eq!(stat_nlink(), 4);
+
+            // Spawn another worker, then exit the leader while `t1` and `t3` stay alive: the
+            // exited leader remains counted in st_nlink until the group is reaped.
+            let t3 =
+                child.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            assert_eq!(stat_nlink(), 5);
+            child.write().set_exiting(ExitStatus::Exit(0));
+            drop(child);
+            assert_eq!(stat_nlink(), 5);
+            assert_eq!(
+                lookup_no_follow(current_task, &task_path)
+                    .expect("lookup /proc/<pid>/task with exited leader")
+                    .entry
+                    .node
+                    .stat(current_task)
+                    .expect("stat")
+                    .st_nlink,
+                5
+            );
+
+            t3.write().set_exiting(ExitStatus::Exit(0));
+            drop(t3);
+            assert_eq!(stat_nlink(), 4);
+
+            // Exiting the last worker without reaping leaves an unreaped zombie at st_nlink == 3.
+            t1.write().set_exiting(ExitStatus::Exit(0));
+            drop(t1);
+            assert_eq!(stat_nlink(), 3);
+
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                for zombie in current_task.thread_group().write().zombie_children.drain(..) {
+                    zombie.release(&mut pids);
+                }
+            }
+            assert_eq!(stat_nlink(), 2);
+            assert_matches!(
+                lookup_no_follow(current_task, &task_path),
+                Err(e) if e == errno!(ENOENT)
+            );
         })
         .await;
     }

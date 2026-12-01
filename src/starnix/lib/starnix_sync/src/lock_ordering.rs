@@ -172,6 +172,7 @@ lock_ordering! {
     LoopDeviceStateLock => FsNodeInfoLevel,
     LoopDeviceStateLock => RemoteBundleInnerLock,
     LoopDeviceStateLock => SimpleDirectoryEntriesLock,
+    LoopDeviceStateLock => ThreadGroupMutableStateLock,
     LoopDevicesLock => DeviceRegistryListenersLock,
     LoopDevicesLock => DynamicThreadSpawnerLock,
     LoopDevicesLock => LoopDeviceStateLock,
