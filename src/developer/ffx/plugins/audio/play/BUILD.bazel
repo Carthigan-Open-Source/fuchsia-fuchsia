@@ -20,8 +20,8 @@ ffx_plugin(
     name = "ffx_audio_play",
     srcs = ["src/lib.rs"],
     args_deps = [
-        "//sdk/fidl/fuchsia.audio.controller:fuchsia.audio.controller_rust",
-        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.audio.controller:fuchsia.audio.controller_rust_common",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust_common",
         "//src/developer/ffx/core:lib",
         "//src/media/audio/lib/rust",
         "//third_party/rust_crates/vendor:anyhow",
@@ -56,7 +56,7 @@ host_rustc_test(
     name = "ffx_audio_play_test",
     crate = ":ffx_audio_play",
     deps = [
-        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust_common",
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:tempfile",

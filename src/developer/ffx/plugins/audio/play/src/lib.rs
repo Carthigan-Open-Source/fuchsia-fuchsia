@@ -110,7 +110,7 @@ async fn play_impl(
 mod tests {
     use super::*;
     use ffx_writer::TestBuffers;
-    use fidl_fuchsia_media as fmedia;
+    use fidl_fuchsia_media_common as fmedia;
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
