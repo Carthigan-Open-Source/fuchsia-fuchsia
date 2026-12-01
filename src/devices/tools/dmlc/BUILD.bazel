@@ -16,6 +16,8 @@ rustc_binary(
         "src/cml_generator.rs",
         "src/cpp_generator.rs",
         "src/driver_compiler.rs",
+        "src/json5_span.rs",
+        "src/lint.rs",
         "src/main.rs",
         "src/parser.rs",
         "src/property_def.rs",

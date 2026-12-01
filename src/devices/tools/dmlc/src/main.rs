@@ -3,12 +3,16 @@
 // found in the LICENSE file.
 
 use argh::FromArgs;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 mod bind_generator;
 mod board_compiler;
 mod cml_generator;
 mod cpp_generator;
 mod driver_compiler;
+mod json5_span;
+mod lint;
 mod parser;
 mod property_def;
 mod rust_generator;
@@ -26,6 +30,7 @@ struct Args {
 enum Subcommand {
     CompileBoard(CompileBoardArgs),
     CompileDriver(CompileDriverArgs),
+    Lint(LintArgs),
 }
 
 #[derive(FromArgs, Clone)]
@@ -86,18 +91,58 @@ pub struct CompileDriverArgs {
     pub namespace: Option<String>,
 }
 
+#[derive(FromArgs, Clone)]
+#[argh(subcommand, name = "lint")]
+/// Lint DML files for antipatterns and errors.
+pub struct LintArgs {
+    #[argh(option, default = "\"text\".to_string()")]
+    /// output format: "text" (default) or "json"
+    pub format: String,
+
+    #[argh(option)]
+    /// optional path to write output instead of stdout
+    pub output: Option<PathBuf>,
+
+    #[argh(positional)]
+    /// input DML files to lint
+    pub files: Vec<String>,
+}
+
 fn get_current_year() -> String {
     use chrono::Datelike;
     chrono::Utc::now().year().to_string()
 }
 
-fn main() -> Result<(), anyhow::Error> {
+fn main() -> ExitCode {
     let args: Args = argh::from_env();
     let year = get_current_year();
     match args.subcommand {
-        Subcommand::CompileBoard(board_args) => board_compiler::compile_board(&board_args, &year),
-        Subcommand::CompileDriver(driver_args) => {
-            driver_compiler::compile_driver(&driver_args, &year)
+        Subcommand::CompileBoard(board_args) => {
+            if let Err(err) = board_compiler::compile_board(&board_args, &year) {
+                eprintln!("Error: {err:?}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
+        Subcommand::CompileDriver(driver_args) => {
+            if let Err(err) = driver_compiler::compile_driver(&driver_args, &year) {
+                eprintln!("Error: {err:?}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Subcommand::Lint(lint_args) => match lint::run_lint(&lint_args) {
+            Ok(has_errors) => {
+                if has_errors {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err:?}");
+                ExitCode::from(2)
+            }
+        },
     }
 }
