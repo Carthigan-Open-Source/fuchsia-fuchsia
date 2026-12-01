@@ -57,7 +57,8 @@ WEAVE_ERROR NetworkProvisioningServerDelegateImpl::GetWiFiStationProvision(
     return WEAVE_ERROR_INCORRECT_STATE;
   }
 
-  if (sizeof(net_info.WiFiSSID) < current_network_config_.id().ssid.size()) {
+  // WiFiSSID is a null-terminated string, so leave room for the terminator.
+  if (current_network_config_.id().ssid.size() > DeviceNetworkInfo::kMaxWiFiSSIDLength) {
     return WEAVE_ERROR_BUFFER_TOO_SMALL;
   }
 
@@ -66,6 +67,7 @@ WEAVE_ERROR NetworkProvisioningServerDelegateImpl::GetWiFiStationProvision(
   net_info.NetworkType = kNetworkType_WiFi;
   std::copy(current_network_config_.id().ssid.begin(), current_network_config_.id().ssid.end(),
             net_info.WiFiSSID);
+  net_info.WiFiSSID[current_network_config_.id().ssid.size()] = '\0';
   net_info.WiFiMode = kWiFiMode_Managed;
   net_info.WiFiRole = kWiFiRole_Station;
   net_info.WiFiSecurityType = ConvertToWiFiSecurityType(current_network_config_.id().type);

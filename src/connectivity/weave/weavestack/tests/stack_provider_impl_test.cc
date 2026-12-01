@@ -241,4 +241,27 @@ TEST_F(StackProviderImplTest, GetWiFiStationProvision_OversizedCredentials) {
             WEAVE_ERROR_BUFFER_TOO_SMALL);
 }
 
+TEST_F(StackProviderImplTest, GetWiFiStationProvision_OversizedSsid) {
+  DeviceNetworkInfo netInfo;
+  FakeWlanNetworkConfigProvider fake_wlan_provider;
+
+  weave_stack_provider_->SetWlanNetworkConfigProvider(
+      std::move(fake_wlan_provider.GetInterfaceHandle()));
+  RunLoopUntilIdle();
+
+  // An SSID that fills WiFiSSID entirely would leave no room for the null terminator. FIDL bounds
+  // the SSID to 32 bytes, so deliver the update to the delegate directly rather than over the
+  // channel.
+  fuchsia::wlan::policy::NetworkIdentifier network_id;
+  fuchsia::wlan::policy::NetworkConfig network_config;
+  network_id.ssid.assign(sizeof(netInfo.WiFiSSID), 'A');
+  network_id.type = fuchsia::wlan::policy::SecurityType::NONE;
+  network_config.set_id(network_id);
+  auto *delegate = static_cast<NetworkProvisioningServerDelegateImpl *>(
+      NetworkProvisioningSvrImpl().GetDelegate());
+  delegate->OnWlanNetworkUpdate(std::move(network_config));
+
+  EXPECT_EQ(delegate->GetWiFiStationProvision(netInfo, false), WEAVE_ERROR_BUFFER_TOO_SMALL);
+}
+
 }  // namespace weavestack
