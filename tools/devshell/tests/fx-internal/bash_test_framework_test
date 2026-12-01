@@ -471,4 +471,63 @@ is outside the BT_TEMP_DIR root directory '{BT_TEMP_DIR}'.")
   BT_ASSERT_BAD_STATUS $?
 }
 
+TEST_init_temp_dir_dereferences_symlinks_and_makes_writable() {
+  local -r real_src="${BT_TEMP_DIR}/real_src"
+  local -r deps_root="${BT_TEMP_DIR}/deps_root"
+  mkdir -p "${real_src}" \
+    "${deps_root}/tools/devshell/tests/lib" \
+    "${deps_root}/a" \
+    "${deps_root}/dir_dep"
+
+  echo "hello" > "${real_src}/readonly.txt"
+  chmod 0444 "${real_src}/readonly.txt"
+  echo "nested" > "${real_src}/dir_file.txt"
+  chmod 0444 "${real_src}/dir_file.txt"
+  cp "${BT_TEMP_DIR}/tools/devshell/tests/lib/bash_test_framework.sh" "${real_src}/bash_test_framework.sh"
+  chmod 0444 "${real_src}/bash_test_framework.sh"
+  cp "${BT_TEMP_DIR}/tools/devshell/tests/lib/mock.sh" "${real_src}/mock.sh"
+  chmod 0555 "${real_src}/mock.sh"
+
+  local -r inner_test_fn="TEST""_symlink_deps_copied_as_writable_files"
+  cat > "${real_src}/sub_test" <<EOF
+#!/bin/bash
+BT_FILE_DEPS=(
+  "a/readonly.txt"
+  "dir_dep"
+)
+${inner_test_fn}() {
+  BT_EXPECT_FALSE '[[ -L "\${BT_TEMP_DIR}/a/readonly.txt" ]]'
+  BT_EXPECT_FILE_CONTAINS "\${BT_TEMP_DIR}/a/readonly.txt" "hello"
+  BT_EXPECT_FALSE '[[ -L "\${BT_TEMP_DIR}/dir_dep/dir_file.txt" ]]'
+  BT_EXPECT_FILE_CONTAINS "\${BT_TEMP_DIR}/dir_dep/dir_file.txt" "nested"
+  BT_EXPECT 'echo updated > "\${BT_TEMP_DIR}/a/readonly.txt"'
+  BT_EXPECT_FILE_CONTAINS "\${BT_TEMP_DIR}/a/readonly.txt" "updated"
+}
+BT_RUN_TESTS "\$@"
+EOF
+  chmod 0555 "${real_src}/sub_test"
+
+  ln -s "../../../../../real_src/bash_test_framework.sh" \
+    "${deps_root}/tools/devshell/tests/lib/bash_test_framework.sh"
+  ln -s "../../../../../real_src/mock.sh" \
+    "${deps_root}/tools/devshell/tests/lib/mock.sh"
+  ln -s "../../../../real_src/sub_test" \
+    "${deps_root}/tools/devshell/tests/sub_test"
+  ln -s "../../real_src/readonly.txt" "${deps_root}/a/readonly.txt"
+  ln -s "../../real_src/dir_file.txt" "${deps_root}/dir_dep/dir_file.txt"
+
+  local output status=0
+  output="$(
+    /usr/bin/env -i \
+      USER="${USER}" \
+      HOME="${HOME}" \
+      PATH="${PATH}" \
+      BT_DEPS_ROOT="${deps_root}" \
+      bash -c "source '${deps_root}/tools/devshell/tests/lib/bash_test_framework.sh' && source '${deps_root}/tools/devshell/tests/sub_test'" \
+        "${deps_root}/tools/devshell/tests/sub_test" 2>&1
+  )" || status=$?
+  BT_EXPECT_GOOD_STATUS "${status}" "Inner symlinked test run failed:\n${output}"
+  BT_EXPECT_FILE_CONTAINS "${real_src}/readonly.txt" "hello"
+}
+
 BT_RUN_TESTS "$@"

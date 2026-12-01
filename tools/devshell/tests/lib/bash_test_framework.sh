@@ -1293,14 +1293,18 @@ btf::_init_temp_dir() {
   local -r bt_deps_root_realpath="$(btf::realpath "${BT_DEPS_ROOT}")"
   local -r bt_temp_dir_realpath="$(btf::realpath "${BT_TEMP_DIR}")"
 
-  # Copy the host script and the test framework.
+  # Copy the host script and the test framework, dereferencing symlinks so
+  # staged runtime trees (such as Bazel host_test runtime_dir) produce
+  # self-contained, writable files in BT_TEMP_DIR.
   mkdir -p "${BT_TEMP_DIR}/${host_script_subdir}" || return $?
-  cp "${BT_DEPS_ROOT}/${host_script_subdir}/${_BTF_HOST_SCRIPT_NAME}" \
+  cp -L "${BT_DEPS_ROOT}/${host_script_subdir}/${_BTF_HOST_SCRIPT_NAME}" \
     "${BT_TEMP_DIR}/${host_script_subdir}/${_BTF_HOST_SCRIPT_NAME}" || return $?
+  chmod u+w "${BT_TEMP_DIR}/${host_script_subdir}/${_BTF_HOST_SCRIPT_NAME}" || return $?
 
   mkdir -p "${BT_TEMP_DIR}/${_BTF_FRAMEWORK_SCRIPT_SUBDIR}" || return $?
-  cp -r "${BT_DEPS_ROOT}/${_BTF_FRAMEWORK_SCRIPT_SUBDIR}/"* \
+  cp -RL "${BT_DEPS_ROOT}/${_BTF_FRAMEWORK_SCRIPT_SUBDIR}/"* \
     "${BT_TEMP_DIR}/${_BTF_FRAMEWORK_SCRIPT_SUBDIR}/" || return $?
+  chmod -R u+w "${BT_TEMP_DIR}/${_BTF_FRAMEWORK_SCRIPT_SUBDIR}/" || return $?
   # mock.sh will be hard linked to MOCKED_FILES. Prevent writing, but make it executable.
   chmod a-w,u+x "${BT_TEMP_DIR}/${_BTF_FRAMEWORK_SCRIPT_SUBDIR}/mock.sh" || return $?
 
@@ -1314,7 +1318,8 @@ which is outside the root directory '${bt_deps_root_realpath}'."
       return 1
     fi
     mkdir -p $(dirname "${BT_TEMP_DIR}/${filepath}") || return $?
-    cp -r "${BT_DEPS_ROOT}/${filepath}" "${BT_TEMP_DIR}/${filepath}" || return $?
+    cp -RL "${BT_DEPS_ROOT}/${filepath}" "${BT_TEMP_DIR}/${filepath}" || return $?
+    chmod -R u+w "${BT_TEMP_DIR}/${filepath}" || return $?
   done
 
   # Link original files/directories declared by the test,
