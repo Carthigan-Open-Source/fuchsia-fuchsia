@@ -19,9 +19,6 @@ uint ID;
 // Property that indicates if it's an automated bind/load.
 uint BIND_AUTOBIND;
 
-// Indicates whether this is a composite.
-uint BIND_COMPOSITE;
-
 // PCI bind properties.
 uint BIND_PCI_VID;
 uint BIND_PCI_DID;

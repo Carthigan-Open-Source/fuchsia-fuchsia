@@ -315,8 +315,6 @@ fn deprecated_keys() -> Vec<(String, u32)> {
 
     keys.push(("BIND_AUTOBIND".to_string(), 0x0002));
 
-    keys.push(("BIND_COMPOSITE".to_string(), 0x0003));
-
     keys.push(("BIND_PLATFORM_DEV_VID".to_string(), 0x0300));
     keys.push(("BIND_PCI_VID".to_string(), 0x0100));
 
@@ -386,7 +384,6 @@ pub fn get_deprecated_key_identifier_str(key: u32) -> Option<&'static str> {
     match key {
         0x0001 => Some("fuchsia.BIND_PROTOCOL"),
         0x0002 => Some("fuchsia.BIND_AUTOBIND"),
-        0x0003 => Some("fuchsia.BIND_COMPOSITE"),
 
         // PCI binding variables at 0x01XX.
         0x0100 => Some("fuchsia.BIND_PCI_VID"),
@@ -436,7 +433,6 @@ pub fn get_deprecated_key_value(key: &str) -> Option<u32> {
     match key {
         "fuchsia.BIND_PROTOCOL" => Some(0x0001),
         "fuchsia.BIND_AUTOBIND" => Some(0x0002),
-        "fuchsia.BIND_COMPOSITE" => Some(0x0003),
 
         // PCI binding variables at 0x01XX.
         "fuchsia.BIND_PCI_VID" => Some(0x0100),
