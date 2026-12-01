@@ -9,8 +9,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <string.h>
 
-#include <bind/fuchsia/clock/cpp/bind.h>
-#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/auto_lock.h>
 #include <soc/aml-meson/aml-clk-common.h>
 
@@ -189,10 +187,6 @@ zx_status_t AmlClock::InitChildNode() {
   fuchsia_driver_framework::DevfsAddArgs devfs_add_args{
       {.connector = std::move(connector.value())}};
 
-  auto properties = std::vector{
-      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_clock::BIND_PROTOCOL_IMPL),
-  };
-
   std::vector<fuchsia_driver_framework::Offer> offers = {
       fdf::MakeOffer2<fuchsia_hardware_clockimpl::Service>()};
   std::optional clock_ids_offer = clock_ids_metadata_server_.CreateOffer();
@@ -204,7 +198,7 @@ zx_status_t AmlClock::InitChildNode() {
     offers.push_back(std::move(clock_init_offer.value()));
   }
 
-  zx::result result = AddChild(kChildNodeName, devfs_add_args, properties, offers);
+  zx::result result = AddChild(kChildNodeName, devfs_add_args, {}, offers);
   if (result.is_error()) {
     fdf::error("Failed to add device: {}", result);
     return result.status_value();

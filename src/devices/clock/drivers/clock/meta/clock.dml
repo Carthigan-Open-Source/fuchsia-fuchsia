@@ -5,13 +5,8 @@
     name: "clock",
     program: {
         bind: {
-            one_of: [
-                { protocol: "fuchsia.clock.BIND_PROTOCOL.IMPL" },
-                {
-                    service: "fuchsia.hardware.clockimpl.Service",
-                    transport: "Driver",
-                },
-            ],
+            service: "fuchsia.hardware.clockimpl.Service",
+            transport: "Driver",
         },
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",

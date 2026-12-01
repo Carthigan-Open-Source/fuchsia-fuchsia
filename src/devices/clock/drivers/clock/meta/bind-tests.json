@@ -1,7 +1,7 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.clock.BIND_PROTOCOL.IMPL"
+            "fuchsia.Service": "\"fuchsia.hardware.clockimpl.Service\""
         },
         "expected": "match",
         "name": "Success"
