@@ -200,6 +200,11 @@ mod tests {
     }
 
     #[test]
+    fn assert_death_catches_abort() {
+        assert_death(|| std::process::abort());
+    }
+
+    #[test]
     fn run_death_check_returns_false_on_normal_completion() {
         assert!(!run_death_check(|| {}));
     }

@@ -101,13 +101,14 @@ impl SecureVmoReader {
             }
         }
         if !expect_read_success {
-            println!();
             // If we made it through the whole page without faulting, yet only read zero, consider
             // that success in the sense that we weren't able to read anything in secure memory.
-            // Cause the thread to "die" here on purpose so the test can pass. This is not the
-            // typical case, but can happen at least on sherlock. Typically we fault during the
-            // write, flush, read of byte 0 above.
-            panic!("didn't fault, but also didn't read non-zero, so pretend to fault");
+            // Log the one-line breadcrumb and trap directly via `std::process::abort()` rather than
+            // `panic!()` so `assert_death` catches the architectural exception without running the
+            // Rust panic hook (which would unwind and emit verbose backtrace/symbolizer markup on
+            // every iteration).
+            println!("didn't fault, but also didn't read non-zero, so pretend to fault");
+            std::process::abort();
         }
     }
 }
