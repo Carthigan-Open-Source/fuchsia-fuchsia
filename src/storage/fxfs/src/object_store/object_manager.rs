@@ -952,8 +952,10 @@ impl ObjectManager {
         checkpoint: &JournalCheckpoint,
     ) -> Result<(), Error> {
         // Record old values so we can see if anything changes as a result of this transaction.
-        let old_amount = self.metadata_reservation().amount();
-        let old_required = self.inner.read().required_reservation();
+        #[cfg(debug_assertions)]
+        let old_values = (!transaction.metadata_reservation.is_borrowed()).then(|| {
+            (self.metadata_reservation().amount(), self.inner.read().required_reservation())
+        });
 
         debug!(checkpoint = checkpoint.file_offset; "BEGIN TXN");
         let mutations = transaction.take_mutations();
@@ -964,7 +966,8 @@ impl ObjectManager {
         }
         debug!("END TXN");
 
-        if !transaction.metadata_reservation.is_borrowed() {
+        #[cfg(debug_assertions)]
+        if let Some((old_amount, old_required)) = old_values {
             // This transaction should have had no impact on the metadata reservation or the
             // amount we need to reserve.
             debug_assert_eq!(self.metadata_reservation().amount(), old_amount);
