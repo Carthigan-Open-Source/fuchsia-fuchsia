@@ -21,6 +21,8 @@ import shutil
 import tempfile
 import typing
 
+import bazel_labels
+
 import environment
 import event
 import execution
@@ -76,9 +78,10 @@ async def select_tests(
         recorder (EventRecorder, optional): If set, record match duration events.
         exact_match (bool, optional): If set, force exact matches only. Otherwise do fuzzy matching.
         exact_label_matches (Mapping[str, Collection[str]], optional): Map from
-            selection argument to the exact test labels it resolved to (e.g.
-            on-demand Bazel labels or target patterns). Matched directly
-            without spawning dldist or substring-matching other targets.
+            selection argument to the normalized labels (like `//foo:bar`) of
+            the tests it resolved to (e.g. on-demand Bazel labels or target
+            patterns). Matched directly without spawning dldist or
+            substring-matching other targets.
 
     Raises:
         RuntimeError: If the required dldist script is not found
@@ -211,11 +214,12 @@ async def select_tests(
             async def exact_label_match(name: str) -> list[_TestDistance]:
                 assert exact_label_matches is not None
                 wanted = exact_label_matches[name]
+                normalize = bazel_labels.normalize_label
                 return [
                     _TestDistance(
                         entry,
                         PERFECT_MATCH_DISTANCE
-                        if extract_label(entry) in wanted
+                        if normalize(extract_label(entry)) in wanted
                         else NO_MATCH_DISTANCE,
                     )
                     for entry in entries

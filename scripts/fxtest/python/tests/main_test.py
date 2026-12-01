@@ -727,6 +727,348 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(f"./{gn_manifest}", published_manifests)
         self.assertNotIn(gn_manifest, published_manifests)
 
+    @staticmethod
+    def _bazel_device_test(label: str, url: str) -> dict[str, typing.Any]:
+        """Return the tests.json entry that Bazel prints for a device test."""
+        return {
+            "environments": [],
+            "expects_ssh": True,
+            "test": {
+                "name": url,
+                "label": label,
+                "os": "fuchsia",
+                "package_url": url,
+            },
+        }
+
+    def _exported_bazel_host_test(self) -> dict[str, typing.Any]:
+        """Return the entry of a Bazel host test that's in tests.json."""
+        with open(os.path.join(self.test_data_path, "tests.json")) as f:
+            return next(
+                e
+                for e in json.load(f)
+                if e["test"]["name"] == "host_cc_tests.static_test"
+            )
+
+    def _mock_bazel_tests_json(
+        self,
+        find_tests: typing.Callable[[str], list[dict[str, typing.Any]]],
+    ) -> list[tuple[str, ...]]:
+        """Fake the `build/api/client bazel_tests_json` lookups.
+
+        Args:
+            find_tests: Given the last label or pattern of a lookup, returns
+                the tests.json entries that Bazel finds.
+
+        Returns:
+            A list that the command line of each lookup gets appended to.
+        """
+        original_run_command = execution.run_command
+        lookups: list[tuple[str, ...]] = []
+
+        async def run_command(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> typing.Any:
+            if not cmd_args[0].endswith("build/api/client"):
+                return await original_run_command(*cmd_args, **kwargs)
+            lookups.append(cmd_args)
+            return mock.MagicMock(
+                return_code=0,
+                stdout=json.dumps(find_tests(cmd_args[-1])),
+                stderr="",
+            )
+
+        patch = mock.patch.object(execution, "run_command", run_command)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return lookups
+
+    @staticmethod
+    async def _dry_run(cli_args: list[str]) -> tuple[int, event.EventRecorder]:
+        """Run `fx test --dry` and return its exit code and events."""
+        recorder = event.EventRecorder()
+        ret = await main.async_main_wrapper(
+            args.parse_args(["--simple", "--dry", *cli_args]),
+            recorder=recorder,
+        )
+        return ret, recorder
+
+    @staticmethod
+    async def _selected_tests(recorder: event.EventRecorder) -> list[str]:
+        """Return the names of the tests that a run selected."""
+        [selections] = [
+            e.payload.test_selections
+            async for e in recorder.iter()
+            if e.payload is not None and e.payload.test_selections is not None
+        ]
+        return sorted(selections.selected)
+
+    @staticmethod
+    async def _messages(
+        recorder: event.EventRecorder, level: event.MessageLevel
+    ) -> list[str]:
+        """Return the messages that a run printed at the given level."""
+        return [
+            e.payload.user_message.value
+            async for e in recorder.iter()
+            if e.payload is not None
+            and e.payload.user_message is not None
+            and e.payload.user_message.level == level
+        ]
+
+    @staticmethod
+    async def _errors(recorder: event.EventRecorder) -> list[str]:
+        """Return the errors that a run ended with."""
+        return [e.error async for e in recorder.iter() if e.error is not None]
+
+    async def test_on_demand_bazel_test_pattern(self) -> None:
+        """Tests that a pattern selects every test Bazel matches.
+
+        That includes tests that were already in tests.json, which aren't
+        added again.
+        """
+        new_test = self._bazel_device_test(
+            "@@//src/new:new_device_test",
+            "fuchsia-pkg://fuchsia.com/new-test#meta/new_test.cm",
+        )
+        exported_test = self._exported_bazel_host_test()
+        self._mock_bazel_tests_json(lambda _: [new_test, exported_test])
+
+        ret, recorder = await self._dry_run(["//...", "foo_test"])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(
+            await self._selected_tests(recorder),
+            [
+                "fuchsia-pkg://fuchsia.com/foo-test#meta/foo_test.cm",
+                "fuchsia-pkg://fuchsia.com/new-test#meta/new_test.cm",
+                "host_cc_tests.static_test",
+            ],
+        )
+        self.assertIn(
+            "Found 1 test in Bazel",
+            await self._messages(recorder, event.MessageLevel.INFO),
+        )
+        self.assertIn(
+            "Bazel target patterns only select Bazel tests, not GN tests in the same directories: //...",
+            await self._messages(recorder, event.MessageLevel.WARNING),
+        )
+
+    async def test_on_demand_bazel_test_pattern_host(self) -> None:
+        """Tests that --host passes --test-os=host to bazel_tests_json."""
+        exported_test = self._exported_bazel_host_test()
+        lookups = self._mock_bazel_tests_json(lambda _: [exported_test])
+
+        ret, recorder = await self._dry_run(
+            ["--host", "--no-allow-empty-selection", "//build/..."]
+        )
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(
+            await self._selected_tests(recorder), ["host_cc_tests.static_test"]
+        )
+        [lookup] = lookups
+        self.assertIn("--test-os=host", lookup)
+        self.assertEqual(lookup[-1], "//build/...")
+
+    async def test_on_demand_bazel_test_pattern_keeps_dangling_flags(
+        self,
+    ) -> None:
+        """Tests that pattern tests don't get spliced into a dangling flag."""
+        new_test = self._bazel_device_test(
+            "@@//src/new:new_device_test",
+            "fuchsia-pkg://fuchsia.com/new-test#meta/new_test.cm",
+        )
+        self._mock_bazel_tests_json(lambda _: [new_test])
+
+        ret, recorder = await self._dry_run(["//src/new/...", "-p"])
+
+        self.assertEqual(ret, 1)
+        errors = await self._errors(recorder)
+        self.assertTrue(
+            any("Missing value for flag --package" in e for e in errors), errors
+        )
+
+    async def test_on_demand_bazel_test_pattern_with_and_and_empty(
+        self,
+    ) -> None:
+        """Tests `--and` and `--[no-]allow-empty-selection` with patterns."""
+        new_tests = [
+            self._bazel_device_test(
+                "@@//src/new:new_test",
+                f"fuchsia-pkg://fuchsia.com/new-pkg#meta/{component}.cm",
+            )
+            for component in ("comp_a", "comp_b")
+        ]
+        self._mock_bazel_tests_json(
+            lambda pattern: [] if pattern == "//src/empty/..." else new_tests
+        )
+
+        # Pattern with --and --component selects only the matching component.
+        ret, recorder = await self._dry_run(
+            ["//src/new/...", "--and", "-c", "comp_b"]
+        )
+        self.assertEqual(ret, 0)
+        self.assertEqual(
+            await self._selected_tests(recorder),
+            ["fuchsia-pkg://fuchsia.com/new-pkg#meta/comp_b.cm"],
+        )
+
+        # An empty pattern alongside another matching pattern succeeds with
+        # default --allow-empty-selection and fails with
+        # --no-allow-empty-selection.
+        patterns = ["//src/empty/...", "//src/new/..."]
+        ret, _ = await self._dry_run(patterns)
+        self.assertEqual(ret, 0)
+
+        ret, recorder = await self._dry_run(
+            ["--no-allow-empty-selection", *patterns]
+        )
+        self.assertEqual(ret, 1)
+        errors = await self._errors(recorder)
+        self.assertTrue(any("//src/empty/..." in e for e in errors), errors)
+
+    async def test_on_demand_bazel_test_label_and_overlapping_pattern(
+        self,
+    ) -> None:
+        """Tests a label and a pattern that both find the same new test."""
+        os.makedirs(os.path.join(self.fuchsia_dir.name, "src/new"))
+        with open(
+            os.path.join(self.fuchsia_dir.name, "src/new/BUILD.bazel"), "w"
+        ) as f:
+            f.write("")
+        url = "fuchsia-pkg://fuchsia.com/new-pkg#meta/new_test.cm"
+        new_test = self._bazel_device_test("@@//src/new:new_test", url)
+        self._mock_bazel_tests_json(lambda _: [new_test])
+
+        ret, recorder = await self._dry_run(
+            [
+                "--no-allow-empty-selection",
+                "//src/new:new_test",
+                "@//src/new/...",
+            ]
+        )
+
+        # The test is only added once, and both arguments select it.
+        self.assertEqual(ret, 0)
+        self.assertEqual(await self._selected_tests(recorder), [url])
+        self.assertIn(
+            "Found 1 test in Bazel",
+            await self._messages(recorder, event.MessageLevel.INFO),
+        )
+
+    async def test_on_demand_bazel_test_patterns_with_same_test_name(
+        self,
+    ) -> None:
+        """Tests that two lookups can't find different tests with one name."""
+        url = "fuchsia-pkg://fuchsia.com/dup-pkg#meta/dup_test.cm"
+        self._mock_bazel_tests_json(
+            lambda pattern: [
+                self._bazel_device_test(
+                    f"@@{pattern.removesuffix('/...')}:dup_test", url
+                )
+            ]
+        )
+
+        ret, recorder = await self._dry_run(["//src/a/...", "//src/b/..."])
+
+        self.assertEqual(ret, 1)
+        errors = await self._errors(recorder)
+        self.assertTrue(
+            any(
+                "'//src/a:dup_test' and '//src/b:dup_test' both produce a test "
+                f"named '{url}'" in e
+                for e in errors
+            ),
+            errors,
+        )
+
+    async def test_on_demand_bazel_test_pattern_same_name_as_exported_test(
+        self,
+    ) -> None:
+        """Tests that a new test can't replace a Bazel test in tests.json."""
+        exported_test = self._exported_bazel_host_test()
+        other_test = {
+            **exported_test,
+            "test": {
+                **exported_test["test"],
+                "label": "@@//src/other:static_test",
+            },
+        }
+        self._mock_bazel_tests_json(lambda _: [other_test])
+
+        ret, recorder = await self._dry_run(["//src/other/..."])
+
+        self.assertEqual(ret, 1)
+        errors = await self._errors(recorder)
+        self.assertTrue(
+            any("both produce a test named" in e for e in errors), errors
+        )
+
+    async def test_on_demand_bazel_test_pattern_normalizes_labels(
+        self,
+    ) -> None:
+        """Tests that `@//` and `@@//` labels of the same test match."""
+        exported_test = self._exported_bazel_host_test()
+        label = exported_test["test"]["label"]
+        self._mock_bazel_tests_json(
+            lambda _: [
+                {
+                    **exported_test,
+                    "test": {
+                        **exported_test["test"],
+                        "label": label.removeprefix("@"),
+                    },
+                }
+            ]
+        )
+
+        ret, recorder = await self._dry_run(["//build/bazel/rules/..."])
+
+        # The test is already in tests.json, so it's selected but not added.
+        self.assertEqual(ret, 0)
+        self.assertEqual(
+            await self._selected_tests(recorder), ["host_cc_tests.static_test"]
+        )
+        self.assertFalse(
+            any(
+                m.startswith("Found ")
+                for m in await self._messages(recorder, event.MessageLevel.INFO)
+            )
+        )
+
+    async def test_on_demand_bazel_test_pattern_skips_gn_twin(self) -> None:
+        """Tests that a pattern doesn't select the GN twin of a Bazel test."""
+        # The GN host_x64/bar_test in tests.json is //src/sys:bar_test.
+        bazel_twin = {
+            "environments": [],
+            "test": {
+                "name": "host_sys_tests.bar_test",
+                "label": "@@//src/sys:bar_test",
+                "path": "bazel_execroot/_main/bazel-out/k8-opt/bin/src/sys/bar_test",
+                "os": "linux",
+            },
+        }
+        self._mock_bazel_tests_json(lambda _: [bazel_twin])
+
+        ret, recorder = await self._dry_run(["//src/sys/..."])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(
+            await self._selected_tests(recorder), ["host_sys_tests.bar_test"]
+        )
+
+    async def test_on_demand_bazel_test_pattern_rejects_only_e2e(self) -> None:
+        """Tests that patterns, which never match e2e tests, fail clearly."""
+        ret, recorder = await self._dry_run(["--only-e2e", "//src/..."])
+
+        self.assertEqual(ret, 1)
+        errors = await self._errors(recorder)
+        self.assertTrue(
+            any("can't be combined with --only-e2e" in e for e in errors),
+            errors,
+        )
+
     async def test_on_demand_bazel_test_exact_and_component_filter(
         self,
     ) -> None:

@@ -646,22 +646,241 @@ class BazelTestsUtilsTest(unittest.TestCase):
             "set(//src/host:host)",
         )
 
-    def test_discover_tests_rejects_target_patterns(self) -> None:
-        for pattern in ("//src/...", "@//...", "//src/foo:all", "//src/foo:*"):
-            with self.subTest(pattern=pattern):
-                mock_runner = MockCommandRunner()
-                with self.assertRaisesRegex(
-                    bazel_tests_utils.TestDiscoveryError,
-                    re.escape(
-                        f"Target patterns like '{pattern}' aren't supported yet."
+    def test_discover_tests_pattern(self) -> None:
+        mock_runner = self._discover_tests_runner(
+            query_stdout="host_test rule //src/host:host_test\n"
+            "fx_test rule //src/device:device_test\n"
+            "fx_test rule //src/device:incompatible_test\n",
+            host_stdout=json.dumps(
+                {
+                    "label": "@@//src/host:host_test",
+                    "launcher_execroot_path": "bin/host_test",
+                    "runtime_deps_json_execroot_path": "bin/host_test.json",
+                    "os": "linux",
+                    "cpu": "x86_64",
+                    "list_cases_argument": "",
+                }
+            ),
+            device_stdout="\n".join(
+                [
+                    json.dumps(
+                        {
+                            "label": "@@//src/device:device_test",
+                            "package_manifest_execroot_path": "bazel-out/device/package_manifest.json",
+                            "os": "fuchsia",
+                            "cpu": "x64",
+                            "test_components": [
+                                {
+                                    "component_name": "device_test",
+                                    "package_url": "fuchsia-pkg://fuchsia.com/device-test#meta/device_test.cm",
+                                }
+                            ],
+                        }
                     ),
-                ):
-                    bazel_tests_utils.discover_tests(
-                        self.bazel_paths,
-                        [pattern],
-                        command_runner=mock_runner,
-                    )
-                self.assertEqual(mock_runner.commands, [])
+                    json.dumps(
+                        {
+                            "incompatible": True,
+                            "label": "@@//src/device:incompatible_test",
+                        }
+                    ),
+                ]
+            ),
+        )
+
+        tests = bazel_tests_utils.discover_tests(
+            self.bazel_paths,
+            ["@//src/...", "//src/host:host_test"],
+            command_runner=mock_runner,
+        )
+
+        # Incompatible tests matched by a pattern are skipped.
+        self.assertEqual(
+            [t["test"]["label"] for t in tests],
+            ["@@//src/host:host_test", "@@//src/device:device_test"],
+        )
+        self.assertEqual(
+            self.query_expression,
+            "set(//src/host:host_test) + "
+            '(let t = kind("^(fx_test|host_test) rule$", set(//src/...)) '
+            'in $t except attr(tags, "[\\[ ]manual[,\\]]", $t))',
+        )
+        query_command = mock_runner.commands[0]
+        self.assertNotIn("--keep_going", query_command)
+        # The cqueries get the matched tests, not the pattern.
+        self.assertEqual(
+            self.cquery_expressions,
+            {
+                "--config=host": "set(//src/host:host_test)",
+                "--config=fuchsia_platform": "set(//src/device:device_test //src/device:incompatible_test)",
+            },
+        )
+
+    def test_discover_tests_pattern_overlapping_explicit_label(
+        self,
+    ) -> None:
+        mock_runner = self._discover_tests_runner(
+            query_stdout="host_test rule //src/host:host_test\n",
+            host_stdout=json.dumps(
+                {
+                    "label": "@@//src/host:host_test",
+                    "launcher_execroot_path": "bin/host_test",
+                    "runtime_deps_json_execroot_path": "bin/host_test.json",
+                    "os": "linux",
+                    "cpu": "x86_64",
+                    "list_cases_argument": "",
+                }
+            ),
+            device_stdout="",
+        )
+        # The pattern only matches the explicit label, which is fine.
+        tests = bazel_tests_utils.discover_tests(
+            self.bazel_paths,
+            ["//src/host:host_test", "//src/host/..."],
+            command_runner=mock_runner,
+        )
+        self.assertEqual(
+            [t["test"]["label"] for t in tests], ["@@//src/host:host_test"]
+        )
+
+    def test_discover_tests_pattern_skips_build_only(self) -> None:
+        def device_test(name: str, build_only: bool) -> str:
+            return json.dumps(
+                {
+                    "label": f"@@//src/device:{name}",
+                    "package_manifest_execroot_path": "bazel-out/device/package_manifest.json",
+                    "os": "fuchsia",
+                    "cpu": "x64",
+                    "build_only": build_only,
+                    "test_components": [
+                        {
+                            "component_name": "device_test",
+                            "package_url": f"fuchsia-pkg://fuchsia.com/{name}#meta/device_test.cm",
+                        }
+                    ],
+                }
+            )
+
+        mock_runner = self._discover_tests_runner(
+            query_stdout="fx_test rule //src/device:a_build_only_test\n"
+            "fx_test rule //src/device:b_test\n",
+            host_stdout="",
+            device_stdout=device_test("a_build_only_test", True)
+            + "\n"
+            + device_test("b_test", False),
+        )
+        tests = bazel_tests_utils.discover_tests(
+            self.bazel_paths, ["//src/device:all"], command_runner=mock_runner
+        )
+        self.assertEqual(
+            [t["test"]["label"] for t in tests], ["@@//src/device:b_test"]
+        )
+
+        # A build-only test that's asked for by label isn't skipped.
+        mock_runner = self._discover_tests_runner(
+            query_stdout="fx_test rule //src/device:a_build_only_test\n",
+            host_stdout="",
+            device_stdout=device_test("a_build_only_test", True),
+        )
+        tests = bazel_tests_utils.discover_tests(
+            self.bazel_paths,
+            ["//src/device:a_build_only_test"],
+            command_runner=mock_runner,
+        )
+        self.assertEqual(
+            [t["test"]["label"] for t in tests],
+            ["@@//src/device:a_build_only_test"],
+        )
+
+    def test_discover_tests_rejects_repeated_test_names(self) -> None:
+        def device_test(name: str) -> str:
+            return json.dumps(
+                {
+                    "label": f"@@//src/device:{name}",
+                    "package_manifest_execroot_path": "bazel-out/device/package_manifest.json",
+                    "os": "fuchsia",
+                    "cpu": "x64",
+                    "test_components": [
+                        {
+                            "component_name": "device_test",
+                            "package_url": "fuchsia-pkg://fuchsia.com/device-test#meta/device_test.cm",
+                        }
+                    ],
+                }
+            )
+
+        # Two fx_test() targets that wrap the same package produce tests with
+        # the same name, which fx test can't load.
+        mock_runner = self._discover_tests_runner(
+            query_stdout="fx_test rule //src/device:a_test\n"
+            "fx_test rule //src/device:b_test\n",
+            host_stdout="",
+            device_stdout=device_test("a_test") + "\n" + device_test("b_test"),
+        )
+        with self.assertRaisesRegex(
+            bazel_tests_utils.TestDiscoveryError,
+            re.escape(
+                "'//src/device:a_test' and '//src/device:b_test' both produce a "
+                "test named 'fuchsia-pkg://fuchsia.com/device-test#meta/device_test.cm'"
+            ),
+        ):
+            bazel_tests_utils.discover_tests(
+                self.bazel_paths,
+                ["//src/device/..."],
+                command_runner=mock_runner,
+            )
+
+    def test_discover_tests_pattern_load_failure(self) -> None:
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            returncode=3,
+            stdout="host_test rule //src/a:a_test\n",
+            stderr="ERROR: syntax error in src/b/BUILD.bazel\n",
+        )
+        with self.assertRaisesRegex(
+            bazel_tests_utils.TestDiscoveryError,
+            re.escape("syntax error in src/b/BUILD.bazel"),
+        ):
+            bazel_tests_utils.discover_tests(
+                self.bazel_paths,
+                ["//src/..."],
+                command_runner=mock_runner,
+            )
+        self.assertNotIn("--keep_going", mock_runner.commands[0])
+
+    def test_discover_tests_pattern_without_tests(self) -> None:
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout="fx_test rule //src/device:device_test\n"
+        )
+        self.assertEqual(
+            bazel_tests_utils.discover_tests(
+                self.bazel_paths,
+                ["//src/...", "//foo:all"],
+                test_os="host",
+                command_runner=mock_runner,
+            ),
+            [],
+        )
+
+    def test_discover_tests_pattern_only_incompatible(self) -> None:
+        mock_runner = self._discover_tests_runner(
+            query_stdout="fx_test rule //src/device:incompatible_test\n",
+            host_stdout="",
+            device_stdout=json.dumps(
+                {
+                    "incompatible": True,
+                    "label": "@@//src/device:incompatible_test",
+                }
+            ),
+        )
+        self.assertEqual(
+            bazel_tests_utils.discover_tests(
+                self.bazel_paths,
+                ["//src/device:*"],
+                command_runner=mock_runner,
+            ),
+            [],
+        )
 
     def test_discover_tests_test_os_filter(self) -> None:
         mock_runner = self._discover_tests_runner(
@@ -771,7 +990,14 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(tests, [])
 
     def test_discover_tests_rejects_relative_labels(self) -> None:
-        for label in ("src/foo:bar_test", ":bar_test", "@repo//foo:bar", "//"):
+        for label in (
+            "src/foo:bar_test",
+            ":bar_test",
+            "@repo//foo:bar",
+            "//",
+            "//:",
+            "//foo:",
+        ):
             with self.subTest(label=label):
                 mock_runner = MockCommandRunner()
                 with self.assertRaisesRegex(

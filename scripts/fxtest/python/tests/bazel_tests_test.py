@@ -114,8 +114,8 @@ class TestBazelLabelsMissingFromTests(unittest.TestCase):
         )
 
     def test_includes_bazel_target_patterns(self) -> None:
-        # Patterns are passed to bazel_tests_json so that it can report that
-        # they aren't supported.
+        # Patterns are always looked up, since they can match tests that
+        # aren't in tests.json.
         self.assertEqual(
             bazel_tests.bazel_labels_missing_from_tests(
                 [
@@ -132,7 +132,7 @@ class TestBazelLabelsMissingFromTests(unittest.TestCase):
             ),
             {
                 "//src/bazel:all": "//src/bazel:all",
-                "@//src/bazel:*": "@//src/bazel:*",
+                "@//src/bazel:*": "//src/bazel:*",
                 "//src/bazel/...": "//src/bazel/...",
                 "//...": "//...",
             },

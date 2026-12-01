@@ -42,8 +42,8 @@ def bazel_labels_missing_from_tests(
     Only positional name arguments (not `--package` or `--component` values)
     that look like Bazel labels in a directory with a BUILD.bazel file count,
     so that a typo or a GN-only label doesn't start Bazel. Target patterns
-    are always included, so that bazel_tests_json can report that they
-    aren't supported rather than fuzzy matching them against tests.json.
+    like `//src/foo/...` are always included, since they can match tests
+    that aren't in tests.json.
 
     Args:
         selection_args: The test selection arguments from the command line.
@@ -53,7 +53,7 @@ def bazel_labels_missing_from_tests(
 
     Returns:
         A dict mapping each matched raw CLI argument to its normalized Bazel
-        label (or the original pattern string for target patterns).
+        label (or normalized pattern, for target patterns).
     """
     known_all: set[str] = set()
     known_bazel: set[str] = set()
@@ -82,9 +82,8 @@ def bazel_labels_missing_from_tests(
             continue
         if not arg.removeprefix("@@").removeprefix("@").startswith("//"):
             continue
-        # TODO(https://fxbug.dev/585649932): Support target patterns.
         if bazel_labels.is_target_pattern(arg):
-            missing_args[arg] = arg
+            missing_args[arg] = bazel_labels.normalize_label(arg)
             continue
 
         match = _BAZEL_LABEL_ARG.match(arg)

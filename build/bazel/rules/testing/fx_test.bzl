@@ -305,9 +305,11 @@ fx_test = rule(
     Since tests are named after that URL, each package can only be wrapped by
     one `fx_test()`.
 
-    Defining this target is not enough to make the tests visible to `fx test`
-    and infra builders: the target must also be listed in a GN
-    `bazel_test_suite()` target that is reachable from the build graph. See
+    `fx test` can run an unexported `fx_test()` target if passed its Bazel
+    label (use `@//...` if a GN target with the same label is already in
+    `tests.json`) or a matching target pattern, but to run it by name or on
+    infra builders the target must also be listed in a GN `bazel_test_suite()`
+    target reachable from the build graph. See
     //docs/development/build/bazel_concepts/tests.md.
 
     This is a test rule so that these targets can be grouped with

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import atexit
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 import enum
@@ -23,6 +24,7 @@ from typing import List
 import agents.agents as agents_lib
 import async_utils.command as command
 import async_utils.signals as signals
+import bazel_labels
 import package_server
 import statusinfo
 import termout
@@ -476,6 +478,13 @@ def _set_target_nodename(nodename: str | None) -> None:
     else:
         os.environ.pop("FUCHSIA_NODENAME", None)
     os.environ.pop("FUCHSIA_NODENAME_IS_FROM_FILE", None)
+
+
+# The tests.json entry of a Bazel test that isn't in the build's tests.json,
+# both as Bazel printed it and parsed. The original has to be kept to write
+# a merged tests.json, since TestEntry drops the fields that fx test doesn't
+# read but test_list_tool does (e.g. `realm` and `log_settings`).
+_BazelTest = tuple[dict[str, typing.Any], tests_json_file.TestEntry]
 
 
 class AsyncMain:
@@ -1153,51 +1162,15 @@ class AsyncMain:
             )
             raise e
 
-    async def _add_on_demand_bazel_tests(
+    async def _run_bazel_tests_json(
         self,
-        tests: list[test_list_file.Test],
-        selection_args: list[str],
-    ) -> list[test_list_file.Test]:
-        """Add selected Bazel tests that aren't in tests.json.
-
-        tests.json only has Bazel tests reachable from a GN
-        `bazel_test_suite()`, but any `fx_test()` or `host_test()` can be
-        built and run without one. This lets developers run a Bazel test by
-        label without first adding it to a suite in their `fx set` graph.
-
-        Returns:
-            The given tests plus any Bazel tests found for selection
-            arguments that look like Bazel labels missing from tests.json.
-        """
-        if self._flags.only_e2e:
-            return tests
-
+        labels: Sequence[str],
+    ) -> list[_BazelTest]:
+        """Query `build/api/client bazel_tests_json` for `labels`."""
         recorder = self._recorder
         exec_env = self._exec_env
         assert exec_env is not None
 
-        # Include package and component labels so that selecting a GN
-        # package in a bazel2gn directory doesn't also look it up in Bazel.
-        known_labels = [
-            label
-            for t in tests
-            for label in (
-                t.build.test.label,
-                t.build.test.package_label,
-                t.build.test.component_label,
-            )
-            if label
-        ]
-        missing = bazel_tests.bazel_labels_missing_from_tests(
-            selection_args, known_labels, exec_env.fuchsia_dir
-        )
-        if not missing:
-            return tests
-        labels = list(dict.fromkeys(missing.values()))
-
-        recorder.emit_info_message(
-            f"\nSearching Bazel for tests that aren't in tests.json: {' '.join(labels)}"
-        )
         client_args = [
             os.path.join(exec_env.fuchsia_dir, "build", "api", "client"),
             "--build-dir",
@@ -1232,35 +1205,50 @@ class AsyncMain:
                 else "Unknown error running bazel_tests_json"
             )
 
-        new_entries: list[dict[str, typing.Any]] = json.loads(result.stdout)
-        matched_labels = {e["test"]["label"] for e in new_entries}
+        raw_entries: list[dict[str, typing.Any]] = json.loads(result.stdout)
+        return [
+            (raw, tests_json_file.TestEntry.from_dict(raw))  # type: ignore[attr-defined]
+            for raw in raw_entries
+        ]
 
-        # Record exact label matches only for arguments we actually looked up
-        # in Bazel, so skipped args (like a bare `//pkg` or GN twin) still go
-        # through normal tests.json matching.
-        for raw_arg, normalized in missing.items():
-            canonical = f"@@{normalized}"
-            if canonical in matched_labels:
-                self._exact_bazel_label_matches[raw_arg] = {canonical}
+    def _write_merged_tests_json(
+        self,
+        tests: list[test_list_file.Test],
+        new_tests: list[_BazelTest],
+    ) -> list[test_list_file.Test]:
+        """Write a temporary tests.json with `new_tests` merged in.
 
-        if not new_entries:
-            return tests
+        Returns:
+            The tests in the merged tests.json.
+        """
+        recorder = self._recorder
+        exec_env = self._exec_env
+        assert exec_env is not None
 
-        for e in new_entries:
-            self._on_demand_package_manifests.extend(
-                e["test"].get("package_manifests", [])
-            )
+        for _, entry in new_tests:
+            if entry.test.package_manifests:
+                self._on_demand_package_manifests.extend(
+                    entry.test.package_manifests
+                )
 
-        # An explicit `@//` label can select the Bazel twin of a bazel2gn GN
-        # test that has the same name, and tests.json can't contain both, so
-        # the Bazel test replaces the GN one.
-        new_keys = {
-            (e["test"]["name"], e["test"].get("path")) for e in new_entries
-        }
+        # A new test can have the same name as the GN twin of a bazel2gn
+        # test, and tests.json can't contain both, so the Bazel test replaces
+        # the GN one. A Bazel test with the same name is a different test,
+        # though, since new tests never have the label of one in tests.json.
+        label_by_key: dict[tuple[str, str | None], str] = {}
+        for _, entry in new_tests:
+            key = (entry.test.name, entry.test.path)
+            other_label = label_by_key.setdefault(key, entry.test.label)
+            _require_unique_test_name(key[0], other_label, entry.test.label)
         entries: list[dict[str, typing.Any]] = []
         with open(exec_env.test_json_file) as f:
             for e in json.load(f):
-                if (e["test"]["name"], e["test"].get("path")) in new_keys:
+                key = (e["test"]["name"], e["test"].get("path"))
+                if key in label_by_key:
+                    if e["test"].get("label", "").startswith("@"):
+                        _require_unique_test_name(
+                            key[0], e["test"]["label"], label_by_key[key]
+                        )
                     self._replaced_package_manifests.update(
                         os.path.normpath(m)
                         for m in e["test"].get("package_manifests", [])
@@ -1270,24 +1258,171 @@ class AsyncMain:
         tests = [
             t
             for t in tests
-            if (t.build.test.name, t.build.test.path) not in new_keys
+            if (t.build.test.name, t.build.test.path) not in label_by_key
         ]
 
         self._on_demand_tests_dir = tempfile.TemporaryDirectory()
         merged_path = os.path.join(self._on_demand_tests_dir.name, "tests.json")
         with open(merged_path, "w") as f:
-            json.dump(entries + new_entries, f)
+            json.dump(entries + [raw for raw, _ in new_tests], f)
         exec_env.test_json_file = merged_path
 
-        count = len(new_entries)
+        count = len(new_tests)
         recorder.emit_info_message(
             f"Found {count} test{'' if count == 1 else 's'} in Bazel"
         )
-        new_tests = [
-            test_list_file.Test(tests_json_file.TestEntry.from_dict(e))  # type: ignore[attr-defined]
-            for e in new_entries
+        return tests + [test_list_file.Test(entry) for _, entry in new_tests]
+
+    async def _add_on_demand_bazel_tests(
+        self,
+        tests: list[test_list_file.Test],
+        selection_args: list[str],
+    ) -> list[test_list_file.Test]:
+        """Add selected Bazel tests that aren't in tests.json.
+
+        tests.json only has Bazel tests reachable from a GN
+        `bazel_test_suite()`, but any `fx_test()` or `host_test()` can be
+        built and run without one. This lets developers run Bazel tests by
+        label or target pattern without first adding them to a suite in their
+        `fx set` graph.
+
+        This also records which test labels each of those arguments resolved
+        to in `self._exact_bazel_label_matches`, even if all of the tests were
+        already in tests.json.
+
+        Returns:
+            The given tests plus any Bazel tests found for selection
+            arguments that look like Bazel labels missing from tests.json.
+        """
+        if self._flags.only_e2e:
+            if any(
+                bazel_labels.is_target_pattern(arg)
+                for arg in bazel_tests.iter_positional_selection_args(
+                    selection_args
+                )
+            ):
+                raise RuntimeError(
+                    "Bazel target patterns can't be combined with --only-e2e."
+                )
+            return tests
+
+        recorder = self._recorder
+        exec_env = self._exec_env
+        assert exec_env is not None
+
+        # Include package and component labels so that selecting a GN
+        # package in a bazel2gn directory doesn't also look it up in Bazel.
+        known_labels = [
+            label
+            for t in tests
+            for label in (
+                t.build.test.label,
+                t.build.test.package_label,
+                t.build.test.component_label,
+            )
+            if label
         ]
-        return tests + new_tests
+        missing = bazel_tests.bazel_labels_missing_from_tests(
+            selection_args, known_labels, exec_env.fuchsia_dir
+        )
+        if not missing:
+            return tests
+        labels = list(dict.fromkeys(missing.values()))
+
+        recorder.emit_info_message(
+            f"\nSearching Bazel for tests that aren't in tests.json: {' '.join(labels)}"
+        )
+        explicit_labels = [
+            label
+            for label in labels
+            if not bazel_labels.is_target_pattern(label)
+        ]
+        patterns = [
+            label for label in labels if bazel_labels.is_target_pattern(label)
+        ]
+        if patterns:
+            recorder.emit_warning_message(
+                f"Bazel target patterns only select Bazel tests, not GN tests in "
+                f"the same directories: {' '.join(patterns)}"
+            )
+
+        new_tests: list[_BazelTest] = []
+        # The labels of the tests that each looked-up label or pattern selects.
+        selected_labels: dict[str, set[str]] = {}
+        if explicit_labels:
+            new_tests = await self._run_bazel_tests_json(explicit_labels)
+            found_labels = {
+                bazel_labels.normalize_label(entry.test.label)
+                for _, entry in new_tests
+            }
+            for label in explicit_labels:
+                if label in found_labels:
+                    selected_labels[label] = {label}
+        if patterns:
+            selected_labels.update(
+                await self._find_tests_matching_bazel_patterns(
+                    patterns, tests, new_tests
+                )
+            )
+
+        # Only arguments that were looked up in Bazel select tests by exact
+        # label. Arguments that were skipped (like a bare `//pkg`, or the
+        # label of a GN test) still go through normal tests.json matching.
+        for arg, label in missing.items():
+            if label in selected_labels:
+                self._exact_bazel_label_matches[arg] = selected_labels[label]
+
+        if not new_tests:
+            return tests
+        return self._write_merged_tests_json(tests, new_tests)
+
+    async def _find_tests_matching_bazel_patterns(
+        self,
+        patterns: Sequence[str],
+        tests: list[test_list_file.Test],
+        new_tests: list[_BazelTest],
+    ) -> dict[str, set[str]]:
+        """Look up the tests that Bazel target patterns match.
+
+        Args:
+            patterns: Normalized target patterns, like `//src/foo/...`.
+            tests: The tests in tests.json.
+            new_tests: The tests found so far that aren't in tests.json. The
+                tests that the patterns match are appended, unless they're
+                already in `tests` or `new_tests`.
+
+        Returns:
+            The normalized labels of the tests that each pattern selects.
+        """
+        normalize = bazel_labels.normalize_label
+        # Bazel tests that are already in tests.json only need to be selected.
+        # (tests.json can list a test more than once, with a product bundle
+        # suffix on its name, but always with the same label.)
+        known_labels = {
+            normalize(t.build.test.label)
+            for t in tests
+            if t.build.test.label and t.build.test.label.startswith("@")
+        }
+        known_labels.update(
+            normalize(entry.test.label) for _, entry in new_tests
+        )
+
+        # Each pattern is looked up separately, so that Bazel says which
+        # tests it matches. An fx_test() with several test components produces
+        # several tests with the same label.
+        selected_labels: dict[str, set[str]] = {}
+        for pattern in patterns:
+            found = await self._run_bazel_tests_json([pattern])
+            new_tests.extend(
+                (raw, entry)
+                for raw, entry in found
+                if normalize(entry.test.label) not in known_labels
+            )
+            selected_labels[pattern] = {
+                normalize(entry.test.label) for _, entry in found
+            }
+            known_labels |= selected_labels[pattern]
+        return selected_labels
 
     async def _generate_test_list(
         self,
@@ -3089,6 +3224,22 @@ class AsyncMain:
                     pass
                 self._emu_instance_dir = None
             _set_target_nodename(None)
+
+
+def _require_unique_test_name(name: str, label: str, other_label: str) -> None:
+    """Raises a RuntimeError if two different Bazel tests are named `name`.
+
+    `discover_tests()` checks this within one Bazel lookup, but `fx test` can
+    combine several lookups with the Bazel tests already in tests.json.
+    """
+    label = bazel_labels.normalize_label(label)
+    other_label = bazel_labels.normalize_label(other_label)
+    if label != other_label:
+        raise RuntimeError(
+            f"'{label}' and '{other_label}' both produce a test named "
+            f"'{name}', but test names must be unique. Give each fx_test() "
+            "its own fx_package(), with its own package_name."
+        )
 
 
 def _fx_command_runner(

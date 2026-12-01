@@ -1210,10 +1210,10 @@ class BazelTestsJsonCommand(ScriptCommandBase):
 
     DESCRIPTION = """
 Print a JSON list of tests.json entries for the fx_test() and host_test()
-targets with the given Bazel labels, even if no bazel_test_suite() includes
-them. Fails if a label isn't an fx_test() or host_test() target. Target
-patterns like //src/foo/... aren't supported yet. This is used by `fx test`
-to run Bazel tests that aren't in tests.json.
+targets with the given Bazel labels or matching the given target patterns
+(like //src/foo/...), even if no bazel_test_suite() includes them. Fails if
+an explicit label isn't an fx_test() or host_test() target. This is used by
+`fx test` to run Bazel tests that aren't in tests.json.
 """
 
     @staticmethod
@@ -1227,7 +1227,7 @@ to run Bazel tests that aren't in tests.json.
         parser.add_argument(
             "labels",
             nargs="+",
-            help="Bazel labels, e.g. //src/foo:bar_test.",
+            help="Bazel labels or target patterns, e.g. //src/foo:bar_test.",
         )
 
     @staticmethod

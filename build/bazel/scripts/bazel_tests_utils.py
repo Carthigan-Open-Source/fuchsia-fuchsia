@@ -1584,7 +1584,7 @@ def discover_tests(
     test_os: T.Literal["host", "fuchsia"] | None = None,
     command_runner: build_utils.CommandRunner | None = None,
 ) -> list[TestSpec]:
-    """Query Bazel for tests by label, formatted like tests.json.
+    """Query Bazel for tests by label or pattern, formatted like tests.json.
 
     Unlike `generate_tests_json()`, this doesn't require the tests to be
     reachable from any `bazel_test_suite()`, so `fx test` can run a Bazel
@@ -1594,7 +1594,11 @@ def discover_tests(
     Args:
         bazel_paths: The BazelPaths object to use for path resolution.
         labels: Bazel labels of the tests, e.g. `//src/foo:bar_test`, or
-            `//src/foo` for `//src/foo:foo`.
+            `//src/foo` for `//src/foo:foo`, or target patterns like
+            `//src/foo/...` or `//src/foo:all`. Explicit labels must be tests,
+            while patterns match the tests they cover, skipping tests tagged
+            "manual" or incompatible with the build configuration, as Bazel
+            does.
         test_os: Optional filter ("host" or "fuchsia") so `fx test --host`
             or `--device` only queries and configures matching tests.
         command_runner: An optional CommandRunner instance.
@@ -1606,26 +1610,30 @@ def discover_tests(
     """
     if not labels:
         return []
-    # TODO(https://fxbug.dev/585649932): Support target patterns.
+    if not command_runner:
+        command_runner = build_utils.CommandRunner()
+    bazel_launcher = BazelLauncher(bazel_paths.launcher, runner=command_runner)
+
     for label in labels:
-        if is_target_pattern(label):
-            raise TestDiscoveryError(
-                f"Target patterns like '{label}' aren't supported yet. "
-                "Pass individual test labels instead."
-            )
-    expanded_labels = [expand_shorthand_label(label) for label in labels]
-    for label, expanded in zip(labels, expanded_labels):
         # The results of `bazel query` are matched by label, which only works
         # for labels in the main repository written the way it prints them.
-        if not expanded.startswith("//") or expanded.endswith(":"):
+        normalized = normalize_label(label)
+        if (
+            not normalized.startswith("//")
+            or normalized == "//"
+            or normalized.endswith(":")
+        ):
             raise TestDiscoveryError(
                 f"'{label}' must be an absolute label in the main repository, "
                 "like //src/foo:bar_test."
             )
-
-    if not command_runner:
-        command_runner = build_utils.CommandRunner()
-    bazel_launcher = BazelLauncher(bazel_paths.launcher, runner=command_runner)
+    patterns = [normalize_label(p) for p in labels if is_target_pattern(p)]
+    explicit_labels = [
+        label for label in labels if not is_target_pattern(label)
+    ]
+    expanded_labels = [
+        expand_shorthand_label(label) for label in explicit_labels
+    ]
 
     # Every Bazel command here, and the `fx build --host` or
     # `fx build --fuchsia_platform` that `fx test` runs afterwards, must
@@ -1640,39 +1648,16 @@ def discover_tests(
         f"{_write_target_tests_gn_targets_dir(bazel_paths)}"
     )
 
-    # Unconfigured query in strict mode (no --keep_going), so a nonexistent
-    # label fails, which is almost always a typo on the command line.
-    with tempfile.NamedTemporaryFile(mode="w") as query_file:
-        query_file.write(_set_expr(expanded_labels))
-        query_file.flush()
-        ret = bazel_launcher.run_query(
-            "query",
-            [
-                gn_targets_override,
-                "--output=label_kind",
-                f"--query_file={query_file.name}",
-            ],
-            False,
-        )
-    if ret.returncode != 0:
-        raise TestDiscoveryError(_bazel_error_lines(ret.stderr))
-
-    kinds: dict[str, str] = {}
-    for line in ret.stdout.splitlines():
-        # Each line looks like "fx_test rule //src/foo:bar_test" or
-        # "source file //src/foo:bar.cc".
-        parts = line.split()
-        if len(parts) != 3:
-            raise RuntimeError(
-                f"Unexpected line in `bazel query --output=label_kind` "
-                f"output: {line!r}"
-            )
-        kinds[normalize_label(parts[2])] = parts[0]
+    # Find the tests that the patterns match, and what kind of rule each
+    # target is, which decides the configuration to get its details in.
+    kinds = _query_rule_kinds(
+        bazel_launcher, expanded_labels, patterns, [gn_targets_override]
+    )
 
     host_labels: list[str] = []
     device_labels: list[str] = []
-    for label, expanded in zip(labels, expanded_labels):
-        kind = kinds.get(expanded, "non-test")
+    for label, expanded in zip(explicit_labels, expanded_labels):
+        kind = kinds[expanded]
         # `fx test` can't run BootFS tests: they have no package URL, and
         # building the test target doesn't rebuild the ZBI that contains it.
         if kind == _RuleKind.BOOTFS_TEST:
@@ -1691,6 +1676,18 @@ def discover_tests(
             raise TestDiscoveryError(
                 f"'{label}' is a {kind} target, not an fx_test() or host_test()."
             )
+
+    # Besides the explicit labels, the query only returns tests matched by
+    # patterns. A pattern that matches no tests returns an empty list so
+    # callers like `fx test` can apply their own empty-selection handling.
+    explicit_set = set(expanded_labels)
+    for target, kind in kinds.items():
+        if target in explicit_set:
+            continue
+        if kind == _RuleKind.DEVICE_TEST and test_os != "host":
+            device_labels.append(target)
+        elif kind == _RuleKind.HOST_TEST and test_os != "fuchsia":
+            host_labels.append(target)
 
     tests: list[TestSpec] = []
     targets_missing_test_info: set[str] = set()
@@ -1746,14 +1743,114 @@ def discover_tests(
             f"FuchsiaTestInfo or FuchsiaHostTestInfo:\n{targets_list}"
         )
 
-    for label, expanded in zip(labels, expanded_labels):
+    for label, expanded in zip(explicit_labels, expanded_labels):
         if expanded in incompatible_targets:
             raise TestDiscoveryError(
                 f"Target '{label}' is incompatible with the current build "
                 "configuration."
             )
 
+    # Patterns skip build-only tests, which aren't meant to run, just as they
+    # skip incompatible tests.
+    tests = [
+        test
+        for test in tests
+        if not test.get("build_only")
+        or normalize_label(test["test"]["label"]) in explicit_set
+    ]
+    _check_unique_test_names(tests)
     return tests
+
+
+def _query_rule_kinds(
+    bazel_launcher: BazelLauncher,
+    labels: T.Sequence[str],
+    patterns: T.Sequence[str],
+    extra_args: T.Sequence[str],
+) -> dict[str, str]:
+    """Find the targets that `discover_tests()` is asked for, and their kinds.
+
+    The details of a test come from a cquery, which has to run in the
+    test's own configuration (host or Fuchsia), and which analyzes every
+    target that it's given. Passing the patterns straight to the cqueries
+    would analyze everything they cover, in both configurations, including
+    targets that can't be built in one of them. This plain query only loads
+    BUILD files, so it's a cheap way to narrow the patterns down to tests
+    first, and to learn which cquery each target belongs in.
+
+    Args:
+        bazel_launcher: Runs the query.
+        labels: Normalized labels of targets of any kind.
+        patterns: Normalized target patterns. Only the tests they match that
+            aren't tagged "manual" are returned.
+        extra_args: Extra arguments for `bazel query`.
+
+    Returns:
+        A dict from normalized label to rule kind, like "fx_test".
+    """
+    # Explicit labels are queried as-is so that non-test targets can be
+    # rejected with a clear error. attr() matches list attributes against
+    # their "[a, b]" string form.
+    query_exprs = []
+    if labels:
+        query_exprs.append(_set_expr(labels))
+    if patterns:
+        test_kinds = f"{_RuleKind.DEVICE_TEST}|{_RuleKind.HOST_TEST}"
+        query_exprs.append(
+            f'(let t = kind("^({test_kinds}) rule$", {_set_expr(patterns)}) '
+            'in $t except attr(tags, "[\\[ ]manual[,\\]]", $t))'
+        )
+
+    # The query runs in strict mode (no --keep_going), so that typos and
+    # broken BUILD.bazel files fail loudly.
+    with tempfile.NamedTemporaryFile(mode="w") as query_file:
+        query_file.write(" + ".join(query_exprs))
+        query_file.flush()
+        ret = bazel_launcher.run_query(
+            "query",
+            [
+                *extra_args,
+                "--output=label_kind",
+                f"--query_file={query_file.name}",
+            ],
+            False,
+        )
+    if ret.returncode != 0:
+        raise TestDiscoveryError(_bazel_error_lines(ret.stderr))
+
+    kinds: dict[str, str] = {}
+    for line in ret.stdout.splitlines():
+        # Each line looks like "fx_test rule //src/foo:bar_test" or
+        # "source file //src/foo:bar.cc".
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            raise RuntimeError(
+                f"Unexpected line in `bazel query --output=label_kind` "
+                f"output: {line!r}"
+            )
+        kinds[normalize_label(parts[2])] = parts[0]
+    return kinds
+
+
+def _check_unique_test_names(tests: T.Sequence[TestSpec]) -> None:
+    """Fails if two of the tests that `discover_tests()` found have the same name.
+
+    A device test is named after its component's URL, so two fx_test() targets
+    produce tests with the same name if they wrap the same package (which the
+    bazel_fx_test_unique_package shac check disallows) or packages with the
+    same `package_name`. `fx test` can't load a tests.json with both.
+    """
+    label_by_name: dict[tuple[str, str | None], str] = {}
+    for test in tests:
+        key = (test["test"]["name"], test["test"].get("path"))
+        label = normalize_label(test["test"]["label"])
+        other_label = label_by_name.setdefault(key, label)
+        if other_label != label:
+            raise TestDiscoveryError(
+                f"'{other_label}' and '{label}' both produce a test named "
+                f"'{key[0]}', but test names must be unique. Give each "
+                "fx_test() its own fx_package(), with its own package_name."
+            )
 
 
 def _main_workspace_build_files(
