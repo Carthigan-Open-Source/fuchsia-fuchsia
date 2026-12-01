@@ -15,11 +15,12 @@
 namespace pwm_init_visitor_dt {
 
 zx::result<> PwmInitVisitor::AddChildNodeSpec(fdf_devicetree::Node& child) {
-  std::vector bind_rules = {
-      fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM)};
+  std::vector bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.pwm.Init")};
 
   std::vector bind_properties = {
-      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM)};
+      fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
+  };
 
   auto pwm_init_node = fuchsia_driver_framework::ParentSpec2{{bind_rules, bind_properties}};
 

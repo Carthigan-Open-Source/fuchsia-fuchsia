@@ -48,10 +48,11 @@ const std::vector<fuchsia_driver_framework::NodeProperty2> kSpiProperties = std:
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProperties = std::vector{
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 
 const std::map<uint32_t, std::string> kGpioPinFunctionMap = {

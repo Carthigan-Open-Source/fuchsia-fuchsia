@@ -211,7 +211,7 @@ zx_status_t Nelson::BrownoutProtectionInit() {
   };
 
   const ddk::BindRule kGpioInitRules[] = {
-      ddk::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 
   const device_bind_prop_t kGpioProperties[] = {
@@ -231,6 +231,7 @@ zx_status_t Nelson::BrownoutProtectionInit() {
 
   const device_bind_prop_t kGpioInitProperties[] = {
       ddk::MakeProperty(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 
   zx_status_t status = DdkAddCompositeNodeSpec(

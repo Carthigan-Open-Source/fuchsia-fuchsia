@@ -281,12 +281,12 @@ zx::result<> CreateThermalPllNode(
   parents.push_back(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
-              fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP,
-                                      bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
           },
       .properties =
           {
               fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
           },
   }});
 

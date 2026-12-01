@@ -179,11 +179,11 @@ zx::result<> ClockImplVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, uin
 
 zx::result<> ClockImplVisitor::AddInitChildNodeSpec(fdf_devicetree::Node& child) {
   auto clock_init_node = fuchsia_driver_framework::ParentSpec2{{
-      .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP,
-                                             bind_fuchsia_clock::BIND_INIT_STEP_CLOCK)},
+      .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init")},
       .properties =
           {
               fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
           },
   }};
   child.AddNodeSpec(clock_init_node);

@@ -64,37 +64,37 @@ zx_status_t Sherlock::BluetoothInit() {
 
   fuchsia_driver_framework::wire::BindRule2 kPwmBindRules[] = {
       // TODO(https://fxbug.dev/42079489): Replace this with wire type function.
-      fidl::ToWire(arena, fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP,
-                                                  bind_fuchsia_pwm::BIND_INIT_STEP_PWM)),
+      fidl::ToWire(arena, fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.pwm.Init")),
   };
 
   fuchsia_driver_framework::wire::NodeProperty2 kPwmProperties[] = {
       fdf::MakeProperty2(arena, bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
+      fdf::MakeProperty2(arena, bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
   };
 
   fuchsia_driver_framework::wire::BindRule2 kGpioBindRules[] = {
-      fidl::ToWire(arena, fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP,
-                                                  bind_fuchsia_gpio::BIND_INIT_STEP_GPIO)),
+      fidl::ToWire(arena, fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init")),
   };
 
   fuchsia_driver_framework::wire::NodeProperty2 kGpioProperties[] = {
       fdf::MakeProperty2(arena, bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      fdf::MakeProperty2(arena, bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 
   auto parents = std::vector{
       fuchsia_driver_framework::wire::ParentSpec2{
           .bind_rules = fidl::VectorView<fuchsia_driver_framework::wire::BindRule2>::FromExternal(
-              kPwmBindRules, 1),
+              kPwmBindRules, std::size(kPwmBindRules)),
           .properties =
               fidl::VectorView<fuchsia_driver_framework::wire::NodeProperty2>::FromExternal(
-                  kPwmProperties, 1),
+                  kPwmProperties, std::size(kPwmProperties)),
       },
       fuchsia_driver_framework::wire::ParentSpec2{
           .bind_rules = fidl::VectorView<fuchsia_driver_framework::wire::BindRule2>::FromExternal(
-              kGpioBindRules, 1),
+              kGpioBindRules, std::size(kGpioBindRules)),
           .properties =
               fidl::VectorView<fuchsia_driver_framework::wire::NodeProperty2>::FromExternal(
-                  kGpioProperties, 1),
+                  kGpioProperties, std::size(kGpioProperties)),
       },
   };
 

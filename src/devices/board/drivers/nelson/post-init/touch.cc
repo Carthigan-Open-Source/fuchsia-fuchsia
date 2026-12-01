@@ -78,11 +78,12 @@ const std::vector kResetProperties = {
 };
 
 const std::vector kGpioInitRules = {
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 
 const std::vector kGpioInitProperties = {
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 }  // namespace
 

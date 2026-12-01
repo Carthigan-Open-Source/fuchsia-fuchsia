@@ -271,21 +271,23 @@ TEST(GpioImplVisitorTest, TestGpiosProperty) {
   // 2nd and 3rd parents are GPIO INIT of different gpio controllers.
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+        fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
         fdf::MakeProperty2(bind_fuchsia::ID, static_cast<uint32_t>(0)),
         fdf::MakeProperty2(bind_fuchsia::NAME, std::string("gpio-init-0"))}},
       (*mgr_request_video.parents2())[1].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
-      {{fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
         fdf::MakeAcceptBindRule(bind_fuchsia::ID, gpioA_id)}},
       (*mgr_request_video.parents2())[1].bind_rules(), false));
 
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+        fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
         fdf::MakeProperty2(bind_fuchsia::ID, static_cast<uint32_t>(1)),
         fdf::MakeProperty2(bind_fuchsia::NAME, std::string("gpio-init-1"))}},
       (*mgr_request_video.parents2())[2].properties(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
-      {{fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
         fdf::MakeAcceptBindRule(bind_fuchsia::ID, gpioB_id)}},
       (*mgr_request_video.parents2())[2].bind_rules(), false));
 }

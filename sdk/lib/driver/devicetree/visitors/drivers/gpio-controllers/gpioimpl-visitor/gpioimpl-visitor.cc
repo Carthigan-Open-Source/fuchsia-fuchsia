@@ -311,13 +311,13 @@ zx::result<> GpioImplVisitor::AddInitNodeSpec(fdf_devicetree::Node& child, uint3
   auto gpio_init_node = fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
-              fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP,
-                                      bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
               fdf::MakeAcceptBindRule(bind_fuchsia::ID, controller_id),
           },
       .properties =
           {
               fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
               fdf::MakeProperty2(bind_fuchsia::ID, controller_index),
               fdf::MakeProperty2(bind_fuchsia::NAME, std::format("gpio-init-{}", controller_index)),
           },

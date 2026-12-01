@@ -64,10 +64,11 @@ static const std::vector<fpbus::BootMetadata> raw_nand_boot_metadata{
 };
 
 static const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 static const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProps = std::vector{
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 
 static const std::vector<fuchsia_driver_framework::ParentSpec2> kRawNandParents = std::vector{

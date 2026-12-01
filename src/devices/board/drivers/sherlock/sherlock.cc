@@ -262,10 +262,11 @@ zx_status_t Sherlock::AddPostInitDevice() {
   auto spec = ddk::CompositeNodeSpec(post_init_rules, post_init_properties);
 
   const ddk::BindRule gpio_init_rules[] = {
-      ddk::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const device_bind_prop_t gpio_init_properties[] = {
       ddk::MakeProperty(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   spec.AddParentSpec(gpio_init_rules, gpio_init_properties);
 

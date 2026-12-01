@@ -43,11 +43,12 @@ TEST(PwmInitVisitorTest, TestMetadataAndBindProperty) {
   ASSERT_EQ(2lu, mgr_request.parents2()->size());
 
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
-      {{fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM)}},
+      {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.pwm.Init")}},
       (*mgr_request.parents2())[1].bind_rules(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{
           fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
       }},
       (*mgr_request.parents2())[1].properties(), false));
 }

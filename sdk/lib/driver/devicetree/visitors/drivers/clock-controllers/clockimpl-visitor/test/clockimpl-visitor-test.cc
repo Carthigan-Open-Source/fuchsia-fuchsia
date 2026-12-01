@@ -183,11 +183,11 @@ TEST(ClockImplVisitorTest, TestClocksProperty) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
         {{
             fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
+            fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
         }},
         (*mgr_request_audio.parents2())[i].properties(), false));
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
-        {{fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP,
-                                  bind_fuchsia_clock::BIND_INIT_STEP_CLOCK)}},
+        {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init")}},
         (*mgr_request_audio.parents2())[i].bind_rules(), false));
   }
 }

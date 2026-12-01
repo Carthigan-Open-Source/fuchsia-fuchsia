@@ -92,11 +92,12 @@ static const std::vector<fpbus::Bti> sd_emmc_btis{
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kPwmRules = std::vector{
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
 };
 
 const std::vector<fuchsia_driver_framework::NodeProperty2> kPwmProperties = std::vector{
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_pwm::BIND_INIT_STEP_PWM),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.pwm.Init"),
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kGpioResetRules = std::vector{
@@ -110,11 +111,12 @@ const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioResetProperties 
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 
 const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProperties = std::vector{
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 
 zx::result<> AddWifiNode(fdf::WireSyncClient<fpbus::PlatformBus>& pbus) {

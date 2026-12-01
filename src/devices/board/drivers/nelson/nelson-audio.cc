@@ -41,17 +41,19 @@ namespace fpbus = fuchsia_hardware_platform_bus;
 
 // Audio out controller composite node specifications.
 const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProps = std::vector{
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kClockInitRules = std::vector{
-    fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
+    fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
 };
 const std::vector<fuchsia_driver_framework::NodeProperty2> kClockInitProps = std::vector{
     fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_clock::BIND_INIT_STEP_CLOCK),
+    fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kAudioEnableGpioRules = std::vector{

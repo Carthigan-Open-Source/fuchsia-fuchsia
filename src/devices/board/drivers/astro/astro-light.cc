@@ -169,10 +169,11 @@ zx_status_t Astro::LightInit() {
       fdf::MakeProperty2(bind_fuchsia::NAME, "pwm-amber-led"),
   };
   const auto kGpioInitBindRules = std::vector{
-      fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const auto kGpioInitProperties = std::vector{
       fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
 
   auto aml_light_parents = std::vector{

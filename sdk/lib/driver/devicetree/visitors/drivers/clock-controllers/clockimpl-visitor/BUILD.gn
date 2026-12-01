@@ -22,6 +22,7 @@ devicetree_visitor("clockimpl-visitor") {
   deps = [
     "//sdk/lib/driver/devicetree/manager:node",
     "//sdk/lib/driver/devicetree/visitors:registration",
+    "//src/devices/bind/fuchsia",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",

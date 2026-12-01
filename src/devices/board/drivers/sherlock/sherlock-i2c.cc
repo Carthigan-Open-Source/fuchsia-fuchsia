@@ -182,10 +182,11 @@ zx_status_t AddI2cBus(const I2cBus& bus,
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('I2C_');
   const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = std::vector{
-      fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const std::vector<fuchsia_driver_framework::NodeProperty2> kGpioInitProps = std::vector{
       fdf::MakeProperty2(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
   };
   const std::vector<fuchsia_driver_framework::ParentSpec2> kI2cParents = std::vector{
       fuchsia_driver_framework::ParentSpec2{{kGpioInitRules, kGpioInitProps}},
