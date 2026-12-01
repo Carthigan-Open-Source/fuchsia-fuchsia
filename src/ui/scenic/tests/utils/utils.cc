@@ -5,9 +5,7 @@
 #include "src/ui/scenic/tests/utils/utils.h"
 
 #include <fidl/fuchsia.io/cpp/fidl.h>
-#include <lib/async/cpp/executor.h>
 #include <lib/syslog/cpp/macros.h>
-#include <lib/ui/scenic/cpp/id.h>
 
 #include <cmath>
 #include <cstdint>
