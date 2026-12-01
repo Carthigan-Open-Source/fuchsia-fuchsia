@@ -690,10 +690,9 @@ mod tests {
 
     #[test]
     fn test_is_bounded_by_single_and_multi_hop() {
-        let mut policy = Policy::parse(include_bytes!(
-            "../../testdata/composite_policies/compiled/minimal_policy"
-        ))
-        .unwrap();
+        let mut policy =
+            Policy::parse(include_bytes!("../../testdata/policies/prebuilt/minimal_policy"))
+                .unwrap();
 
         let a_id = TypeId::new(NonZeroU16::new(1).unwrap());
         let b_id = TypeId::new(NonZeroU16::new(2).unwrap());
@@ -826,10 +825,9 @@ mod tests {
 
     #[test]
     fn test_genfscon_class_none_ignores_class_specific_rules() {
-        let policy = Policy::parse(include_bytes!(
-            "../../testdata/composite_policies/compiled/genfscon_policy"
-        ))
-        .unwrap();
+        let policy =
+            Policy::parse(include_bytes!("../../testdata/policies/prebuilt/genfscon_policy"))
+                .unwrap();
 
         let dir_class = policy.classes().get_by_name(b"dir").unwrap().id();
         let file_class = policy.classes().get_by_name(b"file").unwrap().id();

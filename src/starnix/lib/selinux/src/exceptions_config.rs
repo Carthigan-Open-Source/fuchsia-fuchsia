@@ -168,7 +168,7 @@ mod tests {
     use super::*;
 
     const TEST_POLICY: &[u8] =
-        include_bytes!("../testdata/composite_policies/compiled/exceptions_config_policy");
+        include_bytes!("../testdata/policies/prebuilt/exceptions_config_policy");
 
     const EXCEPTION_SOURCE_TYPE: &[u8] = b"test_exception_source_t";
     const EXCEPTION_TARGET_TYPE: &[u8] = b"test_exception_target_t";

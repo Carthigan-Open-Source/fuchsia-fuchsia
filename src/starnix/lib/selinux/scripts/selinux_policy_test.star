@@ -12,7 +12,7 @@ def test_ignores_non_suite_policy_files():
         subdir = "src/starnix",
         files = {
             "kernel/main.rs": "fn main() {}\n",
-            "lib/selinux/testdata/composite_policies/new_file/minimal_policy.conf": "type a_t;\n",
+            "lib/selinux/testdata/policies/minimal_policy.conf": "type a_t;\n",
             "tests/selinux/userspace/policies/test_policy.conf": "attribute test_a;\n",
             "tests/selinux/userspace/policies/sub/nested_policy.conf": "type a_t;\n",
         },

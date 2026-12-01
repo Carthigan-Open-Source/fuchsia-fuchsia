@@ -113,7 +113,8 @@ userspace_policy("memfd_transition_policy") {
 }
 
 userspace_policy("minimal_policy") {
-  sources = [ "//src/starnix/lib/selinux/testdata/composite_policies/new_file/minimal_policy.conf" ]
+  sources =
+      [ "//src/starnix/lib/selinux/testdata/policies/minimal_policy.conf" ]
 }
 
 userspace_policy("mmap_policy") {

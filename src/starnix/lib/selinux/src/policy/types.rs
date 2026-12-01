@@ -531,10 +531,9 @@ mod tests {
 
         let mut cursor = PolicyCursor::new(&bytes);
         let parsed = Types::parse(&mut cursor).unwrap();
-        let policy = Policy::parse(include_bytes!(
-            "../../testdata/composite_policies/compiled/minimal_policy"
-        ))
-        .unwrap();
+        let policy =
+            Policy::parse(include_bytes!("../../testdata/policies/prebuilt/minimal_policy"))
+                .unwrap();
         // Verify get_by_id works and cyclic bounds are rejected during validation.
         let first = parsed.get_by_id(TypeId::new(NonZeroU16::new(1).unwrap())).unwrap();
         let second = parsed.get_by_id(first.bounded_by().unwrap()).unwrap();
@@ -593,10 +592,9 @@ mod tests {
 
     #[test]
     fn test_types_validate_rejects_invalid_aliases_and_attribute_bounds() {
-        let policy = Policy::parse(include_bytes!(
-            "../../testdata/composite_policies/compiled/minimal_policy"
-        ))
-        .unwrap();
+        let policy =
+            Policy::parse(include_bytes!("../../testdata/policies/prebuilt/minimal_policy"))
+                .unwrap();
         let parse_types = |primary_names_count: u32, items: &[Type]| {
             let mut bytes = Vec::new();
             let mut writer = PolicyWriter::new(PolicyVersion::V33, &mut bytes);

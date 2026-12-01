@@ -273,8 +273,8 @@ rustc_library(
         ],
     }),
     compile_data = [
-        "//src/starnix/lib/selinux:testdata/composite_policies/compiled/bounded_transition_policy",
         "//src/starnix/lib/selinux:testdata/micro_policies/hooks_tests_policy",
+        "//src/starnix/lib/selinux:testdata/policies/prebuilt/bounded_transition_policy",
     ],
     # This is normally controlled on the starnix_logging crate, but controlling the
     # features here also allows the kernel to store debug-log-only information on

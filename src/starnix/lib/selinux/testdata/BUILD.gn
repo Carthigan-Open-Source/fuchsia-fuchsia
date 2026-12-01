@@ -39,77 +39,76 @@ sepolicy_source_set("base_policy") {
 template("unittest_policy") {
   sepolicy_binary(target_name) {
     testonly = true
-    prebuilt = "composite_policies/compiled/$target_name"
+    prebuilt = "policies/prebuilt/$target_name"
     deps = [ ":base_policy" ]
     sources = invoker.sources
   }
 }
 
 unittest_policy("conditional_policy") {
-  sources = [ "composite_policies/new_file/conditional_policy.conf" ]
+  sources = [ "policies/conditional_policy.conf" ]
 }
 
 unittest_policy("genfscon_policy") {
-  sources = [ "composite_policies/new_file/genfscon_policy.conf" ]
+  sources = [ "policies/genfscon_policy.conf" ]
 }
 
 unittest_policy("genfscon_wildcard_policy") {
-  sources = [ "composite_policies/new_file/genfscon_wildcard_policy.conf" ]
+  sources = [ "policies/genfscon_wildcard_policy.conf" ]
 }
 
 unittest_policy("minimal_policy") {
-  sources = [ "composite_policies/new_file/minimal_policy.conf" ]
+  sources = [ "policies/minimal_policy.conf" ]
 }
 
 unittest_policy("with_additional_domain_policy") {
   sources = [
-    "composite_policies/new_file/minimal_policy.conf",
-    "composite_policies/new_file/with_additional_domain_policy.conf",
-    "composite_policies/new_file/with_unlabeled_access_domain_policy.conf",
+    "policies/minimal_policy.conf",
+    "policies/with_additional_domain_policy.conf",
+    "policies/with_unlabeled_access_domain_policy.conf",
   ]
 }
 
 unittest_policy("with_unlabeled_access_domain_policy") {
   sources = [
-    "composite_policies/new_file/minimal_policy.conf",
-    "composite_policies/new_file/with_unlabeled_access_domain_policy.conf",
+    "policies/minimal_policy.conf",
+    "policies/with_unlabeled_access_domain_policy.conf",
   ]
 }
 
 unittest_policy("allow_fork_policy") {
   sources = [
-    "composite_policies/new_file/allow_fork_policy.conf",
-    "composite_policies/new_file/minimal_policy.conf",
+    "policies/allow_fork_policy.conf",
+    "policies/minimal_policy.conf",
   ]
 }
 
 unittest_policy("bounded_transition_policy") {
-  sources = [ "composite_policies/new_file/bounded_transition_policy.conf" ]
+  sources = [ "policies/bounded_transition_policy.conf" ]
 }
 
 unittest_policy("class_defaults_policy") {
-  sources = [ "composite_policies/new_file/class_defaults_policy.conf" ]
+  sources = [ "policies/class_defaults_policy.conf" ]
 }
 
 unittest_policy("exceptions_config_policy") {
-  sources = [ "composite_policies/new_file/exceptions_config_policy.conf" ]
+  sources = [ "policies/exceptions_config_policy.conf" ]
 }
 
 unittest_policy("range_transition_policy") {
-  sources = [ "composite_policies/new_file/range_transition_policy.conf" ]
+  sources = [ "policies/range_transition_policy.conf" ]
 }
 
 unittest_policy("role_transition_not_allowed_policy") {
-  sources =
-      [ "composite_policies/new_file/role_transition_not_allowed_policy.conf" ]
+  sources = [ "policies/role_transition_not_allowed_policy.conf" ]
 }
 
 unittest_policy("role_transition_policy") {
-  sources = [ "composite_policies/new_file/role_transition_policy.conf" ]
+  sources = [ "policies/role_transition_policy.conf" ]
 }
 
 unittest_policy("type_transition_policy") {
-  sources = [ "composite_policies/new_file/type_transition_policy.conf" ]
+  sources = [ "policies/type_transition_policy.conf" ]
 }
 
 # --- Handle Unknown Variants ---
@@ -123,9 +122,9 @@ foreach(mode,
   sepolicy_binary("handle_unknown_policy-$mode") {
     testonly = true
     output_name = "handle_unknown_policy-$mode"
-    prebuilt = "composite_policies/compiled/handle_unknown_policy-$mode"
+    prebuilt = "policies/prebuilt/handle_unknown_policy-$mode"
     handle_unknown = mode
-    sources = [ "composite_policies/new_file/handle_unknown_policy.conf" ]
+    sources = [ "policies/handle_unknown_policy.conf" ]
   }
 }
 

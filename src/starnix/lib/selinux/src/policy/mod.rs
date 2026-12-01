@@ -286,55 +286,42 @@ mod parse_tests {
         ("emulator", include_bytes!("../../testdata/policies/emulator")),
         (
             "conditional_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/conditional_policy"),
+            include_bytes!("../../testdata/policies/prebuilt/conditional_policy"),
         ),
-        (
-            "minimal_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/minimal_policy"),
-        ),
-        (
-            "allow_fork_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/allow_fork_policy"),
-        ),
+        ("minimal_policy", include_bytes!("../../testdata/policies/prebuilt/minimal_policy")),
+        ("allow_fork_policy", include_bytes!("../../testdata/policies/prebuilt/allow_fork_policy")),
         (
             "class_defaults_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/class_defaults_policy"),
+            include_bytes!("../../testdata/policies/prebuilt/class_defaults_policy"),
         ),
-        (
-            "genfscon_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy"),
-        ),
+        ("genfscon_policy", include_bytes!("../../testdata/policies/prebuilt/genfscon_policy")),
         (
             "genfscon_wildcard_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/genfscon_wildcard_policy"),
+            include_bytes!("../../testdata/policies/prebuilt/genfscon_wildcard_policy"),
         ),
         (
             "handle_unknown_policy-allow",
-            include_bytes!(
-                "../../testdata/composite_policies/compiled/handle_unknown_policy-allow"
-            ),
+            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-allow"),
         ),
         (
             "handle_unknown_policy-deny",
-            include_bytes!("../../testdata/composite_policies/compiled/handle_unknown_policy-deny"),
+            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-deny"),
         ),
         (
             "handle_unknown_policy-reject",
-            include_bytes!(
-                "../../testdata/composite_policies/compiled/handle_unknown_policy-reject"
-            ),
+            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-reject"),
         ),
         (
             "range_transition_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/range_transition_policy"),
+            include_bytes!("../../testdata/policies/prebuilt/range_transition_policy"),
         ),
         (
             "role_transition_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/role_transition_policy"),
+            include_bytes!("../../testdata/policies/prebuilt/role_transition_policy"),
         ),
         (
             "type_transition_policy",
-            include_bytes!("../../testdata/composite_policies/compiled/type_transition_policy"),
+            include_bytes!("../../testdata/policies/prebuilt/type_transition_policy"),
         ),
     ];
 
@@ -357,8 +344,7 @@ mod parse_tests {
 
     #[test]
     fn test_initial_sids_policy_elements() {
-        let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/minimal_policy");
+        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
         let policy = Policy::parse(policy_bytes).expect("parse minimal policy");
         policy.validate().expect("validate minimal policy");
 
@@ -377,8 +363,7 @@ mod parse_tests {
 
     #[test]
     fn test_object_r_role_id_validation() {
-        let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/minimal_policy");
+        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
         let mut policy = Policy::parse_and_validate(policy_bytes);
 
         // Swap the role ID of "object_r" (ID 1) with another role so that role ID 1 still exists

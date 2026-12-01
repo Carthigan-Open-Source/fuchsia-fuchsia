@@ -4059,12 +4059,15 @@ mod tests {
     async fn container_namespace_access_allowed_without_fuchsia_ns_policy_rules() {
         spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
             let policy_without_fuchsia_ns = include_bytes!(
-                "../../../lib/selinux/testdata/composite_policies/compiled/bounded_transition_policy"
+                "../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
             )
             .to_vec();
             security_server.set_enforcing(true);
-            selinux_hooks::selinuxfs::selinuxfs_load_policy(current_task, policy_without_fuchsia_ns)
-                .expect("load policy without fuchsia_ns rules");
+            selinux_hooks::selinuxfs::selinuxfs_load_policy(
+                current_task,
+                policy_without_fuchsia_ns,
+            )
+            .expect("load policy without fuchsia_ns rules");
             assert!(!security_server.has_genfscon_for_fs("fuchsia_ns".into()));
 
             for purpose in [
@@ -4072,7 +4075,10 @@ mod tests {
                 NamespaceNodePurpose::DirectoryMount { read_only: false },
                 NamespaceNodePurpose::VolumeKeys,
             ] {
-                assert_eq!(check_container_namespace_access(current_task, "/data", purpose), Ok(()));
+                assert_eq!(
+                    check_container_namespace_access(current_task, "/data", purpose),
+                    Ok(())
+                );
             }
 
             // Reloading a policy that defines `genfscon fuchsia_ns` rules activates enforcement.

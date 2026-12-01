@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn compute_access_decision_role_transition() {
         let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/role_transition_policy");
+            include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
         let index = parse_and_index(policy_bytes);
         let process_class = index.classes().get_by_name(b"process").expect("process class");
         let source = index
@@ -359,9 +359,8 @@ mod tests {
 
     #[test]
     fn compute_access_decision_role_transition_not_allowed() {
-        let policy_bytes = include_bytes!(
-            "../../testdata/composite_policies/compiled/role_transition_not_allowed_policy"
-        );
+        let policy_bytes =
+            include_bytes!("../../testdata/policies/prebuilt/role_transition_not_allowed_policy");
         let index = parse_and_index(policy_bytes);
         let process_class = index.classes().get_by_name(b"process").expect("process class");
         let source = index
@@ -384,7 +383,7 @@ mod tests {
     #[test]
     fn compute_access_decision_neveraudit() {
         let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/handle_unknown_policy-deny");
+            include_bytes!("../../testdata/policies/prebuilt/handle_unknown_policy-deny");
         let mut policy = Policy::parse_and_validate(policy_bytes);
         let context = policy
             .parse_security_context(b"user0:object_r:type0:s0".into())
@@ -456,7 +455,7 @@ mod tests {
         assert_eq!(process_xperms.auditdeny, XpermsBitmap::NONE);
 
         let allow_unknown_policy = Policy::parse_and_validate(include_bytes!(
-            "../../testdata/composite_policies/compiled/handle_unknown_policy-allow"
+            "../../testdata/policies/prebuilt/handle_unknown_policy-allow"
         ));
         let allow_unknown_context = allow_unknown_policy
             .parse_security_context(b"user0:object_r:type0:s0".into())

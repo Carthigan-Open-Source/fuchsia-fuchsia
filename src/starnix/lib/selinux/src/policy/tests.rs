@@ -986,7 +986,7 @@ fn compute_nlmsg_grant_does_not_cause_ioctl_deny() {
 
 #[test]
 fn compute_create_context_minimal() {
-    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/minimal_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1006,7 +1006,7 @@ fn compute_create_context_minimal() {
 
 #[test]
 fn new_security_context_minimal() {
-    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/minimal_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/minimal_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1023,8 +1023,7 @@ fn new_security_context_minimal() {
 
 #[test]
 fn compute_create_context_class_defaults() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/class_defaults_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/class_defaults_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1044,8 +1043,7 @@ fn compute_create_context_class_defaults() {
 
 #[test]
 fn new_security_context_class_defaults() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/class_defaults_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/class_defaults_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1065,8 +1063,7 @@ fn new_security_context_class_defaults() {
 
 #[test]
 fn compute_create_context_role_transition() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/role_transition_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1086,8 +1083,7 @@ fn compute_create_context_role_transition() {
 
 #[test]
 fn new_security_context_role_transition() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/role_transition_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/role_transition_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1107,9 +1103,8 @@ fn new_security_context_role_transition() {
 
 #[test]
 fn compute_create_context_role_transition_not_allowed() {
-    let policy_bytes = include_bytes!(
-        "../../testdata/composite_policies/compiled/role_transition_not_allowed_policy"
-    );
+    let policy_bytes =
+        include_bytes!("../../testdata/policies/prebuilt/role_transition_not_allowed_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1132,8 +1127,7 @@ fn compute_create_context_role_transition_not_allowed() {
 
 #[test]
 fn compute_create_context_type_transition() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/type_transition_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1153,8 +1147,7 @@ fn compute_create_context_type_transition() {
 
 #[test]
 fn new_security_context_type_transition() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/type_transition_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1174,8 +1167,7 @@ fn new_security_context_type_transition() {
 
 #[test]
 fn compute_create_context_range_transition() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/range_transition_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/range_transition_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1195,8 +1187,7 @@ fn compute_create_context_range_transition() {
 
 #[test]
 fn new_security_context_range_transition() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/range_transition_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/range_transition_policy");
     let policy = parse_and_validate(policy_bytes);
     let source = policy
         .parse_security_context(b"source_u:source_r:source_t:s0:c0-s2:c0.c1".into())
@@ -1224,7 +1215,7 @@ fn access_vector_formats() {
 
 #[test]
 fn policy_genfscon_root_path() {
-    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
     let policy = parse_and_validate(policy_bytes);
 
     assert!(policy.has_genfscon_for_fs("fs_with_path_rules".into()));
@@ -1257,7 +1248,7 @@ fn policy_genfscon_root_path() {
 
 #[test]
 fn policy_genfscon_subpaths() {
-    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
     let policy = parse_and_validate(policy_bytes);
 
     let path_label_expectations = [
@@ -1287,7 +1278,7 @@ fn policy_genfscon_subpaths() {
 
 #[test]
 fn policy_genfscon_mixed_order() {
-    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
     let policy = parse_and_validate(policy_bytes);
 
     let path_label_expectations = [
@@ -1309,7 +1300,7 @@ fn policy_genfscon_mixed_order() {
 
 #[test]
 fn policy_genfscon_literal_wildcards_without_policycap() {
-    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_policy");
     let policy = parse_and_validate(policy_bytes);
     assert!(!policy.has_policycap(PolicyCap::GenfsSeclabelWildcard));
 
@@ -1339,8 +1330,7 @@ fn policy_genfscon_literal_wildcards_without_policycap() {
 
 #[test]
 fn policy_genfscon_wildcard() {
-    let policy_bytes =
-        include_bytes!("../../testdata/composite_policies/compiled/genfscon_wildcard_policy");
+    let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/genfscon_wildcard_policy");
     let policy = parse_and_validate(policy_bytes);
     assert!(policy.has_policycap(PolicyCap::GenfsSeclabelWildcard));
 
@@ -1474,9 +1464,8 @@ fn typebounds_query_time_enforcement_for_unvalidated_binary_policies() {
     // Case 2: Paired `(parent_s, child_t)` is allowed without `(parent_s, parent_t)`, which
     // `checkpolicy` refuses to compile. `(child_s, child_t)` must still be denied because it is
     // bounded by `(parent_s, parent_t)`, while standalone `(parent_s, child_t)` remains allowed.
-    let composite_policy_bytes = include_bytes!(
-        "../../testdata/composite_policies/compiled/with_unlabeled_access_domain_policy"
-    );
+    let composite_policy_bytes =
+        include_bytes!("../../testdata/policies/prebuilt/with_unlabeled_access_domain_policy");
     let mut policy = parse_and_validate(composite_policy_bytes);
     let child_s = set_type_bounds_for_test(&mut policy, b"allowed_t", Some(b"unconfined_t"));
     let parent_s = policy.types().get_by_name(b"unconfined_t").unwrap().id();

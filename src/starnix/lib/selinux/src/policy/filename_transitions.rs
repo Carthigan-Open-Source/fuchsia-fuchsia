@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn test_filename_transition_policy_elements() {
         let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/type_transition_policy");
+            include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let transitions = &policy.filename_transitions;

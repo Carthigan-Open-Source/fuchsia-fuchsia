@@ -4985,7 +4985,7 @@ mod test {
         let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
 
         const TEST_POLICY: &[u8] = include_bytes!(
-            "../../../../lib/selinux/testdata/composite_policies/compiled/bounded_transition_policy"
+            "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
         );
 
         spawn_kernel_with_selinux_and_run(async move |current_task, security_server| {

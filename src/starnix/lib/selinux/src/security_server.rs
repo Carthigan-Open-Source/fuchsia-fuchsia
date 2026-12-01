@@ -909,7 +909,7 @@ pub(crate) mod tests {
     const TESTS_BINARY_POLICY: &[u8] =
         include_bytes!("../testdata/micro_policies/security_server_tests_policy");
     const MINIMAL_BINARY_POLICY: &[u8] =
-        include_bytes!("../testdata/composite_policies/compiled/minimal_policy");
+        include_bytes!("../testdata/policies/prebuilt/minimal_policy");
 
     pub(crate) fn security_server_with_tests_policy() -> Arc<SecurityServer> {
         let policy_bytes = TESTS_BINARY_POLICY.to_vec();
@@ -1144,8 +1144,7 @@ pub(crate) mod tests {
     fn compute_create_sid_with_name() {
         let security_server = SecurityServer::new_default();
         let policy_bytes =
-            include_bytes!("../testdata/composite_policies/compiled/type_transition_policy")
-                .to_vec();
+            include_bytes!("../testdata/policies/prebuilt/type_transition_policy").to_vec();
         security_server.load_policy(policy_bytes).expect("binary policy loads");
 
         let source_sid = security_server
@@ -1202,7 +1201,7 @@ pub(crate) mod tests {
     fn permissions_are_fresh_after_different_policy_load() {
         let minimal_bytes = MINIMAL_BINARY_POLICY.to_vec();
         let allow_fork_bytes =
-            include_bytes!("../testdata/composite_policies/compiled/allow_fork_policy").to_vec();
+            include_bytes!("../testdata/policies/prebuilt/allow_fork_policy").to_vec();
         let context = b"source_u:object_r:source_t:s0:c0";
 
         let security_server = SecurityServer::new_default();
@@ -1236,13 +1235,11 @@ pub(crate) mod tests {
 
     #[test]
     fn unknown_sids_are_effectively_unlabeled() {
-        let with_unlabeled_access_domain_policy_bytes = include_bytes!(
-            "../testdata/composite_policies/compiled/with_unlabeled_access_domain_policy"
-        )
-        .to_vec();
-        let with_additional_domain_policy_bytes =
-            include_bytes!("../testdata/composite_policies/compiled/with_additional_domain_policy")
+        let with_unlabeled_access_domain_policy_bytes =
+            include_bytes!("../testdata/policies/prebuilt/with_unlabeled_access_domain_policy")
                 .to_vec();
+        let with_additional_domain_policy_bytes =
+            include_bytes!("../testdata/policies/prebuilt/with_additional_domain_policy").to_vec();
         let allowed_type_context = b"source_u:object_r:allowed_t:s0:c0";
         let additional_type_context = b"source_u:object_r:additional_t:s0:c0";
 
@@ -1778,7 +1775,7 @@ pub(crate) mod tests {
         security_server.set_enforcing(true);
 
         const EXCEPTIONS_POLICY: &[u8] =
-            include_bytes!("../testdata/composite_policies/compiled/exceptions_config_policy");
+            include_bytes!("../testdata/policies/prebuilt/exceptions_config_policy");
         assert!(security_server.load_policy(EXCEPTIONS_POLICY.into()).is_ok());
 
         let source_sid = security_server
@@ -2005,14 +2002,14 @@ pub(crate) mod tests {
         // The policy should be rejected, since not all classes/permissions are defined.
         // Rejecting policy is not controlled by permissive vs enforcing.
         const REJECT_POLICY: &[u8] =
-            include_bytes!("../testdata/composite_policies/compiled/handle_unknown_policy-reject");
+            include_bytes!("../testdata/policies/prebuilt/handle_unknown_policy-reject");
         assert!(security_server.load_policy(REJECT_POLICY.to_vec()).is_err());
 
         security_server.set_enforcing(true);
 
         // Load a policy that is missing some elements, and marked handle_unknown=deny.
         const DENY_POLICY: &[u8] =
-            include_bytes!("../testdata/composite_policies/compiled/handle_unknown_policy-deny");
+            include_bytes!("../testdata/policies/prebuilt/handle_unknown_policy-deny");
         assert!(security_server.load_policy(DENY_POLICY.to_vec()).is_ok());
         let local_cache = Default::default();
         let permission_check = security_server.as_permission_check(&local_cache);
@@ -2067,7 +2064,7 @@ pub(crate) mod tests {
 
         // Load a policy that is missing some elements, and marked handle_unknown=allow.
         const ALLOW_POLICY: &[u8] =
-            include_bytes!("../testdata/composite_policies/compiled/handle_unknown_policy-allow");
+            include_bytes!("../testdata/policies/prebuilt/handle_unknown_policy-allow");
         assert!(security_server.load_policy(ALLOW_POLICY.to_vec()).is_ok());
         let local_cache2 = Default::default();
         let permission_check = security_server.as_permission_check(&local_cache2);
@@ -2155,8 +2152,7 @@ pub(crate) mod tests {
 
     #[test]
     fn genfscon_wildcard_resolves_filesystem_labels() {
-        let policy_bytes =
-            include_bytes!("../testdata/composite_policies/compiled/genfscon_wildcard_policy");
+        let policy_bytes = include_bytes!("../testdata/policies/prebuilt/genfscon_wildcard_policy");
         let security_server = SecurityServer::new_default();
         security_server.load_policy(policy_bytes.to_vec()).expect("load wildcard policy");
         assert!(security_server.is_policycap_enabled(PolicyCap::GenfsSeclabelWildcard));
@@ -2199,8 +2195,7 @@ pub(crate) mod tests {
 
     #[test]
     fn genfscon_resolve_fs_label_uses_dir_class() {
-        let policy_bytes =
-            include_bytes!("../testdata/composite_policies/compiled/genfscon_policy");
+        let policy_bytes = include_bytes!("../testdata/policies/prebuilt/genfscon_policy");
         let security_server = SecurityServer::new_default();
         security_server.load_policy(policy_bytes.to_vec()).expect("load genfscon policy");
         assert!(!security_server.is_policycap_enabled(PolicyCap::GenfsSeclabelWildcard));

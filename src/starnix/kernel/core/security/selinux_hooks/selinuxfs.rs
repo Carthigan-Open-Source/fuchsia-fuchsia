@@ -134,7 +134,7 @@ mod tests {
     use starnix_uapi::error;
 
     const BOUNDED_TRANSITION_BINARY_POLICY: &[u8] = include_bytes!(
-        "../../../../lib/selinux/testdata/composite_policies/compiled/bounded_transition_policy"
+        "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
     );
 
     async fn assert_policy_bytes(inspector: &fuchsia_inspect::Inspector, expected: usize) {

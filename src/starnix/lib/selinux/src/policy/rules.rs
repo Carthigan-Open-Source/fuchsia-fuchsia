@@ -1197,8 +1197,7 @@ mod tests {
 
     #[test]
     fn test_conditional_node_validation() {
-        let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/conditional_policy");
+        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/conditional_policy");
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let nodes = &policy.conditional_nodes;
@@ -1476,8 +1475,7 @@ mod tests {
 
     #[test]
     fn conditional_xperms_v34_roundtrip_and_evaluation() {
-        let policy_bytes =
-            include_bytes!("../../testdata/composite_policies/compiled/conditional_policy");
+        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/conditional_policy");
         let mut policy = Policy::parse(policy_bytes).expect("parse conditional policy");
         policy.version = PolicyVersion::V34;
 
