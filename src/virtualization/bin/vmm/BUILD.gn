@@ -238,6 +238,7 @@ cc_test_executable("vmm_unittests") {
     "pci_unittest.cc",
     "phys_mem_fake.h",
     "vmm_controller_unittest.cc",
+    "zircon_unittest.cc",
   ]
 
   if (current_cpu != "arm64") {
@@ -262,12 +263,14 @@ cc_test_executable("vmm_unittests") {
     ":lib",
     "//sdk/fidl/fuchsia.component:fuchsia.component_hlcpp",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
+    "//sdk/lib/fdio",
     "//sdk/lib/sys/cpp/testing:cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//src/lib/zbitl",
     "//src/virtualization/third_party/fdt",
     "//third_party/googletest:gmock",
+    "//zircon/system/ulib/fbl",
   ]
 }
 

@@ -63,7 +63,7 @@ constexpr uintptr_t kX86PositionIndependentLoadAddressCutOff = 0x100000;
 static constexpr uintptr_t kRamdiskOffset = 0x4000000;
 
 static inline bool is_within(uintptr_t x, uintptr_t addr, uintptr_t size) {
-  return x >= addr && x < addr + size;
+  return x >= addr && (x - addr) < size;
 }
 
 zx_status_t read_unified_zbi(fbl::unique_fd zbi_fd, const uintptr_t kernel_zbi_off,
@@ -106,10 +106,14 @@ zx_status_t read_unified_zbi(fbl::unique_fd zbi_fd, const uintptr_t kernel_zbi_o
     kernel_payload_header =
         phys_mem.read<zbi_kernel_t>(kernel_zbi_off + offsetof(zbitl::KernelImage, data_kernel));
   }
-  const uintptr_t reserved_size = offsetof(zbitl::KernelImage, data_kernel) +
-                                  kernel_item_header.length +
-                                  kernel_payload_header.reserve_memory_size;
-  if (kernel_zbi_off + reserved_size > phys_mem.size()) {
+  uintptr_t reserved_size = 0;
+  uintptr_t reservation_end = 0;
+  if (__builtin_add_overflow(offsetof(zbitl::KernelImage, data_kernel), kernel_item_header.length,
+                             &reserved_size) ||
+      __builtin_add_overflow(reserved_size, kernel_payload_header.reserve_memory_size,
+                             &reserved_size) ||
+      __builtin_add_overflow(kernel_zbi_off, reserved_size, &reservation_end) ||
+      reservation_end > phys_mem.size()) {
     FX_LOGS(ERROR) << "Zircon kernel memory reservation exceeds guest physical memory";
     return ZX_ERR_OUT_OF_RANGE;
   }
