@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules:compiled_action.bzl", "compiled_action")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -10,6 +11,10 @@ load(
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
 )
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
@@ -138,6 +143,34 @@ fx_component(
     deps = [
         ":bin",  # @bazel2gn:path_overwrite::bin
     ],
+)
+
+# @bazel2gn:skip
+fx_package(
+    name = "omaha-client-unconfigured",
+    package_name = "omaha-client",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# @bazel2gn:skip
+compiled_action(
+    name = "empty_eager_package_config",
+    srcs = ["test_data/key_config.json"],
+    outs = [
+        "empty_eager_package_config/omaha_client/eager_package_config.json",
+        "empty_eager_package_config/pkg_resolver/eager_package_config.json",
+    ],
+    args = [
+        "--out-omaha-client-config",
+        "$(location empty_eager_package_config/omaha_client/eager_package_config.json)",
+        "--out-pkg-resolver-config",
+        "$(location empty_eager_package_config/pkg_resolver/eager_package_config.json)",
+        "--key-config-file",
+        "$(location test_data/key_config.json)",
+    ],
+    tool = "//src/sys/pkg/scripts/gen_eager_package_config",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 metrics_registry(

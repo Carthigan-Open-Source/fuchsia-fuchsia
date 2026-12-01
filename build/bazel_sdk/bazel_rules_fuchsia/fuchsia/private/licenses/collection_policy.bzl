@@ -27,6 +27,19 @@ ignore_policy = struct(
         "_fuchsia_assembly_developer_overrides_list",  # Local development overrides don't provide licenses.
     ]),
 
+    # These internal helper rules don't produce shippable artifacts or need
+    # their own license metadata, but their attributes are still traversed so
+    # licenses on transitive dependencies (e.g. build_flags targets and
+    # extra_linker_flags link_deps/executable_link_deps/link_inputs) are
+    # collected.
+    rules_without_self_license = bool_dict([
+        "_final_cc_build_flags",
+        "_cc_response_file_internal",
+        "_final_rust_build_flags",
+        "_rust_response_file_internal",
+        "_rustc_env_file_internal",
+    ]),
+
     # These targets will be ignored:
     targets = bool_dict([
         str(Label(label))

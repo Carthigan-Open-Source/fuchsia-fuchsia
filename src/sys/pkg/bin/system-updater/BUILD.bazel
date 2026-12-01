@@ -172,6 +172,13 @@ fx_component(
     deps = [":system_updater_packaged_bin"],
 )
 
+# @bazel2gn:skip
+fx_package(
+    name = "system-updater",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_component_manifest(
     name = "isolated-v2-manifest",
     component_name = "system-updater-isolated",

@@ -1415,11 +1415,17 @@ assembly_input_bundle(
         "utility",
     ],
     bootfs_packages = [
+        # pkg-cache stays on the GN-built package for now. In bootfs, the
+        # Bazel-built package ships its own copies of libcrypto.so,
+        # libvfs, and other shared libraries that do not deduplicate with
+        # the GN-built copies used by other bootfs components. That pushes
+        # the ZBI of smart_display_eng.astro past its 16 MiB zircon_a
+        # partition, so it can no longer be flashed.
         "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-cache",
     ],
     base_packages = [
         # Software Delivery.
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-resolver",
+        "//src/sys/pkg/bin/pkg-resolver",
         # Build-Information
         "//src/developer/build_info:build-info-service",
         # Developer.
@@ -2349,7 +2355,7 @@ assembly_input_bundle(
     bootfs_files_package = "//src/sys/core:bootfs",
     base_packages = [
         # The SWD stack artifacts that enable OTAs
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-updater",
+        "//src/sys/pkg/bin/system-updater",
         # Cobalt
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
@@ -2497,8 +2503,8 @@ assembly_input_bundle(
     ],
     base_packages = [
         "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect",
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkgctl",
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/update",
+        "//src/sys/pkg/bin/pkgctl",
+        "//src/sys/pkg/bin/update",
     ],
     shell_commands = [
         {
@@ -3580,7 +3586,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-checker",
+        "//src/sys/pkg/bin/system-update-checker",
     ],
     core_shards = [
         "//src/sys/pkg/bin/system-update-checker:meta/system_update_checker.core_shard.cml",
@@ -3602,7 +3608,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "omaha_client",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/omaha-client:omaha-client-unconfigured",
+        "//src/sys/pkg/bin/omaha-client:omaha-client-unconfigured",
     ],
     core_shards = [
         "//src/sys/pkg/bin/omaha-client:meta/omaha_client_service.core_shard.cml",
@@ -3643,7 +3649,7 @@ assembly_input_bundle(
             "package_name": "omaha-client",
             "files": [
                 {
-                    "source": "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/omaha-client:empty_eager_package_config",
+                    "source": "//src/sys/pkg/bin/omaha-client:empty_eager_package_config/omaha_client/eager_package_config.json",
                     "destination": "eager_package_config.json",
                 },
             ],
@@ -3652,7 +3658,7 @@ assembly_input_bundle(
             "package_name": "pkg-resolver",
             "files": [
                 {
-                    "source": "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/omaha-client:empty_eager_package_config",
+                    "source": "//src/sys/pkg/bin/omaha-client:empty_eager_package_config/pkg_resolver/eager_package_config.json",
                     "destination": "eager_package_config.json",
                 },
             ],
@@ -3711,7 +3717,7 @@ assembly_input_bundle(
         "standard",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-committer",
+        "//src/sys/pkg/bin/system-update-committer",
     ],
     compiled_packages = [
         {
@@ -3756,7 +3762,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "system_update_configurator",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-configurator",
+        "//src/sys/pkg/bin/system-update-configurator",
     ],
     core_shards = [
         "//src/sys/pkg/bin/system-update-configurator:meta/core-shard.cml",

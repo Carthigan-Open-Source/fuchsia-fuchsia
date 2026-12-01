@@ -120,6 +120,13 @@ fx_component(
     deps = [":bin_packaged_bin"],
 )
 
+# @bazel2gn:skip
+fx_package(
+    name = "system-update-checker",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "system_update_checker_bin_test",
     crate = ":bin",

@@ -112,6 +112,13 @@ fx_component(
     ],
 )
 
+# @bazel2gn:skip
+fx_package(
+    name = "system-update-committer",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "system_update_committer_lib_test",
     crate = ":lib",

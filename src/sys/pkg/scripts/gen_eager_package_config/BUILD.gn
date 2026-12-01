@@ -48,6 +48,10 @@ if (is_host) {
     sources = [ "src/main.rs" ]
     edition = "2024"
     lint_config = "//build/config/rust/lints:clippy_warn_all"
+    visibility = [
+      ":*",
+      "//src/sys/pkg/bin/omaha-client:*",
+    ]
     deps = [
       ":lib",
       "//third_party/rust_crates:anyhow",

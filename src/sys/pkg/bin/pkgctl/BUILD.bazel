@@ -3,6 +3,10 @@
 # found in the LICENSE file.
 
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -52,6 +56,13 @@ fx_packaged_binary(
     name = "pkgctl_packaged_bin",
     binary = "//src/sys/pkg/bin/multi-universal-tool",
     binary_name = "pkgctl",
+)
+
+# @bazel2gn:skip
+fx_package(
+    name = "pkgctl",
+    resources = [":pkgctl_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # @bazel2gn:skip

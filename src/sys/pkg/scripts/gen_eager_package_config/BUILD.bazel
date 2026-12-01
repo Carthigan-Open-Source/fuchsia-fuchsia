@@ -45,6 +45,7 @@ rustc_binary(
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/sys/pkg/bin/omaha-client:__pkg__"],
     deps = [
         ":lib",
         "//third_party/rust_crates/vendor:anyhow",

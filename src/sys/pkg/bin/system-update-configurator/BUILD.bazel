@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -107,4 +111,11 @@ fx_component(
     deps = [
         ":bin",  # @bazel2gn:path_overwrite::bin
     ],
+)
+
+# @bazel2gn:skip
+fx_package(
+    name = "system-update-configurator",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

@@ -67,10 +67,17 @@ template("access_ota_blob_as_executable") {
     #   minfs size: 8388608
     #
     #   Total: round_up(3260416 + 104334214 + 8388608, 4096) = 115986432
+    #
+    # Plus 16 MiB (16777216) of headroom, because the v1 update package
+    # blobs have grown past the 2023 measurement (e.g. when bootfs and base
+    # packages switched to Bazel-built binaries and shared libraries that do
+    # not deduplicate with the GN-built copies, especially in ASan builds):
+    #
+    #   115986432 + 16777216 = 132763648
     if (use_fxfs_blob) {
-      assembly_fxfs_image_size_bytes = 115986432
+      assembly_fxfs_image_size_bytes = 132763648
     } else {
-      fvm_truncate_to_length = 115986432
+      fvm_truncate_to_length = 132763648
     }
   }
 

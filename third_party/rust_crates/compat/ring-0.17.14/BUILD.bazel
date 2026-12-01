@@ -2,7 +2,37 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_license//rules:license.bzl", "license")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = [
+    ":fiat_license",
+    ":license",
+])
+
+# GN models package licenses in BUILD.gn above the bazel2gn sentinel.
+# @bazel2gn:skip
+license(
+    name = "license",
+    package_name = "ring",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+        "@rules_license//licenses/spdx:ISC",
+    ],
+    license_text = "LICENSE",
+    visibility = [
+        "//build/bazel/rules/cc:__pkg__",
+        ":__subpackages__",
+    ],
+)
+
+# @bazel2gn:skip
+license(
+    name = "fiat_license",
+    package_name = "fiat",
+    license_kinds = ["@rules_license//licenses/spdx:Apache-2.0"],
+    license_text = "//third_party/rust_crates/vendor/ring-0.17.14:third_party/fiat/LICENSE",
+)
 
 # @bazel2gn:transformer=file_paths
 COMMON_SRCS = [

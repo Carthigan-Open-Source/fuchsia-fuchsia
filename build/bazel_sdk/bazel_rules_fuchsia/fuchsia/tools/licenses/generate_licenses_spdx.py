@@ -83,22 +83,36 @@ def _create_doc_from_licenses_used_json(
             nested_doc = SpdxDocument.from_json(license_text_file_path)
         else:
             _log(f"Adding {license_text_file_path}!")
-            with open(license_text_file_path, "r") as text_file:
-                _log(f"Adding license {license_text_file_path}!")
-                cross_ref = (
+            license_path = Path(license_text_file_path)
+            if license_path.is_dir():
+                license_files = sorted(
+                    p for p in license_path.rglob("*") if p.is_file()
+                )
+                if not license_files:
+                    raise ValueError(
+                        f"License directory {license_text_file_path} contains no files."
+                    )
+                license_text = "\n\n".join(p.read_text() for p in license_files)
+                cross_refs = [
+                    licenses_cross_refs_base_url + p.as_posix()
+                    for p in license_files
+                ]
+            else:
+                license_text = license_path.read_text()
+                cross_refs = [
                     licenses_cross_refs_base_url + license_text_file_path
-                )
-                license_text = text_file.read()
-                license = SpdxExtractedLicensingInfo(
-                    license_id=SpdxExtractedLicensingInfo.content_based_license_id(
-                        bazel_package_name, license_text
-                    ),
-                    name=bazel_package_name,
-                    extracted_text=license_text,
-                    cross_refs=[cross_ref],
-                )
-                license_id = license.license_id
-                doc_builder.add_license(license)
+                ]
+            _log(f"Adding license {license_text_file_path}!")
+            license = SpdxExtractedLicensingInfo(
+                license_id=SpdxExtractedLicensingInfo.content_based_license_id(
+                    bazel_package_name, license_text
+                ),
+                name=bazel_package_name,
+                extracted_text=license_text,
+                cross_refs=cross_refs,
+            )
+            license_id = license.license_id
+            doc_builder.add_license(license)
 
         package = SpdxPackage(
             spdx_id=doc_builder.next_package_id(),

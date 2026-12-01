@@ -75,11 +75,14 @@ def _is_target_in_ignore_policy(target):
 def _is_rule_in_ignore_policy(rule):
     return rule.kind in ignore_policy.rules
 
+def _is_rule_exempt_from_self_license(rule):
+    return rule.kind in ignore_policy.rules_without_self_license
+
 def _does_target_need_license(target, optional_rule = None):
     check_is_target(target)
     if _is_target_in_ignore_policy(target):
         return False
-    elif optional_rule and _is_rule_in_ignore_policy(optional_rule):
+    elif optional_rule and (_is_rule_in_ignore_policy(optional_rule) or _is_rule_exempt_from_self_license(optional_rule)):
         return False
     elif is_3p_target(target):
         return True
