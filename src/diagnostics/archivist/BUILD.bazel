@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -190,6 +191,19 @@ fx_packaged_binary(
     name = "bin_packaged",
     binary = ":bin",
     binary_name = "archivist",
+    visibility = ["//src/diagnostics/archivist/tests/integration/realm_factory:__pkg__"],
+)
+
+cml_shard(
+    name = "meta/common.shard",
+    shard = "meta/common.shard.cml",
+    visibility = ["//src/diagnostics/archivist/tests/integration/realm_factory:__pkg__"],
+)
+
+cml_shard(
+    name = "meta/embedded_config_capabilities.shard",
+    shard = "meta/embedded_config_capabilities.shard.cml",
+    visibility = ["//src/diagnostics/archivist/tests/integration/realm_factory:__pkg__"],
 )
 
 # `required_offers = {}` avoids `--must-offer-dictionary diagnostics` in GN.
