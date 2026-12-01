@@ -453,6 +453,10 @@ enum Dhcpv4ClientState {
     NotRunning,
     Running(dhcpv4::ClientState),
     ScheduledRestart(Pin<Box<fasync::Timer>>),
+    /// The client exited with a terminal error indicating the interface is
+    /// invalid for DHCPv4 (e.g., [`fnet_dhcp::ClientExitReason::InvalidInterface`]).
+    /// Remains sticky across link-state updates until `Event::Removed`.
+    StoppedPermanently,
 }
 
 #[derive(Debug)]
@@ -940,17 +944,22 @@ impl std::fmt::Debug for RequestStream {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum AllowClientRestart {
-    No,
-    Yes,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientStopAction {
+    /// Stop the client and schedule a delayed restart.
+    Restart,
+    /// Stop the client for now; it can still be started again if the interface
+    /// transitions back online.
+    StopTemporarily,
+    /// Stop the client and never start a DHCPv4 client on this interface again.
+    StopPermanently,
 }
 
 #[must_use]
 #[derive(Debug, PartialEq)]
 enum Dhcpv4ConfigurationHandlerResult {
     ContinueOperation,
-    ClientStopped(AllowClientRestart),
+    ClientStopped(ClientStopAction),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1347,8 +1356,9 @@ impl<'a> NetCfg<'a> {
                         interface_admin_auth: _,
                         interface_naming_id: _,
                     }) => match dhcpv4_client {
-                        Dhcpv4ClientState::NotRunning => None,
-                        Dhcpv4ClientState::Running(_) => None,
+                        Dhcpv4ClientState::NotRunning
+                        | Dhcpv4ClientState::Running(_)
+                        | Dhcpv4ClientState::StoppedPermanently => None,
                         Dhcpv4ClientState::ScheduledRestart(timer) => Some(timer.map(|()| *id)),
                     },
                     InterfaceConfigState::WlanAp(_) | InterfaceConfigState::Blackhole(_) => None,
@@ -1673,7 +1683,7 @@ impl<'a> NetCfg<'a> {
                     config.expect("DHCPv4 configuration stream is never exhausted");
                 match self.handle_dhcpv4_configuration(interface_id, config).await {
                     Dhcpv4ConfigurationHandlerResult::ContinueOperation => (),
-                    Dhcpv4ConfigurationHandlerResult::ClientStopped(allow_restart) => {
+                    Dhcpv4ConfigurationHandlerResult::ClientStopped(stop_action) => {
                         let interface_name = self
                             .interface_properties
                             .get(&interface_id)
@@ -1689,7 +1699,7 @@ impl<'a> NetCfg<'a> {
                             .get_mut(&interface_id)
                             .map(
                                 |InterfaceState {
-                                     control,
+                                     control: _,
                                      device_class: _,
                                      config,
                                      provisioning: _,
@@ -1702,7 +1712,7 @@ impl<'a> NetCfg<'a> {
                                             dhcpv6_pd_config: _,
                                             interface_admin_auth: _,
                                             interface_naming_id: _,
-                                        }) => Some((dhcpv4_client, control)),
+                                        }) => Some(dhcpv4_client),
                                         InterfaceConfigState::WlanAp(_)
                                         | InterfaceConfigState::Blackhole(_) => None,
                                     }
@@ -1717,7 +1727,7 @@ impl<'a> NetCfg<'a> {
                                 (id={interface_id}), but no client is running on that interface"
                                 );
                             }
-                            Some((dhcpv4_client, control)) => {
+                            Some(dhcpv4_client) => {
                                 Self::handle_dhcpv4_client_stop(
                                     interface_id,
                                     interface_name,
@@ -1726,23 +1736,26 @@ impl<'a> NetCfg<'a> {
                                     &mut self.dns_servers,
                                     &mut self.dns_server_watch_responders,
                                     &mut self.netpol_networks_service,
-                                    control,
                                     &self.lookup_admin,
-                                    dhcpv4::AlreadyObservedClientExit::Yes,
+                                    dhcpv4::ClientStopReason::AlreadyExited,
                                 )
                                 .await;
 
-                                match allow_restart {
-                                    AllowClientRestart::No => (),
-                                    AllowClientRestart::Yes => {
+                                *dhcpv4_client = match stop_action {
+                                    ClientStopAction::Restart => {
                                         // The client exited due to an unexpected error. Schedule it
                                         // to be restarted after waiting a backoff period.
-                                        *dhcpv4_client =
-                                            Dhcpv4ClientState::ScheduledRestart(Box::pin(
-                                                fasync::Timer::new(DHCP_CLIENT_RESTART_WAIT_TIME),
-                                            ));
+                                        Dhcpv4ClientState::ScheduledRestart(Box::pin(
+                                            fasync::Timer::new(DHCP_CLIENT_RESTART_WAIT_TIME),
+                                        ))
                                     }
-                                }
+                                    ClientStopAction::StopTemporarily => {
+                                        Dhcpv4ClientState::NotRunning
+                                    }
+                                    ClientStopAction::StopPermanently => {
+                                        Dhcpv4ClientState::StoppedPermanently
+                                    }
+                                };
                             }
                         }
                     }
@@ -1830,12 +1843,14 @@ impl<'a> NetCfg<'a> {
         dns_servers: &mut DnsServers,
         dns_server_watch_responders: &mut dns::DnsServerWatchResponders,
         netpol_networks_service: &mut network::NetpolNetworksService,
-        control: &fnet_interfaces_ext::admin::Control,
         lookup_admin: &fnet_name::LookupAdminProxy,
-        already_observed_client_exit: dhcpv4::AlreadyObservedClientExit,
+        stop_reason: dhcpv4::ClientStopReason,
     ) {
         match std::mem::replace(dhcpv4_client, Dhcpv4ClientState::NotRunning) {
-            Dhcpv4ClientState::NotRunning => (),
+            Dhcpv4ClientState::NotRunning | Dhcpv4ClientState::ScheduledRestart(_) => (),
+            Dhcpv4ClientState::StoppedPermanently => {
+                *dhcpv4_client = Dhcpv4ClientState::StoppedPermanently;
+            }
             Dhcpv4ClientState::Running(c) => {
                 dhcpv4::stop_client(
                     id,
@@ -1845,13 +1860,11 @@ impl<'a> NetCfg<'a> {
                     dns_servers,
                     dns_server_watch_responders,
                     netpol_networks_service,
-                    control,
                     lookup_admin,
-                    already_observed_client_exit,
+                    stop_reason,
                 )
                 .await;
             }
-            Dhcpv4ClientState::ScheduledRestart(_) => (),
         }
     }
 
@@ -1864,6 +1877,12 @@ impl<'a> NetCfg<'a> {
         interface_admin_auth: &fnet_resources::GrantForInterfaceAuthorization,
         configuration_streams: &mut dhcpv4::ConfigurationStreamMap,
     ) -> Result<(), errors::Error> {
+        match dhcpv4_client {
+            Dhcpv4ClientState::StoppedPermanently => return Ok(()),
+            Dhcpv4ClientState::NotRunning
+            | Dhcpv4ClientState::Running(_)
+            | Dhcpv4ClientState::ScheduledRestart(_) => (),
+        }
         *dhcpv4_client = Dhcpv4ClientState::Running(
             dhcpv4::start_client(
                 id,
@@ -1888,7 +1907,6 @@ impl<'a> NetCfg<'a> {
         dns_servers: &mut DnsServers,
         dns_server_watch_responders: &mut dns::DnsServerWatchResponders,
         netpol_networks_service: &mut network::NetpolNetworksService,
-        control: &fnet_interfaces_ext::admin::Control,
         lookup_admin: &fnet_name::LookupAdminProxy,
         route_set_provider: &fnet_routes_admin::RouteTableV4Proxy,
         interface_admin_auth: &fnet_resources::GrantForInterfaceAuthorization,
@@ -1913,9 +1931,8 @@ impl<'a> NetCfg<'a> {
                 dns_servers,
                 dns_server_watch_responders,
                 netpol_networks_service,
-                control,
                 lookup_admin,
-                dhcpv4::AlreadyObservedClientExit::No,
+                dhcpv4::ClientStopReason::InterfaceDisabled,
             )
             .await
         }
@@ -1958,8 +1975,9 @@ impl<'a> NetCfg<'a> {
 
         match dhcpv4_client {
             Dhcpv4ClientState::NotRunning => (),
-            Dhcpv4ClientState::Running(_) => {
-                // We already restarted the client before reaching this point.
+            Dhcpv4ClientState::Running(_) | Dhcpv4ClientState::StoppedPermanently => {
+                // Either we already restarted the client before reaching this point,
+                // or the client was stopped permanently on this interface.
                 return Ok(());
             }
             Dhcpv4ClientState::ScheduledRestart(_) => {
@@ -2176,7 +2194,7 @@ impl<'a> NetCfg<'a> {
                                 interface_admin_auth,
                                 interface_naming_id,
                             }),
-                        control,
+                        control: _,
                         provisioning,
                         metric,
                     }) => {
@@ -2191,7 +2209,6 @@ impl<'a> NetCfg<'a> {
                                 dns_servers,
                                 dns_server_watch_responders,
                                 netpol_networks_service,
-                                control,
                                 lookup_admin,
                                 route_set_v4_provider,
                                 interface_admin_auth,
@@ -2428,7 +2445,7 @@ impl<'a> NetCfg<'a> {
                     // An interface netcfg was not responsible for configuring was removed, do
                     // nothing.
                     None => return Ok(None),
-                    Some(InterfaceState { config, control, provisioning, .. }) => {
+                    Some(InterfaceState { config, provisioning, .. }) => {
                         if provisioning.track_in_network_registry()
                             && network::is_default_candidate(properties)
                         {
@@ -2454,9 +2471,8 @@ impl<'a> NetCfg<'a> {
                                     dns_servers,
                                     dns_server_watch_responders,
                                     netpol_networks_service,
-                                    &control,
                                     lookup_admin,
-                                    dhcpv4::AlreadyObservedClientExit::No,
+                                    dhcpv4::ClientStopReason::InterfaceRemoved,
                                 )
                                 .await;
 
@@ -3505,7 +3521,7 @@ impl<'a> NetCfg<'a> {
     ) -> Dhcpv4ConfigurationHandlerResult {
         let configuration = match res {
             Err(error) => {
-                let allow_restart = match error {
+                let stop_action = match error {
                     fnet_dhcp_ext::Error::UnexpectedExit(reason) => match reason {
                         Some(reason) => match reason {
                             fnet_dhcp::ClientExitReason::AddressRemovedByUser => {
@@ -3515,22 +3531,32 @@ impl<'a> NetCfg<'a> {
                                 );
                                 // The user intentionally removed the DHCP client's address, so we
                                 // shouldn't automatically restart the client.
-                                AllowClientRestart::No
+                                ClientStopAction::StopTemporarily
                             }
-                            reason @ (
-                                fnet_dhcp::ClientExitReason::ClientAlreadyExistsOnInterface
-                                | fnet_dhcp::ClientExitReason::WatchConfigurationAlreadyPending
-                                | fnet_dhcp::ClientExitReason::InvalidInterface
-                                | fnet_dhcp::ClientExitReason::InvalidParams
-                                | fnet_dhcp::ClientExitReason::NetworkUnreachable
-                                | fnet_dhcp::ClientExitReason::UnableToOpenSocket
-                                | fnet_dhcp::ClientExitReason::GracefulShutdown
-                                | fnet_dhcp::ClientExitReason::AddressStateProviderError
-                            ) => {
-                                log::error!("DHCP client unexpectedly exited \
-                                                (iface={interface_id}, reason={reason:?})");
+                            fnet_dhcp::ClientExitReason::InvalidInterface => {
+                                log::info!(
+                                    "DHCP client exited because interface is invalid \
+                                    (iface={interface_id})"
+                                );
+                                // The DHCP client exit and the interface watcher removal event may
+                                // be processed out of order, or the interface may have an
+                                // unsupported hardware type. Since the interface is invalid, stop
+                                // the client permanently so no restarts are scheduled.
+                                ClientStopAction::StopPermanently
+                            }
+                            reason @ (fnet_dhcp::ClientExitReason::ClientAlreadyExistsOnInterface
+                            | fnet_dhcp::ClientExitReason::WatchConfigurationAlreadyPending
+                            | fnet_dhcp::ClientExitReason::InvalidParams
+                            | fnet_dhcp::ClientExitReason::NetworkUnreachable
+                            | fnet_dhcp::ClientExitReason::UnableToOpenSocket
+                            | fnet_dhcp::ClientExitReason::GracefulShutdown
+                            | fnet_dhcp::ClientExitReason::AddressStateProviderError) => {
+                                log::error!(
+                                    "DHCP client unexpectedly exited \
+                                                (iface={interface_id}, reason={reason:?})"
+                                );
                                 // The exit was unexpected, so we should restart the client.
-                                AllowClientRestart::Yes
+                                ClientStopAction::Restart
                             }
                         },
                         None => {
@@ -3538,7 +3564,7 @@ impl<'a> NetCfg<'a> {
                                 "DHCP client unexpectedly exited without \
                                 giving a reason (iface={interface_id})"
                             );
-                            AllowClientRestart::Yes
+                            ClientStopAction::Restart
                         }
                     },
                     error @ (fnet_dhcp_ext::Error::ApiViolation(_)
@@ -3546,12 +3572,14 @@ impl<'a> NetCfg<'a> {
                     | fnet_dhcp_ext::Error::Fidl(_)
                     | fnet_dhcp_ext::Error::WrongExitReason(_)
                     | fnet_dhcp_ext::Error::MissingExitReason) => {
-                        log::error!("DHCP client exited due to error \
-                                        (iface={interface_id}, error={error:?})");
-                                        AllowClientRestart::Yes
+                        log::error!(
+                            "DHCP client exited due to error \
+                                        (iface={interface_id}, error={error:?})"
+                        );
+                        ClientStopAction::Restart
                     }
                 };
-                return Dhcpv4ConfigurationHandlerResult::ClientStopped(allow_restart);
+                return Dhcpv4ConfigurationHandlerResult::ClientStopped(stop_action);
             }
             Ok(configuration) => configuration,
         };
@@ -3572,7 +3600,9 @@ impl<'a> NetCfg<'a> {
                 }) => (
                     match dhcpv4_client {
                         Dhcpv4ClientState::Running(client) => client,
-                        Dhcpv4ClientState::NotRunning | Dhcpv4ClientState::ScheduledRestart(_) => {
+                        Dhcpv4ClientState::NotRunning
+                        | Dhcpv4ClientState::ScheduledRestart(_)
+                        | Dhcpv4ClientState::StoppedPermanently => {
                             panic!(
                                 "interface {} does not have a running DHCPv4 client",
                                 interface_id
@@ -4513,27 +4543,104 @@ mod tests {
         }
     }
 
-    #[test_case(true, true; "added online and removed interface")]
-    #[test_case(false, true; "added offline and removed interface")]
-    #[test_case(true, false; "added online and disabled interface")]
-    #[test_case(false, false; "added offline and disabled interface")]
-    #[fuchsia::test]
-    async fn test_dhcpv4(added_online: bool, remove_interface: bool) {
-        let (
-            mut netcfg,
-            ServerEnds {
-                mut lookup_admin,
-                mut dhcpv4_client_provider,
-                dhcpv6_client_provider: _,
-                route_set_v4_provider,
-                dhcpv4_server: _,
-            },
-        ) = test_netcfg(NetcfgTestArgs { serve_noop_dhcpv4: false, enable_socket_proxy: false })
-            .expect("error creating test netcfg");
-        let mut dns_watchers = DnsServerWatchers::empty();
+    /// Mock FIDL request streams held open across a host DHCPv4 lifecycle test.
+    ///
+    /// Keeps `route_table_v4_stream` and `route_set_request_stream` separate
+    /// (unlike `serve_one_route_set`, which flattens them) so tests can prove
+    /// `RouteSetV4` channel closure directly while `RouteTableV4` stays open.
+    struct Dhcpv4TestServerStreams {
+        lookup_admin: fnet_name::LookupAdminRequestStream,
+        dhcpv4_client_provider: fnet_dhcp::ClientProviderRequestStream,
+        control: fnet_interfaces_admin::ControlRequestStream,
+        route_table_v4_stream: fnet_routes_admin::RouteTableV4RequestStream,
+        route_set_request_stream: fnet_routes_admin::RouteSetV4RequestStream,
+    }
 
-        let mut route_set_request_stream =
-            fnet_routes_ext::testutil::admin::serve_one_route_set::<Ipv4>(route_set_v4_provider);
+    impl Dhcpv4TestServerStreams {
+        /// Asserts that no unexpected requests are pending on the persistent
+        /// mock FIDL server streams (`LookupAdmin`, `ClientProvider`, and
+        /// `RouteTableV4`).
+        #[track_caller]
+        fn assert_idle(&mut self) {
+            assert_matches!(self.lookup_admin.next().now_or_never(), None);
+            assert_matches!(self.dhcpv4_client_provider.next().now_or_never(), None);
+            assert_matches!(self.route_table_v4_stream.next().now_or_never(), None);
+        }
+
+        /// Asserts that `netcfg` closed the `RouteSetV4` channel without
+        /// sending any further requests (such as `RemoveRoute`).
+        #[track_caller]
+        fn assert_route_set_closed(&mut self) {
+            assert_matches!(self.route_set_request_stream.next().now_or_never(), Some(None));
+        }
+
+        /// Asserts that the interface `Control` channel is still open with no
+        /// pending requests.
+        #[track_caller]
+        fn assert_control_open(&mut self) {
+            assert_matches!(self.control.next().now_or_never(), None);
+        }
+
+        /// Asserts that `netcfg` dropped the interface `Control` channel with
+        /// no pending requests.
+        #[track_caller]
+        fn assert_control_closed(&mut self) {
+            assert_matches!(self.control.next().now_or_never(), Some(None));
+        }
+    }
+
+    /// Active host DHCPv4 test state returned by [`setup_host_dhcpv4_with_lease`],
+    /// bundling the mock server streams together with the running client handles.
+    struct StartedDhcpv4TestLease {
+        servers: Dhcpv4TestServerStreams,
+        client_stream: fnet_dhcp::ClientRequestStream,
+        client_control_handle: fnet_dhcp::ClientControlHandle,
+        watch_responder: fnet_dhcp::ClientWatchConfigurationResponder,
+        _address_state_provider: fnet_interfaces_admin::AddressStateProviderProxy,
+    }
+
+    /// Validates a DHCPv4-installed default IPv4 route and records its next-hop
+    /// router in `routers` (asserting no duplicates).
+    fn check_dhcpv4_default_route(
+        fnet_routes::RouteV4 { destination, action, properties }: fnet_routes::RouteV4,
+        routers: &mut HashSet<fnet::Ipv4Address>,
+    ) {
+        assert_eq!(destination, fnet_dhcp_ext::DEFAULT_ADDR_PREFIX);
+        let fnet_routes::RouteActionV4::Forward(fnet_routes::RouteTargetV4 {
+            outbound_interface,
+            next_hop,
+        }) = action
+        else {
+            panic!("expected Forward route action, got {action:?}");
+        };
+        assert_eq!(outbound_interface, INTERFACE_ID.get());
+        assert!(routers.insert(*next_hop.expect("specified next hop")));
+        assert_matches!(
+            properties,
+            fnet_routes::RoutePropertiesV4 {
+                specified_properties: Some(fnet_routes::SpecifiedRouteProperties {
+                    metric: Some(fnet_routes::SpecifiedMetric::InheritedFromInterface(
+                        fnet_routes::Empty
+                    )),
+                    ..
+                }),
+                ..
+            }
+        );
+    }
+
+    /// Sets up a host interface in `netcfg`, starts its DHCPv4 client, delivers
+    /// an initial lease (address, DNS servers, and default routers), and leaves
+    /// a `WatchConfiguration` hanging get pending for follow-up lifecycle steps.
+    async fn setup_host_dhcpv4_with_lease(
+        netcfg: &mut NetCfg<'_>,
+        dns_watchers: &mut DnsServerWatchers<'_>,
+        mut lookup_admin: fnet_name::LookupAdminRequestStream,
+        mut dhcpv4_client_provider: fnet_dhcp::ClientProviderRequestStream,
+        route_set_v4_provider: fidl::endpoints::ServerEnd<fnet_routes_admin::RouteTableV4Marker>,
+        added_online: bool,
+    ) -> StartedDhcpv4TestLease {
+        let mut route_table_v4_stream = route_set_v4_provider.into_stream();
 
         // Mock a new interface being discovered by NetCfg (we only need to make NetCfg aware of a
         // NIC with ID `INTERFACE_ID` to test DHCPv4).
@@ -4562,7 +4669,48 @@ mod tests {
             None
         );
 
+        let mut added_event = Some(
+            fnet_interfaces::Event::Added(fnet_interfaces::Properties {
+                id: Some(INTERFACE_ID.get()),
+                name: Some("testif01".to_string()),
+                port_class: Some(fnet_interfaces::PortClass::Device(
+                    fidl_fuchsia_hardware_network::PortClass::Virtual,
+                )),
+                online: Some(added_online),
+                addresses: Some(Vec::new()),
+                has_default_ipv4_route: Some(false),
+                has_default_ipv6_route: Some(false),
+                ..Default::default()
+            })
+            .into(),
+        );
+
+        if !added_online {
+            let removed_interface_id = netcfg
+                .handle_interface_watcher_event(
+                    added_event.take().expect("added_event should only be sent once"),
+                    dns_watchers,
+                )
+                .await
+                .expect("error handling interface added event");
+            assert_eq!(removed_interface_id, None);
+            assert_matches!(dhcpv4_client_provider.try_next().now_or_never(), None);
+            assert_matches!(route_table_v4_stream.try_next().now_or_never(), None);
+        }
+
         let handle_route_set_fut = async {
+            let mut route_set_request_stream = match route_table_v4_stream
+                .try_next()
+                .await
+                .expect("get next route table v4 request")
+                .expect("route table v4 request stream should not have ended")
+            {
+                fnet_routes_admin::RouteTableV4Request::NewRouteSet {
+                    route_set,
+                    control_handle: _,
+                } => route_set.into_stream(),
+                req => panic!("unexpected RouteTableV4 request: {:?}", req),
+            };
             let (_proof, responder) = route_set_request_stream
                 .try_next()
                 .await
@@ -4571,44 +4719,27 @@ mod tests {
                 .into_authenticate_for_interface()
                 .expect("should be AuthenticateForInterface request");
             responder.send(Ok(())).expect("responding should succeed");
+            route_set_request_stream
         };
 
         let handle_interface_watcher_event_fut = async {
-            let _removed_interface_id: Option<InterfaceId> = netcfg
-                .handle_interface_watcher_event(
-                    fnet_interfaces::Event::Added(fnet_interfaces::Properties {
-                        id: Some(INTERFACE_ID.get()),
-                        name: Some("testif01".to_string()),
-                        port_class: Some(fnet_interfaces::PortClass::Device(
-                            fidl_fuchsia_hardware_network::PortClass::Virtual,
-                        )),
-                        online: Some(added_online),
-                        addresses: Some(Vec::new()),
-                        has_default_ipv4_route: Some(false),
-                        has_default_ipv6_route: Some(false),
-                        ..Default::default()
-                    })
-                    .into(),
-                    &mut dns_watchers,
-                )
-                .await
-                .expect("error handling interface added event");
-
-            if !added_online {
-                assert_matches::assert_matches!(
-                    dhcpv4_client_provider.try_next().now_or_never(),
-                    None
-                );
+            if let Some(added_event) = added_event.take() {
+                let removed_interface_id = netcfg
+                    .handle_interface_watcher_event(added_event, dns_watchers)
+                    .await
+                    .expect("error handling interface added event");
+                assert_eq!(removed_interface_id, None);
+            } else {
                 handle_update(
-                    &mut netcfg,
+                    netcfg,
                     Some(true), /* online */
                     None,       /* addresses */
-                    &mut dns_watchers,
+                    dns_watchers,
                 )
                 .await;
             }
 
-            let mut client_req_stream = match dhcpv4_client_provider
+            let (mut client_req_stream, client_control_handle) = match dhcpv4_client_provider
                 .try_next()
                 .await
                 .expect("get next dhcpv4 client provider event")
@@ -4622,157 +4753,207 @@ mod tests {
                 } => {
                     assert_eq!(interface_id, INTERFACE_ID.get());
                     assert_eq!(params, dhcpv4::new_client_params());
-                    request.into_stream()
+                    request.into_stream_and_control_handle()
                 }
             };
 
             let responder = expect_watch_dhcpv4_configuration(&mut client_req_stream);
-
-            (client_req_stream, responder)
+            (client_req_stream, client_control_handle, responder)
         };
 
         // Make sure the DHCPv4 client is created on interface up.
-        let ((mut client_stream, responder), ()) =
+        let ((mut client_stream, client_control_handle, responder), mut route_set_request_stream) =
             futures::join!(handle_interface_watcher_event_fut, handle_route_set_fut);
 
-        let check_route = |fnet_routes::RouteV4 { destination, action, properties },
-                           routers: &mut HashSet<_>| {
-            assert_eq!(destination, fnet_dhcp_ext::DEFAULT_ADDR_PREFIX);
-            let (outbound_interface, next_hop) = assert_matches!(action, fnet_routes::RouteActionV4::Forward(
-                fnet_routes::RouteTargetV4 {
-                    outbound_interface,
-                    next_hop
-                }
-            ) => (outbound_interface, next_hop));
-            assert_eq!(outbound_interface, INTERFACE_ID.get());
+        let dns_servers = vec![fidl_ip_v4!("192.0.2.1"), fidl_ip_v4!("192.0.2.2")];
+        let routers = vec![fidl_ip_v4!("192.0.2.3"), fidl_ip_v4!("192.0.2.4")];
+        let (address_state_provider, asp_server) = fidl::endpoints::create_proxy();
 
-            assert!(routers.insert(*next_hop.expect("specified next hop")));
-
-            assert_matches!(
-                properties,
-                fnet_routes::RoutePropertiesV4 {
-                    specified_properties: Some(fnet_routes::SpecifiedRouteProperties {
-                        metric: Some(fnet_routes::SpecifiedMetric::InheritedFromInterface(
-                            fnet_routes::Empty
-                        )),
-                        ..
-                    }),
-                    ..
-                }
-            );
-        };
-
-        let (expected_routers, route_set_request_stream) = {
-            let dns_servers = vec![fidl_ip_v4!("192.0.2.1"), fidl_ip_v4!("192.0.2.2")];
-            let routers = vec![fidl_ip_v4!("192.0.2.3"), fidl_ip_v4!("192.0.2.4")];
-
-            let (_asp_client, asp_server) = fidl::endpoints::create_proxy();
-
-            responder
-                .send(fnet_dhcp::ClientWatchConfigurationResponse {
-                    address: Some(fnet_dhcp::Address {
-                        address: Some(DHCP_ADDRESS),
-                        address_parameters: Some(dhcp_address_parameters()),
-                        address_state_provider: Some(asp_server),
-                        ..Default::default()
-                    }),
-                    dns_servers: Some(dns_servers.clone()),
-                    routers: Some(routers.clone()),
+        responder
+            .send(fnet_dhcp::ClientWatchConfigurationResponse {
+                address: Some(fnet_dhcp::Address {
+                    address: Some(DHCP_ADDRESS),
+                    address_parameters: Some(dhcp_address_parameters()),
+                    address_state_provider: Some(asp_server),
                     ..Default::default()
+                }),
+                dns_servers: Some(dns_servers.clone()),
+                routers: Some(routers.clone()),
+                ..Default::default()
+            })
+            .expect("send configuration update");
+
+        let (got_interface_id, got_response) = netcfg
+            .dhcpv4_configuration_streams
+            .next()
+            .await
+            .expect("DHCPv4 configuration streams should never be exhausted");
+        assert_eq!(got_interface_id, INTERFACE_ID);
+
+        let expected_dns_servers = dns_servers
+            .into_iter()
+            .map(|address| {
+                fnet::SocketAddress::Ipv4(fnet::Ipv4SocketAddress {
+                    address,
+                    port: DEFAULT_DNS_PORT,
                 })
-                .expect("send configuration update");
+            })
+            .collect::<Vec<_>>();
 
-            let (got_interface_id, got_response) = netcfg
-                .dhcpv4_configuration_streams
-                .next()
-                .await
-                .expect("DHCPv4 configuration streams should never be exhausted");
-            assert_eq!(got_interface_id, INTERFACE_ID);
-
-            let dns_servers = dns_servers
-                .into_iter()
-                .map(|address| {
-                    fnet::SocketAddress::Ipv4(fnet::Ipv4SocketAddress {
-                        address,
-                        port: DEFAULT_DNS_PORT,
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            let expect_add_default_routers = futures::stream::repeat(()).take(routers.len()).fold(
-                (HashSet::new(), route_set_request_stream),
-                |(mut routers, mut route_set), ()| async move {
-                    let (route, responder) = assert_matches!(
-                        route_set.next().await.expect("route set request stream should not be exhausted"),
-                        Ok(fnet_routes_admin::RouteSetV4Request::AddRoute { route, responder}) => {
-                            (route, responder)
-                        }
-                    );
-                    check_route(route, &mut routers);
-                    responder.send(Ok(true)).expect("send add route response");
-                    (routers, route_set)
-                },
-            );
-
-            let expect_add_address_called = async {
-                assert_matches!(
-                    control.next().await.expect("control request stream should not be exhausted"),
-                    Ok(fnet_interfaces_admin::ControlRequest::AddAddress {
-                        address,
-                        parameters,
-                        address_state_provider: _,
-                        control_handle: _,
-                    })  => {
-                        assert_eq!(address, fnet::Subnet::from_ext(DHCP_ADDRESS));
-                        assert_eq!(parameters, dhcp_address_parameters());
-                    }
-                );
-            };
-
-            let (dhcpv4_result, (), (added_routers, route_set_request_stream), ()) = future::join4(
-                netcfg.handle_dhcpv4_configuration(got_interface_id, got_response),
-                run_lookup_admin_once(&mut lookup_admin, &dns_servers),
-                expect_add_default_routers,
-                expect_add_address_called,
-            )
-            .await;
-            assert_eq!(netcfg.dns_servers.consolidated(), dns_servers);
-            assert_matches!(dhcpv4_result, Dhcpv4ConfigurationHandlerResult::ContinueOperation);
-            let expected_routers = routers.iter().cloned().collect::<HashSet<_>>();
-            assert_eq!(added_routers, expected_routers);
-            (expected_routers, route_set_request_stream)
+        let expect_add_default_routers = async {
+            let mut added_routers = HashSet::new();
+            for _ in 0..routers.len() {
+                let request = route_set_request_stream
+                    .try_next()
+                    .await
+                    .expect("read route set request")
+                    .expect("route set request stream should not have ended");
+                let (route, responder) =
+                    request.into_add_route().expect("request should be AddRoute");
+                check_dhcpv4_default_route(route, &mut added_routers);
+                responder.send(Ok(true)).expect("respond to AddRoute");
+            }
+            (added_routers, route_set_request_stream)
         };
+
+        let expect_add_address_called = async {
+            assert_matches!(
+                control.next().await.expect("control request stream should not be exhausted"),
+                Ok(fnet_interfaces_admin::ControlRequest::AddAddress {
+                    address,
+                    parameters,
+                    address_state_provider: _,
+                    control_handle: _,
+                }) => {
+                    assert_eq!(address, fnet::Subnet::from_ext(DHCP_ADDRESS));
+                    assert_eq!(parameters, dhcp_address_parameters());
+                }
+            );
+        };
+
+        let (dhcpv4_result, (), (added_routers, route_set_request_stream), ()) = future::join4(
+            netcfg.handle_dhcpv4_configuration(got_interface_id, got_response),
+            run_lookup_admin_once(&mut lookup_admin, &expected_dns_servers),
+            expect_add_default_routers,
+            expect_add_address_called,
+        )
+        .await;
+        assert_eq!(netcfg.dns_servers.consolidated(), expected_dns_servers);
+        assert_matches!(dhcpv4_result, Dhcpv4ConfigurationHandlerResult::ContinueOperation);
+        let expected_routers = routers.into_iter().collect::<HashSet<_>>();
+        assert_eq!(added_routers, expected_routers);
 
         // Netcfg always keeps the server hydrated with a WatchConfiguration
         // request.
-        let _responder: fnet_dhcp::ClientWatchConfigurationResponder =
-            expect_watch_dhcpv4_configuration(&mut client_stream);
+        let watch_responder = expect_watch_dhcpv4_configuration(&mut client_stream);
 
-        let expect_delete_default_routers = futures::stream::repeat(())
-            .take(expected_routers.len())
-            .fold((HashSet::new(), route_set_request_stream), |(mut routers, mut route_set), ()| async move {
-                let (route, responder) = assert_matches!(
-                    route_set.next().await.expect("route set request stream should not be exhausted"),
-                    Ok(fnet_routes_admin::RouteSetV4Request::RemoveRoute { route, responder }) => {
-                        (route, responder)
-                    }
-                );
-                check_route(route, &mut routers);
-                responder.send(Ok(true)).expect("send del fwd entry response");
-                (routers, route_set)
-            });
+        StartedDhcpv4TestLease {
+            servers: Dhcpv4TestServerStreams {
+                lookup_admin,
+                dhcpv4_client_provider,
+                control,
+                route_table_v4_stream,
+                route_set_request_stream,
+            },
+            client_stream,
+            client_control_handle,
+            watch_responder,
+            _address_state_provider: address_state_provider,
+        }
+    }
 
-        // Make sure the DHCPv4 client is shutdown on interface disable/removal.
-        let ((), (), (), (deleted_routers, mut route_set_request_stream)) = future::join4(
+    /// Polls the next event from `netcfg.dhcpv4_configuration_streams` and
+    /// feeds it through `handle_provisioning_event` so end-to-end stop and
+    /// state-transition logic (including `handle_dhcpv4_client_stop`) runs.
+    async fn drive_next_dhcpv4_configuration_event(
+        netcfg: &mut NetCfg<'_>,
+        dns_watchers: &mut DnsServerWatchers<'_>,
+    ) {
+        let item = netcfg.dhcpv4_configuration_streams.next().await;
+        assert_matches!(&item, Some((id, _)) if *id == INTERFACE_ID);
+        let mut dhcpv6_prefix_provider_requests = futures::stream::SelectAll::new();
+        let mut socket_provider_connector_requests = futures::stream::SelectAll::new();
+        let mut dns_server_watcher_incoming_requests =
+            dns::DnsServerWatcherRequestStreams::default();
+        let mut masquerade_handler = MasqueradeHandler::default();
+        let mut masquerade_events = futures::stream::SelectAll::new();
+        netcfg
+            .handle_provisioning_event(
+                ProvisioningEvent::Dhcpv4Configuration(item),
+                dns_watchers,
+                &mut dhcpv6_prefix_provider_requests,
+                &mut socket_provider_connector_requests,
+                &mut dns_server_watcher_incoming_requests,
+                &mut masquerade_handler,
+                &mut masquerade_events,
+            )
+            .await
+            .expect("handle_provisioning_event should succeed");
+    }
+
+    /// Returns the current [`Dhcpv4ClientState`] for the test host interface.
+    fn host_dhcpv4_client_state<'a>(netcfg: &'a NetCfg<'_>) -> &'a Dhcpv4ClientState {
+        match &netcfg
+            .interface_states
+            .get(&INTERFACE_ID)
+            .expect("host interface state should exist")
+            .config
+        {
+            InterfaceConfigState::Host(HostInterfaceState { dhcpv4_client, .. }) => dhcpv4_client,
+            state @ (InterfaceConfigState::WlanAp(_) | InterfaceConfigState::Blackhole(_)) => {
+                panic!("unexpected interface config state: {:?}", state)
+            }
+        }
+    }
+
+    #[test_case(true, true; "added online and removed interface")]
+    #[test_case(false, true; "added offline and removed interface")]
+    #[test_case(true, false; "added online and disabled interface")]
+    #[test_case(false, false; "added offline and disabled interface")]
+    #[fuchsia::test]
+    async fn test_dhcpv4(added_online: bool, remove_interface: bool) {
+        let (
+            mut netcfg,
+            ServerEnds {
+                lookup_admin,
+                dhcpv4_client_provider,
+                dhcpv6_client_provider: _,
+                route_set_v4_provider,
+                dhcpv4_server: _,
+            },
+        ) = test_netcfg(NetcfgTestArgs { serve_noop_dhcpv4: false, enable_socket_proxy: false })
+            .expect("error creating test netcfg");
+        let mut dns_watchers = DnsServerWatchers::empty();
+
+        let StartedDhcpv4TestLease {
+            mut servers,
+            mut client_stream,
+            client_control_handle: _,
+            watch_responder: _watch_responder,
+            _address_state_provider,
+        } = setup_host_dhcpv4_with_lease(
+            &mut netcfg,
+            &mut dns_watchers,
+            lookup_admin,
+            dhcpv4_client_provider,
+            route_set_v4_provider,
+            added_online,
+        )
+        .await;
+
+        // Make sure the DHCPv4 client is shutdown on interface disable/removal
+        // and drops the RouteSetV4 channel rather than issuing RemoveRoute RPCs.
+        let ((), (), ()) = future::join3(
             async {
                 if remove_interface {
-                    let _removed_interface_id: Option<InterfaceId> = netcfg
+                    let removed_interface_id = netcfg
                         .handle_interface_watcher_event(
                             fnet_interfaces::Event::Removed(INTERFACE_ID.get()).into(),
                             &mut dns_watchers,
                         )
                         .await
                         .expect("error handling interface removed event");
+                    assert_eq!(removed_interface_id, Some(INTERFACE_ID));
                 } else {
                     handle_update(
                         &mut netcfg,
@@ -4798,21 +4979,18 @@ mod tests {
                         .expect("send client exit reason"),
                 }
             },
-            run_lookup_admin_once(&mut lookup_admin, &Vec::new()),
-            expect_delete_default_routers,
+            run_lookup_admin_once(&mut servers.lookup_admin, &Vec::new()),
         )
         .await;
         assert_eq!(netcfg.dns_servers.consolidated(), []);
-        assert_eq!(deleted_routers, expected_routers);
 
-        // No more requests sent by NetCfg.
-        assert_matches!(lookup_admin.next().now_or_never(), None);
-        assert_matches!(route_set_request_stream.next().now_or_never(), None);
-        let control_next = control.next().now_or_never();
+        // No more requests sent by NetCfg, and the RouteSetV4 channel is closed.
+        servers.assert_route_set_closed();
+        servers.assert_idle();
         if remove_interface {
-            assert_matches!(control_next, Some(None));
+            servers.assert_control_closed();
         } else {
-            assert_matches!(control_next, None);
+            servers.assert_control_open();
         }
     }
 
@@ -5050,20 +5228,27 @@ mod tests {
         responder.send(Ok(())).expect("send set dns servers response");
     }
 
-    #[test_case(Some(fnet_dhcp::ClientExitReason::UnableToOpenSocket), AllowClientRestart::Yes)]
-    #[test_case(Some(fnet_dhcp::ClientExitReason::NetworkUnreachable), AllowClientRestart::Yes)]
-    #[test_case(None, AllowClientRestart::Yes)]
-    #[test_case(Some(fnet_dhcp::ClientExitReason::AddressRemovedByUser), AllowClientRestart::No)]
+    #[test_case(Some(fnet_dhcp::ClientExitReason::UnableToOpenSocket), ClientStopAction::Restart)]
+    #[test_case(Some(fnet_dhcp::ClientExitReason::NetworkUnreachable), ClientStopAction::Restart)]
+    #[test_case(None, ClientStopAction::Restart)]
+    #[test_case(
+        Some(fnet_dhcp::ClientExitReason::AddressRemovedByUser),
+        ClientStopAction::StopTemporarily
+    )]
+    #[test_case(
+        Some(fnet_dhcp::ClientExitReason::InvalidInterface),
+        ClientStopAction::StopPermanently
+    )]
     #[fuchsia::test]
     async fn dhcpv4_handles_client_exit(
         exit_reason: Option<fnet_dhcp::ClientExitReason>,
-        expected_allow_restart: AllowClientRestart,
+        expected_stop_action: ClientStopAction,
     ) {
         let (
             mut netcfg,
             ServerEnds {
-                lookup_admin: _,
-                mut dhcpv4_client_provider,
+                lookup_admin,
+                dhcpv4_client_provider,
                 dhcpv6_client_provider: _,
                 route_set_v4_provider,
                 dhcpv4_server: _,
@@ -5072,101 +5257,236 @@ mod tests {
             .expect("error creating test netcfg");
         let mut dns_watchers = DnsServerWatchers::empty();
 
-        let _noop_route_sets_task = fasync::Task::local(
-            fnet_routes_ext::testutil::admin::serve_noop_route_sets::<Ipv4>(route_set_v4_provider),
-        );
-
-        // Mock a new interface being discovered by NetCfg (we only need to make NetCfg aware of a
-        // NIC with ID `INTERFACE_ID` to test DHCPv4).
-        let (control, control_server_end) =
-            fidl_fuchsia_net_interfaces_ext::admin::Control::create_endpoints()
-                .expect("create endpoints");
-        let port_class = fidl_fuchsia_hardware_network::PortClass::Virtual;
-        let new_host_fut = InterfaceState::new_host(
-            test_interface_naming_id(),
-            control,
-            port_class.try_into().unwrap(),
-            None,
-            interface::ProvisioningType::Local,
-            Metric::default().into(),
-        );
-        let mut control = control_server_end.into_stream();
-        let (new_host_result, ()) =
-            futures::join!(new_host_fut, expect_get_interface_auth(&mut control));
-        assert_matches::assert_matches!(
-            netcfg
-                .interface_states
-                .insert(INTERFACE_ID, new_host_result.expect("new_host should succeed")),
-            None
-        );
-
-        // Make sure the DHCPv4 client is created on interface up.
-        let (client_stream, control_handle, responder) = {
-            let _removed_interface_id: Option<InterfaceId> = netcfg
-                .handle_interface_watcher_event(
-                    fnet_interfaces::Event::Added(fnet_interfaces::Properties {
-                        id: Some(INTERFACE_ID.get()),
-                        name: Some("testif01".to_string()),
-                        port_class: Some(fnet_interfaces::PortClass::Device(
-                            fidl_fuchsia_hardware_network::PortClass::Virtual,
-                        )),
-                        online: Some(true),
-                        addresses: Some(Vec::new()),
-                        has_default_ipv4_route: Some(false),
-                        has_default_ipv6_route: Some(false),
-                        ..Default::default()
-                    })
-                    .into(),
-                    &mut dns_watchers,
-                )
-                .await
-                .expect("error handling interface added event");
-
-            let (mut client_req_stream, control_handle) = match dhcpv4_client_provider
-                .try_next()
-                .await
-                .expect("get next dhcpv4 client provider event")
-                .expect("dhcpv4 client provider request")
-            {
-                fnet_dhcp::ClientProviderRequest::NewClient {
-                    interface_id,
-                    params,
-                    request,
-                    control_handle: _,
-                } => {
-                    assert_eq!(interface_id, INTERFACE_ID.get());
-                    assert_eq!(params, dhcpv4::new_client_params());
-                    request.into_stream_and_control_handle()
-                }
-            };
-
-            let responder = expect_watch_dhcpv4_configuration(&mut client_req_stream);
-            (client_req_stream, control_handle, responder)
-        };
+        let StartedDhcpv4TestLease {
+            mut servers,
+            client_stream,
+            client_control_handle,
+            watch_responder,
+            _address_state_provider,
+        } = setup_host_dhcpv4_with_lease(
+            &mut netcfg,
+            &mut dns_watchers,
+            lookup_admin,
+            dhcpv4_client_provider,
+            route_set_v4_provider,
+            true, /* added_online */
+        )
+        .await;
 
         // Simulate the client exiting with an error.
-        match exit_reason {
-            Some(reason) => {
-                control_handle.send_on_exit(reason).expect("sending OnExit should succeed");
+        if let Some(reason) = exit_reason {
+            client_control_handle.send_on_exit(reason).expect("sending OnExit should succeed");
+        }
+        drop((client_stream, client_control_handle, watch_responder));
+
+        let ((), ()) = future::join(
+            drive_next_dhcpv4_configuration_event(&mut netcfg, &mut dns_watchers),
+            run_lookup_admin_once(&mut servers.lookup_admin, &Vec::new()),
+        )
+        .await;
+
+        assert_eq!(netcfg.dns_servers.consolidated(), []);
+        servers.assert_route_set_closed();
+        servers.assert_control_open();
+        servers.assert_idle();
+
+        let dhcpv4_client = host_dhcpv4_client_state(&netcfg);
+        match expected_stop_action {
+            ClientStopAction::Restart => {
+                assert_matches!(dhcpv4_client, Dhcpv4ClientState::ScheduledRestart(_));
             }
-            None => {}
+            ClientStopAction::StopTemporarily => {
+                assert_matches!(dhcpv4_client, Dhcpv4ClientState::NotRunning);
+            }
+            ClientStopAction::StopPermanently => {
+                assert_matches!(dhcpv4_client, Dhcpv4ClientState::StoppedPermanently);
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn dhcpv4_invalid_interface_before_interface_removed() {
+        let (
+            mut netcfg,
+            ServerEnds {
+                lookup_admin,
+                dhcpv4_client_provider,
+                dhcpv6_client_provider: _,
+                route_set_v4_provider,
+                dhcpv4_server: _,
+            },
+        ) = test_netcfg(NetcfgTestArgs { serve_noop_dhcpv4: false, enable_socket_proxy: false })
+            .expect("error creating test netcfg");
+        let mut dns_watchers = DnsServerWatchers::empty();
+
+        let StartedDhcpv4TestLease {
+            mut servers,
+            client_stream,
+            client_control_handle,
+            watch_responder,
+            _address_state_provider,
+        } = setup_host_dhcpv4_with_lease(
+            &mut netcfg,
+            &mut dns_watchers,
+            lookup_admin,
+            dhcpv4_client_provider,
+            route_set_v4_provider,
+            true, /* added_online */
+        )
+        .await;
+
+        // Process the DHCPv4 client InvalidInterface exit before the interface
+        // watcher removal event.
+        client_control_handle
+            .send_on_exit(fnet_dhcp::ClientExitReason::InvalidInterface)
+            .expect("sending OnExit should succeed");
+        drop((client_stream, client_control_handle, watch_responder));
+
+        let ((), ()) = future::join(
+            drive_next_dhcpv4_configuration_event(&mut netcfg, &mut dns_watchers),
+            run_lookup_admin_once(&mut servers.lookup_admin, &Vec::new()),
+        )
+        .await;
+
+        assert_eq!(netcfg.dns_servers.consolidated(), []);
+        servers.assert_route_set_closed();
+        servers.assert_control_open();
+        servers.assert_idle();
+        assert_matches!(host_dhcpv4_client_state(&netcfg), Dhcpv4ClientState::StoppedPermanently);
+
+        // Online/offline watcher updates processed before the removal event
+        // must keep the client stopped permanently and not start a new client.
+        handle_update(
+            &mut netcfg,
+            Some(false), /* online */
+            None,        /* addresses */
+            &mut dns_watchers,
+        )
+        .await;
+        assert_matches!(host_dhcpv4_client_state(&netcfg), Dhcpv4ClientState::StoppedPermanently);
+        servers.assert_control_open();
+        servers.assert_idle();
+
+        handle_update(
+            &mut netcfg,
+            Some(true), /* online */
+            None,       /* addresses */
+            &mut dns_watchers,
+        )
+        .await;
+        assert_matches!(host_dhcpv4_client_state(&netcfg), Dhcpv4ClientState::StoppedPermanently);
+        servers.assert_control_open();
+        servers.assert_idle();
+
+        // Processing the interface removal event completes teardown cleanly
+        // without duplicate DNS or route FIDL calls.
+        let removed_interface_id = netcfg
+            .handle_interface_watcher_event(
+                fnet_interfaces::Event::Removed(INTERFACE_ID.get()).into(),
+                &mut dns_watchers,
+            )
+            .await
+            .expect("error handling interface removed event");
+        assert_eq!(removed_interface_id, Some(INTERFACE_ID));
+        assert!(!netcfg.interface_states.contains_key(&INTERFACE_ID));
+        servers.assert_control_closed();
+        servers.assert_idle();
+    }
+
+    #[test_case(true; "invalid interface sent before shutdown")]
+    #[test_case(false; "invalid interface sent on shutdown")]
+    #[fuchsia::test]
+    async fn dhcpv4_removed_interface_races_invalid_interface_exit(
+        invalid_interface_before_shutdown: bool,
+    ) {
+        let (
+            mut netcfg,
+            ServerEnds {
+                lookup_admin,
+                dhcpv4_client_provider,
+                dhcpv6_client_provider: _,
+                route_set_v4_provider,
+                dhcpv4_server: _,
+            },
+        ) = test_netcfg(NetcfgTestArgs { serve_noop_dhcpv4: false, enable_socket_proxy: false })
+            .expect("error creating test netcfg");
+        let mut dns_watchers = DnsServerWatchers::empty();
+
+        let StartedDhcpv4TestLease {
+            mut servers,
+            mut client_stream,
+            client_control_handle,
+            watch_responder,
+            _address_state_provider,
+        } = setup_host_dhcpv4_with_lease(
+            &mut netcfg,
+            &mut dns_watchers,
+            lookup_admin,
+            dhcpv4_client_provider,
+            route_set_v4_provider,
+            true, /* added_online */
+        )
+        .await;
+
+        if invalid_interface_before_shutdown {
+            client_control_handle
+                .send_on_exit(fnet_dhcp::ClientExitReason::InvalidInterface)
+                .expect("sending OnExit should succeed");
+            drop((client_stream, client_control_handle, watch_responder));
+
+            let ((), ()) = future::join(
+                async {
+                    let removed_interface_id = netcfg
+                        .handle_interface_watcher_event(
+                            fnet_interfaces::Event::Removed(INTERFACE_ID.get()).into(),
+                            &mut dns_watchers,
+                        )
+                        .await
+                        .expect("error handling interface removed event");
+                    assert_eq!(removed_interface_id, Some(INTERFACE_ID));
+                },
+                run_lookup_admin_once(&mut servers.lookup_admin, &Vec::new()),
+            )
+            .await;
+        } else {
+            let _watch_responder = watch_responder;
+            let _client_control_handle = client_control_handle;
+            let ((), (), ()) = future::join3(
+                async {
+                    let removed_interface_id = netcfg
+                        .handle_interface_watcher_event(
+                            fnet_interfaces::Event::Removed(INTERFACE_ID.get()).into(),
+                            &mut dns_watchers,
+                        )
+                        .await
+                        .expect("error handling interface removed event");
+                    assert_eq!(removed_interface_id, Some(INTERFACE_ID));
+                },
+                async {
+                    match client_stream
+                        .try_next()
+                        .await
+                        .expect("wait for next shutdown request")
+                        .expect("netcfg should send shutdown request before closing client")
+                    {
+                        req @ fnet_dhcp::ClientRequest::WatchConfiguration { responder: _ } => {
+                            panic!("unexpected request = {:?}", req);
+                        }
+                        fnet_dhcp::ClientRequest::Shutdown { control_handle } => control_handle
+                            .send_on_exit(fnet_dhcp::ClientExitReason::InvalidInterface)
+                            .expect("send client exit reason"),
+                    }
+                },
+                run_lookup_admin_once(&mut servers.lookup_admin, &Vec::new()),
+            )
+            .await;
         }
 
-        drop((client_stream, control_handle, responder));
-
-        let (got_interface_id, got_response) = netcfg
-            .dhcpv4_configuration_streams
-            .next()
-            .await
-            .expect("DHCPv4 configuration streams should never be exhausted");
-        assert_eq!(got_interface_id, INTERFACE_ID);
-
-        let dhcpv4_result =
-            netcfg.handle_dhcpv4_configuration(got_interface_id, got_response).await;
-        assert_eq!(
-            dhcpv4_result,
-            Dhcpv4ConfigurationHandlerResult::ClientStopped(expected_allow_restart)
-        );
+        assert_eq!(netcfg.dns_servers.consolidated(), []);
+        assert!(!netcfg.interface_states.contains_key(&INTERFACE_ID));
+        servers.assert_route_set_closed();
+        servers.assert_control_closed();
+        servers.assert_idle();
     }
 
     #[fuchsia::test]

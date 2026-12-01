@@ -189,10 +189,15 @@ pub(super) async fn start_client(
     Ok(ClientState { shutdown_sender, route_set, routers: Default::default() })
 }
 
-#[derive(Debug)]
-pub(super) enum AlreadyObservedClientExit {
-    Yes,
-    No,
+/// Context for why a DHCPv4 client is being stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClientStopReason {
+    /// The client has already exited and its terminal event was observed.
+    AlreadyExited,
+    /// Stopping the client while the interface is still present (e.g., went offline).
+    InterfaceDisabled,
+    /// Stopping the client because the interface was removed from Netstack.
+    InterfaceRemoved,
 }
 
 const TIMEOUT_WAITING_FOR_CLIENT_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
@@ -200,30 +205,35 @@ const TIMEOUT_WAITING_FOR_CLIENT_SHUTDOWN: std::time::Duration = std::time::Dura
 pub(super) async fn stop_client(
     interface_id: InterfaceId,
     interface_name: &str,
-    mut state: ClientState,
+    state: ClientState,
     configuration_streams: &mut ConfigurationStreamMap,
     dns_servers: &mut DnsServers,
     dns_server_watch_responders: &mut dns::DnsServerWatchResponders,
     netpol_networks_service: &mut network::NetpolNetworksService,
-    control: &fnet_interfaces_ext::admin::Control,
     lookup_admin: &fnet_name::LookupAdminProxy,
-    already_observed_exit: AlreadyObservedClientExit,
+    stop_reason: ClientStopReason,
 ) {
     info!("stopping DHCPv4 client for {} (id={})", interface_name, interface_id);
 
-    update_configuration(
-        interface_id,
-        &mut state,
-        fnet_dhcp_ext::Configuration::default(),
+    // Clearing DNS servers and dropping the RouteSetV4 channel handles all
+    // netcfg-owned DHCPv4 state on stop. Addresses are cleaned up by the DHCP
+    // client itself when it shuts down, so `interfaces_admin::Control` is only
+    // needed in `update_configuration` when adding a newly acquired address.
+    dns::update_servers(
+        lookup_admin,
         dns_servers,
         dns_server_watch_responders,
         netpol_networks_service,
-        control,
-        lookup_admin,
+        DnsServersUpdateSource::Dhcpv4 { interface_id: interface_id.get() },
+        Vec::new(),
     )
     .await;
 
-    let ClientState { shutdown_sender, route_set: _, routers: _ } = state;
+    // Closing the RouteSetV4 client end removes the route set and any routes
+    // solely owned by it (see fuchsia.net.routes.admin/RouteSetV4), avoiding
+    // extra RemoveRoute FIDL calls and races with concurrent interface removal.
+    let ClientState { shutdown_sender, route_set, routers: _ } = state;
+    drop(route_set);
 
     let stream: Pin<Box<InterfaceIdTaggedConfigurationStream>> =
         configuration_streams.remove(&interface_id).unwrap_or_else(|| {
@@ -233,14 +243,14 @@ pub(super) async fn stop_client(
             )
         });
 
-    match already_observed_exit {
-        AlreadyObservedClientExit::Yes => {
+    match stop_reason {
+        ClientStopReason::AlreadyExited => {
             // We already saw the client exit due to some error, so just
             // drop its configuration stream after having cleaned up
             // any configuration we obtained from it.
             drop(stream);
         }
-        AlreadyObservedClientExit::No => {
+        ClientStopReason::InterfaceDisabled | ClientStopReason::InterfaceRemoved => {
             // Tell the client to shut down.
             shutdown_sender.send(()).expect(
                 "shutdown_receiver should not have been dropped, \
@@ -279,6 +289,19 @@ pub(super) async fn stop_client(
                         info!(
                             "DHCPv4 client gracefully shut down on {interface_name} \
                                (id={interface_id})"
+                        );
+                    }
+                    Some(
+                        fnet_dhcp_ext::Error::WrongExitReason(
+                            fnet_dhcp::ClientExitReason::InvalidInterface,
+                        )
+                        | fnet_dhcp_ext::Error::UnexpectedExit(Some(
+                            fnet_dhcp::ClientExitReason::InvalidInterface,
+                        )),
+                    ) if stop_reason == ClientStopReason::InterfaceRemoved => {
+                        info!(
+                            "DHCPv4 client exited during interface removal on \
+                            {interface_name} (id={interface_id})"
                         );
                     }
                     Some(err) => {
