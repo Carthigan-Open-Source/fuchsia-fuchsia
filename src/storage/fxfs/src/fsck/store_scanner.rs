@@ -231,24 +231,23 @@ impl<K: Copy + Ord> UsageTracker<K> {
         }
     }
 
-    /// Verifies that all keys seen on live objects have stored usage records, and that
-    /// the stored usage matches the accumulated actual usage.
+    /// Verifies that stored and actual usage match across all keys in either map, treating
+    /// missing stored or live entries as `(0, 0)` and suppressing inconsistency warnings for
+    /// overflowed keys (which emit `overflow_warn` instead).
     fn verify(
         &self,
         fsck: &Fsck<'_>,
         // These arguments are used to keep it generic to support user and group ownership along
         // with projectid.
-        missing_err: impl Fn(K, u64) -> FsckError,
         inconsistent_warn: impl Fn(K, (i64, i64), (i64, i64)) -> FsckWarning,
         overflow_warn: impl Fn(K, u64, u64) -> FsckWarning,
     ) -> Result<(), Error> {
         for (&key, live) in &self.actual {
-            if !self.stored.contains_key(&key) {
-                fsck.error(missing_err(key, live.largest_object.0))?;
-            }
             if live.overflowed {
                 let (object_id, size) = live.largest_object;
                 fsck.warning(overflow_warn(key, object_id, size))?;
+            } else if !self.stored.contains_key(&key) {
+                fsck.warning(inconsistent_warn(key, (0, 0), (live.usage.bytes, live.usage.nodes)))?;
             }
         }
         for (&key, stored) in &self.stored {
@@ -1710,9 +1709,6 @@ pub(super) async fn scan_store(
 
     scanned.project_usages.verify(
         fsck,
-        |project_id, node_id| {
-            FsckError::ProjectUsedWithNoUsageTracking(store_id, project_id, node_id)
-        },
         |project_id, stored, actual| {
             FsckWarning::ProjectUsageInconsistent(store_id, project_id, stored, actual)
         },
@@ -1945,7 +1941,7 @@ pub(super) async fn scan_store(
 #[cfg(test)]
 mod tests {
     use super::{UsageTracker, dir_wrapping_key_id};
-    use crate::fsck::errors::{FsckError, FsckIssue, FsckWarning};
+    use crate::fsck::errors::{FsckIssue, FsckWarning};
     use crate::fsck::{Fsck, FsckOptions};
     use crate::object_store::object_record::BytesAndNodes;
     use crate::object_store::{ObjectValue, ProjectId};
@@ -2089,6 +2085,7 @@ mod tests {
         let p4 = ProjectId::new(4).unwrap();
         let p5 = ProjectId::new(5).unwrap();
         let p6 = ProjectId::new(6).unwrap();
+        let p7 = ProjectId::new(7).unwrap();
 
         let mut tracker = UsageTracker::<ProjectId>::new();
         tracker.add_node(p1, 100, 500); // live node for p1
@@ -2096,6 +2093,7 @@ mod tests {
         tracker.add_node(p4, 400, 100);
         tracker.add_node(p4, 401, u64::MAX); // overflows for p4
         tracker.add_node(p5, 500, 750); // consistent live node for p5
+        tracker.add_node(p7, 700, u64::MAX); // overflowed with no stored record
 
         // p1: missing stored usage tracking
         // p2: inconsistent stored usage (e.g. 500 bytes stored vs 1000 actual)
@@ -2103,6 +2101,7 @@ mod tests {
         // p4: overflowed usage tracking
         // p5: consistent non-zero stored and actual usage
         // p6: consistent zero stored usage with no live nodes
+        // p7: overflowed with no stored record (emits only overflow warning)
         tracker.record_stored(
             true,
             p2,
@@ -2132,7 +2131,6 @@ mod tests {
         tracker
             .verify(
                 &fsck,
-                |p, node_id| FsckError::ProjectUsedWithNoUsageTracking(0, p, node_id),
                 |p, stored, actual| FsckWarning::ProjectUsageInconsistent(0, p, stored, actual),
                 |p, object_id, size| FsckWarning::ProjectUsageOverflow(0, p, object_id, size),
             )
@@ -2142,8 +2140,9 @@ mod tests {
         assert_eq!(
             recorded,
             vec![
-                FsckIssue::Error(FsckError::ProjectUsedWithNoUsageTracking(0, p1, 100)),
+                FsckIssue::Warning(FsckWarning::ProjectUsageInconsistent(0, p1, (0, 0), (500, 1))),
                 FsckIssue::Warning(FsckWarning::ProjectUsageOverflow(0, p4, 401, u64::MAX)),
+                FsckIssue::Warning(FsckWarning::ProjectUsageOverflow(0, p7, 700, u64::MAX)),
                 FsckIssue::Warning(FsckWarning::ProjectUsageInconsistent(
                     0,
                     p2,

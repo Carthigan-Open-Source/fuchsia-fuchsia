@@ -286,7 +286,6 @@ pub enum FsckError {
     ObjectHasChildren(u64, u64),
     OverwriteExtentFlagUnset(u64, u64, AttributeId),
     ProjectOnGraveyard(u64, ProjectId, u64),
-    ProjectUsedWithNoUsageTracking(u64, ProjectId, u64),
     RefCountMismatch(u64, u64, u64),
     RootObjectHasParent(u64, u64, u64),
     SubDirCountMismatch(u64, u64, u64, u64),
@@ -437,12 +436,6 @@ impl FsckError {
                 format!(
                     "Store {store_id} had graveyard object {object_id} with project id \
                      {project_id}"
-                )
-            }
-            FsckError::ProjectUsedWithNoUsageTracking(store_id, project_id, node_id) => {
-                format!(
-                    "Store {store_id} had node {node_id} with project ids {project_id} but no \
-                     usage tracking metadata"
                 )
             }
             FsckError::RefCountMismatch(oid, observed, stored) => {
@@ -686,9 +679,6 @@ impl FsckError {
             }
             FsckError::ProjectOnGraveyard(store_id, project_id, object_id) => {
                 error!(store_id, project_id, object_id; "Project was set on graveyard object");
-            }
-            FsckError::ProjectUsedWithNoUsageTracking(store_id, project_id, node_id) => {
-                error!(store_id, project_id, node_id; "Project used without tracking metadata");
             }
             FsckError::RefCountMismatch(oid, observed, stored) => {
                 error!(oid, observed, stored; "Reference count mismatch");
@@ -1025,7 +1015,6 @@ mod tests {
             FsckError::ObjectHasChildren(10, 20),
             FsckError::OverwriteExtentFlagUnset(10, 20, attr_id),
             FsckError::ProjectOnGraveyard(10, proj_id, 3),
-            FsckError::ProjectUsedWithNoUsageTracking(10, proj_id, 3),
             FsckError::RefCountMismatch(10, 20, 3),
             FsckError::RootObjectHasParent(10, 20, 3),
             FsckError::SubDirCountMismatch(10, 20, 3, 4),

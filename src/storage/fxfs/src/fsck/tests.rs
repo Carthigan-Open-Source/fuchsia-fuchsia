@@ -3718,7 +3718,6 @@ async fn test_project_accounting() {
     let mut test = FsckTest::new().await;
 
     let store_id;
-    let orphaned_object_id;
     {
         let fs = test.filesystem();
         let store = fs.root_store();
@@ -3751,7 +3750,6 @@ async fn test_project_accounting() {
         } else {
             panic!("Unexpected object type");
         }
-        orphaned_object_id = object_id;
         transaction.add(store_id, Mutation::ObjectStore(mutation));
         transaction.commit().await.expect("commit failed");
 
@@ -3853,10 +3851,11 @@ async fn test_project_accounting() {
         .await
         .expect_err("Fsck should fail");
 
-    assert!(test.errors().contains(&FsckIssue::Error(FsckError::ProjectUsedWithNoUsageTracking(
+    assert!(test.errors().contains(&FsckIssue::Warning(FsckWarning::ProjectUsageInconsistent(
         store_id,
         ProjectId::new(3).unwrap(),
-        orphaned_object_id
+        (0, 0),
+        (0, 1)
     ))));
     assert!(test.errors().contains(&FsckIssue::Warning(FsckWarning::ProjectUsageInconsistent(
         store_id,
