@@ -5,7 +5,6 @@ bind_library://bind/fuchsia.amlogic.platform
 bind_library://bind/fuchsia.amlogic.platform.a311d
 bind_library://bind/fuchsia.amlogic.platform.meson
 bind_library://bind/fuchsia.arm.platform
-bind_library://bind/fuchsia.block.gpt
 bind_library://bind/fuchsia.broadcom.platform
 bind_library://bind/fuchsia.broadcom.platform.sdio
 bind_library://bind/fuchsia.clock
