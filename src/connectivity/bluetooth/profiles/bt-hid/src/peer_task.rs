@@ -4,10 +4,12 @@
 
 use async_helpers::maybe_stream::MaybeStream;
 use async_utils::channel::TrySend;
-use fuchsia_bluetooth::profile::{psm_from_protocol, Psm};
+use fidl_fuchsia_bluetooth_bredr as bredr;
+use fuchsia_async as fasync;
+use fuchsia_bluetooth::profile::{ProtocolDescriptor, Psm, psm_from_protocol};
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use futures::channel::mpsc;
-use futures::{select, StreamExt};
+use futures::{FutureExt, StreamExt, select};
 use log::{debug, error, info, warn};
 use profile_client::ProfileEvent;
 use std::convert::TryInto;
@@ -15,7 +17,6 @@ use std::default::Default;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use {fidl_fuchsia_bluetooth_bredr as bredr, fuchsia_async as fasync};
 
 use crate::peer_info::PeerInfo;
 
@@ -95,7 +96,10 @@ impl PeerTaskInner {
             let profile_event_option = self.profile_event_receiver.next().await;
             let profile_event = match profile_event_option {
                 None => {
-                    warn!("Profile event channel for peer {:} closed while waitng for search results.", self.peer_id);
+                    warn!(
+                        "Profile event channel for peer {:} closed while waitng for search results.",
+                        self.peer_id
+                    );
                     return Err(());
                 }
                 Some(pe) => pe,
@@ -242,7 +246,17 @@ impl PeerTaskInner {
     ) {
         debug!("Handling peer connected {:?} for peer {:}", protocol_descriptors, self.peer_id);
 
-        let protocol = protocol_descriptors.iter().map(Into::into).collect();
+        let Ok(protocol) = protocol_descriptors
+            .iter()
+            .map(ProtocolDescriptor::try_from)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            warn!(
+                "Got peer connected for peer {:} with invalid protocol descriptors {:?}",
+                self.peer_id, protocol_descriptors
+            );
+            return;
+        };
         match psm_from_protocol(&protocol) {
             Some(psm) if psm == Psm::HID_CONTROL => {
                 let was_set = self.control_channel.is_some();
@@ -277,7 +291,7 @@ impl PeerTaskInner {
         debug!("Creating channel to peer {:} with PSM {:}", self.peer_id, psm);
         let channel_parameters = bredr::ChannelParameters {
             channel_mode: None,
-            max_rx_sdu_size: None,
+            max_rx_packet_size: None,
             // TODO(https://fxbug.dev/42179174) Consider security requirements.
             security_requirements: None,
             // HID v1.1 5.2.7 The L2CAP Flush timeout parameter should be set to 0xFFFF.
@@ -302,7 +316,10 @@ impl PeerTaskInner {
                     Ok(chan)
                 }
                 Err(err) => {
-                    warn!("Unable to convert bredr::Channel {:#x} to peer {:} into Channel with error {:?}", psm, self.peer_id, err);
+                    warn!(
+                        "Unable to convert bredr::Channel {:#x} to peer {:} into Channel with error {:?}",
+                        psm, self.peer_id, err
+                    );
                     Err(())
                 }
             },

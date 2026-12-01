@@ -8,7 +8,6 @@ use fuchsia_bluetooth::types::PeerId;
 use futures::StreamExt;
 use log::{debug, error, info};
 use profile_client::{ProfileClient, ProfileEvent};
-use std::collections::hash_map::Entry;
 
 use crate::peer_task::PeerTask;
 
@@ -60,13 +59,10 @@ impl Peers {
     }
 
     fn make_task_if_nonexistent(&mut self, peer_id: PeerId) -> &mut PeerTask {
-        match self.peers.inner().entry(peer_id) {
-            Entry::Occupied(task_entry) => Ref::into_mut(task_entry),
-            Entry::Vacant(task_entry) => {
-                let task = PeerTask::spawn_new(peer_id, self.profile_proxy.clone());
-                task_entry.insert(Box::pin(task))
-            }
-        }
+        self.peers
+            .inner()
+            .entry(peer_id)
+            .or_insert_with(|| Box::pin(PeerTask::spawn_new(peer_id, self.profile_proxy.clone())))
     }
 
     #[cfg(test)]
@@ -79,9 +75,12 @@ impl Peers {
 mod tests {
     use super::*;
 
+    use crate::sdp_data::expected_protocols;
+    use crate::sdp_data::test::attributes;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use {fuchsia_async as fasync, test_profile_server};
+    use fuchsia_async as fasync;
+    use test_profile_server;
 
     #[fuchsia::test]
     fn search_result_creates_peer_task() {
@@ -96,7 +95,9 @@ mod tests {
 
         assert_eq!(peers.get_peer_map().inner().len(), 0);
 
-        // A service found event causes a task to be added to the peers map.
+        // A service found event with valid SDP data causes a task to be added to the peers map.
+        // The task stays alive waiting on an unanswered Profile.Connect, so the second event for
+        // PeerId(1) below lands in its mpsc::channel(0) sender slot instead of failing.
         {
             let peers_fut = Box::pin(peers.run());
 
@@ -104,7 +105,7 @@ mod tests {
             let (service_found_result, mut peers_fut) = run_while(
                 &mut exec,
                 peers_fut,
-                test_server.send_service_found(PeerId(1), None, Vec::new()),
+                test_server.send_service_found(PeerId(1), expected_protocols(), attributes()),
             );
             service_found_result.expect("Service found result");
 
@@ -119,7 +120,7 @@ mod tests {
             let (service_found_result, mut peers_fut) = run_while(
                 &mut exec,
                 peers_fut,
-                test_server.send_service_found(PeerId(1), None, Vec::new()),
+                test_server.send_service_found(PeerId(1), expected_protocols(), attributes()),
             );
             service_found_result.expect("Service found result");
 
@@ -134,7 +135,7 @@ mod tests {
             let (service_found_result, mut peers_fut) = run_while(
                 &mut exec,
                 peers_fut,
-                test_server.send_service_found(PeerId(2), None, Vec::new()),
+                test_server.send_service_found(PeerId(2), expected_protocols(), attributes()),
             );
             service_found_result.expect("Service found result");
 

@@ -4,8 +4,7 @@
 
 use anyhow::{Context as _, Error};
 use fidl_fuchsia_bluetooth_bredr as bredr;
-use fuchsia_component::server::ServiceObj;
-use log::{debug, error};
+use log::debug;
 use profile_client::ProfileClient;
 
 use crate::peers::Peers;
@@ -45,7 +44,7 @@ fn register_profile() -> anyhow::Result<(bredr::ProfileProxy, ProfileClient)> {
 
     // Register a search for remote peers that support BR/EDR HID.
     client
-        .add_search(bredr::ServiceClassProfileIdentifier::HumanInterfaceDevice, &[])
+        .add_search(bredr::ServiceClassProfileIdentifier::HumanInterfaceDevice, None)
         .context("Failed to search for peers supporting HID.")?;
 
     Ok((proxy, client))

@@ -9,10 +9,15 @@ use fidl_fuchsia_bluetooth_bredr as bredr;
 pub fn expected_protocols() -> Option<Vec<bredr::ProtocolDescriptor>> {
     Some(vec![
         bredr::ProtocolDescriptor {
-            protocol: bredr::ProtocolIdentifier::L2Cap,
-            params: vec![bredr::DataElement::Uint16(bredr::PSM_HID_CONTROL)], // PSM for control channel
+            protocol: Some(bredr::ProtocolIdentifier::L2Cap),
+            params: Some(vec![bredr::DataElement::Uint16(bredr::PSM_HID_CONTROL)]), // PSM for control channel
+            ..Default::default()
         },
-        bredr::ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::Hidp, params: vec![] },
+        bredr::ProtocolDescriptor {
+            protocol: Some(bredr::ProtocolIdentifier::Hidp),
+            params: Some(vec![]),
+            ..Default::default()
+        },
     ])
 }
 
@@ -24,7 +29,11 @@ pub mod test {
 
     macro_rules! make_attribute {
         ($ty: ident, $id: expr, $value: expr) => {
-            bredr::Attribute { id: $id, element: bredr::DataElement::$ty($value) }
+            bredr::Attribute {
+                id: Some($id),
+                element: Some(bredr::DataElement::$ty($value)),
+                ..Default::default()
+            }
         };
     }
 
@@ -42,7 +51,7 @@ pub mod test {
             make_attribute!(B, 0x20D, true),              // Normally connectable
             make_attribute!(B, 0x20E, false),             // Boot device
             make_attribute!(Uint16, 0x20F, 5),            // SSR max latency
-            make_attribute!(Uint16, 0210, 6),             // SSR min latency
+            make_attribute!(Uint16, 0x210, 6),            // SSR min latency
         ]
     }
 
@@ -78,7 +87,7 @@ pub mod test {
             make_attribute!(B, 0x20D, true),              // Normally connectable
             // Missing requirted attribute boot device
             make_attribute!(Uint16, 0x20F, 5), // Ssr max latency
-            make_attribute!(Uint16, 0210, 6),  // Ssr min latency
+            make_attribute!(Uint16, 0x210, 6), // Ssr min latency
         ]
     }
 

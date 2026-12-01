@@ -415,7 +415,7 @@ mod test {
     #[fuchsia::test]
     fn get_report() {
         test_roundtrip(
-            0b_0100_0101,
+            0b_0100_1001,
             MessageHeader::GetReport { has_size: true, report_type: ReportType::Input },
         )
     }
@@ -423,7 +423,7 @@ mod test {
     #[fuchsia::test]
     fn get_report_reserved_report_type() {
         test_parse_failure(
-            0b_0100_0100,
+            0b_0100_0000,
             MessageHeaderParseError {
                 error_type: MessageHeaderParseErrorType::Reserved,
                 field: MessageHeaderField::ReportType,
@@ -440,7 +440,7 @@ mod test {
     #[fuchsia::test]
     fn set_report_reserved_report_type() {
         test_parse_failure(
-            0b_0100_0100,
+            0b_0101_0000,
             MessageHeaderParseError {
                 error_type: MessageHeaderParseErrorType::Reserved,
                 field: MessageHeaderField::ReportType,
@@ -464,6 +464,6 @@ mod test {
 
     #[fuchsia::test]
     fn data() {
-        test_roundtrip(0b_1010_0001, MessageHeader::SetReport { report_type: ReportType::Input })
+        test_roundtrip(0b_1010_0001, MessageHeader::Data { report_type: DataReportType::Input })
     }
 }

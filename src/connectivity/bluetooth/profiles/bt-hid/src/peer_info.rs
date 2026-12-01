@@ -8,6 +8,7 @@ use fuchsia_bluetooth::types::PeerId;
 use log::{debug, info, warn};
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
+use std::fmt;
 
 use crate::descriptor::{DescriptorList, DescriptorReadError};
 use crate::sdp_data;
@@ -18,6 +19,15 @@ enum HidDataElementError {
     DataElementConversion(DataElementConversionError),
     // A more specific error describing a failure to read or parse a HID descriptor.
     DescriptorRead(DescriptorReadError),
+}
+
+impl fmt::Display for HidDataElementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DataElementConversion(err) => write!(f, "DataElementConversion({err:?})"),
+            Self::DescriptorRead(err) => write!(f, "DescriptorRead({err:?})"),
+        }
+    }
 }
 
 impl From<DataElementConversionError> for HidDataElementError {
@@ -184,7 +194,7 @@ impl PeerInfo {
 
         if let Err(err) = self.set_attribute(attribute_id, attribute) {
             warn!(
-                "Unable to read SDP attribute with ID {:?} from peer {:} with error {:?}",
+                "Unable to read SDP attribute with ID {:?} from peer {:} with error {}",
                 attribute_id, peer_id, err
             );
         }
@@ -207,7 +217,13 @@ impl PeerInfo {
 
         let mut peer_info: PeerInfo = Default::default();
         for attribute in attributes {
-            peer_info.get_attribute_id_and_set_attribute(attribute.into(), peer_id);
+            match Attribute::try_from(attribute) {
+                Ok(attribute) => peer_info.get_attribute_id_and_set_attribute(attribute, peer_id),
+                Err(err) => warn!(
+                    "Unable to parse SDP attribute {:?} from peer {:} with error {:?}",
+                    attribute, peer_id, err
+                ),
+            }
         }
 
         if !peer_info.is_complete() {

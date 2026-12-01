@@ -27,6 +27,7 @@ group("tests") {
     "bt-fastpair-provider:tests",
     "bt-hfp-audio-gateway:tests",
     "bt-hfp-hands-free:tests",
+    "bt-hid:tests",
     "bt-map-mce:tests",
     "bt-rfcomm:tests",
     "tests",
