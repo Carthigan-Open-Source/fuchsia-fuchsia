@@ -12,7 +12,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/serial/cpp/bind.h>
 
 namespace serial_port_visitor_dt {
 
@@ -138,7 +137,7 @@ zx::result<> SerialPortVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, ui
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.serial.Service"),
               // TODO(https://fxbug.dev/467370573): Temporary workaround for a composite issue.
               // Remove this once the composite issue is resolved.
-              fdf::MakeRejectBindRule(bind_fuchsia_serial::NAME, "bt-passthrough-hci"),
+              fdf::MakeRejectBindRule(bind_fuchsia::NAME, "bt-passthrough-hci"),
           },
       .properties =
           {
@@ -147,7 +146,7 @@ zx::result<> SerialPortVisitor::AddChildNodeSpec(fdf_devicetree::Node& child, ui
   }};
 
   if (uart_name) {
-    uart_node.properties().push_back(fdf::MakeProperty2(bind_fuchsia_serial::NAME, *uart_name));
+    uart_node.properties().push_back(fdf::MakeProperty2(bind_fuchsia::NAME, *uart_name));
   }
 
   child.AddNodeSpec(uart_node);

@@ -14,7 +14,6 @@
 #include <cstdint>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/serial/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "dts/serial-port-test.h"
@@ -81,7 +80,7 @@ TEST(SerialPortVisitorTest, TestMetadataAndBindProperty) {
     // 2nd parent is bt-uart.
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
         {{
-            fdf::MakeProperty2(bind_fuchsia_serial::NAME, TEST_NAME),
+            fdf::MakeProperty2(bind_fuchsia::NAME, TEST_NAME),
             fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.serial.Service"),
         }},
         (*mgr_request.parents2())[1].properties(), false));
@@ -91,7 +90,7 @@ TEST(SerialPortVisitorTest, TestMetadataAndBindProperty) {
             fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.serial.Service"),
             // TODO(https://fxbug.dev/467370573): Temporary workaround for a composite issue.
             // Remove this once the composite issue is resolved.
-            fdf::MakeRejectBindRule(bind_fuchsia_serial::NAME, "bt-passthrough-hci"),
+            fdf::MakeRejectBindRule(bind_fuchsia::NAME, "bt-passthrough-hci"),
         }},
         (*mgr_request.parents2())[1].bind_rules(), false));
   }

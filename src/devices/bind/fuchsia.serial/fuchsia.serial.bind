@@ -15,5 +15,3 @@ extend uint fuchsia.BIND_SERIAL_CLASS {
   // MCU serial connection
   MCU = 0x05,
 };
-
-string NAME;
