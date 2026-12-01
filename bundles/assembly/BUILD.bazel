@@ -1431,7 +1431,7 @@ assembly_input_bundle(
         {
             "set": "base",
             # Fallback driver for uart nodes.
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/serial:package",
+            "package_target": "//src/devices/serial/drivers/serial:package",
             "driver_components": ["meta/serial.cm"],
         },
     ],
