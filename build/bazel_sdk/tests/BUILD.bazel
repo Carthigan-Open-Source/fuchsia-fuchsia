@@ -30,6 +30,7 @@ test_suite(
         "//fuchsia/assembly:arch_arm64_board_configuration_test",
         "//fuchsia/assembly:arch_riscv64_board_configuration_test",
         "//fuchsia/assembly:arch_x64_board_configuration_test",
+        "//fuchsia/assembly:board_arch_cpu_tests",
         "//fuchsia/assembly:board_configuration_golden_test",
         "//fuchsia/assembly:board_input_bundle_golden_test",
         "//fuchsia/assembly:fuchsia_gen_android_starnix_container_test",
@@ -50,6 +51,7 @@ test_suite(
         "//fuchsia/assembly:product_ota_config_golden_test_channel_config",
         "//fuchsia/assembly:product_ota_config_golden_test_realm_a_tuf_repo",
         "//fuchsia/assembly:product_ota_config_golden_test_realm_b_tuf_repo",
+        "//fuchsia/assembly:target_cpu_tests",
         "//fuchsia/assembly:virtual_device_golden_test",
     ],
 )

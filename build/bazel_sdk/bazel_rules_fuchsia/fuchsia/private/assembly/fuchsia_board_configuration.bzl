@@ -323,8 +323,9 @@ _VALID_ARCHS = ["x64", "arm64", "riscv64"]
 def _arch_compatibility(arch, target_compatible_with):
     """Returns `target_compatible_with`, restricted to the given CPU architecture.
 
-    The cpu_* targets are config_setting_groups (they also match the legacy
-    --cpu flag), not constraint_values, so they can't be listed in
+    The target_cpu_* targets are config_setting_groups (they prioritize
+    --platforms when targeting Fuchsia and fall back to legacy --cpu flags on
+    non-Fuchsia hosts), not constraint_values, so they can't be listed in
     target_compatible_with directly.
 
     Args:
@@ -336,8 +337,13 @@ def _arch_compatibility(arch, target_compatible_with):
     """
     if type(arch) != "string" or arch not in _VALID_ARCHS:
         fail("`arch` must be one of {}, got: {}".format(_VALID_ARCHS, repr(arch)))
+
+    # target_cpu_<arch> prioritizes @platforms//cpu:* when targeting a Fuchsia
+    # platform (--platforms) and falls back to legacy --cpu flags only on
+    # non-Fuchsia host platforms, preventing --cpu=aarch64 on an x86_64 host
+    # from matching @platforms//cpu:x86_64.
     return (target_compatible_with or []) + select({
-        "@rules_fuchsia//fuchsia/constraints:cpu_" + arch: [],
+        "@rules_fuchsia//fuchsia/constraints:target_cpu_" + arch: [],
         "//conditions:default": ["@platforms//:incompatible"],
     })
 
@@ -360,8 +366,9 @@ def fuchsia_board_configuration(
         hardware_info: A dict for the hardware info.
         arch: Optional CPU architecture of the board ("x64", "arm64" or
             "riscv64"). When set, the board is only compatible with that CPU,
-            and so are all targets that depend on it. When unset, the
-            architecture is taken from the target platform.
+            and so are all targets that depend on it. When unset, it is
+            resolved from the Fuchsia target platform or legacy `--cpu` flags
+            on Linux/macOS hosts (and marked incompatible otherwise).
         target_compatible_with: The usual Bazel meaning. Combined with the
             restriction from `arch`, if set.
         **kwargs: Other attributes of the underlying rule.
@@ -371,10 +378,17 @@ def fuchsia_board_configuration(
     if arch != None:
         target_compatible_with = _arch_compatibility(arch, target_compatible_with)
     else:
+        target_compatible_with = (target_compatible_with or []) + select({
+            "@rules_fuchsia//fuchsia/constraints:target_cpu_" + a: []
+            for a in _VALID_ARCHS
+        } | {
+            "//conditions:default": ["@platforms//:incompatible"],
+        })
         arch = select({
-            "@rules_fuchsia//fuchsia/constraints:cpu_x64": "x64",
-            "@rules_fuchsia//fuchsia/constraints:cpu_arm64": "arm64",
-            "@rules_fuchsia//fuchsia/constraints:cpu_riscv64": "riscv64",
+            "@rules_fuchsia//fuchsia/constraints:target_cpu_" + a: a
+            for a in _VALID_ARCHS
+        } | {
+            "//conditions:default": "x64",
         })
 
     _fuchsia_board_configuration(

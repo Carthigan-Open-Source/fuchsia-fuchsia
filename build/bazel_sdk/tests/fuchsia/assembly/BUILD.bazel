@@ -48,9 +48,15 @@ load("//fuchsia/packaging/fuchsia_package:fuchsia_package_checker_test.bzl", "fu
 load(
     ":fuchsia_board_configuration_test.bzl",
     "fuchsia_board_arch_arm64_test",
+    "fuchsia_board_arch_cpu_flag_arm64_test",
+    "fuchsia_board_arch_cpu_flag_k8_on_arm64_host_test",
+    "fuchsia_board_arch_cpu_flag_riscv64_test",
     "fuchsia_board_arch_riscv64_test",
     "fuchsia_board_arch_x64_test",
+    "fuchsia_board_arch_x64_with_cpu_arm64_test",
     "fuchsia_board_configuration_test",
+    "fuchsia_board_expect_incompatible_cpu_arm64_test",
+    "fuchsia_board_expect_incompatible_cpu_arm_test",
     "fuchsia_hybrid_board_configuration_test",
 )
 load(":fuchsia_board_input_bundle_test.bzl", "fuchsia_board_input_bundle_test")
@@ -58,6 +64,7 @@ load(":fuchsia_partitions_configuration_test.bzl", "fuchsia_partitions_configura
 load(":fuchsia_product_configuration_test.bzl", "fuchsia_product_configuration_test", "fuchsia_product_ota_config_test")
 load(":fuchsia_product_test.bzl", "fuchsia_product_attrs_test")
 load(":fuchsia_virtual_device_test.bzl", "fuchsia_virtual_device_test")
+load(":target_cpu_test.bzl", "target_cpu_tests")
 
 HEAD_ABI_REVISION = [
     level.abi_revision
@@ -194,6 +201,27 @@ fuchsia_board_configuration_test(
     visibility = ["//visibility:public"],
 )
 
+# Shared synthetic Linux host platforms for hermetic legacy --cpu tests.
+platform(
+    name = "synthetic_linux_x64_platform",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+platform(
+    name = "synthetic_linux_arm64_platform",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:arm64",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+target_cpu_tests(name = "target_cpu_tests")
+
 # Tests for the `arch` argument, which restricts a board (and everything
 # built from it) to one CPU. See fuchsia_board_configuration_test.bzl for
 # what the fuchsia_board_arch_*_test rules check.
@@ -216,6 +244,23 @@ fuchsia_board_arch_x64_test(
     visibility = ["//visibility:public"],
 )
 
+fuchsia_board_arch_cpu_flag_k8_on_arm64_host_test(
+    name = "arch_x64_cpu_k8_board_configuration_test",
+    expected_arch = "x64",
+    target_under_test = ":arch_x64_board_configuration",
+)
+
+fuchsia_board_arch_x64_with_cpu_arm64_test(
+    name = "arch_x64_platforms_overrides_cpu_arm64_test",
+    expected_arch = "x64",
+    target_under_test = ":arch_x64_board_configuration",
+)
+
+fuchsia_board_expect_incompatible_cpu_arm64_test(
+    name = "arch_x64_incompatible_on_cpu_arm64_test",
+    target_under_test = ":arch_x64_board_configuration",
+)
+
 fuchsia_board_configuration(
     name = "arch_arm64_board_configuration",
     arch = "arm64",
@@ -231,6 +276,12 @@ fuchsia_board_arch_arm64_test(
     visibility = ["//visibility:public"],
 )
 
+fuchsia_board_arch_cpu_flag_arm64_test(
+    name = "arch_arm64_cpu_flag_board_configuration_test",
+    expected_arch = "arm64",
+    target_under_test = ":arch_arm64_board_configuration",
+)
+
 fuchsia_board_configuration(
     name = "arch_riscv64_board_configuration",
     arch = "riscv64",
@@ -244,6 +295,48 @@ fuchsia_board_arch_riscv64_test(
     expected_arch = "riscv64",
     target_under_test = ":arch_riscv64_board_configuration",
     visibility = ["//visibility:public"],
+)
+
+fuchsia_board_arch_cpu_flag_riscv64_test(
+    name = "arch_riscv64_cpu_flag_board_configuration_test",
+    expected_arch = "riscv64",
+    target_under_test = ":arch_riscv64_board_configuration",
+)
+
+fuchsia_board_configuration(
+    name = "arch_unset_board_configuration",
+    board_name = "arch_unset",
+    tags = ["manual"],
+    version = "fake_version_123",
+)
+
+fuchsia_board_arch_cpu_flag_k8_on_arm64_host_test(
+    name = "arch_unset_cpu_k8_board_configuration_test",
+    expected_arch = "x64",
+    target_under_test = ":arch_unset_board_configuration",
+)
+
+fuchsia_board_arch_cpu_flag_arm64_test(
+    name = "arch_unset_cpu_arm64_board_configuration_test",
+    expected_arch = "arm64",
+    target_under_test = ":arch_unset_board_configuration",
+)
+
+fuchsia_board_arch_cpu_flag_riscv64_test(
+    name = "arch_unset_cpu_riscv64_board_configuration_test",
+    expected_arch = "riscv64",
+    target_under_test = ":arch_unset_board_configuration",
+)
+
+fuchsia_board_arch_x64_with_cpu_arm64_test(
+    name = "arch_unset_platforms_x64_with_cpu_arm64_test",
+    expected_arch = "x64",
+    target_under_test = ":arch_unset_board_configuration",
+)
+
+fuchsia_board_expect_incompatible_cpu_arm_test(
+    name = "arch_unset_incompatible_on_unsupported_cpu_arm_test",
+    target_under_test = ":arch_unset_board_configuration",
 )
 
 filegroup(
@@ -280,6 +373,11 @@ fuchsia_board_arch_x64_test(
     visibility = ["//visibility:public"],
 )
 
+fuchsia_board_expect_incompatible_cpu_arm64_test(
+    name = "prebuilt_arch_x64_incompatible_on_cpu_arm64_test",
+    target_under_test = ":prebuilt_arch_x64_board_config",
+)
+
 fuchsia_prebuilt_board_configuration(
     name = "prebuilt_arch_arm64_board_config",
     arch = "arm64",
@@ -293,6 +391,11 @@ fuchsia_board_arch_arm64_test(
     visibility = ["//visibility:public"],
 )
 
+fuchsia_board_arch_cpu_flag_arm64_test(
+    name = "prebuilt_arch_arm64_cpu_flag_board_configuration_test",
+    target_under_test = ":prebuilt_arch_arm64_board_config",
+)
+
 fuchsia_prebuilt_board_configuration(
     name = "prebuilt_arch_riscv64_board_config",
     arch = "riscv64",
@@ -303,6 +406,25 @@ fuchsia_prebuilt_board_configuration(
 fuchsia_board_arch_riscv64_test(
     name = "prebuilt_arch_riscv64_board_configuration_test",
     target_under_test = ":prebuilt_arch_riscv64_board_config",
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "board_arch_cpu_tests",
+    tests = [
+        ":arch_arm64_cpu_flag_board_configuration_test",
+        ":arch_riscv64_cpu_flag_board_configuration_test",
+        ":arch_unset_cpu_arm64_board_configuration_test",
+        ":arch_unset_cpu_k8_board_configuration_test",
+        ":arch_unset_cpu_riscv64_board_configuration_test",
+        ":arch_unset_incompatible_on_unsupported_cpu_arm_test",
+        ":arch_unset_platforms_x64_with_cpu_arm64_test",
+        ":arch_x64_cpu_k8_board_configuration_test",
+        ":arch_x64_incompatible_on_cpu_arm64_test",
+        ":arch_x64_platforms_overrides_cpu_arm64_test",
+        ":prebuilt_arch_arm64_cpu_flag_board_configuration_test",
+        ":prebuilt_arch_x64_incompatible_on_cpu_arm64_test",
+    ],
     visibility = ["//visibility:public"],
 )
 
