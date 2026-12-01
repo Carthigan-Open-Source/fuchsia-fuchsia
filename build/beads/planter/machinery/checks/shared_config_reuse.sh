@@ -32,11 +32,15 @@ set -euo pipefail
 #    being exported from its `.gni` file via
 #    `generated_file("gn_build_variables_for_bazel")` in
 #    `//build/bazel/BUILD.gn` and loaded from `@fuchsia_build_info//:args.bzl`
-#    with bidirectional `LINT.IfChange` / `LINT.ThenChange` comments.
+#    (with bidirectional scoped `LINT.IfChange` / `LINT.ThenChange` comments
+#    required on exports added or modified by the change; pre-existing untouched
+#    upstream exports are exempt because migration tasks cannot edit `//build/`
+#    or `.gni` definitions).
 #
 # All findings are change-wide, so with several target directories only the run
 # for the first one reports.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
@@ -47,8 +51,9 @@ if [[ -n "$TARGET_DIR" && -n "$first_dir" && "$TARGET_DIR" != "$first_dir" ]]; t
   exit 0
 fi
 
-python3 - "$WORKDIR" "$TARGET_DIRS" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIRS" "$SCRIPT_DIR" <<'PYEOF'
 import ast
+import collections
 import json
 import math
 import os
@@ -56,10 +61,20 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, sys.argv[3])
+import planter_check_lib as pcl
+
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2] if len(sys.argv) > 2 else ""
-target_dirs = [d.strip().strip("/") for d in re.split(r"[\s,]+", raw_dirs) if d.strip().strip("/")]
-change_base = (os.environ.get("PLANTER_RESOLVED_CHANGE_BASE") or os.environ.get("PLANTER_CHANGE_BASE") or "HEAD").strip()
+target_dirs = pcl.with_relocated_target_dirs(
+    workdir, pcl.parse_target_dirs(raw_dirs, workdir)
+)
+raw_base = (
+    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE")
+    or os.environ.get("PLANTER_CHANGE_BASE")
+    or None
+)
+change_base = pcl.resolve_change_base(workdir, raw_base, target_dirs=target_dirs)
 
 LINTS_PKG = "build/config/rust/lints"
 BAZEL_BUILD_FILES = ("BUILD.bazel", "BUILD")
@@ -104,12 +119,10 @@ def parse(text, rel):
         return None
 
 
-_env_changed = os.environ.get("PLANTER_CHANGED_FILES")
-if _env_changed is not None:
-    touched = {l.strip() for l in _env_changed.splitlines() if l.strip()}
-else:
-    touched = set(git_lines(["diff", "--name-only", change_base]))
-    touched.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
+# Track files actually modified or added by the change separately from build
+# files discovered by walking target_dirs.
+git_touched = set(pcl.changed_files(workdir, change_base, target_dirs=target_dirs))
+touched = set(git_touched)
 for td in target_dirs:
     td_abs = os.path.join(workdir, td)
     if not os.path.isdir(td_abs):
@@ -435,6 +448,40 @@ for rel in touched:
             scan.add(os.path.join(d, f) if d else f)
 
 THEN_RE = re.compile(r"LINT\.ThenChange\(")
+IF_MARKER_RE = re.compile(r"^\s*(?:#|//)\s*LINT\.IfChange(?:\([^)]*\))?", re.M)
+THEN_MARKER_RE = re.compile(r"^\s*(?:#|//)\s*LINT\.ThenChange\(", re.M)
+
+
+def parse_ifttt_blocks(text):
+    """Returns [(if_line, then_line, [(then_line, item), ...])] for paired IFTTT blocks."""
+    if not text:
+        return []
+    events = []
+    for m in IF_MARKER_RE.finditer(text):
+        events.append((m.start(), "if", m))
+    for m in THEN_MARKER_RE.finditer(text):
+        events.append((m.start(), "then", m))
+    events.sort(key=lambda e: e[0])
+
+    open_ifs = []
+    blocks = []
+    for _, kind, m in events:
+        line = text.count("\n", 0, m.start()) + 1
+        if kind == "if":
+            open_ifs.append(line)
+        else:
+            end = text.find(")", m.end())
+            if end < 0 or not open_ifs:
+                continue
+            if_line = open_ifs.pop()
+            arg = re.sub(r"\n\s*(#|//)[ \t]*", "\n", text[m.end() : end])
+            items = []
+            for raw_item in re.split(r"[,\s]+", arg):
+                item = raw_item.strip().strip("\"'")
+                if item:
+                    items.append((line, item))
+            blocks.append((if_line, line, items))
+    return blocks
 
 
 def then_change_items(text):
@@ -556,20 +603,16 @@ def infer_gn_arg_type(rhs):
     return "string"
 
 
-def parse_gn_declare_args(text):
-    """Returns {arg_name: (line_no, rhs_str, has_if_then_build_bazel)}."""
+def parse_gn_declare_args(text, decl_rel=""):
+    """Returns {arg_name: (line_no, rhs_str, bb_then_items)}."""
     if not text:
         return {}
     code = strip_gn_comments(text)
+    ifttt_blocks = parse_ifttt_blocks(text)
     out = {}
     for m in re.finditer(r"\bdeclare_args\s*\(\s*\)\s*\{", code):
         brace_open = m.end() - 1
         brace_close = find_closing_brace(code, brace_open)
-        raw_block = text[m.start() : brace_close + 1]
-        has_lint = (
-            "LINT.IfChange" in raw_block
-            and bool(re.search(r"LINT\.ThenChange\(\s*//build/bazel/BUILD\.gn", raw_block))
-        )
         body = code[brace_open + 1 : brace_close]
         base_line = code.count("\n", 0, brace_open + 1) + 1
         depth = 0
@@ -577,14 +620,24 @@ def parse_gn_declare_args(text):
             if depth == 0:
                 am = re.match(r"^\s*([A-Za-z_]\w*)\s*=\s*(.+?)\s*$", line)
                 if am:
-                    out[am.group(1)] = (base_line + rel_idx, am.group(2), has_lint)
+                    arg_line = base_line + rel_idx
+                    bb_then = [
+                        (t_line, item)
+                        for if_line, then_line, block_items in ifttt_blocks
+                        if if_line <= arg_line <= then_line
+                        for t_line, item in block_items
+                        if split_item(item, decl_rel)[0] == "build/bazel/BUILD.gn"
+                    ]
+                    out[am.group(1)] = (arg_line, am.group(2), bb_then)
             depth += line.count("{") - line.count("}")
     return out
 
 
-def parse_exported_gn_args():
+# Parse exported GN build arguments and their IFTTT marker presence from build/bazel/BUILD.gn.
+def parse_exported_gn_args(bb_text=None):
     """Returns {arg_name: (decl_rel, has_lint_pair)} from //build/bazel/BUILD.gn."""
-    bb_text = read("build/bazel/BUILD.gn")
+    if bb_text is None:
+        bb_text = read("build/bazel/BUILD.gn")
     if not bb_text:
         return {}
     code = strip_gn_comments(bb_text)
@@ -596,15 +649,20 @@ def parse_exported_gn_args():
     block_text = bb_text[brace_open + 1 : brace_close]
     exported = {}
     decl_iter = list(re.finditer(r'\bdeclaration\s*=\s*"([^"]+)"', block_text))
+    then_re = re.compile(r"LINT\.ThenChange\([^)]*\)")
     for idx, dm in enumerate(decl_iter):
         decl_val = dm.group(1).lstrip("/")
-        seg_start = max(0, dm.start() - 120)
+        prev_floor = decl_iter[idx - 1].end() if idx > 0 else 0
+        for prev_tm in then_re.finditer(block_text, prev_floor, dm.start()):
+            prev_floor = prev_tm.end()
+        seg_start = max(prev_floor, dm.start() - 160)
         seg_end = decl_iter[idx + 1].start() if idx + 1 < len(decl_iter) else len(block_text)
         seg = block_text[seg_start:seg_end]
-        has_if = "LINT.IfChange" in block_text[max(0, dm.start() - 120) : dm.end()]
-        has_then = bool(
-            re.search(r"LINT\.ThenChange\(\s*//" + re.escape(decl_val) + r"(?:[:)\s])", seg)
+        then_m = re.search(
+            r"LINT\.ThenChange\([^)]*//" + re.escape(decl_val) + r"(?:[:),\s])", seg
         )
+        has_if = bool(then_m and "LINT.IfChange" in seg[: then_m.start()])
+        has_then = bool(then_m)
         for nm in re.finditer(r'\bname\s*=\s*"([^"]+)"', block_text[dm.end() : seg_end]):
             exported[nm.group(1)] = (decl_val, has_if and has_then)
     return exported
@@ -645,14 +703,128 @@ for d in sorted(pkg_dirs):
 declared_args = {}
 for grel in sorted(gn_arg_files, key=lambda p: (0 if p.endswith(".gni") else 1, p)):
     cur_txt = read(grel)
-    parsed = parse_gn_declare_args(cur_txt) if cur_txt is not None else {}
+    parsed = parse_gn_declare_args(cur_txt, grel) if cur_txt is not None else {}
     if not parsed and grel in touched:
-        parsed = parse_gn_declare_args(git(["show", f"{change_base}:{grel}"]))
-    for aname, (aline, arhs, alint) in parsed.items():
+        parsed = parse_gn_declare_args(git(["show", f"{change_base}:{grel}"]), grel)
+    for aname, (aline, arhs, abb_then) in parsed.items():
         if aname not in declared_args or (declared_args[aname][0].endswith("BUILD.gn") and grel.endswith(".gni")):
-            declared_args[aname] = (grel, aline, arhs, alint)
+            declared_args[aname] = (grel, aline, arhs, abb_then)
 
 exported_gn_args = parse_exported_gn_args()
+_base_ifttt_state = {}
+_base_gni_cache = {}
+
+
+# Lazily load the change-base contents and parsed exports of build/bazel/BUILD.gn.
+def _get_base_exported_gn_args():
+    if "bb" not in _base_ifttt_state:
+        bb_txt = git(["show", f"{change_base}:build/bazel/BUILD.gn"]) or ""
+        _base_ifttt_state["bb"] = (bb_txt, parse_exported_gn_args(bb_txt))
+    return _base_ifttt_state["bb"]
+
+
+# Lazily load the change-base contents and parsed declare_args() of a GN file.
+def _get_base_gn_decls(grel):
+    if grel not in _base_gni_cache:
+        txt = git(["show", f"{change_base}:{grel}"]) or ""
+        _base_gni_cache[grel] = (txt, parse_gn_declare_args(txt, grel))
+    return _base_gni_cache[grel]
+
+
+# Audit bidirectional LINT.IfChange / LINT.ThenChange scoping on GN build arg exports
+# added or modified by the current change, skipping pre-existing untouched exports
+# because migration tasks may not modify //build/ or .gni definitions.
+def _audit_exported_gn_arg_ifttt(sym, decl_info, exp_decl, bb_has_lint):
+    decl_rel, decl_line, _, gni_bb_then = decl_info
+    if decl_rel not in git_touched and "build/bazel/BUILD.gn" not in git_touched:
+        return
+
+    base_bb_text, base_exported = _get_base_exported_gn_args()
+    _, base_decls = _get_base_gn_decls(decl_rel)
+    was_preexisting_pair = sym in base_decls and sym in base_exported
+    base_sym_bb_then = base_decls[sym][2] if sym in base_decls else []
+    planter_scope_note = (
+        " (Planter migration tasks may not modify '//build/' or `.gni` files; "
+        "revert unauthorized edits to those files, or abort with "
+        "`macro_change_needed: true` and `macro_handoff_markdown` in "
+        "`CoderReport` if a prerequisite export CL is needed.)"
+    )
+
+    if not gni_bb_then:
+        if not (was_preexisting_pair and not base_sym_bb_then):
+            msg = (
+                f"GN build argument `{sym}` in '{decl_rel}' is exported to Bazel in "
+                "'build/bazel/BUILD.gn' but is missing `# LINT.IfChange` / "
+                f"`# LINT.ThenChange(//build/bazel/BUILD.gn:{sym})` inside "
+                "`declare_args()`."
+            )
+            rem = (
+                f"Wrap `{sym} = ...` in '{decl_rel}' with `# LINT.IfChange` and "
+                f"`# LINT.ThenChange(//build/bazel/BUILD.gn:{sym})`, and name the "
+                f"export block's marker in 'build/bazel/BUILD.gn' "
+                f"`# LINT.IfChange({sym})`.{planter_scope_note}"
+            )
+            emit("missing_gn_build_arg_ifttt", "error", decl_rel, decl_line, msg, rem)
+    else:
+        bb_all = read("build/bazel/BUILD.gn") or ""
+        base_bb_counts = collections.Counter(
+            split_item(item, decl_rel) for _, item in base_sym_bb_then
+        )
+        for t_line, item in gni_bb_then:
+            norm_item = split_item(item, decl_rel)
+            _, lbl = norm_item
+            if lbl and re.search(
+                r"LINT\.IfChange\(\s*" + re.escape(lbl) + r"\s*\)", bb_all
+            ):
+                continue
+            if (
+                was_preexisting_pair
+                and base_bb_counts[norm_item] > 0
+                and not (
+                    lbl
+                    and re.search(
+                        r"LINT\.IfChange\(\s*" + re.escape(lbl) + r"\s*\)",
+                        base_bb_text,
+                    )
+                )
+            ):
+                base_bb_counts[norm_item] -= 1
+                continue
+            detail = (
+                f"names a label with no matching `LINT.IfChange({lbl})` in "
+                "'build/bazel/BUILD.gn'."
+                if lbl
+                else "is unscoped: 'build/bazel/BUILD.gn' holds much unrelated "
+                "content, so the pair must point at the specific export block "
+                "via a named label."
+            )
+            msg = (
+                f"`LINT.ThenChange({item})` in '{decl_rel}' (exporting `{sym}`) "
+                f"{detail}"
+            )
+            rem = (
+                f"Change it to `# LINT.ThenChange(//build/bazel/BUILD.gn:{sym})` "
+                f"and change the export block's `# LINT.IfChange` (above "
+                f"`declaration = \"//{exp_decl}\"`) in 'build/bazel/BUILD.gn' to "
+                f"`# LINT.IfChange({sym})` (one label per export block; its "
+                f"`# LINT.ThenChange(//{exp_decl})` back to the small .gni may "
+                f"stay unscoped).{planter_scope_note}"
+            )
+            emit("unscoped_gn_build_arg_ifttt", "error", decl_rel, t_line, msg, rem)
+
+    if not bb_has_lint:
+        if not (was_preexisting_pair and not base_exported[sym][1]):
+            msg = (
+                f"Export block for `{sym}` (`declaration = \"//{exp_decl}\"`) in "
+                "'build/bazel/BUILD.gn' is missing `# LINT.IfChange` / "
+                f"`# LINT.ThenChange(//{exp_decl})`."
+            )
+            rem = (
+                f"Wrap the `declaration = \"//{exp_decl}\"` export block in "
+                "'build/bazel/BUILD.gn' with `# LINT.IfChange` and "
+                f"`# LINT.ThenChange(//{exp_decl})`.{planter_scope_note}"
+            )
+            emit("missing_gn_build_arg_ifttt", "error", "build/bazel/BUILD.gn", 1, msg, rem)
 
 
 def gn_arg_remediation(aname, decl_rel, rhs, pkg):
@@ -750,52 +922,7 @@ for rel in sorted(changed):
                         )
                     elif decl_info:
                         exp_decl, bb_has_lint = exported_gn_args[sym]
-                        gni_has_lint = decl_info[3]
-                        if not gni_has_lint:
-                            emit(
-                                "missing_gn_build_arg_ifttt", "error", decl_rel, decl_info[1],
-                                f"GN build argument `{sym}` in '{decl_rel}' is exported to Bazel in "
-                                "'build/bazel/BUILD.gn' but is missing `# LINT.IfChange` / "
-                                f"`# LINT.ThenChange(//build/bazel/BUILD.gn:{sym})` inside `declare_args()`.",
-                                f"Wrap `{sym} = ...` in '{decl_rel}' with `# LINT.IfChange` and "
-                                f"`# LINT.ThenChange(//build/bazel/BUILD.gn:{sym})`, and name the export "
-                                f"block's marker in 'build/bazel/BUILD.gn' `# LINT.IfChange({sym})`.",
-                            )
-                        elif decl_rel in touched:
-                            # 5c. A LINT pair added/edited by the change must scope its ThenChange into
-                            #     the large, shared //build/bazel/BUILD.gn with a named label.
-                            bb_all = read("build/bazel/BUILD.gn") or ""
-                            for tm in re.finditer(
-                                r"LINT\.ThenChange\(\s*//build/bazel/BUILD\.gn(?::([\w.-]+))?\s*\)",
-                                read(decl_rel) or "",
-                            ):
-                                lbl = tm.group(1)
-                                t_line = (read(decl_rel) or "").count("\n", 0, tm.start()) + 1
-                                if lbl and re.search(r"LINT\.IfChange\(\s*" + re.escape(lbl) + r"\s*\)", bb_all):
-                                    continue
-                                emit(
-                                    "unscoped_gn_build_arg_ifttt", "error", decl_rel, t_line,
-                                    f"`LINT.ThenChange(//build/bazel/BUILD.gn{':' + lbl if lbl else ''})` in "
-                                    f"'{decl_rel}' (exporting `{sym}`) "
-                                    + ("names a label with no matching `LINT.IfChange(" + lbl + ")` in "
-                                       "'build/bazel/BUILD.gn'." if lbl else
-                                       "is unscoped: 'build/bazel/BUILD.gn' holds much unrelated content, so "
-                                       "the pair must point at the specific export block via a named label."),
-                                    f"Change it to `# LINT.ThenChange(//build/bazel/BUILD.gn:{sym})` and change "
-                                    f"the export block's `# LINT.IfChange` (above `declaration = \"//{exp_decl}\"`) "
-                                    f"in 'build/bazel/BUILD.gn' to `# LINT.IfChange({sym})` (one label per export "
-                                    "block; its `# LINT.ThenChange(//" + exp_decl + ")` back to the small .gni "
-                                    "may stay unscoped).",
-                                )
-                        if not bb_has_lint:
-                            emit(
-                                "missing_gn_build_arg_ifttt", "error", "build/bazel/BUILD.gn", 1,
-                                f"Export block for `{sym}` (`declaration = \"//{exp_decl}\"`) in "
-                                "'build/bazel/BUILD.gn' is missing `# LINT.IfChange` / "
-                                f"`# LINT.ThenChange(//{exp_decl})`.",
-                                f"Wrap the `declaration = \"//{exp_decl}\"` export block in 'build/bazel/BUILD.gn' "
-                                f"with `# LINT.IfChange` and `# LINT.ThenChange(//{exp_decl})`.",
-                            )
+                        _audit_exported_gn_arg_ifttt(sym, decl_info, exp_decl, bb_has_lint)
 
 # 6. Check IFTTT LINT markers on dual-maintained build_flags() and GN config() definitions.
 def check_build_flags_ifttt():
