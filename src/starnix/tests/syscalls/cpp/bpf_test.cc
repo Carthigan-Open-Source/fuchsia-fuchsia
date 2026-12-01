@@ -265,6 +265,25 @@ class BpfTestBase : public testing::Test {
     return fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr));
   }
 
+  void ExpectUncheckedSkbSkAccessRejected(uint32_t prog_type) {
+    // Dereferencing skb->sk without a null check must be rejected by the verifier.
+    bpf_insn unchecked_sk_prog[] = {
+        bpf_insn{
+            .code = BPF_LDX | BPF_MEM | BPF_DW,
+            .dst_reg = 1,
+            .src_reg = 1,
+            .off = static_cast<int16_t>(offsetof(__sk_buff, sk)),
+            .imm = 0,
+        },
+        BPF_LOAD_OFFSET(0, 1, static_cast<int16_t>(offsetof(bpf_sock, family))),
+        BPF_MOV_IMM(0, 0),
+        BPF_RETURN(),
+    };
+    fbl::unique_fd prog_fd =
+        TryLoadProgram(unchecked_sk_prog, std::size(unchecked_sk_prog), prog_type, 0);
+    EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EACCES));
+  }
+
   fbl::unique_fd CreateMap(uint32_t type, uint32_t key_size, uint32_t value_size,
                            uint32_t max_entries, uint32_t flags = 0) {
     auto fd = TryCreateMap(type, key_size, value_size, max_entries, flags);
@@ -1882,6 +1901,132 @@ TEST_F(BpfTestBase, NarrowScalarLoadMasksBounds) {
   fbl::unique_fd pkt_prog_fd = TryLoadProgram(packet_narrow_prog, std::size(packet_narrow_prog),
                                               BPF_PROG_TYPE_SOCKET_FILTER, 0);
   EXPECT_THAT(pkt_prog_fd.get(), SyscallFailsWithErrno(EACCES));
+}
+
+TEST_F(BpfTestBase, SchedClsAndActSkbSkAccess) {
+  bpf_insn sk_prog[] = {
+      // r1 = *(uint64_t*)(r1 + offsetof(__sk_buff, sk))
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_DW,
+          .dst_reg = 1,
+          .src_reg = 1,
+          .off = static_cast<int16_t>(offsetof(__sk_buff, sk)),
+          .imm = 0,
+      },
+      // if r1 == 0 goto +1
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 1,
+          .src_reg = 0,
+          .off = 1,
+          .imm = 0,
+      },
+      // r0 = *(uint32_t*)(r1 + offsetof(bpf_sock, family))
+      BPF_LOAD_OFFSET(0, 1, static_cast<int16_t>(offsetof(bpf_sock, family))),
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+
+  for (uint32_t prog_type : {BPF_PROG_TYPE_SCHED_CLS, BPF_PROG_TYPE_SCHED_ACT}) {
+    SCOPED_TRACE(prog_type);
+    fbl::unique_fd prog_fd = TryLoadProgram(sk_prog, std::size(sk_prog), prog_type, 0);
+    ASSERT_THAT(prog_fd.get(), SyscallSucceeds());
+    EXPECT_GT(BpfGetProgId(prog_fd.get()), 0);
+  }
+}
+
+TEST_F(BpfTestBase, SchedActUncheckedSkbSkAccessRejected) {
+  ExpectUncheckedSkbSkAccessRejected(BPF_PROG_TYPE_SCHED_ACT);
+}
+
+TEST_F(BpfTestBase, SchedClsUncheckedSkbSkAccessRejected) {
+  ExpectUncheckedSkbSkAccessRejected(BPF_PROG_TYPE_SCHED_CLS);
+}
+
+TEST_F(BpfTestBase, SchedClsAndActSkStorageGet) {
+  struct SkStorageBtf {
+    btf_header header;
+    btf_type int_type;
+    uint32_t int_encoding;
+    char str_section[5];
+  } __attribute__((packed));
+
+  constexpr SkStorageBtf kSkStorageBtf = {
+      .header =
+          {
+              .magic = BTF_MAGIC,
+              .version = BTF_VERSION,
+              .flags = 0,
+              .hdr_len = sizeof(btf_header),
+              .type_off = 0,
+              .type_len = sizeof(btf_type) + sizeof(uint32_t),
+              .str_off = sizeof(btf_type) + sizeof(uint32_t),
+              .str_len = sizeof(kSkStorageBtf.str_section),
+          },
+      .int_type =
+          {
+              .name_off = 1,
+              .info = static_cast<uint32_t>(BTF_KIND_INT) << 24,
+              .size = sizeof(int),
+          },
+      .int_encoding = (static_cast<uint32_t>(BTF_INT_SIGNED) << 24) | 32u,
+      .str_section = {'\0', 'i', 'n', 't', '\0'},
+  };
+
+  bpf_attr btf_attr = {};
+  btf_attr.btf = reinterpret_cast<uint64_t>(&kSkStorageBtf);
+  btf_attr.btf_size = sizeof(kSkStorageBtf);
+  fbl::unique_fd btf_fd(bpf(BPF_BTF_LOAD, &btf_attr));
+  ASSERT_THAT(btf_fd.get(), SyscallSucceeds());
+
+  bpf_attr map_attr = {};
+  map_attr.map_type = BPF_MAP_TYPE_SK_STORAGE;
+  map_attr.key_size = sizeof(int);
+  map_attr.value_size = sizeof(int);
+  map_attr.max_entries = 0;
+  map_attr.map_flags = BPF_F_NO_PREALLOC;
+  map_attr.btf_fd = static_cast<uint32_t>(btf_fd.get());
+  map_attr.btf_key_type_id = 1;
+  map_attr.btf_value_type_id = 1;
+  fbl::unique_fd sk_map(bpf(BPF_MAP_CREATE, &map_attr));
+  ASSERT_THAT(sk_map.get(), SyscallSucceeds());
+
+  bpf_insn sk_storage_prog[] = {
+      // r2 = *(uint64_t*)(r1 + offsetof(__sk_buff, sk))
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_DW,
+          .dst_reg = 2,
+          .src_reg = 1,
+          .off = static_cast<int16_t>(offsetof(__sk_buff, sk)),
+          .imm = 0,
+      },
+      // if r2 == 0 goto +5
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 5,
+          .imm = 0,
+      },
+      // r1 = sk_map (2 insns)
+      BPF_LOAD_MAP(1, sk_map.get()),
+      // r3 = 0 (value = nullptr)
+      BPF_MOV_IMM(3, 0),
+      // r4 = 0 (flags)
+      BPF_MOV_IMM(4, 0),
+      // r0 = bpf_sk_storage_get(r1, r2, r3, r4)
+      BPF_CALL_EXTERNAL(BPF_FUNC_sk_storage_get),
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+
+  for (uint32_t prog_type : {BPF_PROG_TYPE_SCHED_CLS, BPF_PROG_TYPE_SCHED_ACT}) {
+    SCOPED_TRACE(prog_type);
+    fbl::unique_fd prog_fd =
+        TryLoadProgram(sk_storage_prog, std::size(sk_storage_prog), prog_type, 0);
+    ASSERT_THAT(prog_fd.get(), SyscallSucceeds());
+    EXPECT_GT(BpfGetProgId(prog_fd.get()), 0);
+  }
 }
 
 class BpfMapCapabilityTest

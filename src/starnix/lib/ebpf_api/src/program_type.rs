@@ -636,6 +636,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     ProgramType::CgroupSock,
                     ProgramType::CgroupSockopt,
                     ProgramType::CgroupSockAddr,
+                    ProgramType::SchedAct,
+                    ProgramType::SchedCls,
                 ]
                 .into(),
                 HelperDefinition {
@@ -1130,7 +1132,17 @@ pub static SCHED_ARG_TYPE: LazyLock<Type> = LazyLock::new(|| {
             array_end_32_field(offset_of!(__sk_buff, data_end), data_id),
             scalar_u32_field(offset_of!(__sk_buff, napi_id)),
             scalar_u32_field(offset_of!(__sk_buff, data_meta)),
-            scalar_range(offset_of!(__sk_buff, tstamp), size_of::<__sk_buff>()),
+            scalar_u64_field(offset_of!(__sk_buff, tstamp)),
+            scalar_u32_field(offset_of!(__sk_buff, wire_len)),
+            scalar_u32_field(offset_of!(__sk_buff, gso_segs)),
+            // `sk` field
+            nullable_ptr_to_mem_field::<bpf_sock>(
+                offset_of!(__sk_buff, __bindgen_anon_2.sk),
+                BPF_SOCK_ID.clone(),
+            ),
+            scalar_u32_field(offset_of!(__sk_buff, gso_size)),
+            scalar_field(offset_of!(__sk_buff, tstamp_type), size_of::<u8>()),
+            scalar_u64_field(offset_of!(__sk_buff, hwtstamp)),
         ],
     )
 });
@@ -1970,6 +1982,11 @@ pub const SOCKET_FILTER_CBPF_CONFIG: CbpfConfig = CbpfConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ebpf::{
+        BPF_ALU64, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT, BPF_JEQ, BPF_JMP, BPF_LDDW, BPF_LDX, BPF_MEM,
+        BPF_MOV, BPF_PSEUDO_MAP_IDX, BPF_SRC_IMM, BPF_W, EbpfInstruction, MapFlags,
+        NullVerifierLogger, verify_program,
+    };
 
     #[test]
     fn test_invalid_program_type() {
@@ -2007,5 +2024,132 @@ mod tests {
     #[test]
     fn test_helper_definitions() {
         assert!(!BPF_HELPERS_DEFINITIONS.is_empty());
+    }
+
+    #[test]
+    fn test_sched_cls_and_act_verify_sk_storage_get_and_sk_field() {
+        let sk_map_schema = MapSchema {
+            map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
+            key_size: size_of::<i32>() as u32,
+            value_size: size_of::<u64>() as u32,
+            max_entries: 0,
+            flags: MapFlags::NoPrealloc,
+        };
+        let tstamp_off = offset_of!(__sk_buff, tstamp) as i16;
+        let sk_off = offset_of!(__sk_buff, __bindgen_anon_2.sk) as i16;
+        let gso_size_off = offset_of!(__sk_buff, gso_size) as i16;
+        let tstamp_type_off = offset_of!(__sk_buff, tstamp_type) as i16;
+        let family_off = offset_of!(bpf_sock, family) as i16;
+
+        let valid_prog = vec![
+            // Adjacent scalar fields before and after `sk` remain readable scalars.
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, tstamp_off, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 2, 1, gso_size_off, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_B, 2, 1, tstamp_type_off, 0),
+            // r2 = skb->sk (nullable bpf_sock*)
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, sk_off, 0),
+            // if r2 == 0 goto +6
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_SRC_IMM, 2, 0, 6, 0),
+            // r0 = r2->family
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 2, family_off, 0),
+            // r1 = map_idx(0) (2 insns)
+            EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_IDX, 0, 0),
+            EbpfInstruction::new(0, 0, 0, 0, 0),
+            // r3 = 0, r4 = 0
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 3, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 4, 0, 0, 0),
+            // r0 = bpf_sk_storage_get(r1, r2, r3, r4)
+            EbpfInstruction::new(
+                BPF_JMP | BPF_CALL,
+                0,
+                0,
+                0,
+                bpf_func_id_BPF_FUNC_sk_storage_get as i32,
+            ),
+            // return 0
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+
+        let unchecked_sk_prog = vec![
+            // Dereferencing skb->sk without a null check must be rejected.
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, sk_off, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 2, family_off, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+
+        let unchecked_sk_storage_prog = vec![
+            // Passing skb->sk directly to bpf_sk_storage_get without a null check must be rejected.
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, sk_off, 0),
+            // r1 = map_idx(0) (2 insns)
+            EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_IDX, 0, 0),
+            EbpfInstruction::new(0, 0, 0, 0, 0),
+            // r3 = 0, r4 = 0
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 3, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 4, 0, 0, 0),
+            // r0 = bpf_sk_storage_get(r1, r2, r3, r4)
+            EbpfInstruction::new(
+                BPF_JMP | BPF_CALL,
+                0,
+                0,
+                0,
+                bpf_func_id_BPF_FUNC_sk_storage_get as i32,
+            ),
+            // return 0
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+
+        let tstamp_type_padding_prog = vec![
+            // Loading across the 3-byte padding hole after `tstamp_type` must be rejected.
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 1, tstamp_type_off, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+
+        for prog_type in [ProgramType::SchedCls, ProgramType::SchedAct] {
+            let valid_ctx = prog_type
+                .create_calling_context(AttachType::Unspecified, vec![sk_map_schema])
+                .expect("create calling context");
+            verify_program(valid_prog.clone(), valid_ctx, &mut NullVerifierLogger).unwrap_or_else(
+                |e| panic!("{prog_type:?} valid program failed verification: {e:?}"),
+            );
+
+            let unchecked_ctx = prog_type
+                .create_calling_context(AttachType::Unspecified, vec![])
+                .expect("create calling context");
+            assert!(
+                verify_program(unchecked_sk_prog.clone(), unchecked_ctx, &mut NullVerifierLogger)
+                    .is_err(),
+                "{prog_type:?} unchecked skb->sk dereference should fail verification"
+            );
+
+            let unchecked_storage_ctx = prog_type
+                .create_calling_context(AttachType::Unspecified, vec![sk_map_schema])
+                .expect("create calling context");
+            assert!(
+                verify_program(
+                    unchecked_sk_storage_prog.clone(),
+                    unchecked_storage_ctx,
+                    &mut NullVerifierLogger,
+                )
+                .is_err(),
+                "{prog_type:?} unchecked skb->sk passed to bpf_sk_storage_get should fail verification"
+            );
+
+            let padding_ctx = prog_type
+                .create_calling_context(AttachType::Unspecified, vec![])
+                .expect("create calling context");
+            assert!(
+                verify_program(
+                    tstamp_type_padding_prog.clone(),
+                    padding_ctx,
+                    &mut NullVerifierLogger,
+                )
+                .is_err(),
+                "{prog_type:?} BPF_W load across tstamp_type padding hole should fail verification"
+            );
+        }
     }
 }
