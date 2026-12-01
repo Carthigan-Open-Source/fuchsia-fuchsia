@@ -3,9 +3,10 @@
 // found in the LICENSE file.
 
 use anyhow::Result;
+use fdomain_fuchsia_debugger::DebugAgentProxy;
 use ffx_debug_stop_args::StopCommand;
-use fho::{FfxMain, FfxTool, SimpleWriter, moniker};
-use fidl_fuchsia_debugger::DebugAgentProxy;
+use fho::{FfxMain, FfxTool, SimpleWriter};
+use target_holders::moniker;
 use zx_status::Status;
 
 #[derive(FfxTool)]
@@ -14,7 +15,7 @@ pub struct StopTool {
     cmd: StopCommand,
 
     #[with(moniker("/core/debugger"))]
-    debugger_proxy: fidl_fuchsia_debugger::DebugAgentProxy,
+    debugger_proxy: DebugAgentProxy,
 }
 
 fho::embedded_plugin!(StopTool);

@@ -15,8 +15,9 @@ ffx_plugin(
     sdk_category = "not-yet-specified",
     version = "0.1.0",
     deps = [
-        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_rust",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_rust_fdomain",
         "//sdk/rust/zx-status",
         "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/target/holders:lib",
     ],
 )
