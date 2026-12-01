@@ -12,14 +12,10 @@ namespace i2c {
 
 namespace {
 
-fuchsia_hardware_i2c_businfo::I2CChannel CreateChannel(uint32_t address, uint32_t i2c_class,
-                                                       uint32_t vid, uint32_t pid, uint32_t did) {
+fuchsia_hardware_i2c_businfo::I2CChannel CreateChannel(uint16_t address, uint32_t i2c_class) {
   return fuchsia_hardware_i2c_businfo::I2CChannel{{
       .address = address,
       .i2c_class = i2c_class,
-      .vid = vid,
-      .pid = pid,
-      .did = did,
   }};
 }
 
@@ -57,7 +53,7 @@ class I2cDriverTest : public ::testing::Test {
 };
 
 TEST_F(I2cDriverTest, OneChannel) {
-  const fuchsia_hardware_i2c_businfo::I2CChannel kChannel = CreateChannel(5, 10, 2, 4, 6);
+  const fuchsia_hardware_i2c_businfo::I2CChannel kChannel = CreateChannel(5, 10);
   const uint32_t kBusId = 32;
 
   Init(fuchsia_hardware_i2c_businfo::I2CBusMetadata{{
@@ -84,8 +80,8 @@ TEST_F(I2cDriverTest, NoMetadata) {
 }
 
 TEST_F(I2cDriverTest, MultipleChannels) {
-  const fuchsia_hardware_i2c_businfo::I2CChannel kChannel1 = CreateChannel(5, 10, 2, 4, 6);
-  const fuchsia_hardware_i2c_businfo::I2CChannel kChannel2 = CreateChannel(15, 30, 3, 6, 9);
+  const fuchsia_hardware_i2c_businfo::I2CChannel kChannel1 = CreateChannel(5, 10);
+  const fuchsia_hardware_i2c_businfo::I2CChannel kChannel2 = CreateChannel(15, 30);
   const uint32_t kBusId = 32;
 
   Init(fuchsia_hardware_i2c_businfo::I2CBusMetadata{{
@@ -107,7 +103,7 @@ TEST_F(I2cDriverTest, GetName) {
   const std::string kTestChildName = "i2c-16-5";
   const std::string kChannelName = "xyz";
   constexpr uint32_t kGlobalId = 42;
-  fuchsia_hardware_i2c_businfo::I2CChannel channel = CreateChannel(5, 10, 2, 4, 6);
+  fuchsia_hardware_i2c_businfo::I2CChannel channel = CreateChannel(5, 10);
   channel.name(kChannelName);
   channel.global_id(kGlobalId);
 
@@ -156,7 +152,7 @@ TEST_F(I2cDriverTest, GenericMetadataTest) {
   const std::string kTestChildName = "i2c-32-5";
   const std::string kChannelName = "xyz";
   constexpr uint32_t kGlobalId = 42;
-  fuchsia_hardware_i2c_businfo::I2CChannel channel = CreateChannel(5, 10, 2, 4, 6);
+  fuchsia_hardware_i2c_businfo::I2CChannel channel = CreateChannel(5, 10);
   channel.name(kChannelName);
   channel.global_id(kGlobalId);
   const uint32_t kBusId = 32;

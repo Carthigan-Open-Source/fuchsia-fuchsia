@@ -95,9 +95,6 @@ class FtdiI2cTest : public testing::Test {
     FtdiI2c::I2cLayout layout = {0, 1, 2};
     std::vector<FtdiI2c::I2cDevice> i2c_devices(1);
     i2c_devices[0].address = 0x3c;
-    i2c_devices[0].vid = 0;
-    i2c_devices[0].pid = 0;
-    i2c_devices[0].did = 31;
     return FtdiI2c(fake_parent_.get(), &serial_, layout, i2c_devices);
   }
 
@@ -111,9 +108,6 @@ TEST_F(FtdiI2cTest, DdkLifetimeTest) {
   FtdiI2c::I2cLayout layout = {0, 1, 2};
   std::vector<FtdiI2c::I2cDevice> i2c_devices(1);
   i2c_devices[0].address = 0x3c;
-  i2c_devices[0].vid = 0;
-  i2c_devices[0].pid = 0;
-  i2c_devices[0].did = 31;
   FtdiI2c* device(new FtdiI2c(fake_parent_.get(), &serial_, layout, i2c_devices));
 
   // These Reads and Writes are to sync the device on bind.
@@ -140,9 +134,6 @@ TEST_F(FtdiI2cTest, DdkLifetimeFailedInit) {
   FtdiI2c::I2cLayout layout = {0, 1, 2};
   std::vector<FtdiI2c::I2cDevice> i2c_devices(1);
   i2c_devices[0].address = 0x3c;
-  i2c_devices[0].vid = 0;
-  i2c_devices[0].pid = 0;
-  i2c_devices[0].did = 31;
   FtdiI2c* device(new FtdiI2c(fake_parent_.get(), &serial_, layout, i2c_devices));
 
   // These Reads and Writes are to sync the device on bind.
@@ -273,9 +264,6 @@ TEST_F(FtdiI2cTest, NackReadTest) {
 //   FtdiI2c::I2cLayout layout = {0, 1, 2};
 //   std::vector<FtdiI2c::I2cDevice> i2c_devices(1);
 //   i2c_devices[0].address = 0x3c;
-//   i2c_devices[0].vid = 0;
-//   i2c_devices[0].pid = 0;
-//   i2c_devices[0].did = 31;
 //   FtdiI2c* device(new FtdiI2c(fake_parent_.get(), &serial_, layout, i2c_devices));
 
 //   std::vector<uint8_t> first_write(1);
@@ -307,15 +295,9 @@ TEST_F(FtdiI2cTest, NackReadTest) {
 //   ASSERT_EQ(decoded->channels().count(), 1u);
 
 //   ASSERT_TRUE(decoded->channels()[0].has_address());
-//   ASSERT_TRUE(decoded->channels()[0].has_vid());
-//   ASSERT_TRUE(decoded->channels()[0].has_pid());
-//   ASSERT_TRUE(decoded->channels()[0].has_did());
 
 //   // Should match the I2cDevice passed above.
 //   EXPECT_EQ(decoded->channels()[0].address(), 0x3c);
-//   EXPECT_EQ(decoded->channels()[0].vid(), 0u);
-//   EXPECT_EQ(decoded->channels()[0].pid(), 0u);
-//   EXPECT_EQ(decoded->channels()[0].did(), 31u);
 // }
 
 }  // namespace ftdi_mpsse

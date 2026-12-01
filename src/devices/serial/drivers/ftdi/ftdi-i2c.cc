@@ -94,10 +94,7 @@ zx_status_t FtdiI2c::Bind() {
   std::vector<fuchsia_hardware_i2c_businfo::I2CChannel> i2c_channels;
   for (const auto& i2c_device : i2c_devices_) {
     i2c_channels.emplace_back(fuchsia_hardware_i2c_businfo::I2CChannel{
-        {.address{static_cast<uint16_t>(i2c_device.address)},
-         .vid = i2c_device.vid,
-         .pid = i2c_device.pid,
-         .did = i2c_device.did}});
+        {.address{static_cast<uint16_t>(i2c_device.address)}}});
   }
   fuchsia_hardware_i2c_businfo::I2CBusMetadata metadata{{
       .channels = std::move(i2c_channels),
@@ -443,9 +440,6 @@ zx_status_t FtdiI2c::Create(zx_device_t* device, ftdi_serial::FtdiSerial* const 
 
   std::vector<ftdi_mpsse::FtdiI2c::I2cDevice> i2c_devices(1);
   i2c_devices[0].address = i2c_dev->address;
-  i2c_devices[0].vid = i2c_dev->vid;
-  i2c_devices[0].pid = i2c_dev->pid;
-  i2c_devices[0].did = i2c_dev->did;
 
   auto dev = std::make_unique<ftdi_mpsse::FtdiI2c>(device, serial, i2c_layout, i2c_devices);
   zx_status_t status = dev->Bind();

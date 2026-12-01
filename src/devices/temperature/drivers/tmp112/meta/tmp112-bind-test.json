@@ -4,9 +4,7 @@
         "expected": "match",
         "device": {
             "fuchsia.Service": "\"fuchsia.hardware.i2c.Service\"",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "0x06",
-            "fuchsia.BIND_PLATFORM_DEV_PID": "0x06"
+            "fuchsia.NAME": "\"tmp112\""
         }
     },
     {
@@ -14,9 +12,15 @@
         "expected": "abort",
         "device": {
             "fuchsia.Service": "\"fuchsia.hardware.rpmb.Service\"",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "0x06",
-            "fuchsia.BIND_PLATFORM_DEV_PID": "0x06"
+            "fuchsia.NAME": "\"tmp112\""
+        }
+    },
+    {
+        "name": "Wrong name",
+        "expected": "abort",
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.i2c.Service\"",
+            "fuchsia.NAME": "\"other\""
         }
     }
 ]

@@ -24,10 +24,6 @@
             name: "i2c",
             service: "fuchsia.hardware.i2c.Service",
             primary: true,
-            bind: {
-                vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-                did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TAS58xx",
-            },
         },
         {
             name: "pin-states-0",

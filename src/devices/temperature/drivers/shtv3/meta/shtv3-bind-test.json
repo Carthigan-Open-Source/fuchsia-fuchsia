@@ -4,8 +4,7 @@
         "expected": "match",
         "device": {
             "fuchsia.Service": "\"fuchsia.hardware.i2c.Service\"",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.sensirion.platform.BIND_PLATFORM_DEV_VID.SENSIRION",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "0x01"
+            "fuchsia.NAME": "\"temperature\""
         }
     },
     {
@@ -13,8 +12,15 @@
         "expected": "abort",
         "device": {
             "fuchsia.Service": "\"fuchsia.hardware.rpmb.Service\"",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.sensirion.platform.BIND_PLATFORM_DEV_VID.SENSIRION",
-            "fuchsia.BIND_PLATFORM_DEV_DID": "0x01"
+            "fuchsia.NAME": "\"temperature\""
+        }
+    },
+    {
+        "name": "Wrong name",
+        "expected": "abort",
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.i2c.Service\"",
+            "fuchsia.NAME": "\"als\""
         }
     }
 ]

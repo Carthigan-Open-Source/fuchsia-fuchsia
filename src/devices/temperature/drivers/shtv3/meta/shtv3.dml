@@ -8,8 +8,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             service: "fuchsia.hardware.i2c.Service",
-            vid: "fuchsia.sensirion.platform.BIND_PLATFORM_DEV_VID.SENSIRION",
-            did: "fuchsia.sensirion.platform.BIND_PLATFORM_DEV_DID.SHTV3",
+            node_name: "temperature",
         },
     },
     use: [

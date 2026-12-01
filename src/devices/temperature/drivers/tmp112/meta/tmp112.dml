@@ -8,9 +8,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             service: "fuchsia.hardware.i2c.Service",
-            vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-            pid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_PID.TMP112",
-            did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TEMPERATURE",
+            node_name: "tmp112",
         },
     },
     use: [

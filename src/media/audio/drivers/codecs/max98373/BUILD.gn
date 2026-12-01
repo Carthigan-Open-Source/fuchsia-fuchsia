@@ -19,7 +19,6 @@ driver_bind_rules("max98373-bind") {
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.acpi",
-    "//src/devices/bind/fuchsia.maxim.platform",
   ]
 }
 

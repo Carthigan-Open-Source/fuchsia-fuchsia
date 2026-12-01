@@ -30,16 +30,10 @@ class I2cDriverTransactionTest : public ::testing::Test {
         {{
             .address = kTestAddress1,
             .i2c_class = 10,
-            .vid = 10,
-            .pid = 10,
-            .did = 10,
         }},
         {{
             .address = kTestAddress2,
             .i2c_class = 10,
-            .vid = 10,
-            .pid = 10,
-            .did = 10,
         }},
     };
 

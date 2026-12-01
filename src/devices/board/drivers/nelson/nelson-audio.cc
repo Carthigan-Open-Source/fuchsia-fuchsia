@@ -96,10 +96,7 @@ const std::vector<fuchsia_driver_framework::BindRule2> kOutI2cRules = std::vecto
 };
 const std::vector<fuchsia_driver_framework::NodeProperty2> kOutI2cProps = std::vector{
     fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.i2c.Service"),
-    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                       bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI),
-    fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                       bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS58XX),
+    fdf::MakeProperty2(bind_fuchsia::NAME, "i2c"),
 };
 
 const std::vector<fuchsia_driver_framework::BindRule2> kFaultGpioRules = std::vector{

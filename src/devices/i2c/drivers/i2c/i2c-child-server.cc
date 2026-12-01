@@ -18,9 +18,6 @@ zx::result<std::unique_ptr<I2cChildServer>> I2cChildServer::CreateAndAddChild(
     const std::shared_ptr<fdf::Namespace>& incoming,
     const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
     const std::optional<std::string>& parent_node_name, const i2c_config::Config& config) {
-  const uint32_t vid = channel.vid().value_or(0);
-  const uint32_t pid = channel.pid().value_or(0);
-  const uint32_t did = channel.did().value_or(0);
   const uint32_t address = channel.address().value_or(0);
   const std::string friendly_name = channel.name().value_or("");
 
@@ -59,11 +56,6 @@ zx::result<std::unique_ptr<I2cChildServer>> I2cChildServer::CreateAndAddChild(
   }
   if (!friendly_name.empty()) {
     properties.push_back(fdf::MakeProperty2(bind_fuchsia::NAME, friendly_name));
-  }
-  if (vid || pid || did) {
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, vid));
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, pid));
-    properties.push_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, did));
   }
 
   std::vector<fuchsia_driver_framework::Offer> offers{

@@ -46,16 +46,10 @@ constexpr i2c_channel_t i2c_ao_channels[]{
     {
         // binds as composite device
         .address = I2C_AMBIENTLIGHT_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "als",
     },
     {
         .address = I2C_SHTV3_ADDR,
-        .vid = PDEV_VID_SENSIRION,
-        .pid = 0,
-        .did = PDEV_DID_SENSIRION_SHTV3,
         .name = "temperature",
     },
 };
@@ -65,18 +59,12 @@ constexpr i2c_channel_t i2c_2_channels[]{
     {
         // binds as composite device
         .address = I2C_FOCALTECH_TOUCH_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "focaltech",
     },
     // Goodix touch screen
     {
         // binds as composite device
         .address = I2C_GOODIX_TOUCH_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "goodix",
     },
 };
@@ -85,48 +73,30 @@ constexpr i2c_channel_t i2c_3_channels[]{
     // Backlight I2C
     {
         .address = I2C_BACKLIGHT_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "backlight",
     },
     // Unused
     {
         .address = 0,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "unused",
     },
     // Audio output
     {
         // binds as composite device
         .address = I2C_AUDIO_CODEC_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "codec_p2",
     },
     // Power sensors
     {
         .address = I2C_TI_INA231_MLB_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "mlb_power",
     },
     {
         .address = I2C_TI_INA231_SPEAKERS_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "audio_power",
     },
     {
         .address = I2C_TI_INA231_MLB_ADDR_PROTO,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "mlb_power_proto",
     },
 };

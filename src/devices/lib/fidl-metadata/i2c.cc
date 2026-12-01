@@ -23,9 +23,6 @@ zx::result<std::vector<uint8_t>> I2CChannelsToFidl(const uint32_t bus_id,
     chan.Allocate(allocator);
 
     chan.set_address(src_chan.address);
-    chan.set_pid(src_chan.pid);
-    chan.set_did(src_chan.did);
-    chan.set_vid(src_chan.vid);
     chan.set_name(fidl::ObjectView<fidl::StringView>(allocator, allocator, src_chan.name));
   }
 

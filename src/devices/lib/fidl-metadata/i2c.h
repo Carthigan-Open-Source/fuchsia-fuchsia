@@ -18,11 +18,6 @@ constexpr size_t kMaxI2cNameLength = 64;
 namespace fidl_metadata::i2c {
 struct Channel {
   uint16_t address;
-
-  uint32_t vid;
-  uint32_t pid;
-  uint32_t did;
-
   char name[kMaxI2cNameLength];
 };
 

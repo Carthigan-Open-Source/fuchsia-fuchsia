@@ -44,33 +44,21 @@ constexpr i2c_channel_t i2c_ao_channels[]{
     // Tweeter left
     {
         .address = 0x6c,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "audio-codec-6c",
     },
     // Tweeter right
     {
         .address = 0x6d,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "audio-codec-6d",
     },
     // Woofer
     {
         .address = 0x6f,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "audio-codec-6f",
     },
     // Light Sensor
     {
         .address = 0x39,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "als",
     },
 };
@@ -79,9 +67,6 @@ constexpr i2c_channel_t i2c_2_channels[]{
     // Touch screen I2C
     {
         .address = 0x38,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "touch",
     },
 };
@@ -90,25 +75,16 @@ constexpr i2c_channel_t i2c_3_channels[]{
     // Backlight I2C
     {
         .address = 0x2C,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "backlight",
     },
     // IMX227 Camera Sensor
     {
         .address = 0x36,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "camera_sensor",
     },
     // LCD Bias
     {
         .address = 0X3E,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "lcd_bias",
     },
 };

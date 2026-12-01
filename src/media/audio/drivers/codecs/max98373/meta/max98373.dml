@@ -23,20 +23,10 @@
             primary: true,
             bind: {
                 banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                one_of: [
-                    {
-                        rules: {
-                            "fuchsia.BIND_ACPI_BUS_TYPE": "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
-                            "fuchsia.acpi.HID": "MX98373",
-                        },
-                    },
-                    {
-                        rules: {
-                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.maxim.platform.BIND_PLATFORM_DEV_VID.MAXIM",
-                            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.maxim.platform.BIND_PLATFORM_DEV_DID.MAX98373",
-                        },
-                    },
-                ],
+                acpi: {
+                    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
+                    hid: "MX98373",
+                },
             },
         },
     ],

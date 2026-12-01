@@ -16,13 +16,6 @@ type I2CChannel = table {
     /// TODO(https://fxbug.dev/42158297): remove this once x86 uses ACPI properly.
     2: i2c_class uint32;
 
-    /// Vendor ID. Used when binding via platform bus device IDs.
-    3: vid uint32;
-    /// Product ID. Used when binding via platform bus device IDs.
-    4: pid uint32;
-    /// Device ID. Used when binding via platform bus device IDs.
-    5: did uint32;
-
     // Bus configuration.
     /// Are we in charge of the bus?
     6: is_bus_controller bool;

@@ -16,10 +16,7 @@ driver_bind_rules("shtv3-bind") {
   bind_output = "shtv3.bindbc"
   dml_label = ":shtv3-dml"
   tests = "meta/shtv3-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.sensirion.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

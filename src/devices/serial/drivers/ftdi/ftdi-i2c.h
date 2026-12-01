@@ -36,9 +36,6 @@ class FtdiI2c : public DeviceType, public fdf::WireServer<fuchsia_hardware_i2cim
   };
   struct I2cDevice {
     uint32_t address;
-    uint32_t vid;
-    uint32_t pid;
-    uint32_t did;
   };
   FtdiI2c(zx_device_t* parent, ftdi_serial::FtdiSerial* serial, I2cLayout layout,
           std::vector<I2cDevice> i2c_devices)

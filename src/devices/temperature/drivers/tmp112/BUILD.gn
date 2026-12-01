@@ -16,10 +16,7 @@ driver_bind_rules("tmp112-bind") {
   bind_output = "tmp112.bindbc"
   dml_label = ":tmp112-dml"
   tests = "meta/tmp112-bind-test.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.ti.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("tmp112-driver") {

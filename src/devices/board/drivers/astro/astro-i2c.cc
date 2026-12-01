@@ -42,9 +42,6 @@ struct I2cBus {
 constexpr i2c_channel_t i2c_ao_channels[]{
     {
         .address = I2C_AMBIENTLIGHT_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "als",
         // binds as composite device
     },
@@ -54,18 +51,12 @@ constexpr i2c_channel_t i2c_2_channels[]{
     // Focaltech touch screen
     {
         .address = I2C_FOCALTECH_TOUCH_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "focaltech",
         // binds as composite device
     },
     // Goodix touch screen
     {
         .address = I2C_GOODIX_TOUCH_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "goodix",
         // binds as composite device
     },
@@ -75,17 +66,11 @@ constexpr i2c_channel_t i2c_3_channels[]{
     // Backlight I2C
     {
         .address = I2C_BACKLIGHT_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "backlight",
     },
     // Audio output
     {
         .address = I2C_AUDIO_CODEC_ADDR,
-        .vid = 0,
-        .pid = 0,
-        .did = 0,
         .name = "audio_codec",
         // binds as composite device
     },

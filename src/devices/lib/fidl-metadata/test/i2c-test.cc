@@ -32,20 +32,15 @@ static void check_encodes(const uint32_t bus_id,
   for (size_t i = 0; i < i2c_channels.size(); i++) {
     ASSERT_TRUE(channels[i].has_address());
     ASSERT_EQ(channels[i].address(), i2c_channels[i].address);
-    if (i2c_channels[i].did || i2c_channels[i].vid || i2c_channels[i].pid) {
-      ASSERT_TRUE(channels[i].has_vid());
-      ASSERT_EQ(channels[i].vid(), i2c_channels[i].vid);
-      ASSERT_TRUE(channels[i].has_pid());
-      ASSERT_EQ(channels[i].pid(), i2c_channels[i].pid);
-      ASSERT_TRUE(channels[i].has_did());
-      ASSERT_EQ(channels[i].did(), i2c_channels[i].did);
-    }
+    ASSERT_TRUE(channels[i].has_name());
+    ASSERT_EQ(channels[i].name().get(), i2c_channels[i].name);
   }
 }
 
-TEST(I2cMetadataTest, TestEncodeNoPlatformIDs) {
+TEST(I2cMetadataTest, TestEncodeOneChannel) {
   static constexpr fidl_metadata::i2c::Channel kI2cChannels[] = {{
       .address = 0x01,
+      .name = "test",
   }};
 
   ASSERT_NO_FATAL_FAILURE(check_encodes(4, kI2cChannels));
@@ -55,24 +50,15 @@ TEST(I2cMetadataTest, TestEncodeManyChannels) {
   static constexpr fidl_metadata::i2c::Channel kI2cChannels[] = {
       {
           .address = 0x49,
-
-          .vid = 10,
-          .pid = 9,
-          .did = 8,
+          .name = "chan0",
       },
       {
           .address = 0x47,
-
-          .vid = 8,
-          .pid = 9,
-          .did = 9,
+          .name = "chan1",
       },
       {
           .address = 0xaa,
-
-          .vid = 0,
-          .pid = 0,
-          .did = 0,
+          .name = "chan2",
       },
   };
 
