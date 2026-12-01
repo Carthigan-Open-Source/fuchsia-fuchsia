@@ -4,6 +4,7 @@
 
 import argparse
 import csv
+import hashlib
 import io
 import itertools
 import json
@@ -26,6 +27,8 @@ Behavior = Union[
     Exception,
 ]
 
+InstanceDigestPair = Tuple[str, str]
+
 
 # Test case helper class for creating temporary directories that will
 # be cleaned up when the test finishes.
@@ -43,12 +46,20 @@ def WriteJsonFile(filename: str, json_data: Any):
         json.dump(json_data, fh)
 
 
+def _cas_digest(content: str) -> str:
+    content_bytes = content.encode("utf-8")
+    return f"{hashlib.sha256(content_bytes).hexdigest()}/{len(content_bytes)}"
+
+
 class FakeInfra:
     """In-memory fake for LUCI Infra tools (bb and cas)."""
 
     def __init__(self) -> None:
         self.builds: Dict[str, Dict[str, Any]] = {}
-        self.cas_dirs: Dict[Tuple[str, str], Dict[str, str]] = {}
+        self.cas_dirs: Dict[
+            InstanceDigestPair, Dict[str, InstanceDigestPair]
+        ] = {}
+        self.cas_files: Dict[InstanceDigestPair, str] = {}
 
     def patch_subprocess_run(self) -> Any:
         return unittest.mock.patch.object(
@@ -61,7 +72,11 @@ class FakeInfra:
         perf_dataset: Optional[Dict[str, str]] = None,
         properties: Optional[Dict[str, Any]] = None,
         dataset_key: str = "perf_dataset_digest",
+        status: str = "SUCCESS",
+        steps: Optional[List[Any]] = None,
     ) -> None:
+        if steps is None:
+            steps = []
         if properties is None:
             instance = "chromium_swarm"
             digest = f"digest_{build_id}/82"
@@ -69,8 +84,33 @@ class FakeInfra:
         if perf_dataset is not None:
             instance = properties["cas_instance"]
             digest = properties[dataset_key]
-            self.cas_dirs[(instance, digest)] = perf_dataset
-        self.builds[build_id] = {"output": {"properties": properties}}
+            filenames_to_digests: Dict[str, InstanceDigestPair] = {}
+            for rel_path, content in perf_dataset.items():
+                file_key = (instance, _cas_digest(content))
+                self.cas_files[file_key] = content
+                filenames_to_digests[rel_path] = file_key
+            self.cas_dirs[(instance, digest)] = filenames_to_digests
+        self.builds[build_id] = {
+            "id": build_id,
+            "status": status,
+            "output": {"properties": properties},
+            "steps": steps,
+        }
+
+    def add_cas_dir(
+        self,
+        instance: str,
+        digest: str,
+        filenames_to_digests: Dict[str, str],
+    ) -> None:
+        self.cas_dirs[(instance, digest)] = {
+            filename: (instance, file_digest)
+            for filename, file_digest in filenames_to_digests.items()
+        }
+        for file_digest in filenames_to_digests.values():
+            self.cas_files[
+                (instance, file_digest)
+            ] = f"{instance}:{file_digest}"
 
     def _subprocess_run(
         self, cmd: List[str], **kwargs: Any
@@ -110,9 +150,7 @@ class FakeInfra:
             exit_on_error=False, allow_abbrev=False
         )
         parser.add_argument("-json", action="store_true", required=True)
-        parser.add_argument(
-            "-fields", required=True, choices=("output.properties,steps",)
-        )
+        parser.add_argument("-fields", choices=("output.properties,steps",))
         parser.add_argument("build_id")
         args = parser.parse_args(argv)
         if args.build_id.lower().startswith("b"):
@@ -123,8 +161,13 @@ class FakeInfra:
             return subprocess.CompletedProcess(
                 argv, 1, stdout="", stderr=f"Build {args.build_id} not found"
             )
+        build = self.builds[args.build_id]
+        if args.fields == "output.properties,steps":
+            output = {"output": build["output"], "steps": build["steps"]}
+        else:
+            output = {"id": build["id"], "status": build["status"]}
         return subprocess.CompletedProcess(
-            argv, 0, stdout=json.dumps(self.builds[args.build_id]), stderr=""
+            argv, 0, stdout=json.dumps(output), stderr=""
         )
 
     def _handle_cas(self, argv: List[str]) -> subprocess.CompletedProcess[str]:
@@ -133,9 +176,11 @@ class FakeInfra:
         subcommand = argv[0]
         if subcommand == "download":
             return self._handle_cas_download(argv[1:])
+        if subcommand == "tree":
+            return self._handle_cas_tree(argv[1:])
         raise AssertionError(f"Unexpected cas subcommand: {subcommand}")
 
-    def _handle_cas_download(
+    def _handle_cas_tree(
         self, argv: List[str]
     ) -> subprocess.CompletedProcess[str]:
         parser = argparse.ArgumentParser(
@@ -143,7 +188,6 @@ class FakeInfra:
         )
         parser.add_argument("-cas-instance", required=True)
         parser.add_argument("-digest", required=True)
-        parser.add_argument("-dir", required=True)
         args = parser.parse_args(argv)
         key = (args.cas_instance, args.digest)
         if key not in self.cas_dirs:
@@ -153,16 +197,63 @@ class FakeInfra:
                 stdout="",
                 stderr=f"CAS dir {key} not found in FakeInfra",
             )
-
-        os.makedirs(args.dir, exist_ok=True)
-        for rel_path, content in self.cas_dirs[key].items():
-            dest_path = os.path.join(args.dir, rel_path)
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            with open(dest_path, "w") as f:
-                f.write(content)
+        tree = self.cas_dirs[key]
+        files = {
+            path: {"digest": file_digest, "size": 1}
+            for path, (_, file_digest) in tree.items()
+        }
         return subprocess.CompletedProcess(
-            argv, 0, stdout="download ok", stderr=""
+            argv,
+            0,
+            stdout=json.dumps({"digest": args.digest, "files": files}),
+            stderr="",
         )
+
+    def _handle_cas_download(
+        self, argv: List[str]
+    ) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(
+            exit_on_error=False, allow_abbrev=False
+        )
+        parser.add_argument("-cas-instance", required=True)
+        parser.add_argument("-digest", required=True)
+        group = parser.add_mutually_exclusive_group(required=True)
+        group.add_argument("-dir")
+        group.add_argument("-file")
+        args = parser.parse_args(argv)
+        key = (args.cas_instance, args.digest)
+
+        if args.dir is not None:
+            assert args.file is None
+            if key not in self.cas_dirs:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr=f"CAS dir {key} not found in FakeInfra",
+                )
+
+            os.makedirs(args.dir, exist_ok=True)
+            for rel_path, file_key in self.cas_dirs[key].items():
+                dest_path = os.path.join(args.dir, rel_path)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                with open(dest_path, "w") as f:
+                    f.write(self.cas_files[file_key])
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="download ok", stderr=""
+            )
+        else:
+            assert args.file is not None
+            if key not in self.cas_files:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr=f"CAS file {key} not found in FakeInfra",
+                )
+            with open(args.file, "w") as f:
+                f.write(self.cas_files[key])
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
 
 class LocalWorkflowTest(TempDirTestCase):
@@ -210,20 +301,6 @@ class LocalWorkflowTest(TempDirTestCase):
         )
 
     @staticmethod
-    def _make_cas_download_fake(
-        content: str,
-    ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
-        def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
-            dir_index = cmd.index("-dir")
-            target_dir = cmd[dir_index + 1]
-            os.makedirs(target_dir, exist_ok=True)
-            with open(os.path.join(target_dir, "metrics.json"), "w") as f:
-                f.write(content)
-            return subprocess.CompletedProcess(cmd, 0, stdout="download ok")
-
-        return handler
-
-    @staticmethod
     def _make_bb_cas_fake(
         mapping: Dict[Tuple[str, ...], Behavior]
     ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
@@ -254,16 +331,6 @@ class LocalWorkflowTest(TempDirTestCase):
         return side_effect
 
     @staticmethod
-    def _build_info(
-        properties: Optional[Dict[str, Any]] = None,
-        steps: Optional[List[Any]] = None,
-    ) -> str:
-        """Returns `bb get -fields output.properties,steps -json` output."""
-        return json.dumps(
-            {"output": {"properties": properties or {}}, "steps": steps or []}
-        )
-
-    @staticmethod
     def _task_step(instance: str, digest: str) -> Dict[str, str]:
         """Returns a build step that links to a task's CAS outputs."""
         return {
@@ -272,40 +339,6 @@ class LocalWorkflowTest(TempDirTestCase):
                 f"{instance}/blobs/{digest}/tree)"
             )
         }
-
-    @staticmethod
-    def _make_cas_tree_fake(
-        trees: Dict[str, Dict[str, str]]
-    ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
-        """Fakes `cas tree`, given {root digest: {path: file digest}}."""
-
-        def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
-            digest = cmd[cmd.index("-digest") + 1]
-            files = {
-                path: {"digest": file_digest, "size": 1}
-                for path, file_digest in trees[digest].items()
-            }
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=json.dumps({"digest": digest, "files": files})
-            )
-
-        return handler
-
-    @staticmethod
-    def _make_cas_file_download_fake() -> (
-        Callable[[List[str]], subprocess.CompletedProcess[str]]
-    ):
-        """Fakes `cas download -file` by writing '<instance>:<digest>'."""
-
-        def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
-            instance = cmd[cmd.index("-cas-instance") + 1]
-            digest = cmd[cmd.index("-digest") + 1]
-            dest = cmd[cmd.index("-file") + 1]
-            with open(dest, "w") as f:
-                f.write(f"{instance}:{digest}")
-            return subprocess.CompletedProcess(cmd, 0, stdout="")
-
-        return handler
 
     @staticmethod
     def _read_dir_tree(root_dir: str) -> Dict[str, str]:
@@ -429,52 +462,54 @@ class LocalWorkflowTest(TempDirTestCase):
             cause.stderr,
         )
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_success(
-        self, mock_run: unittest.mock.Mock
-    ):
+    def test_download_metrics_fallback_success(self):
         # Set up a build with no perf_dataset_digest, a failed test in
         # output.properties, and three test task CAS trees in the build steps.
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    {
-                        "failed_test_names": [
-                            "fuchsia-pkg://fuchsia.com/failing#meta/failing.cm"
-                        ]
-                    },
-                    [
-                        {"name": "no summary"},
-                        self._task_step("projects/p1/instances/i1", "aaaa/1"),
-                        self._task_step("projects/p1/instances/i1", "bbbb/2"),
-                        # A repeated link to the first task must not produce a
-                        # second boot directory.
-                        self._task_step("projects/p1/instances/i1", "aaaa/1"),
-                        self._task_step("projects/p2/instances/i2", "cccc/3"),
-                    ],
-                ),
-                ("tree",): self._make_cas_tree_fake(
-                    {
-                        "aaaa/1": {
-                            "out/test1/0/a2.fuchsiaperf.json": "a2/10",
-                            "out/test1/0/a1.fuchsiaperf.json": "a1/10",
-                            "out/test1/0/trace.fxt": "a3/1000000000",
-                            "out/summary.json": "a4/10",
-                            # Results from the failed test are excluded.
-                            # testrunner removes colons from the test name
-                            # and then URL-escapes it to name the directory.
-                            "out/fuchsia-pkg%2F%2Ffuchsia.com%2Ffailing%23meta%2Ffailing.cm/0/a5.fuchsiaperf.json": "a5/10",
-                        },
-                        # A task without perf results is skipped so that
-                        # boot directories are numbered contiguously.
-                        "bbbb/2": {"out/test2/0/log.txt": "b1/10"},
-                        "cccc/3": {"out/test3/0/c1.fuchsiaperf.json": "c1/10"},
-                    }
-                ),
-                ("download", "-file"): self._make_cas_file_download_fake(),
-            }
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={
+                "failed_test_names": [
+                    "fuchsia-pkg://fuchsia.com/failing#meta/failing.cm"
+                ]
+            },
+            steps=[
+                {"name": "no summary"},
+                self._task_step("projects/p1/instances/i1", "aaaa/1"),
+                self._task_step("projects/p1/instances/i1", "bbbb/2"),
+                # A repeated link to the first task must not produce a
+                # second boot directory.
+                self._task_step("projects/p1/instances/i1", "aaaa/1"),
+                self._task_step("projects/p2/instances/i2", "cccc/3"),
+            ],
         )
+        infra.add_cas_dir(
+            "projects/p1/instances/i1",
+            "aaaa/1",
+            {
+                "out/test1/0/a2.fuchsiaperf.json": "a2/10",
+                "out/test1/0/a1.fuchsiaperf.json": "a1/10",
+                "out/test1/0/trace.fxt": "a3/1000000000",
+                "out/summary.json": "a4/10",
+                # Results from the failed test are excluded. testrunner
+                # removes colons from the test name and then URL-escapes it
+                # to name the directory.
+                "out/fuchsia-pkg%2F%2Ffuchsia.com%2Ffailing%23meta%2Ffailing.cm/0/a5.fuchsiaperf.json": "a5/10",
+            },
+        )
+        # A task without perf results is skipped so that boot directories
+        # are numbered contiguously.
+        infra.add_cas_dir(
+            "projects/p1/instances/i1",
+            "bbbb/2",
+            {"out/test2/0/log.txt": "b1/10"},
+        )
+        infra.add_cas_dir(
+            "projects/p2/instances/i2",
+            "cccc/3",
+            {"out/test3/0/c1.fuchsiaperf.json": "c1/10"},
+        )
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         stdout = io.StringIO()
@@ -504,18 +539,14 @@ class LocalWorkflowTest(TempDirTestCase):
             output,
         )
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_no_task_outputs(
-        self, mock_run: unittest.mock.Mock
-    ):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    steps=[{"summaryMarkdown": "No CAS viewer URLs here"}]
-                ),
-            }
+    def test_download_metrics_fallback_no_task_outputs(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={},
+            steps=[{"summaryMarkdown": "No CAS viewer URLs here"}],
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         with self.assertRaises(RuntimeError) as cm:
             perfcompare.Main(
@@ -527,21 +558,19 @@ class LocalWorkflowTest(TempDirTestCase):
             str(cm.exception.__cause__),
         )
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_no_perf_results(
-        self, mock_run: unittest.mock.Mock
-    ):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    steps=[self._task_step("projects/p/instances/i", "aaaa/1")]
-                ),
-                ("tree",): self._make_cas_tree_fake(
-                    {"aaaa/1": {"out/log.txt": "a1/10"}}
-                ),
-            }
+    def test_download_metrics_fallback_no_perf_results(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={},
+            steps=[self._task_step("projects/p/instances/i", "aaaa/1")],
         )
+        infra.add_cas_dir(
+            "projects/p/instances/i",
+            "aaaa/1",
+            {"out/log.txt": "a1/10"},
+        )
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         with self.assertRaises(RuntimeError) as cm:
@@ -554,18 +583,14 @@ class LocalWorkflowTest(TempDirTestCase):
         )
         self.assertEqual(os.listdir(out_dir), [])
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_by_boot_already_exists(
-        self, mock_run: unittest.mock.Mock
-    ):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    steps=[self._task_step("projects/p/instances/i", "aaaa/1")]
-                ),
-            }
+    def test_download_metrics_fallback_by_boot_already_exists(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={},
+            steps=[self._task_step("projects/p/instances/i", "aaaa/1")],
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         old_file = os.path.join(out_dir, "by_boot", "boot000000", "old.txt")
@@ -584,37 +609,23 @@ class LocalWorkflowTest(TempDirTestCase):
             {os.path.join("by_boot", "boot000000", "old.txt"): "old data"},
         )
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_fallback_cas_download_fails(
-        self, mock_run: unittest.mock.Mock
-    ):
-        def failing_download(
-            cmd: List[str],
-        ) -> subprocess.CompletedProcess[str]:
-            dest = cmd[cmd.index("-file") + 1]
-            if cmd[cmd.index("-digest") + 1] == "a2/10":
-                raise subprocess.CalledProcessError(1, cmd)
-            with open(dest, "w") as f:
-                f.write("partial")
-            return subprocess.CompletedProcess(cmd, 0, stdout="")
-
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    steps=[self._task_step("projects/p/instances/i", "aaaa/1")]
-                ),
-                ("tree",): self._make_cas_tree_fake(
-                    {
-                        "aaaa/1": {
-                            "out/a1.fuchsiaperf.json": "a1/10",
-                            "out/a2.fuchsiaperf.json": "a2/10",
-                        }
-                    }
-                ),
-                ("download", "-file"): failing_download,
-            }
+    def test_download_metrics_fallback_cas_download_fails(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={},
+            steps=[self._task_step("projects/p/instances/i", "aaaa/1")],
         )
+        infra.add_cas_dir(
+            "projects/p/instances/i",
+            "aaaa/1",
+            {
+                "out/a1.fuchsiaperf.json": "a1/10",
+                "out/a2.fuchsiaperf.json": "a2/10",
+            },
+        )
+        del infra.cas_files[("projects/p/instances/i", "a2/10")]
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         with self.assertRaises(RuntimeError) as cm:
@@ -683,23 +694,13 @@ class LocalWorkflowTest(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "boom"):
             local_workflow._parallel_map(fail_on_3, range(10))
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_baseline_success(self, mock_run: unittest.mock.Mock):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                # Order matters: check for specific 'get' with '-fields'
-                # before general 'get'.
-                ("get", "-fields"): self._build_info(
-                    {
-                        "cas_instance": "chromium_swarm",
-                        "perf_dataset_digest": "123abc/82",
-                    }
-                ),
-                ("get",): json.dumps({"status": "SUCCESS"}),
-                ("download",): self._make_cas_download_fake('{"metric": 1.0}'),
-            }
+    def test_download_baseline_success(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1003",
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         stdout = io.StringIO()
@@ -724,24 +725,15 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("1003 (SUCCESS)", output)
         self.assertIn("Triggering download to", output)
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_baseline_fallback(self, mock_run: unittest.mock.Mock):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "1002"): json.dumps({"status": "FAILURE"}),
-                # Order matters: check for specific 'get' with '-fields'
-                # before general 'get'.
-                ("get", "1001", "-fields"): self._build_info(
-                    {
-                        "cas_instance": "chromium_swarm",
-                        "perf_dataset_digest": "123abc/82",
-                    }
-                ),
-                ("get", "1001"): json.dumps({"status": "SUCCESS"}),
-                ("download",): self._make_cas_download_fake('{"metric": 1.0}'),
-            }
+    def test_download_baseline_fallback(self):
+        infra = FakeInfra()
+        infra.add_build("1002", status="FAILURE")
+        infra.add_build(
+            "1001",
+            status="SUCCESS",
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         stdout = io.StringIO()
@@ -767,16 +759,11 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("1001 (SUCCESS)", output)
         self.assertIn("Triggering download to", output)
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_baseline_no_successful_build(
-        self, mock_run: unittest.mock.Mock
-    ):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get",): json.dumps({"status": "FAILURE"}),
-            }
-        )
+    def test_download_baseline_no_successful_build(self):
+        infra = FakeInfra()
+        infra.add_build("1002", status="FAILURE")
+        infra.add_build("1001", status="FAILURE")
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         stdout = io.StringIO()
