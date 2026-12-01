@@ -1,7 +1,7 @@
 [
     {
         "device": {
-            "fuchsia.BIND_PROTOCOL": "fuchsia.gpio.BIND_PROTOCOL.IMPL"
+            "fuchsia.Service": "\"fuchsia.hardware.other.Service\""
         },
         "expected": "abort",
         "name": "Incorrect_Protocol"

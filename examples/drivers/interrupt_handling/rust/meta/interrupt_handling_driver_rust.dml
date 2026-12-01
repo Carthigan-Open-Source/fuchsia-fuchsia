@@ -5,7 +5,7 @@
     name: "interrupt_handling_driver_rust",
     include: [ "driver_component/driver.shard.cml" ],
     program: {
-        bind: { protocol: "fuchsia.gpio.BIND_PROTOCOL.DEVICE" },
+        bind: { service: "fuchsia.hardware.gpio.Service" },
     },
     use: [
         { service: "fuchsia.hardware.gpio.Service" },

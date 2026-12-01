@@ -14,7 +14,7 @@ fuchsia_driver_dml("interrupt_handling_driver_rust-dml") {
 driver_bind_rules("bind") {
   dml_label = ":interrupt_handling_driver_rust-dml"
   bind_output = "interrupt_handling_driver_rust.bindbc"
-  deps = [ "//src/devices/bind/fuchsia.gpio" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("driver") {

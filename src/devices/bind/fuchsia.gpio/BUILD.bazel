@@ -12,7 +12,6 @@ bind_library(
     api_area = "Driver SDK",
     category = "partner",
     visibility = [
-        "//examples/drivers/interrupt_handling/rust:__pkg__",
         "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/visitors/drivers/gpio-controllers/gpioimpl-visitor:__pkg__",
         "//src/camera:__subpackages__",

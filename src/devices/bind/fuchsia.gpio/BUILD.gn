@@ -33,7 +33,6 @@ bind_library("fuchsia.gpio") {
   sdk_category = "partner"
   visibility = [
     ":*",
-    "//examples/drivers/interrupt_handling/rust:*",
     "//sdk:*",
     "//sdk/lib/driver/devicetree/visitors/drivers/gpio-controllers/gpioimpl-visitor:*",
     "//src/camera/*",
