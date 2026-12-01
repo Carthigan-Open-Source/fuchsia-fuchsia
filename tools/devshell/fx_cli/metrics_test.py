@@ -701,6 +701,206 @@ class MetricsTest(unittest.TestCase):
         self.assertTrue(cfg_mocked.is_mocked)
         self.assertEqual(mock_err.getvalue(), "")
 
+    def test_read_and_validate_full_72_state_matrix(self) -> None:
+        """Verify all 3x3x4x2=72 (fx_cfg, status, status_internal, is_internal) states."""
+        cfg_path = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        int_dir = self._internal_dir()
+        status_ext_path = int_dir / "analytics-status"
+        status_int_path = int_dir / "analytics-status-internal"
+        log_path = self.root_dir / "matrix.log"
+
+        for fx_cfg in ("N", "0", "1"):
+            for analytics_status in ("N", "0", "1"):
+                for analytics_status_int in ("N", "0", "1", "2"):
+                    for is_internal in ("0", "1"):
+                        with self.subTest(
+                            state=f"{fx_cfg}{analytics_status}{analytics_status_int}{is_internal}"
+                        ):
+                            cfg_path.unlink(missing_ok=True)
+                            status_ext_path.unlink(missing_ok=True)
+                            status_int_path.unlink(missing_ok=True)
+                            log_path.unlink(missing_ok=True)
+
+                            env_map = _base_env(
+                                self.home_dir,
+                                hostname=(
+                                    "test.corp.google.com"
+                                    if is_internal == "1"
+                                    else "local"
+                                ),
+                                xdg_data_home=self.xdg_dir,
+                                extra={"_METRICS_DEBUG": "1"},
+                            )
+
+                            if fx_cfg == "N":
+                                if (
+                                    is_internal == "1"
+                                    and analytics_status_int in ("1", "2")
+                                ):
+                                    metrics.write_config_internal(
+                                        self.fuchsia_dir,
+                                        "TESTUUID",
+                                        str(log_path),
+                                        env=env_map,
+                                    )
+                            elif fx_cfg == "0":
+                                metrics.write_config_internal(
+                                    self.fuchsia_dir,
+                                    "TESTUUID",
+                                    str(log_path),
+                                    env=env_map,
+                                )
+                                with cfg_path.open(
+                                    "a", encoding="utf-8"
+                                ) as handle:
+                                    handle.write("METRICS_ENABLED=0\n")
+                            else:
+                                metrics.write_config(
+                                    self.fuchsia_dir,
+                                    1,
+                                    "TESTUUID",
+                                    str(log_path),
+                                    env=env_map,
+                                )
+
+                            if analytics_status != "N":
+                                status_ext_path.write_text(
+                                    f"{analytics_status}\n", encoding="utf-8"
+                                )
+                            if analytics_status_int != "N":
+                                status_int_path.write_text(
+                                    f"{analytics_status_int}\n",
+                                    encoding="utf-8",
+                                )
+
+                            err_buf = io.StringIO()
+                            cfg, was_configured = metrics.read_and_validate(
+                                self.fuchsia_dir,
+                                False,
+                                stderr=err_buf,
+                                env=env_map,
+                            )
+                            notice = err_buf.getvalue()
+                            events = metrics.build_command_start_events(
+                                self.fuchsia_dir,
+                                cfg,
+                                "build",
+                                (f"{self.fuchsia_dir}/something",),
+                                env=env_map,
+                            )
+                            metrics.send_events(
+                                self.fuchsia_dir, cfg, events, env=env_map
+                            )
+
+                            if is_internal == "0":
+                                if fx_cfg == "N":
+                                    self.assertFalse(was_configured)
+                                    self.assertIn(
+                                        "Please opt in or out", notice
+                                    )
+                                    self.assertNotIn("Googler", notice)
+                                    self.assertFalse(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 0)
+                                    self.assertEqual(cfg.uuid, "")
+                                    self.assertEqual(events, ())
+                                    self.assertFalse(log_path.exists())
+                                elif fx_cfg == "0":
+                                    self.assertTrue(was_configured)
+                                    self.assertEqual(notice, "")
+                                    self.assertFalse(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 0)
+                                    self.assertEqual(cfg.uuid, "")
+                                    self.assertEqual(events, ())
+                                    self.assertFalse(log_path.exists())
+                                else:
+                                    self.assertTrue(was_configured)
+                                    self.assertEqual(notice, "")
+                                    self.assertTrue(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 1)
+                                    self.assertEqual(cfg.uuid, "TESTUUID")
+                                    self.assertEqual(len(events), 1)
+                                    self.assertEqual(
+                                        events[0]["params"]["args"], ""
+                                    )
+                                    log_text = log_path.read_text(
+                                        encoding="utf-8"
+                                    )
+                                    self.assertIn('"name":"invoke"', log_text)
+                                    self.assertIn('"args":""', log_text)
+                            elif analytics_status_int != "N":
+                                self.assertTrue(was_configured)
+                                self.assertEqual(notice, "")
+                                if analytics_status_int == "0":
+                                    self.assertFalse(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 0)
+                                    self.assertEqual(cfg.uuid, "")
+                                    self.assertEqual(events, ())
+                                    self.assertFalse(log_path.exists())
+                                elif analytics_status_int == "1":
+                                    self.assertTrue(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 1)
+                                    self.assertEqual(cfg.uuid, "TESTUUID")
+                                    self.assertEqual(len(events), 1)
+                                    self.assertEqual(
+                                        events[0]["params"]["args"], ""
+                                    )
+                                    log_text = log_path.read_text(
+                                        encoding="utf-8"
+                                    )
+                                    self.assertIn('"args":""', log_text)
+                                else:
+                                    self.assertTrue(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 1)
+                                    self.assertEqual(cfg.uuid, "TESTUUID")
+                                    self.assertEqual(len(events), 1)
+                                    self.assertEqual(
+                                        events[0]["params"]["args"],
+                                        "$FUCHSIA_DIR/something",
+                                    )
+                                    log_text = log_path.read_text(
+                                        encoding="utf-8"
+                                    )
+                                    self.assertIn(
+                                        '"args":"$FUCHSIA_DIR/something"',
+                                        log_text,
+                                    )
+                            elif analytics_status == "0":
+                                self.assertTrue(was_configured)
+                                self.assertEqual(notice, "")
+                                self.assertFalse(cfg.should_report)
+                                self.assertEqual(cfg.enabled, 0)
+                                self.assertEqual(cfg.uuid, "")
+                                self.assertEqual(events, ())
+                                self.assertFalse(log_path.exists())
+                                self.assertEqual(
+                                    status_int_path.read_text(
+                                        encoding="utf-8"
+                                    ).strip(),
+                                    "0",
+                                )
+                            else:
+                                self.assertFalse(was_configured)
+                                self.assertIn("Googler", notice)
+                                self.assertNotIn("Please opt in or out", notice)
+                                if fx_cfg == "1":
+                                    self.assertTrue(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 1)
+                                    self.assertEqual(cfg.uuid, "TESTUUID")
+                                    self.assertEqual(len(events), 1)
+                                    self.assertEqual(
+                                        events[0]["params"]["args"], ""
+                                    )
+                                    log_text = log_path.read_text(
+                                        encoding="utf-8"
+                                    )
+                                    self.assertIn('"args":""', log_text)
+                                else:
+                                    self.assertFalse(cfg.should_report)
+                                    self.assertEqual(cfg.enabled, 0)
+                                    self.assertEqual(cfg.uuid, "")
+                                    self.assertEqual(events, ())
+                                    self.assertFalse(log_path.exists())
+
     def test_should_hide_init_warning(self) -> None:
         clean_env = {"HOME": str(self.home_dir)}
         self.assertFalse(
