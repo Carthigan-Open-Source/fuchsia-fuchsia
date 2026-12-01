@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import typing as T
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 # When invoked by Ninja to regenerate build.ninja (python3 -S), PYTHONPATH is
@@ -300,6 +301,7 @@ def main() -> int:
 
         # Prepare files that need to be read by both GN and Bazel
         write_icu_build_config(fuchsia_dir, build_dir)
+        build_info_inputs = write_build_info_config(fuchsia_dir, build_dir)
 
         # Run `gn gen` in fuchsia_dir to regenerate the Ninja build plan.
         prebuilt_gn_subpath = f"prebuilt/third_party/gn/{args.host_tag}/gn"
@@ -420,6 +422,7 @@ def main() -> int:
         extra_ninja_build_inputs: set[Path] = set()
         extra_ninja_build_inputs.add(fuchsia_dir / "build" / "regenerator")
         extra_ninja_build_inputs.add(fuchsia_dir / "build" / "regenerator.py")
+        extra_ninja_build_inputs |= build_info_inputs
 
         time_profile.start(
             "generate_prebuild_idk",
@@ -919,6 +922,230 @@ def write_icu_build_config(fuchsia_dir: Path, build_dir: Path) -> None:
     write_file_if_changed(
         build_dir / "icu_build_config.json", json.dumps(revisions, indent=2)
     )
+
+
+def _run_git(
+    repo_dir: Path,
+    args: Sequence[str],
+    env: Mapping[str, str],
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ("git", "--no-optional-locks", "-C", str(repo_dir), *args),
+        text=True,
+        capture_output=True,
+        check=check,
+        env=env,
+    )
+
+
+def _git_path(
+    repo_dir: Path,
+    git_rel_path: str,
+    env: Mapping[str, str],
+) -> Path:
+    rel_or_abs = _run_git(
+        repo_dir, ("rev-parse", "--git-path", git_rel_path), env
+    ).stdout.strip()
+    return (repo_dir / rel_or_abs).resolve()
+
+
+def _git_commit_hash_and_stamp(
+    repo_dir: Path,
+    rev: str,
+    env: Mapping[str, str],
+) -> tuple[str, str]:
+    lines = _run_git(
+        repo_dir,
+        ("log", "-n1", "--date=unix", "--format=%H%n%cd", rev),
+        env,
+    ).stdout.splitlines()
+    if len(lines) != 2 or not lines[0].strip() or not lines[1].strip():
+        raise ValueError(
+            f"Failed to read commit hash and timestamp for {rev} in {repo_dir}"
+        )
+    return lines[0].strip(), lines[1].strip()
+
+
+def _watch_ref_or_packed_refs(
+    repo_dir: Path,
+    git_rel_path: str,
+    env: Mapping[str, str],
+    watched_inputs: set[Path],
+) -> None:
+    ref_path = _git_path(repo_dir, git_rel_path, env)
+    if ref_path.is_file():
+        watched_inputs.add(ref_path)
+        return
+    packed_refs = _git_path(repo_dir, "packed-refs", env)
+    if packed_refs.is_file():
+        watched_inputs.add(packed_refs)
+        return
+    # Reftable repositories store refs in reftable tables instead of loose
+    # files or packed-refs. Shared refs/... live under --git-common-dir,
+    # whereas per-worktree refs (e.g. HEAD, JIRI_HEAD) live under the
+    # worktree's own reftable/tables.list.
+    if git_rel_path.startswith("refs/"):
+        common_dir = (
+            repo_dir
+            / _run_git(
+                repo_dir, ("rev-parse", "--git-common-dir"), env
+            ).stdout.strip()
+        ).resolve()
+        common_tables = common_dir / "reftable" / "tables.list"
+        if common_tables.is_file():
+            watched_inputs.add(common_tables)
+        if git_rel_path == "refs/heads/.invalid":
+            # In reftable checkouts, HEAD is a static stub pointing to
+            # refs/heads/.invalid; detached/per-worktree HEAD updates modify
+            # the worktree's own reftable/tables.list.
+            worktree_tables = _git_path(repo_dir, "reftable/tables.list", env)
+            if worktree_tables.is_file():
+                watched_inputs.add(worktree_tables)
+    else:
+        worktree_tables = _git_path(repo_dir, "reftable/tables.list", env)
+        if worktree_tables.is_file():
+            watched_inputs.add(worktree_tables)
+
+
+def write_build_info_config(
+    fuchsia_dir: Path, build_dir: Path
+) -> frozenset[Path]:
+    """Read integration/fuchsia git metadata and write build_info_config.json.
+
+    Determines the fuchsia base ref (`JIRI_HEAD` when present, else
+    `refs/remotes/origin/main` when present, else `HEAD`). Computes the latest
+    integration commit hash/timestamp from `//integration` HEAD (falling back
+    to the fuchsia base ref when `//integration` is not a git repository) and
+    the daily commit hash/timestamp from the fuchsia base ref (falling back to
+    the base ref itself on shallow clones with no commit before midnight UTC).
+
+    Only upstream sync refs (`integration` HEAD/target ref, and `fuchsia`
+    `JIRI_HEAD` or `refs/remotes/origin/main`) are returned to avoid triggering
+    regeneration on local branch commits.
+
+    Args:
+        fuchsia_dir: The Path value of the Fuchsia source directory.
+        build_dir: The Path value of the Fuchsia build directory.
+
+    Returns:
+        A frozenset of git metadata Paths to add to extra_ninja_build_inputs.
+    """
+    git_env = os.environ | {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+
+    watched_inputs: set[Path] = set()
+
+    if (
+        _run_git(
+            fuchsia_dir,
+            ("rev-parse", "--verify", "--quiet", "JIRI_HEAD"),
+            git_env,
+            check=False,
+        ).returncode
+        == 0
+    ):
+        daily_base_ref = "JIRI_HEAD"
+        _watch_ref_or_packed_refs(
+            fuchsia_dir, "JIRI_HEAD", git_env, watched_inputs
+        )
+    elif (
+        _run_git(
+            fuchsia_dir,
+            ("rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"),
+            git_env,
+            check=False,
+        ).returncode
+        == 0
+    ):
+        daily_base_ref = "refs/remotes/origin/main"
+        _watch_ref_or_packed_refs(
+            fuchsia_dir, "refs/remotes/origin/main", git_env, watched_inputs
+        )
+    else:
+        daily_base_ref = "HEAD"
+
+    integration_dir = fuchsia_dir / "integration"
+    has_integration_repo = (integration_dir / ".git").exists()
+
+    if has_integration_repo:
+        head_path = _git_path(integration_dir, "HEAD", git_env)
+        watched_inputs.add(head_path)
+        head_content = head_path.read_text().strip()
+        if head_content.startswith("ref: "):
+            target_ref = head_content.removeprefix("ref: ").strip()
+            _watch_ref_or_packed_refs(
+                integration_dir, target_ref, git_env, watched_inputs
+            )
+        (
+            integration_commit_hash,
+            integration_commit_stamp,
+        ) = _git_commit_hash_and_stamp(integration_dir, "HEAD", git_env)
+    else:
+        (
+            integration_commit_hash,
+            integration_commit_stamp,
+        ) = _git_commit_hash_and_stamp(fuchsia_dir, daily_base_ref, git_env)
+
+    today = _run_git(
+        fuchsia_dir,
+        (
+            "log",
+            "-n1",
+            "--format=%cd",
+            "--date=format-local:%Y-%m-%d",
+            daily_base_ref,
+        ),
+        git_env | {"TZ": "UTC0"},
+    ).stdout.strip()
+
+    daily_lines = _run_git(
+        fuchsia_dir,
+        (
+            "log",
+            "-n1",
+            "--until",
+            f"{today}T00:00:00Z",
+            "--date=unix",
+            "--format=%H%n%cd",
+            daily_base_ref,
+        ),
+        git_env,
+    ).stdout.splitlines()
+
+    if (
+        len(daily_lines) == 2
+        and daily_lines[0].strip()
+        and daily_lines[1].strip()
+    ):
+        integration_daily_commit_hash = daily_lines[0].strip()
+        integration_daily_commit_stamp = daily_lines[1].strip()
+    else:
+        # Shallow clones (e.g. git clone --depth=1) may have no commit before
+        # midnight UTC. Fall back to the base ref so downstream scripts never
+        # receive empty values.
+        (
+            integration_daily_commit_hash,
+            integration_daily_commit_stamp,
+        ) = _git_commit_hash_and_stamp(fuchsia_dir, daily_base_ref, git_env)
+
+    # LINT.IfChange(build_info_config_json)
+    build_info = {
+        "integration_commit_hash": integration_commit_hash,
+        "integration_commit_stamp": integration_commit_stamp,
+        "integration_daily_commit_hash": integration_daily_commit_hash,
+        "integration_daily_commit_stamp": integration_daily_commit_stamp,
+    }
+    write_file_if_changed(
+        build_dir / "build_info_config.json",
+        json.dumps(build_info, indent=2) + "\n",
+    )
+    # LINT.ThenChange(//build/subbuild.py:build_info_config_json)
+
+    return frozenset(watched_inputs)
 
 
 if __name__ == "__main__":

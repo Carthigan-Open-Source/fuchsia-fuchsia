@@ -294,7 +294,9 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         _run_command([str(ninja_bin), "-C", str(build_dir), "-t", "clean"])
 
     # Copy regenerator.py-created files from the root build dir to the subbuild dir.
-    files = ["icu_build_config.json"]
+    # LINT.IfChange(build_info_config_json)
+    files = ("icu_build_config.json", "build_info_config.json")
+    # LINT.ThenChange(//build/regenerator.py:build_info_config_json)
     for file in files:
         source_file = build_dir.parent / file
         dest_file = build_dir / file

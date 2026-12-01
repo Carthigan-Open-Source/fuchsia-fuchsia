@@ -139,8 +139,13 @@ class SubbuildExecutionTest(unittest.TestCase):
         self.output_build_dir = self.fuchsia_dir / "out" / "subbuild"
         self.output_build_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create mock subbuild_config.json and icu_build_config.json.
-        (self.output_build_dir.parent / "icu_build_config.json").touch()
+        # Create mock subbuild_config.json, icu_build_config.json, and build_info_config.json.
+        (self.output_build_dir.parent / "icu_build_config.json").write_text(
+            "{}\n"
+        )
+        (self.output_build_dir.parent / "build_info_config.json").write_text(
+            "{}\n"
+        )
         config_data = {
             "build_should_trace_actions": False,
             "compilation_mode": "release",
@@ -275,6 +280,12 @@ class SubbuildExecutionTest(unittest.TestCase):
     ) -> None:
         exit_code = subbuild.main((*self.base_args, "--setup-only"), {})
         self.assertEqual(exit_code, 0)
+        self.assertTrue(
+            (self.output_build_dir / "icu_build_config.json").is_file()
+        )
+        self.assertTrue(
+            (self.output_build_dir / "build_info_config.json").is_file()
+        )
         self.assertNotIn(
             "disable_xattr_for_rbe",
             (self.output_build_dir / "args.gn").read_text(),
