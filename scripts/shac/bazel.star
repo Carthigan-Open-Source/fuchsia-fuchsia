@@ -451,6 +451,16 @@ def _bazel_no_recursive_glob(ctx):
         description = "recursive glob patterns",
     )
 
+# Reports an error when build settings are defined outside designated packages
+# via `@bazel_skylib//rules:common_settings.bzl`, `rule(build_setting = ...)`,
+# `label_flag()`, or `label_setting()`.
+# TODO(waynechou): Switch to "all" once rolled out.
+_bazel_build_settings = _make_bazel_lint_check(
+    "bazel_build_settings",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+    enforcement = "unchanged_lines_warning_only",
+)
+
 # Reports an error when a .bzl file does not declare top-level load
 # visibility().
 _bazel_bzl_require_load_visibility = _make_bazel_lint_check(
@@ -551,6 +561,7 @@ def register_bazel_checks():
     # Ensure tests are added and the filegroups used by tests are updated along
     # with checks.
     # LINT.IfChange(register_all_checks)
+    shac.register_check(_bazel_build_settings)
     shac.register_check(_bazel_bzl_require_load_visibility)
     shac.register_check(_bazel_disallowed_workspace_root_package_labels)
     shac.register_check(_bazel_fuchsia_wrappers)

@@ -15,6 +15,7 @@ filegroup(
         "bazel2gn_comment_utils.py",
         "visibility_utils.py",
         # LINT.IfChange(all_check_files)
+        "build_settings.py",
         "bzl_require_load_visibility.py",
         "fuchsia_wrappers.py",
         "fx_test_unique_package.py",

@@ -4,6 +4,7 @@
 
 """Runs all Starlark tests for bazel_lint checks."""
 
+load("./build_settings_test.star", "run_build_settings_tests")
 load("./bzl_require_load_visibility_test.star", "run_bzl_require_load_visibility_tests")
 load("./fuchsia_wrappers_test.star", "run_fuchsia_wrappers_tests")
 load("./fx_test_unique_package_test.star", "run_fx_test_unique_package_tests")
@@ -22,6 +23,7 @@ def test_bazel_lint_checks():
     """Executes all registered bazel_lint check test suites."""
 
     # LINT.IfChange(run_all_check_tests)
+    run_build_settings_tests()
     run_bzl_require_load_visibility_tests()
     run_fuchsia_wrappers_tests()
     run_fx_test_unique_package_tests()

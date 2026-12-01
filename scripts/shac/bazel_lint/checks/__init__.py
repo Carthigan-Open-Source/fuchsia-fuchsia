@@ -8,6 +8,7 @@
 # updated when adding or removing checks.
 # LINT.IfChange(all_checks)
 from . import (
+    build_settings,
     bzl_require_load_visibility,
     fuchsia_wrappers,
     fx_test_unique_package,

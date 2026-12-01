@@ -14,6 +14,7 @@ filegroup(
         "base_test.star",
         "checks_test.star",
         # LINT.IfChange(all_check_test_files)
+        "build_settings_test.star",
         "bzl_require_load_visibility_test.star",
         "fuchsia_wrappers_test.star",
         "fx_test_unique_package_test.star",

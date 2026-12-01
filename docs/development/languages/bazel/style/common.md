@@ -234,6 +234,21 @@ following paths for consistency:
 
 * Python: `@rules_python//python...`
 
+## Do not define local build settings {:#do-not-define-local-build-settings}
+
+Define platform build settings only in
+`//build/bazel/config/variables/BUILD.bazel`. Do not define local build
+settings in other packages _\[<span style="color:red">SHAC error</span>\]_,
+whether by loading build setting rules (such as `bool_flag` or `string_flag`)
+from `@bazel_skylib//rules:common_settings.bzl`, defining rules with
+`rule(build_setting = ...)`, or using `label_flag()` or `label_setting()`.
+Rules that read existing build settings may load `BuildSettingInfo` from
+`@bazel_skylib//rules:common_settings.bzl`.
+
+For how GN build configuration variables are propagated to these build
+settings, see [Propagating Build Configuration Variables from GN to
+Bazel][build-configuration-variables].
+
 ## Strings
 
 ### Use double quotation marks for strings _except to avoid escaping_
@@ -251,6 +266,7 @@ to avoid the escaping.
 [bazel-official-build-style-recursive-globs]: https://bazel.build/build/style-guide#recursive
 [bazel-official-build-style-visibility]: https://bazel.build/build/style-guide#visibility
 [bazel-package-group]: https://bazel.build/reference/be/functions#package_group
+[build-configuration-variables]: /build/bazel/config/BUILD_CONFIGURATION_VARIABLES.md
 [do-not-use-fuchsia-bazel-sdk-paths]: #do-not-use-fuchsia-bazel-sdk-paths
 [fuchsia-rules-common-readme]: /build/bazel_sdk/fuchsia_rules_common/README.md
 [fxbug-560343570]: https://fxbug.dev/560343570
