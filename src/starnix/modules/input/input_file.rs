@@ -1115,7 +1115,7 @@ impl FileOps for InputFile {
                         write_string(name.as_bytes())
                     }
                     EVIOCGPHYS_BASE => {
-                        let phys = format!("starnix/{}", self.info.lock().name);
+                        let phys = self.info.lock().effective_phys();
                         write_string(phys.as_bytes())
                     }
                     EVIOCGUNIQ_BASE => {
@@ -2497,6 +2497,67 @@ mod tests {
                 read_one_event(&file_handle, &current_task).expect("read synthetic boottime");
             assert!(synthetic_event.time.tv_sec >= 0);
             assert!((0..1_000_000).contains(&synthetic_event.time.tv_usec));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_eviocgphys_custom_and_fallback() {
+        starnix_core::testing::spawn_kernel_and_run(async move |current_task| {
+            let inspector = fuchsia_inspect::Inspector::default();
+            let info = InputDeviceInfo::new(
+                uapi::input_id { bustype: uapi::BUS_USB as u16, vendor: 1, product: 2, version: 3 },
+                "test_kbd".to_string(),
+            );
+            let input_file = Arc::new(InputFile::new_keyboard(info.clone(), inspector.root()));
+            let file = starnix_core::testing::anon_test_file(
+                &current_task,
+                Box::new(ArcInputFile(input_file)),
+                OpenFlags::RDONLY,
+            );
+            let user_addr =
+                starnix_core::testing::map_memory(&current_task, UserAddress::default(), 4096);
+
+            let read_phys = |buf_len: usize| -> (usize, String) {
+                let req = EVIOCGPHYS_BASE | ((buf_len as u32) << 16);
+                let res = file.ioctl(&current_task, req, user_addr.into()).expect("EVIOCGPHYS");
+                let bytes_written = res.value() as usize;
+                let buf = current_task
+                    .read_memory_to_vec(user_addr, bytes_written)
+                    .expect("read_memory_to_vec");
+                let text = std::ffi::CStr::from_bytes_with_nul(&buf)
+                    .expect("NUL-terminated")
+                    .to_str()
+                    .expect("utf8")
+                    .to_string();
+                (bytes_written, text)
+            };
+
+            // Zero-length buffer returns 0 without error.
+            let res = file.ioctl(&current_task, EVIOCGPHYS_BASE, user_addr.into());
+            assert_eq!(res, Ok(SUCCESS));
+
+            // 1. Default fallback when phys is None.
+            let (len, phys) = read_phys(256);
+            assert_eq!(phys, "starnix/test_kbd");
+            assert_eq!(len, "starnix/test_kbd".len() + 1);
+
+            // 2. Empty phys also falls back to starnix/<name>.
+            info.lock().phys = Some(String::new());
+            let (len, phys) = read_phys(256);
+            assert_eq!(phys, "starnix/test_kbd");
+            assert_eq!(len, "starnix/test_kbd".len() + 1);
+
+            // 3. Custom phys is returned verbatim when set.
+            info.lock().phys = Some("virt-input/0".to_string());
+            let (len, phys) = read_phys(256);
+            assert_eq!(phys, "virt-input/0");
+            assert_eq!(len, "virt-input/0".len() + 1);
+
+            // 4. Truncation leaves room for trailing NUL.
+            let (len, phys) = read_phys(5);
+            assert_eq!(phys, "virt");
+            assert_eq!(len, 5);
         })
         .await;
     }
