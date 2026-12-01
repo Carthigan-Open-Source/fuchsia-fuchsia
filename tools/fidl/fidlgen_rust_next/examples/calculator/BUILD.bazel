@@ -64,8 +64,7 @@ fx_package(
     components = [":component"],
 )
 
-# Device unit tests, packaged as `rust_next_calculator_unittests` and
-# exported via //tools:target_tests.
+# Device unit tests, packaged as `rust_next_calculator_unittests`.
 rustc_test(
     name = "calculator_bin_test",
     crate = ":bin",
@@ -78,7 +77,7 @@ fx_unittest_package(
     visibility = ["//tools:__pkg__"],
 )
 
-# Host unit tests, exported via //tools:host_tests.
+# Host unit tests.
 host_rustc_test(
     name = "calculator_bin_host_test",
     crate = ":bin",

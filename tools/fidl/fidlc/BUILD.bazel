@@ -11,12 +11,6 @@ load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":fidlc_golden_tests"],
-    visibility = ["//tools:__pkg__"],
-)
-
 cc_library(
     name = "lib",
     srcs = [

@@ -9,12 +9,6 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    tests = [":fidlc-test"],
-    visibility = ["//tools:__pkg__"],
-)
-
 # LINT.IfChange(errcat_fidl_bad)
 host_test_data_files(
     name = "errcat_fidl_bad",
