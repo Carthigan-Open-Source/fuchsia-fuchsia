@@ -122,6 +122,7 @@ fx_cc_library(
         "block_server.h",
         "block_server_c.h",
     ],
+    implementation_deps = ["//zircon/system/ulib/sync:sync-cpp"],
     visibility = ["//src/devices/block:__subpackages__"],
     deps = [
         ":block_server_c",

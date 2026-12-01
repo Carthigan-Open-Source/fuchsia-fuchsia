@@ -6,6 +6,7 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/sync/cpp/completion.h>
 #include <zircon/assert.h>
 
 #include <utility>
@@ -65,16 +66,38 @@ Session::~Session() {
 
 void Session::Run() { block_server_session_run(session_); }
 
-BlockServer::~BlockServer() {
-  internal::BlockServer* server;
+void BlockServer::FinishShutdown() {
+  internal::BlockServer* server = nullptr;
+  std::vector<fit::callback<void()>> shutdown_callbacks;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ZX_ASSERT(shutdown_callbacks_.empty());
+    std::scoped_lock lock(mutex_);
     server = std::exchange(server_, nullptr);
+    ZX_ASSERT(server);
+    shutdown_callbacks.swap(shutdown_callbacks_);
   }
-  if (server) {
-    block_server_delete(server);
+  internal::block_server_delete(server);
+  for (auto& cb : shutdown_callbacks) {
+    cb();
   }
+  {
+    std::scoped_lock lock(mutex_);
+    destroy_async_pending_ = false;
+  }
+}
+
+BlockServer::~BlockServer() {
+  {
+    std::scoped_lock lock(mutex_);
+    ZX_ASSERT_MSG(!destroy_async_pending_,
+                  "BlockServer destroyed while DestroyAsync is in flight!");
+    if (!server_) {
+      ZX_ASSERT(shutdown_callbacks_.empty());
+      return;
+    }
+  }
+  libsync::Completion completion;
+  DestroyAsync([&completion] { completion.Signal(); });
+  completion.Wait();
 }
 
 void BlockServer::Serve(fidl::ServerEnd<fuchsia_storage_block::Block> server_end) {

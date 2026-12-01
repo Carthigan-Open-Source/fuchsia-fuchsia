@@ -203,12 +203,13 @@ enum Mail {
     #[default]
     None,
     Initialized(fasync::ScopeHandle, AbortHandle),
-    AsyncShutdown(*const BlockServer, ShutdownCallback, *mut c_void),
-    ThreadFinished(*const BlockServer, ShutdownCallback, *mut c_void),
+    AsyncShutdown(ShutdownCallback, *mut c_void),
+    ThreadFinished(ShutdownCallback, *mut c_void),
     Finished,
 }
 
-// SAFETY: `Mail::AsyncShutdown` is thread-safe.
+// SAFETY: `Mail::AsyncShutdown` and `Mail::ThreadFinished` carry an opaque context pointer whose
+// thread-safety is guaranteed by the caller of `block_server_shutdown_async`.
 unsafe impl Send for Mail {}
 
 pub struct Orchestrator {
@@ -313,8 +314,8 @@ pub unsafe extern "C" fn block_server_thread(arg: *const c_void) {
     {
         let mut mbox = orchestrator.mbox.0.lock();
         let mail = std::mem::take(&mut *mbox);
-        if let Mail::AsyncShutdown(block_server, callback, arg) = mail {
-            *mbox = Mail::ThreadFinished(block_server, callback, arg);
+        if let Mail::AsyncShutdown(callback, arg) = mail {
+            *mbox = Mail::ThreadFinished(callback, arg);
             orchestrator.mbox.1.notify_all();
         } else {
             *mbox = mail;
@@ -342,13 +343,13 @@ pub unsafe extern "C" fn block_server_thread_release(arg: *const c_void) {
     let orchestrator = unsafe { Arc::from_raw(arg as *const Orchestrator) };
 
     let mail = orchestrator.mbox.post(Mail::Finished);
+    // Drop our `Orchestrator` reference before invoking the shutdown callback so that once the
+    // callback frees `BlockServer` (via `block_server_delete`), `Orchestrator`, `SessionManager`,
+    // and the C `Callbacks` are dropped.
+    drop(orchestrator);
     match mail {
         Mail::None | Mail::Finished => {}
-        Mail::ThreadFinished(block_server, callback, arg) => {
-            // SAFETY: No other threads are running now, so it should be safe to drop the
-            // `BlockServer` instance.
-            let _ = unsafe { Box::from_raw(block_server as *mut BlockServer) };
-
+        Mail::ThreadFinished(callback, arg) => {
             // SAFETY: Whoever supplied the callback must guarantee it's safe.
             unsafe {
                 callback(arg);
@@ -358,10 +359,12 @@ pub unsafe extern "C" fn block_server_thread_release(arg: *const c_void) {
     }
 }
 
+/// Shuts down `block_server` (if not already shut down via [`block_server_shutdown_async`]) and
+/// frees it.  No concurrent calls may access `block_server` while or after this runs.
+///
 /// # Safety
 ///
-/// `block_server` must be valid and either `block_server_delete` or `block_server_delete_async` may
-/// only be called once.
+/// `block_server` must be valid and `block_server_delete` may only be called once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn block_server_delete(block_server: *const BlockServer) {
     {
@@ -387,16 +390,21 @@ pub unsafe extern "C" fn block_server_delete(block_server: *const BlockServer) {
         .terminate();
     }
 
-    // SAFETY: No other threads are running, so we can drop the `BlockServer` instance.
+    // SAFETY: No other threads are running and the caller guarantees exclusive access, so we can
+    // drop the `BlockServer` instance.
     let _ = unsafe { Box::from_raw(block_server as *mut BlockServer) };
 }
 
+/// Asynchronously shuts down `block_server` and invokes `callback(arg)` on the server thread once
+/// shutdown is complete.  Does not free `block_server`; the callback (or caller after the callback)
+/// must still call [`block_server_delete`] once no concurrent calls can access it.
+///
 /// # Safety
 ///
-/// `block_server` must be valid and either `block_server_delete` or `block_server_delete_async` may
-/// only be called once.
+/// `block_server` must be valid, and `block_server_shutdown_async` may be called at most once
+/// before `block_server_delete`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn block_server_delete_async(
+pub unsafe extern "C" fn block_server_shutdown_async(
     block_server: *const BlockServer,
     callback: ShutdownCallback,
     arg: *mut c_void,
@@ -408,14 +416,15 @@ pub unsafe extern "C" fn block_server_delete_async(
         // We must post to the mailbox before we call abort to ensure that the callback is correctly
         // called.
         assert!(!matches!(
-            server.orchestrator.mbox.post(Mail::AsyncShutdown(block_server, callback, arg)),
+            server.orchestrator.mbox.post(Mail::AsyncShutdown(callback, arg)),
             Mail::Finished
         ));
 
         server.abort_handle.clone()
     };
 
-    // As soon as we call `abort`, we must assume the `BlockServer` instance has been dropped.
+    // As soon as we call `abort`, the shutdown callback may run and free `block_server`, so do not
+    // dereference `block_server` after this point.
     abort_handle.abort();
 }
 
@@ -788,7 +797,11 @@ mod tests {
         unsafe extern "C" fn on_shutdown(arg: *mut c_void) {
             // SAFETY: `arg` was allocated by `Box::into_raw` in this test and invoked once.
             let state = unsafe { Box::from_raw(arg as *mut AsyncShutdownState) };
-            let _ = state.server_slot.lock().take();
+            let server = state.server_slot.lock().take().expect("server already freed");
+            // SAFETY: `server_slot` is cleared so no concurrent `block_server_send_reply` can run.
+            unsafe {
+                block_server_delete(server.0);
+            }
             let _ = state.done_tx.send(());
         }
 
@@ -799,9 +812,9 @@ mod tests {
             done_tx,
         }));
         let server_ptr = harness.server_slot.lock().as_ref().unwrap().0;
-        // SAFETY: `server_ptr` is valid until `block_server_delete_async` completes.
+        // SAFETY: `server_ptr` is valid and `on_shutdown` frees it once shutdown completes.
         unsafe {
-            block_server_delete_async(server_ptr, on_shutdown, state as *mut c_void);
+            block_server_shutdown_async(server_ptr, on_shutdown, state as *mut c_void);
         }
 
         // Shutdown must remain pending while the internal Mapper read is still in flight.

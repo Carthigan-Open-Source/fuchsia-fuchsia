@@ -166,9 +166,10 @@ class BlockServer {
   void DestroyAsync(Callback callback) {
     internal::BlockServer* server;
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::scoped_lock lock(mutex_);
       ZX_ASSERT_MSG(server_ && !shutdown_, "DestroyAsync called multiple times!");
       shutdown_ = true;
+      destroy_async_pending_ = true;
       server = server_;
     }
 
@@ -179,19 +180,11 @@ class BlockServer {
 
     auto state = std::make_unique<State>(State{this, std::move(callback)});
 
-    block_server_delete_async(
+    internal::block_server_shutdown_async(
         server,
         [](void* arg) {
           auto state = std::unique_ptr<State>(reinterpret_cast<State*>(arg));
-          std::vector<fit::callback<void()>> shutdown_callbacks;
-          {
-            std::lock_guard<std::mutex> lock(state->self->mutex_);
-            state->self->server_ = nullptr;
-            shutdown_callbacks.swap(state->self->shutdown_callbacks_);
-          }
-          for (auto& cb : shutdown_callbacks) {
-            cb();
-          }
+          state->self->FinishShutdown();
           state->callback();
         },
         state.release());
@@ -245,10 +238,13 @@ class BlockServer {
   }
 
  private:
+  void FinishShutdown();
+
   Interface* interface_ = nullptr;
   mutable std::mutex mutex_;
   internal::BlockServer* server_ __TA_GUARDED(mutex_) = nullptr;
   bool shutdown_ __TA_GUARDED(mutex_) = false;
+  bool destroy_async_pending_ __TA_GUARDED(mutex_) = false;
   mutable std::vector<fit::callback<void()>> shutdown_callbacks_ __TA_GUARDED(mutex_);
 };
 

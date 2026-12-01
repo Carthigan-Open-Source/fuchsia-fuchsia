@@ -206,18 +206,24 @@ void block_server_thread(const void *arg);
 /// `arg` must be the value passed to the `start_thread` callback.
 void block_server_thread_release(const void *arg);
 
+/// Shuts down `block_server` (if not already shut down via [`block_server_shutdown_async`]) and
+/// frees it.  No concurrent calls may access `block_server` while or after this runs.
+///
 /// # Safety
 ///
-/// `block_server` must be valid and either `block_server_delete` or `block_server_delete_async` may
-/// only be called once.
+/// `block_server` must be valid and `block_server_delete` may only be called once.
 void block_server_delete(const BlockServer *block_server);
 
+/// Asynchronously shuts down `block_server` and invokes `callback(arg)` on the server thread once
+/// shutdown is complete.  Does not free `block_server`; the callback (or caller after the callback)
+/// must still call [`block_server_delete`] once no concurrent calls can access it.
+///
 /// # Safety
 ///
-/// `block_server` must be valid and either `block_server_delete` or `block_server_delete_async` may
-/// only be called once.
-void block_server_delete_async(const BlockServer *block_server, ShutdownCallback callback,
-                               void *arg);
+/// `block_server` must be valid, and `block_server_shutdown_async` may be called at most once
+/// before `block_server_delete`.
+void block_server_shutdown_async(const BlockServer *block_server, ShutdownCallback callback,
+                                 void *arg);
 
 /// Serves the Volume protocol for this server.  `handle` is consumed.
 ///

@@ -4,10 +4,13 @@
 
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/sync/completion.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <queue>
 #include <span>
@@ -1445,6 +1448,158 @@ TEST(BlockServerHelpersTest, IsBlockIoError) {
   EXPECT_TRUE(IsBlockIoError(ZX_ERR_IO_DATA_INTEGRITY));
   EXPECT_TRUE(IsBlockIoError(ZX_ERR_TIMED_OUT));
   EXPECT_TRUE(IsBlockIoError(ZX_ERR_INTERNAL));
+}
+
+TEST(BlockServer, ConcurrentSendReplyDuringDestroyAsync) {
+  class MinimalInterface : public Interface {
+   public:
+    void StartThread(std::unique_ptr<Thread> thread) override {
+      std::thread([thread = std::move(thread)]() mutable { thread->Run(); }).detach();
+    }
+    void OnNewSession(std::unique_ptr<Session> session) override {
+      std::thread([session = std::move(session)]() mutable { session->Run(); }).detach();
+    }
+    void OnRequests(std::span<Request> requests) override {}
+  };
+
+  constexpr int kIterations = 100;
+  for (int i = 0; i < kIterations; ++i) {
+    MinimalInterface interface;
+    block_server::BlockServer server(
+        PartitionInfo{
+            .start_block = 0,
+            .block_count = kBlocks,
+            .block_size = kBlockSize,
+            .type_guid = {1, 2, 3, 4},
+            .instance_guid = {5, 6, 7, 8},
+            .name = "partition",
+        },
+        &interface);
+
+    // Hammer `SendReply` with an internal request ID across `DestroyAsync` to exercise the
+    // teardown window where `server_` is cleared under `mutex_` before the Rust `BlockServer`
+    // allocation is freed.
+    std::atomic<bool> started = false;
+    std::atomic<bool> stop = false;
+    std::thread reply_thread([&] {
+      started.store(true, std::memory_order_release);
+      while (!stop.load(std::memory_order_acquire)) {
+        server.SendReply(std::numeric_limits<RequestId>::max(), zx::error(ZX_ERR_CANCELED));
+      }
+    });
+
+    while (!started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    sync_completion_t destroyed;
+    server.DestroyAsync([&] { sync_completion_signal(&destroyed); });
+    sync_completion_wait(&destroyed, ZX_TIME_INFINITE);
+
+    stop.store(true, std::memory_order_release);
+    reply_thread.join();
+  }
+}
+
+TEST(BlockServer, SyncDestructionWaitsForInflightRequest) {
+  class BlockingRequestInterface : public Interface {
+   public:
+    ~BlockingRequestInterface() override {
+      if (reply_thread_.joinable()) {
+        reply_thread_.join();
+      }
+    }
+
+    void StartThread(std::unique_ptr<Thread> thread) override {
+      std::thread([thread = std::move(thread)]() mutable { thread->Run(); }).detach();
+    }
+    void OnNewSession(std::unique_ptr<Session> session) override {
+      std::thread([session = std::move(session)]() mutable { session->Run(); }).detach();
+    }
+    void OnRequests(std::span<Request> requests) override {
+      ASSERT_EQ(requests.size(), 1u);
+      reply_thread_ = std::thread([this, request_id = requests[0].request_id] {
+        sync_completion_signal(&request_received_);
+        sync_completion_wait(&allow_complete_, ZX_TIME_INFINITE);
+        server_->SendReply(request_id, zx::ok());
+      });
+    }
+
+    void set_server(BlockServer* server) { server_ = server; }
+    sync_completion_t& request_received() { return request_received_; }
+    sync_completion_t& allow_complete() { return allow_complete_; }
+
+   private:
+    BlockServer* server_ = nullptr;
+    sync_completion_t request_received_;
+    sync_completion_t allow_complete_;
+    std::thread reply_thread_;
+  };
+
+  BlockingRequestInterface interface;
+  auto server = std::make_unique<BlockServer>(
+      PartitionInfo{
+          .start_block = 0,
+          .block_count = kBlocks,
+          .block_size = kBlockSize,
+          .type_guid = {1, 2, 3, 4},
+          .instance_guid = {5, 6, 7, 8},
+          .name = "partition",
+      },
+      &interface);
+  BlockServer* raw_server = server.get();
+  interface.set_server(raw_server);
+
+  fidl::ServerEnd<fblock::Block> server_end;
+  zx::result client_end = fidl::CreateEndpoints(&server_end);
+  ASSERT_EQ(client_end.status_value(), ZX_OK);
+  raw_server->Serve(std::move(server_end));
+
+  // Open a second Block connection whose closure signals that `~BlockServer()` has entered
+  // `block_server_shutdown_async` and cancelled the FIDL scope.
+  auto [probe_client, probe_server] = fidl::Endpoints<fblock::Block>::Create();
+  raw_server->Serve(std::move(probe_server));
+
+  auto client = block_client::RemoteBlockDevice::Create(*std::move(client_end));
+  ASSERT_EQ(client.status_value(), ZX_OK);
+
+  zx::vmo vmo;
+  ASSERT_EQ(zx::vmo::create(4096, 0, &vmo), ZX_OK);
+  storage::Vmoid vmoid;
+  ASSERT_EQ((*client)->BlockAttachVmo(vmo, &vmoid), ZX_OK);
+
+  std::thread io_thread([&] {
+    BlockFifoRequest request = {
+        .command = {.opcode = BLOCK_OPCODE_READ},
+        .vmoid = vmoid.get(),
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+    };
+    (void)(*client)->FifoTransaction(&request, 1);
+  });
+
+  ASSERT_EQ(sync_completion_wait(&interface.request_received(), ZX_TIME_INFINITE), ZX_OK);
+
+  std::atomic<bool> destructor_returned = false;
+  std::thread destroy_thread([&] {
+    server.reset();
+    destructor_returned.store(true, std::memory_order_release);
+  });
+
+  zx_signals_t signals = 0;
+  ASSERT_EQ(probe_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &signals),
+            ZX_OK);
+  ASSERT_TRUE(signals & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_FALSE(destructor_returned.load(std::memory_order_acquire));
+
+  // Completing the request must still reach the Rust server instead of being dropped as a no-op.
+  sync_completion_signal(&interface.allow_complete());
+
+  destroy_thread.join();
+  io_thread.join();
+  EXPECT_TRUE(destructor_returned.load(std::memory_order_acquire));
+  (void)vmoid.TakeId();
 }
 
 }  // namespace

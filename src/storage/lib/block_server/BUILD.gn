@@ -132,6 +132,7 @@ source_set("block_server_cc") {
     "block_server.h",
     "block_server_c.h",
   ]
+  deps = [ "//zircon/system/ulib/sync:sync-cpp" ]
   visibility = [
     ":*",
     "//src/devices/block/*",
