@@ -272,15 +272,3 @@ Test case              Mean
 ---------------------  -------------
 example_suite: MyTest  999 +/- 60 ns
 
-
-
-### validate_perfcompare
-Rate of mismatches (non-intersections) of confidence intervals for each test:
-0.512821 fuchsia.example: ClockGetTimeExample
-0.000000 fuchsia.example: SecondExample
-
-Mean mismatch rate: 0.256410
-Mean relative confidence interval width: 0.432586
-Number of test cases: 2
-Number of result sets: 40 groups of 5 boots each (ignoring 0 leftover boots)
-Expected number of test cases with mismatches: 0.512821

@@ -673,33 +673,6 @@ class PerfCompareTest(TempDirTestCase):
         # All values zero.
         self.assertEqual(Format((0, 0), (0, 0)), "no_change")
 
-    def test_mismatch_rate(self):
-        self.assertEqual(perfcompare.MismatchRate([(0, 1), (2, 3)]), 1)
-        self.assertEqual(perfcompare.MismatchRate([(0, 2), (1, 3)]), 0)
-        self.assertEqual(
-            perfcompare.MismatchRate([(0, 2), (1, 3), (4, 5)]), 2.0 / 3
-        )
-
-    def test_validate_perfcompare(self):
-        def MakeExampleDirs(**kwargs: Any) -> list[str]:
-            by_boot_dir = os.path.join(self.ExampleDataDir(**kwargs), "by_boot")
-            return [
-                os.path.join(by_boot_dir, name)
-                for name in sorted(os.listdir(by_boot_dir))
-            ]
-
-        # This is an example input dataset that gives a high mismatch rate,
-        # because the data is drawn from two very different distributions.
-        results_dirs = MakeExampleDirs(mean=100, stddev=10) + MakeExampleDirs(
-            mean=200, stddev=10
-        )
-        stdout = io.StringIO()
-        perfcompare.Main(
-            ["validate_perfcompare", "--group_size=5"] + results_dirs, stdout
-        )
-        output = stdout.getvalue()
-        GOLDEN.AssertCaseEq("validate_perfcompare", output)
-
     def test_biggerisbetter_handling(self):
         self.assertFalse(perfcompare.UnitBiggerIsBetter("ns"))
         self.assertTrue(perfcompare.UnitBiggerIsBetter("bytes/second"))

@@ -78,9 +78,8 @@ import stats
 #
 #    The code below can read a boot dataset from tar files as well as from
 #    directories.  Accepting tar files is a convenience for when doing
-#    local testing of the statistics (including for validate_perfcompare).
-#    The Swarming system used for the bots produces "out.tar" files as
-#    results.
+#    local testing of the statistics.  The Swarming system used for the
+#    bots produces "out.tar" files as results.
 #
 #  * Multi-boot dataset: a directory containing a "by_boot" subdirectory,
 #    which contains boot dataset directories.
@@ -175,12 +174,6 @@ class Stats(object):
             FormatConfidenceInterval(self._mean, self._offset),
             self.unit,
         )
-
-    # Returns the relative CI width, which is the width of the confidence
-    # interval divided by the mean.
-    def RelativeConfidenceIntervalWidth(self) -> float:
-        assert self._offset is not None
-        return self._offset * 2 / self._mean
 
 
 def StatsFormatConfidenceInterval(stats: Stats | None) -> str:
@@ -577,85 +570,6 @@ def RunLocal(
             out_fh.write("\n")
 
 
-def IntervalsIntersect(
-    interval1: tuple[float, float], interval2: tuple[float, float]
-) -> bool:
-    return not (interval2[0] >= interval1[1] or interval2[1] <= interval1[0])
-
-
-# Calculate the rate at which two intervals drawn (without replacement)
-# from the given set of intervals will be non-intersecting.
-def MismatchRate(intervals: Sequence[tuple[float, float]]) -> float:
-    mismatch_count = sum(
-        int(not IntervalsIntersect(intervals[i], intervals[j]))
-        for i in range(len(intervals))
-        for j in range(i)
-    )
-    comparisons_count = len(intervals) * (len(intervals) - 1) / 2
-    return float(mismatch_count) / comparisons_count
-
-
-def ValidatePerfCompare(args: argparse.Namespace, out_fh: TextIO):
-    boot_datasets = [
-        SingleBootDataset(filename) for filename in args.results_dirs
-    ]
-    boot_count = len(boot_datasets)
-    group_size = args.group_size
-    group_count = boot_count // group_size
-
-    results_maps = [
-        StatsFromBootDatasets(
-            boot_datasets[i * group_size : (i + 1) * group_size]
-        )
-        for i in range(group_count)
-    ]
-
-    # Group by test name (label).
-    by_test = {}
-    for results_map in results_maps:
-        for label, stats in results_map.items():
-            by_test.setdefault(label, []).append(stats)
-
-    out_fh.write(
-        "Rate of mismatches (non-intersections) "
-        "of confidence intervals for each test:\n"
-    )
-    mismatch_rates = []
-    for label, stats_list in sorted(by_test.items()):
-        intervals = []
-        for stat in stats_list:
-            assert stat.interval is not None
-            intervals.append(stat.interval)
-        mismatch_rate = MismatchRate(intervals)
-        out_fh.write("%f %s\n" % (mismatch_rate, label))
-        mismatch_rates.append(mismatch_rate)
-
-    mean_relative_ci_width = Mean(
-        [
-            stats.RelativeConfidenceIntervalWidth()
-            for results_map in results_maps
-            for stats in results_map.values()
-        ]
-    )
-
-    out_fh.write("\n")
-    mean_val = Mean(mismatch_rates)
-    out_fh.write("Mean mismatch rate: %f\n" % mean_val)
-    out_fh.write(
-        "Mean relative confidence interval width: %f\n" % mean_relative_ci_width
-    )
-    out_fh.write("Number of test cases: %d\n" % len(mismatch_rates))
-    out_fh.write(
-        "Number of result sets: %d groups of %d boots each"
-        " (ignoring %d leftover boots)\n"
-        % (group_count, group_size, boot_count - group_size * group_count)
-    )
-    out_fh.write(
-        "Expected number of test cases with mismatches: %f\n"
-        % (mean_val * len(mismatch_rates))
-    )
-
-
 def Main(
     argv: Sequence[str],
     out_fh: TextIO,
@@ -736,29 +650,6 @@ def Main(
         help="Destination directory for writing the multi-boot dataset",
     )
     subparser.set_defaults(func=lambda args: RunLocal(args, out_fh, run_cmd))
-
-    subparser = subparsers.add_parser(
-        "validate_perfcompare",
-        help="Outputs statistics given multiple sets of perf test results"
-        " that come from the same build.  This is for validating the"
-        " statistics used by the perfcompare tool.  It can be used to check"
-        " the rate at which the tool will falsely indicate that performance"
-        " of a test case has regressed or improved.",
-    )
-    subparser.add_argument(
-        "-g",
-        "--group_size",
-        type=int,
-        required=True,
-        help="Number of boots to put in each group.  To get realistic"
-        " results that reflect how the perfcompare trybots would behave,"
-        " this should match the boots_per_revision setting in the"
-        " infra recipe.  (Since that code is currently not part of the"
-        " Fuchsia checkout, we cannot make the settings match"
-        " automatically.)",
-    )
-    subparser.add_argument("results_dirs", nargs="+")
-    subparser.set_defaults(func=lambda args: ValidatePerfCompare(args, out_fh))
 
     local_workflow.register_subparsers(subparsers, out_fh)
 
