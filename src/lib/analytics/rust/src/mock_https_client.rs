@@ -10,21 +10,25 @@ pub type Body = http_body_util::Full<hyper::body::Bytes>;
 
 #[derive(Clone)]
 pub struct HttpsClient {
-    last_request: Arc<Mutex<Option<Request<Body>>>>,
+    requests: Arc<Mutex<Vec<Request<Body>>>>,
 }
 
 impl HttpsClient {
     pub fn mock() -> Self {
-        Self { last_request: Arc::new(Mutex::new(None)) }
+        Self { requests: Arc::new(Mutex::new(Vec::new())) }
     }
 
     pub async fn request(&self, req: Request<Body>) -> Result<Response<Body>> {
-        self.last_request.lock().replace(req);
+        self.requests.lock().push(req);
         Ok(Response::builder().status(200).body(Body::default()).unwrap())
     }
 
     pub fn take_last_request(&self) -> Option<Request<Body>> {
-        self.last_request.lock().take()
+        self.requests.lock().drain(..).last()
+    }
+
+    pub fn take_requests(&self) -> Vec<Request<Body>> {
+        std::mem::take(&mut *self.requests.lock())
     }
 }
 

@@ -38,7 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const POST_EVENT_COUNT_MAX: usize = 25;
 const EVENT_PARAM_COUNT_MAX: usize = 100;
-const EVENT_NAME_LENGTH_MAX: usize = 40;
+pub(crate) const EVENT_NAME_LENGTH_MAX: usize = 40;
 
 const EVENT_USER_PROPERTY_COUNT_MAX: usize = 100;
 const PARAM_NAME_LENGTH_MAX: usize = 40;

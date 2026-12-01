@@ -37,7 +37,11 @@ impl GA4AnalyticsClient {
     }
 
     #[cfg(test)]
-    fn new_with_client(ga4_key: String, ga4_product_code: String, client: HttpsClient) -> Self {
+    pub(crate) fn new_with_client(
+        ga4_key: String,
+        ga4_product_code: String,
+        client: HttpsClient,
+    ) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(client);
         Self { client: cell, ga4_key, ga4_product_code }
