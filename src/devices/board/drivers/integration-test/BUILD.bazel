@@ -34,7 +34,7 @@ dml_outputs(
 driver_bind_bytecode(
     name = "test_bus_bind",
     testonly = True,
-    # The name in meta/integration-test.cml.
+    # The name in meta/integration-test.dml.
     bind_output = "test-bus-bind.bindbc",
     dml = ":integration_test_dml",
     deps = [

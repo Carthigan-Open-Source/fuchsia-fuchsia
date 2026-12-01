@@ -5,7 +5,6 @@
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_cpp_elf_lib",
@@ -45,20 +44,9 @@ driver_bind_bytecode_test(
     test_specification = "//src/devices/serial/drivers/serial/tests:tests.json",
 )
 
-fx_component_manifest(
-    name = "serial_manifest",
-    component_name = "serial",
-    includes = [
-        "//sdk/lib/driver_component:driver.shard",
-        "//sdk/lib/inspect:client.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    manifest = "meta/serial.cml",
-)
-
 fuchsia_structured_config_cpp_elf_lib(
     name = "serial_config",
-    cm_label = ":serial_manifest",
+    cm_label = ":serial-dml_manifest",
     visibility = ["//src/devices/serial/bin/serialutil:__pkg__"],
 )
 
