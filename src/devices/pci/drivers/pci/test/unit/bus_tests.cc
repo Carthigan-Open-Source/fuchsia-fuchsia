@@ -1193,7 +1193,22 @@ TEST_F(PciBusTests, AcpiDeviceCompositeSpecIncludesAcpiParent) {
   ASSERT_EQ(specs.size(), 1u);
   const auto& parents = specs[0].parents2();
   ASSERT_TRUE(parents.has_value());
-  EXPECT_EQ(parents->size(), 2u);
+  ASSERT_EQ(parents->size(), 2u);
+
+  const auto& acpi_rules = parents->at(1).bind_rules();
+  auto service_rule = std::ranges::find_if(
+      acpi_rules, [](const auto& rule) { return rule.key() == bind_fuchsia::SERVICE; });
+  ASSERT_NE(service_rule, acpi_rules.end());
+  ASSERT_EQ(service_rule->values().size(), 1u);
+  ASSERT_TRUE(service_rule->values()[0].string_value().has_value());
+  EXPECT_EQ(service_rule->values()[0].string_value().value(), "fuchsia.hardware.acpi.Service");
+
+  const auto& acpi_properties = parents->at(1).properties();
+  auto service_property = std::ranges::find_if(
+      acpi_properties, [](const auto& prop) { return prop.key() == bind_fuchsia::SERVICE; });
+  ASSERT_NE(service_property, acpi_properties.end());
+  ASSERT_TRUE(service_property->value().string_value().has_value());
+  EXPECT_EQ(service_property->value().string_value().value(), "fuchsia.hardware.acpi.Service");
 }
 
 // Functions with the same BDF in different segments get distinct composite specs that each
