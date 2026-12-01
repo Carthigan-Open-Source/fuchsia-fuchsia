@@ -155,10 +155,9 @@ class AmlGpioDriver : public fdf::DriverBase2 {
                 fpromise::completer<void, zx_status_t> completer);
   void OnMapMmios(bool has_s905d2_sdio_mux, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
                   fpromise::completer<void, zx_status_t> completer);
-  void OnGetMetadata(bool has_s905d2_sdio_mux, uint32_t irq_count,
-                     std::vector<fdf::MmioBuffer> mmios,
-                     const fuchsia_hardware_pinimpl::Metadata& metadata,
-                     fpromise::completer<void, zx_status_t> completer);
+  void OnGetWakeVectorPins(bool has_s905d2_sdio_mux, uint32_t irq_count,
+                           std::vector<fdf::MmioBuffer> mmios, std::set<uint32_t> wake_vector_pins,
+                           fpromise::completer<void, zx_status_t> completer);
   void InitDevice(bool has_s905d2_sdio_mux, uint32_t irq_count, std::vector<fdf::MmioBuffer> mmios,
                   std::set<uint32_t> wake_vector_pins,
                   fpromise::completer<void, zx_status_t> completer);
