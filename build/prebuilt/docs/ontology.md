@@ -9,7 +9,8 @@ Bundle**, **Direct-Prebuilt Ratchet**, and **Baseline Allowlist**.
 
 These definitions capture the enduring domain model independent of how Jiri
 subcommands, GN templates, Bazel rules, or SHAC scripts are implemented at any
-point in time.
+point in time. For how the current codebase wires these concepts, see
+[System Architecture](architecture.md).
 
 ## 1. Conceptual Integrity Principle
 

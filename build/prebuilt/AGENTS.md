@@ -2,8 +2,9 @@
 
 This guide is for **coding agents developing `//build/prebuilt/`** (adding or
 maintaining centralized prebuilt packages, `cipd_prebuilt` rules, and the
-direct-prebuilt SHAC ratchet). For a quick overview and entry point, see
-[`README.md`](README.md).
+direct-prebuilt SHAC ratchet). For consumer how-tos, see
+[`docs/users/build_targets.md`](docs/users/build_targets.md) and
+[`docs/users/scripts_and_tools.md`](docs/users/scripts_and_tools.md).
 
 -   **Issue Tracker Component**: Buganizer `1477671` (recorded in
     [`METADATA.textproto`](METADATA.textproto)).
@@ -73,13 +74,16 @@ direct-prebuilt SHAC ratchet). For a quick overview and entry point, see
         baselines live in
         [`on_demand_migration/shac/direct_prebuilt_allowlist.json`](on_demand_migration/shac/direct_prebuilt_allowlist.json).
 6.  **Documentation & design doc discipline**:
-    -   Keep end-user guides, conceptual docs (`docs/ontology.md`,
-        `docs/designs/`), and coding-agent instructions (`AGENTS.md`) strictly
-        separate.
+    -   Keep end-user guides (`docs/users/`), conceptual and system docs
+        (`docs/ontology.md`, `docs/architecture.md`, `docs/designs/`), and
+        coding-agent instructions (`AGENTS.md`) strictly separate.
     -   Design documents (`docs/designs/NNNN-<slug>.md`) explain **what** the
         mechanism does and **why** (context, goals, non-goals, conceptual
         model, invariants, trade-offs). Omit code snippets and multi-CL plans.
     -   Keep [`README.md`](README.md), [`docs/ontology.md`](docs/ontology.md),
+        [`docs/architecture.md`](docs/architecture.md),
+        [`docs/users/build_targets.md`](docs/users/build_targets.md),
+        [`docs/users/scripts_and_tools.md`](docs/users/scripts_and_tools.md),
         the Documentation Index below, and remediation guidance in
         [`on_demand_migration/scripts/ratchet/languages.py`](on_demand_migration/scripts/ratchet/languages.py)
         synchronized whenever rules, layouts, or conventions change.
@@ -153,7 +157,7 @@ direct-prebuilt SHAC ratchet). For a quick overview and entry point, see
 
 Maintain this list of all documentation files under `//build/prebuilt/`:
 
--   **Top-Level & Conceptual**:
+-   **Top-Level & Architecture**:
     -   [`README.md`](README.md): Entry point and quickstart router.
     -   [`AGENTS.md`](AGENTS.md): Coding-agent engineering principles, build
         and test workflow, and documentation index.
@@ -162,9 +166,23 @@ Maintain this list of all documentation files under `//build/prebuilt/`:
         `Centralized Prebuilt Package`, `Prebuilt Rule Target`,
         `Staged Prebuilt Output`, `Runtime Tool Bundle`,
         `Direct-Prebuilt Ratchet`, `Baseline Allowlist`).
+    -   [`docs/architecture.md`](docs/architecture.md): Dependency boundaries,
+        package inventory, GN/Bazel staging mechanics, `fx` runtime tool
+        bundles, SHAC ratchet flow, and concern ownership.
+-   **User Guides (`docs/users/`)**:
+    -   [`docs/users/build_targets.md`](docs/users/build_targets.md):
+        Declaring and consuming centralized `//build/prebuilt/...` targets in
+        Bazel and GN.
+    -   [`docs/users/scripts_and_tools.md`](docs/users/scripts_and_tools.md):
+        Using prebuilt binaries from build scripts, host tests,
+        `fx_script_host_tool` commands, legacy devshell scripts, and standalone
+        helpers.
 -   **Design Documents (`docs/designs/`)**:
     -   [`docs/designs/README.md`](docs/designs/README.md): Authoring rules and
         naming convention (`NNNN-<slug>.md`) for design documents.
+    -   [`docs/designs/0001-on-demand-cipd-prebuilts.md`](docs/designs/0001-on-demand-cipd-prebuilts.md):
+        Conceptual design for on-demand CIPD prebuilt fetching and the
+        direct-prebuilt SHAC ratchet.
 -   **On-Demand Migration & Ratchet Docs (`on_demand_migration/`)**:
     -   [`on_demand_migration/scripts/ratchet/README.md`](on_demand_migration/scripts/ratchet/README.md):
         Direct-prebuilt language scanners, CLI usage, and testing.
