@@ -57,7 +57,8 @@ const SKIP_LIST_LAYER_ITEMS: usize = 512;
 pub use persistent_layer::{
     BloomFilterOptions, LayerHeader as PersistentLayerHeader,
     LayerHeaderV39 as PersistentLayerHeaderV39, LayerInfo as PersistentLayerInfo,
-    LayerInfoV39 as PersistentLayerInfoV39, SyncPersistentLayer, layer_from_handle, open_layers,
+    LayerInfoV39 as PersistentLayerInfoV39, LayerKeyGuard, SyncPersistentLayer, layer_from_handle,
+    open_layers,
 };
 
 pub async fn layers_from_handles<K: Key, V: Value>(

@@ -211,7 +211,7 @@ impl ObjectStore {
         }
 
         let total_layer_size = new_layer.get_size();
-        let new_layers = vec![layer_from_handle(new_layer, None).await?];
+        let new_layers = vec![layer_from_handle(new_layer, None, None).await?];
 
         let old_store_info = inner_volume.store_info().unwrap();
         let new_store_info = StoreInfo {

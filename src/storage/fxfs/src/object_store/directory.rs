@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 use crate::errors::FxfsError;
 use crate::filesystem::TruncateGuard;
-use crate::lsm_tree::Query;
 use crate::lsm_tree::merge::{Merger, MergerIterator};
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
+use crate::lsm_tree::{LSMTree, Query};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties};
 use crate::object_store::object_record::{
     ChildValue, DirType, EncryptedCasefoldChild, EncryptedChild, EncryptionKey, FscryptDirInfo,
@@ -86,6 +86,51 @@ impl MutableAttributesInternal {
     ) -> Self {
         Self { sub_dirs, change_time, modification_time, creation_time }
     }
+}
+
+fn first_child_key(object_id: u64, dir_type: DirType) -> ObjectKey {
+    // It might be tempting to always use `ObjectKeyData::Child` here knowing that it should come
+    // earlier than any other directory entries, but directories can have extended attributes, and
+    // `ObjectKeyData::ExtendedAttribute` sorts after `ObjectKeyData::Child` but before
+    // `ObjectKeyData::EncryptedChild` and `ObjectKeyData::CasefoldChild`.
+    if dir_type.is_encrypted() {
+        // Returns `ObjectKeyData::EncryptedCasefoldChild`, which sorts before
+        // `ObjectKeyData::EncryptedChild`, so this works for both encrypted and encrypted-casefold
+        // directories.
+        ObjectKey::encrypted_child(object_id, Vec::new(), Some(0))
+    } else {
+        ObjectKey::child(object_id, "", dir_type)
+    }
+}
+
+async fn directory_has_children(
+    tree: &LSMTree<ObjectKey, ObjectValue>,
+    object_id: u64,
+    dir_type: DirType,
+) -> Result<bool, Error> {
+    let layer_set = tree.layer_set();
+    let mut merger = layer_set.merger();
+    let mut iter = merger.query(Query::FullRange(&first_child_key(object_id, dir_type))).await?;
+    while let Some(ItemRef { key, value, .. }) = iter.get() {
+        if key.object_id != object_id
+            || !matches!(
+                key.data,
+                ObjectKeyData::Child { .. }
+                    | ObjectKeyData::CasefoldChild { .. }
+                    | ObjectKeyData::LegacyCasefoldChild(_)
+                    | ObjectKeyData::EncryptedChild(_)
+                    | ObjectKeyData::EncryptedCasefoldChild(_)
+            )
+        {
+            return Ok(false);
+        }
+        match value {
+            ObjectValue::None => iter.advance().await?,
+            ObjectValue::Child(_) => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// Encrypts a unicode `name` into a sequence of bytes using the fscrypt key.
@@ -503,22 +548,7 @@ impl<S: HandleOwner> Directory<S> {
         &self,
         merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
     ) -> Result<DirectoryIterator<'a, 'b>, Error> {
-        // It might be tempting to always use `ObjectKeyData::Child` here knowing that it should
-        // come earlier than any other directory entries, but directories can have extended
-        // attributes, and `ObjectKeyData::ExtendedAttribute` sorts after `ObjectKeyData::Child` but
-        // before `ObjectKeyData::EncryptedChild`.
-        self.iter_from_key(
-            merger,
-            &if self.dir_type().is_encrypted() {
-                // This will return ObjectKeyData::EncryptedCasefoldChild which sorts before
-                // ObjectKeyData::EncryptedChild, so this should work even if not an encrypted
-                // casefold directory.
-                ObjectKey::encrypted_child(self.object_id(), Vec::new(), Some(0))
-            } else {
-                ObjectKey::child(self.object_id(), "", self.dir_type())
-            },
-        )
-        .await
+        self.iter_from_key(merger, &first_child_key(self.object_id(), self.dir_type())).await
     }
 
     /// Like `iter`, but seeks from a specific key.
@@ -908,9 +938,7 @@ impl<S: LocalHandleOwner> Directory<S> {
         if self.is_deleted() {
             return Ok(false);
         }
-        let layer_set = self.store().tree().layer_set();
-        let mut merger = layer_set.merger();
-        Ok(self.iter(&mut merger).await?.get().is_some())
+        directory_has_children(self.store().tree(), self.object_id(), self.dir_type()).await
     }
 
     pub async fn create_child_dir(
@@ -1204,8 +1232,8 @@ impl<S: LocalHandleOwner> Directory<S> {
                         object_value,
                     ),
                 );
-                let cipher_set = if !inline {
-                    let cipher_set = if let Some(crypt) = store.crypt() {
+                if !inline {
+                    if let Some(crypt) = store.crypt() {
                         let (fxfs_key, unwrapped_fxfs_key) =
                             crypt.create_key(symlink_id, KeyPurpose::Data).await?;
                         let fxfs_key = EncryptionKey::Fxfs(fxfs_key);
@@ -1220,11 +1248,12 @@ impl<S: LocalHandleOwner> Directory<S> {
                         let cipher_set: Arc<CipherSet> = Arc::new(
                             vec![(VOLUME_DATA_KEY_ID, CipherHolder::Cipher(fxfs_cipher))].into(),
                         );
-                        store.key_manager.insert(symlink_id, cipher_set.clone(), false);
-                        Some(cipher_set)
-                    } else {
-                        None
-                    };
+                        // Insert into `key_manager` before `write_new_attr_in_txn` because
+                        // `ObjectKey::keys(symlink_id)` is still uncommitted in `transaction`.
+                        // Unused keys are evicted by `key_manager`'s timed cache if the
+                        // transaction aborts.
+                        store.key_manager.insert(symlink_id, cipher_set, false);
+                    }
                     let handle = StoreObjectHandle::new(
                         self.owner().clone(),
                         symlink_id,
@@ -1241,10 +1270,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                             /* encrypt: */ true,
                         )
                         .await?;
-                    cipher_set
-                } else {
-                    None
-                };
+                }
                 transaction.add(
                     store_id,
                     Mutation::replace_or_insert_object(
@@ -1252,7 +1278,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                         ObjectValue::child(symlink_id, ObjectDescriptor::Symlink),
                     ),
                 );
-                cipher_set
+                None
             }
         };
 
@@ -1987,8 +2013,17 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
             }
         }
         Some((old_id, ObjectDescriptor::Directory)) => {
-            let dir = Directory::open(&dst.0.owner(), old_id).await?;
-            if dir.has_children().await? {
+            let tree = dst.0.store().tree();
+            let dir_type = tree
+                .find_map(&ObjectKey::object(old_id), |item| match item.value {
+                    ObjectValue::Object {
+                        kind: ObjectKind::Directory { dir_type, .. }, ..
+                    } => Ok(*dir_type),
+                    _ => bail!(FxfsError::NotDir),
+                })
+                .await?
+                .ok_or(FxfsError::NotFound)??;
+            if directory_has_children(tree, old_id, dir_type).await? {
                 bail!(FxfsError::NotEmpty);
             }
 

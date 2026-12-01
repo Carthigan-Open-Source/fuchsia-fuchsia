@@ -68,7 +68,7 @@ use crate::lsm_tree::types::{
 use crate::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle, WriteBytes};
 use crate::object_store::caching_object_handle::{CHUNK_SIZE, CachedChunk, CachingObjectHandle};
 use crate::object_store::extent::MIN_BLOCK_SIZE;
-use crate::object_store::{DataObjectHandle, HandleOptions, ObjectStore};
+use crate::object_store::{DataObjectHandle, HandleOptions, KeyManager, ObjectStore};
 use crate::serialized_types::serialized_key::{KeyDeserializer, compare_keys};
 use crate::serialized_types::{
     LATEST_VERSION, OLD_KEY_SERIALIZATION_VERSION, Version, Versioned, VersionedLatest,
@@ -126,6 +126,32 @@ pub struct LayerInfoV39 {
     bloom_filter_num_hashes: usize,
 }
 
+/// Evicts an encrypted layer file's `permanent` key from its parent `KeyManager` on drop.
+///
+/// Encrypted layer files register their unwrapped keys as `permanent: true`, so `KeyManager`'s
+/// timed purge and `clear_caches()` never evict them. Because `StoreObjectHandle::drop` does
+/// not evict keys and layers are not tracked in `NodeCache` or `RemoteNodeCache`, this guard
+/// ensures key cleanup when the layer is dropped (such as during `ObjectStore::lock` /
+/// `tree.reset()`, which drops layers without tombstoning them, or on error/cancellation
+/// during `open_layers` / `open_handle`). Storing it on `LayerData` covers both
+/// `PersistentLayer` and `SyncPersistentLayer` across `Arc<dyn LayerObject>` erasure.
+pub struct LayerKeyGuard {
+    key_manager: KeyManager,
+    object_id: u64,
+}
+
+impl LayerKeyGuard {
+    pub(crate) fn new(key_manager: KeyManager, object_id: u64) -> Self {
+        Self { key_manager, object_id }
+    }
+}
+
+impl Drop for LayerKeyGuard {
+    fn drop(&mut self) {
+        let _ = self.key_manager.remove(self.object_id);
+    }
+}
+
 struct LayerData<K> {
     object_id: u64,
     version: Version,
@@ -136,6 +162,7 @@ struct LayerData<K> {
     bloom_filter: Option<BloomFilterReader<K>>,
     bloom_filter_stats: Option<BloomFilterStats>,
     close_event: Mutex<Option<Arc<DropEvent>>>,
+    key_guard: Option<LayerKeyGuard>,
 }
 
 impl<K> LayerData<K> {
@@ -871,6 +898,7 @@ impl<K: FuzzyHash> LayerData<K> {
             bloom_filter,
             bloom_filter_stats,
             close_event: Mutex::new(Some(Arc::new(DropEvent::new()))),
+            key_guard: None,
         }
     }
 
@@ -1170,7 +1198,15 @@ impl<K: Key, V: LayerValue> PersistentLayer<K, V> {
     }
 
     pub async fn open_layer(handle: Arc<dyn LayerObject>) -> Result<Arc<dyn Layer<K, V>>, Error> {
-        let data = LayerData::open(&handle).await?;
+        Self::open_layer_with_key_guard(handle, None).await
+    }
+
+    async fn open_layer_with_key_guard(
+        handle: Arc<dyn LayerObject>,
+        key_guard: Option<LayerKeyGuard>,
+    ) -> Result<Arc<dyn Layer<K, V>>, Error> {
+        let mut data = LayerData::open(&handle).await?;
+        data.key_guard = key_guard;
         if handle.as_slice().is_some() && data.block_size <= page_size() {
             Ok(Arc::new(SyncPersistentLayer {
                 object_handle: handle,
@@ -1200,14 +1236,21 @@ impl<K: Key, V: LayerValue> PersistentLayer<K, V> {
     pub async fn open_handle(
         handle: DataObjectHandle<ObjectStore>,
         unwrapped_key: Option<UnwrappedKey>,
+        key_guard: Option<LayerKeyGuard>,
     ) -> Result<Arc<dyn Layer<K, V>>, Error> {
+        debug_assert!(key_guard.as_ref().is_none_or(|g| g.object_id == handle.object_id()));
+        let key_guard = key_guard.or_else(|| {
+            handle.is_encrypted().then(|| {
+                LayerKeyGuard::new(handle.store().key_manager().clone(), handle.object_id())
+            })
+        });
         let layer_object: Arc<dyn LayerObject> =
             if let Some(layer_pager) = handle.store().filesystem().layer_pager() {
                 layer_pager.open_layer(handle, unwrapped_key).await?
             } else {
                 Arc::new(handle)
             };
-        Self::open_layer(layer_object).await
+        Self::open_layer_with_key_guard(layer_object, key_guard).await
     }
 
     fn data_offset(&self) -> u64 {
@@ -1278,8 +1321,9 @@ async fn unwrap_layer_key(
 pub async fn layer_from_handle<K: Key, V: LayerValue>(
     handle: DataObjectHandle<ObjectStore>,
     unwrapped_key: Option<UnwrappedKey>,
+    key_guard: Option<LayerKeyGuard>,
 ) -> Result<Arc<dyn Layer<K, V>>, Error> {
-    PersistentLayer::open_handle(handle, unwrapped_key).await
+    PersistentLayer::open_handle(handle, unwrapped_key, key_guard).await
 }
 
 /// Opens persistent layers for `object_ids` from `store`.
@@ -1298,13 +1342,16 @@ pub async fn open_layers<K: Key, V: LayerValue>(
             ObjectStore::open_object(store, object_id, HandleOptions::default(), crypt.clone())
                 .await
                 .with_context(|| format!("Failed to open layer file {object_id}"))?;
+        let key_guard = handle
+            .is_encrypted()
+            .then(|| LayerKeyGuard::new(store.key_manager().clone(), object_id));
         total_size += handle.get_size();
         let unwrapped_key = if let Some(crypt) = &crypt {
             unwrap_layer_key(store, object_id, crypt.as_ref()).await?
         } else {
             None
         };
-        layers.push(PersistentLayer::open_handle(handle, unwrapped_key).await?);
+        layers.push(PersistentLayer::open_handle(handle, unwrapped_key, key_guard).await?);
     }
     Ok((layers, total_size))
 }

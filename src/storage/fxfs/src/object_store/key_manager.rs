@@ -131,6 +131,7 @@ impl FscryptFileKey {
     }
 }
 
+#[derive(Clone)]
 pub struct KeyManager {
     inner: Arc<Mutex<Inner>>,
 }
@@ -566,6 +567,14 @@ impl KeyManager {
             };
             listener.await;
         }
+    }
+
+    /// Removes cached keys for `object_id` without cancelling any in-flight unwrap task.
+    ///
+    /// Use this when evicting keys on handle or node drop (where a separate live caller may be
+    /// unwrapping keys for `object_id`); use [`Self::remove`] when tombstoning an object.
+    pub fn evict(&self, object_id: u64) {
+        self.inner.lock().keys.remove(object_id);
     }
 
     /// This clears the caches of all keys.
@@ -1055,5 +1064,37 @@ mod tests {
         assert_eq!(crypt.counter.load(Ordering::Relaxed), 3);
         let (_dun, slot) = cipher.crypt_ctx(4, 0, 0).expect("missing crypt_ctx");
         assert_eq!(slot, 2);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_evict_does_not_cancel_in_flight_unwrap() {
+        let manager = Arc::new(KeyManager::new());
+        let crypt = TestCrypt::with_unwrap_delay(0, std::time::Duration::ZERO);
+        let c = Arc::new(FxfsCipher::new(&UnwrappedKey::new(vec![0; FXFS_KEY_SIZE])));
+
+        // `evict` removes an already-cached key immediately.
+        manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(c))].into()), false);
+        assert!(manager.get(1).await.expect("get failed").is_some());
+        manager.evict(1);
+        assert!(manager.get(1).await.expect("get failed").is_none());
+
+        // `evict` while an unwrap is in flight must not cancel it.
+        let (sender, receiver) = oneshot::channel();
+        let (unwrap_res, ()) = join!(
+            async {
+                let mut unwrap_keys = Some(async || {
+                    sender.send(()).unwrap();
+                    let _ = TestExecutor::poll_until_stalled(pending::<()>()).await;
+                    Ok(encryption_keys())
+                });
+                manager.get_keys(2, crypt.as_ref(), &mut unwrap_keys, false, false).await
+            },
+            async {
+                let _ = receiver.await;
+                manager.evict(2);
+            },
+        );
+        assert!(unwrap_res.is_ok());
+        assert!(manager.get(2).await.expect("get failed").is_some());
     }
 }

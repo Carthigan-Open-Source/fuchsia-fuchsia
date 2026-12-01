@@ -2521,7 +2521,7 @@ impl<'a> Flusher<'a> {
         );
         root_store.remove_from_graveyard(&mut transaction, layer_object_handle.object_id());
 
-        let mut layers = vec![layer_from_handle(layer_object_handle, None).await?];
+        let mut layers = vec![layer_from_handle(layer_object_handle, None, None).await?];
         layers.extend(layers_to_keep.iter().map(|l| (*l).clone()));
         transaction
             .commit_with_callback(|_| {

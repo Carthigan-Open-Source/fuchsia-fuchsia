@@ -185,7 +185,7 @@ impl FxVolume {
         let scope = ExecutionScope::new();
         Ok(Self {
             parent,
-            cache: NodeCache::new(),
+            cache: NodeCache::new(store.is_encrypted().then(|| store.key_manager().clone())),
             store,
             name,
             pager: Pager::new(scope.clone())?,

@@ -2434,14 +2434,6 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     }
 }
 
-impl<S: HandleOwner> Drop for StoreObjectHandle<S> {
-    fn drop(&mut self) {
-        if self.is_encrypted() {
-            self.store().on_encrypted_handle_drop(self.object_id);
-        }
-    }
-}
-
 /// When truncating an object, sometimes it might not be possible to complete the transaction in a
 /// single transaction, in which case the caller needs to finish trimming the object in subsequent
 /// transactions (by calling ObjectStore::trim).

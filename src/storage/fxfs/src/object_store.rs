@@ -29,6 +29,7 @@ pub use data_object_handle::{
     DataObjectHandle, DataObjectState, DirectWriter, FileExtent, FsverityStateInner, RangeType,
 };
 pub use directory::{Directory, MAX_INLINE_SYMLINK_SIZE};
+pub use key_manager::KeyManager;
 pub use object_record::{
     ChildValue, DirType, FscryptDirInfo, FscryptPolicyFlags, LEGACY_FSCRYPT_FLAGS,
     ObjectDescriptor, PosixAttributes, Timestamp,
@@ -51,7 +52,6 @@ use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties, Re
 use crate::object_store::allocator::Allocator;
 use crate::object_store::graveyard::Graveyard;
 use crate::object_store::journal::{JournalCheckpoint, JournalCheckpointV32, JournaledTransaction};
-use crate::object_store::key_manager::KeyManager;
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, LockKeys, MutationV57, MutationV59, MutationV61,
     MutationV62, MutationV63, MutationV65, ObjectMutationIterator, ObjectStoreMutation, Operation,
@@ -663,9 +663,6 @@ pub trait ObjectStoreTrait: Send + Sync + 'static {
     /// Returns true if the store is encrypted.
     fn is_encrypted(&self) -> bool;
 
-    /// Called when an encrypted `StoreObjectHandle` is dropped.
-    fn on_encrypted_handle_drop(&self, _object_id: u64) {}
-
     /// Retrieves or unwraps the fscrypt key for `object_id`.
     async fn get_fscrypt_key(&self, object_id: u64) -> Result<CipherHolder, Error>;
 
@@ -1250,11 +1247,13 @@ impl ObjectStore {
     }
 
     /// `crypt` can be provided if the crypt service should be different to the default; see the
-    /// comment on create_object.  Users should avoid having more than one handle open for the same
-    /// object at the same time because they might get out-of-sync; there is no code that will
-    /// prevent this.  One example where this can cause an issue is if the object ends up using a
-    /// permanent key (which is the case if a value is passed for `crypt`), the permanent key is
-    /// dropped when a handle is dropped, which will impact any other handles for the same object.
+    /// comment on create_object. Callers must ensure at most one `DataObjectHandle` exists per
+    /// `obj_id` at a time (typically by caching a container such as `FxFile`, `FxBlob`, or
+    /// `RemoteVmo`) because handles cache mutable object metadata. `KeyManager` key eviction is
+    /// managed by the containing lifecycle layer (`NodeCache`, `RemoteVmoCache`, or
+    /// `PersistentLayer`/`SyncPersistentLayer`) rather than `StoreObjectHandle::drop`; callers
+    /// that pass `crypt` (registering permanent keys) are responsible for removing the key from
+    /// `KeyManager` when done.
     pub async fn open_object<S: LocalHandleOwner>(
         owner: &Arc<S>,
         obj_id: u64,
@@ -1363,6 +1362,11 @@ impl ObjectStore {
         } else {
             false
         };
+        let key_cleanup = permanent.then(|| {
+            scopeguard::guard((), |_| {
+                let _ = store.key_manager.remove(obj_id);
+            })
+        });
         let data_object_handle = DataObjectHandle::new(
             owner.clone(),
             obj_id,
@@ -1378,6 +1382,9 @@ impl ObjectStore {
                 .set_fsverity_state_some(descriptor)
                 .await
                 .context("Invalid or mismatched merkle tree")?;
+        }
+        if let Some(guard) = key_cleanup {
+            ScopeGuard::into_inner(guard);
         }
         Ok(data_object_handle)
     }
@@ -1502,6 +1509,10 @@ impl ObjectStore {
     /// There are some cases where an encrypted object needs to be created in an unencrypted store.
     /// For example, when layer files for a child store are created in the root store, but they must
     /// be encrypted using the child store's keys.  This method exists for that purpose.
+    ///
+    /// Permanent keys registered here are not evicted automatically on handle drop; callers are
+    /// responsible for removing the key from `KeyManager` when done (for layer files,
+    /// `layer_from_handle` / `PersistentLayer::open_handle` takes over key eviction).
     pub(crate) async fn create_object_with_key<S: LocalHandleOwner>(
         owner: &Arc<S>,
         mut transaction: &mut Transaction<'_>,
@@ -3460,10 +3471,6 @@ impl ObjectStoreTrait for ObjectStore {
         self.is_encrypted()
     }
 
-    fn on_encrypted_handle_drop(&self, object_id: u64) {
-        let _ = self.key_manager.remove(object_id);
-    }
-
     async fn get_fscrypt_key(&self, object_id: u64) -> Result<CipherHolder, Error> {
         let crypt = self.crypt().ok_or(FxfsError::NoKey)?;
         self.key_manager
@@ -4057,10 +4064,10 @@ mod tests {
     };
     use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::{Hooks, HooksHandle};
-    use crate::lsm_tree::Query;
     use crate::lsm_tree::types::{
         BoxedLayerIterator, Existence, ItemRef, Layer, LayerIterator, MaybeContainsKey,
     };
+    use crate::lsm_tree::{Query, layer_from_handle};
     use crate::object_handle::{
         INVALID_OBJECT_ID, LayerObject, ObjectHandle, WriteBytes, WriteObjectHandle,
     };
@@ -4071,7 +4078,9 @@ mod tests {
         ObjectValue, Timestamp,
     };
     use crate::object_store::project_id::ProjectId;
-    use crate::object_store::store_object_handle::MAX_INLINE_XATTR_SIZE;
+    use crate::object_store::store_object_handle::{
+        MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
+    };
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::serialized_types::{
@@ -4434,6 +4443,93 @@ mod tests {
             .await
             .expect("tombstone_object failed");
         assert!(store.key_manager.get(child.object_id()).await.unwrap().is_none());
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_permanent_key_evicted_on_layer_drop() {
+        let fs = test_filesystem().await;
+        let root_store = fs.root_store();
+        let crypt = Arc::new(new_insecure_crypt());
+
+        // 1. Bare handle drops must not evict permanent keys from KeyManager.
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let bare_id = root_store.get_next_object_id(&transaction).await.unwrap();
+        let bare_oid = bare_id.get();
+        let (key, unwrapped_key) = crypt.create_key(bare_oid, KeyPurpose::Data).await.unwrap();
+        let bare_handle = ObjectStore::create_object_with_key(
+            &root_store,
+            &mut transaction,
+            bare_id,
+            HandleOptions::default(),
+            EncryptionKey::Fxfs(key),
+            unwrapped_key,
+        )
+        .await
+        .expect("create_object_with_key failed");
+        transaction.commit().await.expect("commit failed");
+
+        assert!(root_store.key_manager().get(bare_oid).await.unwrap().is_some());
+        drop(bare_handle);
+        assert!(root_store.key_manager().get(bare_oid).await.unwrap().is_some());
+        root_store.key_manager().remove(bare_oid).await;
+        assert!(root_store.key_manager().get(bare_oid).await.unwrap().is_none());
+
+        // 2. Opening a malformed layer cleans up its permanent key via LayerKeyGuard.
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let empty_id = root_store.get_next_object_id(&transaction).await.unwrap();
+        let empty_oid = empty_id.get();
+        let (key, unwrapped_key) = crypt.create_key(empty_oid, KeyPurpose::Data).await.unwrap();
+        let empty_handle = ObjectStore::create_object_with_key(
+            &root_store,
+            &mut transaction,
+            empty_id,
+            HandleOptions::default(),
+            EncryptionKey::Fxfs(key),
+            unwrapped_key,
+        )
+        .await
+        .expect("create_object_with_key failed");
+        transaction.commit().await.expect("commit failed");
+
+        assert!(
+            layer_from_handle::<ObjectKey, ObjectValue>(empty_handle, None, None).await.is_err()
+        );
+        assert!(root_store.key_manager().get(empty_oid).await.unwrap().is_none());
+
+        // 3. Locking an encrypted child store drops its PersistentLayers and evicts layer keys.
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .new_volume(
+                "test",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+        let mut transaction = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let _child =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .expect("create_object failed");
+        transaction.commit().await.expect("commit failed");
+        store.flush().await.expect("flush failed");
+
+        let layer_oid = store.tree().immutable_layer_set().layers[0].handle().unwrap().object_id();
+        assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_some());
+        store.lock().await.expect("lock failed");
+        assert!(root_store.key_manager().get(layer_oid).await.unwrap().is_none());
         fs.close().await.expect("close failed");
     }
 
@@ -6013,6 +6109,7 @@ mod tests {
 
     struct StallingCrypt {
         delegate: Arc<dyn Crypt>,
+        unwrap_count: AtomicUsize,
         unwrap_stall_counter: AtomicIsize,
         unwrap_stalled_tx: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
         create_key_stalled_tx: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
@@ -6022,10 +6119,19 @@ mod tests {
         fn new(delegate: Arc<dyn Crypt>) -> Self {
             Self {
                 delegate,
+                unwrap_count: AtomicUsize::new(0),
                 unwrap_stall_counter: AtomicIsize::new(-1),
                 unwrap_stalled_tx: Mutex::new(None),
                 create_key_stalled_tx: Mutex::new(None),
             }
+        }
+
+        fn reset_unwrap_count(&self) {
+            self.unwrap_count.store(0, Ordering::Relaxed);
+        }
+
+        fn unwrap_count(&self) -> usize {
+            self.unwrap_count.load(Ordering::Relaxed)
         }
 
         fn stall_on_unwrap(
@@ -6068,6 +6174,7 @@ mod tests {
             wrapped_key: &WrappedKey,
             owner: u64,
         ) -> Result<UnwrappedKey, zx::Status> {
+            self.unwrap_count.fetch_add(1, Ordering::Relaxed);
             let count = self.unwrap_stall_counter.fetch_sub(1, Ordering::Relaxed);
             log::info!("unwrap_key called, count was {}, owner {}", count, owner);
             if count == 0 {
@@ -6162,6 +6269,285 @@ mod tests {
         tx_join_handle.await;
 
         fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_rmdir_does_not_cancel_or_evict_open_directory_key() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
+        let insecure_crypt = Arc::new(new_insecure_crypt());
+        let crypt = Arc::new(StallingCrypt::new(insecure_crypt.clone()));
+        let xattr_value = vec![0xab; 512];
+
+        const FSCRYPT_KEY_ID_VALUE: [u8; 16] = [0x11; 16];
+        insecure_crypt.add_wrapping_key(FSCRYPT_KEY_ID_VALUE, [0x22; 32].into()).unwrap();
+
+        let fs = FxFilesystemBuilder::new().format(device).await.expect("format failed");
+        {
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_vol
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone()),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let root_dir =
+                Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+            let sub_dir = {
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let sub_dir = root_dir
+                    .create_child_dir(&mut transaction, "sub")
+                    .await
+                    .expect("create_child_dir failed");
+                transaction.commit().await.expect("commit failed");
+                sub_dir
+            };
+            let sub_id = sub_dir.object_id();
+            {
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), sub_id)],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                sub_dir
+                    .create_child_file(&mut transaction, "keep")
+                    .await
+                    .expect("create_child_file failed");
+                transaction.commit().await.expect("commit failed");
+            }
+            sub_dir
+                .set_extended_attribute(
+                    b"user.large".to_vec(),
+                    xattr_value.clone(),
+                    SetExtendedAttributeMode::Create,
+                )
+                .await
+                .expect("set_extended_attribute failed");
+
+            // Create a non-empty fscrypt directory as well so we verify `replace_child` checks
+            // emptiness directly in the tree without unwrapping the directory's fscrypt key.
+            let fscrypt_dir = {
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let dir = root_dir
+                    .create_child_dir(&mut transaction, "fscrypt_sub")
+                    .await
+                    .expect("create_child_dir failed");
+                transaction.commit().await.expect("commit failed");
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                dir.set_wrapping_key(&mut transaction, FSCRYPT_KEY_ID_VALUE)
+                    .await
+                    .expect("set_wrapping_key failed");
+                transaction.commit().await.expect("commit failed");
+                let fscrypt_dir_id = dir.object_id();
+                drop(dir);
+                let dir = Directory::open(&store, fscrypt_dir_id).await.expect("open fscrypt dir");
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), fscrypt_dir_id)],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                dir.create_child_file(&mut transaction, "fscrypt_keep")
+                    .await
+                    .expect("create_child_file failed");
+                transaction.commit().await.expect("commit failed");
+                dir
+            };
+            drop(fscrypt_dir);
+
+            // Evict non-permanent cached keys in place while preserving permanent store keys and
+            // `sub_dir`.
+            store.clear_caches();
+            crypt.reset_unwrap_count();
+            let stalled_rx = crypt.stall_on_unwrap(0);
+
+            // A concurrent failed `rmdir` (`replace_child` on a non-empty directory) checks the
+            // LSM tree directly without constructing a temporary `Directory`/`StoreObjectHandle`,
+            // so it neither cancels an open directory handle's in-flight key unwrap nor triggers
+            // extra unwraps.
+            let get_xattr_fut = sub_dir.get_extended_attribute(b"user.large".to_vec());
+            let failed_rmdir_fut = async {
+                let continue_tx = stalled_rx.await.expect("stalled_rx failed");
+                let mut ctx = root_dir
+                    .acquire_context_for_replace(None, "sub", true, &[])
+                    .await
+                    .expect("acquire_context_for_replace failed");
+                let err = replace_child(&mut ctx.transaction, None, (&root_dir, "sub"))
+                    .await
+                    .expect_err("replace_child on non-empty directory must fail");
+                assert!(FxfsError::NotEmpty.matches(&err), "unexpected error: {err:?}");
+                drop(ctx);
+                let _ = continue_tx.send(());
+            };
+            let (got_xattr, ()) = join!(get_xattr_fut, failed_rmdir_fut);
+            assert_eq!(
+                got_xattr.expect("concurrent failed rmdir must not cancel xattr read"),
+                xattr_value
+            );
+            assert_eq!(crypt.unwrap_count(), 1);
+
+            // A subsequent failed `rmdir` (on both volume-encrypted and fscrypt directories) must
+            // neither evict cached keys nor unwrap the fscrypt directory key.
+            for name in ["sub", "fscrypt_sub"] {
+                let mut ctx = root_dir
+                    .acquire_context_for_replace(None, name, true, &[])
+                    .await
+                    .expect("acquire_context_for_replace failed");
+                let err = replace_child(&mut ctx.transaction, None, (&root_dir, name))
+                    .await
+                    .expect_err("replace_child on non-empty directory must fail");
+                assert!(FxfsError::NotEmpty.matches(&err), "unexpected error: {err:?}");
+            }
+            assert_eq!(
+                sub_dir
+                    .get_extended_attribute(b"user.large".to_vec())
+                    .await
+                    .expect("cached xattr read failed"),
+                xattr_value
+            );
+            assert_eq!(crypt.unwrap_count(), 1);
+
+            // Dropping a bare `Directory` (outside `NodeCache`) leaves its non-permanent key in
+            // `KeyManager`'s timed cache until `clear_caches()` (or timer expiry/tombstone).
+            drop(sub_dir);
+            assert!(store.key_manager().get(sub_id).await.unwrap().is_some());
+            store.clear_caches();
+            assert!(store.key_manager().get(sub_id).await.unwrap().is_none());
+        }
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_concurrent_non_inline_read_symlink() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
+        let crypt = Arc::new(StallingCrypt::new(Arc::new(new_insecure_crypt())));
+        let target = vec![b's'; 512];
+
+        let fs = FxFilesystemBuilder::new().format(device).await.expect("format failed");
+        {
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_vol
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone()),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let root_dir =
+                Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let sym_id = root_dir
+                .create_symlink(&mut transaction, &target, "sym")
+                .await
+                .expect("create_symlink failed");
+            transaction.commit().await.expect("commit failed");
+
+            // Case A: Two concurrent `ObjectStore::read_symlink` calls on a cold non-inline
+            // symlink coalesce the `unwrap_key` call and leave the key in `KeyManager`'s timed
+            // cache (matching `read_encrypted_symlink`).
+            store.clear_caches();
+            crypt.reset_unwrap_count();
+            let stalled_rx = crypt.stall_on_unwrap(0);
+
+            let read_a_task = fasync::Task::spawn({
+                let store = store.clone();
+                async move { store.read_symlink(sym_id).await }
+            });
+            let continue_tx = stalled_rx.await.expect("stalled_rx failed");
+
+            let mut read_b_fut = std::pin::pin!(store.read_symlink(sym_id));
+            assert!(futures::poll!(read_b_fut.as_mut()).is_pending());
+
+            let _ = continue_tx.send(());
+            assert_eq!(read_a_task.await.expect("read_a failed"), target);
+            assert_eq!(read_b_fut.await.expect("read_b failed"), target);
+            assert_eq!(crypt.unwrap_count(), 1);
+            assert!(store.key_manager().get(sym_id).await.unwrap().is_some());
+
+            // Case B: Dropping one concurrent `ObjectStore::read_symlink` future while its unwrap
+            // is in flight must not cancel the surviving caller.
+            store.clear_caches();
+            crypt.reset_unwrap_count();
+            let stalled_rx = crypt.stall_on_unwrap(0);
+
+            let read_a_task = fasync::Task::spawn({
+                let store = store.clone();
+                async move { store.read_symlink(sym_id).await }
+            });
+            let continue_tx = stalled_rx.await.expect("stalled_rx failed");
+
+            {
+                let mut read_b_fut = std::pin::pin!(store.read_symlink(sym_id));
+                assert!(futures::poll!(read_b_fut.as_mut()).is_pending());
+            }
+
+            let _ = continue_tx.send(());
+            assert_eq!(
+                read_a_task
+                    .await
+                    .expect("dropped peer read_symlink must not cancel healthy reader"),
+                target
+            );
+            assert_eq!(crypt.unwrap_count(), 1);
+            assert!(store.key_manager().get(sym_id).await.unwrap().is_some());
+
+            // Tombstoning the symlink evicts its cached key from `KeyManager`.
+            {
+                let mut ctx = root_dir
+                    .acquire_context_for_replace(None, "sym", false, &[])
+                    .await
+                    .expect("acquire_context_for_replace failed");
+                replace_child(&mut ctx.transaction, None, (&root_dir, "sym"))
+                    .await
+                    .expect("unlink sym failed");
+                ctx.transaction.commit().await.expect("commit failed");
+            }
+            store
+                .tombstone_object(sym_id, Options::default(), None)
+                .await
+                .expect("tombstone_object failed");
+            assert!(store.key_manager().get(sym_id).await.unwrap().is_none());
+        }
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]

@@ -6,7 +6,7 @@ use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::file::FxFile;
 use fuchsia_sync::Mutex;
 use futures::future::poll_fn;
-use fxfs::object_store::ObjectDescriptor;
+use fxfs::object_store::{KeyManager, ObjectDescriptor};
 use fxfs_macros::ToWeakNode;
 use std::any::TypeId;
 use std::collections::BTreeMap;
@@ -95,7 +95,7 @@ impl PlaceholderOwner<'_> {
 impl Drop for PlaceholderOwner<'_> {
     fn drop(&mut self) {
         let wakers = {
-            let mut cache_guard = (!self.committed).then(|| self.cache.0.lock());
+            let mut cache_guard = (!self.committed).then(|| self.cache.inner.lock());
             let mut p = self.inner.0.lock();
             if let Some(cache) = &mut cache_guard {
                 // If the placeholder is dropped before it was committed, remove the cache entry
@@ -213,8 +213,12 @@ struct NodeCacheInner {
     next_waker_sequence: u64,
 }
 
-/// NodeCache is an in-memory cache of weak node references.
-pub struct NodeCache(Mutex<NodeCacheInner>);
+/// NodeCache is an in-memory cache of weak node references and owns eviction of non-permanent
+/// cached encryption keys in [`KeyManager`] when cached nodes are torn down.
+pub struct NodeCache {
+    inner: Mutex<NodeCacheInner>,
+    key_manager: Option<KeyManager>,
+}
 
 /// Iterates over all files in the cache (skipping directories).
 pub struct FileIter<'a> {
@@ -225,7 +229,7 @@ pub struct FileIter<'a> {
 impl<'a> Iterator for FileIter<'a> {
     type Item = Arc<FxFile>;
     fn next(&mut self) -> Option<Self::Item> {
-        let cache = self.cache.0.lock();
+        let cache = self.cache.inner.lock();
         let range = match self.object_id {
             None => cache.map.range(0..),
             Some(oid) => cache.map.range(oid + 1..),
@@ -241,8 +245,11 @@ impl<'a> Iterator for FileIter<'a> {
 }
 
 impl NodeCache {
-    pub fn new() -> Self {
-        Self(Mutex::new(NodeCacheInner { map: BTreeMap::new(), next_waker_sequence: 0 }))
+    pub fn new(key_manager: Option<KeyManager>) -> Self {
+        Self {
+            inner: Mutex::new(NodeCacheInner { map: BTreeMap::new(), next_waker_sequence: 0 }),
+            key_manager,
+        }
     }
 
     /// Gets a node in the cache, or reserves a placeholder in the cache to fill.
@@ -255,7 +262,7 @@ impl NodeCache {
         let mut waker_sequence = 0;
         let mut waker_index = 0;
         poll_fn(|cx| {
-            let mut this = self.0.lock();
+            let mut this = self.inner.lock();
             if let Some(node) = this.map.get(&object_id) {
                 if let Some(node) = upgrade_node(node) {
                     if let Ok(placeholder) = node.clone().into_any().downcast::<Placeholder>() {
@@ -292,8 +299,9 @@ impl NodeCache {
     /// Removes a node from the cache. Calling this on a placeholder is an error; instead, the
     /// placeholder should simply be dropped.
     pub fn remove(&self, node: &dyn FxNode) {
-        let mut this = self.0.lock();
-        if let Entry::Occupied(o) = this.map.entry(node.object_id()) {
+        let mut this = self.inner.lock();
+        let object_id = node.object_id();
+        if let Entry::Occupied(o) = this.map.entry(object_id) {
             // If this method is called when a node is being dropped, then upgrade will fail and
             // it's possible the cache has been populated with another node, so to avoid that race,
             // we must check that the node in the cache is the node we want to remove.
@@ -303,6 +311,9 @@ impl NodeCache {
             // the same across casts done in different code generation units at compilation time.
             if o.get().node == node as *const dyn FxNode as *const () {
                 o.remove();
+                if let Some(key_manager) = &self.key_manager {
+                    key_manager.evict(object_id);
+                }
             }
         }
     }
@@ -312,7 +323,7 @@ impl NodeCache {
     /// taken to ensure one will not be created in a race with this call or any of the resulting
     /// actions.
     pub fn get(&self, object_id: u64) -> Option<Arc<dyn FxNode>> {
-        let l = self.0.lock();
+        let l = self.inner.lock();
         let weak_node = l.map.get(&object_id)?;
         // Don't return placeholders as valid nodes. Panicking here, as this is a result of a race.
         // If it happens we're likely breaking an assumption, but should not be permanent for the
@@ -327,7 +338,7 @@ impl NodeCache {
     /// Returns the cached `FxFile` for `object_id`, or `None` if it is absent, not an `FxFile`, or
     /// still a `Placeholder`.
     pub fn get_file(&self, object_id: u64) -> Option<Arc<FxFile>> {
-        let l = self.0.lock();
+        let l = self.inner.lock();
         upgrade_and_downcast_node(l.map.get(&object_id)?)
     }
 
@@ -337,7 +348,7 @@ impl NodeCache {
     /// a `Placeholder`), or if there is a weak entry with zero strong references because another
     /// thread is in the middle of dropping the node and removing it from the cache.
     pub fn contains_key(&self, object_id: u64) -> bool {
-        self.0.lock().map.contains_key(&object_id)
+        self.inner.lock().map.contains_key(&object_id)
     }
 
     /// Returns an iterator over all files in the cache.
@@ -347,7 +358,7 @@ impl NodeCache {
 
     pub fn terminate(&self) {
         let _drop_list = {
-            let this = self.0.lock();
+            let this = self.inner.lock();
             let mut drop_list = Vec::with_capacity(this.map.len());
             for (_, node) in &this.map {
                 if let Some(node) = upgrade_node(&node) {
@@ -361,7 +372,7 @@ impl NodeCache {
     }
 
     fn commit(&self, node: &Arc<dyn FxNode>) {
-        let mut this = self.0.lock();
+        let mut this = self.inner.lock();
         this.map.insert(node.object_id(), node.clone().to_weak_node());
     }
 }
@@ -465,7 +476,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_drop_placeholder() {
-        let cache = Arc::new(NodeCache::new());
+        let cache = Arc::new(NodeCache::new(None));
         let object_id = 0u64;
         match cache.get_or_reserve(object_id).await {
             GetResult::Node(_) => panic!("Unexpected node"),
@@ -479,7 +490,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_simple() {
-        let cache = Arc::new(NodeCache::new());
+        let cache = Arc::new(NodeCache::new(None));
         let object_id = {
             let node = Arc::new(FakeNode(0, cache.clone()));
             match cache.get_or_reserve(node.object_id()).await {
@@ -502,7 +513,7 @@ mod tests {
 
     #[fuchsia::test(threads = 10)]
     async fn test_subsequent_callers_block() {
-        let cache = Arc::new(NodeCache::new());
+        let cache = Arc::new(NodeCache::new(None));
         let object_id = 0u64;
         let writes_to_cache = Arc::new(AtomicU64::new(0));
         let reads_from_cache = Arc::new(AtomicU64::new(0));
@@ -538,7 +549,7 @@ mod tests {
         const NUM_OBJECTS: usize = 5;
         const TASKS_PER_OBJECT: usize = 4;
 
-        let cache = Arc::new(NodeCache::new());
+        let cache = Arc::new(NodeCache::new(None));
         let writes = Arc::new(Mutex::new(vec![0u64; NUM_OBJECTS]));
         let reads = Arc::new(Mutex::new(vec![0u64; NUM_OBJECTS]));
         let nodes: Vec<_> = (0..NUM_OBJECTS as u64)
@@ -573,10 +584,118 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_get_file_returns_none_for_placeholder() {
-        let cache = NodeCache::new();
+        let cache = NodeCache::new(None);
         let GetResult::Placeholder(_placeholder) = cache.get_or_reserve(42).await else {
             panic!("Expected placeholder");
         };
         assert!(cache.get_file(42).is_none());
+    }
+
+    #[fuchsia::test(threads = 2)]
+    async fn test_node_cache_evicts_key_unless_superseded() {
+        use futures::channel::oneshot;
+        use fxfs::object_store::{KeyManager, VOLUME_DATA_KEY_ID};
+        use fxfs_crypto::{CipherHolder, CipherSet, FXFS_KEY_SIZE, FxfsCipher, UnwrappedKey};
+
+        #[derive(ToWeakNode)]
+        struct SlowDropNode {
+            object_id: u64,
+            cache: Arc<NodeCache>,
+            started_tx: Option<oneshot::Sender<()>>,
+            proceed_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl FxNode for SlowDropNode {
+            fn object_id(&self) -> u64 {
+                self.object_id
+            }
+            fn parent(&self) -> Option<Arc<FxDirectory>> {
+                unreachable!();
+            }
+            fn set_parent(&self, _parent: Arc<FxDirectory>) {
+                unreachable!();
+            }
+            fn open_count_add_one(&self) {}
+            fn open_count_sub_one(self: Arc<Self>) {}
+            fn object_descriptor(&self) -> ObjectDescriptor {
+                ObjectDescriptor::File
+            }
+        }
+
+        impl Drop for SlowDropNode {
+            fn drop(&mut self) {
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.proceed_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                self.cache.remove(self);
+            }
+        }
+
+        let insert_key = |key_manager: &KeyManager, oid: u64| {
+            let cipher: Arc<dyn fxfs_crypto::Cipher> =
+                Arc::new(FxfsCipher::new(&UnwrappedKey::new(vec![0x11; FXFS_KEY_SIZE])));
+            key_manager.insert(
+                oid,
+                Arc::new(CipherSet::from(vec![(VOLUME_DATA_KEY_ID, CipherHolder::Cipher(cipher))])),
+                false,
+            );
+        };
+
+        let key_manager = KeyManager::new();
+        let cache = Arc::new(NodeCache::new(Some(key_manager.clone())));
+        let object_id = 42u64;
+
+        // Dropping an un-superseded node evicts its cached key from `KeyManager`.
+        let node0 = Arc::new(FakeNode(object_id, cache.clone()));
+        match cache.get_or_reserve(object_id).await {
+            GetResult::Placeholder(p) => p.commit(&(node0.clone() as Arc<dyn FxNode>)),
+            GetResult::Node(_) => panic!("Unexpected node"),
+        }
+        insert_key(&key_manager, object_id);
+        assert!(key_manager.get(object_id).await.unwrap().is_some());
+        drop(node0);
+        assert!(!cache.contains_key(object_id));
+        assert!(key_manager.get(object_id).await.unwrap().is_none());
+
+        // If a dying node is superseded before its `Drop` calls `cache.remove`, `get_or_reserve`
+        // does not block and the stale `Drop` neither removes the replacement nor evicts its key.
+        let (started_tx, started_rx) = oneshot::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let node_a = Arc::new(SlowDropNode {
+            object_id,
+            cache: cache.clone(),
+            started_tx: Some(started_tx),
+            proceed_rx: Mutex::new(Some(proceed_rx)),
+        });
+        match cache.get_or_reserve(object_id).await {
+            GetResult::Placeholder(p) => p.commit(&(node_a.clone() as Arc<dyn FxNode>)),
+            GetResult::Node(_) => panic!("Unexpected node"),
+        }
+        insert_key(&key_manager, object_id);
+
+        let drop_task = fasync::unblock(move || drop(node_a));
+        started_rx.await.expect("started_rx failed");
+
+        let node_b = Arc::new(FakeNode(object_id, cache.clone()));
+        match cache.get_or_reserve(object_id).await {
+            GetResult::Placeholder(p) => p.commit(&(node_b.clone() as Arc<dyn FxNode>)),
+            GetResult::Node(_) => panic!("Expected placeholder"),
+        }
+
+        proceed_tx.send(()).unwrap();
+        drop_task.await;
+        assert!(Arc::ptr_eq(
+            &cache.get(object_id).unwrap().into_any().downcast::<FakeNode>().unwrap(),
+            &node_b,
+        ));
+        assert!(key_manager.get(object_id).await.unwrap().is_some());
+
+        // Dropping the live replacement evicts the key.
+        drop(node_b);
+        assert!(!cache.contains_key(object_id));
+        assert!(key_manager.get(object_id).await.unwrap().is_none());
     }
 }

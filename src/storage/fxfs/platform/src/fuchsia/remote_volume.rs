@@ -36,7 +36,8 @@ use fxfs::object_handle::{INVALID_OBJECT_ID, ObjectHandle as _, ReadObjectHandle
 use fxfs::object_store::object_record::{EncryptionKey, ObjectKey, ObjectKind, ObjectValue};
 use fxfs::object_store::transaction::{LockKey, lock_keys};
 use fxfs::object_store::{
-    DataObjectHandle, FSCRYPT_KEY_ID, HandleOptions, HandleOwner, ObjectDescriptor, ObjectStore,
+    DataObjectHandle, FSCRYPT_KEY_ID, HandleOptions, HandleOwner, KeyManager, ObjectDescriptor,
+    ObjectStore,
 };
 use fxfs_macros::ToWeakNode;
 use fxfs_trace::{TraceFutureExt, trace_future_args};
@@ -520,13 +521,19 @@ enum VmoGetResult<'a> {
 ///   acquires `self.inner` while `PagerPacketReceiver::file` is held).
 struct RemoteVmoCache {
     store: Arc<ObjectStore>,
+    key_manager: Option<KeyManager>,
     inner: Mutex<RemoteVmoCacheInner>,
 }
 
 #[fxfs_trace::trace]
 impl RemoteVmoCache {
     fn new(store: Arc<ObjectStore>) -> Self {
-        Self { store, inner: Mutex::new(RemoteVmoCacheInner { map: FxHashMap::default() }) }
+        let key_manager = store.is_encrypted().then(|| store.key_manager().clone());
+        Self {
+            store,
+            key_manager,
+            inner: Mutex::new(RemoteVmoCacheInner { map: FxHashMap::default() }),
+        }
     }
 
     async fn get_or_reserve(&self, object_id: u64) -> Result<VmoGetResult<'_>, zx::Status> {
@@ -601,10 +608,14 @@ impl RemoteVmoCache {
 
     fn remove(&self, vmo: &RemoteVmo) {
         let mut inner = self.inner.lock();
-        if let HashEntry::Occupied(o) = inner.map.entry(vmo.object_id())
+        let object_id = vmo.object_id();
+        if let HashEntry::Occupied(o) = inner.map.entry(object_id)
             && matches!(o.get(), CacheSlot::Entry { weak, .. } if std::ptr::eq(weak.as_ptr(), vmo))
         {
             o.remove();
+            if let Some(key_manager) = &self.key_manager {
+                key_manager.evict(object_id);
+            }
         }
     }
 
@@ -1832,6 +1843,133 @@ mod tests {
 
         drop((vmo, vmo_b));
         remote_vol.terminate().await;
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_vmo_cache_evicts_key_unless_superseded() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = new_test_fs_builder().format(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let crypt = Arc::new(new_insecure_crypt());
+        let store = root_vol
+            .new_volume(
+                "vmo_evict_vol",
+                fxfs::object_store::NewChildStoreOptions {
+                    options: fxfs::object_store::StoreOptions {
+                        crypt: Some(crypt),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut transaction = store
+            .new_transaction(
+                fxfs::object_store::transaction::LockKeys::default(),
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        let file =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let file_id = file.object_id();
+        transaction.commit().await.unwrap();
+        drop(file);
+        store.clear_caches();
+        assert!(store.key_manager().get(file_id).await.unwrap().is_none());
+
+        let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
+
+        // Dropping a committed `RemoteVmo` removes its cache slot and evicts its cached key.
+        let p0 = match remote_vol.vmo_cache.get_or_reserve(file_id).await.unwrap() {
+            VmoGetResult::Placeholder(p) => p,
+            VmoGetResult::Vmo(_) => panic!("expected placeholder"),
+        };
+        let handle0 =
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let vmo0 = RemoteVmo::new(handle0);
+        p0.commit(&vmo0);
+        let _ = vmo0.handle.uncached_handle().get_key(None).await.unwrap();
+        assert!(store.key_manager().get(file_id).await.unwrap().is_some());
+        drop(vmo0);
+        assert!(!remote_vol.vmo_cache.inner.lock().map.contains_key(&file_id));
+        assert!(store.key_manager().get(file_id).await.unwrap().is_none());
+
+        // A dead weak entry in `vmo_cache` does not block `get_or_reserve`, and dropping an
+        // uncached/superseded `RemoteVmo` does not evict a live replacement's entry or key.
+        let dead_handle =
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let dead_vmo = RemoteVmo::new(dead_handle);
+        let dead_weak = Arc::downgrade(&*dead_vmo);
+        drop(dead_vmo);
+        assert_eq!(dead_weak.strong_count(), 0);
+        remote_vol
+            .vmo_cache
+            .inner
+            .lock()
+            .map
+            .insert(file_id, CacheSlot::Entry { weak: dead_weak, dirty: None });
+
+        let p1 = match remote_vol.vmo_cache.get_or_reserve(file_id).await.unwrap() {
+            VmoGetResult::Placeholder(p) => p,
+            VmoGetResult::Vmo(_) => panic!("expected placeholder over dead weak entry"),
+        };
+        let stale_handle =
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let stale_vmo = RemoteVmo::new(stale_handle);
+        let live_handle =
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let live_vmo = RemoteVmo::new(live_handle);
+        p1.commit(&live_vmo);
+        let _ = live_vmo.handle.uncached_handle().get_key(None).await.unwrap();
+        assert!(store.key_manager().get(file_id).await.unwrap().is_some());
+
+        drop(stale_vmo);
+        assert!(matches!(
+            remote_vol.vmo_cache.inner.lock().map.get(&file_id),
+            Some(CacheSlot::Entry { weak, .. })
+                if std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&*live_vmo))
+        ));
+        assert!(store.key_manager().get(file_id).await.unwrap().is_some());
+
+        drop(live_vmo);
+        assert!(!remote_vol.vmo_cache.inner.lock().map.contains_key(&file_id));
+        assert!(store.key_manager().get(file_id).await.unwrap().is_none());
+
+        // Dropping a `RemoteVmo` after `terminate()` locks the encrypted store (clearing
+        // `store_info`) must not panic in `RemoteVmoCache::remove`.
+        let p2 = match remote_vol.vmo_cache.get_or_reserve(file_id).await.unwrap() {
+            VmoGetResult::Placeholder(p) => p,
+            VmoGetResult::Vmo(_) => panic!("expected placeholder"),
+        };
+        let after_lock_handle =
+            ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let after_lock_vmo = RemoteVmo::new(after_lock_handle);
+        p2.commit(&after_lock_vmo);
+        let _ = after_lock_vmo.handle.uncached_handle().get_key(None).await.unwrap();
+        let after_lock_arc = (*after_lock_vmo).clone();
+        drop(after_lock_vmo);
+
+        remote_vol.terminate().await;
+        assert!(!store.is_unlocked());
+        drop(after_lock_arc);
+        assert!(!remote_vol.vmo_cache.inner.lock().map.contains_key(&file_id));
+
         fs.close().await.expect("close failed");
     }
 
