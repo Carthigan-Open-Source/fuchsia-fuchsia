@@ -10,14 +10,5 @@
                 "FcntlLockTest.*",
             ],
         },
-        {
-            type: "expect_failure",
-            matchers: [
-                // fgetxattr, fremovexattr, and lremovexattr are not implemented on arch32.
-                "XattrTest.EmptyNameReturnsErangeBeforeAccess",
-                "XattrTest.FsetxattrValueLengthLimits",
-                "XattrInvalidNames/XattrInvalidNameAccessTest.ChecksPermissionsBeforePrefix/*",
-            ],
-        },
     ],
 }
