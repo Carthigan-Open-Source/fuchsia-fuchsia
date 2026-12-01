@@ -1072,10 +1072,12 @@ TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceIdsEmitCompatible) {
     config.software_device_ids() = {
         bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO,
         bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO_LEGACY,
+        0,
     };
     config.software_device_names() = {
         "virtual-audio",
         "virtual-audio-legacy",
+        "pci",
     };
     args.config(config.ToVmo());
   }));
@@ -1095,6 +1097,10 @@ TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceIdsEmitCompatible) {
     EXPECT_THAT(platform_node.children().at("virtual-audio-legacy").GetProperties(),
                 ::testing::Contains(
                     fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,virtual-audio-legacy")));
+
+    ASSERT_TRUE(platform_node.children().contains("pci"));
+    EXPECT_THAT(platform_node.children().at("pci").GetProperties(),
+                ::testing::Contains(fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,pci")));
   });
 
   ASSERT_OK(driver_test.StopDriver());

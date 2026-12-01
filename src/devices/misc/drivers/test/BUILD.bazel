@@ -27,8 +27,8 @@ driver_bind_bytecode(
     bind_output = "test.bindbc",
     dml = ":test-dml",
     deps = [
+        "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.test",
-        "//src/devices/bind/fuchsia.test.platform",
     ],
 )
 

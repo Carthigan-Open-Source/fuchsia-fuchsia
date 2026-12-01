@@ -12,6 +12,7 @@
 #include <lib/ddk/driver.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <threads.h>
@@ -21,7 +22,9 @@
 #include <zircon/syscalls.h>
 
 #include <memory>
+#include <string>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <ddk/metadata/test.h>
 #include <ddktl/device.h>
 #include <fbl/array.h>
@@ -50,6 +53,11 @@ class TestBoard : public TestBoardType {
     device.vid() = request->entry.vid;
     device.pid() = request->entry.pid;
     device.did() = request->entry.did;
+    if (!request->entry.name.empty()) {
+      device.properties() = {
+          {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE,
+                              std::string("fuchsia,") + std::string(request->entry.name.get()))}};
+    }
 
     std::vector<fpbus::Metadata> metadata{[&]() {
       fpbus::Metadata ret;
@@ -140,6 +148,10 @@ zx_status_t TestBoard::FetchAndDeserialize() {
     device.vid() = entry.vid;
     device.pid() = entry.pid;
     device.did() = entry.did;
+    if (entry.name[0] != '\0') {
+      device.properties() = {
+          {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, std::string("fuchsia,") + entry.name)}};
+    }
 
     // Create the metadata.
     fpbus::Metadata metadata = {};

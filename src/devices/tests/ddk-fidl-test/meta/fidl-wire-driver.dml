@@ -6,10 +6,6 @@
     program: {
         compat: "driver/fidl-wire-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.DDKFIDL",
-            did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.DDKFIDL",
-        },
+        bind: { compat: "fuchsia,ddk-fidl-platform-device" },
     },
 }

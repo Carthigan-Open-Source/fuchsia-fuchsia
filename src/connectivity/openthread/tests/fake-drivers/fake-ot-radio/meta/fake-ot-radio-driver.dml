@@ -7,10 +7,6 @@
         colocate: "true",
         compat: "driver/fake-ot-radio.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.OT",
-            did: "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.OT_RADIO",
-        },
+        bind: { compat: "fuchsia,fake-ot-radio" },
     },
 }

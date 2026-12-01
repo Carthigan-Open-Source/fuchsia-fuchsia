@@ -23,7 +23,7 @@ fuchsia_driver_dml("ddk-lifecycle-test-dml") {
 driver_bind_rules("test-lifecycle-bind") {
   testonly = true
   dml_label = ":ddk-lifecycle-test-dml"
-  deps = [ "//src/devices/bind/fuchsia.test.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("ddk-lifecycle-test-driver") {

@@ -36,8 +36,8 @@ driver_bind_rules("test_bind") {
   bind_output = "test.bindbc"
   dml_label = ":test-dml"
   deps = [
+    "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
   ]
 }
 

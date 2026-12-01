@@ -14,7 +14,7 @@ fuchsia_driver_dml("fidl-wire-driver-dml") {
 
 driver_bind_rules("ddk-fidl-bind") {
   dml_label = ":fidl-wire-driver-dml"
-  deps = [ "//src/devices/bind/fuchsia.test.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("fidl-wire-driver-driver") {
@@ -51,7 +51,7 @@ fuchsia_driver_dml("fidl-async-wire-driver-dml") {
 
 driver_bind_rules("ddk-fidl-async-bind") {
   dml_label = ":fidl-async-wire-driver-dml"
-  deps = [ "//src/devices/bind/fuchsia.test.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("fidl-async-wire-driver-driver") {

@@ -7,9 +7,6 @@
         colocate: "true",
         compat: "driver/ddk-lifecycle-test.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.LIFECYCLE",
-        },
+        bind: { compat: "fuchsia,ddk-platform-device" },
     },
 }

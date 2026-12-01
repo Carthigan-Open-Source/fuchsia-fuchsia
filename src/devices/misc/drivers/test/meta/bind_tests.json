@@ -15,12 +15,16 @@
     },
     {
         "device": {
-            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.COMPOSITE",
-            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.LIBDRIVER",
-            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE"
+            "fuchsia.COMPATIBLE": "\"fuchsia,test-composite\""
         },
         "expected": "match",
-        "name": "Matching_ids"
+        "name": "Matching_compatible"
+    },
+    {
+        "device": {
+            "fuchsia.COMPATIBLE": "\"fuchsia,wrong-compat\""
+        },
+        "expected": "abort",
+        "name": "Wrong_compatible"
     }
 ]

@@ -17,7 +17,7 @@ fuchsia_driver_dml("isolateddevmgr-test-driver-dml") {
 driver_bind_rules("metadata-test-bind") {
   testonly = true
   dml_label = ":isolateddevmgr-test-driver-dml"
-  deps = [ "//src/devices/bind/fuchsia.test.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fidl("fuchsia.device.manager.test") {

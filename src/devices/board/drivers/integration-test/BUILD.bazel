@@ -51,6 +51,8 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     deps = [
         ":fuchsia.board.test_cpp",
         "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/lib/driver",
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/ddk",

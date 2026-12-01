@@ -7,9 +7,6 @@
         compat: "driver/ddk-fallback-test.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         fallback: "true",
-        bind: {
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.FALLBACK",
-        },
+        bind: { compat: "fuchsia,ddk-test" },
     },
 }

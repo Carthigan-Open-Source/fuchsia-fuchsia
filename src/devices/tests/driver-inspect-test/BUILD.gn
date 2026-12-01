@@ -22,7 +22,7 @@ fuchsia_driver_dml("inspect-test-dml") {
 
 driver_bind_rules("inspect-test-bind") {
   dml_label = ":inspect-test-dml"
-  deps = [ "//src/devices/bind/fuchsia.test.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("fuchsia_driver") {

@@ -14,10 +14,7 @@ fuchsia_driver_dml("usb-virtual-bus-dml") {
 driver_bind_rules("usb-virtual-bus-bind") {
   bind_output = "usb-virtual-bus.bindbc"
   dml_label = ":usb-virtual-bus-dml"
-  deps = [
-    "//src/devices/bind/fuchsia.test",
-    "//src/devices/bind/fuchsia.test.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("common") {

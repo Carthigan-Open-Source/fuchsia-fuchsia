@@ -22,7 +22,7 @@ fuchsia_driver_dml("ddk-not-fallback-test-dml") {
 driver_bind_rules("ddk-fallback-test-bind") {
   dml_label = ":ddk-fallback-test-dml"
 
-  deps = [ "//src/devices/bind/fuchsia.test.platform" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("ddk-fallback-test-driver") {

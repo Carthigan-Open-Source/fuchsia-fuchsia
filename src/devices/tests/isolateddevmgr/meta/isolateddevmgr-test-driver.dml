@@ -8,11 +8,9 @@
         compat: "driver/isolateddevmgr-test-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
-            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.METADATA",
-            did: [
-                "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.CHILD_1",
-                "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.CHILD_2",
+            compat: [
+                "fuchsia,metadata-test-1",
+                "fuchsia,metadata-test-2",
             ],
         },
     },

@@ -873,6 +873,9 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
     if (std::optional compatible = SoftwareDeviceCompatible(config.software_device_ids()[i]);
         compatible.has_value()) {
       device.properties() = {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, *compatible)};
+    } else if (!config.software_device_names()[i].empty()) {
+      device.properties() = {fdf::MakeProperty2(
+          bind_fuchsia::COMPATIBLE, std::string("fuchsia,") + config.software_device_names()[i])};
     }
     if (zx::result result = NodeAddInternal(device); result.is_error()) {
       return result.take_error();
