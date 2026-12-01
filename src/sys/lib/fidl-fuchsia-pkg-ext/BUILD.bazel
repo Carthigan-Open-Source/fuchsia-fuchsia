@@ -3,10 +3,26 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
 load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fidl-fuchsia-pkg-ext-tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":fidl-fuchsia-pkg-ext_host_test"],
+    visibility = ["//src/sys:__pkg__"],
+)
 
 measure_tape(
     name = "measure_fuchsia_pkg",
@@ -19,8 +35,6 @@ measure_tape(
     ],
 )
 
-# The device unit test package (`:fidl-fuchsia-pkg-ext-tests`) stays in BUILD.gn
-# because it packages the GN-only `//src/storage/fxfs:fxfs_component`.
 rustc_library(
     name = "fidl-fuchsia-pkg-ext",
     srcs = [
@@ -76,16 +90,46 @@ rustc_library(
     }),
 )
 
-# @bazel2gn:skip
+rustc_test(
+    name = "fidl-fuchsia-pkg-ext_test",
+    crate = ":fidl-fuchsia-pkg-ext",
+    # Match GN `output_name = "fidl_fuchsia_pkg_ext_lib_test"`.
+    crate_name = "fidl_fuchsia_pkg_ext_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_unittest_component(
+    name = "fidl-fuchsia-pkg-ext-tests-component",
+    binary = ":fidl-fuchsia-pkg-ext_test",
+    component_name = "fidl-fuchsia-pkg-ext-tests",
+)
+
+fx_package(
+    name = "fidl-fuchsia-pkg-ext-tests-package",
+    package_name = "fidl-fuchsia-pkg-ext-tests",
+    components = ["//src/storage/fxfs:fxfs_component"],
+    test_components = [":fidl-fuchsia-pkg-ext-tests-component"],
+)
+
+fx_test(
+    name = "fidl-fuchsia-pkg-ext-tests",
+    package = ":fidl-fuchsia-pkg-ext-tests-package",
+)
+
 host_rustc_test(
     name = "fidl-fuchsia-pkg-ext_host_test",
     crate = ":fidl-fuchsia-pkg-ext",
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    # The tests that use Fuchsia-only crates are only built for Fuchsia, by
-    # `:fidl-fuchsia-pkg-ext_test` in BUILD.gn.
     deps = [
-        "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:serde_json",
     ],

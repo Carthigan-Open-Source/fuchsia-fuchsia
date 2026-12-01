@@ -9,6 +9,7 @@ test_suite(
     tests = [
         "//src/sys/lib/bitflags-serde-legacy:host_tests",
         "//src/sys/lib/cm_rust:host_tests",
+        "//src/sys/lib/fidl-fuchsia-pkg-ext:host_tests",
         "//src/sys/lib/fuchsia_backoff:host_tests",
         "//src/sys/run_test_suite/directory:directory_host_test",
     ],
@@ -40,6 +41,7 @@ test_suite(
         "//src/sys/lib/elf_runner/tests/lifecycle:tests",
         "//src/sys/lib/elf_runner/tests/stdout:tests",
         "//src/sys/lib/fidl-fuchsia-component-abi-ext:tests",
+        "//src/sys/lib/fidl-fuchsia-pkg-ext:tests",
         "//src/sys/lib/fuchsia-bootfs:tests",
         "//src/sys/lib/fuchsia_backoff:tests",
         "//src/sys/lib/mem_util:tests",
