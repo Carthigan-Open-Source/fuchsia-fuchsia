@@ -9,6 +9,7 @@ group("static_checks") {
   deps = [
     "//build/tools/bazel2gn",
     "//build/tools/formatjson5",
+    "//src/devices/tools/dmlc:bin",
     "//tools/check-licenses",
     "//tools/cmc",
     "//tools/doc_checker",

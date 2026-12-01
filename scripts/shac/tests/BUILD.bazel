@@ -19,6 +19,7 @@ test_suite(
         ":cml_test",
         ":commit_msg_test",
         ":confusing_characters_test",
+        ":dml_test",
         ":docs_test",
         ":fidl_test",
         ":fx_host_tools_test",
@@ -84,6 +85,12 @@ host_shac_test(
 host_shac_test(
     name = "confusing_characters_test",
     src = "confusing_characters_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "dml_test",
+    src = "dml_test.star",
     data = ["//scripts/shac:starlark_files"],
 )
 

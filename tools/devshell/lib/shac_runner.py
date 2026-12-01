@@ -57,6 +57,7 @@ _COMPILED_TOOL_CHECKS = types.MappingProxyType(
         **_COMPILED_TOOL_FMT_CHECKS,
         "check_licenses": "check-licenses",
         "clippy": "clippy-reporter",
+        "dml_lint": "dmlc",
         "doc_checker": "doc-checker",
         "fidl_lint": "fidl-lint",
         "mdlint": "mdlint",
