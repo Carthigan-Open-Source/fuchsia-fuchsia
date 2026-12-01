@@ -43,6 +43,7 @@ test_suite(
         "//fuchsia/assembly:prebuilt_arch_x64_board_configuration_test",
         "//fuchsia/assembly:prebuilt_product_config_extract_package_test",
         "//fuchsia/assembly:prebuilt_product_config_golden_test",
+        "//fuchsia/assembly:product_assembly_attrs_test",
         "//fuchsia/assembly:product_config_golden_test",
         "//fuchsia/assembly:product_config_with_labels_golden_test",
         "//fuchsia/assembly:product_ota_config_golden_test",

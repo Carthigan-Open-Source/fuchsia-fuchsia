@@ -17,12 +17,14 @@ load(
     "fuchsia_package_with_configs",
     "fuchsia_partition",
     "fuchsia_partitions_configuration",
+    "fuchsia_platform_artifacts",
     "fuchsia_post_processing_script",
     "fuchsia_prebuilt_board_configuration",
     "fuchsia_prebuilt_board_input_bundle",
     "fuchsia_prebuilt_package",
     "fuchsia_prebuilt_product_configuration",
     "fuchsia_prebuilt_product_configuration_extract_package",
+    "fuchsia_product",
     "fuchsia_product_configuration",
     "fuchsia_product_input_bundle",
     "fuchsia_product_ota_config",
@@ -54,6 +56,7 @@ load(
 load(":fuchsia_board_input_bundle_test.bzl", "fuchsia_board_input_bundle_test")
 load(":fuchsia_partitions_configuration_test.bzl", "fuchsia_partitions_configuration_test")
 load(":fuchsia_product_configuration_test.bzl", "fuchsia_product_configuration_test", "fuchsia_product_ota_config_test")
+load(":fuchsia_product_test.bzl", "fuchsia_product_attrs_test")
 load(":fuchsia_virtual_device_test.bzl", "fuchsia_virtual_device_test")
 
 HEAD_ABI_REVISION = [
@@ -782,4 +785,61 @@ fuchsia_product_configuration_test(
     name = "repackage_hybrid_config_test",
     golden_file = "test_golden_repackaged.json",
     product_config = ":repackage_hybrid_config",
+)
+
+# fuchsia_product() must forward common attributes to its internal
+# `<name>_product_assembly` target. This package has no `default_testonly`, so
+# the testonly product config below fails analysis unless `testonly` is
+# forwarded. The product is never assembled: its targets are `manual` and the
+# test only analyzes them.
+
+constraint_setting(
+    name = "fuchsia_product_test_setting",
+    default_constraint_value = ":fuchsia_product_test_value",
+)
+
+# Always satisfied, since no platform sets `fuchsia_product_test_setting`.
+constraint_value(
+    name = "fuchsia_product_test_value",
+    constraint_setting = ":fuchsia_product_test_setting",
+)
+
+fuchsia_platform_artifacts(
+    name = "fake_platform_artifacts",
+    files = "test_data/fake_platform_artifacts/fake_aib/assembly_config.json",
+)
+
+fuchsia_product_configuration(
+    name = "testonly_product_config",
+    testonly = True,
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+        },
+    },
+    tags = ["manual"],
+)
+
+fuchsia_product(
+    name = "testonly_product",
+    testonly = True,
+    board_config = ":testing_board_configuration",
+    platform_artifacts = ":fake_platform_artifacts",
+    product_config = ":testonly_product_config",
+    tags = [
+        "fuchsia_product_test_tag",
+        "manual",
+    ],
+    target_compatible_with = [":fuchsia_product_test_value"],
+)
+
+fuchsia_product_attrs_test(
+    name = "product_assembly_attrs_test",
+    expected_tags = [
+        "fuchsia_product_test_tag",
+        "manual",
+    ],
+    expected_target_compatible_with = [":fuchsia_product_test_value"],
+    target_under_test = ":testonly_product_product_assembly",
+    visibility = ["//visibility:public"],
 )

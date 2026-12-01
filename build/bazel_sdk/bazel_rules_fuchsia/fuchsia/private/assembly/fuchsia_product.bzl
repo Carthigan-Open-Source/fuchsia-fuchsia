@@ -338,18 +338,38 @@ def fuchsia_product(
         product_config,
         platform_artifacts = None,
         package_validation = None,
+        visibility = None,
         **kwargs):
+    """Assembles a Fuchsia product and creates its system images.
+
+    Args:
+        name: Name of the product target.
+        board_config: Board configuration used to assemble this product.
+        product_config: Product configuration used to assemble this product.
+        platform_artifacts: Platform artifacts to use for this product.
+            Required.
+        package_validation: Whether package validation errors are treated as
+            "error" (the default) or "warning".
+        visibility: Visibility of the `name` target. The internal
+            `<name>_product_assembly` target is always private.
+        **kwargs: Common Bazel rule attributes (e.g. `testonly`, `tags`,
+            `target_compatible_with`), applied to both the `name` target and
+            the internal `<name>_product_assembly` target.
+    """
     _fuchsia_product_assembly(
         name = name + "_product_assembly",
         board_config = board_config,
         product_config = product_config,
         platform_artifacts = platform_artifacts,
         package_validation = package_validation,
+        visibility = ["//visibility:private"],
+        **kwargs
     )
 
     _fuchsia_product_create_system(
         name = name,
         product_assembly = ":" + name + "_product_assembly",
         platform_artifacts = platform_artifacts,
+        visibility = visibility,
         **kwargs
     )
