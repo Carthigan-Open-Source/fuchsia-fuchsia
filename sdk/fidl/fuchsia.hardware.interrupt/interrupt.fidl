@@ -45,6 +45,11 @@ open protocol ControllerRegistry {
     flexible RegisterController(resource struct {
         controller client_end:Controller;
     }) -> () error zx.Status;
+
+    /// Returns the platform-bus assigned controller ID for this interrupt controller.
+    flexible GetControllerId() -> (struct {
+        controller_id uint32;
+    }) error zx.Status;
 };
 
 service ControllerRegistryService {

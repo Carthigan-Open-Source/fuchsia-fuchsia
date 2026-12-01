@@ -792,6 +792,19 @@ void PlatformDevice::RegisterController(RegisterControllerRequestView request,
   completer.Reply(result);
 }
 
+void PlatformDevice::GetControllerId(GetControllerIdCompleter::Sync& completer) {
+  const std::optional<uint32_t>& controller_id = node_.interrupt_controller_id();
+  if (!controller_id.has_value()) {
+    fdf::error(
+        "GetControllerId called on device \"{}\" which is not configured as an interrupt controller",
+        name_);
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+
+  completer.ReplySuccess(*controller_id);
+}
+
 void PlatformDevice::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_interrupt::ControllerRegistry> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {

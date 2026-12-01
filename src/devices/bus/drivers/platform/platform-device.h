@@ -122,6 +122,7 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
   // fuchsia.hardware.interrupt.ControllerRegistry implementation.
   void RegisterController(RegisterControllerRequestView request,
                           RegisterControllerCompleter::Sync& completer) override;
+  void GetControllerId(GetControllerIdCompleter::Sync& completer) override;
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_interrupt::ControllerRegistry> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;

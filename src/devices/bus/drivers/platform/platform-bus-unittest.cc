@@ -721,6 +721,34 @@ TEST_F(PlatformBusTest, InterruptControllerDisconnect) {
   });
 }
 
+TEST_F(PlatformBusTest, GetInterruptControllerId) {
+  constexpr std::string_view kControllerName = "fake-interrupt-controller";
+  constexpr uint32_t kControllerId = 42;
+  const fuchsia_hardware_platform_bus::Node kControllerNode{{
+      .name{kControllerName},
+      .interrupt_controller_id = kControllerId,
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  fdf::WireUnownedResult add_result =
+      pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kControllerNode));
+  ASSERT_TRUE(add_result.ok());
+  EXPECT_TRUE(add_result->is_ok());
+
+  zx::result registry_client_end =
+      driver_test().Connect<fuchsia_hardware_interrupt::ControllerRegistryService::Registry>(
+          kControllerName);
+  ASSERT_TRUE(registry_client_end.is_ok());
+
+  fidl::WireSyncClient<fuchsia_hardware_interrupt::ControllerRegistry> registry(
+      std::move(registry_client_end.value()));
+
+  fidl::WireResult result = registry->GetControllerId();
+  ASSERT_TRUE(result.ok());
+  ASSERT_TRUE(result->is_ok());
+  EXPECT_EQ(result->value()->controller_id, kControllerId);
+}
+
 TEST(PlatformBusTest2, GetMmioIndex) {
   const std::vector<fuchsia_hardware_platform_bus::Mmio> mmios{
       {{
