@@ -58,11 +58,17 @@ static_assert(kNegAltHex == std::string_view("-0x10"));
 constexpr ConstString kNegAltOct{[] { return ToString(-8, 8, true); }};
 static_assert(kNegAltOct == std::string_view("-010"));
 
+constexpr ConstString kFromSv{[] { return "bar"sv; }};
+static_assert(kFromSv == "bar");
+static_assert(kFromSv.c_str()[3] == '\0');
+
 TEST(ElfldltlInternalTests, ConstString) {
   EXPECT_EQ(std::string_view(kFoo), "foo");
+  EXPECT_STREQ(kFoo.c_str(), "foo");
   EXPECT_EQ(std::string_view(kFoobar), "foobar");
   EXPECT_EQ(std::string_view(kFoobarbaz), "foobarbaz");
   EXPECT_EQ(kFooSv, "foo");
+  EXPECT_STREQ(kFromSv.c_str(), "bar");
 }
 
 }  // namespace

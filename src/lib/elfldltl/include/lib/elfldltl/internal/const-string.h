@@ -99,10 +99,13 @@ template <class Maker>
 ConstVector(Maker maker) -> ConstVector<typename decltype(maker())::value_type, Maker{}().size()>;
 
 // ConstString is to string as ConstVector is to vector.  Its constructor
-// argument lambda should return some std::basic_string<...> type.  The
+// argument lambda should return some std::basic_string<...> or
+// std::basic_string_view<...> type.  When the template arguments are given
+// explicitly rather than deduced, it can instead return anything convertible
+// to that std::basic_string_view<...> type, such as a string literal.  The
 // constructed object is like a string_view rather than a span, but also has a
 // c_str() method and guarantees NUL termination like string does.
-template <typename CharT, class Traits>
+template <typename CharT = char, class Traits = std::char_traits<CharT>>
 class ConstString : public std::basic_string_view<CharT, Traits> {
  public:
   ConstString() = delete;
@@ -112,25 +115,41 @@ class ConstString : public std::basic_string_view<CharT, Traits> {
   template <class Maker>
   explicit consteval ConstString(Maker)
       : ConstString{ConstVector{[] {
-          std::basic_string<CharT> str = Maker{}();
-          str.push_back('\0');
+          std::basic_string<CharT, Traits> str{std::basic_string_view<CharT, Traits>{Maker{}()}};
+          str.push_back(CharT{});
           return str;
         }}} {}
 
   explicit consteval ConstString(const CharT* str) : std::basic_string_view<CharT, Traits>{str} {}
 
-  consteval const char* c_str() const { return this->data(); }
+  constexpr const CharT* c_str() const { return this->data(); }
 
  private:
   template <size_t N>
   explicit consteval ConstString(const ConstVector<CharT, N>& chars)
-      : std::string_view{chars.data(), N - 1} {}
+      : std::basic_string_view<CharT, Traits>{chars.data(), N - 1} {}
 };
 
 // Deduction guide.
 template <class Maker>
 ConstString(Maker maker)
     -> ConstString<typename decltype(maker())::value_type, typename decltype(maker())::traits_type>;
+
+// Empty wrapper around an elfldltl::ConstexprStringMaker type (which is
+// defined in <lib/elfldltl/diagnostics.h>) that acts as a string-literal-like
+// argument for Diagnostics reports.  When converted to std::string_view or
+// queried via str()/c_str(), it yields a deduplicated static ConstString.
+// When handled by PrintfType, Maker{}() is evaluated directly at consteval
+// time without ODR-using kValue.
+template <class Maker>
+struct ConstStringValue {
+  static constexpr ConstString<> kValue{Maker{}};
+
+  static constexpr std::string_view str() { return kValue; }
+  static constexpr const char* c_str() { return kValue.c_str(); }
+
+  explicit(false) constexpr operator std::string_view() const { return kValue; }
+};
 
 }  // namespace elfldltl::internal
 

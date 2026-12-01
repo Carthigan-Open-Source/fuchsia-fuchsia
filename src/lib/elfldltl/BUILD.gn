@@ -12,7 +12,7 @@ has_fd = !is_kernel && toolchain_variant.tags + [ "standalone" ] -
 # LINT.IfChange(headers)
 library_headers("headers") {
   # These APIs are close to being universally portable.  They depend only on
-  # standard C++20, <lib/fit/result.h>, <lib/stdcompat/bit.h>,
+  # standard C++23, <lib/fit/result.h>, <lib/stdcompat/bit.h>,
   # <lib/stdcompat/inplace_vector.h> and rely only on library features
   # available in all environments.  This may include
   # references to container and allocation APIs that cannot actually be used in

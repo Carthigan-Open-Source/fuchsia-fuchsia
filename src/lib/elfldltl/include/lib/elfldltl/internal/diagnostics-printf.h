@@ -8,6 +8,7 @@
 #include <inttypes.h>
 
 #include <concepts>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -175,6 +176,36 @@ struct PrintfType<const ConstString<CharT, Traits>&> {
   }
 };
 
+// A compile-time string maker folds its text directly into the printf format
+// string (escaping any '%' as "%%") and passes zero runtime arguments.  This
+// evaluates Maker{}() directly at consteval time so ConstStringValue::kValue
+// is never ODR-used (avoiding an extra standalone .rodata string).
+template <typename Maker>
+struct PrintfType<ConstStringValue<Maker>> {
+  static consteval std::string RawString() {
+    static_assert(!std::string_view{Maker{}()}.contains('\0'),
+                  "ConstexprStringMaker for printf must not contain embedded NUL characters");
+    return std::string{std::string_view{Maker{}()}};
+  }
+
+  static consteval std::string Format() {
+    std::string raw = RawString();
+    if (!std::string_view{raw}.contains('%')) {
+      return raw;
+    }
+    std::string escaped;
+    for (char c : raw) {
+      if (c == '%') {
+        escaped.push_back('%');
+      }
+      escaped.push_back(c);
+    }
+    return escaped;
+  }
+
+  static constexpr auto Arguments(ConstStringValue<Maker>) { return std::tuple<>{}; }
+};
+
 template <>
 struct PrintfType<std::string_view> {
   static consteval std::string Format() { return "%.*s"; }
@@ -219,19 +250,32 @@ inline constexpr ConstString kPrintfFormat{[] {  //
   return (std::string{} + ... + PrintfType<T>::Format());
 }};
 
+// Used when all arguments are compile-time strings (zero runtime arguments) so
+// printers are still called as printer("%s", literal) instead of printer(fmt),
+// avoiding -Wformat-security errors on fprintf/snprintf/asprintf wrappers.
+template <typename... T>
+inline constexpr ConstString kPrintfLiteral{[] {  //
+  return (std::string{} + ... + PrintfType<T>::RawString());
+}};
+
 // Calls printer("format string", ...) with arguments corresponding to
 // prefix..., args... (each prefix argument and each later argument might
 // produce multiple arguments to printer).
 template <typename Printer, typename... Prefix, typename... Args>
 constexpr void Printf(Printer&& printer, std::tuple<Prefix...> prefix, Args&&... args) {
   constexpr auto printer_args = [](auto&&... args) {
-    constexpr const char* kFormat = kPrintfFormat<decltype(args)...>.c_str();
     constexpr auto arg_tuple = [](auto&& arg) {
       using T = decltype(arg);
       return PrintfType<T>::Arguments(std::forward<T>(arg));
     };
-    return std::tuple_cat(std::make_tuple(kFormat),
-                          arg_tuple(std::forward<decltype(args)>(args))...);
+    auto runtime_args = std::tuple_cat(arg_tuple(std::forward<decltype(args)>(args))...);
+    if constexpr (std::tuple_size_v<decltype(runtime_args)> == 0) {
+      constexpr const char* kLiteral = kPrintfLiteral<decltype(args)...>.c_str();
+      return std::make_tuple("%s", kLiteral);
+    } else {
+      constexpr const char* kFormat = kPrintfFormat<decltype(args)...>.c_str();
+      return std::tuple_cat(std::make_tuple(kFormat), std::move(runtime_args));
+    }
   };
   std::apply(
       std::forward<Printer>(printer),

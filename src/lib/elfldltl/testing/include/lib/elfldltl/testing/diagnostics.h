@@ -115,7 +115,7 @@ class ExpectReport {
 
   explicit constexpr ExpectReport(Args... args,
                                   std::source_location location = std::source_location::current())
-      : expected_{std::forward<Args>(args)...}, location_{location} {}
+      : expected_{internal::DiagnosticsArg(std::forward<Args>(args))...}, location_{location} {}
 
   template <typename... Ts>
   constexpr bool operator()(Ts&&... args) {
@@ -167,7 +167,7 @@ class ExpectReport {
   };
 
   template <typename T>
-    requires std::is_constructible_v<std::string_view, T>
+    requires(std::is_constructible_v<std::string_view, T> || ConstexprStringMaker<T>)
   struct NormalizeImpl<T> {
     using type = std::string_view;
   };
@@ -190,7 +190,7 @@ class ExpectReport {
 
   template <size_t... I, typename... Ts>
   [[nodiscard]] bool Check(std::index_sequence<I...> seq, Ts... args) const {
-    return (CheckOne<I>(std::get<I>(expected_), std::forward<Ts>(args))
+    return (CheckOne<I>(std::get<I>(expected_), internal::DiagnosticsArg(std::forward<Ts>(args)))
             // Use & instead of && to avoid short-circuiting in the fold:
             // Check and diagnose all arguments, not just the first mismatch.
             & ...);

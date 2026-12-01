@@ -7,6 +7,9 @@
 
 #include <stdio.h>
 
+#include <concepts>
+#include <cstddef>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -52,12 +55,20 @@ using namespace std::literals;
 //      This argument is the address relative to the load bias of the ELF file,
 //      where the bad data is.  It's canonical to show these in hexadecimal.
 //
-//    * `std::string_view`, `const char*`, or string literals
+//    * `std::string_view`, `const char*`, string literals, or any
+//      `elfldltl::ConstexprStringMaker` (a captureless `constexpr` or
+//      `consteval` lambda or empty functor returning `std::string`,
+//      `std::string_view`, or a string literal).
 //      These strings are just concatenated.  Note that while the integer-based
 //      types are expected to be formatted with a leading space, strings are
 //      expected to just be appended verbatim.  So a typical call might look
 //      like `FormatError("bad value", 123, " in something indexed", 456)` to
 //      yield a result like `"bad value 123 in something indexed 456"`.
+//      A `ConstexprStringMaker` is also accepted as the first `error` argument
+//      and is evaluated at compile time (and folded directly into the format
+//      string by `PrintfDiagnosticsReport` with no extra runtime arguments).
+//      Note that non-integral local constants referenced inside a captureless
+//      lambda should be `static constexpr`.
 //
 //   The `elfldltl::FileOffset` and `elfldltl::FileAddress` types each provide
 //   a `static constexpr std::string_view kDescription` with canonical text
@@ -125,6 +136,42 @@ using namespace std::literals;
 //   optimized for performance over maximal format strictness, or if the
 //   diagnostics object is ignoring warnings, etc.
 //
+
+// A ConstexprStringMaker is an empty, default-constructible callable (such as
+// a captureless constexpr or consteval lambda, or an empty functor struct)
+// that can be invoked in a constant expression with no arguments to produce a
+// std::string, std::string_view, string literal, or other type convertible to
+// std::string_view.
+//
+// Checking T{}() directly in a requires-expression (rather than std::invocable)
+// allows consteval call operators, while evaluating std::string{...}.size() as
+// a non-type template argument forces constant evaluation: temporary
+// std::string storage is allocated and freed within the full-expression (so
+// non-SSO strings work), and copying the view's characters ensures nullptr or
+// dangling views fail constraint satisfaction cleanly.
+template <typename T>
+concept ConstexprStringMaker =
+    std::is_empty_v<std::remove_cvref_t<T>> && std::default_initializable<std::remove_cvref_t<T>> &&
+    requires {
+      { std::remove_cvref_t<T>{}() } -> std::convertible_to<std::string_view>;
+      typename std::integral_constant<
+          size_t, std::string{std::string_view{std::remove_cvref_t<T>{}()}}.size()>;
+    };
+
+namespace internal {
+
+// Normalizes a ConstexprStringMaker into its empty ConstStringValue wrapper
+// while forwarding all other Diagnostics arguments unchanged.
+template <typename T>
+constexpr decltype(auto) DiagnosticsArg(T&& arg) {
+  if constexpr (ConstexprStringMaker<T>) {
+    return ConstStringValue<std::remove_cvref_t<T>>{};
+  } else {
+    return std::forward<T>(arg);
+  }
+}
+
+}  // namespace internal
 
 // This wraps an unsigned integral type to represent an offset in the ELF file.
 template <typename size_type>
@@ -270,13 +317,30 @@ class Diagnostics {
   template <typename... Args>
   constexpr bool FormatError(std::string_view error, Args&&... args) {
     ++errors_;
-    return report_(error, std::forward<Args>(args)...) && flags_.multiple_errors;
+    return report_(error, internal::DiagnosticsArg(std::forward<Args>(args))...) &&
+           flags_.multiple_errors;
+  }
+
+  template <ConstexprStringMaker Error, typename... Args>
+  constexpr bool FormatError(Error, Args&&... args) {
+    ++errors_;
+    return report_(internal::ConstStringValue<Error>{},
+                   internal::DiagnosticsArg(std::forward<Args>(args))...) &&
+           flags_.multiple_errors;
   }
 
   template <typename... Args>
   constexpr bool FormatWarning(std::string_view error, Args&&... args) {
     ++warnings_;
-    return report_(error, std::forward<Args>(args)...) &&
+    return report_(error, internal::DiagnosticsArg(std::forward<Args>(args))...) &&
+           (flags_.multiple_errors || !flags_.warnings_are_errors);
+  }
+
+  template <ConstexprStringMaker Error, typename... Args>
+  constexpr bool FormatWarning(Error, Args&&... args) {
+    ++warnings_;
+    return report_(internal::ConstStringValue<Error>{},
+                   internal::DiagnosticsArg(std::forward<Args>(args))...) &&
            (flags_.multiple_errors || !flags_.warnings_are_errors);
   }
 
@@ -284,18 +348,35 @@ class Diagnostics {
 
   template <size_t MaxObjects>
   constexpr bool ResourceLimit(std::string_view error, size_t requested) {
-    constexpr internal::ConstString msg{
-        []() { return ": maximum "s + internal::ToString(MaxObjects) + " < requested "s; }};
-    return FormatError(error, static_cast<const std::string_view&>(msg), requested);
+    return FormatError(
+        error, [] { return ": maximum "s + internal::ToString(MaxObjects) + " < requested "s; },
+        requested);
+  }
+
+  template <size_t MaxObjects, ConstexprStringMaker Error>
+  constexpr bool ResourceLimit(Error error, size_t requested) {
+    return FormatError(
+        error, [] { return ": maximum "s + internal::ToString(MaxObjects) + " < requested "s; },
+        requested);
   }
 
   constexpr bool ResourceLimit(size_t max, std::string_view error, size_t requested) {
     return FormatError(error, ": maximum"sv, max, " < requested"sv, requested);
   }
 
+  template <ConstexprStringMaker Error>
+  constexpr bool ResourceLimit(size_t max, Error error, size_t requested) {
+    return FormatError(error, ": maximum"sv, max, " < requested"sv, requested);
+  }
+
   template <typename... Args>
   constexpr bool SystemError(std::string_view error, Args&&... args) {
-    return FormatError(error, args...);
+    return FormatError(error, std::forward<Args>(args)...);
+  }
+
+  template <ConstexprStringMaker Error, typename... Args>
+  constexpr bool SystemError(Error error, Args&&... args) {
+    return FormatError(error, std::forward<Args>(args)...);
   }
 
   constexpr bool UndefinedSymbol(std::string_view sym_name) {
@@ -307,6 +388,11 @@ class Diagnostics {
   }
 
   constexpr bool OutOfMemory(std::string_view error, size_t bytes) {
+    return SystemError("cannot allocate ", bytes, " bytes for ", error);
+  }
+
+  template <ConstexprStringMaker Error>
+  constexpr bool OutOfMemory(Error error, size_t bytes) {
     return SystemError("cannot allocate ", bytes, " bytes for ", error);
   }
 
@@ -355,12 +441,16 @@ class Diagnostics {
 // every Diagnostics::FormatError call.  The printer is called with a format
 // string literal, followed by various argument types corresponding to the '%'
 // formats used therein.  That format and argument sequence is generated based
-// on the argument types as passed to FormatError.
+// on the argument types as passed to FormatError.  Any ConstexprStringMaker
+// among the prefix arguments or the call arguments is folded into the format
+// string, whether or not the call comes via a Diagnostics object.
 template <typename Printer, typename... Prefix>
 constexpr auto PrintfDiagnosticsReport(Printer&& printer, Prefix&&... prefix) {
   return [printer = std::forward<Printer>(printer),
-          prefix = std::make_tuple(std::forward<Prefix>(prefix)...)](auto&&... args) {
-    internal::Printf(printer, prefix, std::forward<decltype(args)>(args)...);
+          prefix = std::make_tuple(internal::DiagnosticsArg(std::forward<Prefix>(prefix))...)](
+             auto&&... args) {
+    internal::Printf(printer, prefix,
+                     internal::DiagnosticsArg(std::forward<decltype(args)>(args))...);
     return true;
   };
 }

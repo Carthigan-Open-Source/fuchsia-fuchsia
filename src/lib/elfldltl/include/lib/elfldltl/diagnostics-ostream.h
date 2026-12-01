@@ -54,8 +54,14 @@ constexpr decltype(auto) operator<<(S&& ostream, ElfMachine machine) {
 }
 
 template <typename S, typename T, typename = decltype(std::declval<T>().str())>
+  requires(!ConstexprStringMaker<T>)
 constexpr decltype(auto) operator<<(S&& ostream, T&& t) {
   return std::forward<S>(ostream) << t.str();
+}
+
+template <typename S, ConstexprStringMaker Maker>
+constexpr decltype(auto) operator<<(S&& ostream, Maker&&) {
+  return std::forward<S>(ostream) << internal::ConstStringValue<std::remove_cvref_t<Maker>>::str();
 }
 
 // This returns a Report callable that uses << on an ostream-style object.
@@ -63,10 +69,9 @@ constexpr decltype(auto) operator<<(S&& ostream, T&& t) {
 // ostream should probably be in << std::hex state for the output to look good.
 template <typename Ostream, typename... Args>
 constexpr auto OstreamDiagnosticsReport(Ostream& ostream, Args&&... prefix) {
-  return [prefix = std::make_tuple(std::forward<Args>(prefix)...), &ostream](
-             std::string_view error, auto&&... args) mutable -> bool {
+  return [prefix = std::make_tuple(std::forward<Args>(prefix)...),
+          &ostream](auto&&... args) mutable -> bool {
     std::apply([&](auto&&... prefix) { ((ostream << prefix), ...); }, prefix);
-    ostream << error;
     ((ostream << args), ...);
     ostream << "\n";
     return true;
