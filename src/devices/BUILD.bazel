@@ -67,6 +67,7 @@ test_suite(
         "//src/devices/lib/thermal/rust:tests",
         "//src/devices/nand/drivers/nand/tests",
         "//src/devices/pci/bin/lspci:lspci-tests",
+        "//src/devices/pci/lib/pci:tests",
         "//src/devices/power/bin/batteryutil:tests",
         "//src/devices/power/bin/odpm-util:tests",
         "//src/devices/power/bin/power-stats-util:tests",

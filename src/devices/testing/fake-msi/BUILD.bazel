@@ -36,4 +36,8 @@ fx_cc_static_library_zx(
         # build.
         "//src/devices/testing/fake-object",
     ],
+    # Force-link fake-msi so its zx_msi_* syscall overrides win over libzircon.so
+    # from the Bazel C++ toolchain's default flags.
+    # @bazel2gn:skip
+    alwayslink = True,
 )
