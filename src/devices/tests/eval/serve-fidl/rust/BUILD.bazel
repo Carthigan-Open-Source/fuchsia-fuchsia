@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "driver-serve-fidl-dml",
+    component_name = "eval_driver_serve_fidl",
+    dml = "meta/driver-serve-fidl.dml",
+    driver_name = "driver-serve-fidl",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "driver-serve-fidl.bindbc",
+    dml = ":driver-serve-fidl-dml",
+)
+
+rust_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "eval_driver_serve_fidl",
+    deps = [
+        "//sdk/lib/driver/component/rust",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":driver-serve-fidl-dml",
+    visibility = ["//src/devices/tests/eval/serve-fidl:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
