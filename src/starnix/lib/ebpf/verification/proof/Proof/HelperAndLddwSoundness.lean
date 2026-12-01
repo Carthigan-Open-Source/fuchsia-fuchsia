@@ -3620,7 +3620,7 @@ private theorem freshMemId_root_ne_renamed
         have h1 : (BitVec.ofNat 64 allocIdx).toNat = (ρ idx).bv.toNat :=
           congrArg (fun u : Std.U64 => u.bv.toNat) hid_eq
         rwa [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h1
-      rcases hρ.2 idx hidx_lt with hρ_lt | ⟨_, hρ_hi⟩ <;> omega
+      rcases hρ.2 idx hidx_lt with hρ_lt | hρ_hi <;> omega
 
 private theorem resolve_ptr_return_sound
     {env : ExecEnv} {v0 rt_in baseAllocIdx : Nat}

@@ -796,11 +796,11 @@ theorem renameMemId_congr {ρ₁ ρ₂ : Std.U64 → Std.U64} {bound : Nat}
       · rw [hagree idx hb.1, renameMemId_congr hagree hb.2]
 
 /-- `ρ` injectively maps verifier counters `< vCounter` into either runtime allocation IDs
-    `< rtCounter` or reserved unused-branch IDs `2 ^ 63 + x.bv.toNat`. -/
+    `< rtCounter` or reserved unused-branch IDs `≥ 2 ^ 63`. -/
 def RhoValid (vCounter rtCounter : Nat) (ρ : Std.U64 → Std.U64) : Prop :=
   (∀ x y : Std.U64, x.bv.toNat < vCounter → y.bv.toNat < vCounter → ρ x = ρ y → x = y) ∧
   (∀ x : Std.U64, x.bv.toNat < vCounter →
-    (ρ x).bv.toNat < rtCounter ∨ (x.bv.toNat < 2 ^ 63 ∧ (ρ x).bv.toNat = 2 ^ 63 + x.bv.toNat))
+    (ρ x).bv.toNat < rtCounter ∨ 2 ^ 63 ≤ (ρ x).bv.toNat)
 
 theorem RhoValid_zero (rtCounter : Nat) : RhoValid 0 rtCounter (fun x => x) :=
   ⟨fun _ _ hx => False.elim (Nat.not_lt_zero _ hx),
@@ -815,43 +815,253 @@ theorem RhoValid_mono_right {v rt₁ rt₂ : Nat} {ρ : Std.U64 → Std.U64}
     (hle : rt₁ ≤ rt₂) (h : RhoValid v rt₁ ρ) : RhoValid v rt₂ ρ :=
   ⟨h.1, fun x hx => (h.2 x hx).imp (fun hlt => Nat.lt_of_lt_of_le hlt hle) id⟩
 
+theorem nodup_mem_iff_of_subset_eq_len {α : Type}
+    {l₁ l₂ : List α} (hnd₁ : l₁.Nodup)
+    (hsub : ∀ x ∈ l₁, x ∈ l₂) (hlen : l₁.length = l₂.length) :
+    ∀ x, x ∈ l₁ ↔ x ∈ l₂ := by
+  intro x
+  constructor
+  · exact hsub x
+  · intro hx₂
+    by_contra hx₁
+    have hnd_cons : (x :: l₁).Nodup := List.nodup_cons.2 ⟨hx₁, hnd₁⟩
+    have hsub_cons : x :: l₁ ⊆ l₂ := by
+      intro y hy
+      rcases List.mem_cons.1 hy with rfl | hy₁
+      · exact hx₂
+      · exact hsub y hy₁
+    have hle := hnd_cons.length_le_of_subset hsub_cons
+    simp only [List.length_cons] at hle
+    omega
+
+private theorem exists_fresh_high_u64 (used : List Nat) (hlen : used.length < 2 ^ 63) :
+    ∃ z : Std.U64, 2 ^ 63 ≤ z.bv.toNat ∧ z.bv.toNat ∉ used := by
+  let cands : List Nat := (List.range (used.length + 1)).map (fun k => 2 ^ 63 + k)
+  have hcands_nodup : cands.Nodup := by
+    apply List.Nodup.map
+    · intro a b hab; dsimp only at hab; omega
+    · exact List.nodup_range
+  have hnot_sub : ¬ (cands ⊆ used) := by
+    intro hsub
+    have hle := hcands_nodup.length_le_of_subset hsub
+    simp [cands] at hle
+  have hex : ∃ x ∈ cands, x ∉ used := by
+    by_contra h
+    apply hnot_sub
+    intro x hx
+    by_contra hnu
+    exact h ⟨x, hx, hnu⟩
+  rcases hex with ⟨x, hx_mem, hx_not⟩
+  simp only [cands, List.mem_map, List.mem_range] at hx_mem
+  rcases hx_mem with ⟨k, hk_lt, rfl⟩
+  let z : Std.U64 := ⟨BitVec.ofNat 64 (2 ^ 63 + k)⟩
+  have hz_val : z.bv.toNat = 2 ^ 63 + k := by
+    change (BitVec.ofNat 64 (2 ^ 63 + k)).toNat = 2 ^ 63 + k
+    rw [BitVec.toNat_ofNat]
+    exact Nat.mod_eq_of_lt (by omega)
+  exact ⟨z, by omega, by rwa [hz_val]⟩
+
+private theorem extend_partial_rho
+    {v rt : Nat} (hv : v < 2 ^ 63)
+    (f : Std.U64 → Option Std.U64)
+    (hinj : ∀ x y a : Std.U64, x.bv.toNat < v → y.bv.toNat < v →
+      f x = some a → f y = some a → x = y)
+    (hrng : ∀ x a : Std.U64, x.bv.toNat < v → f x = some a →
+      a.bv.toNat < rt ∨ 2 ^ 63 ≤ a.bv.toNat) :
+    ∃ ρ' : Std.U64 → Std.U64,
+      RhoValid v rt ρ' ∧
+      (∀ x a : Std.U64, x.bv.toNat < v → f x = some a → ρ' x = a) := by
+  have aux : ∀ n ≤ v,
+      ∃ ρ' : Std.U64 → Std.U64,
+        (∀ x a : Std.U64, x.bv.toNat < v → f x = some a → ρ' x = a) ∧
+        (∀ x y : Std.U64, x.bv.toNat < v → y.bv.toNat < v →
+          ((f x).isSome = true ∨ x.bv.toNat < n) →
+          ((f y).isSome = true ∨ y.bv.toNat < n) →
+          ρ' x = ρ' y → x = y) ∧
+        (∀ x : Std.U64, x.bv.toNat < v →
+          ((f x).isSome = true ∨ x.bv.toNat < n) →
+          (ρ' x).bv.toNat < rt ∨ 2 ^ 63 ≤ (ρ' x).bv.toNat) := by
+    intro n
+    induction n with
+    | zero =>
+      intro _
+      refine ⟨fun x => (f x).getD x, ?_, ?_, ?_⟩
+      · intro x a _ hfx
+        dsimp only; rw [hfx]; rfl
+      · intro x y hx hy hdx hdy heq
+        have hxs : (f x).isSome = true := hdx.resolve_right (Nat.not_lt_zero _)
+        have hys : (f y).isSome = true := hdy.resolve_right (Nat.not_lt_zero _)
+        cases hfx : f x with
+        | none => simp [hfx] at hxs
+        | some a =>
+          cases hfy : f y with
+          | none => simp [hfy] at hys
+          | some b =>
+            simp only [hfx, hfy, Option.getD_some] at heq
+            subst heq
+            exact hinj x y a hx hy hfx hfy
+      · intro x hx hdx
+        have hxs : (f x).isSome = true := hdx.resolve_right (Nat.not_lt_zero _)
+        cases hfx : f x with
+        | none => simp [hfx] at hxs
+        | some a =>
+          simp only [hfx, Option.getD_some]
+          exact hrng x a hx hfx
+    | succ k ih =>
+      intro hk_le
+      obtain ⟨ρk, hag, hinjk, hrngk⟩ := ih (by omega)
+      let xk : Std.U64 := ⟨BitVec.ofNat 64 k⟩
+      have hxk_toNat : xk.bv.toNat = k := by
+        change (BitVec.ofNat 64 k).toNat = k
+        rw [BitVec.toNat_ofNat]
+        exact Nat.mod_eq_of_lt (by omega)
+      have hxk_of : ∀ x : Std.U64, x.bv.toNat = k → x = xk := fun x hx =>
+        (u64_eq_iff_bv _ _).2 (BitVec.eq_of_toNat_eq (hx.trans hxk_toNat.symm))
+      by_cases hdk : (f xk).isSome = true
+      · have hred : ∀ x : Std.U64, ((f x).isSome = true ∨ x.bv.toNat < k + 1) →
+            ((f x).isSome = true ∨ x.bv.toNat < k) := by
+          intro x hdx
+          rcases hdx with h | h
+          · exact Or.inl h
+          · by_cases hxk : x.bv.toNat = k
+            · exact Or.inl ((hxk_of x hxk) ▸ hdk)
+            · exact Or.inr (by omega)
+        refine ⟨ρk, hag, ?_, ?_⟩
+        · intro x y hx hy hdx hdy heq
+          exact hinjk x y hx hy (hred x hdx) (hred y hdy) heq
+        · intro x hx hdx
+          exact hrngk x hx (hred x hdx)
+      · have hred : ∀ x : Std.U64, x.bv.toNat ≠ k →
+            ((f x).isSome = true ∨ x.bv.toNat < k + 1) →
+            ((f x).isSome = true ∨ x.bv.toNat < k) := by
+          intro x hne hdx
+          rcases hdx with h | h
+          · exact Or.inl h
+          · exact Or.inr (by omega)
+        let used : List Nat := (List.range v).map (fun j => (ρk ⟨BitVec.ofNat 64 j⟩).bv.toNat)
+        have hused_len : used.length < 2 ^ 63 := by
+          simp only [used, List.length_map, List.length_range]
+          exact hv
+        obtain ⟨z, hz_hi, hz_fresh⟩ := exists_fresh_high_u64 used hused_len
+        let ρ' : Std.U64 → Std.U64 := fun x => if x.bv.toNat = k then z else ρk x
+        have hmem_used : ∀ y : Std.U64, y.bv.toNat < v → (ρk y).bv.toNat ∈ used := by
+          intro y hy
+          have hy_eq : (⟨BitVec.ofNat 64 y.bv.toNat⟩ : Std.U64) = y := by
+            apply (u64_eq_iff_bv _ _).2
+            apply BitVec.eq_of_toNat_eq
+            change (BitVec.ofNat 64 y.bv.toNat).toNat = y.bv.toNat
+            rw [BitVec.toNat_ofNat]
+            exact Nat.mod_eq_of_lt y.bv.isLt
+          rw [← hy_eq]
+          exact List.mem_map.2 ⟨y.bv.toNat, List.mem_range.2 hy, rfl⟩
+        refine ⟨ρ', ?_, ?_, ?_⟩
+        · intro x a hx hfx
+          have hne : x.bv.toNat ≠ k := by
+            intro heq
+            apply hdk
+            rw [← hxk_of x heq, hfx]
+            rfl
+          simp only [ρ', hne, ↓reduceIte]
+          exact hag x a hx hfx
+        · intro x y hx hy hdx hdy heq
+          by_cases hxk : x.bv.toNat = k <;> by_cases hyk : y.bv.toNat = k
+          · exact (u64_eq_iff_bv _ _).2 (BitVec.eq_of_toNat_eq (hxk.trans hyk.symm))
+          · simp only [ρ', hxk, hyk, ↓reduceIte] at heq
+            have hin : z.bv.toNat ∈ used := by rw [heq]; exact hmem_used y hy
+            exact False.elim (hz_fresh hin)
+          · simp only [ρ', hxk, hyk, ↓reduceIte] at heq
+            have hin : z.bv.toNat ∈ used := by rw [← heq]; exact hmem_used x hx
+            exact False.elim (hz_fresh hin)
+          · simp only [ρ', hxk, hyk, ↓reduceIte] at heq
+            exact hinjk x y hx hy (hred x hxk hdx) (hred y hyk hdy) heq
+        · intro x hx hdx
+          by_cases hxk : x.bv.toNat = k
+          · simp only [ρ', hxk, ↓reduceIte]; exact Or.inr hz_hi
+          · simp only [ρ', hxk, ↓reduceIte]
+            exact hrngk x hx (hred x hxk hdx)
+  obtain ⟨ρ', hag, hinj', hrng'⟩ := aux v (Nat.le_refl _)
+  exact ⟨ρ', ⟨fun x y hx hy heq => hinj' x y hx hy (Or.inr hx) (Or.inr hy) heq,
+    fun x hx => hrng' x hx (Or.inr hx)⟩, hag⟩
+
 theorem RhoValid_lift {v₁ v₂ rt : Nat} {ρ : Std.U64 → Std.U64}
-    (_hle : v₁ ≤ v₂) (hv₂ : v₂ < 2 ^ 63) (hrt : rt ≤ 2 ^ 63)
+    (hle : v₁ ≤ v₂) (hv₂ : v₂ < 2 ^ 63)
     (hρ : RhoValid v₁ rt ρ) :
     ∃ ρ' : Std.U64 → Std.U64,
       RhoValid v₂ rt ρ' ∧
       (∀ x : Std.U64, x.bv.toNat < v₁ → ρ x = ρ' x) := by
-  let ρ' : Std.U64 → Std.U64 := fun x =>
-    if x.bv.toNat < v₁ then ρ x else ⟨BitVec.ofNat 64 (2 ^ 63 + x.bv.toNat)⟩
-  have hval : ∀ z : Std.U64, z.bv.toNat < v₂ →
-      (⟨BitVec.ofNat 64 (2 ^ 63 + z.bv.toNat)⟩ : Std.U64).bv.toNat = 2 ^ 63 + z.bv.toNat := by
-    intro z hz
-    change (BitVec.ofNat 64 (2 ^ 63 + z.bv.toNat)).toNat = 2 ^ 63 + z.bv.toNat
-    rw [BitVec.toNat_ofNat]
-    exact Nat.mod_eq_of_lt (by omega)
-  refine ⟨ρ', ⟨?_, ?_⟩, fun x hx => by simp only [ρ', hx, ↓reduceIte]⟩
-  · intro x y hx hy heq
-    by_cases hx₁ : x.bv.toNat < v₁ <;> by_cases hy₁ : y.bv.toNat < v₁
-    · simp only [ρ', hx₁, hy₁, ↓reduceIte] at heq
-      exact hρ.1 x y hx₁ hy₁ heq
-    · simp only [ρ', hx₁, hy₁, ↓reduceIte] at heq
-      have h_eq : (ρ x).bv.toNat = 2 ^ 63 + y.bv.toNat := by
-        rw [heq]; exact hval y hy
-      rcases hρ.2 x hx₁ with hlt | ⟨_, hhi⟩ <;> omega
-    · simp only [ρ', hx₁, hy₁, ↓reduceIte] at heq
-      have h_eq : 2 ^ 63 + x.bv.toNat = (ρ y).bv.toNat := by
-        rw [← hval x hx, heq]
-      rcases hρ.2 y hy₁ with hlt | ⟨_, hhi⟩ <;> omega
-    · simp only [ρ', hx₁, hy₁, ↓reduceIte] at heq
-      have h_eq : 2 ^ 63 + x.bv.toNat = 2 ^ 63 + y.bv.toNat := by
-        rw [← hval x hx, heq, hval y hy]
-      exact (u64_eq_iff_bv _ _).2 (BitVec.eq_of_toNat_eq (by omega))
-  · intro x hx
-    by_cases hx₁ : x.bv.toNat < v₁
-    · simp only [ρ', hx₁, ↓reduceIte]
-      exact hρ.2 x hx₁
-    · simp only [ρ', hx₁, ↓reduceIte]
-      exact Or.inr ⟨by omega, hval x hx⟩
+  obtain ⟨ρ', hρ', hag⟩ := extend_partial_rho hv₂
+    (fun x => if x.bv.toNat < v₁ then some (ρ x) else none)
+    (by
+      intro x y a _ _ hfx hfy
+      by_cases hx : x.bv.toNat < v₁
+      · by_cases hy : y.bv.toNat < v₁
+        · simp only [hx, hy, ↓reduceIte, Option.some.injEq] at hfx hfy
+          exact hρ.1 x y hx hy (hfx.trans hfy.symm)
+        · simp only [hy, ↓reduceIte, reduceCtorEq] at hfy
+      · simp only [hx, ↓reduceIte, reduceCtorEq] at hfx)
+    (by
+      intro x a _ hfx
+      by_cases hx : x.bv.toNat < v₁
+      · simp only [hx, ↓reduceIte, Option.some.injEq] at hfx
+        rw [← hfx]
+        exact hρ.2 x hx
+      · simp only [hx, ↓reduceIte, reduceCtorEq] at hfx)
+  exact ⟨ρ', hρ', fun x hx =>
+    (hag x (ρ x) (Nat.lt_of_lt_of_le hx hle) (by simp only [hx, ↓reduceIte])).symm⟩
+
+/-- Given a partial bijection `entries : List (Std.U64 × Std.U64)` with all keys and
+    values bounded by `v < 2 ^ 63`, composes `entries` with a valid `ρ` and extends
+    all unmapped IDs `< v` into fresh high IDs `≥ 2 ^ 63`. -/
+theorem RhoValid_alpha_lift {v rt : Nat} {ρ : Std.U64 → Std.U64}
+    {entries : List (Std.U64 × Std.U64)}
+    (hv : v < 2 ^ 63)
+    (hρ : RhoValid v rt ρ)
+    (hfunc : ∀ a b₁ b₂, (a, b₁) ∈ entries → (a, b₂) ∈ entries → b₁ = b₂)
+    (hinj_e : ∀ a₁ a₂ b, (a₁, b) ∈ entries → (a₂, b) ∈ entries → a₁ = a₂)
+    (hbnd : ∀ p ∈ entries, p.1.bv.toNat < v ∧ p.2.bv.toNat < v) :
+    ∃ ρ_broad : Std.U64 → Std.U64,
+      RhoValid v rt ρ_broad ∧
+      (∀ p ∈ entries, ρ_broad p.1 = ρ p.2) := by
+  let f : Std.U64 → Option Std.U64 := fun x =>
+    (entries.find? (fun p => p.1 == x)).map (fun p => ρ p.2)
+  have hf_some : ∀ x a, f x = some a → ∃ b, (x, b) ∈ entries ∧ ρ b = a := by
+    intro x a hfx
+    dsimp only [f] at hfx
+    cases hq : entries.find? (fun p => p.1 == x) with
+    | none => simp [hq] at hfx
+    | some q =>
+      simp only [hq, Option.map_some, Option.some.injEq] at hfx
+      have hq_mem : q ∈ entries := List.mem_of_find?_eq_some hq
+      have hq_eq := List.find?_some hq
+      have hq1 : q.1 = x := beq_iff_eq.1 hq_eq
+      exact ⟨q.2, hq1 ▸ hq_mem, hfx⟩
+  obtain ⟨ρ_broad, hρ_broad, hag⟩ := extend_partial_rho hv f
+    (by
+      intro x y a _ _ hfx hfy
+      obtain ⟨bx, hxm, hrx⟩ := hf_some x a hfx
+      obtain ⟨by_, hym, hry⟩ := hf_some y a hfy
+      have hbeq : bx = by_ :=
+        hρ.1 bx by_ (hbnd (x, bx) hxm).2 (hbnd (y, by_) hym).2 (hrx.trans hry.symm)
+      subst hbeq
+      exact hinj_e x y bx hxm hym)
+    (by
+      intro x a _ hfx
+      obtain ⟨bx, hxm, hrx⟩ := hf_some x a hfx
+      rw [← hrx]
+      exact hρ.2 bx (hbnd (x, bx) hxm).2)
+  refine ⟨ρ_broad, hρ_broad, ?_⟩
+  intro p hp
+  cases hq : entries.find? (fun q => q.1 == p.1) with
+  | none =>
+    have hnone := List.find?_eq_none.1 hq p hp
+    simp at hnone
+  | some q =>
+    have hq_mem : q ∈ entries := List.mem_of_find?_eq_some hq
+    have hq_eq := List.find?_some hq
+    have hq1 : q.1 = p.1 := beq_iff_eq.1 hq_eq
+    have hq2 : q.2 = p.2 := hfunc p.1 q.2 p.2 (hq1 ▸ hq_mem) hp
+    have hfp : f p.1 = some (ρ p.2) := by simp [f, hq, hq2]
+    exact hag p.1 (ρ p.2) (hbnd p hp).1 hfp
 
 theorem RhoValid_extend {v rt rt' : Nat} {ρ : Std.U64 → Std.U64}
     {oldId newId : Std.U64}
@@ -883,7 +1093,7 @@ theorem RhoValid_extend {v rt rt' : Nat} {ρ : Std.U64 → Std.U64}
             exact (u64_eq_iff_bv _ _).2 (BitVec.eq_of_toNat_eq (hc.trans hold.symm))
           omega
         have h_eq : newId.bv.toNat = (ρ y).bv.toNat := by rw [heq]
-        rcases hρ.2 y hy_lt with hlt_rt | ⟨_, hhi⟩ <;> omega
+        rcases hρ.2 y hy_lt with hlt_rt | hhi <;> omega
     · by_cases hyo : y = oldId
       · subst hyo
         simp only [hxo, ↓reduceIte] at heq
@@ -894,7 +1104,7 @@ theorem RhoValid_extend {v rt rt' : Nat} {ρ : Std.U64 → Std.U64}
             exact (u64_eq_iff_bv _ _).2 (BitVec.eq_of_toNat_eq (hc.trans hold.symm))
           omega
         have h_eq : (ρ x).bv.toNat = newId.bv.toNat := by rw [heq]
-        rcases hρ.2 x hx_lt with hlt_rt | ⟨_, hhi⟩ <;> omega
+        rcases hρ.2 x hx_lt with hlt_rt | hhi <;> omega
       · simp only [hxo, hyo, ↓reduceIte] at heq
         have hx_lt : x.bv.toNat < v := by
           have : x.bv.toNat ≠ v := by
@@ -1049,7 +1259,7 @@ theorem freshRuntimeId_ne_renamed {v rt allocIdx : Nat} {ρ : Std.U64 → Std.U6
         change (BitVec.ofNat 64 allocIdx).toNat = allocIdx
         rw [BitVec.toNat_ofNat]
         exact Nat.mod_eq_of_lt (by omega)
-      rcases hρ.2 idx hm with h1 | ⟨_, h1⟩ <;> omega
+      rcases hρ.2 idx hm with h1 | h1 <;> omega
     | some _ =>
       simp [renameMemId, freshRuntimeId] at heq
 
@@ -1698,7 +1908,7 @@ theorem SemTerminatesIn_shrink_vCounter {prog : Program} {env : ExecEnv}
     (h : SemTerminatesIn prog env v₂ ctx deps fuel) :
     SemTerminatesIn prog env v₁ ctx deps fuel := by
   intro l₁ l₂ s₁ s₂ ρ resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ hrel
-  obtain ⟨ρ', hρ', hag⟩ := RhoValid_lift hle hv₂ (by omega) hρ
+  obtain ⟨ρ', hρ', hag⟩ := RhoValid_lift hle hv₂ hρ
   exact h l₁ l₂ s₁ s₂ ρ' resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ'
     (StateRel2Deps_congr_rho hvalid hag hrel)
 
