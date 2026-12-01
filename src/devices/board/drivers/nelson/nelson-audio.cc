@@ -289,8 +289,6 @@ zx_status_t Nelson::AudioInit() {
 
   fpbus::Node dev;
   dev.name() = "tas58xx";
-  dev.vid() = PDEV_VID_TI;
-  dev.did() = PDEV_DID_TI_TAS58xx;
   dev.properties() = std::vector{
       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas58xx"),
   };
