@@ -5,38 +5,35 @@
 //! A local timer heap for use in netstack3 core.
 
 use alloc::collections::{BinaryHeap, binary_heap};
-use core::fmt::Debug;
 use core::hash::Hash;
 use core::time::Duration;
 
-use derivative::Derivative;
 use netstack3_hashmap::{HashMap, hash_map};
 
 use crate::{
-    CoreTimerContext, Instant, InstantBindingsTypes, TimerBindingsTypes, TimerContext, TimerType,
+    CoreTimerContext, Instant, InstantBindingsTypes, MonotonicTimer, TimerBindingsTypes,
+    TimerContext,
 };
 
 /// A local timer heap that keeps timers for core modules.
 ///
-/// `LocalTimerHeap` manages its wakeups through a [`TimerContext`] of type `T`.
+/// `LocalTimerHeap` manages its wakeups through a [`TimerContext`].
 ///
 /// `K` is the key that timers are keyed on. `V` is optional sidecar data to be
-/// kept with each timer. `T` is the [`TimerType`] used for wakeups.
+/// kept with each timer.
 ///
 /// Note that to provide fast timer deletion, `LocalTimerHeap` requires `K` to
 /// be `Clone` and the implementation assumes that the clone is cheap.
-#[derive(Derivative)]
-#[derivative(Debug(bound = "K: Debug, V: Debug"))]
-pub struct LocalTimerHeap<K, V, BT: TimerBindingsTypes + InstantBindingsTypes, T: TimerType> {
-    next_wakeup: BT::Timer<T>,
-    heap: KeyedHeap<K, V, T::Instant<BT>>,
+#[derive(Debug)]
+pub struct LocalTimerHeap<K, V, BT: TimerBindingsTypes + InstantBindingsTypes> {
+    next_wakeup: BT::Timer<MonotonicTimer>,
+    heap: KeyedHeap<K, V, BT::Instant>,
 }
 
-impl<K, V, BC, T> LocalTimerHeap<K, V, BC, T>
+impl<K, V, BC> LocalTimerHeap<K, V, BC>
 where
     K: Hash + Eq + Clone,
-    T: TimerType,
-    BC: TimerContext<T>,
+    BC: TimerContext<MonotonicTimer>,
 {
     /// Creates a new `LocalTimerHeap` with wakeup dispatch ID `dispatch_id`.
     pub fn new(bindings_ctx: &mut BC, dispatch_id: BC::DispatchId) -> Self {
@@ -61,8 +58,8 @@ where
         bindings_ctx: &mut BC,
         timer: K,
         value: V,
-        at: T::Instant<BC>,
-    ) -> Option<(T::Instant<BC>, V)> {
+        at: BC::Instant,
+    ) -> Option<(BC::Instant, V)> {
         let (prev_value, timer_change) = self.heap.schedule(timer, value, at);
         self.apply_timer_change(bindings_ctx, timer_change);
         prev_value
@@ -72,7 +69,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the current `T::Instant<BC>` cannot be represented by adding
+    /// Panics if the current `BC::Instant` cannot be represented by adding
     /// duration `after`.
     pub fn schedule_after(
         &mut self,
@@ -80,34 +77,34 @@ where
         timer: K,
         value: V,
         after: Duration,
-    ) -> Option<(T::Instant<BC>, V)> {
-        let time = T::now(bindings_ctx).checked_add(after).unwrap();
+    ) -> Option<(BC::Instant, V)> {
+        let time = bindings_ctx.now().checked_add(after).unwrap();
         self.schedule_instant(bindings_ctx, timer, value, time)
     }
 
     /// Pops an expired timer from the heap, if any.
     pub fn pop(&mut self, bindings_ctx: &mut BC) -> Option<(K, V)> {
-        let (popped, timer_change) = self.heap.pop_if(|t| t <= T::now(bindings_ctx));
+        let (popped, timer_change) = self.heap.pop_if(|t| t <= bindings_ctx.now());
         self.apply_timer_change(bindings_ctx, timer_change);
         popped
     }
 
     /// Returns the scheduled instant and associated value for `timer`, if it's
     /// scheduled.
-    pub fn get(&self, timer: &K) -> Option<(T::Instant<BC>, &V)> {
+    pub fn get(&self, timer: &K) -> Option<(BC::Instant, &V)> {
         self.heap.map.get(timer).map(|MapEntry { time, value, synced_with_heap: _ }| (*time, value))
     }
 
     /// Cancels `timer`, returning the scheduled instant and associated value if
     /// any.
-    pub fn cancel(&mut self, bindings_ctx: &mut BC, timer: &K) -> Option<(T::Instant<BC>, V)> {
+    pub fn cancel(&mut self, bindings_ctx: &mut BC, timer: &K) -> Option<(BC::Instant, V)> {
         let (scheduled, timer_change) = self.heap.cancel(timer);
         self.apply_timer_change(bindings_ctx, timer_change);
         scheduled
     }
 
     /// Gets an iterator over the installed timers.
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V, &T::Instant<BC>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V, &BC::Instant)> {
         self.heap
             .map
             .iter()
@@ -117,9 +114,9 @@ where
     fn apply_timer_change(
         &mut self,
         bindings_ctx: &mut BC,
-        timer_change: Option<TimerChange<T::Instant<BC>>>,
+        timer_change: Option<TimerChange<BC::Instant>>,
     ) {
-        let _: Option<T::Instant<BC>> = match timer_change {
+        let _: Option<BC::Instant> = match timer_change {
             Some(TimerChange::Scheduled(time)) => {
                 bindings_ctx.schedule_timer_instant(time, &mut self.next_wakeup)
             }
@@ -132,7 +129,7 @@ where
     pub fn clear(&mut self, bindings_ctx: &mut BC) {
         let Self { next_wakeup, heap } = self;
         heap.clear();
-        let _: Option<T::Instant<BC>> = bindings_ctx.cancel_timer(next_wakeup);
+        let _: Option<BC::Instant> = bindings_ctx.cancel_timer(next_wakeup);
     }
 
     /// Returns true if there are no timers installed.
@@ -430,17 +427,16 @@ mod testutil {
 
     use super::*;
 
-    impl<K, V, BC, T> LocalTimerHeap<K, V, BC, T>
+    impl<K, V, BC> LocalTimerHeap<K, V, BC>
     where
         K: Hash + Eq + Clone + Debug,
         V: Debug + Eq + Clone + PartialEq,
-        T: TimerType,
-        BC: TimerContext<T>,
+        BC: TimerContext<MonotonicTimer>,
     {
         /// Asserts installed timers with an iterator of `(key, value, instant)`
         /// tuples.
         #[track_caller]
-        pub fn assert_timers(&self, timers: impl IntoIterator<Item = (K, V, T::Instant<BC>)>) {
+        pub fn assert_timers(&self, timers: impl IntoIterator<Item = (K, V, BC::Instant)>) {
             let wanted = timers.into_iter().map(|(k, v, i)| (k, (v, i))).collect::<HashMap<_, _>>();
             let actual = self
                 .heap
@@ -454,14 +450,14 @@ mod testutil {
         }
 
         /// Like [`LocalTimerHeap::assert_timers`], but asserts based on a
-        /// duration after `T::now(bindings_ctx)`.
+        /// duration after `bindings_ctx.now()`.
         #[track_caller]
         pub fn assert_timers_after(
             &self,
             bindings_ctx: &mut BC,
             timers: impl IntoIterator<Item = (K, V, Duration)>,
         ) {
-            let now = T::now(bindings_ctx);
+            let now = bindings_ctx.now();
             self.assert_timers(timers.into_iter().map(|(k, v, d)| (k, v, now.panicking_add(d))))
         }
 
@@ -485,7 +481,7 @@ mod testutil {
         #[track_caller]
         pub fn assert_range<
             'a,
-            R: RangeBounds<T::Instant<BC>> + Debug,
+            R: RangeBounds<BC::Instant> + Debug,
             I: IntoIterator<Item = (&'a K, R)>,
         >(
             &'a self,
@@ -503,11 +499,11 @@ mod testutil {
         /// Asserts that the given timer is installed with an instant at the
         /// provided range, returning its information.
         #[track_caller]
-        pub fn assert_range_single<'a, R: RangeBounds<T::Instant<BC>> + Debug>(
+        pub fn assert_range_single<'a, R: RangeBounds<BC::Instant> + Debug>(
             &'a self,
             timer: &K,
             range: R,
-        ) -> (T::Instant<BC>, &'a V) {
+        ) -> (BC::Instant, &'a V) {
             let (time, value) =
                 self.get(timer).unwrap_or_else(|| panic!("timer {timer:?} not present"));
             assert!(range.contains(&time), "timer {timer:?} is at {time:?} not in {range:?}");
@@ -520,8 +516,8 @@ mod testutil {
 mod tests {
     use alloc::vec::Vec;
 
+    use crate::InstantContext;
     use crate::testutil::{FakeAtomicInstant, FakeInstant, FakeInstantCtx};
-    use crate::{InstantContext, MonotonicTimer};
 
     use super::*;
 
@@ -592,7 +588,7 @@ mod tests {
     #[derive(Eq, PartialEq, Debug, Ord, PartialOrd, Copy, Clone, Hash)]
     struct TimerId(usize);
 
-    type LocalTimerHeap = super::LocalTimerHeap<TimerId, (), FakeTimerCtx, MonotonicTimer>;
+    type LocalTimerHeap = super::LocalTimerHeap<TimerId, (), FakeTimerCtx>;
 
     impl LocalTimerHeap {
         fn heap_len(&self) -> usize {

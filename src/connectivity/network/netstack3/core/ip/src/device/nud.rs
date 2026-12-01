@@ -1722,7 +1722,7 @@ enum NudTimerType {
 #[derive(Debug)]
 pub(crate) struct TimerHeap<I: Ip, BT: TimerBindingsTypes + InstantBindingsTypes> {
     gc: BT::Timer<MonotonicTimer>,
-    neighbor: LocalTimerHeap<SpecifiedAddr<I::Addr>, NudEvent, BT, MonotonicTimer>,
+    neighbor: LocalTimerHeap<SpecifiedAddr<I::Addr>, NudEvent, BT>,
 }
 
 impl<I: Ip, BC: TimerContext<MonotonicTimer>> TimerHeap<I, BC> {

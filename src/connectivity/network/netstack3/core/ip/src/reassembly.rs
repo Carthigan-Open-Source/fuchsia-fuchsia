@@ -536,7 +536,7 @@ pub struct IpPacketFragmentCache<I: ReassemblyIpExt, BT: FragmentBindingsTypes> 
     // The number of individual fragments stored in `cache`.
     num_fragments: usize,
     capacity: FragmentCacheCapacity,
-    timers: LocalTimerHeap<FragmentCacheKey<I>, (), BT, MonotonicTimer>,
+    timers: LocalTimerHeap<FragmentCacheKey<I>, (), BT>,
 }
 
 impl<I: ReassemblyIpExt, BC: FragmentBindingsContext> IpPacketFragmentCache<I, BC> {

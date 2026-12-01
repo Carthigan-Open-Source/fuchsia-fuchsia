@@ -476,7 +476,7 @@ impl<I: Ip> From<v2::TimerId<I>> for TimerIdInner<I> {
 /// Generic group management state.
 #[cfg_attr(test, derive(Debug))]
 pub struct GmpState<I: Ip, CC: GmpTypeLayout<I, BT>, BT: GmpBindingsTypes> {
-    timers: LocalTimerHeap<TimerIdInner<I>, (), BT, MonotonicTimer>,
+    timers: LocalTimerHeap<TimerIdInner<I>, (), BT>,
     mode: CC::ProtoMode,
     v2_proto: v2::ProtocolState<I>,
     /// Keeps track of interface-wide enablement state.
