@@ -4,7 +4,7 @@
 
 use crate::task::{
     CurrentTask, EventHandler, Pid, ProcessEntryRef, SignalHandler, SignalHandlerInner,
-    WaitCanceler, Waiter,
+    ThreadGroup, WaitCanceler, Waiter,
 };
 use crate::vfs::{
     Anon, FileHandle, FileObject, FileOps, fileops_impl_dataless, fileops_impl_nonseekable,
@@ -110,46 +110,73 @@ async fn monitor_pidfd(
     // poller still waiting on the pidfd.
 }
 
+/// A duplicated Zircon process handle paired with its leader [`Pid`], ready to create a pidfd once
+/// the process is published.
+#[derive(Debug)]
+pub struct PreparedPidfd {
+    pid: Pid,
+    zx_process: zx::Process,
+}
+
+impl PreparedPidfd {
+    /// Duplicates the underlying Zircon process handle for `thread_group` before the process is
+    /// published.
+    pub fn prepare(thread_group: &ThreadGroup) -> Result<Self, Errno> {
+        let zx_process = thread_group
+            .process
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .map_err(|status| from_status_like_fdio!(status))?;
+        Ok(Self { pid: thread_group.leader.clone(), zx_process })
+    }
+
+    /// Creates a pidfd backed by this prepared process handle and starts monitoring it.
+    ///
+    /// The caller must invoke this only after the process is published in the `PidTable` and its
+    /// `MemoryManager` is attached; otherwise memory-manager release monitoring is skipped.
+    pub fn create(self, current_task: &CurrentTask, flags: OpenFlags) -> FileHandle {
+        // Look up the memory manager here rather than in the monitoring task: the process is known
+        // to be alive at this point, whereas it may already have been zombified, and hence have an
+        // unreachable memory manager, by the time the task first runs.
+        let initial_mm_event = get_memory_manager_drop_event(&self.pid);
+        let (local_event, terminated_event) = zx::EventPair::create();
+        let monitored_pid = self.pid.clone();
+
+        current_task.kernel().kthreads.spawn_future(
+            move || monitor_pidfd(monitored_pid, initial_mm_event, self.zx_process, local_event),
+            "pidfd-monitor",
+        );
+
+        Anon::new_private_file(
+            current_task,
+            Box::new(PidFdFileObject { pid: self.pid, terminated_event: Some(terminated_event) }),
+            flags,
+            "[pidfd]",
+        )
+    }
+}
+
 pub fn new_pidfd(
     current_task: &CurrentTask,
     pid: Pid,
     flags: OpenFlags,
 ) -> Result<FileHandle, Errno> {
-    let terminated_event = match pid.get_process() {
+    match pid.get_process() {
         Some(ProcessEntryRef::Process(proc)) => {
-            let zx_process = proc
-                .process
-                .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                .map_err(|status| from_status_like_fdio!(status))?;
-            // Look up the memory manager here rather than in the monitoring task: the process is
-            // known to be alive at this point, whereas it may already have been zombified, and
-            // hence have an unreachable memory manager, by the time the task first runs.
-            let initial_mm_event = get_memory_manager_drop_event(&pid);
-            let (local_event, terminated_event) = zx::EventPair::create();
-            let monitored_pid = pid.clone();
-
-            current_task.kernel().kthreads.spawn_future(
-                move || monitor_pidfd(monitored_pid, initial_mm_event, zx_process, local_event),
-                "pidfd-monitor",
-            );
-
-            Some(terminated_event)
+            Ok(PreparedPidfd::prepare(&proc)?.create(current_task, flags))
         }
-        Some(ProcessEntryRef::Zombie) => None,
+        Some(ProcessEntryRef::Zombie) => Ok(Anon::new_private_file(
+            current_task,
+            Box::new(PidFdFileObject { pid, terminated_event: None }),
+            flags,
+            "[pidfd]",
+        )),
         None => {
             if pid.get_task().is_ok_and(|task| !task.is_leader()) {
                 return error!(EINVAL);
             }
-            return error!(ESRCH);
+            error!(ESRCH)
         }
-    };
-
-    Ok(Anon::new_private_file(
-        current_task,
-        Box::new(PidFdFileObject { pid, terminated_event }),
-        flags,
-        "[pidfd]",
-    ))
+    }
 }
 
 impl FileOps for PidFdFileObject {
@@ -201,5 +228,41 @@ impl FileOps for PidFdFileObject {
             Ok(zx::Signals::EVENTPAIR_PEER_CLOSED) => Ok(FdEvents::POLLIN),
             result => unreachable!("unexpected result: {result:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::testing::spawn_kernel_and_run;
+
+    #[::fuchsia::test]
+    async fn test_prepared_pidfd_drop_without_create() {
+        spawn_kernel_and_run(async |current_task| {
+            let thread_group = current_task.thread_group();
+            let prepared = PreparedPidfd::prepare(thread_group).unwrap();
+            assert_eq!(prepared.pid, thread_group.leader);
+            drop(prepared);
+
+            // Dropping only releases our duplicate handle; the thread group's handle stays valid.
+            assert!(PreparedPidfd::prepare(thread_group).is_ok());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_prepared_pidfd_create() {
+        spawn_kernel_and_run(async |current_task| {
+            let thread_group = current_task.thread_group();
+            let prepared = PreparedPidfd::prepare(thread_group).unwrap();
+            let file = prepared.create(current_task, OpenFlags::NONBLOCK);
+
+            let pidfd = file.downcast_file::<PidFdFileObject>().expect("expected PidFdFileObject");
+            assert_eq!(pidfd.pid(), &thread_group.leader);
+            assert_eq!(file.as_pid().unwrap(), thread_group.leader);
+            assert!(file.flags().contains(OpenFlags::NONBLOCK));
+            assert_eq!(file.query_events(current_task).unwrap(), FdEvents::empty());
+        })
+        .await;
     }
 }

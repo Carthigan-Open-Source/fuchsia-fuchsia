@@ -12,6 +12,7 @@ use fuchsia_rcu::{RcuDroppable, RcuReadScope};
 use fuchsia_rcu_collections::rcu_array::RcuArray;
 use linux_uapi::{FD_CLOEXEC, FIOCLEX, FIONCLEX};
 use macro_rules_attribute::apply;
+use smallvec::SmallVec;
 use starnix_sync::{FdTableMutableStateLock, LockDepRwLock, LockGuarded};
 use starnix_syscalls::SyscallResult;
 use starnix_types::ownership::Releasable;
@@ -335,6 +336,10 @@ pub struct FdTableMutableState {
 
     /// The next available `FdNumber`.
     pub next_fd: FdNumber,
+
+    /// File descriptors reserved by in-flight operations (such as `CLONE_PIDFD`) before a
+    /// `FileHandle` is installed. Invisible to RCU readers and skipped by FD allocation.
+    reserved_fds: SmallVec<[FdNumber; 4]>,
 }
 
 #[apply(state_implementation!)]
@@ -371,11 +376,13 @@ impl FdTableMutableState<Base = FdTable> {
             }
             new_entries.push(EncodedEntry::default());
         }
+        let next_fd = self.reserved_fds.iter().copied().fold(self.next_fd, Ord::min);
         FdTable {
             entries: LockGuarded::new(RcuArray::from(new_entries)),
             mutable_state: LockDepRwLock::new(FdTableMutableState {
                 share_count: 1,
-                next_fd: self.next_fd,
+                next_fd,
+                reserved_fds: SmallVec::new(),
             }),
         }
     }
@@ -388,7 +395,7 @@ impl FdTableMutableState<Base = FdTable> {
     /// Recalculates the lowest available FD >= minfd based on the contents of the map.
     fn calculate_lowest_available_fd(&self, view: &FdTableView<'_>, minfd: &FdNumber) -> FdNumber {
         let mut fd: FdNumber = *minfd;
-        while view.is_some(fd) {
+        while view.is_some(fd) || self.reserved_fds.contains(&fd) {
             fd = FdNumber::from_raw(fd.raw() + 1);
         }
         fd
@@ -408,6 +415,39 @@ impl FdTableMutableState<Base = FdTable> {
         self.base.read_entries(scope).get_file(scope, fd)
     }
 
+    /// Validates `fd` against `rlimit`, ensures `entries` has a slot for it, advances `next_fd` if
+    /// `fd` claims it, and returns an up-to-date view.
+    fn prepare_slot<'a>(
+        &mut self,
+        scope: &'a RcuReadScope,
+        fd: FdNumber,
+        rlimit: u64,
+    ) -> Result<FdTableView<'a>, Errno> {
+        let raw_fd = fd.raw();
+        if raw_fd < 0 {
+            return error!(EBADF);
+        }
+        if raw_fd as u64 >= rlimit {
+            return error!(EMFILE);
+        }
+        if self.reserved_fds.contains(&fd) {
+            return error!(EBUSY);
+        }
+        let raw_fd = raw_fd as usize;
+        let mut view = self.base.read_entries(scope);
+        if view.len() <= raw_fd {
+            // SAFETY: `self` is the write guard for `self.base`'s mutable state, which serializes
+            // updates to `self.base.entries`, and we hold it exclusively via `&mut self`.
+            unsafe { self.base.entries.write(self).ensure_at_least(raw_fd + 1) };
+            view = self.base.read_entries(scope);
+        }
+        if fd == self.next_fd {
+            self.next_fd =
+                self.calculate_lowest_available_fd(&view, &FdNumber::from_raw(fd.raw() + 1));
+        }
+        Ok(view)
+    }
+
     /// Inserts a new entry into the `FdTable`.
     ///
     /// Returns whether the `FdTable` previously contained an entry for the given `FdNumber`.
@@ -418,27 +458,9 @@ impl FdTableMutableState<Base = FdTable> {
         rlimit: u64,
         entry: FdTableEntry,
     ) -> Result<bool, Errno> {
-        let raw_fd = fd.raw();
-        if raw_fd < 0 {
-            return error!(EBADF);
-        }
-        if raw_fd as u64 >= rlimit {
-            return error!(EMFILE);
-        }
-        let mut view = self.base.read_entries(scope);
-        if raw_fd == self.next_fd.raw() {
-            self.next_fd =
-                self.calculate_lowest_available_fd(&view, &FdNumber::from_raw(raw_fd + 1));
-        }
-        let raw_fd = raw_fd as usize;
-        if view.len() <= raw_fd {
-            // SAFETY: `self` is the write guard for `self.base`'s mutable state, which serializes
-            // updates to `self.base.entries`, and we hold it exclusively via `&mut self`.
-            unsafe { self.base.entries.write(self).ensure_at_least(raw_fd + 1) };
-            view = self.base.read_entries(scope);
-        }
+        let view = self.prepare_slot(scope, fd, rlimit)?;
         let id = self.base.id();
-        Ok(view.slice[raw_fd].set_entry(id, entry))
+        Ok(view.slice[fd.raw() as usize].set_entry(id, entry))
     }
 
     /// Removes an entry from the `FdTable`.
@@ -474,6 +496,15 @@ impl FdTableMutableState<Base = FdTable> {
         let raw_fd = fd.raw() as usize;
         view.slice[raw_fd].set_flags(flags);
         Ok(())
+    }
+
+    /// Removes `fd` from the set of reserved file descriptors.
+    ///
+    /// Panics if `fd` is not currently reserved.
+    fn remove_reserved(&mut self, fd: FdNumber) {
+        let pos =
+            self.reserved_fds.iter().position(|&f| f == fd).expect("reserved fd must be present");
+        self.reserved_fds.swap_remove(pos);
     }
 
     /// Retains only the entries for which the given predicate returns `true`.
@@ -530,6 +561,56 @@ impl FdTableMutableState<Base = FdTable> {
     }
 }
 
+/// A reserved file descriptor slot in an [`FdTable`] that has not yet been populated.
+///
+/// Both [`ReservedFd::install()`] and [`Drop`] acquire the [`FdTable`] write lock
+/// (`FdTableMutableStateLock`). Callers must not hold locks that cannot precede
+/// `FdTableMutableStateLock` when installing or dropping a `ReservedFd` (including on
+/// early-return drop paths).
+#[derive(Debug)]
+pub struct ReservedFd {
+    table: Arc<FdTable>,
+    fd: FdNumber,
+    installed: bool,
+}
+
+impl ReservedFd {
+    /// Returns the reserved file descriptor number.
+    pub fn fd(&self) -> FdNumber {
+        self.fd
+    }
+
+    /// Populates the reserved slot with `file` and `flags` and makes it visible to readers.
+    pub fn install(mut self, file: FileHandle, flags: FdFlags) {
+        self.installed = true;
+        let Ok(mut state) = self.table.write_active() else {
+            return;
+        };
+        let scope = RcuReadScope::new();
+        state.remove_reserved(self.fd);
+        let view = self.table.read_entries(&scope);
+        let id = self.table.id();
+        let existing_entry =
+            view.slice[self.fd.raw() as usize].set_entry(id, FdTableEntry { file, flags });
+        assert!(!existing_entry);
+    }
+}
+
+impl Drop for ReservedFd {
+    fn drop(&mut self) {
+        if self.installed {
+            return;
+        }
+        let Ok(mut state) = self.table.write_active() else {
+            return;
+        };
+        state.remove_reserved(self.fd);
+        if self.fd < state.next_fd {
+            state.next_fd = self.fd;
+        }
+    }
+}
+
 /// A file descriptor table which is shared between tasks.
 ///
 /// # Thread Safety
@@ -552,6 +633,7 @@ impl Default for FdTable {
             mutable_state: LockDepRwLock::new(FdTableMutableState {
                 share_count: 1,
                 next_fd: FdNumber::from_raw(0),
+                reserved_fds: SmallVec::new(),
             }),
         }
     }
@@ -607,6 +689,20 @@ impl FdTable {
         let mut state = self.write_active()?;
         state.insert_entry(&RcuReadScope::new(), fd, rlimit, FdTableEntry { file, flags })?;
         Ok(())
+    }
+
+    /// Reserves the next available file descriptor slot without publishing a `FileHandle` yet.
+    ///
+    /// Other threads sharing this `FdTable` cannot observe or allocate the reserved fd until
+    /// [`ReservedFd::install()`] is called. Dropping the returned [`ReservedFd`] without
+    /// installing releases the reservation.
+    pub fn reserve(self: &Arc<Self>, current_task: &CurrentTask) -> Result<ReservedFd, Errno> {
+        let rlimit = current_task.thread_group().get_rlimit(Resource::NOFILE);
+        let mut state = self.write_active()?;
+        let fd = state.next_fd();
+        state.prepare_slot(&RcuReadScope::new(), fd, rlimit)?;
+        state.reserved_fds.push(fd);
+        Ok(ReservedFd { table: Arc::clone(self), fd, installed: false })
     }
 
     /// Adds a file descriptor to the table.
@@ -1243,6 +1339,186 @@ mod test {
 
             let new_fd = add(&current_task, &forked, file).unwrap();
             assert_eq!(new_fd.raw(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_reserve_visibility_and_ebusy() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let reserved = files.table.reserve(&current_task).unwrap();
+            let reserved_fd = reserved.fd();
+
+            // A reserved slot is invisible to readers, cannot be closed, and is skipped by
+            // subsequent allocations.
+            assert!(files.get(reserved_fd).is_err());
+            assert_eq!(files.close(reserved_fd), error!(EBADF));
+            let next_fd = add(&current_task, &files, file.clone()).unwrap();
+            assert_ne!(next_fd, reserved_fd);
+
+            // Specific insertion or duplication into a reserved slot fails with EBUSY.
+            assert_eq!(files.insert(&current_task, reserved_fd, file.clone()), error!(EBUSY));
+            assert_eq!(
+                files.duplicate(
+                    &current_task,
+                    next_fd,
+                    TargetFdNumber::Specific(reserved_fd),
+                    FdFlags::empty(),
+                ),
+                error!(EBUSY)
+            );
+
+            // Installing populates the slot with the requested flags.
+            reserved.install(file.clone(), FdFlags::CLOEXEC);
+            let (installed_file, flags) = files.get_allowing_opath_with_flags(reserved_fd).unwrap();
+            assert!(Arc::ptr_eq(&installed_file, &file));
+            assert_eq!(flags, FdFlags::CLOEXEC);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_reserve_drop_and_multiple() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let first = files.table.reserve(&current_task).unwrap();
+            let first_fd = first.fd();
+            let second = files.table.reserve(&current_task).unwrap();
+            let second_fd = second.fd();
+            assert_ne!(first_fd, second_fd);
+
+            // Dropping without installing makes the first slot reusable while keeping the second
+            // slot reserved.
+            drop(first);
+            assert_eq!(files.insert(&current_task, second_fd, file.clone()), error!(EBUSY));
+            let reused = files.table.reserve(&current_task).unwrap();
+            assert_eq!(reused.fd(), first_fd);
+
+            // Spilling past SmallVec's inline capacity keeps every reservation independent.
+            let mut extra: Vec<_> =
+                (0..4).map(|_| files.table.reserve(&current_task).unwrap()).collect();
+            let removed = extra.remove(2);
+            let spilled_fd = removed.fd();
+            drop(removed);
+            let reused_spilled = files.table.reserve(&current_task).unwrap();
+            assert_eq!(reused_spilled.fd(), spilled_fd);
+            drop(reused_spilled);
+            drop(extra);
+            drop(reused);
+            drop(second);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_reserve_lowest_available_fd_skips_reserved() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let low_fd = add(&current_task, &files, file.clone()).unwrap();
+            let high_reserved = files.table.reserve(&current_task).unwrap();
+            let high_reserved_fd = high_reserved.fd();
+            let source_fd = add(&current_task, &files, file.clone()).unwrap();
+            files.close(low_fd).unwrap();
+
+            let dup_min_fd = files
+                .duplicate(
+                    &current_task,
+                    source_fd,
+                    TargetFdNumber::Minimum(high_reserved_fd),
+                    FdFlags::empty(),
+                )
+                .unwrap();
+            assert!(dup_min_fd > high_reserved_fd);
+            files.close(dup_min_fd).unwrap();
+
+            let refilled_fd = add(&current_task, &files, file.clone()).unwrap();
+            assert_eq!(refilled_fd, low_fd);
+            let past_reserved_fd = add(&current_task, &files, file.clone()).unwrap();
+            assert_ne!(past_reserved_fd, high_reserved_fd);
+
+            // Dropping a higher reservation while a lower slot is open preserves the lower next_fd.
+            files.close(refilled_fd).unwrap();
+            drop(high_reserved);
+            let reused_low_fd = add(&current_task, &files, file).unwrap();
+            assert_eq!(reused_low_fd, low_fd);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_reserve_fork_and_retain() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let first = files.table.reserve(&current_task).unwrap();
+            let first_fd = first.fd();
+            let _next_fd = add(&current_task, &files, file.clone()).unwrap();
+
+            // `retain()` recomputes `next_fd` from 0 and still skips the reserved slot.
+            files.retain(|_, _| true);
+            let after_retain_fd = add(&current_task, &files, file.clone()).unwrap();
+            assert_ne!(after_retain_fd, first_fd);
+
+            // `fork()` drops all reservations and resets `next_fd` to the lowest reserved slot.
+            let second = files.table.reserve(&current_task).unwrap();
+            assert_ne!(second.fd(), first_fd);
+
+            let forked = SharedFdTable::new(files.fork());
+            let forked_fd = add(&current_task, &forked, file).unwrap();
+            assert_eq!(forked_fd, first_fd);
+
+            drop(second);
+            drop(first);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_reserve_rlimit_nofile() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let saved_rlimit = current_task.thread_group().get_rlimit(Resource::NOFILE);
+
+            current_task.thread_group().limits.lock().set(
+                Resource::NOFILE,
+                starnix_uapi::rlimit { rlim_cur: 1, rlim_max: saved_rlimit },
+            );
+            let first = files.table.reserve(&current_task).unwrap();
+            assert_eq!(first.fd(), FdNumber::from_raw(0));
+            assert_eq!(files.table.reserve(&current_task).err(), Some(errno!(EMFILE)));
+            drop(first);
+
+            current_task.thread_group().limits.lock().set(
+                Resource::NOFILE,
+                starnix_uapi::rlimit { rlim_cur: 0, rlim_max: saved_rlimit },
+            );
+            assert_eq!(files.table.reserve(&current_task).err(), Some(errno!(EMFILE)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_reserve_after_unshare() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let table = files.table.clone();
+            let file = SyslogFile::new_file(&current_task);
+
+            let reserved_to_drop = table.reserve(&current_task).unwrap();
+            let reserved_to_install = table.reserve(&current_task).unwrap();
+            drop(files);
+
+            drop(reserved_to_drop);
+            reserved_to_install.install(file, FdFlags::CLOEXEC);
+            assert_eq!(table.reserve(&current_task).err(), Some(errno!(ESRCH)));
         })
         .await;
     }
