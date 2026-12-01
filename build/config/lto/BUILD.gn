@@ -9,6 +9,18 @@ import("//build/config/riscv64/riscv64.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/variant.gni")
 
+# LINT.IfChange
+_lto_if_compatible = toolchain_variant.tags + [
+                       "instrumented",
+                       "lto",
+                     ] -
+                     [
+                       "instrumented",
+                       "lto",
+                     ] == toolchain_variant.tags && !is_gcc
+
+# LINT.ThenChange(BUILD.bazel:lto)
+
 # LINT.IfChange(fat_lto_objects)
 config("fat-lto-objects") {
   if (!is_kernel) {
@@ -213,7 +225,7 @@ variant("lto") {
 config("lto-if-compatible") {
   # Do not enable LTO for the instrumented variants.
   # Do not enable LTO (here) for the lto or thinlto variants.
-  if (!is_instrumented && !is_lto_variant && !is_gcc) {
+  if (_lto_if_compatible) {
     configs = [ ":lto" ]
   }
 }
@@ -294,7 +306,7 @@ variant("thinlto") {
 config("thinlto-if-compatible") {
   # Do not enable ThinLTO for the instrumented variants.
   # Do not enable ThinLTO (here) for the lto or thinlto variants.
-  if (!is_instrumented && !is_lto_variant && !is_gcc) {
+  if (_lto_if_compatible) {
     configs = [ ":thinlto" ]
   }
 }
