@@ -128,10 +128,6 @@ if (is_fuchsia) {
     libcxx_linkage = "static"
     public_configs = [ ":include" ]
     visibility = [ "*" ]
-    runtime_deps = [
-      "//sdk/lib/async-default",
-      "//sdk/lib/fdio",
-    ]
     public_deps = [ "//src/zircon/lib/zircon" ]
     bazel_target = ":backend_fuchsia_globals_gn_outputs"
   }

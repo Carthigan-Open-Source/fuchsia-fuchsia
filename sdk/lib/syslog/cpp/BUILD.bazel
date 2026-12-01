@@ -120,10 +120,6 @@ idk_cc_shared_library(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:public"],
-    runtime_deps = [
-        "//sdk/lib/async-default",
-        "//sdk/lib/fdio",
-    ],
     deps = [
         "//src/zircon/lib/zircon",
     ],
