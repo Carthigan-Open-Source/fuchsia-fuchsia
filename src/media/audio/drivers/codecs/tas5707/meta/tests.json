@@ -8,7 +8,6 @@
     },
     {
         "device": {
-            "fuchsia.BIND_COMPOSITE": "1",
             "fuchsia.COMPATIBLE": "\"ti,tas5707\""
         },
         "expected": "match",

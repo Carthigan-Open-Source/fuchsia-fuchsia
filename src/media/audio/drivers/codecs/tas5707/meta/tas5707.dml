@@ -6,10 +6,7 @@
     program: {
         compat: "driver/tas5707.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            compat: "ti,tas5707",
-            rules: { "fuchsia.BIND_COMPOSITE": 1 },
-        },
+        bind: { compat: "ti,tas5707" },
     },
     use: [
         { service: "fuchsia.hardware.i2c.Service" },
