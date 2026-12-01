@@ -92,6 +92,7 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/power/cpp:cpp_idk",
     "//sdk/lib/driver/resource-vote/cpp:cpp_idk",
     "//sdk/lib/memory_barriers:memory_barriers_idk",
+    "//sdk/lib/power/state_recorder/cpp:cpp_idk",
     # TODO(https://fxbug.dev/444521390): Stabilize or remove `vmo_store`.
     "//src/lib/vmo_store:vmo_store_idk",
     # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
