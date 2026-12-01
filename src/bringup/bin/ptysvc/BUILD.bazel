@@ -109,6 +109,7 @@ fx_package(
     components = [":component"],
     visibility = [
         "//bundles/assembly:__subpackages__",
+        "//src/lib/pty:__pkg__",
         "//zircon/system/utest/pty:__pkg__",
     ],
 )

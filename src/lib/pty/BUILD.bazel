@@ -2,10 +2,27 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":pty_tests_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "pty",
@@ -31,17 +48,62 @@ rustc_library(
     ],
 )
 
-# TODO(https://fxbug.dev/571374004): Move `pty_tests_component` and `pty_tests`
-# to Bazel once `fx_package` supports `subpackages` and
-# `//src/bringup/bin/ptysvc:package`,
-# `//src/testing/zx-test-util:exit_with_code_util`, and
-# `//src/developer/zxsh:sh` are available in Bazel.
 rustc_test(
     name = "pty_test",
     crate = ":pty",
     crate_name = "pty_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "pty_test_packaged_bin",
+    testonly = True,
+    binary = ":pty_test",
+    binary_name = "pty_lib_test",
+)
+
+fx_packaged_binary(
+    name = "exit_with_code_util_packaged_bin",
+    testonly = True,
+    binary = "//src/testing/zx-test-util:exit_with_code_util",
+    binary_name = "exit_with_code_util",
+)
+
+fx_component_manifest(
+    name = "pty_tests_manifest",
+    testonly = True,
+    component_name = "pty_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/pty_tests.cml",
+)
+
+fx_test_component(
+    name = "pty_tests_component",
+    compiled_manifest = ":pty_tests_manifest",
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":exit_with_code_util_packaged_bin",  # @bazel2gn:path_overwrite://src/testing/zx-test-util:exit_with_code_util
+        ":pty_test_packaged_bin",
+        "//src/developer/zxsh:sh",
+    ],
+)
+
+fx_package(
+    name = "pty_tests",
+    subpackages = ["//src/bringup/bin/ptysvc:package"],
+    test_components = [":pty_tests_component"],
+)
+
+fx_test(
+    name = "pty_tests_test",
+    package = ":pty_tests",
 )

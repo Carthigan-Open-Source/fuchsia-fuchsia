@@ -153,6 +153,7 @@ test_suite(
         "//src/lib/metrics_buffer:tests",
         "//src/lib/mundane:tests",
         "//src/lib/process:process_unittests",
+        "//src/lib/pty:tests",
         "//src/lib/regio:tests",
         "//src/lib/rust_url:rust_url_unittests",
         "//src/lib/shared-buffer:tests",
