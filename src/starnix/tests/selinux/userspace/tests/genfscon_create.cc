@@ -11,6 +11,7 @@
 #include <syscall.h>
 #include <unistd.h>
 
+#include <optional>
 #include <string>
 
 #include <fbl/unique_fd.h>
@@ -24,11 +25,6 @@ namespace {
 
 // The FUSE implementation will write to this fd to signal readiness.
 constexpr int kFuseReadyFd = 3;
-
-// Returns the path to a binary under the test package's `data` directory.
-std::string PathForExec(std::string_view binary_name) {
-  return "data/bin/" + std::string(binary_name);
-}
 
 class GenfsconCreateTest : public ::testing::Test {
  protected:
@@ -49,15 +45,10 @@ TEST_F(GenfsconCreateTest, Create) {
 
   test_helper::ForkHelper fork_helper;
   fork_helper.RunInForkedProcess([&] {
-    std::string binary_name = "fuse_memfs_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string fuse_dev = "/dev/fuse";
-    std::string path = "/fuse";
-
     // The fuse_memfs program writes to fd 3 to signal that the fs is ready.
     SAFE_SYSCALL(dup2(pipe_in.get(), kFuseReadyFd));
-    char* const args[] = {binary_name.data(), fuse_dev.data(), path.data(), nullptr};
-    SAFE_SYSCALL(execv(path_for_exec.c_str(), args));
+    SAFE_SYSCALL(
+        ExecTestBinary("fuse_memfs_bin", /*exec_context=*/std::nullopt, {"/dev/fuse", "/fuse"}));
   });
 
   char buf;
@@ -85,15 +76,10 @@ TEST_F(GenfsconCreateTest, FsCreateCon) {
 
   test_helper::ForkHelper fork_helper;
   fork_helper.RunInForkedProcess([&] {
-    std::string binary_name = "fuse_memfs_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string fuse_dev = "/dev/fuse";
-    std::string path = "/fuse";
-
     // The fuse_memfs program writes to fd 3 to signal that the fs is ready.
     SAFE_SYSCALL(dup2(pipe_in.get(), kFuseReadyFd));
-    char* const args[] = {binary_name.data(), fuse_dev.data(), path.data(), nullptr};
-    SAFE_SYSCALL(execv(path_for_exec.c_str(), args));
+    SAFE_SYSCALL(
+        ExecTestBinary("fuse_memfs_bin", /*exec_context=*/std::nullopt, {"/dev/fuse", "/fuse"}));
   });
 
   char buf;

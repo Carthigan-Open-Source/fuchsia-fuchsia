@@ -11,6 +11,7 @@
 
 #include <array>
 #include <deque>
+#include <optional>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -40,11 +41,6 @@ fit::result<int, std::string> CreateTmpFile() {
   return fit::ok(std::move(file_path));
 }
 
-// Returns the path to a binary under the test package's `data` directory.
-std::string PathForExec(std::string_view binary_name) {
-  return "data/bin/" + std::string(binary_name);
-}
-
 // Try to execute a binary in a situation where the post-exec domain does not
 // have the `use` permission for file descriptors opened in the pre-exec domain.
 // On Linux and Starnix, the executed program segfaults.
@@ -58,12 +54,7 @@ TEST(InheritTest, ExecutableFdRemappedToNull) {
   fork_helper.ExpectSignal(SIGSEGV);
 
   RunInForkedProcessWithLabel(fork_helper, kParentSecurityContext, [&] {
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-
-    std::string binary_name = "true_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    char* const args[] = {binary_name.data(), nullptr};
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("true_bin", kChildSecurityContext));
   });
 
   ASSERT_TRUE(fork_helper.WaitForChildren());
@@ -79,12 +70,7 @@ TEST(InheritTest, ExecutableFdUseAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-
-    std::string binary_name = "true_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    char* const args[] = {binary_name.data(), nullptr};
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("true_bin", kChildSecurityContext));
   }));
 }
 
@@ -108,14 +94,8 @@ TEST(InheritTest, FdUseDeniedFdRemappedToNull) {
 
     ASSERT_TRUE(RunSubprocessAs(kBridgeSecurityContext, [&] {
       // Exec the `is_selinux_null_inode` binary and expect that `no_use_fd` is remapped.
-      std::string binary_name = "is_selinux_null_inode_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      std::string expect_null_inode = std::to_string(int(true));
-      char* const args[] = {binary_name.data(), no_use_fd_str.data(), expect_null_inode.data(),
-                            nullptr};
-
-      ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(ExecTestBinary("is_selinux_null_inode_bin", kChildSecurityContext,
+                                  {no_use_fd_str, std::to_string(int(true))}));
     }));
   }));
 }
@@ -136,12 +116,7 @@ TEST(InheritTest, UnauthorizedFdDenialLogsPostExecComm) {
     ASSERT_TRUE(no_use_fd.is_valid());
 
     ASSERT_TRUE(RunSubprocessAs(kBridgeSecurityContext, [&] {
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-
-      ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(ExecTestBinary("true_bin", kChildSecurityContext));
     }));
   }));
 
@@ -203,14 +178,8 @@ TEST(InheritTest, NullFileDescriptorIsDuplicated) {
     ASSERT_TRUE(RunSubprocessAs(kBridgeSecurityContext, [&] {
       // Exec the `is_duplicated_fd` binary and expect that `no_use_fd_1` and
       // `no_use_fd_2` are remapped to the same file description (for the null node).
-      std::string binary_name = "is_duplicated_fd_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      std::string expect_null_inode = std::to_string(int(true));
-      char* const args[] = {binary_name.data(), no_use_fd_1_str.data(), no_use_fd_2_str.data(),
-                            nullptr};
-
-      ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(ExecTestBinary("is_duplicated_fd_bin", kChildSecurityContext,
+                                  {no_use_fd_1_str, no_use_fd_2_str}));
     }));
   }));
 }
@@ -233,14 +202,8 @@ TEST(InheritTest, FsNodePermissionDeniedFdRemappedToNull) {
     std::string no_use_fd_str = std::to_string(no_use_fd);
 
     // Exec the `is_selinux_null_inode` binary and expect that `no_use_fd` is remapped.
-    std::string binary_name = "is_selinux_null_inode_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_null_inode = std::to_string(int(true));
-    char* const args[] = {binary_name.data(), no_use_fd_str.data(), expect_null_inode.data(),
-                          nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_selinux_null_inode_bin", kChildSecurityContext,
+                                {no_use_fd_str, std::to_string(int(true))}));
   }));
 }
 
@@ -262,14 +225,8 @@ TEST(InheritTest, FdUseAllowed) {
     std::string allow_use_fd_str = std::to_string(allow_use_fd);
 
     // Exec the `is_selinux_null_inode` binary and expect that `allow_use_fd` is not remapped.
-    std::string binary_name = "is_selinux_null_inode_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_null_inode = std::to_string(int(false));
-    char* const args[] = {binary_name.data(), allow_use_fd_str.data(), expect_null_inode.data(),
-                          nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_selinux_null_inode_bin", kChildSecurityContext,
+                                {allow_use_fd_str, std::to_string(int(false))}));
   }));
 }
 
@@ -290,14 +247,9 @@ TEST(InheritTest, CloexecProcessedBeforeSelinuxCheck) {
       fork_helper.ExpectExitValue(1);
 
       fork_helper.RunInForkedProcess([&] {
-        ASSERT_TRUE(
-            WriteTaskAttr("exec", "test_u:test_r:test_inherit_child_no_use_fd_t:s0").is_ok());
-
-        std::string fd_str = std::to_string(fd.get());
-        std::string bin_name = "is_fd_valid_bin";
-        const std::string path = PathForExec(bin_name);
-        char* const args[] = {bin_name.data(), fd_str.data(), nullptr};
-        SAFE_SYSCALL(execv(path.c_str(), args));
+        SAFE_SYSCALL(ExecTestBinary("is_fd_valid_bin",
+                                    "test_u:test_r:test_inherit_child_no_use_fd_t:s0",
+                                    {std::to_string(fd.get())}));
       });
     }));
   }));
@@ -352,13 +304,8 @@ TEST(InheritTest, SiginhDeniedItimerRealReset) {
 
     ASSERT_THAT(setitimer(ITIMER_REAL, &parent_val, nullptr), SyscallSucceeds());
 
-    std::string binary_name = "is_itimer_real_reset_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_itimer_real_reset = std::to_string(int(true));
-    char* const args[] = {binary_name.data(), expect_itimer_real_reset.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_itimer_real_reset_bin", kChildSecurityContext,
+                                {std::to_string(int(true))}));
   }));
 }
 
@@ -378,13 +325,8 @@ TEST(InheritTest, SiginhAllowedItimerRealInherited) {
 
     ASSERT_THAT(setitimer(ITIMER_REAL, &parent_val, nullptr), SyscallSucceeds());
 
-    std::string binary_name = "is_itimer_real_reset_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_itimer_real_reset = std::to_string(int(false));
-    char* const args[] = {binary_name.data(), expect_itimer_real_reset.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_itimer_real_reset_bin", kChildSecurityContext,
+                                {std::to_string(int(false))}));
   }));
 }
 
@@ -404,14 +346,8 @@ TEST(InheritTest, SiginhDeniedPendingNonFatalSignalsCleared) {
 
     ASSERT_THAT(raise(SIGCONT), SyscallSucceeds());
 
-    std::string binary_name = "has_pending_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
     // Expect no pending signals for the child program.
-    char* const args[] = {binary_name.data(), nullptr};
-
-    auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-    ASSERT_TRUE(set_exec_context.is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", kChildSecurityContext));
   }));
 }
 
@@ -431,13 +367,8 @@ TEST(InheritTest, SiginhDeniedPendingFatalSignalsCleared) {
 
     ASSERT_THAT(raise(SIGABRT), SyscallSucceeds());
 
-    std::string binary_name = "has_pending_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    // Expect no pending signals for the child program..
-    char* const args[] = {binary_name.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    // Expect no pending signals for the child program.
+    SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", kChildSecurityContext));
   }));
 }
 
@@ -457,15 +388,9 @@ TEST(InheritTest, SiginhAllowedPendingSignalsInherited) {
 
     ASSERT_THAT(raise(SIGCONT), SyscallSucceeds());
 
-    std::string binary_name = "has_pending_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
     // Expect that SIGCONT is pending for the child program.
-    std::string expect_sigcont = std::to_string(SIGCONT);
-    char* const args[] = {binary_name.data(), expect_sigcont.data(), nullptr};
-
-    auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-    ASSERT_TRUE(set_exec_context.is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("has_pending_signals_bin", kChildSecurityContext,
+                                {std::to_string(SIGCONT)}));
   }));
 }
 
@@ -482,16 +407,8 @@ TEST(InheritTest, SiginhDeniedSignalMaskReset) {
     ASSERT_THAT(sigaddset(&blocked_signals, SIGCONT), SyscallSucceeds());
     ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
 
-    std::string binary_name = "has_blocked_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
     // Expect no blocked signals for the child program.
-    char* const args[] = {binary_name.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    if (execv(path_for_exec.data(), args) < 0) {
-      perror("exec into child domain failed");
-      FAIL();
-    }
+    SAFE_SYSCALL(ExecTestBinary("has_blocked_signals_bin", kChildSecurityContext));
   }));
 }
 
@@ -508,19 +425,9 @@ TEST(InheritTest, SiginhAllowedSignalMaskInherited) {
     ASSERT_THAT(sigaddset(&blocked_signals, SIGCONT), SyscallSucceeds());
     ASSERT_THAT(sigprocmask(SIG_BLOCK, &blocked_signals, nullptr), SyscallSucceeds());
 
-    std::string binary_name = "has_blocked_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
     // Expect that SIGCONT is blocked for the child program.
-    std::string expect_sigcont = std::to_string(SIGCONT);
-    char* const args[] = {binary_name.data(), expect_sigcont.data(), nullptr};
-
-    auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-    ASSERT_TRUE(set_exec_context.is_ok());
-
-    if (execv(path_for_exec.data(), args) < 0) {
-      perror("exec into child domain failed");
-      FAIL();
-    }
+    SAFE_SYSCALL(ExecTestBinary("has_blocked_signals_bin", kChildSecurityContext,
+                                {std::to_string(SIGCONT)}));
   }));
 }
 
@@ -537,17 +444,8 @@ TEST(InheritTest, SiginhDeniedSignalDispositionsReset) {
     action.sa_handler = SIG_IGN;
     ASSERT_THAT(sigaction(SIGCONT, &action, nullptr), SyscallSucceeds());
 
-    std::string binary_name = "has_ignored_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
     // Expect that the child process has only default signal handlers.
-    char* const args[] = {binary_name.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-
-    if (execv(path_for_exec.data(), args) < 0) {
-      perror("exec into child domain failed");
-      FAIL();
-    }
+    SAFE_SYSCALL(ExecTestBinary("has_ignored_signals_bin", kChildSecurityContext));
   }));
 }
 
@@ -565,19 +463,9 @@ TEST(InheritTest, SiginhAllowedIgnoredSignalDispositionsInherited) {
     action.sa_handler = SIG_IGN;
     ASSERT_THAT(sigaction(SIGCONT, &action, nullptr), SyscallSucceeds());
 
-    std::string binary_name = "has_ignored_signals_bin";
-    std::string path_for_exec = PathForExec(binary_name);
     // Expect that the child process ignores SIGCONT.
-    std::string expect_sigcont = std::to_string(SIGCONT);
-    char* const args[] = {binary_name.data(), expect_sigcont.data(), nullptr};
-
-    auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-    ASSERT_TRUE(set_exec_context.is_ok());
-
-    if (execv(path_for_exec.data(), args) < 0) {
-      perror("exec into child domain failed");
-      FAIL();
-    }
+    SAFE_SYSCALL(ExecTestBinary("has_ignored_signals_bin", kChildSecurityContext,
+                                {std::to_string(SIGCONT)}));
   }));
 }
 
@@ -602,16 +490,9 @@ TEST(InheritTest, RlimitinhDeniedSoftRlimitReset) {
     struct rlimit rlim = {.rlim_cur = kParentSoftRlimitValue, .rlim_max = kParentHardRlimitValue};
     ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &rlim), SyscallSucceeds());
 
-    std::string binary_name = "is_soft_rlimit_reset_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_soft_limit_reset = std::to_string(int(true));
-    std::string parent_soft_limit = std::to_string(kParentSoftRlimitValue);
-    std::string parent_hard_limit = std::to_string(kParentHardRlimitValue);
-    char* const args[] = {binary_name.data(), expect_soft_limit_reset.data(),
-                          parent_soft_limit.data(), parent_hard_limit.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_soft_rlimit_reset_bin", kChildSecurityContext,
+                                {std::to_string(int(true)), std::to_string(kParentSoftRlimitValue),
+                                 std::to_string(kParentHardRlimitValue)}));
   }));
 }
 
@@ -636,16 +517,9 @@ TEST(InheritTest, RlimitinhAllowedRlimitsInherited) {
     struct rlimit rlim = {.rlim_cur = kParentSoftRlimitValue, .rlim_max = kParentHardRlimitValue};
     ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &rlim), SyscallSucceeds());
 
-    std::string binary_name = "is_soft_rlimit_reset_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_soft_limit_reset = std::to_string(int(false));
-    std::string parent_soft_limit = std::to_string(kParentSoftRlimitValue);
-    std::string parent_hard_limit = std::to_string(kParentHardRlimitValue);
-    char* const args[] = {binary_name.data(), expect_soft_limit_reset.data(),
-                          parent_soft_limit.data(), parent_hard_limit.data(), nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_soft_rlimit_reset_bin", kChildSecurityContext,
+                                {std::to_string(int(false)), std::to_string(kParentSoftRlimitValue),
+                                 std::to_string(kParentHardRlimitValue)}));
   }));
 }
 
@@ -661,15 +535,8 @@ TEST(InheritTest, NoAtSecureDenied) {
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
 
-    std::string binary_name = "is_at_secure_set_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_at_secure_set = std::to_string(int(true));
-    std::string expect_pdeathsig = std::to_string(0);
-    char* const args[] = {binary_name.data(), expect_at_secure_set.data(), expect_pdeathsig.data(),
-                          nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_at_secure_set_bin", kChildSecurityContext,
+                                {std::to_string(int(true)), std::to_string(0)}));
   }));
 }
 
@@ -692,13 +559,8 @@ TEST(InheritTest, NoAtSecureDeniedPreservesAmbientCapabilities) {
     ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0)), 1);
 
     ASSERT_TRUE(WriteTaskAttr("current", kParentSecurityContext).is_ok());
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-
-    std::string binary_name = "has_ambient_capabilities_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expected_cap = std::to_string(CAP_CHOWN);
-    char* const args[] = {binary_name.data(), expected_cap.data(), nullptr};
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("has_ambient_capabilities_bin", kChildSecurityContext,
+                                {std::to_string(CAP_CHOWN)}));
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
@@ -714,13 +576,8 @@ TEST(InheritTest, NoAtSecureDeniedSameDomain) {
   ASSERT_TRUE(RunSubprocessAs(kConstantSecurityContext, [&] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
 
-    std::string binary_name = "is_at_secure_set_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_at_secure_set = std::to_string(int(false));
-    std::string expect_pdeathsig = std::to_string(SIGUSR1);
-    char* const args[] = {binary_name.data(), expect_at_secure_set.data(), expect_pdeathsig.data(),
-                          nullptr};
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_at_secure_set_bin", /*exec_context=*/std::nullopt,
+                                {std::to_string(int(false)), std::to_string(SIGUSR1)}));
   }));
 }
 
@@ -736,15 +593,8 @@ TEST(InheritTest, NoAtSecureAllowed) {
   ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
 
-    std::string binary_name = "is_at_secure_set_bin";
-    std::string path_for_exec = PathForExec(binary_name);
-    std::string expect_at_secure_set = std::to_string(int(false));
-    std::string expect_pdeathsig = std::to_string(0);
-    char* const args[] = {binary_name.data(), expect_at_secure_set.data(), expect_pdeathsig.data(),
-                          nullptr};
-
-    ASSERT_TRUE(WriteTaskAttr("exec", kChildSecurityContext).is_ok());
-    SAFE_SYSCALL(execv(path_for_exec.data(), args));
+    SAFE_SYSCALL(ExecTestBinary("is_at_secure_set_bin", kChildSecurityContext,
+                                {std::to_string(int(false)), std::to_string(0)}));
   }));
 }
 
@@ -764,15 +614,10 @@ TEST_P(InheritShareTest, ShareWithCloneFs) {
     test_helper::CloneHelper clone_helper;
     test_helper::ForkHelper fork_helper;
     clone_helper.runInClonedChild(CLONE_FS | SIGCHLD, [&] {
-      ASSERT_TRUE(WriteTaskAttr("exec", child_context).is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
       if (allow_share) {
-        SAFE_SYSCALL(execv(path_for_exec.data(), args));
+        SAFE_SYSCALL(ExecTestBinary("true_bin", child_context));
       } else {
-        EXPECT_THAT(execv(path_for_exec.data(), args), SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(ExecTestBinary("true_bin", child_context), SyscallFailsWithErrno(EPERM));
       }
     });
   }));

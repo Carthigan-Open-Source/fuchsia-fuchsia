@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -282,6 +283,36 @@ void VerifyDirectoryEntriesLabel(const std::string& dir_path, const std::string&
   }
   ASSERT_FALSE(ec) << "for " << dir_path << ": " << ec.message();
   EXPECT_THAT(found_files, testing::IsSupersetOf(expected_files)) << "for " << dir_path;
+}
+
+std::string PathForExec(std::string_view binary_name) {
+  return "data/bin/" + std::string(binary_name);
+}
+
+int ExecTestBinary(std::string_view binary_name, std::optional<std::string_view> exec_context,
+                   std::initializer_list<std::string_view> extra_args) {
+  if (exec_context.has_value()) {
+    auto result = WriteTaskAttr("exec", *exec_context);
+    if (result.is_error()) {
+      ADD_FAILURE() << "WriteTaskAttr(\"exec\", \"" << *exec_context
+                    << "\") failed: " << strerror(result.error_value());
+      errno = result.error_value();
+      return -1;
+    }
+  }
+
+  std::string path = PathForExec(binary_name);
+  std::vector<std::string> mutable_args;
+  mutable_args.reserve(extra_args.size() + 1);
+  mutable_args.emplace_back(binary_name);
+  mutable_args.insert(mutable_args.end(), extra_args.begin(), extra_args.end());
+  std::vector<char*> argv;
+  argv.reserve(mutable_args.size() + 1);
+  for (auto& arg : mutable_args) {
+    argv.push_back(arg.data());
+  }
+  argv.push_back(nullptr);
+  return execv(path.c_str(), argv.data());
 }
 
 pid_t RunInForkedProcessWithLabel(test_helper::ForkHelper& fork_helper, std::string_view label,

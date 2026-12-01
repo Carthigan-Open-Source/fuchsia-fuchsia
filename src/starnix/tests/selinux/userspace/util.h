@@ -14,6 +14,8 @@
 #include <sys/sysmacros.h>
 
 #include <array>
+#include <initializer_list>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -108,6 +110,17 @@ std::string MountOptionsFor(std::string_view mount_path);
 void VerifyDirectoryEntriesLabel(const std::string& dir_path, const std::string& expected_label,
                                  std::span<const char* const> expected_files,
                                  bool skip_subdirs_and_symlinks = false);
+
+/// Returns the path to a binary under the test package's `data` directory.
+std::string PathForExec(std::string_view binary_name);
+
+/// Sets the `"exec"` task attribute if `exec_context` is specified, then calls `execv` on
+/// `PathForExec(binary_name)` with `binary_name` as `argv[0]` followed by `extra_args`.
+/// Only returns on error, setting `errno` and returning `-1` (and recording a test failure if
+/// setting `"exec"` fails).
+int ExecTestBinary(std::string_view binary_name,
+                   std::optional<std::string_view> exec_context = std::nullopt,
+                   std::initializer_list<std::string_view> extra_args = {});
 
 /// Runs in a child process the given `action` after transitioning to `label`.
 /// The process belongs to `fork_helper`.

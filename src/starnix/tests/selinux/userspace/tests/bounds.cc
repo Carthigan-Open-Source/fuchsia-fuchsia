@@ -43,7 +43,7 @@ fit::result<int, std::string> PrepareExecBinary(const test_helper::ScopedTempDir
   if (dir.path().empty()) {
     return fit::error(EINVAL);
   }
-  const std::string src_path = "data/bin/is_current_domain_bin";
+  const std::string src_path = PathForExec("is_current_domain_bin");
   std::string content;
   if (!files::ReadFileToString(src_path, &content)) {
     return fit::error(errno ? errno : EIO);

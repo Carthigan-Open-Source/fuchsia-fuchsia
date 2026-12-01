@@ -18,11 +18,6 @@ extern std::string GetTestPolicyName() { return "ptrace_policy"; }
 
 namespace {
 
-// Returns the path to a binary under the test package's `data` directory.
-std::string PathForExec(std::string_view binary_name) {
-  return "data/bin/" + std::string(binary_name);
-}
-
 // When the `ptrace` permission is denied to the parent for the child task, a
 // `ptrace(PTRACE_TRACEME,...)` call by the child should fail with EACCES and
 // the child program should exit normally in the absence of other errors.
@@ -36,14 +31,8 @@ TEST(PtraceTest, PtraceTraceMeDenied) {
     pid_t pid;
     ASSERT_TRUE((pid = fork()) >= 0);
     if (pid == 0) {
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "ptrace_traceme_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      std::string expect_success = std::to_string(false);
-      char* const args[] = {binary_name.data(), expect_success.data(), nullptr};
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(
+          ExecTestBinary("ptrace_traceme_bin", kChildSecurityContext, {std::to_string(false)}));
     } else {
       int wstatus;
       ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
@@ -65,14 +54,8 @@ TEST(PtraceTest, PtraceTraceMeAllowed) {
     pid_t pid;
     ASSERT_TRUE((pid = fork()) >= 0);
     if (pid == 0) {
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "ptrace_traceme_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      std::string expect_success = std::to_string(true);
-      char* const args[] = {binary_name.data(), expect_success.data(), nullptr};
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(
+          ExecTestBinary("ptrace_traceme_bin", kChildSecurityContext, {std::to_string(true)}));
     } else {
       int wstatus;
       ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
@@ -96,13 +79,7 @@ TEST(PtraceTest, PtraceAttachDenied) {
     ASSERT_TRUE((pid = fork()) >= 0);
     if (pid == 0) {
       // Exec into the child domain.
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "stop_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(ExecTestBinary("stop_bin", kChildSecurityContext));
     } else {
       // Wait for the child program to stop, then attempt to attach (expecting failure).
       int wstatus;
@@ -142,13 +119,7 @@ TEST(PtraceTest, PtraceAttachAllowed) {
     ASSERT_TRUE((pid = fork()) >= 0);
     if (pid == 0) {
       // Exec into the child domain.
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "stop_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      SAFE_SYSCALL(execv(path_for_exec.data(), args));
+      SAFE_SYSCALL(ExecTestBinary("stop_bin", kChildSecurityContext));
     } else {
       // Wait for the child program to stop, then attempt to attach (expecting success).
       int wstatus;
@@ -199,13 +170,7 @@ TEST(PtraceTest, PtraceAttachThenExecDenied) {
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
       // Exec into the child domain.
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "stop_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(ExecTestBinary("stop_bin", kChildSecurityContext), SyscallFailsWithErrno(EPERM));
 
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
     } else {
@@ -268,13 +233,7 @@ TEST(PtraceTest, PtraceAttachThenExecAllowed) {
       raise(SIGSTOP);
 
       // Exec into the child domain.
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallSucceeds());
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
     } else {
       // Wait for the child program to stop, then attach.
       int wstatus;
@@ -393,14 +352,7 @@ TEST(PtraceTest, PtraceExecProcessCheckUsesCurrentCreds) {
       ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "stop_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallFailsWithErrno(EPERM));
-      _exit(0);
+      EXPECT_THAT(ExecTestBinary("stop_bin", kChildSecurityContext), SyscallFailsWithErrno(EPERM));
     } else {
       int wstatus;
       ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
@@ -430,13 +382,7 @@ TEST(PtraceTest, PtraceExecProcessCheckUsesCurrentCreds) {
       ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallSucceeds());
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
       _exit(1);
     } else {
       int wstatus;
@@ -488,13 +434,7 @@ TEST(PtraceTest, PtraceExecVanillaCapCheckUsesCachedCreds) {
       test_helper::UnsetCapabilityPermitted(CAP_SYS_PTRACE);
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallSucceeds());
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
       _exit(1);
     } else {
       int wstatus;
@@ -547,13 +487,7 @@ TEST(PtraceTest, PtraceExecVanillaCapCheckUsesCachedCreds) {
       ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallSucceeds());
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
       _exit(1);
     } else {
       int wstatus;
@@ -611,13 +545,7 @@ TEST(PtraceTest, PtraceExecSelinuxCapCheckUsesCachedCreds) {
       ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallSucceeds());
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
       _exit(1);
     } else {
       int wstatus;
@@ -665,13 +593,7 @@ TEST(PtraceTest, PtraceExecSelinuxCapCheckUsesCachedCreds) {
       ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
       ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
 
-      auto set_exec_context = WriteTaskAttr("exec", kChildSecurityContext);
-      ASSERT_TRUE(set_exec_context.is_ok());
-
-      std::string binary_name = "true_bin";
-      std::string path_for_exec = PathForExec(binary_name);
-      char* const args[] = {binary_name.data(), nullptr};
-      EXPECT_THAT(execv(path_for_exec.data(), args), SyscallSucceeds());
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
       _exit(1);
     } else {
       int wstatus;

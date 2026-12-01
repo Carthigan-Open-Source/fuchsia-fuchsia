@@ -344,13 +344,7 @@ TEST_P(ProcTaskTransitionTest, UpdatesAndRetainsLabelsAcrossLifecycle) {
       sync_pipe.ReadSide().reset();
 
       if (param.via_exec) {
-        if (WriteTaskAttr("exec", param.target_context).is_error()) {
-          _exit(1);
-        }
-        std::string binary_name = "stop_bin";
-        std::string path_for_exec = "data/bin/" + binary_name;
-        char* const args[] = {binary_name.data(), nullptr};
-        execv(path_for_exec.c_str(), args);
+        ExecTestBinary("stop_bin", param.target_context);
         _exit(1);
       }
       if (WriteTaskAttr("current", param.target_context).is_error()) {
