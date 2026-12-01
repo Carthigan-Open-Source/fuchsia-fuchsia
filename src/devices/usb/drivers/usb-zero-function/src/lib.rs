@@ -23,22 +23,30 @@ const USB_ENDPOINT_DESC_SIZE: u8 = 7;
 
 pub const DEFAULT_VMO_SIZE: u64 = 65536;
 
+const USB_MAX_PACKET_SIZE_LOW_SPEED: u16 = 8;
 const USB_MAX_PACKET_SIZE_FULL_SPEED: u16 = 64;
 const USB_MAX_PACKET_SIZE_HIGH_SPEED: u16 = 512;
 const USB_MAX_PACKET_SIZE_SUPER_SPEED: u16 = 1024;
 
 // USB Zero Function Specific Constants
 const USB_ZERO_NUM_INTERFACES: u8 = 1;
-const USB_ZERO_NUM_ENDPOINTS: u8 = 2;
 const USB_ZERO_DEFAULT_MAX_PACKET_SIZE: u16 = USB_MAX_PACKET_SIZE_HIGH_SPEED;
+const USB_ZERO_INTERRUPT_B_INTERVAL: u8 = 1;
 
 const USB_ZERO_OUT_VMO_ID: u64 = 1;
 const USB_ZERO_IN_VMO_ID: u64 = 100;
 
 const QUEUE_DEPTH: usize = 32;
 
+// Interrupt pipes carry at most one 512-byte packet per (micro)frame, so they use a much smaller
+// request pool than bulk pipes. 32 KiB still holds 64 High-Speed packets per request and leaves
+// room for the scatter-gather regions used by the loopback tests.
+const INTERRUPT_QUEUE_DEPTH: usize = 8;
+const INTERRUPT_VMO_SIZE: u64 = 32768;
+
 const SG_IN_SHORT_ZLP_FLAG: u16 = 1;
 const SG_TARGET_BULK: u16 = 0;
+const SG_TARGET_INTERRUPT: u16 = 1;
 
 const USB_ZERO_WRITE_PAYLOAD: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF];
 const USB_ZERO_READ_PAYLOAD: &[u8] = &[0x12, 0x34, 0x56, 0x78];
@@ -120,12 +128,32 @@ impl TryFrom<u8> for TestMode {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PipeType {
     Bulk,
+    Interrupt,
 }
 
 impl PipeType {
+    /// Returns the number of requests kept queued on each endpoint of this pipe.
+    fn queue_depth(self) -> usize {
+        match self {
+            Self::Bulk => QUEUE_DEPTH,
+            Self::Interrupt => INTERRUPT_QUEUE_DEPTH,
+        }
+    }
+
+    /// Returns the size of each request VMO registered on this pipe's endpoints.
+    fn vmo_size(self) -> u64 {
+        match self {
+            Self::Bulk => DEFAULT_VMO_SIZE,
+            Self::Interrupt => INTERRUPT_VMO_SIZE,
+        }
+    }
+
     fn request_info(self) -> fusb_request::RequestInfo {
         match self {
             Self::Bulk => fusb_request::RequestInfo::Bulk(fusb_request::BulkRequestInfo::default()),
+            Self::Interrupt => {
+                fusb_request::RequestInfo::Interrupt(fusb_request::InterruptRequestInfo::default())
+            }
         }
     }
 
@@ -139,6 +167,21 @@ impl PipeType {
                 }
                 _ => USB_MAX_PACKET_SIZE_HIGH_SPEED,
             },
+            Self::Interrupt => {
+                // The static USB configuration descriptor advertises wMaxPacketSize = 512 for
+                // interrupt endpoints. Unlike SuperSpeed bulk endpoints, for which the USB 3.2
+                // specification requires wMaxPacketSize = 1024, 512 is spec-valid for
+                // interrupt endpoints at both High-Speed and SuperSpeed and matches the static
+                // descriptor.
+                match speed {
+                    fusb_descriptor::UsbSpeed::Low => USB_MAX_PACKET_SIZE_LOW_SPEED,
+                    fusb_descriptor::UsbSpeed::Full => USB_MAX_PACKET_SIZE_FULL_SPEED,
+                    fusb_descriptor::UsbSpeed::High
+                    | fusb_descriptor::UsbSpeed::Super
+                    | fusb_descriptor::UsbSpeed::EnhancedSuper => USB_ZERO_DEFAULT_MAX_PACKET_SIZE,
+                    _ => USB_ZERO_DEFAULT_MAX_PACKET_SIZE,
+                }
+            }
         }
     }
 
@@ -149,6 +192,11 @@ impl PipeType {
         let w_max_packet_size = self.max_packet_size_for_speed(speed);
         let (ep_type, b_interval, w_bytes_per_interval) = match self {
             Self::Bulk => (fusb_descriptor::EndpointType::Bulk, 0, 0),
+            Self::Interrupt => (
+                fusb_descriptor::EndpointType::Interrupt,
+                USB_ZERO_INTERRUPT_B_INTERVAL,
+                w_max_packet_size,
+            ),
         };
         let super_speed_companion = matches!(
             speed,
@@ -231,6 +279,8 @@ struct UsbZeroFunction {
 struct UsbZeroFunctionDevice {
     function_client: fusb_function::UsbFunctionProxy,
     bulk: PipeState,
+    /// `None` if usb-peripheral could not allocate interrupt endpoints.
+    interrupt: Option<PipeState>,
     interface_num: u8,
     is_configured: bool,
     mode: TestMode,
@@ -286,88 +336,8 @@ impl Driver for UsbZeroFunction {
                 Status::INTERNAL
             })?;
 
-        // Allocate resources
-        let (ep_in_client, ep_in_server) =
-            fidl::endpoints::create_endpoints::<fusb_endpoint::EndpointMarker>();
-        let (ep_out_client, ep_out_server) =
-            fidl::endpoints::create_endpoints::<fusb_endpoint::EndpointMarker>();
-
-        let make_ep = |direction, endpoint, ep_info| fusb_function::EndpointResource {
-            direction,
-            endpoint,
-            ep_info,
-            max_packet_size: USB_ZERO_DEFAULT_MAX_PACKET_SIZE.into(),
-        };
-
-        let endpoints = vec![
-            make_ep(
-                fusb_descriptor::EndpointDirection::In,
-                ep_in_server,
-                fusb_endpoint::EndpointInfo::Bulk(Default::default()),
-            ),
-            make_ep(
-                fusb_descriptor::EndpointDirection::Out,
-                ep_out_server,
-                fusb_endpoint::EndpointInfo::Bulk(Default::default()),
-            ),
-        ];
-
-        let alloc_result = function_client
-            .alloc_resources(USB_ZERO_NUM_INTERFACES, endpoints, &[mode_string.to_string()])
-            .await
-            .map_err(|e| {
-                warn!("FIDL error: {:?}", e);
-                Status::INTERNAL
-            })?
-            .map_err(Status::err_from_raw)?;
-
-        let (interfaces, endpoints, string_indices) = alloc_result;
-        let &[interface_num] = interfaces.as_slice() else {
-            error!("Invalid interfaces length from AllocResources");
-            return Err(Status::NO_RESOURCES.into());
-        };
-        let &[ep_in_addr, ep_out_addr] = endpoints.as_slice() else {
-            error!("Invalid endpoints length from AllocResources");
-            return Err(Status::NO_RESOURCES.into());
-        };
-        let interface_str_idx = string_indices.first().copied().unwrap_or(0);
-
-        if (ep_in_addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0
-            || (ep_out_addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) != 0
-        {
-            error!("Invalid endpoint direction bits assigned");
-            return Err(Status::NO_RESOURCES.into());
-        }
-
-        let default_max_packet_size_bytes = USB_ZERO_DEFAULT_MAX_PACKET_SIZE.to_le_bytes();
-        let desc = vec![
-            // Interface Descriptor (AltSetting 0)
-            USB_INTERFACE_DESC_SIZE, // bLength
-            fusb_descriptor::DescriptorType::Interface.into_primitive(), // bDescriptorType (Interface)
-            interface_num,                                               // bInterfaceNumber
-            0x00,                                                        // bAlternateSetting
-            USB_ZERO_NUM_ENDPOINTS,                                      // bNumEndpoints
-            fusb_descriptor::UsbClass::Vendor.into_primitive(), // bInterfaceClass (Vendor Specific)
-            0,                                                  // bInterfaceSubClass
-            protocol as u8,                                     // bInterfaceProtocol
-            interface_str_idx,                                  // iInterface
-            // Endpoint Descriptor (IN)
-            USB_ENDPOINT_DESC_SIZE, // bLength
-            fusb_descriptor::DescriptorType::Endpoint.into_primitive(), // bDescriptorType (Endpoint)
-            ep_in_addr,                                                 // bEndpointAddress
-            fusb_descriptor::EndpointType::Bulk.into_primitive(),       // bmAttributes (Bulk)
-            default_max_packet_size_bytes[0],
-            default_max_packet_size_bytes[1], // wMaxPacketSize (little endian)
-            0,                                // bInterval
-            // Endpoint Descriptor (OUT)
-            USB_ENDPOINT_DESC_SIZE, // bLength
-            fusb_descriptor::DescriptorType::Endpoint.into_primitive(), // bDescriptorType (Endpoint)
-            ep_out_addr,                                                // bEndpointAddress
-            fusb_descriptor::EndpointType::Bulk.into_primitive(),       // bmAttributes (Bulk)
-            default_max_packet_size_bytes[0],
-            default_max_packet_size_bytes[1], // wMaxPacketSize (little endian)
-            0,                                // bInterval
-        ];
+        let resources = alloc_resources_with_fallback(&function_client, mode_string).await?;
+        let desc = interface_descriptor(&resources, protocol as u8);
 
         let (iface_client, iface_server) =
             fidl::endpoints::create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
@@ -381,15 +351,13 @@ impl Driver for UsbZeroFunction {
             })?
             .map_err(Status::err_from_raw)?;
 
-        let ep_in = ep_in_client.into_proxy();
-        let ep_out = ep_out_client.into_proxy();
-
         let function_client_clone = function_client.clone();
-        let bulk_eps = EndpointPair { ep_in, ep_in_addr, ep_out, ep_out_addr };
+        let AllocatedResources { interface_num, bulk, interrupt, .. } = resources;
         scope.spawn_local(async move {
             let mut device = UsbZeroFunctionDevice::new(
                 function_client_clone,
-                bulk_eps,
+                bulk,
+                interrupt,
                 interface_num,
                 initial_mode,
             );
@@ -400,6 +368,183 @@ impl Driver for UsbZeroFunction {
     }
 
     async fn stop(self) {}
+}
+
+/// The interface, strings, and endpoints allocated from usb-peripheral.
+struct AllocatedResources {
+    interface_num: u8,
+    interface_str_idx: u8,
+    bulk: EndpointPair,
+    /// `None` if usb-peripheral could not provide interrupt endpoints.
+    interrupt: Option<EndpointPair>,
+}
+
+/// Allocates one interface, a Bulk IN/OUT endpoint pair and, if `with_interrupt` is set, an
+/// Interrupt IN/OUT endpoint pair.
+async fn alloc_resources(
+    function_client: &fusb_function::UsbFunctionProxy,
+    interface_string: &str,
+    with_interrupt: bool,
+) -> Result<AllocatedResources, Status> {
+    let mut ep_types = vec![
+        (
+            fusb_descriptor::EndpointDirection::In,
+            fusb_endpoint::EndpointInfo::Bulk(Default::default()),
+        ),
+        (
+            fusb_descriptor::EndpointDirection::Out,
+            fusb_endpoint::EndpointInfo::Bulk(Default::default()),
+        ),
+    ];
+    if with_interrupt {
+        ep_types.extend([
+            (
+                fusb_descriptor::EndpointDirection::In,
+                fusb_endpoint::EndpointInfo::Interrupt(Default::default()),
+            ),
+            (
+                fusb_descriptor::EndpointDirection::Out,
+                fusb_endpoint::EndpointInfo::Interrupt(Default::default()),
+            ),
+        ]);
+    }
+    let mut ep_clients = Vec::with_capacity(ep_types.len());
+    let mut ep_resources = Vec::with_capacity(ep_types.len());
+    for (direction, ep_info) in ep_types {
+        let (client, server) = fidl::endpoints::create_endpoints::<fusb_endpoint::EndpointMarker>();
+        ep_clients.push(client);
+        ep_resources.push(fusb_function::EndpointResource {
+            direction,
+            endpoint: server,
+            ep_info,
+            max_packet_size: USB_ZERO_DEFAULT_MAX_PACKET_SIZE.into(),
+        });
+    }
+
+    let (interfaces, ep_addrs, string_indices) = function_client
+        .alloc_resources(USB_ZERO_NUM_INTERFACES, ep_resources, &[interface_string.to_string()])
+        .await
+        .map_err(|e| {
+            warn!("FIDL error: {:?}", e);
+            Status::INTERNAL
+        })?
+        .map_err(Status::err_from_raw)?;
+
+    // The allocation succeeded, so malformed responses below are reported as INTERNAL rather
+    // than NO_RESOURCES, which would make alloc_resources_with_fallback() allocate again.
+    let &[interface_num] = interfaces.as_slice() else {
+        error!("Invalid interfaces length from AllocResources");
+        return Err(Status::INTERNAL);
+    };
+    if ep_addrs.len() != ep_clients.len() {
+        error!("Invalid endpoints length from AllocResources");
+        return Err(Status::INTERNAL);
+    }
+    let interface_str_idx = string_indices.first().copied().unwrap_or(0);
+
+    let mut eps = ep_clients.into_iter().zip(ep_addrs);
+    let mut next_pair = || -> Result<EndpointPair, Status> {
+        let (Some((ep_in_client, ep_in_addr)), Some((ep_out_client, ep_out_addr))) =
+            (eps.next(), eps.next())
+        else {
+            return Err(Status::INTERNAL);
+        };
+        if (ep_in_addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0
+            || (ep_out_addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) != 0
+        {
+            error!("Invalid endpoint direction bits assigned");
+            return Err(Status::INTERNAL);
+        }
+        Ok(EndpointPair {
+            ep_in: ep_in_client.into_proxy(),
+            ep_in_addr,
+            ep_out: ep_out_client.into_proxy(),
+            ep_out_addr,
+        })
+    };
+    let bulk = next_pair()?;
+    let interrupt = if with_interrupt { Some(next_pair()?) } else { None };
+    Ok(AllocatedResources { interface_num, interface_str_idx, bulk, interrupt })
+}
+
+/// Allocates Bulk and Interrupt endpoint pairs, falling back to the Bulk pair alone if
+/// usb-peripheral runs out of endpoints.
+///
+/// usb-peripheral allocates the endpoints of all functions in all configurations from one pool,
+/// and some controllers cannot fit interrupt endpoints for every function. For example, DWC2
+/// boards with three 512-byte IN FIFOs cannot fit two usb-zero-function instances with interrupt
+/// endpoints ("sourcesink;loopback"). A failed AllocResources call is rolled back, so it can
+/// simply be retried.
+//
+// TODO(https://fxbug.dev/591945890): Reusing endpoints across configurations in usb-peripheral
+// would let "sourcesink;loopback" keep interrupt endpoints in both configurations.
+// TODO(https://fxbug.dev/591945257): usb-peripheral serves AllocResources first come, first
+// served, so in a composite configuration such as "cdc,sourcesink" this function can take
+// endpoints that a later function without a fallback needs.
+async fn alloc_resources_with_fallback(
+    function_client: &fusb_function::UsbFunctionProxy,
+    interface_string: &str,
+) -> Result<AllocatedResources, Status> {
+    match alloc_resources(function_client, interface_string, true).await {
+        Err(Status::NO_RESOURCES) => {
+            warn!(
+                "{}: Not enough endpoints for Interrupt IN/OUT; exposing Bulk IN/OUT only",
+                interface_string
+            );
+            alloc_resources(function_client, interface_string, false).await
+        }
+        result => result,
+    }
+}
+
+/// Returns a USB endpoint descriptor advertising `USB_ZERO_DEFAULT_MAX_PACKET_SIZE`.
+fn endpoint_descriptor(
+    ep_addr: u8,
+    ep_type: fusb_descriptor::EndpointType,
+    interval: u8,
+) -> [u8; USB_ENDPOINT_DESC_SIZE as usize] {
+    let [max_packet_size_lo, max_packet_size_hi] = USB_ZERO_DEFAULT_MAX_PACKET_SIZE.to_le_bytes();
+    [
+        USB_ENDPOINT_DESC_SIZE,                                     // bLength
+        fusb_descriptor::DescriptorType::Endpoint.into_primitive(), // bDescriptorType (Endpoint)
+        ep_addr,                                                    // bEndpointAddress
+        ep_type.into_primitive(),                                   // bmAttributes
+        max_packet_size_lo,
+        max_packet_size_hi, // wMaxPacketSize (little endian)
+        interval,           // bInterval
+    ]
+}
+
+/// Builds the interface descriptor and the endpoint descriptors of all allocated endpoints.
+fn interface_descriptor(resources: &AllocatedResources, protocol: u8) -> Vec<u8> {
+    let mut ep_descs = vec![
+        endpoint_descriptor(resources.bulk.ep_in_addr, fusb_descriptor::EndpointType::Bulk, 0),
+        endpoint_descriptor(resources.bulk.ep_out_addr, fusb_descriptor::EndpointType::Bulk, 0),
+    ];
+    if let Some(intr) = &resources.interrupt {
+        for ep_addr in [intr.ep_in_addr, intr.ep_out_addr] {
+            ep_descs.push(endpoint_descriptor(
+                ep_addr,
+                fusb_descriptor::EndpointType::Interrupt,
+                USB_ZERO_INTERRUPT_B_INTERVAL,
+            ));
+        }
+    }
+    let num_endpoints: u8 = if resources.interrupt.is_some() { 4 } else { 2 };
+    let mut desc = vec![
+        // Interface Descriptor (AltSetting 0)
+        USB_INTERFACE_DESC_SIZE, // bLength
+        fusb_descriptor::DescriptorType::Interface.into_primitive(), // bDescriptorType (Interface)
+        resources.interface_num, // bInterfaceNumber
+        0x00,                    // bAlternateSetting
+        num_endpoints,           // bNumEndpoints
+        fusb_descriptor::UsbClass::Vendor.into_primitive(), // bInterfaceClass (Vendor Specific)
+        0,                       // bInterfaceSubClass
+        protocol,                // bInterfaceProtocol
+        resources.interface_str_idx, // iInterface
+    ];
+    desc.extend(ep_descs.into_iter().flatten());
+    desc
 }
 
 fn validate_vendor_out_request(
@@ -438,12 +583,14 @@ impl UsbZeroFunctionDevice {
     fn new(
         function_client: fusb_function::UsbFunctionProxy,
         bulk_eps: EndpointPair,
+        intr_eps: Option<EndpointPair>,
         interface_num: u8,
         mode: TestMode,
     ) -> Self {
         Self {
             function_client,
             bulk: PipeState::new(PipeType::Bulk, bulk_eps),
+            interrupt: intr_eps.map(|eps| PipeState::new(PipeType::Interrupt, eps)),
             interface_num,
             is_configured: false,
             mode,
@@ -453,23 +600,27 @@ impl UsbZeroFunctionDevice {
         }
     }
 
-    fn pipes(&self) -> [&PipeState; 1] {
-        [&self.bulk]
+    fn pipes(&self) -> impl Iterator<Item = &PipeState> {
+        std::iter::once(&self.bulk).chain(self.interrupt.as_ref())
     }
 
-    fn pipes_mut(&mut self) -> [&mut PipeState; 1] {
-        [&mut self.bulk]
+    fn pipes_mut(&mut self) -> impl Iterator<Item = &mut PipeState> {
+        std::iter::once(&mut self.bulk).chain(self.interrupt.as_mut())
     }
 
-    fn interface_endpoint_addrs(&self) -> [u8; USB_ZERO_NUM_ENDPOINTS as usize] {
-        [self.bulk.ep_in_addr, self.bulk.ep_out_addr]
+    fn interface_endpoint_addrs(&self) -> Vec<u8> {
+        self.pipes().flat_map(PipeState::endpoint_addrs).collect()
+    }
+
+    /// Returns whether `ep_addr` is one of this interface's endpoints.
+    fn has_endpoint(&self, ep_addr: u8) -> bool {
+        self.pipes().any(|p| p.endpoint_addrs().contains(&ep_addr))
     }
 
     /// Returns the type of the pipe that owns `ep_addr`, defaulting to `PipeType::Bulk` for
     /// addresses outside this interface.
     fn pipe_type_for_endpoint(&self, ep_addr: u8) -> PipeType {
         self.pipes()
-            .into_iter()
             .find(|p| p.endpoint_addrs().contains(&ep_addr))
             .map_or(PipeType::Bulk, |p| p.pipe_type)
     }
@@ -509,8 +660,7 @@ impl UsbZeroFunctionDevice {
             }
             pipe.requeue_rx = None;
         }
-        let was_active =
-            self.is_configured || had_tasks || self.pipes().iter().any(|p| p.vmos_registered);
+        let was_active = self.is_configured || had_tasks || self.pipes().any(|p| p.vmos_registered);
         self.is_configured = false;
         if was_active {
             for pipe in self.pipes() {
@@ -556,17 +706,12 @@ impl UsbZeroFunctionDevice {
                 }
             }
         }
-        if self.pipes().iter().any(|p| p.vmos_registered) {
-            let in_ids: Vec<u64> =
-                (USB_ZERO_IN_VMO_ID..USB_ZERO_IN_VMO_ID + QUEUE_DEPTH as u64).collect();
-            let out_ids: Vec<u64> =
-                (USB_ZERO_OUT_VMO_ID..USB_ZERO_OUT_VMO_ID + QUEUE_DEPTH as u64).collect();
-            for pipe in self.pipes_mut() {
-                if pipe.vmos_registered {
-                    let _ = pipe.ep_in.unregister_vmos(&in_ids).await;
-                    let _ = pipe.ep_out.unregister_vmos(&out_ids).await;
-                    pipe.vmos_registered = false;
-                }
+        for pipe in self.pipes_mut() {
+            if pipe.vmos_registered {
+                let depth = pipe.pipe_type.queue_depth();
+                let _ = pipe.ep_in.unregister_vmos(&vmo_ids(USB_ZERO_IN_VMO_ID, depth)).await;
+                let _ = pipe.ep_out.unregister_vmos(&vmo_ids(USB_ZERO_OUT_VMO_ID, depth)).await;
+                pipe.vmos_registered = false;
             }
         }
         if was_active {
@@ -624,9 +769,10 @@ impl UsbZeroFunctionDevice {
         Ok(())
     }
 
-    /// Configures and activates the interface endpoints.
+    /// Configures and activates the IN and OUT bulk endpoints and, if allocated, interrupt
+    /// endpoints.
     async fn activate_endpoints(&self, speed: fusb_descriptor::UsbSpeed) -> Result<(), Status> {
-        let mut configured_addrs = Vec::with_capacity(USB_ZERO_NUM_ENDPOINTS as usize);
+        let mut configured_addrs = Vec::new();
         for pipe in self.pipes() {
             let ep_config = pipe.pipe_type.endpoint_configuration(speed);
             for ep_addr in pipe.endpoint_addrs() {
@@ -648,7 +794,9 @@ impl UsbZeroFunctionDevice {
         speed: fusb_descriptor::UsbSpeed,
     ) -> Result<(), Status> {
         let disable_res = self.cleanup_endpoints().await;
-        self.speed = if configured { Some(speed) } else { None };
+        // Record the speed only once the endpoints are running so that a failed
+        // configuration leaves the device fully unconfigured.
+        self.speed = None;
         if !configured {
             return disable_res;
         }
@@ -696,6 +844,7 @@ impl UsbZeroFunctionDevice {
             let _ = self.cleanup_endpoints().await;
             return Err(e);
         }
+        self.speed = Some(speed);
         Ok(())
     }
 
@@ -834,8 +983,10 @@ impl UsbZeroFunctionDevice {
                 let mode = self.mode;
                 let pipe = match setup.w_index {
                     SG_TARGET_BULK => &mut self.bulk,
+                    SG_TARGET_INTERRUPT => self.interrupt.as_mut().ok_or(Status::NOT_SUPPORTED)?,
                     _ => return Err(Status::INVALID_ARGS),
                 };
+                let vmo_size = pipe.pipe_type.vmo_size();
 
                 let mut new_config = if write.is_empty() {
                     ScatterGatherConfig::default()
@@ -859,7 +1010,7 @@ impl UsbZeroFunctionDevice {
                                 let offset = u64::from(offset.get());
                                 let size = u64::from(size.get());
                                 let Some(end) =
-                                    offset.checked_add(size).filter(|&end| end <= DEFAULT_VMO_SIZE)
+                                    offset.checked_add(size).filter(|&end| end <= vmo_size)
                                 else {
                                     return Err(Status::INVALID_ARGS);
                                 };
@@ -939,7 +1090,7 @@ impl UsbZeroFunctionDevice {
             return Err(Status::NOT_SUPPORTED);
         }
         let ep_addr = (setup.w_index & 0xff) as u8;
-        if !self.interface_endpoint_addrs().contains(&ep_addr) {
+        if !self.has_endpoint(ep_addr) {
             return Err(Status::NOT_SUPPORTED);
         }
         Ok(ep_addr)
@@ -965,7 +1116,7 @@ impl UsbZeroFunctionDevice {
                         && setup.w_index <= 0xff
                     {
                         let ep_addr = (setup.w_index & 0xff) as u8;
-                        if self.interface_endpoint_addrs().contains(&ep_addr)
+                        if self.has_endpoint(ep_addr)
                             || (ep_addr & fusb_descriptor::ENDPOINT_NUMBER_MASK) == 0
                         {
                             let is_stalled = self.stalled_endpoints.contains(&ep_addr);
@@ -1077,11 +1228,16 @@ impl UsbZeroFunctionDevice {
                 }
             }
         }
-        if self.is_configured || self.pipes().iter().any(|p| p.is_active()) {
+        if self.is_configured || self.pipes().any(|p| p.is_active()) {
             let _ = self.cleanup_endpoints().await;
         }
         info!("handle_requests exiting");
     }
+}
+
+/// Returns the `count` consecutive VMO IDs starting at `base_id`.
+fn vmo_ids(base_id: u64, count: usize) -> Vec<u64> {
+    (base_id..base_id + count as u64).collect()
 }
 
 async fn register_vmos(
@@ -1090,8 +1246,7 @@ async fn register_vmos(
     count: usize,
     size: u64,
 ) -> Result<Vec<zx::Vmo>, Status> {
-    let unreg_ids: Vec<u64> = (base_id..base_id + count as u64).collect();
-    let _ = ep.unregister_vmos(&unreg_ids).await;
+    let _ = ep.unregister_vmos(&vmo_ids(base_id, count)).await;
 
     let vmo_infos: Vec<_> = (base_id..base_id + count as u64)
         .map(|id| fusb_endpoint::VmoInfo { id: Some(id), size: Some(size), ..Default::default() })
@@ -1245,24 +1400,22 @@ async fn run_source_sink(
     pipe_type: PipeType,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>), Status> {
     info!("Starting source/sink loop ({:?})", pipe_type);
+    let depth = pipe_type.queue_depth();
+    let vmo_size = pipe_type.vmo_size();
 
     // Register VMOs
-    let _vmo_out =
-        register_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, QUEUE_DEPTH, DEFAULT_VMO_SIZE).await?;
-    let vmos_in =
-        match register_vmos(&ep_in, USB_ZERO_IN_VMO_ID, QUEUE_DEPTH, DEFAULT_VMO_SIZE).await {
-            Ok(vmos) => vmos,
-            Err(e) => {
-                let ids: Vec<u64> =
-                    (USB_ZERO_OUT_VMO_ID..USB_ZERO_OUT_VMO_ID + QUEUE_DEPTH as u64).collect();
-                let _ = ep_out.unregister_vmos(&ids).await;
-                return Err(e);
-            }
-        };
+    let _vmo_out = register_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, depth, vmo_size).await?;
+    let vmos_in = match register_vmos(&ep_in, USB_ZERO_IN_VMO_ID, depth, vmo_size).await {
+        Ok(vmos) => vmos,
+        Err(e) => {
+            let _ = ep_out.unregister_vmos(&vmo_ids(USB_ZERO_OUT_VMO_ID, depth)).await;
+            return Err(e);
+        }
+    };
     *vmos_registered = true;
 
     for vmo_in in &vmos_in {
-        if let Err(e) = vmo_in.op_range(zx::VmoOp::CACHE_CLEAN, 0, DEFAULT_VMO_SIZE) {
+        if let Err(e) = vmo_in.op_range(zx::VmoOp::CACHE_CLEAN, 0, vmo_size) {
             warn!("VMO cache op failed: {:?}", e);
         }
     }
@@ -1271,20 +1424,10 @@ async fn run_source_sink(
     // stream of max-packet-size packets either way, but queueing one packet
     // per request adds a completion round trip for every packet and caps
     // throughput far below what the link can carry.
-    let sink_task = spawn_endpoint_pump_ring(
-        ep_out,
-        USB_ZERO_OUT_VMO_ID,
-        DEFAULT_VMO_SIZE,
-        QUEUE_DEPTH,
-        pipe_type,
-    );
-    let source_task = spawn_endpoint_pump_ring(
-        ep_in,
-        USB_ZERO_IN_VMO_ID,
-        DEFAULT_VMO_SIZE,
-        QUEUE_DEPTH,
-        pipe_type,
-    );
+    let sink_task =
+        spawn_endpoint_pump_ring(ep_out, USB_ZERO_OUT_VMO_ID, vmo_size, depth, pipe_type);
+    let source_task =
+        spawn_endpoint_pump_ring(ep_in, USB_ZERO_IN_VMO_ID, vmo_size, depth, pipe_type);
 
     Ok((sink_task, source_task))
 }
@@ -1425,55 +1568,41 @@ async fn run_loopback(
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
     pipe_type: PipeType,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>, mpsc::UnboundedReceiver<usize>), Status> {
-    if transfer_size > DEFAULT_VMO_SIZE {
+    let depth = pipe_type.queue_depth();
+    let vmo_size = pipe_type.vmo_size();
+    if transfer_size > vmo_size {
         return Err(Status::INVALID_ARGS);
     }
     info!("Starting loopback loop ({:?})", pipe_type);
 
     // Register and map OUT VMOs (PERM_WRITE is required on riscv64 for zx_cache_flush).
-    let vmos_out =
-        register_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, QUEUE_DEPTH, DEFAULT_VMO_SIZE).await?;
-    let mapped_out = match map_vmos(
-        vmos_out,
-        DEFAULT_VMO_SIZE,
-        zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            let ids: Vec<u64> =
-                (USB_ZERO_OUT_VMO_ID..USB_ZERO_OUT_VMO_ID + QUEUE_DEPTH as u64).collect();
-            let _ = ep_out.unregister_vmos(&ids).await;
-            return Err(e);
-        }
-    };
-
-    // Register and map IN VMOs
-    let vmos_in =
-        match register_vmos(&ep_in, USB_ZERO_IN_VMO_ID, QUEUE_DEPTH, DEFAULT_VMO_SIZE).await {
-            Ok(vmos) => vmos,
+    let vmos_out = register_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, depth, vmo_size).await?;
+    let mapped_out =
+        match map_vmos(vmos_out, vmo_size, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE) {
+            Ok(m) => m,
             Err(e) => {
-                let ids: Vec<u64> =
-                    (USB_ZERO_OUT_VMO_ID..USB_ZERO_OUT_VMO_ID + QUEUE_DEPTH as u64).collect();
-                let _ = ep_out.unregister_vmos(&ids).await;
+                let _ = ep_out.unregister_vmos(&vmo_ids(USB_ZERO_OUT_VMO_ID, depth)).await;
                 return Err(e);
             }
         };
-    let mapped_in = match map_vmos(
-        vmos_in,
-        DEFAULT_VMO_SIZE,
-        zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
-    ) {
-        Ok(m) => m,
+
+    // Register and map IN VMOs
+    let vmos_in = match register_vmos(&ep_in, USB_ZERO_IN_VMO_ID, depth, vmo_size).await {
+        Ok(vmos) => vmos,
         Err(e) => {
-            let out_ids: Vec<u64> =
-                (USB_ZERO_OUT_VMO_ID..USB_ZERO_OUT_VMO_ID + QUEUE_DEPTH as u64).collect();
-            let in_ids: Vec<u64> =
-                (USB_ZERO_IN_VMO_ID..USB_ZERO_IN_VMO_ID + QUEUE_DEPTH as u64).collect();
-            let _ = ep_out.unregister_vmos(&out_ids).await;
-            let _ = ep_in.unregister_vmos(&in_ids).await;
+            let _ = ep_out.unregister_vmos(&vmo_ids(USB_ZERO_OUT_VMO_ID, depth)).await;
             return Err(e);
         }
     };
+    let mapped_in =
+        match map_vmos(vmos_in, vmo_size, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = ep_out.unregister_vmos(&vmo_ids(USB_ZERO_OUT_VMO_ID, depth)).await;
+                let _ = ep_in.unregister_vmos(&vmo_ids(USB_ZERO_IN_VMO_ID, depth)).await;
+                return Err(e);
+            }
+        };
     *vmos_registered = true;
 
     let (requeue_tx, requeue_rx) = mpsc::unbounded();
@@ -1552,11 +1681,11 @@ fn spawn_loopback_pair(
     requeue_tx: mpsc::UnboundedSender<usize>,
     pipe_type: PipeType,
 ) -> (fasync::Task<()>, fasync::Task<()>) {
-    let (mut tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
-    let (mut ack_tx, mut ack_rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
+    let count_out = mapped_out.len();
+    let (mut tx, mut rx) = mpsc::channel::<Vec<u8>>(count_out);
+    let (mut ack_tx, mut ack_rx) = mpsc::channel::<Vec<u8>>(count_out);
 
     let ep_out_clone = ep_out.clone();
-    let count_out = mapped_out.len();
     let sg_config_read = sg_config.clone();
     let mut event_stream = ep_out_clone.take_event_stream();
 
@@ -1576,7 +1705,7 @@ fn spawn_loopback_pair(
     }
 
     let read_task = fasync::Task::local(async move {
-        let mut recycled_bufs: Vec<Vec<u8>> = Vec::with_capacity(QUEUE_DEPTH);
+        let mut recycled_bufs: Vec<Vec<u8>> = Vec::with_capacity(count_out);
 
         while let Ok(Some(event)) = event_stream.try_next().await {
             match event {

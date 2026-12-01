@@ -8,6 +8,8 @@ use fidl::endpoints::{RequestStream, create_endpoints};
 
 const TEST_EP_IN_ADDR: u8 = 0x81;
 const TEST_EP_OUT_ADDR: u8 = 0x01;
+const TEST_EP_INTR_IN_ADDR: u8 = 0x82;
+const TEST_EP_INTR_OUT_ADDR: u8 = 0x02;
 
 const USB_TYPE_VENDOR_OUT: u8 = fusb_descriptor::EndpointDirection::Out.into_primitive()
     | fusb_descriptor::RequestType::Vendor.into_primitive()
@@ -142,6 +144,31 @@ fn bulk_eps(
     ep_out: fusb_endpoint::EndpointProxy,
 ) -> EndpointPair {
     EndpointPair { ep_in, ep_in_addr: TEST_EP_IN_ADDR, ep_out, ep_out_addr: TEST_EP_OUT_ADDR }
+}
+
+fn spawn_dummy_intr_eps(scope: &Arc<fasync::Scope>) -> EndpointPair {
+    let (ep_intr_in_c, ep_intr_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_intr_out_c, ep_intr_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    scope.spawn_local(run_mock_endpoint(
+        ep_intr_in_s.into_stream(),
+        Default::default(),
+        mpsc::unbounded().1,
+        mpsc::unbounded().0,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        ep_intr_out_s.into_stream(),
+        Default::default(),
+        mpsc::unbounded().1,
+        mpsc::unbounded().0,
+        scope.clone(),
+    ));
+    EndpointPair {
+        ep_in: ep_intr_in_c.into_proxy(),
+        ep_in_addr: TEST_EP_INTR_IN_ADDR,
+        ep_out: ep_intr_out_c.into_proxy(),
+        ep_out_addr: TEST_EP_INTR_OUT_ADDR,
+    }
 }
 
 #[fuchsia::test]
@@ -307,10 +334,12 @@ async fn test_vendor_requests() {
     let func_client_proxy = func_client.into_proxy();
     let ep_in_proxy = ep_in_client.into_proxy();
     let ep_out_proxy = ep_out_client.into_proxy();
+    let intr_eps = spawn_dummy_intr_eps(&scope);
     scope.spawn_local(async move {
         let mut zero_function = UsbZeroFunctionDevice::new(
             func_client_proxy,
             bulk_eps(ep_in_proxy, ep_out_proxy),
+            Some(intr_eps),
             0,
             TestMode::SourceSink,
         );
@@ -642,10 +671,17 @@ async fn test_set_configured_source_sink_queues_full_vmo_requests() {
     let f_p = func_c.into_proxy();
     let ep_i = ep_in_c.into_proxy();
     let ep_o = ep_out_c.into_proxy();
+    let intr_eps = spawn_dummy_intr_eps(&scope);
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::SourceSink)
-            .handle_requests(iface_s.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            f_p,
+            bulk_eps(ep_i, ep_o),
+            Some(intr_eps),
+            0,
+            TestMode::SourceSink,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -679,6 +715,7 @@ async fn test_endpoint_stall_state() {
     let mut device = UsbZeroFunctionDevice::new(
         func_client.into_proxy(),
         bulk_eps(ep_in_client.into_proxy(), ep_out_client.into_proxy()),
+        Some(spawn_dummy_intr_eps(&scope)),
         0,
         TestMode::SourceSink,
     );
@@ -730,6 +767,7 @@ async fn test_standard_endpoint_halt() {
     let mut dev = UsbZeroFunctionDevice::new(
         func_c.into_proxy(),
         bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy()),
+        Some(spawn_dummy_intr_eps(&scope)),
         0, // interface_num
         TestMode::SourceSink,
     );
@@ -886,10 +924,17 @@ async fn test_loopback_mode_and_set_interface() {
     ));
 
     let (f_p, ep_i, ep_o) = (func_c.into_proxy(), ep_in_c.into_proxy(), ep_out_c.into_proxy());
+    let intr_eps = spawn_dummy_intr_eps(&scope);
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::Loopback)
-            .handle_requests(iface_s.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            f_p,
+            bulk_eps(ep_i, ep_o),
+            Some(intr_eps),
+            0,
+            TestMode::Loopback,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -1559,10 +1604,17 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     let f_p = func_c.into_proxy();
     let ep_i = ep_in_c.into_proxy();
     let ep_o = ep_out_c.into_proxy();
+    let intr_eps = spawn_dummy_intr_eps(&scope);
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::SourceSink)
-            .handle_requests(iface_s.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            f_p,
+            bulk_eps(ep_i, ep_o),
+            Some(intr_eps),
+            0,
+            TestMode::SourceSink,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -1825,10 +1877,17 @@ async fn test_loopback_scatter_gather() {
     ));
 
     let (f_p, ep_i, ep_o) = (func_c.into_proxy(), ep_in_c.into_proxy(), ep_out_c.into_proxy());
+    let intr_eps = spawn_dummy_intr_eps(&scope);
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::Loopback)
-            .handle_requests(iface_s.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            f_p,
+            bulk_eps(ep_i, ep_o),
+            Some(intr_eps),
+            0,
+            TestMode::Loopback,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -1994,11 +2053,17 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
         ClearStall(u8),
         QueueIn,
         QueueOut,
+        QueueIntrIn,
+        QueueIntrOut,
         CancelIn,
         CancelOut,
+        CancelIntrIn,
+        CancelIntrOut,
         DisableEndpoint(u8),
         UnregisterIn,
         UnregisterOut,
+        UnregisterIntrIn,
+        UnregisterIntrOut,
         Deconfigure,
     }
 
@@ -2008,6 +2073,10 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
     let (endpoint_in_client, endpoint_in_server) =
         create_endpoints::<fusb_endpoint::EndpointMarker>();
     let (endpoint_out_client, endpoint_out_server) =
+        create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (endpoint_intr_in_client, endpoint_intr_in_server) =
+        create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (endpoint_intr_out_client, endpoint_intr_out_server) =
         create_endpoints::<fusb_endpoint::EndpointMarker>();
 
     let steps = Arc::new(Mutex::new(Vec::<TeardownStep>::new()));
@@ -2114,6 +2183,8 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
 
     let (in_queued_tx, mut in_queued_rx) = mpsc::unbounded();
     let (out_queued_tx, mut out_queued_rx) = mpsc::unbounded();
+    let (intr_in_queued_tx, mut intr_in_queued_rx) = mpsc::unbounded();
+    let (intr_out_queued_tx, mut intr_out_queued_rx) = mpsc::unbounded();
     spawn_ordered_endpoint(
         endpoint_in_server.into_stream(),
         TeardownStep::QueueIn,
@@ -2128,13 +2199,39 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
         TeardownStep::UnregisterOut,
         out_queued_tx,
     );
+    spawn_ordered_endpoint(
+        endpoint_intr_in_server.into_stream(),
+        TeardownStep::QueueIntrIn,
+        TeardownStep::CancelIntrIn,
+        TeardownStep::UnregisterIntrIn,
+        intr_in_queued_tx,
+    );
+    spawn_ordered_endpoint(
+        endpoint_intr_out_server.into_stream(),
+        TeardownStep::QueueIntrOut,
+        TeardownStep::CancelIntrOut,
+        TeardownStep::UnregisterIntrOut,
+        intr_out_queued_tx,
+    );
 
     let function_proxy = function_client.into_proxy();
     let bulk_pair = bulk_eps(endpoint_in_client.into_proxy(), endpoint_out_client.into_proxy());
+    let intr_pair = EndpointPair {
+        ep_in: endpoint_intr_in_client.into_proxy(),
+        ep_in_addr: TEST_EP_INTR_IN_ADDR,
+        ep_out: endpoint_intr_out_client.into_proxy(),
+        ep_out_addr: TEST_EP_INTR_OUT_ADDR,
+    };
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(function_proxy, bulk_pair, 0, TestMode::SourceSink)
-            .handle_requests(interface_server.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            function_proxy,
+            bulk_pair,
+            Some(intr_pair),
+            0,
+            TestMode::SourceSink,
+        )
+        .handle_requests(interface_server.into_stream())
+        .await;
     });
 
     let proxy = interface_client.into_proxy();
@@ -2144,13 +2241,15 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
     assert_eq!(proxy.set_interface(0, 0).await.expect("set_interface"), Ok(()));
     assert!(steps.lock().expect("steps mutex").is_empty());
 
-    // Once configured, SetInterface(0, 0) clears endpoint halts on both bulk endpoints.
+    // Once configured, SetInterface(0, 0) clears endpoint halts on all four interface endpoints.
     assert_eq!(
         proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.expect("configure"),
         Ok(())
     );
     assert_eq!(in_queued_rx.next().await, Some(()));
     assert_eq!(out_queued_rx.next().await, Some(()));
+    assert_eq!(intr_in_queued_rx.next().await, Some(()));
+    assert_eq!(intr_out_queued_rx.next().await, Some(()));
     steps.lock().expect("steps mutex").clear();
 
     assert_eq!(proxy.set_interface(0, 0).await.expect("set_interface configured"), Ok(()));
@@ -2158,11 +2257,17 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
         steps.lock().expect("steps mutex").drain(..).collect::<Vec<_>>();
     assert_eq!(
         configured_set_interface_steps,
-        vec![TeardownStep::ClearStall(TEST_EP_IN_ADDR), TeardownStep::ClearStall(TEST_EP_OUT_ADDR)]
+        vec![
+            TeardownStep::ClearStall(TEST_EP_IN_ADDR),
+            TeardownStep::ClearStall(TEST_EP_OUT_ADDR),
+            TeardownStep::ClearStall(TEST_EP_INTR_IN_ADDR),
+            TeardownStep::ClearStall(TEST_EP_INTR_OUT_ADDR),
+        ]
     );
 
     // Deconfigure via SetConfigured(false) and verify CancelAll and DisableEndpoint run strictly
-    // before UnregisterVmos, with no stray QueueRequests arriving during or after CancelAll.
+    // before UnregisterVmos across all four endpoints, with no stray QueueRequests arriving during
+    // or after CancelAll.
     *record_queues.lock().expect("record_queues mutex") = true;
     assert_eq!(
         proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await.expect("deconfigure"),
@@ -2176,10 +2281,16 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
         vec![
             TeardownStep::CancelIn,
             TeardownStep::CancelOut,
+            TeardownStep::CancelIntrIn,
+            TeardownStep::CancelIntrOut,
             TeardownStep::DisableEndpoint(TEST_EP_IN_ADDR),
             TeardownStep::DisableEndpoint(TEST_EP_OUT_ADDR),
+            TeardownStep::DisableEndpoint(TEST_EP_INTR_IN_ADDR),
+            TeardownStep::DisableEndpoint(TEST_EP_INTR_OUT_ADDR),
             TeardownStep::UnregisterIn,
             TeardownStep::UnregisterOut,
+            TeardownStep::UnregisterIntrIn,
+            TeardownStep::UnregisterIntrOut,
         ]
     );
 
@@ -2191,6 +2302,8 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
     );
     assert_eq!(in_queued_rx.next().await, Some(()));
     assert_eq!(out_queued_rx.next().await, Some(()));
+    assert_eq!(intr_in_queued_rx.next().await, Some(()));
+    assert_eq!(intr_out_queued_rx.next().await, Some(()));
     steps.lock().expect("steps mutex").clear();
 
     *record_queues.lock().expect("record_queues mutex") = true;
@@ -2213,10 +2326,16 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
         vec![
             TeardownStep::CancelIn,
             TeardownStep::CancelOut,
+            TeardownStep::CancelIntrIn,
+            TeardownStep::CancelIntrOut,
             TeardownStep::DisableEndpoint(TEST_EP_IN_ADDR),
             TeardownStep::DisableEndpoint(TEST_EP_OUT_ADDR),
+            TeardownStep::DisableEndpoint(TEST_EP_INTR_IN_ADDR),
+            TeardownStep::DisableEndpoint(TEST_EP_INTR_OUT_ADDR),
             TeardownStep::UnregisterIn,
             TeardownStep::UnregisterOut,
+            TeardownStep::UnregisterIntrIn,
+            TeardownStep::UnregisterIntrOut,
             TeardownStep::Deconfigure,
         ]
     );
@@ -2259,10 +2378,17 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
 
     let function_proxy = function_client.into_proxy();
     let bulk_pair = bulk_eps(endpoint_in_client.into_proxy(), endpoint_out_client.into_proxy());
+    let intr_pair = spawn_dummy_intr_eps(&scope);
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(function_proxy, bulk_pair, 0, TestMode::Loopback)
-            .handle_requests(interface_server.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            function_proxy,
+            bulk_pair,
+            Some(intr_pair),
+            0,
+            TestMode::Loopback,
+        )
+        .handle_requests(interface_server.into_stream())
+        .await;
     });
 
     let proxy = interface_client.into_proxy();
@@ -2362,4 +2488,887 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     let mut echoed = vec![0u8; payload.len()];
     vmo_in.read(&mut echoed, 0).expect("read vmo_in");
     assert_eq!(echoed, payload);
+}
+
+#[fuchsia::test]
+fn test_interrupt_max_packet_size_for_speed_all_speeds() {
+    assert_eq!(PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Low), 8);
+    assert_eq!(PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Full), 64);
+    assert_eq!(PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::High), 512);
+    assert_eq!(
+        PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Super),
+        512
+    );
+    assert_eq!(
+        PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::EnhancedSuper),
+        512
+    );
+
+    let ss_bulk = PipeType::Bulk.endpoint_configuration(fusb_descriptor::UsbSpeed::Super);
+    assert_eq!(ss_bulk.descriptor.as_ref().unwrap().w_max_packet_size, 1024);
+    assert_eq!(ss_bulk.descriptor.as_ref().unwrap().b_interval, 0);
+    assert_eq!(ss_bulk.super_speed_companion.as_ref().unwrap().w_bytes_per_interval, 0);
+
+    let ss_intr = PipeType::Interrupt.endpoint_configuration(fusb_descriptor::UsbSpeed::Super);
+    assert_eq!(ss_intr.descriptor.as_ref().unwrap().w_max_packet_size, 512);
+    assert_eq!(ss_intr.descriptor.as_ref().unwrap().b_interval, USB_ZERO_INTERRUPT_B_INTERVAL);
+    assert_eq!(ss_intr.super_speed_companion.as_ref().unwrap().w_bytes_per_interval, 512);
+}
+
+#[fuchsia::test]
+async fn test_interrupt_source_sink() {
+    let (ep_in_client, ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_out_client, ep_out_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+
+    let state_in =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+    let state_out =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+
+    let (comp_in_tx, comp_in_rx) = mpsc::unbounded();
+    let (comp_out_tx, comp_out_rx) = mpsc::unbounded();
+    let (event_in_tx, mut event_in_rx) = mpsc::unbounded();
+    let (event_out_tx, mut event_out_rx) = mpsc::unbounded();
+
+    let scope = Arc::new(fasync::Scope::new_with_name("test_intr_source_sink"));
+    scope.spawn_local(run_mock_endpoint(
+        ep_in_server.into_stream(),
+        state_in.clone(),
+        comp_in_rx,
+        event_in_tx,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        ep_out_server.into_stream(),
+        state_out.clone(),
+        comp_out_rx,
+        event_out_tx,
+        scope.clone(),
+    ));
+
+    let mut vmos_registered = false;
+    let _tasks = run_source_sink(
+        ep_in_client.into_proxy(),
+        ep_out_client.into_proxy(),
+        &mut vmos_registered,
+        PipeType::Interrupt,
+    )
+    .await
+    .unwrap();
+    assert!(vmos_registered);
+
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+
+    let read_req = {
+        let mut state = state_out.lock().unwrap();
+        let req = state.requests.pop().unwrap();
+        assert!(matches!(req.information, Some(fusb_request::RequestInfo::Interrupt(_))));
+        assert_eq!(req.data.as_ref().unwrap()[0].size, Some(INTERRUPT_VMO_SIZE));
+        req
+    };
+    let write_req = {
+        let mut state = state_in.lock().unwrap();
+        let req = state.requests.pop().unwrap();
+        assert!(matches!(req.information, Some(fusb_request::RequestInfo::Interrupt(_))));
+        assert_eq!(req.data.as_ref().unwrap()[0].size, Some(INTERRUPT_VMO_SIZE));
+        req
+    };
+
+    comp_out_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(read_req),
+            status: Some(zx::sys::ZX_OK),
+            transfer_size: Some(64),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    {
+        let state = state_out.lock().unwrap();
+        assert_eq!(state.requests.len(), INTERRUPT_QUEUE_DEPTH);
+        assert!(matches!(
+            state.requests.last().unwrap().information,
+            Some(fusb_request::RequestInfo::Interrupt(_))
+        ));
+    }
+
+    comp_in_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(write_req),
+            status: Some(zx::sys::ZX_OK),
+            transfer_size: Some(512),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    {
+        let state = state_in.lock().unwrap();
+        assert_eq!(state.requests.len(), INTERRUPT_QUEUE_DEPTH);
+        assert!(matches!(
+            state.requests.last().unwrap().information,
+            Some(fusb_request::RequestInfo::Interrupt(_))
+        ));
+    }
+}
+
+#[fuchsia::test]
+async fn test_interrupt_loopback_scatter_gather() {
+    let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let (bulk_in_c, bulk_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (bulk_out_c, bulk_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (intr_in_c, intr_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (intr_out_c, intr_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+
+    let state_bulk_out =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+    let state_intr_in =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+    let state_intr_out =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+
+    let (_comp_intr_in_tx, comp_intr_in_rx) = mpsc::unbounded();
+    let (comp_intr_out_tx, comp_intr_out_rx) = mpsc::unbounded();
+    let (event_bulk_out_tx, mut event_bulk_out_rx) = mpsc::unbounded();
+    let (event_intr_in_tx, mut event_intr_in_rx) = mpsc::unbounded();
+    let (event_intr_out_tx, mut event_intr_out_rx) = mpsc::unbounded();
+
+    let scope = Arc::new(fasync::Scope::new_with_name("test_intr_loopback_sg"));
+    scope.spawn_local(run_mock_function(func_s.into_stream()));
+    scope.spawn_local(run_mock_endpoint(
+        bulk_in_s.into_stream(),
+        Default::default(),
+        mpsc::unbounded().1,
+        mpsc::unbounded().0,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        bulk_out_s.into_stream(),
+        state_bulk_out.clone(),
+        mpsc::unbounded().1,
+        event_bulk_out_tx,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        intr_in_s.into_stream(),
+        state_intr_in.clone(),
+        comp_intr_in_rx,
+        event_intr_in_tx,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        intr_out_s.into_stream(),
+        state_intr_out.clone(),
+        comp_intr_out_rx,
+        event_intr_out_tx,
+        scope.clone(),
+    ));
+
+    let bulk_pair = bulk_eps(bulk_in_c.into_proxy(), bulk_out_c.into_proxy());
+    let intr_pair = EndpointPair {
+        ep_in: intr_in_c.into_proxy(),
+        ep_in_addr: TEST_EP_INTR_IN_ADDR,
+        ep_out: intr_out_c.into_proxy(),
+        ep_out_addr: TEST_EP_INTR_OUT_ADDR,
+    };
+    let f_p = func_c.into_proxy();
+    scope.spawn_local(async move {
+        UsbZeroFunctionDevice::new(f_p, bulk_pair, Some(intr_pair), 0, TestMode::Loopback)
+            .handle_requests(iface_s.into_stream())
+            .await;
+    });
+
+    let proxy = iface_c.into_proxy();
+    assert_eq!(proxy.set_configured(true, fusb_descriptor::UsbSpeed::Super).await.unwrap(), Ok(()));
+
+    assert_eq!(event_bulk_out_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_bulk_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_intr_out_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_intr_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_intr_in_rx.next().await, Some(MockEvent::VmoRegistered));
+
+    // Reject invalid w_index (2).
+    let setup_bad_target = fusb_descriptor::UsbSetup {
+        bm_request_type: USB_TYPE_VENDOR_OUT,
+        b_request: VendorRequest::ConfigureScatterGather as u8,
+        w_value: 0,
+        w_index: 2,
+        w_length: 0,
+    };
+    assert_eq!(
+        proxy.control(&setup_bad_target, &[]).await.unwrap(),
+        Err(Status::INVALID_ARGS.into_raw())
+    );
+
+    // Without scatter-gather, interrupt loopback queues single-packet requests of the 512-byte
+    // interrupt wMaxPacketSize, even at SuperSpeed where Bulk uses 1024-byte requests.
+    {
+        let state = state_intr_out.lock().unwrap();
+        assert_eq!(state.requests.len(), INTERRUPT_QUEUE_DEPTH);
+        let req = &state.requests[0];
+        assert!(matches!(req.information, Some(fusb_request::RequestInfo::Interrupt(_))));
+        let regions = req.data.as_ref().unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].offset, Some(0));
+        assert_eq!(regions[0].size, Some(u64::from(USB_ZERO_DEFAULT_MAX_PACKET_SIZE)));
+    }
+
+    // Interrupt scatter-gather regions must fit within the smaller interrupt VMOs.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u16.to_le_bytes()); // num_out = 1
+    payload.extend_from_slice(&0u16.to_le_bytes()); // num_in = 0
+    let past_end_offset = u32::try_from(INTERRUPT_VMO_SIZE).unwrap() - 256;
+    payload.extend_from_slice(&past_end_offset.to_le_bytes());
+    payload.extend_from_slice(&512u32.to_le_bytes());
+    let setup_intr_sg_too_large = fusb_descriptor::UsbSetup {
+        bm_request_type: USB_TYPE_VENDOR_OUT,
+        b_request: VendorRequest::ConfigureScatterGather as u8,
+        w_value: 0,
+        w_index: SG_TARGET_INTERRUPT,
+        w_length: payload.len() as u16,
+    };
+    assert_eq!(
+        proxy.control(&setup_intr_sg_too_large, &payload).await.unwrap(),
+        Err(Status::INVALID_ARGS.into_raw())
+    );
+
+    // Configure SG on interrupt endpoints only (w_index = SG_TARGET_INTERRUPT = 1).
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&2u16.to_le_bytes()); // num_out = 2
+    payload.extend_from_slice(&2u16.to_le_bytes()); // num_in = 2
+    for (offset, size) in
+        [(2048u32, 200u32), (8192u32, 312u32), (4096u32, 128u32), (16384u32, 384u32)]
+    {
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(&size.to_le_bytes());
+    }
+    let setup_intr_sg = fusb_descriptor::UsbSetup {
+        bm_request_type: USB_TYPE_VENDOR_OUT,
+        b_request: VendorRequest::ConfigureScatterGather as u8,
+        w_value: SG_IN_SHORT_ZLP_FLAG,
+        w_index: SG_TARGET_INTERRUPT,
+        w_length: payload.len() as u16,
+    };
+    assert_eq!(proxy.control(&setup_intr_sg, &payload).await.unwrap(), Ok(vec![]));
+
+    assert_eq!(event_intr_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_intr_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+    // Bulk OUT requests must remain contiguous 1024-byte Bulk requests (untouched by w_index = 1).
+    {
+        let state = state_bulk_out.lock().unwrap();
+        let req = &state.requests[0];
+        assert!(matches!(req.information, Some(fusb_request::RequestInfo::Bulk(_))));
+        let regions = req.data.as_ref().unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].offset, Some(0));
+        assert_eq!(regions[0].size, Some(u64::from(USB_MAX_PACKET_SIZE_SUPER_SPEED)));
+    }
+
+    let (read_req, vmo_out) = {
+        let mut state = state_intr_out.lock().unwrap();
+        assert_eq!(state.requests.len(), INTERRUPT_QUEUE_DEPTH);
+        let req = state.requests.remove(0);
+        assert!(matches!(req.information, Some(fusb_request::RequestInfo::Interrupt(_))));
+        let regions = req.data.as_ref().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].offset, Some(2048));
+        assert_eq!(regions[0].size, Some(200));
+        assert_eq!(regions[1].offset, Some(8192));
+        assert_eq!(regions[1].size, Some(312));
+        let vmo = state
+            .vmos
+            .get(&USB_ZERO_OUT_VMO_ID)
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+        (req, vmo)
+    };
+
+    let vmo_in = {
+        let state = state_intr_in.lock().unwrap();
+        state
+            .vmos
+            .get(&USB_ZERO_IN_VMO_ID)
+            .unwrap()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap()
+    };
+
+    let expected_payload: Vec<u8> = (0..350).map(|i| ((i * 11 + 5) & 0xff) as u8).collect();
+    vmo_out.write(&expected_payload[0..200], 2048).unwrap();
+    vmo_out.write(&expected_payload[200..350], 8192).unwrap();
+
+    comp_intr_out_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(read_req),
+            status: Some(zx::sys::ZX_OK),
+            transfer_size: Some(350),
+            ..Default::default()
+        }])
+        .unwrap();
+
+    assert_eq!(event_intr_in_rx.next().await, Some(MockEvent::RequestQueued));
+
+    let write_req = {
+        let mut state = state_intr_in.lock().unwrap();
+        state.requests.pop().unwrap()
+    };
+    assert!(matches!(write_req.information, Some(fusb_request::RequestInfo::Interrupt(_))));
+    assert_eq!(write_req.short, Some(true));
+    let in_regions = write_req.data.as_ref().unwrap();
+    assert_eq!(in_regions.len(), 2);
+    assert_eq!(in_regions[0].offset, Some(4096));
+    assert_eq!(in_regions[0].size, Some(128));
+    assert_eq!(in_regions[1].offset, Some(16384));
+    assert_eq!(in_regions[1].size, Some(222));
+
+    let mut part0 = vec![0u8; 128];
+    let mut part1 = vec![0u8; 222];
+    vmo_in.read(&mut part0, 4096).unwrap();
+    vmo_in.read(&mut part1, 16384).unwrap();
+    let mut actual = part0;
+    actual.extend_from_slice(&part1);
+    assert_eq!(actual, expected_payload);
+}
+
+#[fuchsia::test]
+async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback() {
+    let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let (ep_in_c, ep_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_out_c, ep_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+
+    #[derive(Default)]
+    struct RecordedFunctionCalls {
+        configured: Vec<(u8, fusb_function::EndpointConfiguration)>,
+        disabled: Vec<u8>,
+        cleared_stalls: Vec<u8>,
+        fail_ep_addr: Option<u8>,
+    }
+
+    let recorded = Arc::new(Mutex::new(RecordedFunctionCalls::default()));
+    let recorded_clone = recorded.clone();
+    let scope = Arc::new(fasync::Scope::new_with_name("test_intr_halt_and_rollback"));
+
+    scope.spawn_local(async move {
+        let mut stream = func_s.into_stream();
+        while let Ok(Some(req)) = stream.try_next().await {
+            match req {
+                fusb_function::UsbFunctionRequest::ConfigureEndpoint {
+                    endpoint_address,
+                    endpoint_configuration,
+                    responder,
+                } => {
+                    let mut rec = recorded_clone.lock().unwrap();
+                    if rec.fail_ep_addr == Some(endpoint_address) {
+                        let _ = responder.send(Err(Status::NO_RESOURCES.into_raw()));
+                    } else {
+                        rec.configured.push((endpoint_address, endpoint_configuration));
+                        let _ = responder.send(Ok(()));
+                    }
+                }
+                fusb_function::UsbFunctionRequest::DisableEndpoint {
+                    endpoint_address,
+                    responder,
+                } => {
+                    recorded_clone.lock().unwrap().disabled.push(endpoint_address);
+                    let _ = responder.send(Ok(()));
+                }
+                fusb_function::UsbFunctionRequest::EndpointSetStall { responder, .. } => {
+                    let _ = responder.send(Ok(()));
+                }
+                fusb_function::UsbFunctionRequest::EndpointClearStall {
+                    endpoint_address,
+                    responder,
+                } => {
+                    recorded_clone.lock().unwrap().cleared_stalls.push(endpoint_address);
+                    let _ = responder.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    scope.spawn_local(run_mock_endpoint(
+        ep_in_s.into_stream(),
+        Default::default(),
+        mpsc::unbounded().1,
+        mpsc::unbounded().0,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        ep_out_s.into_stream(),
+        Default::default(),
+        mpsc::unbounded().1,
+        mpsc::unbounded().0,
+        scope.clone(),
+    ));
+    let intr_eps = spawn_dummy_intr_eps(&scope);
+    let f_p = func_c.into_proxy();
+    let bulk_pair = bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy());
+    scope.spawn_local(async move {
+        UsbZeroFunctionDevice::new(f_p, bulk_pair, Some(intr_eps), 0, TestMode::SourceSink)
+            .handle_requests(iface_s.into_stream())
+            .await;
+    });
+
+    let proxy = iface_c.into_proxy();
+    assert_eq!(proxy.set_configured(true, fusb_descriptor::UsbSpeed::Super).await.unwrap(), Ok(()));
+
+    // Verify SuperSpeed configuration configured Bulk (1024) and Interrupt (512, bInterval=1).
+    {
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.configured.len(), 4);
+        let intr_in_cfg =
+            &rec.configured.iter().find(|(addr, _)| *addr == TEST_EP_INTR_IN_ADDR).unwrap().1;
+        let desc = intr_in_cfg.descriptor.as_ref().unwrap();
+        assert_eq!(desc.bm_attributes, fusb_descriptor::EndpointType::Interrupt.into_primitive());
+        assert_eq!(desc.w_max_packet_size, 512);
+        assert_eq!(desc.b_interval, USB_ZERO_INTERRUPT_B_INTERVAL);
+        let ss = intr_in_cfg.super_speed_companion.as_ref().unwrap();
+        assert_eq!(ss.w_bytes_per_interval, 512);
+    }
+
+    // Standard SetFeature / GetStatus / ClearFeature on interrupt endpoints.
+    for ep_addr in [TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR] {
+        let set_halt = fusb_descriptor::UsbSetup {
+            bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_OUT,
+            b_request: fusb_descriptor::StandardRequest::SetFeature.into_primitive(),
+            w_value: fusb_descriptor::FeatureSelector::EndpointHalt.into_primitive() as u16,
+            w_index: u16::from(ep_addr),
+            w_length: 0,
+        };
+        let get_status = fusb_descriptor::UsbSetup {
+            bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_IN,
+            b_request: fusb_descriptor::StandardRequest::GetStatus.into_primitive(),
+            w_value: 0,
+            w_index: u16::from(ep_addr),
+            w_length: 2,
+        };
+        let clear_halt = fusb_descriptor::UsbSetup {
+            bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_OUT,
+            b_request: fusb_descriptor::StandardRequest::ClearFeature.into_primitive(),
+            w_value: fusb_descriptor::FeatureSelector::EndpointHalt.into_primitive() as u16,
+            w_index: u16::from(ep_addr),
+            w_length: 0,
+        };
+        assert_eq!(proxy.control(&set_halt, &[]).await.unwrap(), Ok(vec![]));
+        assert_eq!(proxy.control(&get_status, &[]).await.unwrap(), Ok(vec![1, 0]));
+        assert_eq!(proxy.control(&clear_halt, &[]).await.unwrap(), Ok(vec![]));
+        assert_eq!(proxy.control(&get_status, &[]).await.unwrap(), Ok(vec![0, 0]));
+    }
+
+    // SetInterface(0, 0) clears stalls on all 4 interface endpoints.
+    recorded.lock().unwrap().cleared_stalls.clear();
+    assert_eq!(proxy.set_interface(0, 0).await.unwrap(), Ok(()));
+    assert_eq!(
+        recorded.lock().unwrap().cleared_stalls,
+        vec![TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR, TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR]
+    );
+
+    // VendorRequest::ConfigureEndpoint on TEST_EP_INTR_IN_ADDR at SuperSpeed uses Interrupt + 512.
+    recorded.lock().unwrap().configured.clear();
+    let vendor_cfg = fusb_descriptor::UsbSetup {
+        bm_request_type: USB_TYPE_VENDOR_OUT,
+        b_request: VendorRequest::ConfigureEndpoint as u8,
+        w_value: u16::from(TEST_EP_INTR_IN_ADDR),
+        w_index: 0,
+        w_length: 0,
+    };
+    assert_eq!(proxy.control(&vendor_cfg, &[]).await.unwrap(), Ok(vec![]));
+    {
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.configured.len(), 1);
+        let desc = rec.configured[0].1.descriptor.as_ref().unwrap();
+        assert_eq!(desc.bm_attributes, fusb_descriptor::EndpointType::Interrupt.into_primitive());
+        assert_eq!(desc.w_max_packet_size, 512);
+        assert_eq!(desc.b_interval, USB_ZERO_INTERRUPT_B_INTERVAL);
+    }
+
+    // Partial activation failure on 4th endpoint rolls back the first 3 configured endpoints.
+    {
+        let mut rec = recorded.lock().unwrap();
+        rec.fail_ep_addr = Some(TEST_EP_INTR_OUT_ADDR);
+    }
+    assert_eq!(
+        proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.unwrap(),
+        Err(Status::NO_RESOURCES.into_raw())
+    );
+    {
+        let rec = recorded.lock().unwrap();
+        // cleanup_endpoints disables all 4, then rollback disables the 3 that succeeded.
+        let tail = &rec.disabled[rec.disabled.len() - 3..];
+        assert_eq!(tail, &[TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR, TEST_EP_INTR_IN_ADDR]);
+    }
+}
+
+#[fuchsia::test]
+async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Step {
+        Register(u8),
+        RegisterFailed(u8),
+        Cancel(u8),
+        Disable(u8),
+        Unregister(u8),
+    }
+
+    let steps = Arc::new(Mutex::new(Vec::<Step>::new()));
+    let scope = Arc::new(fasync::Scope::new_with_name("test_intr_register_vmos_failure"));
+
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let function_steps = steps.clone();
+    scope.spawn_local(async move {
+        let mut stream = func_s.into_stream();
+        while let Ok(Some(req)) = stream.try_next().await {
+            match req {
+                fusb_function::UsbFunctionRequest::ConfigureEndpoint { responder, .. } => {
+                    let _ = responder.send(Ok(()));
+                }
+                fusb_function::UsbFunctionRequest::DisableEndpoint {
+                    endpoint_address,
+                    responder,
+                } => {
+                    function_steps.lock().unwrap().push(Step::Disable(endpoint_address));
+                    let _ = responder.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let spawn_endpoint = |addr: u8, fail_register: bool| {
+        let (client, server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+        let endpoint_steps = steps.clone();
+        scope.spawn_local(async move {
+            let mut stream = server.into_stream();
+            let mut registered = false;
+            while let Ok(Some(req)) = stream.try_next().await {
+                match req {
+                    fusb_endpoint::EndpointRequest::RegisterVmos { vmo_ids, responder } => {
+                        if fail_register {
+                            endpoint_steps.lock().unwrap().push(Step::RegisterFailed(addr));
+                            // A response without the requested VMOs fails register_vmos().
+                            let _ = responder.send(vec![]);
+                            continue;
+                        }
+                        let vmos = vmo_ids
+                            .into_iter()
+                            .map(|info| fusb_endpoint::VmoHandle {
+                                id: info.id,
+                                vmo: Some(zx::Vmo::create(info.size.unwrap()).unwrap()),
+                                ..Default::default()
+                            })
+                            .collect();
+                        registered = true;
+                        endpoint_steps.lock().unwrap().push(Step::Register(addr));
+                        let _ = responder.send(vmos);
+                    }
+                    fusb_endpoint::EndpointRequest::UnregisterVmos { responder, .. } => {
+                        // register_vmos() unregisters stale IDs before registering, so only
+                        // record unregistering VMOs that were actually registered.
+                        if registered {
+                            endpoint_steps.lock().unwrap().push(Step::Unregister(addr));
+                            registered = false;
+                        }
+                        let _ = responder.send(&[], &[]);
+                    }
+                    fusb_endpoint::EndpointRequest::CancelAll { responder } => {
+                        endpoint_steps.lock().unwrap().push(Step::Cancel(addr));
+                        let _ = responder.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        client.into_proxy()
+    };
+
+    let bulk = EndpointPair {
+        ep_in: spawn_endpoint(TEST_EP_IN_ADDR, false),
+        ep_in_addr: TEST_EP_IN_ADDR,
+        ep_out: spawn_endpoint(TEST_EP_OUT_ADDR, false),
+        ep_out_addr: TEST_EP_OUT_ADDR,
+    };
+    let interrupt = EndpointPair {
+        ep_in: spawn_endpoint(TEST_EP_INTR_IN_ADDR, false),
+        ep_in_addr: TEST_EP_INTR_IN_ADDR,
+        ep_out: spawn_endpoint(TEST_EP_INTR_OUT_ADDR, true),
+        ep_out_addr: TEST_EP_INTR_OUT_ADDR,
+    };
+    let mut device = UsbZeroFunctionDevice::new(
+        func_c.into_proxy(),
+        bulk,
+        Some(interrupt),
+        0,
+        TestMode::SourceSink,
+    );
+
+    assert_eq!(
+        device.handle_set_configured(true, fusb_descriptor::UsbSpeed::High).await,
+        Err(Status::INTERNAL)
+    );
+
+    // The bulk pipe started before the interrupt pipe failed; it must be fully torn down.
+    assert!(!device.is_configured);
+    assert_eq!(device.speed, None);
+    for pipe in device.pipes() {
+        assert!(pipe.tasks.is_none(), "{:?} tasks still running", pipe.pipe_type);
+        assert!(!pipe.vmos_registered, "{:?} VMOs still registered", pipe.pipe_type);
+    }
+
+    let steps = steps.lock().unwrap().clone();
+    let failed_at = steps
+        .iter()
+        .position(|s| *s == Step::RegisterFailed(TEST_EP_INTR_OUT_ADDR))
+        .expect("interrupt OUT RegisterVmos was not attempted");
+    let registered: Vec<_> =
+        steps[..failed_at].iter().filter(|s| matches!(s, Step::Register(_))).cloned().collect();
+    assert_eq!(registered, [Step::Register(TEST_EP_OUT_ADDR), Step::Register(TEST_EP_IN_ADDR)]);
+
+    let teardown = &steps[failed_at + 1..];
+    for addr in [TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR, TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR] {
+        assert!(teardown.contains(&Step::Cancel(addr)), "endpoint {addr:#x} not canceled");
+        assert!(teardown.contains(&Step::Disable(addr)), "endpoint {addr:#x} not disabled");
+    }
+    let unregistered: Vec<_> =
+        teardown.iter().filter(|s| matches!(s, Step::Unregister(_))).cloned().collect();
+    assert_eq!(
+        unregistered,
+        [Step::Unregister(TEST_EP_IN_ADDR), Step::Unregister(TEST_EP_OUT_ADDR)]
+    );
+}
+
+/// Serves AllocResources by replying with `replies` in order, recording the number of endpoints
+/// requested by each call.
+fn spawn_alloc_resources_server(
+    scope: &Arc<fasync::Scope>,
+    func_s: fidl::endpoints::ServerEnd<fusb_function::UsbFunctionMarker>,
+    replies: Vec<Result<Vec<u8>, Status>>,
+) -> Arc<Mutex<Vec<usize>>> {
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let requested_clone = requested.clone();
+    scope.spawn_local(async move {
+        let mut replies = replies.into_iter();
+        let mut stream = func_s.into_stream();
+        while let Ok(Some(req)) = stream.try_next().await {
+            if let fusb_function::UsbFunctionRequest::AllocResources {
+                endpoints, responder, ..
+            } = req
+            {
+                requested_clone.lock().unwrap().push(endpoints.len());
+                let _ = match replies.next().expect("unexpected AllocResources call") {
+                    Ok(ep_addrs) => responder.send(Ok((&[3], &ep_addrs, &[5]))),
+                    Err(status) => responder.send(Err(status.into_raw())),
+                };
+            }
+        }
+    });
+    requested
+}
+
+#[fuchsia::test]
+async fn test_alloc_resources_with_interrupt_endpoints() {
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let scope = Arc::new(fasync::Scope::new_with_name("test_alloc_with_interrupt"));
+    let requested = spawn_alloc_resources_server(
+        &scope,
+        func_s,
+        vec![Ok(vec![
+            TEST_EP_IN_ADDR,
+            TEST_EP_OUT_ADDR,
+            TEST_EP_INTR_IN_ADDR,
+            TEST_EP_INTR_OUT_ADDR,
+        ])],
+    );
+
+    let resources =
+        alloc_resources_with_fallback(&func_c.into_proxy(), "source and sink data").await.unwrap();
+    assert_eq!(*requested.lock().unwrap(), vec![4]);
+    assert_eq!(resources.interface_num, 3);
+    assert_eq!(resources.interface_str_idx, 5);
+    assert_eq!(
+        [resources.bulk.ep_in_addr, resources.bulk.ep_out_addr],
+        [TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]
+    );
+    let intr = resources.interrupt.as_ref().unwrap();
+    assert_eq!([intr.ep_in_addr, intr.ep_out_addr], [TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR]);
+}
+
+#[fuchsia::test]
+async fn test_alloc_resources_falls_back_to_bulk_only() {
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let scope = Arc::new(fasync::Scope::new_with_name("test_alloc_fallback"));
+    let requested = spawn_alloc_resources_server(
+        &scope,
+        func_s,
+        vec![Err(Status::NO_RESOURCES), Ok(vec![TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR])],
+    );
+
+    let resources =
+        alloc_resources_with_fallback(&func_c.into_proxy(), "source and sink data").await.unwrap();
+    // The first call asked for Bulk and Interrupt pairs, the retry for the Bulk pair alone.
+    assert_eq!(*requested.lock().unwrap(), vec![4, 2]);
+    assert_eq!(
+        [resources.bulk.ep_in_addr, resources.bulk.ep_out_addr],
+        [TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]
+    );
+    assert!(resources.interrupt.is_none());
+}
+
+#[fuchsia::test]
+async fn test_alloc_resources_does_not_retry_other_errors() {
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let scope = Arc::new(fasync::Scope::new_with_name("test_alloc_no_retry"));
+    let requested = spawn_alloc_resources_server(&scope, func_s, vec![Err(Status::BAD_STATE)]);
+
+    // Only NO_RESOURCES triggers the Bulk-only retry; other failures are returned as is.
+    let result = alloc_resources_with_fallback(&func_c.into_proxy(), "loop").await;
+    assert_eq!(result.err(), Some(Status::BAD_STATE));
+    assert_eq!(*requested.lock().unwrap(), vec![4]);
+}
+
+#[fuchsia::test]
+async fn test_interface_descriptor_with_and_without_interrupt() {
+    let dummy_pair = |ep_in_addr, ep_out_addr| {
+        let (ep_in, _) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+        let (ep_out, _) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+        EndpointPair {
+            ep_in: ep_in.into_proxy(),
+            ep_in_addr,
+            ep_out: ep_out.into_proxy(),
+            ep_out_addr,
+        }
+    };
+    let bulk_type = fusb_descriptor::EndpointType::Bulk.into_primitive();
+    let intr_type = fusb_descriptor::EndpointType::Interrupt.into_primitive();
+    let [mps_lo, mps_hi] = USB_ZERO_DEFAULT_MAX_PACKET_SIZE.to_le_bytes();
+
+    let mut resources = AllocatedResources {
+        interface_num: 3,
+        interface_str_idx: 5,
+        bulk: dummy_pair(TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR),
+        interrupt: Some(dummy_pair(TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR)),
+    };
+    let desc = interface_descriptor(&resources, 2);
+    assert_eq!(desc.len(), usize::from(USB_INTERFACE_DESC_SIZE + 4 * USB_ENDPOINT_DESC_SIZE));
+    // bInterfaceNumber, bNumEndpoints, bInterfaceProtocol, and iInterface.
+    assert_eq!([desc[2], desc[4], desc[7], desc[8]], [3, 4, 2, 5]);
+    let ep_descs: Vec<&[u8]> = desc[usize::from(USB_INTERFACE_DESC_SIZE)..]
+        .chunks(usize::from(USB_ENDPOINT_DESC_SIZE))
+        .collect();
+    assert_eq!(ep_descs[0], &[7, 5, TEST_EP_IN_ADDR, bulk_type, mps_lo, mps_hi, 0]);
+    assert_eq!(ep_descs[1], &[7, 5, TEST_EP_OUT_ADDR, bulk_type, mps_lo, mps_hi, 0]);
+    assert_eq!(
+        ep_descs[2],
+        &[7, 5, TEST_EP_INTR_IN_ADDR, intr_type, mps_lo, mps_hi, USB_ZERO_INTERRUPT_B_INTERVAL]
+    );
+    assert_eq!(
+        ep_descs[3],
+        &[7, 5, TEST_EP_INTR_OUT_ADDR, intr_type, mps_lo, mps_hi, USB_ZERO_INTERRUPT_B_INTERVAL]
+    );
+
+    resources.interrupt = None;
+    let desc = interface_descriptor(&resources, 2);
+    assert_eq!(desc.len(), usize::from(USB_INTERFACE_DESC_SIZE + 2 * USB_ENDPOINT_DESC_SIZE));
+    assert_eq!(desc[4], 2); // bNumEndpoints
+    let ep_descs: Vec<&[u8]> = desc[usize::from(USB_INTERFACE_DESC_SIZE)..]
+        .chunks(usize::from(USB_ENDPOINT_DESC_SIZE))
+        .collect();
+    assert_eq!(ep_descs[0], &[7, 5, TEST_EP_IN_ADDR, bulk_type, mps_lo, mps_hi, 0]);
+    assert_eq!(ep_descs[1], &[7, 5, TEST_EP_OUT_ADDR, bulk_type, mps_lo, mps_hi, 0]);
+}
+
+#[fuchsia::test]
+async fn test_bulk_only_device() {
+    let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let (ep_in_c, ep_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_out_c, ep_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let scope = Arc::new(fasync::Scope::new_with_name("test_bulk_only_device"));
+
+    #[derive(Default)]
+    struct RecordedFunctionCalls {
+        configured: Vec<u8>,
+        disabled: Vec<u8>,
+        cleared_stalls: Vec<u8>,
+    }
+    let recorded = Arc::new(Mutex::new(RecordedFunctionCalls::default()));
+    let recorded_clone = recorded.clone();
+    scope.spawn_local(async move {
+        let mut stream = func_s.into_stream();
+        while let Ok(Some(req)) = stream.try_next().await {
+            match req {
+                fusb_function::UsbFunctionRequest::ConfigureEndpoint {
+                    endpoint_address,
+                    responder,
+                    ..
+                } => {
+                    recorded_clone.lock().unwrap().configured.push(endpoint_address);
+                    let _ = responder.send(Ok(()));
+                }
+                fusb_function::UsbFunctionRequest::DisableEndpoint {
+                    endpoint_address,
+                    responder,
+                } => {
+                    recorded_clone.lock().unwrap().disabled.push(endpoint_address);
+                    let _ = responder.send(Ok(()));
+                }
+                fusb_function::UsbFunctionRequest::EndpointClearStall {
+                    endpoint_address,
+                    responder,
+                } => {
+                    recorded_clone.lock().unwrap().cleared_stalls.push(endpoint_address);
+                    let _ = responder.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+    for ep_s in [ep_in_s, ep_out_s] {
+        scope.spawn_local(run_mock_endpoint(
+            ep_s.into_stream(),
+            Default::default(),
+            mpsc::unbounded().1,
+            mpsc::unbounded().0,
+            scope.clone(),
+        ));
+    }
+    let f_p = func_c.into_proxy();
+    let bulk_pair = bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy());
+    scope.spawn_local(async move {
+        UsbZeroFunctionDevice::new(f_p, bulk_pair, None, 0, TestMode::Loopback)
+            .handle_requests(iface_s.into_stream())
+            .await;
+    });
+
+    let proxy = iface_c.into_proxy();
+    assert_eq!(proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.unwrap(), Ok(()));
+    assert_eq!(recorded.lock().unwrap().configured, vec![TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]);
+
+    // SetInterface(0, 0) only touches the Bulk endpoints.
+    assert_eq!(proxy.set_interface(0, 0).await.unwrap(), Ok(()));
+    assert_eq!(recorded.lock().unwrap().cleared_stalls, vec![TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]);
+
+    // Interrupt scatter-gather targets are rejected, while Bulk ones still work.
+    for (w_index, expected) in
+        [(SG_TARGET_INTERRUPT, Err(Status::NOT_SUPPORTED.into_raw())), (SG_TARGET_BULK, Ok(vec![]))]
+    {
+        let reset_sg = fusb_descriptor::UsbSetup {
+            bm_request_type: USB_TYPE_VENDOR_OUT,
+            b_request: VendorRequest::ConfigureScatterGather as u8,
+            w_value: 0,
+            w_index,
+            w_length: 0,
+        };
+        assert_eq!(proxy.control(&reset_sg, &[]).await.unwrap(), expected);
+    }
+
+    recorded.lock().unwrap().disabled.clear();
+    assert_eq!(proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await.unwrap(), Ok(()));
+    assert_eq!(recorded.lock().unwrap().disabled, vec![TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]);
 }
