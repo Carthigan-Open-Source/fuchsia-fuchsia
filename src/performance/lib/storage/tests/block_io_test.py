@@ -713,25 +713,36 @@ class BlockIoTest(unittest.TestCase):
     @mock.patch.object(
         storage.block_io, "load_inspect_entries", autospec=True, spec_set=True
     )
-    def test_storage_io_metrics_processor_soft_transition_wrapper(
+    def test_storage_io_capture_lazy_capture_end(
         self, mock_load: mock.MagicMock
     ) -> None:
         start_entry, end_entry = _ufs_start_and_end_entries()
         mock_load.side_effect = [[start_entry], [end_entry]]
         dut = mock.Mock()
-        processor = storage.StorageIoMetricsProcessor(dut)
-        processor.capture_start()
-        self.assertEqual(processor.event_patterns, set())
-        self.assertSequenceEqual(
-            tuple(m.values for m in processor.process_metrics()),
-            ((3.0,), (1.0,)),
+        io_capture = storage.StorageIoCapture(dut)
+        io_capture.capture_start()
+
+        first_report = io_capture.report()
+        second_report = io_capture.report()
+
+        expected = (
+            metrics.TestCaseResult(
+                label="Storage/System/BlockWriteOpsPerSec",
+                unit=metrics.Unit.count,
+                values=(3.0,),
+                doc="Block write operations per second of interval.",
+                direction=metrics.Direction.smallerIsBetter,
+            ),
+            metrics.TestCaseResult(
+                label="Storage/System/BlockFlushOpsPerSec",
+                unit=metrics.Unit.count,
+                values=(1.0,),
+                doc="Block flush operations per second of interval.",
+                direction=metrics.Direction.smallerIsBetter,
+            ),
         )
-        filename, breakdown = processor.process_freeform_metrics()
-        self.assertEqual(filename, "storage_io")
-        assert isinstance(breakdown, dict)
-        self.assertEqual(
-            breakdown["write"], {"bytes_per_sec": 10240.0, "ops_per_sec": 3.0}
-        )
+        self.assertSequenceEqual(first_report.structured, expected)
+        self.assertSequenceEqual(second_report.structured, expected)
 
 
 if __name__ == "__main__":

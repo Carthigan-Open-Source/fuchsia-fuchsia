@@ -7,15 +7,13 @@ import json
 import logging
 import os
 import pathlib
-import typing
 import zipfile
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, Self
 
 from perf_publish import publish
 from reporting import metrics
-from trace_processing import trace_metrics, trace_model
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -512,41 +510,6 @@ class StorageIoCapture:
                     metrics=tuple(tcr.describe() for tcr in headline_metrics),
                 )
             ],
-        )
-
-
-# TODO(cmasone): Remove StorageIoMetricsProcessor and the
-# //src/performance/lib/trace_processing dependency once vendor/google callers
-# migrate to StorageIoCapture.
-class StorageIoMetricsProcessor(
-    StorageIoCapture, trace_metrics.MetricsProcessor
-):
-    """Computes block/storage I/O rate metrics from Inspect data.
-
-    Publishes headline block write and flush operation rates
-    (`BlockWriteOpsPerSec` and `BlockFlushOpsPerSec`) as structured metrics for
-    regression detection, and all block operation rates (`read`, `write`,
-    `flush`, `trim` bytes/sec and ops/sec) as freeform metrics.
-    """
-
-    @property
-    @typing.override
-    def event_patterns(self) -> Set[str]:
-        return set()
-
-    @typing.override
-    def process_metrics(
-        self, model: trace_model.Model | None = None
-    ) -> Sequence[metrics.TestCaseResult]:
-        return self.report().structured
-
-    @typing.override
-    def process_freeform_metrics(
-        self, model: trace_model.Model | None = None
-    ) -> tuple[str, metrics.JSON]:
-        return (
-            self.FREEFORM_METRICS_FILENAME,
-            self.report().freeform[self.FREEFORM_METRICS_FILENAME],
         )
 
 
