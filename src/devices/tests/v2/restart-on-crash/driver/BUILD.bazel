@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "crasher-dml",
+    disable_autobind = True,
+    dml = "meta/crasher.dml",
+    driver_name = "crasher",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "crasher.bindbc",
+    disable_autobind = True,
+)
+
+cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["driver.cc"],
+    output_name = "restart_on_crash_driver",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/tests/v2/restart-on-crash/fidl:fuchsia.crashdriver.test_cpp",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":crasher-dml",
+    visibility = ["//src/devices/tests/v2/restart-on-crash:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
