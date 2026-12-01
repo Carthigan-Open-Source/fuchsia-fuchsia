@@ -29,6 +29,7 @@ skipped with a note.
 import argparse
 import collections
 import concurrent.futures
+import dataclasses
 import datetime
 import json
 import os
@@ -37,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -51,6 +53,17 @@ XSSI_PREFIX = ")]}'"
 ROOT_PROBE_PATH = "__min_owners_nonexistent__"
 
 HTTP_TIMEOUT_SECS = 30
+MAX_WORKERS = 8
+MAX_RETRIES = 6
+INITIAL_BACKOFF_SECS = 1.0
+MAX_BACKOFF_SECS = 30.0
+RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
+
+SHORTLINK_HOSTS = {
+    "fxr": "https://fuchsia-review.googlesource.com",
+    "fxrev.dev": "https://fuchsia-review.googlesource.com",
+    "tqr": "https://turquoise-internal-review.googlesource.com",
+}
 
 GERRIT_OAUTH_SCOPE = "https://www.googleapis.com/auth/gerritcodereview"
 
@@ -131,56 +144,282 @@ def parse_remote_url(url: str) -> tuple[str, str]:
     return f"https://{m.group(1)}-review.googlesource.com", m.group(2)
 
 
+@dataclasses.dataclass(frozen=True)
+class GerritChange:
+    host: str
+    change: str
+    patchset: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ChangeInfo:
+    project: str
+    branch: str
+    author: str
+    files: list[str]
+    is_current: bool
+
+
+def parse_change_ref(ref: str) -> GerritChange | None:
+    """Parses a Gerrit CL URL or shortlink, or returns None for a git rev."""
+    clean = re.split(r"[?#]", ref, maxsplit=1)[0].rstrip("/")
+    m = re.match(
+        r"^(?:https?://)?(fxr|fxrev\.dev|tqr)/(\d+)"
+        r"(?:/(?:\d+\.\.)?(\d+)(?=/|$))?(?:/.*)?$",
+        clean,
+    )
+    if m:
+        return GerritChange(
+            host=SHORTLINK_HOSTS[m.group(1)],
+            change=m.group(2),
+            patchset=int(m.group(3)) if m.group(3) else None,
+        )
+    m = re.match(
+        r"^https?://([\w-]+-review)\.(?:git\.corp\.google|googlesource)\.com"
+        r"/(?:c/(?:.+?/\+/)?)?(\d+)"
+        r"(?:/(?:\d+\.\.)?(\d+)(?=/|$))?(?:/.*)?$",
+        clean,
+    )
+    if m:
+        return GerritChange(
+            host=f"https://{m.group(1)}.googlesource.com",
+            change=m.group(2),
+            patchset=int(m.group(3)) if m.group(3) else None,
+        )
+    return None
+
+
 def parse_json(body: str) -> Any:
     if not body.startswith(XSSI_PREFIX):
         raise RuntimeError(f"Unexpected Gerrit response: {body[:200]}")
     return json.loads(body[len(XSSI_PREFIX) :])
 
 
-def gerrit_getter(host: str) -> Getter:
+def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after is not None:
+        try:
+            return max(0.0, min(float(retry_after), MAX_BACKOFF_SECS))
+        except ValueError:
+            pass
+    base = INITIAL_BACKOFF_SECS * (2**attempt)
+    return min(base + random.uniform(0, base * 0.25), MAX_BACKOFF_SECS)
+
+
+def gerrit_getter(host: str, token: str | None = None) -> Getter:
     """Returns a function that GETs a Gerrit REST path and returns its JSON.
 
-    Public hosts like fuchsia-review work anonymously. Private hosts like
-    turquoise-internal-review redirect anonymous requests to a login page or
-    reject them, so those go through gob-curl, which handles SSO auth on the
-    /a/ prefix.
+    Uses a Bearer token on /a/ when available because authenticated requests get
+    much higher rate limits than anonymous ones and avoid spawning a gob-curl
+    subprocess per file on private hosts. Falls back to anonymous requests on
+    public hosts and gob-curl on private hosts. Retries HTTP 429 and transient
+    5xx responses with shared backoff across worker threads.
     """
+    cooldown_lock = threading.Lock()
+    cooldown_until = 0.0
 
-    def anonymous(path: str) -> Any:
-        url = host + path
-        try:
-            with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_SECS) as resp:
-                return parse_json(resp.read().decode())
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"GET {url} failed: {e}") from e
+    def wait_for_cooldown() -> None:
+        waited = False
+        while True:
+            with cooldown_lock:
+                delay = cooldown_until - time.monotonic()
+            if delay <= 0:
+                break
+            time.sleep(delay)
+            waited = True
+        if waited:
+            # Stagger wakeups so worker threads don't slam Gerrit in lockstep.
+            time.sleep(random.uniform(0, 0.5))
+
+    def extend_cooldown(delay: float) -> None:
+        nonlocal cooldown_until
+        deadline = time.monotonic() + delay
+        with cooldown_lock:
+            if deadline > cooldown_until:
+                cooldown_until = deadline
+
+    def fetch_urllib(url: str, headers: dict[str, str]) -> Any:
+        for attempt in range(MAX_RETRIES + 1):
+            wait_for_cooldown()
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(
+                    req, timeout=HTTP_TIMEOUT_SECS
+                ) as resp:
+                    return parse_json(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                retry_after = (
+                    e.headers.get("Retry-After") if e.headers else None
+                )
+                e.close()
+                if e.code in RETRYABLE_HTTP_CODES and attempt < MAX_RETRIES:
+                    extend_cooldown(_retry_delay(attempt, retry_after))
+                    continue
+                raise RuntimeError(f"GET {url} failed: {e}") from e
+            except TimeoutError as e:
+                if attempt < MAX_RETRIES:
+                    extend_cooldown(_retry_delay(attempt))
+                    continue
+                raise RuntimeError(f"GET {url} failed: {e}") from e
+            except urllib.error.URLError as e:
+                raise RuntimeError(f"GET {url} failed: {e}") from e
+        raise AssertionError("unreachable")
 
     def authenticated(path: str) -> Any:
         url = f"{host}/a{path}"
-        proc = subprocess.run(
-            ["gob-curl", "--silent", "--show-error", "--fail", url],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode:
+        for attempt in range(MAX_RETRIES + 1):
+            wait_for_cooldown()
+            proc = subprocess.run(
+                ["gob-curl", "--silent", "--show-error", "--fail", url],
+                capture_output=True,
+                text=True,
+            )
+            if not proc.returncode:
+                return parse_json(proc.stdout)
+            m = re.search(r"error: (\d{3})\b", proc.stderr)
+            if (
+                m
+                and int(m.group(1)) in RETRYABLE_HTTP_CODES
+                and attempt < MAX_RETRIES
+            ):
+                extend_cooldown(_retry_delay(attempt))
+                continue
             raise RuntimeError(f"gob-curl {url} failed: {proc.stderr[:200]}")
-        return parse_json(proc.stdout)
+        raise AssertionError("unreachable")
 
-    probe = host + "/config/server/version"
-    try:
-        with urllib.request.urlopen(probe, timeout=HTTP_TIMEOUT_SECS) as resp:
-            # Hosts that need auth either redirect anonymous requests to a
-            # login page or reject them outright.
-            needs_auth = resp.url != probe
-    except urllib.error.HTTPError as e:
-        e.close()
-        if e.code not in (401, 403):
-            raise
-        needs_auth = True
-    if not needs_auth:
-        return anonymous
+    def probe_ok(url: str, headers: dict[str, str] | None = None) -> bool:
+        for attempt in range(MAX_RETRIES + 1):
+            wait_for_cooldown()
+            req: str | urllib.request.Request = (
+                urllib.request.Request(url, headers=headers) if headers else url
+            )
+            try:
+                with urllib.request.urlopen(
+                    req, timeout=HTTP_TIMEOUT_SECS
+                ) as resp:
+                    # Hosts that need auth redirect anonymous requests to a
+                    # login page.
+                    return bool(resp.url == url)
+            except urllib.error.HTTPError as e:
+                retry_after = (
+                    e.headers.get("Retry-After") if e.headers else None
+                )
+                e.close()
+                if e.code in (401, 403):
+                    return False
+                if e.code in RETRYABLE_HTTP_CODES and attempt < MAX_RETRIES:
+                    extend_cooldown(_retry_delay(attempt, retry_after))
+                    continue
+                raise
+            except TimeoutError as e:
+                if attempt < MAX_RETRIES:
+                    extend_cooldown(_retry_delay(attempt))
+                    continue
+                raise RuntimeError(f"GET {url} failed: {e}") from e
+        raise AssertionError("unreachable")
+
+    if token:
+        auth_headers = {"Authorization": f"Bearer {token}"}
+        if probe_ok(f"{host}/a/config/server/version", auth_headers):
+            return lambda path: fetch_urllib(f"{host}/a{path}", auth_headers)
+
+    if probe_ok(host + "/config/server/version"):
+        return lambda path: fetch_urllib(host + path, {})
     if not shutil.which("gob-curl"):
         sys.exit(f"{host} needs auth, but gob-curl isn't on PATH")
     return authenticated
+
+
+def gerrit_files(files_map: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Returns the changed file paths from a Gerrit revision's files map."""
+    files: set[str] = set()
+    for path, info in files_map.items():
+        # Gerrit includes magic entries like /COMMIT_MSG and /MERGE_LIST.
+        if path.startswith("/"):
+            continue
+        files.add(path)
+        # Renames (but not copies) need owner approval for the old path too.
+        if info.get("status") == "R" and "old_path" in info:
+            files.add(info["old_path"])
+    return sorted(files)
+
+
+def fetch_change(get: Getter, change: GerritChange) -> ChangeInfo:
+    """Returns project, branch, author, files, and current-ness for a CL."""
+    if change.patchset is None:
+        data = get(
+            f"/changes/{change.change}"
+            "?o=DETAILED_ACCOUNTS&o=CURRENT_REVISION&o=CURRENT_FILES"
+        )
+        rev_info = data["revisions"][data["current_revision"]]
+        files = gerrit_files(rev_info.get("files", {}))
+        is_current = True
+    else:
+        data = get(
+            f"/changes/{change.change}"
+            "?o=DETAILED_ACCOUNTS&o=ALL_REVISIONS&o=CURRENT_FILES"
+        )
+        current_rev = data["revisions"][data["current_revision"]]
+        is_current = current_rev.get("_number") == change.patchset
+        if is_current:
+            rev_info = current_rev
+            files = gerrit_files(rev_info.get("files", {}))
+        else:
+            rev_info = next(
+                (
+                    r
+                    for r in data["revisions"].values()
+                    if r.get("_number") == change.patchset
+                ),
+                None,
+            )
+            if rev_info is None:
+                raise RuntimeError(
+                    f"Patchset {change.patchset} not found on change "
+                    f"{change.change}"
+                )
+            files = gerrit_files(
+                get(
+                    f"/changes/{change.change}/revisions/{change.patchset}/files"
+                )
+            )
+    # Gerrit's code-owners plugin only grants implicit approval when the
+    # patchset uploader is the change owner.
+    owner_email = data.get("owner", {}).get("email") or ""
+    uploader_email = rev_info.get("uploader", {}).get("email") or ""
+    author = (
+        owner_email if owner_email and owner_email == uploader_email else ""
+    )
+    return ChangeInfo(
+        project=data["project"],
+        branch=data["branch"],
+        author=author,
+        files=files,
+        is_current=is_current,
+    )
+
+
+def fetch_approved_files(get: Getter, change_id: str) -> set[str]:
+    """Returns paths already marked APPROVED in Gerrit's code_owners.status."""
+    approved: set[str] = set()
+    unapproved: set[str] = set()
+    start = 0
+    while True:
+        query = f"?start={start}" if start else ""
+        data = get(f"/changes/{change_id}/code_owners.status{query}")
+        entries = data.get("file_code_owner_statuses", [])
+        for entry in entries:
+            for key in ("new_path_status", "old_path_status"):
+                path_status = entry.get(key)
+                if not path_status:
+                    continue
+                if path_status.get("status") == "APPROVED":
+                    approved.add(path_status["path"])
+                else:
+                    unapproved.add(path_status["path"])
+        if not data.get("more") or not entries:
+            break
+        start += len(entries)
+    return approved - unapproved
 
 
 def fetch_owners(
@@ -301,7 +540,7 @@ def owners_to_cover(
     for f, owners in file_owners.items():
         # None means anyone can approve, and the author implicitly approves
         # files they own, so neither needs another reviewer.
-        if owners is None or author in owners:
+        if owners is None or (author and author in owners):
             continue
         # Availability is checked first because an available root owner is a
         # better pick than one who's out of office.
@@ -493,15 +732,16 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "rev",
+        "target",
         nargs="?",
         default="HEAD",
-        help="commit, or range like main..HEAD (default: HEAD)",
+        help="git commit/range (default: HEAD), Gerrit CL URL, or shortlink "
+        "(e.g. fxr/1234, tqr/1234)",
     )
     parser.add_argument(
         "--branch",
-        default="main",
-        help="branch whose OWNERS files to use (default: main)",
+        help="branch whose OWNERS files to use (default: main for local "
+        "commits, or the CL's target branch for Gerrit CLs)",
     )
     parser.add_argument(
         "--include-root",
@@ -510,8 +750,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--author",
-        help="email that gets implicit approval (default: the commit author); "
-        "set this if your git email differs from your Gerrit account's",
+        help="email that gets implicit approval (default: the commit author or "
+        "CL uploader); set this if your git email differs from your Gerrit "
+        "account's",
     )
     parser.add_argument(
         "-v",
@@ -538,39 +779,94 @@ def main() -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    files = changed_files(args.rev)
+    def get_token() -> tuple[str | None, RuntimeError | None]:
+        try:
+            return luci_auth_token(), None
+        except RuntimeError as e:
+            return None, e
+
+    change = parse_change_ref(args.target)
+    if change is not None:
+        token, token_error = get_token()
+        host = change.host
+        get = gerrit_getter(host, token=token)
+        info = fetch_change(get, change)
+        project = info.project
+        branch = args.branch if args.branch is not None else info.branch
+        author = args.author if args.author is not None else info.author
+        files = info.files
+        is_current = info.is_current
+    else:
+        files = changed_files(args.target)
+        if not files:
+            sys.exit("No changed files.")
+        host, project = parse_remote_url(git("remote", "get-url", "origin"))
+        branch = args.branch if args.branch is not None else "main"
+        tip = re.split(r"\.\.\.?", args.target)[-1] or "HEAD"
+        author = (
+            args.author
+            if args.author is not None
+            else git("log", "-1", "--format=%ae", tip)
+        )
+        token, token_error = get_token()
+        get = gerrit_getter(host, token=token)
+        is_current = False
+
     if not files:
         sys.exit("No changed files.")
     if any(f == "OWNERS" or f.endswith("/OWNERS") for f in files):
         print(
-            f"Warning: owners come from OWNERS files on the '{args.branch}' "
-            "branch, so this commit's own OWNERS changes aren't taken into "
+            f"Warning: owners come from OWNERS files on the '{branch}' "
+            "branch, so this change's own OWNERS changes aren't taken into "
             "account.\n",
             file=sys.stderr,
         )
-    host, project = parse_remote_url(git("remote", "get-url", "origin"))
-    tip = re.split(r"\.\.\.?", args.rev)[-1] or "HEAD"
-    author = args.author or git("log", "-1", "--format=%ae", tip)
 
-    get = gerrit_getter(host)
+    files_to_fetch = files
+    used_change_status = False
+    if (
+        change is not None
+        and is_current
+        and args.author is None
+        and args.branch is None
+    ):
+        try:
+            approved = fetch_approved_files(get, change.change)
+            files_to_fetch = [f for f in files if f not in approved]
+            used_change_status = True
+        except RuntimeError as e:
+            print(
+                f"Note: couldn't check code owner status ({e}); "
+                "checking all files.\n",
+                file=sys.stderr,
+            )
+
     # Written from several threads, which is fine because each email always
     # maps to the same ID.
     account_ids: dict[str, int] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-        results = list(
-            pool.map(
-                lambda p: fetch_owners(
-                    get, project, args.branch, p, account_ids
-                ),
-                files + [ROOT_PROBE_PATH],
+    root_owners: set[str] = set()
+    file_owners: dict[str, dict[str, int] | None] = {}
+    if files_to_fetch:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=MAX_WORKERS
+        ) as pool:
+            results = list(
+                pool.map(
+                    lambda p: fetch_owners(
+                        get, project, branch, p, account_ids
+                    ),
+                    files_to_fetch + [ROOT_PROBE_PATH],
+                )
             )
-        )
-    *results, root = results
-    root_owners = set(root or {})
-    file_owners = dict(zip(files, results))
+        *results, root = results
+        root_owners = set(root or {})
+        file_owners = dict(zip(files_to_fetch, results))
 
+    # When code_owners.status was used, Gerrit already evaluated implicit
+    # approvals for the CL, so don't drop remaining files owned by `author`.
+    implicit_author = "" if used_change_status else author
     to_cover = owners_to_cover(
-        file_owners, root_owners, author, args.include_root
+        file_owners, root_owners, implicit_author, args.include_root
     )
     # Check everyone who could approve, not just the preferred owners, since
     # root owners become the fallback if all the others are out.
@@ -582,18 +878,24 @@ def run(args: argparse.Namespace) -> None:
     }
     ooo: set[str] = set()
     if to_check:
-        try:
-            ooo = out_of_office(host, to_check, luci_auth_token())
-        except RuntimeError as e:
+        if token is None:
             print(
-                f"Note: couldn't check who's out of office: {e}\n",
+                f"Note: couldn't check who's out of office: {token_error}\n",
                 file=sys.stderr,
             )
+        else:
+            try:
+                ooo = out_of_office(host, to_check, token)
+            except RuntimeError as e:
+                print(
+                    f"Note: couldn't check who's out of office: {e}\n",
+                    file=sys.stderr,
+                )
     skipped_ooo: list[str] = []
     if ooo:
         before, _ = suggest(to_cover, author)
         to_cover = owners_to_cover(
-            file_owners, root_owners, author, args.include_root, ooo
+            file_owners, root_owners, implicit_author, args.include_root, ooo
         )
         listed = {o for owners in to_cover.values() for o in owners}
         skipped_ooo = sorted(
@@ -605,10 +907,20 @@ def run(args: argparse.Namespace) -> None:
     skipped = len(files) - len(to_cover)
     if skipped:
         verb = "needs" if skipped == 1 else "need"
-        print(
-            f"({plural(skipped, 'file')} {verb} no extra owner: owned by "
-            f"{author} or by everyone)\n"
-        )
+        if used_change_status:
+            approved_skipped = len(files) - len(files_to_fetch)
+            wildcard_skipped = len(files_to_fetch) - len(to_cover)
+            if approved_skipped and wildcard_skipped:
+                reason = "already approved on the CL or owned by everyone"
+            elif approved_skipped:
+                reason = "already approved on the CL"
+            else:
+                reason = "owned by everyone"
+        elif author:
+            reason = f"owned by {author} or by everyone"
+        else:
+            reason = "owned by everyone"
+        print(f"({plural(skipped, 'file')} {verb} no extra owner: {reason})\n")
 
     def describe(owner: str) -> str:
         if owner in root_owners:
