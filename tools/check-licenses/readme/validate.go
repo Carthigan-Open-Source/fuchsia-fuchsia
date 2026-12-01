@@ -7,7 +7,6 @@ package readme
 import (
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"go.fuchsia.dev/fuchsia/tools/readme_fuchsia"
 )
@@ -34,11 +33,6 @@ func Validate(fuchsiaDir, readmeFilePath string, readmes []*Readme, config Confi
 		relBaseDir = ""
 	}
 
-	allowMissingLicense := false
-	if config != nil {
-		allowMissingLicense = config.HasPolicyException("AllProjectsMustHaveALicense", relBaseDir)
-	}
-
 	allowReadmeNeedsUpdate := false
 	if config != nil {
 		allowReadmeNeedsUpdate = config.HasPolicyException("ReadmeFuchsiaNeedsUpdate", relBaseDir)
@@ -48,23 +42,18 @@ func Validate(fuchsiaDir, readmeFilePath string, readmes []*Readme, config Confi
 		return nil
 	}
 
-	errs := readme_fuchsia.Validate(readmeDir, readmes)
-
-	if allowMissingLicense && len(errs) > 0 {
-		var filteredErrs []error
-		for _, err := range errs {
-			msg := err.Error()
-			isMissingLicenseErr := strings.Contains(msg, "Missing required field 'License'") ||
-				strings.Contains(msg, "Missing required field 'License File'") ||
-				strings.Contains(msg, "Missing required field 'Generated Notice File'")
-			if !isMissingLicenseErr {
-				filteredErrs = append(filteredErrs, err)
+	opts := readme_fuchsia.ValidateOptions{
+		ProjectRoot: readmeDir,
+		FuchsiaDir:  fuchsiaDir,
+		HasMissingLicenseException: func(relPath string) bool {
+			if config == nil {
+				return false
 			}
-		}
-		errs = filteredErrs
+			return config.HasPolicyException("AllProjectsMustHaveALicense", relPath)
+		},
 	}
 
-	return errs
+	return readme_fuchsia.ValidateWithOptions(readmes, opts)
 }
 
 // DeclarationsMatch checks if the LicenseFiles and GeneratedNoticeFiles slices match between two Readme structs.

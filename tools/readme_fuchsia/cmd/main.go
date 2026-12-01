@@ -142,18 +142,10 @@ func runValidate(args []string) error {
 	}
 
 	root := readme_fuchsia.ResolveProjectRoot(*projectRoot, readmePath)
-	errs := readme_fuchsia.Validate(root, readmes)
-	if *allowMissingLicense && len(errs) > 0 {
-		var filteredErrs []error
-		for _, err := range errs {
-			msg := err.Error()
-			if strings.Contains(msg, "Missing required field 'License'") || strings.Contains(msg, "Missing required field 'License File'") {
-				continue
-			}
-			filteredErrs = append(filteredErrs, err)
-		}
-		errs = filteredErrs
-	}
+	errs := readme_fuchsia.ValidateWithOptions(readmes, readme_fuchsia.ValidateOptions{
+		ProjectRoot:         root,
+		AllowMissingLicense: *allowMissingLicense,
+	})
 
 	if *findingsFile != "" {
 		findings := []readme_fuchsia.Finding{}

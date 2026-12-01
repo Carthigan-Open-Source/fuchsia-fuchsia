@@ -36,9 +36,10 @@ depends only on the Go standard library.
 
 ## 2. Package Structure & File Inventory
 
--   **`types.go`**: Defines `LineSpan`, `Finding` (implementing `error` with
-    JSON tags matching SHAC's finding schema), `Readme` (the authoritative
-    reflection-tagged schema struct), and `UnknownField`.
+-   **`types.go`**: Defines `LineSpan`, `FindingCode`, `Finding` (implementing
+    `error` with typed `Code` and JSON tags matching SHAC's finding schema),
+    `Readme` (the authoritative reflection-tagged schema struct), and
+    `UnknownField`.
 -   **`parser.go`**: Builds the package-level `directiveMap` at `init()` from
     `Readme`'s struct tags, implements `Parse([]byte)` and `ParseFile(path)`,
     splits multi-block files on `dependencyDivider`, tracks 1-indexed `Spans`,
@@ -56,14 +57,17 @@ depends only on the Go standard library.
     (`GetField`, `SetField`, `AddField`) supporting canonical keys, aliases,
     comma-separated slice splitting/sorting/deduplication, multiline
     concatenation, and unknown-field fallback.
--   **`validate.go`**: Implements `Validate(projectRoot, readmes)`,
+-   **`validate.go`**: Implements `ValidateOptions`,
+    `ValidateWithOptions(readmes, opts)`, `Validate(projectRoot, readmes)`,
     `ResolveProjectRoot(projectRoot, readmePath)`, and
     `FindFuchsiaDir(paths...)`. Checks unknown fields, optional `First Party`
     (`yes` or `no`, with `yes` exempting third-party required fields), required
     fields (`Name`, `URL`+`Revision` or `CPEPrefix`+`Version`,
     `Security Critical`, `License`, `License File`, sub-project `Location`),
-    missing-license policy exceptions, and on-disk existence of referenced
-    license, non-license, and generated notice files.
+    missing-license policy exceptions (via injected
+    `HasMissingLicenseException` or default checkout lookup), and on-disk
+    existence of referenced license, non-license, and generated notice files,
+    tagging every `Finding` with a typed `FindingCode`.
 -   **`cmd/main.go`**: Standalone CLI entrypoint implementing `validate`,
     `format`, `get`, `set`, `add`, and `help`, `//`-prefixed Fuchsia path
     resolution, `--block` selection/creation, and `--findings_file` JSON output.
@@ -147,10 +151,21 @@ or `formatter.go`.
 
 ### 4.3 Missing-License Policy Exceptions
 
--   During `Validate`, non-first-party blocks missing `License` or
-    `License File` check `AllProjectsMustHaveALicense` exception JSON files
-    under `tools/check-licenses/assets/configs/policy_exceptions/` (and any
-    `vendor/*/tools/check-licenses/...` overlay).
+-   `ValidateWithOptions` evaluates missing `License` / `License File`
+    exemptions on non-first-party blocks through `ValidateOptions`:
+    -   `AllowMissingLicense: true` suppresses `FindingCodeMissingLicense` and
+        `FindingCodeMissingLicenseFile` for all blocks.
+    -   When `HasMissingLicenseException` is provided (for example by
+        `//tools/check-licenses/readme`, which queries its assembled config),
+        validation delegates per-block checks to that callback without scanning
+        disk.
+    -   When `HasMissingLicenseException` is `nil` (including via the
+        `Validate(projectRoot, readmes)` wrapper and the standalone CLI),
+        validation falls back to reading `AllProjectsMustHaveALicense` JSON
+        files under
+        `tools/check-licenses/assets/configs/policy_exceptions/AllProjectsMustHaveALicense/`
+        (and any `vendor/*/tools/check-licenses/...` overlay) relative to
+        `ValidateOptions.FuchsiaDir` or `FindFuchsiaDir`.
 -   Exempt paths suppress missing-license findings; non-exempt paths emit
     actionable findings including the exact `fx check-licenses policy add`
     remediation command.

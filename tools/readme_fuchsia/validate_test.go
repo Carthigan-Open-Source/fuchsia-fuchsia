@@ -487,3 +487,279 @@ func TestValidate_MultiBlockPolicyException(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWithOptions_FindingCodes(t *testing.T) {
+	tmpDir := t.TempDir()
+	readme := &Readme{
+		FilePath:             filepath.Join(tmpDir, "README.fuchsia"),
+		FirstParty:           "maybe",
+		SecurityCritical:     "maybe",
+		LicenseFiles:         []string{"MISSING_LICENSE"},
+		NonLicenseFiles:      []string{"MISSING_NON_LICENSE"},
+		GeneratedNoticeFiles: []string{"MISSING_NOTICE"},
+		UnknownFields:        []UnknownField{{Key: "Bogus", Value: "1"}},
+	}
+	subBlock := &Readme{
+		FilePath:         filepath.Join(tmpDir, "README.fuchsia"),
+		Name:             "sub",
+		URL:              "https://example.com",
+		Revision:         "1234",
+		SecurityCritical: "no",
+		Licenses:         []string{"MIT"},
+		LicenseFiles:     []string{"MISSING_SUB_LICENSE"},
+	}
+
+	errs := ValidateWithOptions([]*Readme{readme, subBlock}, ValidateOptions{
+		ProjectRoot:                tmpDir,
+		HasMissingLicenseException: func(string) bool { return false },
+	})
+
+	gotCodes := make(map[FindingCode]bool)
+	for _, err := range errs {
+		f, ok := err.(Finding)
+		if !ok {
+			t.Fatalf("expected Finding error, got %T: %v", err, err)
+		}
+		if f.Code == "" {
+			t.Errorf("expected non-empty Finding.Code for %q", f.Message)
+		}
+		gotCodes[f.Code] = true
+	}
+
+	wantCodes := []FindingCode{
+		FindingCodeUnknownField,
+		FindingCodeMissingName,
+		FindingCodeInvalidFirstParty,
+		FindingCodeMissingProvenance,
+		FindingCodeInvalidSecurityCritical,
+		FindingCodeMissingLicense,
+		FindingCodeMissingLicenseFileOnDisk,
+		FindingCodeMissingNonLicenseFile,
+		FindingCodeMissingGeneratedNotice,
+		FindingCodeMissingLocation,
+	}
+	for _, want := range wantCodes {
+		if !gotCodes[want] {
+			t.Errorf("missing expected Finding.Code %q (got %v)", want, gotCodes)
+		}
+	}
+}
+
+func TestValidateWithOptions_InjectableSeams(t *testing.T) {
+	tmpRoot := t.TempDir()
+	projDir := filepath.Join(tmpRoot, "third_party", "custom_exempt")
+	if err := os.MkdirAll(projDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	readme := &Readme{
+		FilePath:         filepath.Join(projDir, "README.fuchsia"),
+		Name:             "custom_exempt",
+		URL:              "https://example.com",
+		Revision:         "1234",
+		SecurityCritical: "no",
+	}
+
+	var checkedPath string
+	errs := ValidateWithOptions([]*Readme{readme}, ValidateOptions{
+		ProjectRoot: projDir,
+		FuchsiaDir:  tmpRoot,
+		HasMissingLicenseException: func(relPath string) bool {
+			checkedPath = relPath
+			return relPath == "third_party/custom_exempt"
+		},
+	})
+	if len(errs) != 0 {
+		t.Fatalf("expected 0 errors with injected exception checker, got: %v", errs)
+	}
+	if checkedPath != "third_party/custom_exempt" {
+		t.Errorf("HasMissingLicenseException called with %q, want %q", checkedPath, "third_party/custom_exempt")
+	}
+
+	errsAllow := ValidateWithOptions([]*Readme{readme}, ValidateOptions{
+		ProjectRoot:         projDir,
+		FuchsiaDir:          tmpRoot,
+		AllowMissingLicense: true,
+		HasMissingLicenseException: func(string) bool {
+			t.Errorf("HasMissingLicenseException should not be called when AllowMissingLicense is true")
+			return false
+		},
+	})
+	if len(errsAllow) != 0 {
+		t.Fatalf("expected 0 errors with AllowMissingLicense=true, got: %v", errsAllow)
+	}
+
+	errsMissing := ValidateWithOptions([]*Readme{readme}, ValidateOptions{
+		ProjectRoot:                projDir,
+		FuchsiaDir:                 tmpRoot,
+		HasMissingLicenseException: func(string) bool { return false },
+	})
+	if len(errsMissing) != 2 {
+		t.Fatalf("expected 2 errors (missing License and License File), got %d: %v", len(errsMissing), errsMissing)
+	}
+	codes := map[FindingCode]bool{}
+	for _, err := range errsMissing {
+		f, ok := err.(Finding)
+		if !ok {
+			t.Fatalf("expected Finding, got %T", err)
+		}
+		codes[f.Code] = true
+	}
+	if !codes[FindingCodeMissingLicense] || !codes[FindingCodeMissingLicenseFile] {
+		t.Errorf("expected FindingCodeMissingLicense and FindingCodeMissingLicenseFile, got %v", codes)
+	}
+
+	// Placeholder project path ("<project_path>") must never be passed to injected callbacks.
+	unanchored := &Readme{
+		Name:             "unanchored",
+		URL:              "https://example.com",
+		Revision:         "1234",
+		SecurityCritical: "no",
+	}
+	errsUnanchored := ValidateWithOptions([]*Readme{unanchored}, ValidateOptions{
+		HasMissingLicenseException: func(relPath string) bool {
+			t.Errorf("HasMissingLicenseException unexpectedly called with placeholder/empty path %q", relPath)
+			return true
+		},
+	})
+	if len(errsUnanchored) != 2 {
+		t.Fatalf("expected 2 errors for unanchored readme without license, got %d: %v", len(errsUnanchored), errsUnanchored)
+	}
+
+	// Multi-block validation checks each block individually via HasMissingLicenseException.
+	subDir := filepath.Join(projDir, "sub_non_exempt")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	subBlock := &Readme{
+		FilePath:         readme.FilePath,
+		Name:             "sub_non_exempt",
+		Location:         "sub_non_exempt",
+		URL:              "https://example.com",
+		Revision:         "1234",
+		SecurityCritical: "no",
+	}
+	errsMulti := ValidateWithOptions([]*Readme{readme, subBlock}, ValidateOptions{
+		ProjectRoot: projDir,
+		FuchsiaDir:  tmpRoot,
+		HasMissingLicenseException: func(relPath string) bool {
+			return relPath == "third_party/custom_exempt"
+		},
+	})
+	if len(errsMulti) != 2 {
+		t.Fatalf("expected 2 errors for unexempted sub-block, got %d: %v", len(errsMulti), errsMulti)
+	}
+	for _, err := range errsMulti {
+		if !strings.Contains(err.Error(), "[2]: Missing required field") {
+			t.Errorf("expected error only on block [2], got: %v", err)
+		}
+	}
+
+	// Relative FuchsiaDir is canonicalized before computing repo-relative paths.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relRoot, err := filepath.Rel(cwd, tmpRoot); err == nil {
+		var relChecked string
+		errsRel := ValidateWithOptions([]*Readme{readme}, ValidateOptions{
+			ProjectRoot: projDir,
+			FuchsiaDir:  relRoot,
+			HasMissingLicenseException: func(relPath string) bool {
+				relChecked = relPath
+				return relPath == "third_party/custom_exempt"
+			},
+		})
+		if len(errsRel) != 0 {
+			t.Fatalf("expected 0 errors with relative FuchsiaDir %q, got: %v", relRoot, errsRel)
+		}
+		if relChecked != "third_party/custom_exempt" {
+			t.Errorf("HasMissingLicenseException with relative FuchsiaDir called with %q, want %q", relChecked, "third_party/custom_exempt")
+		}
+	}
+}
+
+func TestValidateWithOptions_RelativePathsFromSubdirectory(t *testing.T) {
+	tmpRoot := t.TempDir()
+	thirdPartyDir := filepath.Join(tmpRoot, "third_party")
+	projDir := filepath.Join(thirdPartyDir, "sub_exempt")
+	if err := os.MkdirAll(projDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if chdirErr := os.Chdir(origCwd); chdirErr != nil {
+			t.Errorf("failed to restore cwd %q: %v", origCwd, chdirErr)
+		}
+	}()
+
+	// Case 1: Run from inside the project directory with relative "README.fuchsia".
+	if err := os.Chdir(projDir); err != nil {
+		t.Fatal(err)
+	}
+	readmeInProj := &Readme{
+		FilePath:         "README.fuchsia",
+		Name:             "sub_exempt",
+		URL:              "https://example.com",
+		Revision:         "1234",
+		SecurityCritical: "no",
+	}
+	var checkedPath string
+	errs := ValidateWithOptions([]*Readme{readmeInProj}, ValidateOptions{
+		FuchsiaDir: tmpRoot,
+		HasMissingLicenseException: func(relPath string) bool {
+			checkedPath = relPath
+			return relPath == "third_party/sub_exempt"
+		},
+	})
+	if len(errs) != 0 {
+		t.Fatalf("expected 0 errors from project dir, got: %v", errs)
+	}
+	if checkedPath != "third_party/sub_exempt" {
+		t.Errorf("HasMissingLicenseException from project dir called with %q, want %q", checkedPath, "third_party/sub_exempt")
+	}
+
+	// Non-exempt remediation message should also report the repo-relative path instead of <project_path>.
+	errsNonExempt := ValidateWithOptions([]*Readme{readmeInProj}, ValidateOptions{
+		FuchsiaDir:                 tmpRoot,
+		HasMissingLicenseException: func(string) bool { return false },
+	})
+	if len(errsNonExempt) != 2 {
+		t.Fatalf("expected 2 errors for non-exempt relative README, got %d: %v", len(errsNonExempt), errsNonExempt)
+	}
+	for _, e := range errsNonExempt {
+		if !strings.Contains(e.Error(), "AllProjectsMustHaveALicense third_party/sub_exempt") {
+			t.Errorf("expected remediation with repo-relative path, got: %v", e)
+		}
+	}
+
+	// Case 2: Run from parent third_party/ directory with relative "sub_exempt/README.fuchsia".
+	if err := os.Chdir(thirdPartyDir); err != nil {
+		t.Fatal(err)
+	}
+	readmeFromParent := &Readme{
+		FilePath:         filepath.Join("sub_exempt", "README.fuchsia"),
+		Name:             "sub_exempt",
+		URL:              "https://example.com",
+		Revision:         "1234",
+		SecurityCritical: "no",
+	}
+	checkedPath = ""
+	errs = ValidateWithOptions([]*Readme{readmeFromParent}, ValidateOptions{
+		FuchsiaDir: tmpRoot,
+		HasMissingLicenseException: func(relPath string) bool {
+			checkedPath = relPath
+			return relPath == "third_party/sub_exempt"
+		},
+	})
+	if len(errs) != 0 {
+		t.Fatalf("expected 0 errors from parent dir, got: %v", errs)
+	}
+	if checkedPath != "third_party/sub_exempt" {
+		t.Errorf("HasMissingLicenseException from parent dir called with %q, want %q", checkedPath, "third_party/sub_exempt")
+	}
+}

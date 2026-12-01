@@ -10,17 +10,38 @@ type LineSpan struct {
 	EndLine   int `json:"end_line,omitempty"`
 }
 
+// FindingCode classifies a validation Finding so callers can handle or filter
+// specific diagnostics without matching human-readable error strings.
+type FindingCode string
+
+const (
+	FindingCodeUnknownField             FindingCode = "unknown_field"
+	FindingCodeMissingName              FindingCode = "missing_name"
+	FindingCodeInvalidFirstParty        FindingCode = "invalid_first_party"
+	FindingCodeMissingProvenance        FindingCode = "missing_provenance"
+	FindingCodeMissingSecurityCritical  FindingCode = "missing_security_critical"
+	FindingCodeInvalidSecurityCritical  FindingCode = "invalid_security_critical"
+	FindingCodeMissingLicense           FindingCode = "missing_license"
+	FindingCodeMissingLicenseFile       FindingCode = "missing_license_file"
+	FindingCodeMissingLocation          FindingCode = "missing_location"
+	FindingCodeMissingLocationDir       FindingCode = "missing_location_dir"
+	FindingCodeMissingLicenseFileOnDisk FindingCode = "missing_license_file_on_disk"
+	FindingCodeMissingNonLicenseFile    FindingCode = "missing_non_license_file"
+	FindingCodeMissingGeneratedNotice   FindingCode = "missing_generated_notice"
+)
+
 // Finding represents a structured finding for SHAC / static analysis.
 // It implements the error interface so validation functions can return Findings as errors.
 type Finding struct {
-	FilePath     string   `json:"filepath,omitempty"`
-	Line         int      `json:"line,omitempty"`
-	EndLine      int      `json:"end_line,omitempty"`
-	Col          int      `json:"col,omitempty"`
-	EndCol       int      `json:"end_col,omitempty"`
-	Level        string   `json:"level"`
-	Message      string   `json:"message"`
-	Replacements []string `json:"replacements,omitempty"`
+	Code         FindingCode `json:"code,omitempty"`
+	FilePath     string      `json:"filepath,omitempty"`
+	Line         int         `json:"line,omitempty"`
+	EndLine      int         `json:"end_line,omitempty"`
+	Col          int         `json:"col,omitempty"`
+	EndCol       int         `json:"end_col,omitempty"`
+	Level        string      `json:"level"`
+	Message      string      `json:"message"`
+	Replacements []string    `json:"replacements,omitempty"`
 }
 
 func (f Finding) Error() string {

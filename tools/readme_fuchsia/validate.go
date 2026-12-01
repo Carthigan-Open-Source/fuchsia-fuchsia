@@ -14,11 +14,49 @@ import (
 
 const docURL = "https://fuchsia.dev/fuchsia-src/development/source_code/third-party-metadata"
 
+// ValidateOptions configures single-file validation behavior and lets callers
+// inject workspace and policy-exception seams instead of relying on ambient
+// environment variables or repository disk walks.
+type ValidateOptions struct {
+	// ProjectRoot overrides the physical directory used to resolve relative
+	// file paths. When empty, ValidateWithOptions derives it from each block's
+	// FilePath.
+	ProjectRoot string
+
+	// FuchsiaDir overrides the Fuchsia checkout root used for virtual README
+	// mapping, remediation path formatting, and default policy-exception
+	// discovery. When empty, ValidateWithOptions falls back to FindFuchsiaDir.
+	FuchsiaDir string
+
+	// AllowMissingLicense suppresses FindingCodeMissingLicense and
+	// FindingCodeMissingLicenseFile findings for all blocks.
+	AllowMissingLicense bool
+
+	// HasMissingLicenseException reports whether a logical repo-relative
+	// project path (for example "third_party/foo") is exempt from the
+	// AllProjectsMustHaveALicense policy. When nil, ValidateWithOptions checks
+	// on-disk policy exception configs under the resolved Fuchsia checkout.
+	HasMissingLicenseException func(relProjectPath string) bool
+}
+
 // Validate checks if the README.fuchsia file structures contain all required fields
 // and no unknown fields. It also verifies that referenced paths exist on disk.
 func Validate(projectRoot string, readmes []*Readme) []error {
+	return ValidateWithOptions(readmes, ValidateOptions{
+		ProjectRoot: projectRoot,
+	})
+}
+
+// ValidateWithOptions validates readmes using explicit configuration options.
+func ValidateWithOptions(readmes []*Readme, opts ValidateOptions) []error {
 	var errs []error
-	var baseDir = projectRoot
+	baseDir := opts.ProjectRoot
+	fuchsiaDir := opts.FuchsiaDir
+	if fuchsiaDir != "" {
+		if abs, err := filepath.Abs(fuchsiaDir); err == nil {
+			fuchsiaDir = abs
+		}
+	}
 
 	for i, r := range readmes {
 		filePath := r.FilePath
@@ -36,11 +74,12 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 			return defaultSpan
 		}
 
-		addFinding := func(msg string, span LineSpan, replacements ...string) {
+		addFinding := func(code FindingCode, msg string, span LineSpan, replacements ...string) {
 			if span.StartLine == 0 {
 				span = defaultSpan
 			}
 			errs = append(errs, Finding{
+				Code:         code,
 				FilePath:     filePath,
 				Line:         span.StartLine,
 				EndLine:      span.EndLine,
@@ -50,7 +89,7 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 			})
 		}
 
-		blockBaseDir := ResolveProjectRoot(baseDir, filePath)
+		blockBaseDir := resolveProjectRoot(baseDir, filePath, fuchsiaDir)
 		var currentDir string
 		if i == 0 {
 			currentDir = blockBaseDir
@@ -58,7 +97,7 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 			if r.Location != "" {
 				currentDir = filepath.Join(blockBaseDir, r.Location)
 				if _, err := os.Stat(currentDir); os.IsNotExist(err) {
-					addFinding(fmt.Sprintf("[%d]: 'Location' directory does not exist: %s (%s)", i+1, r.Location, docURL), getSpan("Location"))
+					addFinding(FindingCodeMissingLocationDir, fmt.Sprintf("[%d]: 'Location' directory does not exist: %s (%s)", i+1, r.Location, docURL), getSpan("Location"))
 				}
 			} else {
 				currentDir = blockBaseDir // Fallback
@@ -67,12 +106,12 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 
 		// Check 1: Unknown fields
 		for _, uf := range r.UnknownFields {
-			addFinding(fmt.Sprintf("[%d]: Found unknown/invalid fields: [{Key:%s Value:%s}] (%s#syntax)", i+1, uf.Key, uf.Value, docURL), uf.Span)
+			addFinding(FindingCodeUnknownField, fmt.Sprintf("[%d]: Found unknown/invalid fields: [{Key:%s Value:%s}] (%s#syntax)", i+1, uf.Key, uf.Value, docURL), uf.Span)
 		}
 
 		// Check 2: Required Fields
 		if r.Name == "" {
-			addFinding(fmt.Sprintf("[%d]: Missing required field 'Name' (%s#name)", i+1, docURL), defaultSpan)
+			addFinding(FindingCodeMissingName, fmt.Sprintf("[%d]: Missing required field 'Name' (%s#name)", i+1, docURL), defaultSpan)
 		}
 
 		if r.FirstParty != "" && r.FirstParty != "yes" && r.FirstParty != "no" {
@@ -82,10 +121,10 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 			} else if strings.EqualFold(r.FirstParty, "false") {
 				repl = []string{"First Party: no"}
 			}
-			addFinding(fmt.Sprintf("[%d]: Field 'First Party' has an unknown value. Required 'yes' or 'no', got %q (%s)", i+1, r.FirstParty, docURL), getSpan("First Party"), repl...)
+			addFinding(FindingCodeInvalidFirstParty, fmt.Sprintf("[%d]: Field 'First Party' has an unknown value. Required 'yes' or 'no', got %q (%s)", i+1, r.FirstParty, docURL), getSpan("First Party"), repl...)
 		}
 
-		projPath := formatProjectPath(currentDir, filePath)
+		projPath := formatProjectPath(currentDir, filePath, fuchsiaDir)
 
 		if r.FirstParty != "yes" {
 			hasUrlAndRev := r.URL != "" && r.Revision != ""
@@ -95,11 +134,11 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 				if r.URL != "" {
 					span = getSpan("URL")
 				}
-				addFinding(fmt.Sprintf("[%d]: Missing required fields. Must specify either ('URL' AND 'Revision') OR ('CPEPrefix' AND 'Version') (%s#url)", i+1, docURL), span)
+				addFinding(FindingCodeMissingProvenance, fmt.Sprintf("[%d]: Missing required fields. Must specify either ('URL' AND 'Revision') OR ('CPEPrefix' AND 'Version') (%s#url)", i+1, docURL), span)
 			}
 
 			if r.SecurityCritical == "" {
-				addFinding(fmt.Sprintf("[%d]: Missing required field 'Security Critical' (%s#security-critical)", i+1, docURL), defaultSpan)
+				addFinding(FindingCodeMissingSecurityCritical, fmt.Sprintf("[%d]: Missing required field 'Security Critical' (%s#security-critical)", i+1, docURL), defaultSpan)
 			} else if r.SecurityCritical != "yes" && r.SecurityCritical != "no" {
 				var repl []string
 				if strings.EqualFold(r.SecurityCritical, "true") {
@@ -107,18 +146,30 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 				} else if strings.EqualFold(r.SecurityCritical, "false") {
 					repl = []string{"Security Critical: no"}
 				}
-				addFinding(fmt.Sprintf("[%d]: Field 'Security Critical' has an unknown value. Required 'yes' or 'no', got %q (%s#security-critical)", i+1, r.SecurityCritical, docURL), getSpan("Security Critical"), repl...)
+				addFinding(FindingCodeInvalidSecurityCritical, fmt.Sprintf("[%d]: Field 'Security Critical' has an unknown value. Required 'yes' or 'no', got %q (%s#security-critical)", i+1, r.SecurityCritical, docURL), getSpan("Security Critical"), repl...)
 			}
-			if !hasMissingLicensePolicyException(projPath, currentDir, filePath) {
+
+			missingLicenseExempt := opts.AllowMissingLicense
+			if !missingLicenseExempt {
+				if opts.HasMissingLicenseException != nil {
+					if projPath != "" && projPath != "<project_path>" {
+						missingLicenseExempt = opts.HasMissingLicenseException(projPath)
+					}
+				} else {
+					missingLicenseExempt = hasMissingLicensePolicyException(projPath, currentDir, filePath, fuchsiaDir)
+				}
+			}
+
+			if !missingLicenseExempt {
 				if len(r.Licenses) == 0 {
-					addFinding(fmt.Sprintf(
+					addFinding(FindingCodeMissingLicense, fmt.Sprintf(
 						"[%d]: Missing required field 'License' (%s#license)\n"+
 							"  Remediation: Add 'License: <SPDX-ID>', or if this project legitimately has no license file, omit 'License' and 'License File' and run:\n"+
 							"    fx check-licenses policy add -bug BUG_ID AllProjectsMustHaveALicense %s",
 						i+1, docURL, projPath), defaultSpan)
 				}
 				if len(r.LicenseFiles) == 0 {
-					addFinding(fmt.Sprintf(
+					addFinding(FindingCodeMissingLicenseFile, fmt.Sprintf(
 						"[%d]: Missing required field 'License File'. At least one must be specified. (%s#license-file)\n"+
 							"  Remediation: Add 'License File: <path>', or if this project legitimately has no license file, omit 'License' and 'License File' and run:\n"+
 							"    fx check-licenses policy add -bug BUG_ID AllProjectsMustHaveALicense %s",
@@ -128,13 +179,13 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 		}
 
 		if i > 0 && r.Location == "" {
-			addFinding(fmt.Sprintf("[%d]: Missing required field 'Location' for sub-project defined after a DEPENDENCY DIVIDER (%s)", i+1, docURL), defaultSpan)
+			addFinding(FindingCodeMissingLocation, fmt.Sprintf("[%d]: Missing required field 'Location' for sub-project defined after a DEPENDENCY DIVIDER (%s)", i+1, docURL), defaultSpan)
 		}
 
 		for _, lf := range r.LicenseFiles {
 			filePathOnDisk := filepath.Join(currentDir, lf)
 			if _, err := os.Stat(filePathOnDisk); os.IsNotExist(err) {
-				addFinding(fmt.Sprintf(
+				addFinding(FindingCodeMissingLicenseFileOnDisk, fmt.Sprintf(
 					"[%d]: License File does not exist: %s (%s#license-file)\n"+
 						"  Remediation: Verify the path relative to %s, or if this project legitimately has no license file, remove 'License' and 'License File' from README.fuchsia and run:\n"+
 						"    fx check-licenses policy add -bug BUG_ID AllProjectsMustHaveALicense %s",
@@ -145,7 +196,7 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 		for _, nlf := range r.NonLicenseFiles {
 			filePathOnDisk := filepath.Join(currentDir, nlf)
 			if _, err := os.Stat(filePathOnDisk); os.IsNotExist(err) {
-				addFinding(fmt.Sprintf("[%d]: Non-License File does not exist: %s (%s)", i+1, filePathOnDisk, docURL), getSpan(nlf))
+				addFinding(FindingCodeMissingNonLicenseFile, fmt.Sprintf("[%d]: Non-License File does not exist: %s (%s)", i+1, filePathOnDisk, docURL), getSpan(nlf))
 			}
 		}
 
@@ -162,7 +213,7 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 			}
 			filePathOnDisk := filepath.Join(noticeDir, gnf)
 			if _, err := os.Stat(filePathOnDisk); os.IsNotExist(err) {
-				addFinding(fmt.Sprintf("[%d]: Generated Notice File does not exist: %s (%s#license-file)", i+1, filePathOnDisk, docURL), getSpan(gnf))
+				addFinding(FindingCodeMissingGeneratedNotice, fmt.Sprintf("[%d]: Generated Notice File does not exist: %s (%s#license-file)", i+1, filePathOnDisk, docURL), getSpan(gnf))
 			}
 		}
 	}
@@ -174,6 +225,10 @@ func Validate(projectRoot string, readmes []*Readme) []error {
 // translating virtual README paths under tools/check-licenses/assets/readmes/ to their logical
 // repository directory when projectRoot is empty.
 func ResolveProjectRoot(projectRoot, readmePath string) string {
+	return resolveProjectRoot(projectRoot, readmePath, "")
+}
+
+func resolveProjectRoot(projectRoot, readmePath, fuchsiaDir string) string {
 	if projectRoot != "" {
 		return projectRoot
 	}
@@ -185,7 +240,10 @@ func ResolveProjectRoot(projectRoot, readmePath string) string {
 	const virtualMarker = "tools/check-licenses/assets/readmes/"
 	if idx := strings.Index(dir, virtualMarker); idx != -1 {
 		root = filepath.FromSlash(dir[idx+len(virtualMarker):])
-		if fuchsiaDir := FindFuchsiaDir(readmePath); fuchsiaDir != "" {
+		if fuchsiaDir == "" {
+			fuchsiaDir = FindFuchsiaDir(readmePath)
+		}
+		if fuchsiaDir != "" {
 			root = filepath.Join(fuchsiaDir, root)
 		}
 	}
@@ -220,22 +278,41 @@ func FindFuchsiaDir(paths ...string) string {
 	return ""
 }
 
-func formatProjectPath(currentDir, readmeFilePath string) string {
+func formatProjectPath(currentDir, readmeFilePath, fuchsiaDir string) string {
 	candidate := currentDir
 	if candidate == "" || candidate == "." {
 		if readmeFilePath != "" {
 			candidate = filepath.Dir(readmeFilePath)
 		}
 	}
+	if candidate == "" {
+		return "<project_path>"
+	}
 	slash := filepath.ToSlash(filepath.Clean(candidate))
 	const virtualMarker = "tools/check-licenses/assets/readmes/"
+	isVirtual := false
 	if idx := strings.Index(slash, virtualMarker); idx != -1 {
 		slash = slash[idx+len(virtualMarker):]
+		isVirtual = true
 	}
-	if filepath.IsAbs(slash) {
-		if fuchsiaDir := FindFuchsiaDir(slash, readmeFilePath); fuchsiaDir != "" {
-			if rel, err := filepath.Rel(fuchsiaDir, slash); err == nil && !strings.HasPrefix(rel, "..") {
-				slash = filepath.ToSlash(rel)
+	if !isVirtual {
+		absPath := slash
+		if !filepath.IsAbs(absPath) {
+			if resolved, err := filepath.Abs(candidate); err == nil {
+				absPath = resolved
+			}
+		}
+		if filepath.IsAbs(absPath) {
+			if fuchsiaDir == "" {
+				fuchsiaDir = FindFuchsiaDir(absPath, readmeFilePath)
+			}
+			if fuchsiaDir != "" {
+				if rel, err := filepath.Rel(fuchsiaDir, absPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					slash = filepath.ToSlash(rel)
+					if idx := strings.Index(slash, virtualMarker); idx != -1 {
+						slash = slash[idx+len(virtualMarker):]
+					}
+				}
 			}
 		}
 	}
@@ -246,11 +323,13 @@ func formatProjectPath(currentDir, readmeFilePath string) string {
 	return slash
 }
 
-func hasMissingLicensePolicyException(relProj, currentDir, readmePath string) bool {
+func hasMissingLicensePolicyException(relProj, currentDir, readmePath, fuchsiaDir string) bool {
 	if relProj == "" || relProj == "<project_path>" {
 		return false
 	}
-	fuchsiaDir := FindFuchsiaDir(readmePath, currentDir)
+	if fuchsiaDir == "" {
+		fuchsiaDir = FindFuchsiaDir(readmePath, currentDir)
+	}
 	if fuchsiaDir == "" {
 		return false
 	}
