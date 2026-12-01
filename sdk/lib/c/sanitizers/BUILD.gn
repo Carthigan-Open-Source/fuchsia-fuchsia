@@ -8,7 +8,7 @@ import("../libc.gni")
 if (zircon_toolchain != false) {
   libc_source_set("sanitizers") {
     sources = [
-      "__asan_early_init.c",
+      "__asan_early_init.cc",
       "__sanitizer_change_code_protection.cc",
       "__sanitizer_fast_backtrace.cc",
       "asan-stubs.c",

@@ -7,6 +7,8 @@
 #include <zircon/process.h>
 #include <zircon/syscalls.h>
 
+#include <atomic>
+
 #include "asan_impl.h"
 #include "libc.h"
 #include "zircon_impl.h"
@@ -28,8 +30,8 @@ static zx_handle_t shadow_vmo ATTR_RELRO;
 
 __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
   zx_info_vmar_t info;
-  zx_status_t status =
-      _zx_object_get_info(__zircon_vmar_root_self, ZX_INFO_VMAR, &info, sizeof(info), NULL, NULL);
+  zx_status_t status = _zx_object_get_info(__zircon_vmar_root_self, ZX_INFO_VMAR, &info,
+                                           sizeof(info), nullptr, nullptr);
   if (status != ZX_OK)
     CRASH_WITH_UNIQUE_BACKTRACE();
 
@@ -99,22 +101,22 @@ __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
   // functions whereas before now it wasn't.  So doing this expresses
   // explicitly the intent that everything before here must be well and
   // truly done before anything after here is safe to run.
-  atomic_signal_fence(memory_order_seq_cst);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
 }
 
 __EXPORT
 sanitizer_shadow_bounds_t __sanitizer_shadow_bounds(void) { return shadow_bounds; }
 
 NO_ASAN static void decommit_if_zero(uintptr_t page) {
-  const uint64_t *ptr = (uint64_t *)page;
-  for (int i = 0; i < _zx_system_get_page_size() / sizeof(uint64_t); i++) {
+  const uint64_t* ptr = reinterpret_cast<const uint64_t*>(page);
+  for (size_t i = 0; i < _zx_system_get_page_size() / sizeof(uint64_t); i++) {
     if (ptr[i] != 0)
       return;
   }
 
   zx_status_t status =
       _zx_vmo_op_range(shadow_vmo, ZX_VMO_OP_DECOMMIT, page - shadow_bounds.shadow_base,
-                       _zx_system_get_page_size(), NULL, 0);
+                       _zx_system_get_page_size(), nullptr, 0);
   if (status != ZX_OK) {
     CRASH_WITH_UNIQUE_BACKTRACE();
   }
@@ -134,12 +136,13 @@ NO_ASAN void __sanitizer_fill_shadow(uintptr_t base, size_t size, uint8_t value,
     uintptr_t page_end = (shadow_base + shadow_size) & -kPageSize;
     // Memset the partial pages, and decommit them if they are zero-pages.
     if (page_start - shadow_base > 0) {
-      __unsanitized_memset((void *)shadow_base, 0, page_start - shadow_base);
+      __unsanitized_memset(reinterpret_cast<void*>(shadow_base), 0, page_start - shadow_base);
       decommit_if_zero(page_start - kPageSize);
     }
 
     if (shadow_base + shadow_size - page_end > 0) {
-      __unsanitized_memset((void *)page_end, 0, shadow_base + shadow_size - page_end);
+      __unsanitized_memset(reinterpret_cast<void*>(page_end), 0,
+                           shadow_base + shadow_size - page_end);
       decommit_if_zero(page_end);
     }
 
@@ -147,12 +150,12 @@ NO_ASAN void __sanitizer_fill_shadow(uintptr_t base, size_t size, uint8_t value,
     // fresh zero-pages.
     zx_status_t status =
         _zx_vmo_op_range(shadow_vmo, ZX_VMO_OP_DECOMMIT, page_start - shadow_bounds.shadow_base,
-                         page_end - page_start, NULL, 0);
+                         page_end - page_start, nullptr, 0);
     if (status != ZX_OK) {
       CRASH_WITH_UNIQUE_BACKTRACE();
     }
   } else {
-    __unsanitized_memset((void *)shadow_base, value, shadow_size);
+    __unsanitized_memset(reinterpret_cast<void*>(shadow_base), value, shadow_size);
   }
 }
 
@@ -170,7 +173,7 @@ sanitizer_shadow_bounds_t __sanitizer_shadow_bounds(void) {
 }
 
 __EXPORT
-void __sanitizer_fill_shadow(uintptr_t base, size_t size, uint8_t value, uintptr_t threshold) {
+void __sanitizer_fill_shadow(uintptr_t base, size_t size, uint8_t value, size_t threshold) {
   __sanitizer_log_write(kBadDepsMessage, sizeof(kBadDepsMessage) - 1);
   CRASH_WITH_UNIQUE_BACKTRACE();
 }
