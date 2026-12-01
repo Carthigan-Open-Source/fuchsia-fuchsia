@@ -38,7 +38,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":template-dml.bind",
     deps = [
         "//examples/drivers/bind/bindlib:gizmo.example",
-        "@fuchsia_sdk//bind/fuchsia.platform",
     ],
 )
 

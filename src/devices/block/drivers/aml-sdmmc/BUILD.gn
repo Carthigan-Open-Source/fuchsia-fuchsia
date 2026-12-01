@@ -24,9 +24,7 @@ driver_bind_rules("aml-sdmmc-bind") {
   tests = "meta/aml-sdmmc-bind-test.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
     "//src/devices/bind/fuchsia.gpio",
-    "//src/devices/bind/fuchsia.platform",
     "//src/devices/bind/fuchsia.pwm",
   ]
 }
