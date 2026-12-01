@@ -277,6 +277,20 @@ fx_test_environment(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# Iris testbeds with a programmable attenuator between the DUT and the AP
+# (infra/salt layout phone-wlan-attenuator). The OpenWrt One AP runs the iperf
+# server itself, so iperf_servers is intentionally not required here.
+fx_test_environment(
+    name = "wlan_iris_ap_attenuator_env",
+    dimensions = {
+        "access_points": "1",
+        "attenuators": "1",
+        "device_type": device_types.iris,
+        "pool": "fuchsia.dev.tests.connectivity.openwrt.attenuator",
+    },
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
 fx_test_environment(
     name = "ampere_altra_env",
     dimensions = {

@@ -321,6 +321,12 @@ test_platforms = [
     pool = "fuchsia.dev.tests.connectivity.openwrt"
   },
   {
+    access_points = "1"
+    attenuators = "1"
+    device_type = "Iris"
+    pool = "fuchsia.dev.tests.connectivity.openwrt.attenuator"
+  },
+  {
     device_type = "Sherlock"
     pool = "fuchsia.tests.bluetooth"
     sherlocks = "2"

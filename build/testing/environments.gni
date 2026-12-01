@@ -255,6 +255,18 @@ wlan_iris_ap_env = {
     pool = "fuchsia.dev.tests.connectivity.openwrt"
   }
 }
+
+# Iris testbeds with a programmable attenuator between the DUT and the AP
+# (infra/salt layout phone-wlan-attenuator). The OpenWrt One AP runs the iperf
+# server itself, so iperf_servers is intentionally not required here.
+wlan_iris_ap_attenuator_env = {
+  dimensions = {
+    access_points = "1"
+    attenuators = "1"
+    device_type = device_types.iris
+    pool = "fuchsia.dev.tests.connectivity.openwrt.attenuator"
+  }
+}
 ampere_altra_env = {
   dimensions = {
     device_type = device_types.qemu
