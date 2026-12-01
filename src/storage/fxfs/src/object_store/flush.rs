@@ -227,7 +227,10 @@ impl ObjectStore {
         // *Do* the actual compaction.
         let full_compaction = match reason {
             FlushReason::UpgradeVersion | FlushReason::Journal(ForceMajor::True) => true,
-            _ => false,
+            FlushReason::Journal(ForceMajor::False) => {
+                self.tree.get_earliest_version() != LATEST_VERSION
+            }
+            FlushReason::EncryptedMutations => false,
         };
         let (layers_to_keep, old_layers) = tree::flush(
             &self.tree,
@@ -541,9 +544,10 @@ impl ObjectStore {
 mod tests {
     use super::{FlushReason, ForceMajor};
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, MAX_FILE_SIZE};
-    use crate::fsck::{FsckOptions, fsck_volume_with_options};
+    use crate::fsck::{FsckOptions, fsck, fsck_volume_with_options};
     use crate::hooks::Hooks;
-    use crate::lsm_tree::types::{LayerIterator, MaybeContainsKey};
+    use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
+    use crate::lsm_tree::types::{LayerIterator, LayerWriter as _, MaybeContainsKey};
     use crate::object_handle::{
         INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle, WriteObjectHandle,
     };
@@ -555,9 +559,10 @@ mod tests {
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        DirType, HandleOptions, LockKey, NewChildStoreOptions, ObjectKey, ObjectStore, ObjectValue,
-        StoreOptions, layer_size_from_encrypted_mutations_size,
+        DirType, DirectWriter, HandleOptions, LockKey, NewChildStoreOptions, ObjectKey,
+        ObjectStore, ObjectValue, StoreOptions, layer_size_from_encrypted_mutations_size,
     };
+    use crate::serialized_types::{EARLIEST_SUPPORTED_VERSION, LATEST_VERSION};
     use anyhow::anyhow;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::collections::HashSet;
@@ -2095,6 +2100,103 @@ mod tests {
             .expect("fsck_volume failed");
 
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_journal_flush_upgrades_old_version_base_layer() {
+        if LATEST_VERSION == EARLIEST_SUPPORTED_VERSION {
+            return;
+        }
+
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.unwrap();
+        {
+            let root_store = fs.root_store();
+            let root_dir = populate_base_layer_above_threshold(&root_store).await;
+            root_store.flush_with_reason(FlushReason::Journal(ForceMajor::True)).await.unwrap();
+            assert_eq!(root_store.tree().immutable_layer_count(), 1);
+
+            // Minor-compact a small layer in front of the >MINOR_COMPACTION_MERGE_THRESHOLD base
+            // layer so a subsequent minor compaction will leave the base layer (and anything behind
+            // it) unmerged.
+            let mut txn = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            root_dir.create_child_file(&mut txn, "minor_layer_file").await.unwrap();
+            txn.commit().await.unwrap();
+            root_store.flush().await.unwrap();
+            assert_eq!(root_store.tree().immutable_layer_count(), 2);
+
+            // Append an empty EARLIEST_SUPPORTED_VERSION layer behind the large base layer as a
+            // proxy for an image created by an older Fxfs build (public APIs only write
+            // LATEST_VERSION layers).
+            let parent_store = root_store.parent_store().unwrap();
+            let mut txn =
+                parent_store.new_transaction(lock_keys![], Options::default()).await.unwrap();
+            let old_layer =
+                ObjectStore::create_object(&parent_store, &mut txn, HandleOptions::default(), None)
+                    .await
+                    .unwrap();
+            txn.commit().await.unwrap();
+            PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new_with_version(
+                DirectWriter::new(&old_layer, Options::default()).await,
+                None,
+                fs.block_size(),
+                EARLIEST_SUPPORTED_VERSION,
+            )
+            .await
+            .unwrap()
+            .complete()
+            .await
+            .unwrap();
+
+            let mut store_info = root_store.load_store_info().await.unwrap();
+            store_info.layers.push(old_layer.object_id());
+            let mut end_txn = parent_store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        parent_store.store_object_id(),
+                        root_store.store_info_handle_object_id().unwrap(),
+                    )],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            root_store.write_store_info(&mut end_txn, &store_info).await.unwrap();
+            end_txn.commit().await.unwrap();
+        }
+        fs.close().await.unwrap();
+
+        // Reopen: `root_store` does not go through `RootVolume::volume()`, so no background
+        // `UpgradeVersion` flush runs.
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.unwrap();
+        let root_store = fs.root_store();
+        assert_eq!(root_store.tree().get_earliest_version(), EARLIEST_SUPPORTED_VERSION);
+        assert_eq!(root_store.tree().immutable_layer_count(), 3);
+
+        // Dirty `root_store` and run a normal journal flush (`ForceMajor::False`).
+        let root_dir =
+            Directory::open(&root_store, root_store.root_directory_object_id()).await.unwrap();
+        let mut txn = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        root_dir.create_child_file(&mut txn, "after_reopen").await.unwrap();
+        txn.commit().await.unwrap();
+
+        assert_eq!(root_store.flush().await.unwrap(), LATEST_VERSION);
+        assert_eq!(root_store.tree().immutable_layer_count(), 1);
+        fsck(fs.clone()).await.unwrap();
+        fs.close().await.unwrap();
     }
 }
 
