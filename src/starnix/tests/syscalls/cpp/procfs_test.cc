@@ -1589,6 +1589,122 @@ TEST_F(ProcTaskDirTest, TimerslackNsOtherAccessWithCap) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
+class ProcTaskLinkCountTest : public ProcTestBase {
+ protected:
+  void SetUp() override {
+    ProcTestBase::SetUp();
+    ASSERT_FALSE(HasFatalFailure());
+    proc_fd_.reset(SAFE_SYSCALL(open(proc_path().c_str(), O_RDONLY | O_DIRECTORY)));
+    ASSERT_FALSE(HasFailure());
+  }
+
+  void TearDown() override {
+    proc_fd_.reset();
+    ProcTestBase::TearDown();
+  }
+
+  fbl::unique_fd OpenTaskDir(const std::string& rel_path) {
+    return fbl::unique_fd(
+        SAFE_SYSCALL(openat(proc_fd_.get(), rel_path.c_str(), O_RDONLY | O_DIRECTORY)));
+  }
+
+  // Checks that st_nlink equals `expected` across:
+  // 1. fstat() on the already-open `task_fd`,
+  // 2. fstatat() on "<pid>/task", and
+  // 3. fstatat() on "self/task/" (when inspecting the calling process).
+  void ExpectTaskNlink(pid_t pid, int task_fd, nlink_t expected, std::string_view stage) {
+    SCOPED_TRACE(stage);
+    std::string pid_task_rel = fxl::StringPrintf("%d/task", pid);
+
+    struct stat task_stat = {};
+    ASSERT_THAT(fstat(task_fd, &task_stat), SyscallSucceeds());
+    EXPECT_EQ(task_stat.st_nlink, expected);
+
+    task_stat = {};
+    ASSERT_THAT(fstatat(proc_fd_.get(), pid_task_rel.c_str(), &task_stat, 0), SyscallSucceeds());
+    EXPECT_EQ(task_stat.st_nlink, expected);
+
+    if (pid == getpid()) {
+      // Keep the trailing slash to match Chromium's IsSingleThreadedImpl("/proc/self/task/").
+      task_stat = {};
+      ASSERT_THAT(fstatat(proc_fd_.get(), "self/task/", &task_stat, 0), SyscallSucceeds());
+      EXPECT_EQ(task_stat.st_nlink, expected);
+    }
+  }
+
+  static auto SpawnBlockedThread() {
+    test_helper::Rendezvous ready = test_helper::MakeRendezvous();
+    test_helper::Rendezvous exit = test_helper::MakeRendezvous();
+    std::thread t([ready = std::move(ready.poker), exit = std::move(exit.holder)]() mutable {
+      ready.poke();
+      exit.hold();
+    });
+    auto guard = fit::defer([exit = std::move(exit.poker), t = std::move(t)]() mutable {
+      if (exit) {
+        exit.poke();
+      }
+      if (t.joinable()) {
+        t.join();
+      }
+    });
+    ready.holder.hold();
+    return guard;
+  }
+
+  fbl::unique_fd proc_fd_;
+};
+
+TEST_F(ProcTaskLinkCountTest, ReflectsThreadCount) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([this] {
+    fbl::unique_fd self_task_fd = OpenTaskDir("self/task");
+
+    // Single-threaded forked process: ".", "..", and the single /proc/<pid>/task/<tid> entry.
+    ExpectTaskNlink(getpid(), self_task_fd.get(), 3, "1 thread");
+
+    auto cleanup_t1 = SpawnBlockedThread();
+    ExpectTaskNlink(getpid(), self_task_fd.get(), 4, "2 threads");
+
+    auto cleanup_t2 = SpawnBlockedThread();
+    ExpectTaskNlink(getpid(), self_task_fd.get(), 5, "3 threads");
+  });
+}
+
+TEST_F(ProcTaskLinkCountTest, DropsToTwoOnlyAfterReap) {
+  test_helper::Rendezvous child_exit = test_helper::MakeRendezvous();
+  test_helper::ForkHelper helper;
+  pid_t child_pid = helper.RunInForkedProcess(
+      [holder = std::move(child_exit.holder)]() mutable { holder.hold(); });
+  auto release_child = fit::defer([&] {
+    if (child_exit.poker) {
+      child_exit.poker.poke();
+    }
+  });
+
+  std::string child_task_rel = fxl::StringPrintf("%d/task", child_pid);
+  fbl::unique_fd child_task_fd = OpenTaskDir(child_task_rel);
+
+  ExpectTaskNlink(child_pid, child_task_fd.get(), 3, "alive");
+
+  release_child.call();
+  siginfo_t siginfo = {};
+  ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, child_pid, &siginfo, WEXITED | WNOWAIT)),
+              SyscallSucceeds());
+
+  ExpectTaskNlink(child_pid, child_task_fd.get(), 3, "unreaped zombie");
+
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  {
+    SCOPED_TRACE("reaped");
+    struct stat task_stat = {};
+    ASSERT_THAT(fstat(child_task_fd.get(), &task_stat), SyscallSucceeds());
+    EXPECT_EQ(task_stat.st_nlink, 2u);
+    EXPECT_THAT(fstatat(proc_fd_.get(), child_task_rel.c_str(), &task_stat, 0),
+                SyscallFailsWithErrno(ENOENT));
+  }
+}
+
 class ProcfsTest : public ProcTestBase {
  protected:
   // Verifies whether the input string is a valid UUID in hyphenated format
