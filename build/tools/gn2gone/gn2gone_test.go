@@ -409,6 +409,186 @@ func TestScan(t *testing.T) {
 	}
 }
 
+// Tests found by the patterns in `bazel_test_suite(tests = ...)` are wired in
+// both modes, unless an exclude of the same suite matches them, or a recursive
+// pattern skips them for being tagged "manual". Labels in those attributes are
+// Bazel labels, so they don't block.
+func TestPatternWiring(t *testing.T) {
+	root := t.TempDir()
+	testGroup := func(entries ...string) string {
+		return "group(\"tests\") {\n  testonly = true\n  deps = [ \"" + strings.Join(entries, "\", \"") + "\" ]\n}\n\n" + sentinel
+	}
+	writeTree(t, root, map[string]string{
+		"src/BUILD.gn": `bazel_test_suite("bazel_tests") {
+  tests = [
+    "//src/...",
+    "//src/manual:m2_test",
+    "//pb/...",
+    "//pbx:lib2_test",
+  ]
+  exclude_tests = [
+    "//src/excl/...",
+    "//src/one:skip_test",
+    "//pb/sub:s_test",
+  ]
+}
+`,
+		// On host, a pattern only runs host-only rules: a_test through
+		// a_host_test, h_test, g_test and d_test directly, and lib_test from
+		// `with_host_unit_tests`, but not b_test.
+		"src/one/BUILD.gn": testGroup(":a_test", ":c_test", ":a_test($host_toolchain)", ":b_test($host_toolchain)", ":d_test($host_toolchain)", ":g_test($host_toolchain)", ":h_test($host_toolchain)", ":lib_test($host_toolchain)", ":skip_test") + `rustc_test("a_test") {
+}
+
+action("d_test") {
+  testonly = true
+}
+
+action("g_test") {
+  testonly = true
+}
+
+rustc_test("lib_test") {
+}
+
+rustc_test("b_test") {
+}
+
+rustc_test("c_test") {
+}
+
+go_test("h_test") {
+}
+
+go_test("skip_test") {
+}
+`,
+		// On device, a pattern only runs fx_test()s, so the raw a_test
+		// counts because a_pkg packages it, but c_test doesn't.
+		"src/one/BUILD.bazel": `rustc_test(name = "a_test")
+
+fx_unittest_package(
+    name = "a_pkg",
+    unit_tests = [":a_test"],
+)
+
+wrap_host_rust_test(
+    name = "a_host_test",
+    binary_name = "a_test",
+)
+
+rustc_test(name = "b_test")
+
+rustc_test(name = "c_test")
+
+host_go_test(name = "h_test")
+
+driver_bind_bytecode_test(name = "d_test")
+
+golden_test(name = "g_test")
+
+rustc_library(
+    name = "lib",
+    with_host_unit_tests = True,
+)
+
+fx_test(name = "skip_test")
+`,
+		// host_go_test() doesn't forward "manual" to its host_test().
+		"src/manual/BUILD.gn": testGroup(":m_test", ":m2_test", ":hm_test($host_toolchain)") + `go_test("m_test") {
+}
+
+go_test("hm_test") {
+}
+
+go_test("m2_test") {
+}
+`,
+		"src/manual/BUILD.bazel": `fx_test(
+    name = "m_test",
+    tags = ["manual"],
+)
+
+fx_test(
+    name = "m2_test",
+    tags = ["manual"],
+)
+
+host_go_test(
+    name = "hm_test",
+    tags = ["manual"],
+)
+
+test_suite(name = "all")
+`,
+		"src/excl/x/BUILD.gn": testGroup(":x_test") + `go_test("x_test") {
+}
+`,
+		"src/excl/x/BUILD.bazel": `fx_test(name = "x_test")
+
+test_suite(name = "all")
+`,
+		"pb/a/BUILD.gn": testGroup(":p_test") + `go_test("p_test") {
+}
+`,
+		"pb/a/BUILD.bazel": `fx_test(name = "p_test")
+`,
+		"pb/sub/BUILD.gn": testGroup(":s_test") + `go_test("s_test") {
+}
+`,
+		"pb/sub/BUILD.bazel": `fx_test(name = "s_test")
+`,
+		// "//pb/..." doesn't match the sibling "//pbx".
+		// A label include of a `with_host_unit_tests` test runs it on host.
+		"pbx/BUILD.gn": testGroup(":q_test", ":lib2_test($host_toolchain)") + `go_test("q_test") {
+}
+
+rustc_test("lib2_test") {
+}
+`,
+		"pbx/BUILD.bazel": `fx_test(name = "q_test")
+
+rustc_library(
+    name = "lib2",
+    with_host_unit_tests = True,
+)
+`,
+	})
+	idx := load(t, root)
+	type result struct {
+		State   State
+		Unwired []string
+	}
+	got := map[string]result{}
+	for _, r := range idx.ScanAll() {
+		got[r.Dir] = result{r.State, r.UnwiredTests}
+	}
+	want := map[string]result{
+		"src/one":    {State: StateBlockedTestsUnwired, Unwired: []string{"b_test (host)", "c_test", "skip_test"}},
+		"src/manual": {State: StateBlockedTestsUnwired, Unwired: []string{"m_test"}},
+		"src/excl/x": {State: StateBlockedTestsUnwired, Unwired: []string{"x_test"}},
+		"pb/a":       {State: StateReady},
+		"pb/sub":     {State: StateBlockedTestsUnwired, Unwired: []string{"s_test"}},
+		"pbx":        {State: StateBlockedTestsUnwired, Unwired: []string{"q_test"}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ScanAll() diff (-want +got):\n%s", diff)
+	}
+
+	// An implicit "every test in the package" test_suite counts as wired
+	// only if nothing in its package is excluded.
+	for _, tc := range []struct {
+		pkg  string
+		want bool
+	}{
+		{"src/manual", true},
+		{"src/excl/x", false},
+	} {
+		if got := idx.Wiring.Wired(tc.pkg, "all", false); got != tc.want {
+			t.Errorf("Wired(%q, \"all\") = %t, want %t", tc.pkg, got, tc.want)
+		}
+	}
+}
+
 func TestDynamicLabels(t *testing.T) {
 	root := t.TempDir()
 	writeTree(t, root, map[string]string{

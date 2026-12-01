@@ -2993,8 +2993,10 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                     "third_party/mylib/BUILD.bazel": (
                         HEADER + 'cc_library(name = "mylib")\n'
                     ),
-                    "third_party/BUILD.bazel": (
-                        HEADER + 'test_suite(name = "tests", tests = [])\n'
+                    "third_party/BUILD.gn": (
+                        'bazel_test_suite("bazel_tests") {\n'
+                        '  tests = [ "//third_party/..." ]\n'
+                        "}\n"
                     ),
                     "src/restricted/BUILD.bazel": (
                         HEADER
@@ -3044,9 +3046,13 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 report["visibility_edits_needed"][0]["add_visibility"],
                 "//third_party/mylib:__pkg__",
             )
+            selection = report["bazel_test_selection"]
             self.assertEqual(
-                report["nearest_ancestor_test_suite"]["bazel_build"],
-                "third_party/BUILD.bazel",
+                selection["nearest_bazel_test_suite"]["gn_label"],
+                "//third_party:bazel_tests",
+            )
+            self.assertEqual(
+                selection["package_selected_by"], ["//third_party:bazel_tests"]
             )
 
         # 2. machinery_script_lint.sh restricts module exports to top-level

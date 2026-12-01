@@ -5,10 +5,10 @@ description: >
   standard migration framework. Use when converting go_binary, go_library,
   go_test, rustc_library, or rustc_binary targets from BUILD.gn to
   BUILD.bazel, adding bazel_host_tool target for migrated tools , updating
-  infrastructure builder configs (shared.star), integrating host tests
-  directly into //tools:host_tests, syncing Bazel outputs back to GN using
-  bazel2gn when unmigrated targets remain, or decommissioning obsolete
-  BUILD.gn files.
+  infrastructure builder configs (shared.star), making sure an area
+  bazel_test_suite() picks up migrated host tests, syncing Bazel outputs back
+  to GN using bazel2gn when unmigrated targets remain, or decommissioning
+  obsolete BUILD.gn files.
 ---
 
 This skill defines the standard 6-phase framework for migrating host tools (Go
@@ -18,35 +18,35 @@ and Rust) from GN to Bazel in the Fuchsia codebase.
 
 1.  **Confirm Host Tool Target:** Verify that the target is a host tool target:
 
-   ```bash
-   fx build --host //{directory_path}:{target_name}
-   ```
+    ```bash
+    fx build --host //{directory_path}:{target_name}
+    ```
 
 2.  **Inspect Dependency Tree & Compute Migration Order:** Analyze the recursive
     dependency and unit-test DAG using `analyzing-migration-dag` (see
     `../analyzing_migration_dag/SKILL.md`) to detect hard blockers and sort
     unmigrated upstream dependencies into topological migration waves:
 
-   ```bash
-   python3 build/beads/.agent/skills/analyzing_migration_dag/scripts/analyze_migration_dag.py \
-     "<target_label>"
-   ```
+    ```bash
+    python3 build/beads/.agent/skills/analyzing_migration_dag/scripts/analyze_migration_dag.py \
+      "<target_label>"
+    ```
 
-   You can also inspect the host toolchain dependency tree directly in GN:
+    You can also inspect the host toolchain dependency tree directly in GN:
 
-   ```bash
-   # <target_label> e.g. "//path/to/directory:target_name"
-   fx gn desc $(fx get-build-dir) "<target_label>(//build/toolchain:host_x64)" deps --tree
-   ```
+    ```bash
+    # <target_label> e.g. "//path/to/directory:target_name"
+    fx gn desc $(fx get-build-dir) "<target_label>(//build/toolchain:host_x64)" deps --tree
+    ```
 
-   Ensure all dependencies of the host tool target are buildable in Bazel. If
-   not, recursively migrate missing dependencies first in topological wave order
-   (Wave 0 to Wave $N$) using this skill:
+    Ensure all dependencies of the host tool target are buildable in Bazel. If
+    not, recursively migrate missing dependencies first in topological wave
+    order (Wave 0 to Wave $N$) using this skill:
 
-   ```bash
-   # Keep the @ prefix when building Bazel targets with `fx build`.
-   fx build --host @//{dependency_path}:{dependency_name}
-   ```
+    ```bash
+    # Keep the @ prefix when building Bazel targets with `fx build`.
+    fx build --host @//{dependency_path}:{dependency_name}
+    ```
 
 3.  **Check Existing Bazel Targets:** If `BUILD.bazel` already exists, check if
     the actual binary targets have already been migrated. If so, warn the user
@@ -61,24 +61,25 @@ and Rust) from GN to Bazel in the Fuchsia codebase.
     [`build_bazel_header_template.md`](../../../../bazel/references/build_bazel_header_template.md)
     to add the copyright header and `package(default_applicable_licenses =
     ["//:license"])` declaration.
-   - **NOTE:** Place `package(...)` after any `load(...)` statements, as
-     required by Bazel syntax.
+    - **NOTE:** Place `package(...)` after any `load(...)` statements, as
+      required by Bazel syntax.
 
 3.  Refer to the language-specific guide to create Bazel targets in the
     BUILD.bazel file:
-   - [Go Migration Guide](references/go_migration.md)
-   - [Rust](references/rust_migration.md)
+    - [Go Migration Guide](references/go_migration.md)
+    - [Rust](references/rust_migration.md)
 
-   These references apply to all languages:
-   - [Determining Bazel Visibility](../determining_bazel_visibility/SKILL.md)
-   - [Common Attribute
-     Mappings](../../../references/common_attribute_mappings.md)
-   - [Target Platform
-     Constraints](../../../references/target_compatible_with.md)
-   - [Bazel Style
-     Guide](../../../../../docs/development/languages/bazel/style/README.md)
-   - [Build Configuration
-     Variables](../../../../bazel/config/BUILD_CONFIGURATION_VARIABLES.md)
+    These references apply to all languages:
+
+    - [Determining Bazel Visibility](../determining_bazel_visibility/SKILL.md)
+    - [Common Attribute
+      Mappings](../../../references/common_attribute_mappings.md)
+    - [Target Platform
+      Constraints](../../../references/target_compatible_with.md)
+    - [Bazel Style
+      Guide](../../../../../docs/development/languages/bazel/style/README.md)
+    - [Build Configuration
+      Variables](../../../../bazel/config/BUILD_CONFIGURATION_VARIABLES.md)
 
 ## Phase 3: Add bazel_host_tool() target
 
@@ -143,8 +144,8 @@ fx build --host //{directory_path}:{target_name}
 # 5. Run migrated host tests individually under Bazel
 fx bazel test --config=host //{directory_path}:{test_target_name}
 
-# 6. Verify aggregated host test suite directly under Bazel
-fx bazel test --config=host //tools:host_tests
+# 6. Run all host tests in the package under Bazel
+fx bazel test --config=host //{directory_path}/...
 
 # 7. Format all modified files
 fx format-code --parallel

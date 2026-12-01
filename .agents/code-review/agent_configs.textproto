@@ -196,7 +196,7 @@ configs: {
 configs: {
   id: "fuchsia-bazel-guidelines"
   display_name: "Fuchsia Bazel Guidelines"
-  description: "Fuchsia BUILD.bazel, target visibility, platform/SDK boundaries, wrapper rules, host constraints, and test_suite() conventions."
+  description: "Fuchsia BUILD.bazel, target visibility, platform/SDK boundaries, wrapper rules, host constraints, and test discovery conventions."
   automatic: true
   skills: "build/bazel/.agents/skills/fuchsia-bazel-guidelines"
   include_filters: {

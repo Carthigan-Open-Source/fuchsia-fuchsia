@@ -569,19 +569,14 @@ def _dir_in_any_subtree(sub_dir, parent_dirs):
     )
 
 
-# Check whether a finding is an expected human-disputable test-suite finding
-# (missing area aggregation test_suite() in Case 1/Case 2 or expanded empty test_suite()).
+# Check whether a finding is an expected human-disputable test-selection
+# finding (no area bazel_test_suite() pattern covers the package).
 def _is_missing_agg_disputable_finding(f, findings_list):
     rem = f.get("remediation") or ""
     if (
         f.get("source") == "cq_reachability"
         and f.get("category") == "unexported_bazel_test"
         and "`CoderReport.disputed_findings`" in rem
-    ):
-        return True
-    if (
-        f.get("source") == "test_suite_layout"
-        and f.get("category") == "expanded_empty_test_suite"
     ):
         return True
     missing_dirs = _missing_agg_disputable_dirs(findings_list)
@@ -651,8 +646,7 @@ def _format_script_blocking_summary(findings_list):
     if any(_is_missing_agg_disputable_finding(f, findings_list) for f in findings_list):
         extra = (
             " Once those fixable findings pass, report any remaining "
-            "human-verification (`expanded_empty_test_suite`) or "
-            "missing-aggregation-suite finding(s) in "
+            "missing area `bazel_test_suite()` finding(s) in "
             "`CoderReport.disputed_findings` and `summary`."
         )
     return (
@@ -783,18 +777,11 @@ def _format_disputable_guidance_note(
     extra_notes = []
     if missing_agg_findings:
         extra_notes.append(
-            "Ensure the package `test_suite()` is defined with explicit "
-            "`tests = [...]` (omitting `visibility` until the aggregation package "
-            "is known when unexported; never add a per-package `bazel_test_suite` "
-            "or guess an aggregation directory). In `summary`, for "
-            "`expanded_empty_test_suite`, request that a human reviewer ensure "
-            "that all relevant tests in the package have been included and state "
-            "that agents must not resolve that comment; for "
-            "`unexported_bazel_test`, ask the reviewer which aggregation "
-            "`test_suite()` -- or where a new one, with a matching "
-            "`bazel_test_suite` in `BUILD.gn`, should be added if none exists -- "
-            "the package's `test_suite()`(s) should be added to, suggesting asking "
-            "a member of //build/bazel/BAZEL_OWNERS if they do not know."
+            "Don't add a `test_suite()` or guess an area directory. In `summary`, "
+            "for `unexported_bazel_test`, ask the reviewer which area `BUILD.gn` "
+            "should hold a `bazel_test_suite()` whose `tests` pattern covers the "
+            "package, suggesting asking a member of //build/bazel/BAZEL_OWNERS if "
+            "they don't know."
         )
     if has_vis_wildcard:
         extra_notes.append(
@@ -815,9 +802,8 @@ def _format_disputable_guidance_note(
         + " remain."
         + detail
         + " List each remaining item in `CoderReport.disputed_findings` and drop "
-        "stale `disputed_findings` entries for checks that now pass (never drop "
-        "`test_suite_layout/expanded_empty_test_suite` while the `test_suite()` "
-        "expansion remains in the change). Each `reason` in `disputed_findings` "
+        "stale `disputed_findings` entries for checks that now pass. Each "
+        "`reason` in `disputed_findings` "
         "is posted directly to the human reviewer as a Gerrit review thread, so "
         "write a short, factual message addressed to a human."
     )
@@ -836,8 +822,8 @@ if blocking_findings:
         f for f in blocking_findings if _is_missing_agg_disputable_finding(f, blocking_findings)
     ]
     # Guide CoderReport.disputed_findings when all fixable check scripts passed
-    # and only disputable check findings (missing-aggregation test findings or
-    # expanded_empty_test_suite) and/or review_diff WARNINGs remain.
+    # and only disputable check findings (tests that no area bazel_test_suite()
+    # pattern covers) and/or review_diff WARNINGs remain.
     if (
         not script_action_note
         and not has_workspace_write_error
@@ -862,7 +848,7 @@ if blocking_findings:
                 )
             )
             dispute_parts.append(
-                f"human-review / missing-aggregation-suite test finding(s) ({agg_labels})"
+                f"missing area `bazel_test_suite()` test finding(s) ({agg_labels})"
             )
         diff_warnings = []
         seen_diff_warnings = set()

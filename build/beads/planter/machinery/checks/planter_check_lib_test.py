@@ -453,7 +453,7 @@ class PlanterCheckLibTest(unittest.TestCase):
                 "src/pkg", "`:t`", ["@rules_incompat"]
             )
             self.assertIn("## BAZEL2GN SENTINEL", rem)
-            self.assertIn("do not list the Bazel test", rem)
+            self.assertIn("exclude_tests", rem)
 
 
 import rdeps_lib as rl
@@ -1128,7 +1128,24 @@ rustc_library(
             )
             self.assertIn("shared_new", wt_errors[0]["message"])
 
-    def test_two_tier_test_suite_check_fixes(self):
+    def test_strip_non_dep_lists_drops_bazel_test_patterns(self):
+        gn = textwrap.dedent(
+            """
+            bazel_test_suite("bazel_tests") {
+              tests = [ "//src/foo/..." ]
+              exclude_tests = [ "//src/foo/bar:baz_test" ]
+            }
+            group("tests") {
+              deps = [ "//src/keep:tests" ]
+            }
+            """
+        )
+        stripped = rl.strip_non_dep_lists(gn, True)
+        self.assertEqual(len(stripped), len(gn))
+        self.assertNotIn("//src/foo", stripped)
+        self.assertIn("//src/keep:tests", stripped)
+
+    def test_bazel_test_selection_checks(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         tools_dir = os.path.abspath(os.path.join(checks_dir, "..", "tools"))
         ann_sh = os.path.join(checks_dir, "cc_header_deps_and_annotations.sh")
@@ -1157,6 +1174,10 @@ rustc_library(
             write(
                 "build/bazel/rules/testing/fx_test.bzl",
                 "def fx_test(**kw): pass\n",
+            )
+            write(
+                "build/bazel/bazel_test_suite.gni",
+                "# Args: tests, exclude_tests\n",
             )
             write(
                 "src/area/BUILD.bazel",
@@ -1270,9 +1291,8 @@ rustc_library(
             ]
             self.assertEqual(undoc_lines, [11])
 
-            # 2. visibility_audit allows ancestor visibility on exposed package
-            # test_suite("tests") and intermediate aggregation test_suite("sub_tests"),
-            # but flags individual tests and private local sub-suites.
+            # 2. Patterns select tests, so visibility_audit flags ancestor visibility
+            # on tests and test_suite()s alike.
             write(
                 "src/area/sub/pkg/BUILD.bazel",
                 """
@@ -1313,13 +1333,31 @@ rustc_library(
                 for f in va_findings
                 if f.get("category") == "false_positive_rdep_visibility"
             ]
-            self.assertEqual(len(fp_msgs), 2)
-            self.assertTrue(any("local_helper_suite" in m for m in fp_msgs))
-            self.assertTrue(any("pkg_test" in m for m in fp_msgs))
+            for name in (
+                "tests",
+                "sub_tests",
+                "local_helper_suite",
+                "pkg_test",
+            ):
+                self.assertTrue(
+                    any(f"'{name}'" in m for m in fp_msgs), (name, fp_msgs)
+                )
+            for f in va_findings:
+                self.assertNotIn(
+                    'test_suite(name = "tests"', f.get("remediation") or ""
+                )
+            self.assertTrue(
+                any(
+                    "'pkg_test'" in f["message"]
+                    and "bazel_test_suite()" in (f.get("remediation") or "")
+                    for f in va_findings
+                    if f.get("category") == "false_positive_rdep_visibility"
+                )
+            )
 
-            # 3. cq_reachability's test_suite remediation never asks for
-            # `# @bazel2gn:skip` (bazel2gn ignores test_suite), even when the
-            # ancestor BUILD.gn has a BAZEL2GN SENTINEL.
+            # 3. With no `bazel_test_suite()` pattern above the package (only a legacy
+            # `target_tests` list), cq_reachability asks the coder to dispute instead
+            # of adding a `test_suite()`, and never asks for `# @bazel2gn:skip`.
             write(
                 "src/dual_anc/child/BUILD.bazel",
                 """
@@ -1339,19 +1377,24 @@ rustc_library(
             env_dual = dict(env)
             env_dual["PLANTER_TARGET_DIR"] = "src/dual_anc/child"
             env_dual["PLANTER_TARGET_DIRS"] = "src/dual_anc/child"
-            cq_findings = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env_dual, text=True)
-            )
-            unexp = [
-                f
-                for f in cq_findings
-                if f.get("category") == "unexported_bazel_test"
-            ]
+
+            def cq_findings_of(category):
+                return [
+                    f
+                    for f in json.loads(
+                        subprocess.check_output(
+                            [cq_reach_sh], env=env_dual, text=True
+                        )
+                    )
+                    if f.get("category") == category
+                ]
+
+            unexp = cq_findings_of("unexported_bazel_test")
             self.assertEqual(len(unexp), 1)
             self.assertIn(
-                '`test_suite(name = "host_tests"',
-                unexp[0]["remediation"],
+                "`CoderReport.disputed_findings`", unexp[0]["remediation"]
             )
+            self.assertNotIn("test_suite(name", unexp[0]["remediation"])
             self.assertNotIn("@bazel2gn:skip", unexp[0]["remediation"])
 
             # 4. run_checks._is_missing_agg_disputable_finding matches child
@@ -1402,23 +1445,13 @@ rustc_library(
             ]
             self.assertFalse(is_disp(sample_findings[2], sample_with_unrelated))
 
-            # 5. cq_reachability prefers keeping "tests" and "host_tests" in
-            # the same aggregation BUILD.bazel package and flags split
-            # aggregation across different BUILD.bazel files.
-            write(
-                "src/BUILD.bazel",
-                """
-                test_suite(
-                    name = "host_tests",
-                    tests = [],
-                )
-                """,
-            )
+            # 5. An ancestor `bazel_test_suite()` whose patterns don't cover the
+            # package gets a new pattern for it.
             write(
                 "src/BUILD.gn",
                 """
                 bazel_test_suite("bazel_tests") {
-                  host_tests = [ "//src:host_tests" ]
+                  tests = [ "//src/other/..." ]
                 }
                 group("tests") {
                   testonly = true
@@ -1426,43 +1459,20 @@ rustc_library(
                 }
                 """,
             )
-            # Even though src/BUILD.bazel defines host_tests at depth 0,
-            # src/dual_anc (depth 1) already defines target_tests, so
-            # cq_reachability recommends adding companion host_tests to
-            # src/dual_anc/BUILD.bazel instead of splitting into src/BUILD.bazel.
-            cq_deeper = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env_dual, text=True)
-            )
-            unexp_deeper = [
-                f
-                for f in cq_deeper
-                if f.get("category") == "unexported_bazel_test"
-            ]
-            self.assertEqual(len(unexp_deeper), 1)
+            unexp = cq_findings_of("unexported_bazel_test")
+            self.assertEqual(len(unexp), 1)
             self.assertIn(
-                "src/dual_anc/BUILD.bazel", unexp_deeper[0]["remediation"]
+                '`"//src/dual_anc/child/..."`', unexp[0]["remediation"]
             )
-            self.assertNotIn("src/BUILD.bazel", unexp_deeper[0]["remediation"])
+            self.assertIn("'src/BUILD.gn'", unexp[0]["remediation"])
+            self.assertNotIn("disputed_findings", unexp[0]["remediation"])
 
-            # Umbrella aggregation package (e.g. sdk/BUILD.bazel) that already
-            # references //sdk/rust/iob:host_tests should also receive
-            # companion //sdk/rust/iob:tests instead of being disputed.
+            # A covering pattern exports the test with no other wiring.
             write(
-                "sdk/BUILD.bazel",
-                """
-                test_suite(
-                    name = "host_tests",
-                    tests = [
-                        "//sdk/rust/iob:host_tests",
-                    ],
-                )
-                """,
-            )
-            write(
-                "sdk/BUILD.gn",
+                "src/BUILD.gn",
                 """
                 bazel_test_suite("bazel_tests") {
-                  host_tests = [ "//sdk:host_tests" ]
+                  tests = [ "//src/..." ]
                 }
                 group("tests") {
                   testonly = true
@@ -1470,870 +1480,192 @@ rustc_library(
                 }
                 """,
             )
+            self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
+            self.assertEqual(cq_findings_of("unwired_bazel_test_suite"), [])
+
+            # `exclude_tests` keeps a test out on purpose.
             write(
-                "sdk/rust/iob/BUILD.bazel",
+                "src/BUILD.gn",
                 """
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/..." ]
+                  exclude_tests = [ "//src/dual_anc/child:child_test" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
+
+            # A pattern suite that no test group reaches doesn't count.
+            write(
+                "src/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/..." ]
+                }
+                """,
+            )
+            unwired = cq_findings_of("unwired_bazel_test_suite")
+            self.assertEqual(len(unwired), 1)
+            self.assertEqual(unwired[0]["file"], "src/BUILD.gn")
+            self.assertIn('`":bazel_tests"`', unwired[0]["remediation"])
+
+            write(
+                "src/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/..." ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+
+            # A bare `go_test` isn't something patterns find, so it isn't wired
+            # just because a pattern covers its package.
+            write(
+                "src/dual_anc/child/BUILD.bazel",
+                """
+                load("//build/bazel/rules/go:defs.bzl", "go_test")
                 load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_library")
-                load("//build/bazel/rules/testing:fx_test.bzl", "fx_unittest_package")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":iob_device_test"],
-                )
-
-                test_suite(
-                    name = "host_tests",
-                    tests = [":iob_host_test"],
-                    visibility = ["//sdk:__pkg__"],
-                )
 
                 rustc_library(
-                    name = "iob",
+                    name = "child",
                     srcs = ["lib.rs"],
                 )
 
-                fx_unittest_package(
-                    name = "iob_device_test",
-                )
-
                 host_rustc_test(
-                    name = "iob_host_test",
-                    deps = [":iob"],
+                    name = "child_test",
+                    deps = [":child"],
                 )
-                """,
-            )
-            env_sdk = dict(env)
-            env_sdk["PLANTER_TARGET_DIR"] = "sdk/rust/iob"
-            env_sdk["PLANTER_TARGET_DIRS"] = "sdk/rust/iob"
-            cq_sdk = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
-            )
-            unexp_sdk = [
-                f
-                for f in cq_sdk
-                if f.get("category") == "unexported_bazel_test"
-            ]
-            self.assertEqual(len(unexp_sdk), 1)
-            self.assertIn("sdk/BUILD.bazel", unexp_sdk[0]["remediation"])
-            self.assertIn(
-                'test_suite(name = "tests"', unexp_sdk[0]["remediation"]
-            )
-            self.assertNotIn(
-                'test_suite(name = "target_tests"', unexp_sdk[0]["remediation"]
-            )
-            self.assertNotIn("disputed_findings", unexp_sdk[0]["remediation"])
 
-            # Splitting //sdk/rust/iob:host_tests (in sdk/BUILD.bazel) and
-            # //sdk/rust/iob:tests (in sdk/rust/BUILD.bazel) emits an error.
-            write(
-                "sdk/rust/BUILD.bazel",
-                """
-                test_suite(
-                    name = "tests",
-                    tests = [
-                        "//sdk/rust/iob:tests",
-                    ],
+                go_test(
+                    name = "child_go_test",
                 )
                 """,
             )
-            write(
-                "sdk/rust/BUILD.gn",
-                """
-                bazel_test_suite("bazel_tests") {
-                  target_tests = [ "//sdk/rust:tests" ]
-                }
-                group("tests") {
-                  testonly = true
-                  deps = [ ":bazel_tests" ]
-                }
-                """,
-            )
-            cq_split = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
-            )
-            split_findings = [
-                f
-                for f in cq_split
-                if f.get("category") == "split_package_test_suite_aggregation"
-            ]
-            self.assertEqual(len(split_findings), 1)
-            self.assertEqual(split_findings[0]["severity"], "error")
+            orphaned = cq_findings_of("orphaned_test_target")
             self.assertEqual(
-                split_findings[0]["file"], "sdk/rust/iob/BUILD.bazel"
-            )
-            self.assertIn("sdk/BUILD.bazel", split_findings[0]["remediation"])
-            self.assertIn(
-                "sdk/rust/BUILD.bazel", split_findings[0]["remediation"]
+                [f["message"].split("'")[1] for f in orphaned],
+                [":child_go_test"],
             )
 
-            # Equal-depth sibling aggregation packages (sdk/rust vs sdk/longer_sibling)
-            # use the equal-depth recommendation branch rather than preferring the
-            # longer directory string.
+            # Migrated packages don't get their own `bazel_test_suite()`.
+            with open(
+                os.path.join(tmpdir, "src/dual_anc/child/BUILD.gn"),
+                encoding="utf-8",
+            ) as f:
+                child_gn = f.read()
             write(
-                "sdk/BUILD.bazel",
-                """
-                test_suite(
-                    name = "host_tests",
-                    tests = [],
-                )
-                """,
-            )
-            write(
-                "sdk/longer_sibling/BUILD.bazel",
-                """
-                test_suite(
-                    name = "host_tests",
-                    tests = [
-                        "//sdk/rust/iob:host_tests",
-                    ],
-                )
-                """,
-            )
-            write(
-                "sdk/longer_sibling/BUILD.gn",
-                """
+                "src/dual_anc/child/BUILD.gn",
+                child_gn
+                + """
                 bazel_test_suite("bazel_tests") {
-                  host_tests = [ "//sdk/longer_sibling:host_tests" ]
-                }
-                group("tests") {
-                  testonly = true
-                  deps = [ ":bazel_tests" ]
+                  tests = [ "//src/dual_anc/child/..." ]
                 }
                 """,
             )
-            cq_sibling_split = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
+            per_pkg = cq_findings_of("per_package_bazel_test_suite")
+            self.assertEqual(len(per_pkg), 1)
+            self.assertEqual(per_pkg[0]["severity"], "warning")
+            # The hint mustn't point back at the suite it asks to remove.
+            hint = per_pkg[0]["remediation"].split("For the tests")[1]
+            self.assertNotIn("'src/dual_anc/child/BUILD.gn'", hint)
+            # A package with child packages may be an area root, so its suite is fine.
+            write("src/dual_anc/child/sub/BUILD.bazel", "")
+            self.assertEqual(cq_findings_of("per_package_bazel_test_suite"), [])
+            os.remove(
+                os.path.join(tmpdir, "src/dual_anc/child/sub/BUILD.bazel")
             )
-            sibling_split_findings = [
-                f
-                for f in cq_sibling_split
-                if f.get("category") == "split_package_test_suite_aggregation"
-            ]
-            self.assertEqual(len(sibling_split_findings), 1)
-            self.assertIn(
-                "either 'sdk/rust/BUILD.bazel' or 'sdk/longer_sibling/BUILD.bazel'",
-                sibling_split_findings[0]["remediation"],
-            )
+            write("src/dual_anc/child/BUILD.gn", child_gn)
+
+            # A raw host `rustc_test` isn't a `host_test` rule, so patterns
+            # don't find it even when they cover its package.
             write(
-                "sdk/longer_sibling/BUILD.bazel",
-                """
-                test_suite(
-                    name = "host_tests",
-                    tests = [],
-                )
-                """,
-            )
-
-            # Consolidating both into sdk/BUILD.bazel clears the finding.
-            write(
-                "sdk/rust/BUILD.bazel",
-                """
-                test_suite(
-                    name = "tests",
-                    tests = [],
-                )
-                """,
-            )
-            write(
-                "sdk/BUILD.bazel",
-                """
-                test_suite(
-                    name = "tests",
-                    tests = [
-                        "//sdk/rust/iob:tests",
-                    ],
-                )
-
-                test_suite(
-                    name = "host_tests",
-                    tests = [
-                        "//sdk/rust/iob:host_tests",
-                    ],
-                )
-                """,
-            )
-            write(
-                "sdk/BUILD.gn",
-                """
-                bazel_test_suite("bazel_tests") {
-                  target_tests = [ "//sdk:tests" ]
-                  host_tests = [ "//sdk:host_tests" ]
-                }
-                group("tests") {
-                  testonly = true
-                  deps = [ ":bazel_tests" ]
-                }
-                """,
-            )
-            cq_consolidated = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
-            )
-            self.assertEqual(
-                [
-                    f
-                    for f in cq_consolidated
-                    if f.get("category")
-                    in (
-                        "split_package_test_suite_aggregation",
-                        "unexported_bazel_test",
-                    )
-                ],
-                [],
-            )
-
-    def test_test_suite_layout_sibling_aggregation(self):
-        layout_sh = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "test_suite_layout.sh"
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
-            subprocess.run(
-                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
-                check=True,
-            )
-            subprocess.run(
-                ["git", "-C", tmpdir, "config", "user.name", "Test"],
-                check=True,
-            )
-
-            def write(rel, content):
-                p = os.path.join(tmpdir, rel)
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, "w", encoding="utf-8") as f:
-                    f.write(textwrap.dedent(content))
-
-            write(
-                "src/foo/BUILD.gn",
-                """
-                group("tests") {
-                  testonly = true
-                  deps = [ "tests" ]
-                }
-                """,
-            )
-            write(
-                "src/foo/bar/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":bar_test"],
-                    visibility = ["//src/foo/tests:__pkg__"],
-                )
-
-                rustc_test(
-                    name = "bar_test",
-                )
-                """,
-            )
-            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
-            )
-
-            # Dedicated sibling-aggregating package in src/foo/tests is valid.
-            write(
-                "src/foo/tests/BUILD.gn",
-                """
-                import("//build/bazel/bazel_test_suite.gni")
-
-                bazel_test_suite("bazel_tests") {
-                  target_tests = [ "//src/foo/tests:tests" ]
-                }
-
-                group("tests") {
-                  testonly = true
-                  deps = [ ":bazel_tests" ]
-                }
-                """,
-            )
-            write(
-                "src/foo/tests/BUILD.bazel",
-                """
-                test_suite(
-                    name = "tests",
-                    tests = ["//src/foo/bar:tests"],
-                )
-                """,
-            )
-            env = dict(os.environ)
-            env["PLANTER_WORKDIR"] = tmpdir
-            env["PLANTER_TARGET_DIR"] = "src/foo/tests"
-            env["PLANTER_TARGET_DIRS"] = "src/foo/tests"
-            env["PLANTER_CHANGE_BASE"] = "HEAD"
-            env.pop("PLANTER_CHANGED_FILES", None)
-            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
-
-            out = json.loads(
-                subprocess.check_output([layout_sh], env=env, text=True)
-            )
-            self.assertEqual(out, [])
-
-            # Leaf suite-only BUILD.gn (no cross-package aggregation) is rejected.
-            write(
-                "src/foo/leaf/BUILD.gn",
-                """
-                import("//build/bazel/bazel_test_suite.gni")
-
-                bazel_test_suite("bazel_tests") {
-                  target_tests = [ "//src/foo/leaf:tests" ]
-                }
-
-                group("tests") {
-                  testonly = true
-                  deps = [ ":bazel_tests" ]
-                }
-                """,
-            )
-            write(
-                "src/foo/leaf/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":leaf_test"],
-                )
-
-                rustc_test(
-                    name = "leaf_test",
-                )
-                """,
-            )
-            env_leaf = dict(env)
-            env_leaf["PLANTER_TARGET_DIR"] = "src/foo/leaf"
-            env_leaf["PLANTER_TARGET_DIRS"] = "src/foo/leaf"
-            leaf_out = json.loads(
-                subprocess.check_output([layout_sh], env=env_leaf, text=True)
-            )
-            leaf_cats = {f.get("category") for f in leaf_out}
-            self.assertIn("per_package_bazel_test_suite", leaf_cats)
-            self.assertIn("bazel_test_suite_only_build_gn", leaf_cats)
-
-    def test_explicit_test_suite_targets_and_expanded_empty_suite(self):
-        checks_dir = os.path.dirname(os.path.abspath(__file__))
-        layout_sh = os.path.join(checks_dir, "test_suite_layout.sh")
-        cq_reach_sh = os.path.join(checks_dir, "cq_reachability.sh")
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
-            subprocess.run(
-                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
-                check=True,
-            )
-            subprocess.run(
-                ["git", "-C", tmpdir, "config", "user.name", "Test"],
-                check=True,
-            )
-
-            def write(rel, content):
-                p = os.path.join(tmpdir, rel)
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, "w", encoding="utf-8") as f:
-                    f.write(textwrap.dedent(content))
-
-            write(
-                "build/bazel/rules/testing/fx_test.bzl",
-                "def fx_test(**kw): pass\n",
-            )
-            write(
-                "src/area/BUILD.bazel",
-                """
-                test_suite(
-                    name = "area_tests",
-                    tests = ["//src/area/pkg:tests"],
-                )
-                """,
-            )
-            write(
-                "src/area/BUILD.gn",
-                """
-                bazel_test_suite("bazel_tests") {
-                  target_tests = [ "//src/area:area_tests" ]
-                }
-                group("tests") {
-                  testonly = true
-                  deps = [ ":bazel_tests" ]
-                }
-                """,
-            )
-            write(
-                "src/area/pkg/BUILD.gn",
-                """
-                group("tests") {
-                  testonly = true
-                  deps = [ ":foo_test($host_toolchain)" ]
-                }
-                rustc_test("foo_test") {}
-                """,
-            )
-            write(
-                "src/area/preexisting/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [],
-                )
-
-                rustc_test(
-                    name = "existing_test",
-                )
-
-                rustc_test(
-                    name = "second_test",
-                )
-                """,
-            )
-            write(
-                "src/area/dual/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [],
-                )
-
-                host_rustc_test(
-                    name = "dual_host_test",
-                )
-
-                rustc_test(
-                    name = "dual_device_test",
-                )
-                """,
-            )
-            write(
-                "src/hostarea/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":hostarea_test"],
-                )
-
-                host_rustc_test(
-                    name = "hostarea_test",
-                )
-                """,
-            )
-            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
-            )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    tmpdir,
-                    "update-ref",
-                    "refs/remotes/origin/main",
-                    "HEAD",
-                ],
-                check=True,
-            )
-
-            env = dict(os.environ)
-            env["PLANTER_WORKDIR"] = tmpdir
-            env["PLANTER_TARGET_DIR"] = "src/area/pkg"
-            env["PLANTER_TARGET_DIRS"] = "src/area/pkg"
-            env["PLANTER_CHANGE_BASE"] = "HEAD"
-            env["PLANTER_SKIP_FETCH"] = "1"
-            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
-            env.pop("PLANTER_CHANGED_FILES", None)
-            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
-
-            def run_layout_check(target_dir="src/area/pkg"):
-                local_env = dict(env)
-                local_env["PLANTER_TARGET_DIR"] = target_dir
-                local_env["PLANTER_TARGET_DIRS"] = target_dir
-                out = subprocess.check_output(
-                    [layout_sh], env=local_env, text=True
-                )
-                return json.loads(out)
-
-            # 1. tests = [] (even with a comment) triggers implicit_test_suite ERROR.
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [],  # Include all tests in the package.
-                    visibility = ["//src/area:__pkg__"],
-                )
-
-                rustc_test(
-                    name = "foo_test",
-                )
-                """,
-            )
-            f1 = [
-                f
-                for f in run_layout_check()
-                if f.get("category") == "implicit_test_suite"
-            ]
-            self.assertEqual(len(f1), 1)
-            self.assertEqual(f1[0]["severity"], "error")
-            self.assertIn('tests = [":foo_test"]', f1[0]["remediation"])
-
-            # 2. Omitting tests triggers implicit_test_suite ERROR.
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    visibility = ["//src/area:__pkg__"],
-                )
-
-                rustc_test(
-                    name = "foo_test",
-                )
-                """,
-            )
-            f2 = [
-                f
-                for f in run_layout_check()
-                if f.get("category") == "implicit_test_suite"
-            ]
-            self.assertEqual(len(f2), 1)
-            self.assertEqual(f2[0]["severity"], "error")
-            self.assertIn('tests = [":foo_test"]', f2[0]["remediation"])
-
-            # 3. Explicit tests = [":foo_test"] on a new test_suite passes cleanly.
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":foo_test"],
-                    visibility = ["//src/area:__pkg__"],
-                )
-
-                rustc_test(
-                    name = "foo_test",
-                )
-                """,
-            )
-            self.assertEqual(run_layout_check(), [])
-
-            # 4. Untouched pre-existing test_suite(tests = []) passes when only
-            # a non-test target is added/modified and no tests change.
-            write(
-                "src/area/preexisting/BUILD.bazel",
+                "src/dual_anc/child/BUILD.bazel",
                 """
                 load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
 
+                rustc_library(
+                    name = "child",
+                    srcs = ["lib.rs"],
+                )
+
+                rustc_test(
+                    name = "child_test",
+                    deps = [":child"],
+                    target_compatible_with = HOST_OS_CONSTRAINTS,
+                )
+                """,
+            )
+            unexp = cq_findings_of("unexported_bazel_test")
+            self.assertEqual(len(unexp), 1)
+            self.assertIn("wrap_host_rust_test", unexp[0]["remediation"])
+
+            # A new package `test_suite()` is flagged as unneeded.
+            write(
+                "src/dual_anc/child/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_library")
+
                 test_suite(
-                    name = "tests",
-                    tests = [],
+                    name = "host_tests",
+                    tests = [":child_test"],
                 )
 
                 rustc_library(
-                    name = "preexisting",
+                    name = "child",
                     srcs = ["lib.rs"],
                 )
 
-                rustc_test(
-                    name = "existing_test",
-                )
-
-                rustc_test(
-                    name = "second_test",
+                host_rustc_test(
+                    name = "child_test",
+                    deps = [":child"],
                 )
                 """,
             )
-            self.assertEqual(run_layout_check("src/area/preexisting"), [])
-
-            # 5. Adding a new test to a package with an existing empty test_suite:
-            # (a) leaving tests = [] fails with implicit_test_suite.
+            # New test_suite()s count anywhere in the change, not just in the target.
             write(
-                "src/area/preexisting/BUILD.bazel",
+                "src/area/BUILD.bazel",
                 """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+                # @bazel2gn:skip
+                test_suite(
+                    name = "area_tests",
+                    tests = ["//src/area/sub:sub_tests"],
+                )
 
                 test_suite(
-                    name = "tests",
+                    name = "more_tests",
                     tests = [],
                 )
 
-                rustc_test(
-                    name = "existing_test",
-                )
-
-                rustc_test(
-                    name = "second_test",
-                )
-
-                rustc_test(
-                    name = "new_test",
-                )
-                """,
-            )
-            f5a = run_layout_check("src/area/preexisting")
-            self.assertEqual(
-                [f["category"] for f in f5a], ["implicit_test_suite"]
-            )
-            self.assertIn(
-                'tests = [":existing_test", ":new_test", ":second_test"]',
-                f5a[0]["remediation"],
-            )
-
-            # (b) listing only `:new_test` while omitting `:existing_test` and `:second_test`
-            # fails with implicit_test_suite naming the missing existing tests.
-            write(
-                "src/area/preexisting/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
+                # "manual" keeps patterns from selecting it, so it's fine.
                 test_suite(
-                    name = "tests",
-                    tests = [":new_test"],
-                )
-
-                rustc_test(
-                    name = "existing_test",
-                )
-
-                rustc_test(
-                    name = "second_test",
-                )
-
-                rustc_test(
-                    name = "new_test",
+                    name = "grouped_tests",
+                    tests = ["//src/area/sub:sub_tests"],
+                    tags = ["manual"],
                 )
                 """,
             )
-            f5b = run_layout_check("src/area/preexisting")
+            unneeded = cq_findings_of("unneeded_test_suite")
             self.assertEqual(
-                [f["category"] for f in f5b], ["implicit_test_suite"]
-            )
-            self.assertIn(":existing_test", f5b[0]["message"])
-            self.assertIn(":second_test", f5b[0]["message"])
-
-            # (c) including all existing tests plus `:new_test` emits expanded_empty_test_suite
-            # instructing the coder to raise a disputed_findings comment for a human reviewer
-            # that agents must not resolve.
-            write(
-                "src/area/preexisting/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [
-                        ":existing_test",
-                        ":new_test",
-                        ":second_test",
-                    ],
-                )
-
-                rustc_test(
-                    name = "existing_test",
-                )
-
-                rustc_test(
-                    name = "second_test",
-                )
-
-                rustc_test(
-                    name = "new_test",
-                )
-                """,
-            )
-            f5c = run_layout_check("src/area/preexisting")
-            self.assertEqual(
-                [f["category"] for f in f5c], ["expanded_empty_test_suite"]
-            )
-            self.assertIn(
-                "CoderReport.disputed_findings", f5c[0]["remediation"]
-            )
-            self.assertIn("Agents must NEVER resolve", f5c[0]["remediation"])
-
-            # 6. Removing a test from a package with an existing empty test_suite:
-            # (a) keeping the removed test in tests = [...] fails with implicit_test_suite.
-            write(
-                "src/area/preexisting/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [
-                        ":existing_test",
-                        ":second_test",
-                    ],
-                )
-
-                rustc_test(
-                    name = "existing_test",
-                )
-                """,
-            )
-            f6a = run_layout_check("src/area/preexisting")
-            self.assertEqual(
-                [f["category"] for f in f6a], ["implicit_test_suite"]
-            )
-            self.assertIn(":second_test", f6a[0]["message"])
-
-            # (b) starting from the existing tests and removing `:second_test` emits
-            # expanded_empty_test_suite.
-            write(
-                "src/area/preexisting/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":existing_test"],
-                )
-
-                rustc_test(
-                    name = "existing_test",
-                )
-                """,
-            )
-            f6b = run_layout_check("src/area/preexisting")
-            self.assertEqual(
-                [f["category"] for f in f6b], ["expanded_empty_test_suite"]
-            )
-
-            # 7. cq_reachability remediation specifies explicit tests = [":foo_test"].
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test")
-
-                host_rustc_test(
-                    name = "foo_test",
-                    srcs = ["lib.rs"],
-                )
-                """,
-            )
-            cq_findings = json.loads(
-                subprocess.check_output([cq_reach_sh], env=env, text=True)
-            )
-            unexp = [
-                f
-                for f in cq_findings
-                if f.get("category") == "unexported_bazel_test"
-            ]
-            self.assertEqual(len(unexp), 1)
-            self.assertIn('tests = [":foo_test"]', unexp[0]["remediation"])
-            self.assertNotIn("tests = []", unexp[0]["remediation"])
-
-            # 8. Test binary wrapped by fuchsia_test_component + fuchsia_test_package
-            # is recognized as a packaged helper and does not require listing the
-            # private binary in test_suite(name = "tests").
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
-                load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_test_component", "fuchsia_test_package")
-                load("//build/bazel/rules/cc:defs.bzl", "cc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":pkg_test"],
-                    visibility = ["//src/area:__pkg__"],
-                )
-
-                cc_test(
-                    name = "pkg_test_bin",
-                    srcs = ["test.cc"],
-                )
-
-                fuchsia_test_component(
-                    name = "pkg_test_cmp",
-                    deps = [":pkg_test_bin"],
-                )
-
-                fuchsia_test_package(
-                    name = "pkg_test",
-                    test_components = [":pkg_test_cmp"],
-                )
-                """,
-            )
-            self.assertEqual(
+                sorted(
+                    (f["file"], f["line"], f["severity"])
+                    for f in unneeded
+                    # Part 2 added suites there too.
+                    if f["file"] != "src/area/sub/pkg/BUILD.bazel"
+                ),
                 [
-                    f
-                    for f in run_layout_check("src/area/pkg")
-                    if f["file"] == "src/area/pkg/BUILD.bazel"
+                    ("src/area/BUILD.bazel", 8, "warning"),
+                    ("src/dual_anc/child/BUILD.bazel", 4, "warning"),
                 ],
-                [],
             )
-
-            # 9. In a package with both host and device tests, a suite that
-            # lists only host tests isn't treated as a host suite, so omitting
-            # the device test is still flagged.
-            write(
-                "src/area/dual/BUILD.bazel",
-                """
-                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [":dual_host_test"],
-                )
-
-                host_rustc_test(
-                    name = "dual_host_test",
-                )
-
-                rustc_test(
-                    name = "dual_device_test",
-                )
-                """,
-            )
-            f9 = [
-                f
-                for f in run_layout_check("src/area/dual")
-                if f.get("category") == "implicit_test_suite"
-            ]
-            self.assertEqual(len(f9), 1)
-            self.assertIn('":dual_device_test"', f9[0]["message"])
-
-            # 10. A suite that only lists host tests counts as a host suite
-            # even without HOST_OS_CONSTRAINTS, so adding a Fuchsia-only
-            # target to it is flagged.
-            write(
-                "src/hostarea/BUILD.bazel",
-                """
-                load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
-                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test")
-
-                test_suite(
-                    name = "tests",
-                    tests = [
-                        ":device_pkg",
-                        ":hostarea_test",
-                    ],
-                )
-
-                host_rustc_test(
-                    name = "hostarea_test",
-                )
-
-                fx_package(
-                    name = "device_pkg",
-                )
-                """,
-            )
-            f10 = [
-                f
-                for f in run_layout_check("src/hostarea")
-                if f.get("category") == "fuchsia_target_in_host_test_suite"
-            ]
-            self.assertEqual(len(f10), 1)
-            self.assertIn("`:device_pkg`", f10[0]["message"])
+            self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
 
     def test_stacked_parent_commit_format_and_active_prereq_rebase_guard(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))
@@ -2870,6 +2202,145 @@ rustc_library(
             self.assertEqual(
                 pcl.with_relocated_target_dirs(tmpdir, ["src/old/pkg"]),
                 ["src/old/pkg", "src/new/pkg"],
+            )
+
+
+class BazelTestPatternTest(unittest.TestCase):
+    def test_pattern_matches(self):
+        self.assertTrue(pcl.bazel_test_pattern_matches("//foo/...", "//foo:t"))
+        self.assertTrue(
+            pcl.bazel_test_pattern_matches("//foo/...", "//foo/bar:t")
+        )
+        self.assertFalse(
+            pcl.bazel_test_pattern_matches("//foo/...", "//foobar:t")
+        )
+        self.assertTrue(pcl.bazel_test_pattern_matches("//...", "//foo:t"))
+        self.assertTrue(pcl.bazel_test_pattern_matches("//foo:t", "//foo:t"))
+        self.assertTrue(pcl.bazel_test_pattern_matches("//foo:foo", "@//foo"))
+        # `fx gen` rejects shorthand patterns, so they match nothing.
+        self.assertFalse(pcl.bazel_test_pattern_matches("//foo", "//foo:foo"))
+        self.assertFalse(pcl.bazel_test_pattern_matches("//foo:t", "//foo:u"))
+
+    def test_parse_and_select(self):
+        gn = textwrap.dedent(
+            """\
+            import("//build/bazel/bazel_test_suite.gni")
+
+            # bazel_test_suite("commented_out") { tests = [ "//nope/..." ] }
+            bazel_test_suite("bazel_tests") {
+              tests = [ "//src/foo/..." ]
+              exclude_tests = [
+                # TODO(https://fxbug.dev/585649932): Run the Bazel twin.
+                "//src/foo/twin:twin_test",
+              ]
+              tests += [ "//src/other:manual_test" ]
+            }
+
+            bazel_test_suite("legacy") {
+              host_tests = [ "//src/foo:host_tests" ]
+            }
+
+            bazel_test_suite("pb_tests") {
+              tests = [ "//src/pb/..." ]
+              exclude_tests = [ "//src/pb/skip/..." ]
+            }
+            """
+        )
+        groups = pcl.parse_bazel_test_pattern_groups(gn, "src/BUILD.gn")
+        self.assertEqual(
+            [(g.name, g.line) for g in groups],
+            [("bazel_tests", 4), ("pb_tests", 17)],
+        )
+        suite, pb = groups
+        self.assertEqual(
+            suite.tests, ("//src/foo/...", "//src/other:manual_test")
+        )
+        self.assertEqual(pb.exclude_tests, ("//src/pb/skip/...",))
+        self.assertEqual(suite.gn_label, "//src:bazel_tests")
+
+        self.assertEqual(
+            pcl.bazel_test_selection(groups, "//src/foo/bar:t"), ([suite], [])
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(groups, "//src/foo/twin:twin_test"),
+            ([], [suite]),
+        )
+        # Recursive patterns skip "manual" tests, but labels include them.
+        self.assertEqual(
+            pcl.bazel_test_selection(groups, "//src/foo:t", manual=True),
+            ([], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                groups, "//src/other:manual_test", manual=True
+            ),
+            ([suite], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(groups, "//src/pb/skip:t"), ([], [pb])
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(groups, "//src/pb:t"), ([pb], [])
+        )
+
+    def test_nearest_bazel_test_suite_for_package(self):
+        groups = pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("a") { tests = [ "//src/x/..." ] }',
+            "src/BUILD.gn",
+        ) + pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("b") { tests = [ "//src/foo/..." ] }',
+            "src/foo/BUILD.gn",
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(
+                groups, "src/foo/bar"
+            ).name,
+            "b",
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(groups, "src/baz").name,
+            "a",
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(groups, "tools/x")
+        )
+        # A deeper suite that only lists a label doesn't beat the area suite
+        # that covers the package.
+        groups += pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("c") { tests = [ "//src/foo/bar:only_test" ] }',
+            "src/foo/bar/BUILD.gn",
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(
+                groups, "src/foo/bar/baz"
+            ).name,
+            "b",
+        )
+
+    def test_find_bazel_test_pattern_groups(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            os.makedirs(os.path.join(tmpdir, "src/foo"))
+            with open(os.path.join(tmpdir, "src/foo/BUILD.gn"), "w") as f:
+                f.write(
+                    'bazel_test_suite("t") { tests = [ "//src/foo/..." ] }\n'
+                )
+            # Untracked files count too: a migration may add the area BUILD.gn.
+            # fuchsia.git ignores /vendor/, so vendor/google is grepped as its
+            # own repository.
+            with open(os.path.join(tmpdir, ".gitignore"), "w") as f:
+                f.write("/vendor/\n")
+            vg = os.path.join(tmpdir, "vendor/google")
+            os.makedirs(os.path.join(vg, "foo"))
+            subprocess.run(["git", "init", "-q", vg], check=True)
+            with open(os.path.join(vg, "foo/BUILD.gn"), "w") as f:
+                f.write(
+                    'bazel_test_suite("v") { tests = [ "//vendor/google/foo/..." ] }\n'
+                )
+            groups = pcl.find_bazel_test_pattern_groups(tmpdir)
+            self.assertEqual(
+                sorted(g.gn_label for g in groups),
+                ["//src/foo:t", "//vendor/google/foo:v"],
             )
 
 

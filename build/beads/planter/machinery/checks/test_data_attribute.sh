@@ -564,8 +564,8 @@ def check_host_rustc_test_data(text, d):
             (
                 "Move these labels from `data` to `test_data`. bazel2gn cannot translate "
                 "`test_data` on host_rustc_test, so mark the test `# @bazel2gn:skip` with an "
-                "explanatory comment (migration_sanity T3), export it via the area's aggregation "
-                "`test_suite()` (`host_tests`), and drop GN host_test_data targets above the "
+                "explanatory comment (migration_sanity T3), check that an area `bazel_test_suite()` "
+                "`tests` pattern selects it, and drop GN host_test_data targets above the "
                 "sentinel that no longer have GN consumers."
             ),
         )
@@ -635,8 +635,8 @@ def check_skipped_test_data_attr_on_host_test(text, d):
             f'Annotate `{rule}(name = "{name}")` itself with `# @bazel2gn:skip` '
             "and a brief explanatory comment, remove attribute-level "
             "`# @bazel2gn:skip` on `test_data` and any "
-            "`# @bazel2gn:raw_attribute:non_rust_deps`, export the test via "
-            f"the area's aggregation `test_suite()`, rerun `fx bazel2gn -d {d}`, "
+            "`# @bazel2gn:raw_attribute:non_rust_deps`, check that an area "
+            f"`bazel_test_suite()` `tests` pattern selects the test, rerun `fx bazel2gn -d {d}`, "
             "and remove hand-written `group(\"tests\")` or parent `:tests` "
             "wiring left without GN test targets."
         )
@@ -909,8 +909,8 @@ def check_gn_root_build_dir_outputs(d, change_base):
             rem = (
                 "Do not stage `host_test_data` `outputs` under `$root_build_dir` in "
                 f"{gn_rel}. Instead, annotate the Bazel host test target itself with "
-                "`# @bazel2gn:skip` and an explanatory comment (exporting it via the "
-                "area's aggregation `test_suite()` and removing the GN host test from `BUILD.gn`) "
+                "`# @bazel2gn:skip` and an explanatory comment (checking that an area "
+                "`bazel_test_suite()` pattern selects it and removing the GN host test from `BUILD.gn`) "
                 "so the test uses a single consistent `<dest_dir>/...` path without "
                 "runtime `.exists()` probing. If GN genuinely must still build a "
                 "separate host test, stage outputs under toolchain-scoped "
@@ -1052,8 +1052,8 @@ def check_dual_build_test_data_fallback(bazel_text, d, change_base):
         )
         rem = (
             "Annotate the Bazel host test target itself with `# @bazel2gn:skip` and an "
-            f"explanatory comment in {d}/BUILD.bazel (exporting it via the area's aggregation "
-            f"`test_suite()`), rerun `fx bazel2gn -d {d}`, and remove the GN host test "
+            f"explanatory comment in {d}/BUILD.bazel (checking that an area `bazel_test_suite()` "
+            f"pattern selects it), rerun `fx bazel2gn -d {d}`, and remove the GN host test "
             f"from {d}/BUILD.gn so {rel_file} uses a single consistent `<dest_dir>/...` "
             "path. Do NOT add runtime `.exists()` fallback probing or copy "
             "`host_test_data` into `$root_build_dir` (which fails variant CQ `gn gen`)."
@@ -1097,8 +1097,8 @@ def check_runtime_test_data_path_probing(bazel_text, d, change_base):
             f"Replace runtime `.exists()` fallback probing in {rel_file} with a single "
             "consistent `<dest_dir>/...` path matching `host_test_data_files` / "
             f"`host_test_data_map`, annotate the Bazel host test in {d}/BUILD.bazel "
-            "with `# @bazel2gn:skip` and an explanatory comment (exporting it via the "
-            f"area's aggregation `test_suite()`), and remove the GN host test from {d}/BUILD.gn "
+            "with `# @bazel2gn:skip` and an explanatory comment (checking that an area "
+            f"`bazel_test_suite()` pattern selects it), and remove the GN host test from {d}/BUILD.gn "
             "(do NOT copy `host_test_data` into `$root_build_dir`)."
         )
         _emit(

@@ -14,7 +14,7 @@
         },
         {
             "name": "inspect_gn_deps",
-            "description": "Batch-inspects one or more GN package directories in a single call (expanding foreach loops and local list vars): maps direct GN deps/test_deps/third_party crates to Bazel labels, flags external BUILD.bazel targets or exports_files() needing visibility/export updates, lists host-constrained direct deps (requiring HOST_OS_CONSTRAINTS) and missing Bazel packages, and locates the nearest ancestor BUILD.bazel test_suite.",
+            "description": "Batch-inspects one or more GN package directories in a single call (expanding foreach loops and local list vars): maps direct GN deps/test_deps/third_party crates to Bazel labels, flags external BUILD.bazel targets or exports_files() needing visibility/export updates, lists host-constrained direct deps (requiring HOST_OS_CONSTRAINTS) and missing Bazel packages, and reports the nearest GN bazel_test_suite() and which `tests` patterns select (or exclude) the package's Bazel tests.",
             "script_file": "inspect_gn_deps.sh",
             "allowed_roles": [
                 "coder",

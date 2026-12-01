@@ -209,24 +209,15 @@ into concise, idiomatic Bazel visibility expressions using these heuristics:
   visibility = ["//bundles/assembly:__subpackages__"]
   ```
 
-#### Case E: Test Targets and Test Suites
+#### Case E: Test Targets
 
-- **Condition:** Migrated test targets (both host tests and device tests) and
-  package `test_suite()` targets (`"tests"` or `"host_tests"`) integrated into
-  an area's aggregation `test_suite()` (e.g., `//tools:host_tests` or a
-  subsystem `test_suite()`).
-- **Rule:**
-  - Individual `*_test` targets (`fx_test`, `fx_unittest_package`,
-    `fx_test_component`, `host_rustc_test`, `host_go_test`, `rustc_test`,
-    `cc_test`, etc.) and any local sub-suites (`*_tests` included in `"tests"`
-    or `"host_tests"`) must NOT be referenced outside their package and always
-    remain package-private (omit `visibility`).
-  - Package `test_suite()` targets (`name = "tests"` or `name = "host_tests"`)
-    set `visibility = ["//<aggregation_package>:__pkg__"]` (e.g.,
-    `["//tools:__pkg__"]` or `["//src/sys:__pkg__"]`, never `:__subpackages__`
-    or `//visibility:public`). When a package defines both `"tests"` and
-    `"host_tests"`, reference both in the same `<aggregation_package>`
-    (`BUILD.bazel` file).
+- **Condition:** Migrated test targets (both host tests and device tests).
+- **Rule:** Individual `*_test` targets (`fx_test`, `fx_unittest_package`,
+  `fx_test_component`, `host_rustc_test`, `host_go_test`, `rustc_test`,
+  `cc_test`, etc.) stay package-private (omit `visibility`). The `tests`
+  patterns in GN `bazel_test_suite()` targets find them and build them as
+  top-level targets, so test selection needs no visibility. Don't add
+  `test_suite()` targets just to group tests for `tests.json`.
 
 #### Case F: Multi-Subsystem Cluster Grouping
 
@@ -299,8 +290,7 @@ into concise, idiomatic Bazel visibility expressions using these heuristics:
 | Current package + tests / sub-tools | `[":__subpackages__"]` |
 | All within same subsystem (`//src/foo/...`) | `["//src/foo:__subpackages__"]` |
 | Assembly Input Bundles | `["//bundles/assembly:__subpackages__"]` |
-| Individual `*_test` targets (and local `*_tests` sub-suites) | Omit `visibility` (always package-private) |
-| Package `test_suite()` (`tests` / `host_tests`) for aggregation `test_suite()` | `["//tools:__pkg__"]` (or aggregation package `:__pkg__`, never `:__subpackages__`) |
+| Individual `*_test` targets | Omit `visibility` (always package-private) |
 | 2-3 distinct subsystems | `["//src/subsys1:__subpackages__", "//src/subsys2:__subpackages__"]` |
 | 1-2 specific sibling packages | `["//src/foo/pkg_a:__pkg__", "//src/foo/pkg_b:__pkg__"]` |
 | Foundational library used tree-wide | `["//:__subpackages__"]` |

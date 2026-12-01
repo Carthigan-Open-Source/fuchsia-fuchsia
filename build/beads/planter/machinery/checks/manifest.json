@@ -105,12 +105,6 @@
             "enabled": true
         },
         {
-            "name": "test_suite_layout",
-            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, upward aggregation flow, host-configuration test_suite() compatibility, preservation of unrelated aggregation test_suite() entries across rebases, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite, upward_bazel_test_suite_ref, fuchsia_target_in_host_test_suite, unrelated_test_suite_entry_removed).",
-            "script_file": "test_suite_layout.sh",
-            "enabled": true
-        },
-        {
             "name": "build_verification",
             "description": "Runs `fx build`, GN rdeps, `fx lint`, `fx bazel build`, and host tests (build_failure_<step>, preexisting_failure_<step>).",
             "script_file": "build_verification.sh",
@@ -166,7 +160,7 @@
         },
         {
             "name": "cq_reachability",
-            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and aggregation test_suite(), and HEAD stacks cleanly without squashing prerequisite commits onto origin/main or composite dependency stack refs (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, squashed_prerequisite_commit, unstacked_depends_on_commit, prerequisite_bazel_targets_overwritten, upstream_rebase_conflict).",
+            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and the tests patterns of a wired GN bazel_test_suite(), flags new package test_suite() rollups, and checks that HEAD stacks cleanly without squashing prerequisite commits onto origin/main or composite dependency stack refs (unexported_bazel_test, unwired_bazel_test_suite, unneeded_test_suite, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, squashed_prerequisite_commit, unstacked_depends_on_commit, prerequisite_bazel_targets_overwritten, upstream_rebase_conflict).",
             "script_file": "cq_reachability.sh",
             "enabled": true
         },

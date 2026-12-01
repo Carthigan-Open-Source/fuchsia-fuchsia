@@ -310,37 +310,25 @@ re-uploading).
       contiguous footer block (`Bug:`, `Test:`, `Bazel-Migration-Target:`,
       `TAG:`, `Change-Id:`).
 
-5.  **Wire package `test_suite()` targets into an aggregation `test_suite()`
-    (never add per-package `bazel_test_suite()`).**
-    * Every package that defines Bazel test targets exposes them via a package
-      `test_suite(name = "tests" | "host_tests", tests = [":<test_target>",
-      ...], ...)` as the first target in `BUILD.bazel` (always listing explicit
-      test targets in `tests = [...]`, never `tests = []` or omitting `tests`,
-      without `# @bazel2gn:skip` (`bazel2gn` ignores `test_suite()`), and with
-      package-private individual `*_test` targets) and wires `"//<pkg>:tests"`
-      or `"//<pkg>:host_tests"` into the area's aggregation `test_suite()`. If
-      modifying an existing `test_suite()` that had an empty (or omitted)
-      `tests` attribute, add all existing test targets in the package to `tests
-      = [...]` in addition to any targets being added (or in the case of
-      removal, start from the existing test targets in the package and remove
-      the deleted entries), and raise a dispute/comment
-      (`test_suite_layout/expanded_empty_test_suite`) requesting that a human
-      ensure that all relevant tests have been included (agents must never
-      resolve that comment). When a package defines both `"tests"` and
-      `"host_tests"`, reference both in aggregation `test_suite()` targets in
-      the same aggregation package (same `BUILD.bazel` file), adding the
-      companion aggregation `test_suite()` there and in its `BUILD.gn`
-      `bazel_test_suite()` if only one type exists yet.
-    * Never add a per-package `bazel_test_suite("bazel_tests")` in an individual
-      package's `BUILD.gn`. If no existing aggregation `test_suite()` can be
-      found for the package's area, define the package `test_suite()` in
-      `BUILD.bazel` (omitting `visibility` until the aggregation package is
-      known; never guess an aggregation directory). In interactive sessions, ask
-      the user which aggregation `test_suite()` (or where a new one, with a
-      matching `bazel_test_suite()` in `BUILD.gn`, should be added if none
-      exists) the package's `test_suite()`(s) should be added to, and suggest
-      asking a member of //build/bazel/BAZEL_OWNERS if they do not know; in
-      unattended Planter runs, report the unresolved finding in
+5.  **Let area `bazel_test_suite()` patterns pick up Bazel tests (never add
+    per-package `bazel_test_suite()` or `test_suite()` targets).**
+    * Leaf tests in `BUILD.bazel` stay package-private and need no other wiring
+      when an area GN `bazel_test_suite()` already matches the package through
+      its `tests` patterns (for example `tests = [ "//src/foo/..." ]`). This is
+      the usual case.
+    * Many area suites still also list legacy `host_tests`/`target_tests` Bazel
+      `test_suite()` rollups. Those keep working until they're deleted, but
+      don't add tests to them or to the `test_suite()`s they list: the area's
+      `tests` pattern already finds new tests. When you rename or delete a test
+      that one of those `test_suite()`s lists, update or remove that entry too.
+    * If an area suite exists but its patterns don't cover the package, add a
+      `"//<pkg>/..."` pattern or the test label to its `tests`. Use
+      `exclude_tests` for matched tests that shouldn't run, such as GN/Bazel
+      twins that only GN should run for now.
+    * If no area suite exists or you can't tell which area should own the tests,
+      don't create one or invent an area boundary. Ask the user in interactive
+      sessions and suggest asking a member of //build/bazel/BAZEL_OWNERS if they
+      do not know; in unattended Planter runs, report the unresolved finding in
       `CoderReport.disputed_findings` and `summary` for the reviewer.
 
 6.  **Pass the model flags to Planter only as the user asks.**

@@ -56,8 +56,14 @@ the tool.
 -   **Line numbers shift.** `Apply` truncates at the sentinel before removing
     entries above it, and removes entries bottom-up. Keep that order.
 -   **Bazel labels look like GN labels.** `bazel_target` and
-    `bazel_test_suite`'s `host_tests` / `target_tests` often name the exact
-    synced target's Bazel twin; they must not block (see `IsBazelLabel`).
+    `bazel_test_suite`'s `tests` / `exclude_tests` / `host_tests` /
+    `target_tests` often name the exact synced target's Bazel twin; they must
+    not block (see `IsBazelLabel`).
+-   **Test patterns are per target.** An `exclude_tests` entry only cancels
+    the `tests` of the same `bazel_test_suite()`, so `patternGroup` keeps
+    them together.
+    Patterns are matched lazily in `Wired` rather than expanded, because
+    expanding `//src/...` would mean reading every `BUILD.bazel` below it.
 -   **Never edit a below-sentinel section of another directory.** bazel2gn
     owns it and regenerates it, so such references (including test groups
     bazel2gn generates from Bazel `test_suite`s) are always blockers, and

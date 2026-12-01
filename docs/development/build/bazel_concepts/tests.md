@@ -104,40 +104,26 @@ Hence, to define a Fuchsia-compatible host test in Bazel:
 
   [bazel_runfiles]: /build/bazel/BAZEL_RUNFILES.md
 
-- Use `test_suite()` instead of `filegroup()` to define groups of tests.
-  Test suites can depend on tests and other test suites.
-
-  Warning: Bazel skips tests from `test_suite`s if they are incompatible
-  with the current configuration. See
-  [Bazel test compatibility](#bazel-test-compatibility) for more details.
+- Don't define `test_suite()` or `filegroup()` targets to group tests for
+  `tests.json`. `fx gen` finds tests from patterns instead (see the next
+  section).
 
 ## Exporting Bazel host tests to fx test and infra builders {#exporting-bazel-host-tests-to-fx-test-and-infra-builders}
 
 Defining the `host_xxx_test()` target alone will **NOT** make it visible to
 `fx test` and, more importantly, to infra builders.
 
-To make a Bazel host test visible to `fx test` and infra builders, expose a
-`"host_tests"` [package `test_suite()` target][package_test_suites], include
-that package suite in an area
-[aggregation `test_suite()` target][aggregation_test_suite_targets], reference
-the aggregation suite from a `bazel_test_suite()` in the same directory's
-`BUILD.gn`, and add that target to `group("tests")` in GN. Setting `tests = []`
-on the package `test_suite()` is recommended when every test in the package
-belongs to that suite; if the package has both host and device tests, define
-both `"host_tests"` and `"tests"` and list each suite's tests explicitly. For
-example:
+To make a Bazel host test visible to `fx test` and infra builders, define it in
+a package that a GN `bazel_test_suite()` covers with a recursive pattern in its
+`tests` list. Each area usually has one such target in its root `BUILD.gn`,
+added to `group("tests")`, so a new test in an existing area needs no other
+wiring. The test doesn't need any `visibility`. For example:
 
 `//src/foo/lib/parser/BUILD.bazel`:
 
 ```bazel
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
-
-test_suite(
-    name = "host_tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/foo:__pkg__"],
-)
 
 host_rustc_test(
     name = "parser_test",
@@ -147,28 +133,14 @@ host_rustc_test(
 )
 ```
 
-`//src/foo/BUILD.bazel`:
-
-```bazel
-test_suite(
-    name = "foo_host_tests",
-    tests = [
-        "//src/foo/lib/parser:host_tests",
-        "//src/foo/util:host_tests",
-    ],
-)
-```
-
 `//src/foo/BUILD.gn`:
 
 ```gn
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
-  host_tests = [
-    # This references the target in BUILD.bazel.
-    "//src/foo:foo_host_tests",
-  ]
+  # Finds every host_test() and fx_test() in and below //src/foo.
+  tests = [ "//src/foo/..." ]
 }
 
 group("tests") {
@@ -191,8 +163,8 @@ below.
 
 ### Best practices
 
-For style and best practices on structuring Bazel tests and `test_suite()`
-targets, see [Tests and test suites][bazel_tests_style_guide]. For how
+For style and best practices on defining Bazel tests and connecting them to
+GN, see [Tests and test suites][bazel_tests_style_guide]. For how
 `bazel_test_suite()` connects into the GN test graph and what to do when
 migrating tests from GN, see
 [Hooking Bazel tests into the GN test graph](#gn-test-graph).
@@ -299,33 +271,13 @@ otherwise.
 
 ## Exporting Bazel device tests to `fx test` and infra builders
 
-Like host tests, expose device tests from their package via a `"tests"`
-[package `test_suite()` target][package_test_suites], group those into an area
-[aggregation `test_suite()` target][aggregation_test_suite_targets], list
-the aggregation suite in `target_tests` on a GN `bazel_test_suite()` in the
-same directory, and add that target to `group("tests")` in GN (see
-[Hooking Bazel tests into the GN test graph](#gn-test-graph)):
-
-`//src/foo/BUILD.gn`:
-
-```gn
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("bazel_tests") {
-  target_tests = [
-    # This references the aggregation test_suite() in //src/foo/BUILD.bazel.
-    "//src/foo:foo_tests",
-  ]
-}
-
-group("tests") {
-  testonly = true
-  deps = [
-    ":bazel_tests",
-    ...
-  ]
-}
-```
+Device tests are exported the same way as host tests: a GN
+`bazel_test_suite()` whose `tests` patterns cover the test's package, added to
+`group("tests")` in GN (see
+[Hooking Bazel tests into the GN test graph](#gn-test-graph)). The same
+`bazel_test_suite()` can cover both host and device tests. `fx gen` tells them
+apart by rule kind: `fx_test()` targets are device tests and `host_test()`
+targets are host tests.
 
 Device tests are tracked separately from host tests because they are queried
 and built in the `fuchsia_platform` Bazel configuration, rather than the host
@@ -351,132 +303,90 @@ Bazel invocation could otherwise delete files that these consumers need.
 GN and Ninja are still the entrypoint to the build (especially in infra; in
 some local workflows, such as running a single Bazel test with `fx test`, the
 build invokes Bazel directly), so any Bazel test target must be visible to GN
-for the build and `tests.json` to include it. Every Bazel test must be
-reachable from a GN target that builders already reach:
+for the build and `tests.json` to include it. Every Bazel test must be covered
+by a `bazel_test_suite()` that builders already reach:
 
 ```none
 fx_test() / host_xxx_test()          (package BUILD.bazel)
-  <- package test_suite()            (package BUILD.bazel: "tests" / "host_tests")
-  <- aggregation test_suite()        (area BUILD.bazel, e.g. "foo_tests")
-  <- bazel_test_suite()              (area BUILD.gn)
+  <- bazel_test_suite(tests = ["//src/foo/..."])   (area BUILD.gn)
   <- group("tests")                  (area BUILD.gn)
   <- area groups such as //src:tests, then builder groups in //bundles/buildbot
 ```
 
-No presubmit check verifies that a Bazel test has this path. If any link in
-this path is missing, `fx gen` and `fx build` succeed without any warning, and
-the test is silently neither built nor run in infra. After adding a test,
-include its GN test group in your build (for example, with
-`fx add-test //src/foo:tests`, or by passing `--with-test //src/foo:tests` or
-`--with //bundles/buildbot/...` to `fx set` and running `fx gen`), and check
-that the test's label (which starts with `@`) appears in
+During `fx gen`, the build runs a `bazel query` for every `host_test()` and
+`fx_test()` that the `tests` patterns match, and adds them to `tests.json`.
+`fx gen` fails if a `tests` or `exclude_tests` entry matches no tests, or if it
+names a `test_suite()`. It reruns whenever an existing `BUILD.bazel` file
+under the patterns changes, so a new test in an existing package shows up in
+`tests.json` on the next `fx build`. After adding a new `BUILD.bazel` file,
+run `fx gen` yourself.
+
+To check that a test is wired up, include its area's GN test group in your
+build (for example, with `fx add-test //src/foo:tests`, or by passing
+`--with-test //src/foo:tests` or `--with //bundles/buildbot/...` to `fx set`),
+and check that the test's label (which starts with `@`) appears in
 `out/default/tests.json`. Do this with a build configuration the test should
 run in, because Bazel also silently skips tests that are
 [incompatible](#bazel-test-compatibility) with the current configuration.
 
-Builders can also include device tests through a `product_bundle_test_group()`
-in `//bundles/buildbot`, which runs the tests it reaches against a specific
-product bundle instead of the builder's default one. This is an additional
-mechanism; tests reached this way still need a `bazel_test_suite()`.
+Builders can also include tests through a `product_bundle_test_group()` in
+`//bundles/buildbot`, which runs the tests it reaches against a specific
+product bundle instead of the builder's default one. A group reaches
+`bazel_test_suite()` targets through its `target_tests` and `host_tests`.
+Walking `target_tests` only keeps device tests, and walking `host_tests` only
+keeps host tests.
 
 ### Recommended layout
 
-[Tests and test suites][bazel_tests_style_guide] defines the full style rules
-for structuring Bazel tests and `test_suite()` targets. At a high level, test
-suites connect to GN in three layers while GN still drives the build:
+[Tests and test suites][bazel_tests_style_guide] defines the full style rules.
+At a high level:
 
-- **Expose a [package `test_suite()` target][package_test_suites] in each
-  package that has tests.** Name it `"tests"` for device tests or `"host_tests"`
-  for host tests, keep individual `*_test` targets private (default) to the
-  package, and set the suite's `visibility` to the area package that aggregates
-  it (using `:__pkg__`, never `:__subpackages__`). Setting `tests = []` is
-  recommended when every test in the package belongs to that suite, as it
-  automatically includes all tests in the package; if the package has both
-  device and host tests, define both `"tests"` and `"host_tests"` and list each
-  suite's tests explicitly. Don't include tests or `test_suite()` targets from
-  subpackages in a package's `test_suite()`.
+- **Define tests in the package that they test, with no extra wiring.** Keep
+  `*_test` targets private (the default). Don't define package or area
+  `test_suite()` targets for `tests.json`, and don't add `visibility` to tests
+  so that something else can reach them.
 
-  Note: This is an intentional departure from the structure used in the GN
-  build.
-
-- **Group package suites in an area aggregation `test_suite()`, paired with one
-  `bazel_test_suite()` in the same directory's `BUILD.gn`.** Keep aggregation
-  packages as few as is reasonable, and don't recreate GN's pattern of a
-  `tests` group in every intermediate directory. Pick the level at which
-  developers add packages and at which `OWNERS` approve them. For example, use
-  `//src/connectivity/bluetooth` rather than `//src/connectivity`, so adding a
-  new Bluetooth package doesn't need approval from connectivity-wide owners.
-  Name the aggregation `test_suite()` after its scope (ending in
-  `"tests"` or `"host_tests"`), list only package `test_suite()` targets in it,
-  and reference it with a full `//` label from `bazel_test_suite()` in the
-  matching `BUILD.gn`. Reference `"tests"` and `"host_tests"` test suites from
-  the same package in aggregation `test_suite()` targets in the same aggregation
-  package (same `BUILD.bazel` file):
-
-  `//src/foo/bar/BUILD.bazel`:
-
-  ```bazel
-  test_suite(
-      name = "tests",
-      tests = [],  # Include all tests in the package.
-      visibility = ["//src/foo:__pkg__"],
-  )
-
-  # Private *_test target(s) in this package.
-  ...
-  ```
-
-  `//src/foo/BUILD.bazel`:
-
-  ```bazel
-  test_suite(
-      name = "foo_tests",
-      tests = [
-          "//src/foo/bar:tests",
-          "//src/foo/baz:tests",
-      ],
-  )
-  ```
-
-  `//src/foo/BUILD.gn`:
+- **Give each area one `bazel_test_suite()` with a recursive pattern.** Put it
+  in the area's root `BUILD.gn`, name it `"bazel_tests"`, and add it to
+  `group("tests")`. Pick the level at which developers add packages and at
+  which `OWNERS` approve them. For example, use `//src/connectivity/bluetooth`
+  rather than `//src/connectivity`, so that owners of the area decide what runs
+  there. Don't recreate GN's pattern of a `tests` group in every intermediate
+  directory.
 
   ```gn
   import("//build/bazel/bazel_test_suite.gni")
 
   bazel_test_suite("bazel_tests") {
-    target_tests = [ "//src/foo:foo_tests" ]
-  }
-
-  group("tests") {
-    testonly = true
-    deps = [
-      ":bazel_tests",
-      ...
-    ]
+    tests = [ "//src/foo/..." ]
   }
   ```
 
-- **Add new packages to an existing area aggregation suite when one exists;
-  otherwise agree on an area directory with its owners** and add the
-  aggregation `test_suite()` and `bazel_test_suite()` there. If an area's
-  aggregation `BUILD.bazel` already defines an aggregation `test_suite()` for
-  only one test type (for example, device tests), add the companion aggregation
-  `test_suite()` to that same `BUILD.bazel` file and reference it from that
-  directory's `BUILD.gn` `bazel_test_suite()` so that `"tests"` and
-  `"host_tests"` from the same package stay in the same aggregation package.
-  Older area suites such as `//tools:host_tests` still list some individual test
-  targets directly; leave existing entries alone, and expose a package
-  `test_suite()` for newly added or migrated packages.
+- **Use `exclude_tests` or `tags = ["manual"]` for exceptions.** List a test or
+  pattern in `exclude_tests` (with a comment explaining why) when an area
+  shouldn't run it. Tag a test `"manual"` when no pattern should pick it up,
+  such as a test that another test depends on. Listing a manual test by label
+  in `tests` still includes it. The tag only works if it ends up on the
+  `fx_test()` or `host_test()` rule. `host_rustc_test()`, `host_go_test()` and
+  `host_cc_test()` don't forward `tags` to their `host_test()` yet, so use
+  `exclude_tests` for those.
 
-- **Keep host and device tests apart.** Put device test suites only in
-  `target_tests`, and host test suites only in `host_tests`, and don't mix host
-  and device tests inside any Bazel `test_suite()`. Doing so will fail the
-  build and/or silently drop tests.
+- **Only list tests under the suite's own directory.** A `bazel_test_suite()`
+  in `//src/foo/BUILD.gn` should list `//src/foo/...`, so new tests anywhere
+  under `//src/foo` run without editing it. The exception is an opt-in subset
+  that a narrower group runs, such as stress tests or tests that need Fxfs;
+  list just that subset.
 
-- **Hook each aggregation `test_suite()` into the GN test graph once.**
-  Reaching the same Bazel test suite from two `bazel_test_suite()` targets
-  doesn't run its tests twice (identical `tests.json` entries are merged),
-  but it makes the layout harder to follow.
+- **Only exclude a nested directory when its tests shouldn't run with the
+  parent.** A nested `bazel_test_suite()` is useful when some builds include it
+  but not its parent. The parent's pattern can still cover its tests, since
+  identical `tests.json` entries are merged. List the nested directory in the
+  parent's `exclude_tests` only if some build includes the parent without the
+  nested suite and those tests shouldn't run there, e.g. because the nested
+  suite is behind a GN `if`.
+
+- **Don't use `host_tests` or `target_tests`.** These older
+  `bazel_test_suite()` arguments take `test_suite()` labels and are deprecated.
 
 ### When migrating tests from GN {#migrating-gn-tests}
 
@@ -484,16 +394,14 @@ Note: This section only applies when you move existing GN targets to Bazel.
 
 - **Don't keep a `BUILD.gn` just to hook Bazel tests into GN.** If every target
   in a directory moved to Bazel and no GN target depends on it, delete its
-  `BUILD.gn`, remove the deleted directory's `:tests` group from the parent
-  `BUILD.gn`, and add the package's `test_suite()` to the area's aggregation
-  `test_suite()`. Even when `BUILD.gn` stays behind for targets that still have
-  GN dependents (see [Testing libraries in both build
-  systems](#tests-in-both-build-systems)), hook the Bazel test suites through
-  the area's aggregation `test_suite()`, not a per-directory
-  `bazel_test_suite()`. `bazel2gn` ignores `test_suite()` targets, so they
-  don't generate conflicting `group()` targets in a synced `BUILD.gn`. If a GN
-  target still depends on the directory's `:tests` or `:host_tests` group,
-  define that `group()` by hand above the `bazel2gn` sentinel.
+  `BUILD.gn`, and remove the deleted directory's `:tests` group from the parent
+  `BUILD.gn`. If the area's `bazel_test_suite()` pattern covers the package,
+  its Bazel tests need no other wiring. Even when `BUILD.gn` stays behind for
+  targets that still have GN dependents (see [Testing libraries in both build
+  systems](#tests-in-both-build-systems)), rely on the area's pattern rather
+  than adding a per-directory `bazel_test_suite()`. If a GN target still
+  depends on the directory's `:tests` or `:host_tests` group, define that
+  `group()` by hand above the `bazel2gn` sentinel.
 
 - **Clean up references to deleted GN test targets.** Once a GN test target is
   removed (see [Testing libraries in both build
@@ -532,9 +440,9 @@ In practice:
   `host_go_test()`, `fx_unittest_package()`, `fx_package()` targets with
   `test_components` (with their `fx_test_component()`s and the `fx_test()` for
   them), and the `with_unit_tests`, `with_host_unit_tests`, and `test_deps`
-  attributes of Rust rules. Hook the Bazel test into the GN test graph as
-  described [above](#gn-test-graph), and list the generated GN copy in the GN
-  test groups that listed the original GN test.
+  attributes of Rust rules. Make sure an area's `bazel_test_suite()` covers
+  the Bazel test as described [above](#gn-test-graph), and list the generated
+  GN copy in the GN test groups that listed the original GN test.
 
 - **Device test packages get different names in GN.** A GN test package and its
   Bazel copy can't share a package name, because both are published to the same
@@ -682,8 +590,9 @@ the following advantages:
   targets in a given package", in which case Bazel will skip non-test targets
   automatically.
 
-- `<target_pattern>` can match `test_suite()` labels which can be convenient to
-  run a set of host tests repeatedly during development.
+- `<target_pattern>` can be a recursive pattern such as `//src/foo/...`, the
+  same pattern that the area's `bazel_test_suite()` uses, to run every host
+  test in an area.
 
 - `bazel test` caches test results, and will only re-run the tests impacted by
   your latest changes since the last invocation.
@@ -711,8 +620,8 @@ they are visible in `tests.json` by following the
 section above, otherwise they will **NOT** be continuously tested on infra.
 
 Infra builds Bazel tests using `fint`, which directly calls `bazel build` after
-running `ninja`, to build all Bazel tests that are listed in `bazel_test_suite`
-GN targets.
+running `ninja`, to build all Bazel tests that `bazel_test_suite` GN targets
+find.
 
 There is no explicit distinction between GN and Bazel-defined host tests when
 running them on infra test runners, or when collecting results. In particular,
@@ -832,7 +741,5 @@ For more information, see the [handling of incompatible targets][bazel_target_co
 When running a `test_suite()` or using a target pattern, developers must verify that
 the test(s) of interest are reported as `PASSED` (and not `SKIPPED`).
 
-[aggregation_test_suite_targets]: /docs/development/languages/bazel/style/tests.md#aggregation-test-suite-targets
 [bazel_target_compatible_with]: https://bazel.build/reference/be/common-definitions#common.target_compatible_with
 [bazel_tests_style_guide]: /docs/development/languages/bazel/style/tests.md
-[package_test_suites]: /docs/development/languages/bazel/style/tests.md#packages

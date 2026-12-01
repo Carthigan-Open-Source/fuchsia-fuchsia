@@ -828,7 +828,7 @@ def collect_non_visibility_dep_pkgs(pkg: str) -> set[str]:
 
 # Check whether an existing `<pkg>/BUILD.bazel` (already present with targets at `change_base`)
 # only has collateral edits needed by a downstream migration (such as `visibility`, `test_suite`
-# registration, or replacing legacy `HOST_CONSTRAINTS` with `HOST_OS_CONSTRAINTS`).
+# changes, or replacing legacy `HOST_CONSTRAINTS` with `HOST_OS_CONSTRAINTS`).
 def is_collateral_existing_bazel_edit(pkg: str) -> bool:
     if not pkg or not had_bazel_pkg_at_base(pkg):
         return False
@@ -2411,7 +2411,7 @@ def is_allowed_scope(path: str) -> bool:
         or norm.endswith((".bzl", ".gni", ".cml"))
     ) and references_in_scope_package_at_base(norm):
         # Collateral updates to an existing caller's BUILD.gn/BUILD.bazel (e.g. visibility,
-        # test_suite registration, or bazel_host_tool wiring) are allowed, but full migration of
+        # bazel_test_suite() patterns, or bazel_host_tool wiring) are allowed, but full migration of
         # an out-of-scope package (creating <pkg_dir>/BUILD.bazel or adding BAZEL2GN SENTINEL to
         # <pkg_dir>/BUILD.gn) is forbidden unless <pkg_dir> is in target_dirs or dependency_dirs.
         if pkg_dir and not pkg_dir.startswith(ALLOWED_GLOBAL_PREFIXES) and not pkg_dir.startswith("bundles/"):
@@ -2483,8 +2483,8 @@ def is_allowed_scope(path: str) -> bool:
     if norm in ALLOWED_GLOBAL_FILES:
         return True
     # Allow ancestor BUILD.gn / BUILD.bazel files of a collateral-modified package
-    # (e.g. wiring a pre-existing test in a dependency package into its ancestor
-    # test_suite when touching that dependency's BUILD.bazel triggers shac test parity).
+    # (e.g. editing the area bazel_test_suite() that covers a dependency package whose
+    # BUILD.bazel the change touches).
     if os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel") and pkg_dir:
         for ch_path in changed:
             ch_norm = ch_path.strip("/")
@@ -2729,8 +2729,10 @@ def is_bridge_stub_bazel_package(pkg: str) -> bool:
     return rule_calls > 0
 
 
-# Check whether a package's BUILD.bazel only defines test_suite() targets
-# (ancestor test-suite aggregation wiring rather than a migrated target package).
+# Check whether a package's BUILD.bazel only defines test_suite() targets that already
+# existed at the change base, i.e. the change at most deleted some of a legacy
+# aggregation package's test_suite()s. Patterns select tests now, so adding new
+# test_suite() wiring isn't collateral.
 def is_test_suite_only_bazel_package(pkg: str) -> bool:
     bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
     if not os.path.isfile(bz_path):
@@ -2758,7 +2760,29 @@ def is_test_suite_only_bazel_package(pkg: str) -> bool:
         if fn != "test_suite":
             return False
         rule_calls += 1
-    return rule_calls > 0
+    if not rule_calls:
+        return False
+    return _test_suite_names(git_out(["show", f"{change_base}:{pkg}/BUILD.bazel"])) >= (
+        _test_suite_names(ast.unparse(tree))
+    )
+
+
+def _test_suite_names(src: str) -> set[str]:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return set()
+    names = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "test_suite"
+        ):
+            for kw in node.keywords:
+                if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                    names.add(kw.value.value)
+    return names
 
 
 # Resolve migrated packages that belong directly to an assigned target directory
@@ -2788,7 +2812,7 @@ required_upstream_deps |= (
 
 # Check whether a modified BUILD.bazel outside target_dirs only performs an ancillary
 # edit (exports_files/header stub, surgical upstream repair, collateral visibility or
-# HOST_OS_CONSTRAINTS edit on an existing package, or ancestor test_suite wiring).
+# HOST_OS_CONSTRAINTS edit on an existing package, or test_suite() deletion).
 def _is_ancillary_only_bazel_edit(norm: str) -> bool:
     pkg = os.path.dirname(norm.strip("/"))
     if not pkg:
@@ -4236,7 +4260,7 @@ for rel_path, full_path in bazel_files:
                         remed += (
                             f", rename the target directly to `name = \"{new_t_name}\"` to "
                             "avoid a generic test binary name, and update any referencing "
-                            f"`test_suite` or wrapper targets to `:{new_t_name}`."
+                            f"wrapper targets or `exclude_tests` entries to `:{new_t_name}`."
                         )
                     else:
                         remed += "."
@@ -4509,8 +4533,8 @@ for rel_path, full_path in bazel_files:
         if w_bin in (f"{base_lib}-instrumented_test", f"{base_lib}_test") and w_name != expected_name:
             _emit(findings, "wrap_host_rust_test_naming", "error", rel_path, w_line, f"Target '{w_name}' (wrap_host_rust_test) wraps `{w_bin}` for "
                     f"`rustc_library_with_features(\"{base_lib}\")`, which should be named "
-                    f"`\"{expected_name}\"` instead of including the variant suffix or `_host_test`.", f"Rename `{w_name}` to `\"{expected_name}\"` in '{rel_path}' and update its "
-                    f"`host_tests` reference in `{pkg_dir}/BUILD.gn`.")
+                    f"`\"{expected_name}\"` instead of including the variant suffix or `_host_test`.", f"Rename `{w_name}` to `\"{expected_name}\"` in '{rel_path}' and update any "
+                    "`exclude_tests` entry that names it.")
 
     # Flag deprecated with_unit_tests / with_host_unit_tests / test_deps on rustc_* outside
     # //build/bazel/rules/rust/generate_unit_tests.bzl _ALLOWED_PACKAGES.
@@ -5233,7 +5257,7 @@ for rel_path, full_path in bazel_files:
                         f"'{t_name}' in '{rel_path}' (if `{t_name}` was split into `rustc_test` "
                         "+ `wrap_host_rust_test` solely to skip `HOST_OS_CONSTRAINTS`, collapse "
                         f"it back to `host_rustc_test(name = \"{t_name}\", ...)` and update any "
-                        "ancestor `test_suite` entry), then re-run "
+                        "`exclude_tests` entry that names it), then re-run "
                         f"`fx bazel2gn -d {pkg_dir}` so `bazel2gn` wraps `{t_name}` in "
                         "`if (is_host)` in BUILD.gn."
                     ),

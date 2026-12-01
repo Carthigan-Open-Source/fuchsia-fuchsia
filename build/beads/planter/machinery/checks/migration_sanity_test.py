@@ -1250,7 +1250,6 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
                 "gn_target_type_parity.sh",
                 "gn_attr_parity.sh",
                 "gn_dep_parity.sh",
-                "test_suite_layout.sh",
                 "bazel_minimality.sh",
                 "cq_reachability.sh",
             ):
@@ -1266,11 +1265,9 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
                     for f in res
                     if str(f.get("severity", "")).lower()
                     in ("error", "warning")
-                    # test_suite_layout emits expanded_empty_test_suite when expanding a
-                    # base empty `tests = []` suite for human confirmation; exclude that
-                    # and buildifier_format (when prebuilt buildifier is absent/differs).
-                    and f.get("category")
-                    not in ("expanded_empty_test_suite", "buildifier_format")
+                    # buildifier_format fires when the prebuilt buildifier is absent
+                    # or differs.
+                    and f.get("category") != "buildifier_format"
                 ]
                 self.assertEqual(blocking, [], f"{check_script}: {res}")
 
@@ -1639,6 +1636,53 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             missing_msgs = "\n".join(f["message"] for f in missing_err)
             for name in ("foo_helper", "consumer_of_helper", "friend_of_foo"):
                 self.assertIn(f"`//src/pkg:{name}`", missing_msgs, findings)
+
+
+class GnAttrParityAreaSuiteGuardTest(unittest.TestCase):
+    def _unrequested_conditions(self, guard_body: str) -> list[dict]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_gn = (
+                HEADER
+                + 'import("//build/bazel/bazel_test_suite.gni")\n\n'
+                + 'bazel_test_suite("tests") {\n'
+                + '  tests = [ "//src/area/..." ]\n'
+                + "}\n"
+            )
+            base = _init_repo(tmpdir, {"src/area/BUILD.gn": base_gn})
+            _write_file(
+                tmpdir,
+                "src/area/BUILD.gn",
+                base_gn[: -len("}\n")]
+                + "  if (is_asan) {\n"
+                + guard_body
+                + "  }\n"
+                + "}\n",
+            )
+            findings = _run_check_script(
+                "gn_attr_parity.sh",
+                tmpdir,
+                base,
+                "src/area",
+                ["src/area/BUILD.gn"],
+            )
+            return [
+                f
+                for f in findings
+                if f["category"] == "unrequested_gn_condition"
+            ]
+
+    def test_exclude_tests_guard_allowed(self):
+        self.assertEqual(
+            self._unrequested_conditions(
+                '    exclude_tests = [ "//src/area/foo:foo_test" ]\n'
+            ),
+            [],
+        )
+
+    def test_other_assignments_still_flagged(self):
+        self.assertEqual(
+            len(self._unrequested_conditions("    testonly = false\n")), 1
+        )
 
 
 if __name__ == "__main__":

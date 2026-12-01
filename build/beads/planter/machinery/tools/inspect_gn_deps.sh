@@ -11,7 +11,7 @@ set -euo pipefail
 # - External targets or exports_files() needing visibility/export updates
 # - Host-constrained direct dependencies (requiring HOST_OS_CONSTRAINTS)
 # - Missing in-scope or external BUILD.bazel packages
-# - Nearest ancestor BUILD.bazel test_suite for test wiring
+# - The GN bazel_test_suite() patterns that select the package's Bazel tests
 
 export PATH="${PATH:-}:${HOME:-}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -1003,32 +1003,33 @@ def inspect_gn_input_file(gn_input, caller_pkg, cache):
     }
 
 
-# Walk parent directories to find the nearest ancestor BUILD.bazel test_suite.
-def find_ancestor_test_suite(pkg_dir, cache):
-    cur = os.path.dirname(pkg_dir)
-    suite_rules = {"test_suite", "fuchsia_test_suite", "host_test_suite"}
-    while True:
-        info = load_bazel_package_info(cur, cache)
-        if info and not info.get("parse_error"):
-            suites = sorted(
-                tname
-                for tname, tmeta in info["targets"].items()
-                if tmeta["rule"] in suite_rules
-                or tname in ("tests", "host_tests", "target_tests")
-            )
-            if suites:
-                pkg_lbl = f"//{cur}" if cur else "//"
-                return {
-                    "bazel_build": info.get("build_file")
-                    or (f"{cur}/BUILD.bazel" if cur else "BUILD.bazel"),
-                    "package": pkg_lbl,
-                    "suite_targets": suites,
-                    "required_test_visibility": f"{pkg_lbl}:__pkg__",
-                }
-        if not cur:
-            break
-        cur = os.path.dirname(cur)
-    return None
+# Report how the package's Bazel tests reach tests.json: the nearest GN
+# `bazel_test_suite()` with `tests` patterns at or above the package, and whether
+# any pattern group covers the whole package. Tests need no `test_suite()` or
+# `visibility` for this.
+def find_bazel_test_selection(pkg_dir):
+    groups = pcl.find_bazel_test_pattern_groups(workdir)
+    # A made-up target name stands in for "every test in the package", so only
+    # recursive `//<dir>/...` entries match it.
+    selecting, excluding = pcl.bazel_test_selection(
+        groups, f"//{pkg_dir}:__planter_probe__"
+    )
+    nearest = pcl.nearest_bazel_test_suite_for_package(groups, pkg_dir)
+    return {
+        "nearest_bazel_test_suite": (
+            {
+                "gn_label": nearest.gn_label,
+                "gn_file": nearest.gn_file,
+                "line": nearest.line,
+                "tests": list(nearest.tests),
+                "exclude_tests": list(nearest.exclude_tests),
+            }
+            if nearest
+            else None
+        ),
+        "package_selected_by": [g.gn_label for g in selecting],
+        "package_excluded_by": [g.gn_label for g in excluding],
+    }
 
 
 # Match a requested GN target name against targets in dep_pkg/BUILD.bazel (including FIDL, bind, and ffx_plugin).
@@ -1280,9 +1281,7 @@ def inspect_target_package(pkg_dir, in_scope_set, cache):
                 inspect_gn_input_file(inp, bazel_pkg_dir, cache)
                 for inp in norm_inputs
             ],
-            "nearest_ancestor_test_suite": find_ancestor_test_suite(
-                bazel_pkg_dir, cache
-            ),
+            "bazel_test_selection": find_bazel_test_selection(bazel_pkg_dir),
         }
     )
     return result

@@ -4,10 +4,10 @@
 
 ## Overview
 
-This page provides style and best practices for defining and structuring tests
-and `test_suite()` targets in [`BUILD.bazel` files][build-files-guide] and
-connecting them to the GN build graph. The guidance on this page is in addition
-to the [common Bazel style guide and best practices][common-guide] and the
+This page provides style and best practices for defining tests in
+[`BUILD.bazel` files][build-files-guide] and connecting them to the GN build
+graph. The guidance on this page is in addition to the
+[common Bazel style guide and best practices][common-guide] and the
 [`BUILD.bazel` files style guide][build-files-guide]. For instructions on how
 to define, build, and run host and device test targets, see
 [Bazel tests][bazel-tests-guide].
@@ -15,72 +15,53 @@ to define, build, and run host and device test targets, see
 This page is part of the
 [Bazel style guide and best practices][style-guide-landing-page].
 
-## Test suite structure {:#test-suite-structure}
+## How Bazel tests reach tests.json {:#test-discovery}
 
-In Fuchsia's Bazel build graph, tests are organized and connected to the build
-in three layers:
+Bazel tests reach `tests.json`, and so `fx test` and infra builders, through
+pattern-based discovery:
 
-1. **Individual packages**: Each `BUILD.bazel` file defines private `*_test`
-   targets and exposes them via package `test_suite()` targets named `"tests"`
-   and/or `"host_tests"` (see [Defining tests and test suites in individual
-   packages][individual-packages]).
+* Each package defines its tests in its own `BUILD.bazel` file. It doesn't
+  define `test_suite()` targets for them, and the tests don't need any
+  `visibility`.
 
-2. **Aggregation packages**: Dedicated packages for an area or subsystem group
-   the package `test_suite()` targets from individual packages into
-   [aggregation `test_suite()` targets][aggregation-test-suite-targets] (for
-   example, `"bluetooth_tests"`).
+* Each area's `BUILD.gn` file has a `bazel_test_suite()` target whose `tests`
+  list holds a recursive pattern that covers the area, such as
+  `"//src/connectivity/bluetooth/..."`. The area's `group("tests")` depends on
+  it (see [Connecting Bazel tests to the GN build graph][connecting-to-gn]).
 
-3. **GN build graph integration**: While GN drives the overall build,
-   `bazel_test_suite()` targets in `BUILD.gn` reference the
-   [aggregation `test_suite()` targets][aggregation-test-suite-targets] in the
-   same directory so the tests are included in `tests.json` (see [Connecting
-   Bazel test suites to the GN build graph][connecting-to-gn]).
+* `fx gen` runs a `bazel query` to find every `host_test()` and `fx_test()`
+  that the patterns match, including tests defined by macros, and adds them to
+  `tests.json`. Host and device tests can be mixed: `fx gen` tells them apart
+  by rule kind.
 
-Individual tests MUST NOT be referenced outside the package in which they are
-defined, and packages do not recursively include tests or `test_suite()`
-targets from their subpackages. See [Why only expose `test_suite()`
-targets?][why-only-expose-test-suite-targets] for the rationale behind this
-structure.
+Adding a test to a package under an existing pattern needs no other wiring.
+`fx gen` reruns on the next `fx build` whenever an existing `BUILD.bazel` file
+under the patterns changes. After you add a new `BUILD.bazel` file, run
+`fx gen` yourself.
 
 ### Example
 
-Note: This example is currently hypothetical.
-**TODO([https://fxbug.dev/570694755][fxbug-570694755]{:.external}):** Update
-this after the Bluetooth tests are updated.
-
-`//src/connectivity/bluetooth/lib/packet-encoding/BUILD.bazel` (individual
-package):
+`//src/connectivity/bluetooth/lib/packet-encoding/BUILD.bazel`:
 
 ```bazel
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
+host_test(
+    name = "packet-encoding_host_test",
+    ...
 )
 
-# Private test target(s) automatically included in ":tests" above.
-...
-```
-
-`//src/connectivity/bluetooth/BUILD.bazel` (aggregation package):
-
-```bazel
-test_suite(
-    name = "bluetooth_tests",
-    tests = [
-        "//src/connectivity/bluetooth/lib/packet-encoding:tests",
-        ...
-    ],
+fx_test(
+    name = "packet-encoding_test",
+    ...
 )
 ```
 
-`//src/connectivity/bluetooth/BUILD.gn` (GN integration):
+`//src/connectivity/bluetooth/BUILD.gn`:
 
 ```gn
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
-  target_tests = [ "//src/connectivity/bluetooth:bluetooth_tests" ]
+  tests = [ "//src/connectivity/bluetooth/..." ]
 }
 
 group("tests") {
@@ -92,28 +73,22 @@ group("tests") {
 }
 ```
 
-## Defining and structuring Bazel tests and test suites
+## Defining Bazel tests
 
 ### Target names and visibility {:#target-names-and-visibility}
 
-* **Target names**: The names of test targets always end in `"_test"`. The names
-  of Bazel `test_suite()` targets should be or end in `"tests"` or
-  `"host_tests"` as appropriate.
+* **Target names**: The names of test targets always end in `"_test"`.
 
-* **Test target visibility**: Individual tests MUST NOT be referenced outside
-  the package in which they are defined. Test targets must always have
-  package-private visibility, which is generally the default (see [Target
-  visibility][target-visibility]).
+* **Test target visibility**: Leave test targets with package-private
+  visibility, which is generally the default (see [Target
+  visibility][target-visibility]). `fx gen` builds discovered tests as
+  top-level targets, so they don't need to be visible to the `BUILD.gn` file
+  or to any other package.
 
-* **`test_suite()` target visibility**: `test_suite()` targets should only be
-  visible to package(s) containing the
-  [aggregation `test_suite()` targets][aggregation-test-suite-targets] that
-  depend on them (in their `tests` attribute). Always use `:__pkg__` rather
-  than `:__subpackages__`.
-
-* **Referencing tests and `test_suite()` targets**: Tests and `test_suite()`
-  targets must only be referenced by `test_suite()` targets (in their `tests`
-  attribute). Do NOT put them in a `filegroup()` or similar.
+* **No rollup `test_suite()` targets**: Don't define package or area
+  `test_suite()` targets to get tests into `tests.json`, and don't put tests in
+  a `filegroup()` or similar. `bazel_test_suite()` rejects `test_suite()`
+  labels in its `tests` list.
 
 ### Give each fx_test() its own fx_package() {:#one-fx-test-per-fx-package}
 
@@ -140,9 +115,9 @@ Test targets can and should specify `target_compatible_with` as appropriate
 [`target_compatible_with`][target-compatible-with]).
 
 However, do not rely on [Bazel test compatibility][bazel-test-compatibility] to
-filter test targets and only run compatible ones. Specifically, do not group
-tests for different platforms in a single `test_suite()` (or `test_suite()`
-targets containing tests for different platforms in a single `test_suite()`).
+filter test targets and only run compatible ones. `fx gen` sends `host_test()`
+targets to the host configuration and `fx_test()` targets to the Fuchsia
+configuration based on their rule kind, not on `target_compatible_with`.
 
 Note: **TODO([https://fxbug.dev/540003943][fxbug-540003943]{:.external}):**
 Formalize this.
@@ -158,137 +133,31 @@ check enforces this.
 
 #### CPU architecture {:#cpu-architecture}
 
-Avoid defining separate tests or `test_suite()` targets for, for example, each
-CPU architecture where possible. Ideally, a single test target can be built for
-all CPU architectures.
+Avoid defining separate tests for, for example, each CPU architecture where
+possible. Ideally, a single test target can be built for all CPU
+architectures.
 
 In rare cases, there may be CPU architecture-specific tests, such as unit tests
 for a SIMD library written in assembly. In these cases, seek guidance from the
 Build team. (Once we have some experience with these scenarios, we can update
 this text.)
 
-### Defining tests and test suites in individual packages {:#packages}
+### Keeping a test out of tests.json {:#excluding-tests}
 
-#### Exposing package test_suite() targets
+There are two ways to keep a test that a pattern matches from running:
 
-Each Bazel package (`BUILD.bazel` file) should expose one or more package
-`test_suite()` targets that depend on the tests defined in that package (in the
-single `BUILD.bazel` file, not in any of its subpackages).
+* Add `tags = ["manual"]` to the test target. Like `bazel test`, recursive
+  patterns skip tests tagged `"manual"`. Use this for tests that should never
+  run on their own, such as a test target that another test depends on. A
+  `bazel_test_suite()` can still include a manual test by listing its label.
+  This only works if the tag ends up on the `fx_test()` or `host_test()` rule.
+  `host_rustc_test()`, `host_go_test()` and `host_cc_test()` don't forward
+  `tags` to their `host_test()` yet, so use `exclude_tests` for those.
 
-These targets should be named `"tests"` or `"host_tests"` depending on the
-target platform. All such `test_suite()` targets should be the first targets in
-a `BUILD.bazel` file, ideally immediately after `load()` and `package()`
-statements.
-
-Note: We can consider expanding the list of standard target names if a need
-arises, such as for differentiation by various
-[aggregation `test_suite()` targets][aggregation-test-suite-targets]. There may
-also be exceptions such as in the [SIMD library example
-above][cpu-architecture]; these should be discussed with the Build team.
-
-#### Including all tests in the package
-
-All tests defined in a Bazel package must be a dependency of one of the
-`test_suite()` targets in the same package. (In the future, this may change to
-"at least one".) This includes tests defined by macros used to define non-test
-targets.
-
-Note: **TODO:** Implement a query-based test to ensure this.
-
-If all tests in a package should be in a given `test_suite()`, specify an empty
-`tests` attribute with a comment noting that all tests in the package are
-included:
-
-```bazel
-test_suite(
-    name = "tests",
-    tests = [],  # Include all tests in the package.
-    visibility = [...],
-)
-```
-
-When possible, this is easier to maintain, requires one less step when adding
-tests, and ensures that a test is not missed.
-
-Do NOT use an empty `tests` attribute (`tests = []`) when a package contains
-tests that belong to different `test_suite()` targets (such as both Fuchsia and
-host tests), because `tests = []` includes every test in the package regardless
-of platform. Instead, define each `test_suite()` target (for example, `"tests"`
-and `"host_tests"`) and list each suite's tests explicitly.
-
-Note: In rare cases where a test target depends on another test target, it may
-be necessary to add `tags = ["manual"]` to the inner test target.
-
-#### Defining a default test_suite() in all packages
-
-Where possible, all `BUILD.bazel` files should have a `test_suite()` named
-`"tests"` or `"host_tests"` with an empty `tests` attribute (`tests = []`)
-regardless of whether they explicitly define tests. Each such `test_suite()`
-should be referenced from an appropriate
-[aggregation `test_suite()` target][aggregation-test-suite-targets].
-
-This ensures that any tests added to the package in the future - either
-explicitly or by a macro - will be included in the build graph. If we can
-enforce this, it also prevents forgetting to add a test to the build graph.
-
-The primary exceptions to this are packages that contain tests for both Fuchsia
-and host because it is not currently possible to use the same test target in
-both cases and thus the empty `tests` attribute mechanism cannot be used.
-
-Note: **TODO:** Consider how we might be able to use the same set of test
-targets.
-
-#### Modifying a test_suite() with an empty tests attribute
-
-When modifying an existing `test_suite()` whose `tests` attribute is either
-empty or not specified, you MUST ensure that all tests defined by the package
-are explicitly added to this or another `test_suite()` in the package. The only
-reason this should occur is if a package's tests are being divided among
-multiple `test_suite()` targets.
-
-#### Do not depend on subpackages
-
-Do not depend on tests or `test_suite()` targets in the package's subpackages.
-The exception is
-[aggregation `test_suite()` targets][aggregation-test-suite-targets], but a
-single package should generally not have both types of `test_suite()` targets.
-
-This is a departure from the common pattern in GN where `group("tests")`
-depended on all such targets in its subdirectories, which recursively did the
-same. We do NOT want to repeat that pattern in Bazel.
-
-### Aggregation test_suite() targets {:#aggregation-test-suite-targets}
-
-These `test_suite()` targets group package `test_suite()` targets from
-individual packages (for example, for an area or subsystem) and should have
-names that describe their scope and/or purpose. They should still end in
-`"tests"` or `"host_tests"` as appropriate. There may be more than one of each
-such target. As a hypothetical example, `"bluetooth_tests"` might apply to all
-products while `"bluetooth_le_tests"` might include additional tests to run on
-products that support Bluetooth LE.
-
-When a package defines both `"tests"` and `"host_tests"` `test_suite()` targets,
-they should generally be referenced in aggregation `test_suite()` targets in
-the same aggregation package (same `BUILD.bazel` file, such as
-`"bluetooth_tests"` and `"bluetooth_host_tests"`). If an area's aggregation
-`BUILD.bazel` currently defines only one of these aggregation `test_suite()`
-targets, add the companion aggregation `test_suite()` to that same
-`BUILD.bazel` file and reference it from that directory's `BUILD.gn`
-`bazel_test_suite()`.
-
-In general, packages (`BUILD.bazel` files) containing such
-[aggregation `test_suite()` targets][aggregation-test-suite-targets] should not
-themselves define other targets, especially test targets. For example,
-`//src/connectivity/bluetooth/`. (Note also that the `BUILD.gn` file only
-defines `group()` targets.)
-
-### Depending on the aggregation targets {:#depending-on-aggregation-targets}
-
-In the future, this section will describe optional further aggregation and
-inclusion in the test bundles for each product.
-
-For now, the existing dependencies to the GN tests `group()` targets that
-depend on the [`bazel_test_suite()` targets][connecting-to-gn] are used.
+* List the test, or a pattern that covers it, in the `bazel_test_suite()`'s
+  `exclude_tests`. Use this for area-level exceptions, such as a test that
+  still runs from GN while both build systems define it. Add a comment that
+  explains why the test is excluded.
 
 ### Rust unit tests {:#rust-unit-tests}
 
@@ -302,73 +171,50 @@ not, recommend a pattern.
 Note: **TODO:** If we decide to use this pattern, stop passing the macros'
 `visibility` attribute to the test targets.
 
-## Connecting Bazel test suites to the GN build graph {:#connecting-to-gn}
+## Connecting Bazel tests to the GN build graph {:#connecting-to-gn}
 
 Note: This section applies while GN is still driving the overall build.
 
-Targets defined with the `bazel_test_suite()` GN template should only reference
-[aggregation `test_suite()` targets][aggregation-test-suite-targets] defined in
-the same directory (in a `BUILD.bazel` file next to the `BUILD.gn` file). They
-must not reference individual tests.
+Each area has one `bazel_test_suite()` target, usually named `"bazel_tests"`,
+in the `BUILD.gn` file at the root of the area. Add it to that file's
+`group("tests")` so the existing GN test groups make it reachable from
+builders.
 
-Each [aggregation `test_suite()` target][aggregation-test-suite-targets] must
-be referenced in the appropriate field of a target defined by the
-`bazel_test_suite()` GN template in the same directory (in a `BUILD.gn` file
-next to the `BUILD.bazel` file) so that its tests are included in `tests.json`.
-Use full Bazel labels starting with `"//"` rather than relative `":"` labels
-(for example, `"//src/connectivity/bluetooth:bluetooth_tests"`), and reference
-the targets in the GN template's parameters as follows:
+The `tests` and `exclude_tests` lists accept two kinds of entries:
 
-* Targets whose names end in `"host_tests"`: `host_tests`
+* Recursive patterns such as `"//src/foo/..."`, which match every
+  `host_test()` and `fx_test()` in and below `//src/foo`, except those tagged
+  `"manual"`.
 
-* All others (ending in `"tests"`): `target_tests`
+* Test labels such as `"//src/foo:bar_test"`. Use full labels starting with
+  `"//"`. Labels of `test_suite()` targets are an error.
 
-## Appendix: Why only expose test_suite() targets? {:#why-only-expose-test-suite-targets}
+Other Bazel target patterns, such as `:all` or `:*`, aren't supported. `fx gen`
+fails if any entry in `tests` or `exclude_tests` matches no tests, so a typo or
+a stale entry doesn't silently drop tests.
 
-Advantages of only exposing `test_suite()` targets rather than individual tests
-include:
+Prefer one pattern for the whole area over a list of packages, so that new
+packages are covered without edits to the `BUILD.gn` file.
 
-* `visibility` only needs to be specified for the `test_suite()` target(s) and
-  not for every individual test target.
+The `host_tests` and `target_tests` arguments of `bazel_test_suite()`, which
+take `test_suite()` labels, are deprecated. Don't use them in new code.
 
-* This is especially relevant for macros such as Fuchsia's `rustc_*()` and
-  `ffx_plugin()` that support `with_host_unit_tests` and/or `with_unit_tests`
-  (see [Rust unit tests][rust-unit-tests]) because the `visibility` of the test
-  targets cannot be specified independent of the production target. If the
-  individual tests were referenced outside the Bazel package, the `visibility`
-  of the non-test target would need to include the Bazel package that depends on
-  the test.
+### Product bundle test groups {:#product-bundle-test-groups}
 
-* Which tests exist and what they are named is abstracted away from the
-  [aggregation `test_suite()` targets][aggregation-test-suite-targets].
-
-* There is no need for `OWNERS` approval for the package containing the
-  [aggregation `test_suite()` target(s)][aggregation-test-suite-targets] when
-  adding, renaming, or removing tests.
-
-* It is more likely that someone will remember to update `test_suite()`
-  target(s) in the same `BUILD.bazel` file than one (or multiple) somewhere
-  else in the tree.
-
-* Test inclusion can be handled automatically in some cases by specifying an
-  empty `tests` attribute (see [Defining tests and test suites in individual
-  packages][individual-packages] above).
+A `product_bundle_test_group()` finds the `bazel_test_suite()` targets that
+its `target_tests` and `host_tests` reach. Walking `target_tests` keeps only
+the device tests from those suites, and walking `host_tests` keeps only the
+host tests. Host tests that a group finds only run through that group, unless
+something outside every product bundle group also finds them.
 
 <!-- Reference links -->
 
-[aggregation-test-suite-targets]: #aggregation-test-suite-targets
 [bazel-test-compatibility]: /docs/development/build/bazel_concepts/tests.md#bazel-test-compatibility
 [bazel-tests-guide]: /docs/development/build/bazel_concepts/tests.md
 [build-files-guide]: build_files.md
 [common-guide]: common.md
 [connecting-to-gn]: #connecting-to-gn
-[cpu-architecture]: #cpu-architecture
 [fxbug-540003943]: https://fxbug.dev/540003943
-[fxbug-570694755]: https://fxbug.dev/570694755
-[individual-packages]: #packages
-[rust-unit-tests]: #rust-unit-tests
 [style-guide-landing-page]: README.md
 [target-compatible-with]: build_files.md#target-compatible-with
 [target-visibility]: build_files.md#target-visibility
-[why-only-expose-test-suite-targets]: #why-only-expose-test-suite-targets
-

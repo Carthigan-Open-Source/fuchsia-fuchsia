@@ -4059,7 +4059,7 @@ for pkg_dir in sorted(candidate_dirs):
                     f"Rename `{pt['rule']}` in '{brel}' to a globally unique package name "
                     f"such as `\"{suggested}\"` (or set `package_name = \"{suggested}\"`), "
                     f"re-run `fx bazel2gn -d {cur_pkg_dir}` if '{grel}' has a BAZEL2GN "
-                    "SENTINEL, and update `bazel_test_suite`, `group(\"tests\")`, and commit "
+                    "SENTINEL, and update any `bazel_test_suite` labels, `group(\"tests\")`, and commit "
                     "`Bazel-Migration-Target:` / `Test:` footers to match."
                 )
                 _emit(findings, "cross_tree_package_name_collision", "error", brel, pt["line"], msg, rem)
@@ -5322,11 +5322,11 @@ for pkg_dir in sorted(candidate_dirs):
                         + ", `fx_package`"
                         + f", and `fx_test(name = \"{pname}\", "
                         + ("create_no_exception_channel = True, " if has_no_exc else "")
-                        + f"...)` in '{bazel_rel}', and "
-                        f"wire `bazel_test_suite(\"bazel_tests\")` (`target_tests = "
-                        f"[\"//{pkg_dir}:{pname}\"]`) into `group(\"tests\")` in "
-                        f"'{gn_rel}' (guarded by `if (!is_asan)` when the test excludes "
-                        "`asan`)"
+                        + f"...)` in '{bazel_rel}' "
+                        f"(make sure an area `bazel_test_suite()` pattern covers '{pkg_dir}'; "
+                        "if the GN test was guarded by `if (!is_asan)`, add it to that "
+                        "suite's `exclude_tests` under `if (is_asan)`, since "
+                        "`bazel_test_suite` patterns don't filter by variant)"
                     )
             return (" Specifically: " + "; ".join(hints) + ".") if hints else ""
 
@@ -5502,8 +5502,8 @@ for pkg_dir in sorted(candidate_dirs):
                             + f" of '{bazel_rel}', and bazel2gn generates the GN copy of that test below the sentinel."
                         ), (
                             f"Delete `{gtmpl}(\"{gname}\")` from '{gn_rel}', re-run `fx bazel2gn -d {pkg_dir}`, list the generated GN "
-                            "test in `group(\"tests\")` and export the Bazel test through a package `test_suite()` wired into the "
-                            "nearest ancestor aggregation `test_suite()` (never add a per-package `bazel_test_suite()` in `BUILD.gn`; "
+                            "test in `group(\"tests\")`, and make sure the area `bazel_test_suite()` `tests` pattern selects the "
+                            "Bazel test (never add a per-package `bazel_test_suite()` in `BUILD.gn`; "
                             "see \"Testing libraries in both build systems\" in docs/development/build/bazel_concepts/tests.md). "
                             f"If the test is blocked by an out-of-scope external dependency, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) to leave "
                             f"'{pkg_dir}' unmigrated (`modified_files: []`), or report unavoidable local exceptions via "
@@ -5664,9 +5664,8 @@ for pkg_dir in sorted(candidate_dirs):
                         )
                     else:
                         tail_guidance = (
-                            " Export the Bazel test through a package `test_suite()` "
-                            "(`tests` or `host_tests`) wired into the nearest ancestor "
-                            "aggregation `test_suite()` (never add a per-package "
+                            " Make sure the area `bazel_test_suite()` `tests` pattern "
+                            "selects the Bazel test (never add a per-package "
                             f"`bazel_test_suite` in '{gn_rel}'). Do not partially "
                             f"migrate '{pkg_dir}': if `{gname}` is blocked by an "
                             "out-of-scope external dependency, revert the directory "
@@ -6849,10 +6848,9 @@ for pkg_dir in sorted(candidate_dirs):
                             f"`{base_pkg_name}-gn`) and `subpackages` intact, delete "
                             f"`{bname}` (and its companion device `fx_test`, "
                             "`fx_test_component`, `fx_component_manifest`, "
-                            "`fx_packaged_binary`, and device "
-                            f"`test_suite(name = \"tests\")`) from '{bazel_rel}' (and "
-                            "remove its `:tests` label from any ancestor `test_suite` "
-                            "or `bazel_test_suite`), or if migrating this device test "
+                            f"and `fx_packaged_binary`) from '{bazel_rel}' (and drop "
+                            "any label for it from `bazel_test_suite` lists), or if "
+                            "migrating this device test "
                             f"package was the only remaining work in '{pkg_dir}', "
                             "revert all edits (`modified_files: []`)."
                         )
@@ -6900,8 +6898,8 @@ for pkg_dir in sorted(candidate_dirs):
                         f"`fx_package` in '{bazel_rel}' also builds; both would publish the same test package."
                     ), (
                         f"Delete `{gtmpl}(\"{gname}\")` (and test executables only it used) from '{gn_rel}' and "
-                        f"expose the Bazel test in '{bazel_rel}' via a package `test_suite()` (`tests` or `host_tests`) "
-                        f"wired into the area's aggregation `test_suite()` (never add a per-package `bazel_test_suite` in '{gn_rel}')."
+                        f"make sure the area `bazel_test_suite()` `tests` pattern selects the Bazel test in '{bazel_rel}' "
+                        f"(never add a per-package `bazel_test_suite` in '{gn_rel}')."
                     ))
                 continue
             if gn_pkg_name.endswith("-gn") and gn_pkg_name[: -len("-gn")] in bazel_test_pkg_names:
@@ -7192,8 +7190,8 @@ for pkg_dir in sorted(candidate_dirs):
                         )
                         + " "
                         if ext_test_blockers
-                        else "Export the Bazel test through a package `test_suite()` (`tests`) wired into the nearest "
-                        f"ancestor aggregation `test_suite()` (never add a per-package `bazel_test_suite` in '{gn_rel}') "
+                        else "Make sure the area `bazel_test_suite()` `tests` pattern selects the Bazel test "
+                        f"(never add a per-package `bazel_test_suite` in '{gn_rel}') "
                         "and keep the GN copy in `group(\"tests\")`. "
                     )
                     + pkg_revert_guidance
@@ -7207,8 +7205,8 @@ for pkg_dir in sorted(candidate_dirs):
         # Flag unskipped Bazel device test targets whose same-package dependency closure
         # reaches an upstream external repository that cannot compile on Fuchsia when the
         # package is not dual-built. For dual-built packages cq_reachability gives the shared
-        # verdict (external_repo_incompatible_bazel_test_export when wired into an ancestor
-        # test_suite, external_repo_blocked_bazel_test_export INFO when left unexported).
+        # verdict (external_repo_incompatible_bazel_test_export when a bazel_test_suite pattern
+        # selects the test, external_repo_blocked_bazel_test_export INFO when it's excluded).
         def _check_unbuildable_ext_dep_device_tests():
             if pkg_dir not in target_dirs or not local_target_incompat_ext:
                 return
@@ -7227,8 +7225,8 @@ for pkg_dir in sorted(candidate_dirs):
                     f"transitively depends on external repository {joined_repos}, whose "
                     "upstream `BUILD.bazel` cannot compile under `--config=fuchsia_platform` "
                     "(missing Fuchsia FIDL/SDK deps in upstream third-party sources), "
-                    "causing `fx build` to fail on CQ builders when exported via a "
-                    f"`test_suite` / `bazel_test_suite`, and '{gn_rel}' has no "
+                    "causing `fx build` to fail on presubmit builders when a "
+                    f"`bazel_test_suite` pattern selects it, and '{gn_rel}' has no "
                     "`## BAZEL2GN SENTINEL`, so no generated GN copy of the test runs in CQ."
                 )
                 rem = (
@@ -7238,8 +7236,8 @@ for pkg_dir in sorted(candidate_dirs):
                     if _pcl_ext is not None
                     else (
                         f"Keep '{gn_rel}' dual-built with `{tname}` synced below "
-                        f"`## BAZEL2GN SENTINEL` (`fx bazel2gn -d {pkg_dir}`) and remove "
-                        f"`\"//{pkg_dir}:{tname}\"` from any ancestor `test_suite`."
+                        f"`## BAZEL2GN SENTINEL` (`fx bazel2gn -d {pkg_dir}`) and list "
+                        f"`\"//{pkg_dir}:{tname}\"` in the area suite's `exclude_tests`."
                     )
                 )
                 _emit(
@@ -9681,12 +9679,11 @@ for pkg_dir in sorted(candidate_dirs):
                     line,
                     f'Test target `{rule}(name = "{tname}")` is not restricted to its package.',
                     (
-                        # Callers outside the package (e.g. an ancestor test_suite) need a
-                        # narrow visibility: omitting it would trip visibility_audit
-                        # missing_target_visibility and cq_reachability's suite export.
+                        # Callers outside the package need a narrow visibility: omitting
+                        # it would trip visibility_audit missing_target_visibility.
                         "Replace `//visibility:public` with the narrow visibility of its "
-                        "external callers (e.g. `[\"//<ancestor>:__pkg__\"]` for an ancestor "
-                        "`test_suite`), as visibility_audit recommends."
+                        "external callers (e.g. `[\"//<caller>:__pkg__\"]`), as "
+                        "visibility_audit recommends."
                         if has_ext_rdeps
                         else "Omit `visibility` (defaulting to package-private) on internal "
                         "test plumbing targets."
@@ -9704,7 +9701,7 @@ for pkg_dir in sorted(candidate_dirs):
                 f"{re.sub(r'-instrumented$', '', crate_name)}-host-test",
             ):
                 hygiene(line, f"Host test wrapper `{tname}` does not follow the `<crate>_host_test` naming.",
-                        f"Rename it to `{crate_name}_host_test` and update the BUILD.gn host_tests reference.")
+                        f"Rename it to `{crate_name}_host_test` and update any references to it.")
 
     GENERIC_RUST_CRATE_NAMES = {
         "a", "bin", "bin_with_fake_time", "client", "common", "core", "driver",
@@ -9753,8 +9750,8 @@ for pkg_dir in sorted(candidate_dirs):
                         f"Rename `{rule}(name = \"{tname}\")` directly to a package-specific "
                         f"`name` (such as `\"<crate_name>_lib_test\"` or `\"<pkg>_test\"`) in "
                         f"'{bazel_rel}', remove `crate_name` (and any comment about GN "
-                        "`output_name`), and update any referencing `test_suite` or wrapper "
-                        "targets."
+                        "`output_name`), and update any references to it (wrapper targets or "
+                        "`bazel_test_suite` labels)."
                     ),
                 )
             continue
@@ -12510,8 +12507,8 @@ def _resolve_ws_label(raw_lbl, cur_pkg):
     return "", ""
 
 
-# Check filegroup targets grouping test binaries and redundant host-only `tests` suites.
-def _check_filegroup_and_test_suite_hygiene(bz_rel, pkg, tree):
+# Check filegroup targets that group test binaries.
+def _check_filegroup_test_grouping(bz_rel, pkg, tree):
     test_groupable_rules = {
         "go_test",
         "host_go_test",
@@ -12530,19 +12527,7 @@ def _check_filegroup_and_test_suite_hygiene(bz_rel, pkg, tree):
         "golden_test",
         "test_suite",
     }
-    host_only_test_rules = {
-        "driver_bind_bytecode_test",
-        "golden_test",
-        "host_go_test",
-        "host_rustc_test",
-        "host_cc_test",
-        "host_py_test",
-        "host_shac_test",
-        "host_test",
-        "wrap_host_rust_test",
-    }
     base_map = None
-    suites_in_pkg = {}
     for node in tree.body:
         if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)):
             continue
@@ -12587,62 +12572,14 @@ def _check_filegroup_and_test_suite_hygiene(bz_rel, pkg, tree):
                     bz_rel,
                     getattr(call, "lineno", 1),
                     f'Target `filegroup(name = "{tname}")` in \'{bz_rel}\' groups '
-                    f'test target(s) ({", ".join(test_srcs[:3])}) in `srcs`. Per '
-                    "Fuchsia's Bazel test style guide "
-                    "(`//docs/development/languages/bazel/style/tests.md`), test "
-                    "targets must only be referenced by `test_suite` targets via "
-                    "`tests`, not grouped in `filegroup` `srcs`.",
-                    f'Replace `filegroup(name = "{tname}", ...)` in \'{bz_rel}\' '
+                    f'test target(s) ({", ".join(test_srcs[:3])}) in `srcs`. GN '
+                    "`bazel_test_suite()` patterns find leaf tests directly, so tests "
+                    "don't need grouping, and a `filegroup` isn't a way to run them.",
+                    f'Delete `filegroup(name = "{tname}", ...)` from \'{bz_rel}\' '
+                    "and make sure an area `bazel_test_suite()` pattern covers the "
+                    "package. If something else needs this named group, replace it "
                     f'with `test_suite(name = "{tname}", tests = [...], '
-                    'tags = ["manual"])` (omitting `testonly = True`, and '
-                    'including `tags = ["manual"]` when grouping manual or '
-                    "unparameterized test binaries).",
-                )
-        elif rname == "test_suite" and isinstance(kws.get("tests"), ast.List):
-            members = [
-                elt.value
-                for elt in kws["tests"].elts
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            ]
-            suites_in_pkg[tname] = (getattr(call, "lineno", 1), members)
-
-    if "host_tests" in suites_in_pkg and "tests" in suites_in_pkg:
-        if base_map is None:
-            base_map = _parse_bazel_call_map(_git_show_base_file(bz_rel))
-        if "tests" not in base_map:
-            t_lineno, t_members = suites_in_pkg["tests"]
-            extra_host_members = []
-            all_host = bool(t_members)
-            for m_lbl in t_members:
-                r_pkg, r_name = _resolve_ws_label(m_lbl, pkg)
-                if (r_pkg, r_name) == (pkg, "host_tests"):
-                    continue
-                r_rule = (
-                    _get_pkg_bazel_targets_map(r_pkg).get(r_name, ("", ()))[0]
-                    if (r_pkg and r_name)
-                    else ""
-                )
-                if r_rule in host_only_test_rules:
-                    extra_host_members.append(m_lbl)
-                else:
-                    all_host = False
-                    break
-            if all_host and extra_host_members:
-                _emit(
-                    findings,
-                    "redundant_host_only_tests_suite",
-                    "error",
-                    bz_rel,
-                    t_lineno,
-                    f'`test_suite(name = "tests")` in \'{bz_rel}\' only groups '
-                    f'host test target(s) ({", ".join(extra_host_members[:4])}) '
-                    'alongside `test_suite(name = "host_tests")`. All host tests '
-                    "belong in `host_tests` rather than a separate `tests` suite.",
-                    f'Move {", ".join(extra_host_members)} into '
-                    f'`test_suite(name = "host_tests", tests = [...])` in '
-                    f'\'{bz_rel}\' and delete `test_suite(name = "tests")` '
-                    "(updating any commit message `Test:` lines referencing "
-                    f"`//{pkg}:tests` to `//{pkg}:host_tests`).",
+                    'tags = ["manual"])` (omitting `testonly = True`).',
                 )
 
 
@@ -12733,7 +12670,7 @@ def _check_unsynced_ancillary_and_hdrs():
             tree = ast.parse(bz_txt, filename=bz_full)
         except Exception:
             continue
-        _check_filegroup_and_test_suite_hygiene(bz_rel, pkg, tree)
+        _check_filegroup_test_grouping(bz_rel, pkg, tree)
         gn_rel = f"{pkg}/BUILD.gn"
         gn_full = os.path.join(workdir, gn_rel)
         has_gn = os.path.isfile(gn_full)

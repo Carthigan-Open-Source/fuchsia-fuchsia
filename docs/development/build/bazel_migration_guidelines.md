@@ -165,7 +165,7 @@ without invoking Ninja.
 
 Until then, a few practical consequences follow:
 
-- Bots only run a Bazel test if a GN `bazel_test_suite()` reaches it.
+- Bots only run a Bazel test if a GN `bazel_test_suite()` covers it.
   `fx bazel test` is fine for quick local runs, but `fx build` and `fx test`
   are the supported interface.
 

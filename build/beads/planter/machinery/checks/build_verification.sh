@@ -385,9 +385,9 @@ all_changed_build_dirs = {
 
 
 # Check whether an ancestor directory of a target_dir (or of another changed BUILD directory
-# when target_dirs is empty) was only modified to wire tests (test_suite in BUILD.bazel,
-# bazel_test_suite or group("tests") in BUILD.gn) rather than migrating non-test targets
-# of its own.
+# when target_dirs is empty) was only modified to wire tests (bazel_test_suite patterns or
+# group("tests") in BUILD.gn, or a legacy test_suite in BUILD.bazel) rather than migrating
+# non-test targets of its own.
 def _is_ancestor_test_wiring_only(d):
     descendant_dirs = target_dirs or all_changed_build_dirs
     if d in target_dirs or not any(td.startswith(d + "/") for td in descendant_dirs):
@@ -416,7 +416,7 @@ def _is_ancestor_test_wiring_only(d):
                 if re.match(
                     r'^(?:import\("//build/bazel/bazel_test_suite\.gni"\)|'
                     r'bazel_test_suite\s*\(|group\(\s*"tests"\s*\)|'
-                    r"testonly\s*=\s*true|(?:deps|host_tests|target_tests)\s*\+?=\s*\[|"
+                    r"testonly\s*=\s*true|(?:deps|host_tests|target_tests|tests|exclude_tests)\s*\+?=\s*\[|"
                     r'"[^"]+"[,]?$)',
                     s,
                 ):
@@ -620,28 +620,34 @@ for d in bazel_dirs:
     except OSError:
         pass
 
-# Bazel tests exported to tests.json by GN `bazel_test_suite()` targets in the changed directories:
-# {"host_tests": [labels], "target_tests": [labels]}. Host tests defined in the changed packages
-# are run with `fx bazel test`; device tests (`fx_test`) cannot run under `bazel test` and are only
-# built (bazel_build_fuchsia).
-exported_tests = {"host_tests": [], "target_tests": []}
-for d in dirs:
-    try:
-        with open(os.path.join(workdir, d, "BUILD.gn"), encoding="utf-8", errors="replace") as f:
-            gn_text = re.sub(r"#[^\n]*", "", f.read())
-    except OSError:
-        continue
-    for sm in re.finditer(r'\bbazel_test_suite\(\s*"[^"]+"\s*\)\s*\{', gn_text):
-        depth, j = 0, sm.end() - 1
-        while j < len(gn_text):
-            depth += {"{": 1, "}": -1}.get(gn_text[j], 0)
-            if depth == 0:
-                break
-            j += 1
-        for lm in re.finditer(r"\b(host_tests|target_tests)\s*\+?=\s*\[([^\]]*)\]", gn_text[sm.end() : j]):
-            for label in re.findall(r'"(//[^"]+)"', lm.group(2)):
-                if label not in exported_tests[lm.group(1)]:
-                    exported_tests[lm.group(1)].append(label)
+# Leaf Bazel tests in the changed packages that should show up in tests.json:
+# {"host": [labels], "device": [labels]}. Host tests are also run with `fx bazel test`;
+# device tests (`fx_test`) cannot run under `bazel test` and are only built
+# (bazel_build_fuchsia).
+exported_tests = {"host": [], "device": []}
+# The subset of leaf tests that a GN bazel_test_suite() pattern actually selects. This
+# doesn't follow the deprecated host_tests/target_tests lists, which a later change
+# deletes.
+_selected_bazel_tests = set()
+_bazel_test_pattern_groups = _pcl.find_bazel_test_pattern_groups(workdir) if _pcl else []
+
+
+def _export_unless_left_out(kind, lbl, rule, tagged_manual):
+    # Every leaf test is expected in tests.json, as before patterns existed (legacy
+    # host_tests/target_tests lists may still select it), except tests that a
+    # pattern deliberately leaves out: an `exclude_tests` entry, or a "manual" tag on
+    # a rule that forwards it.
+    manual = tagged_manual and rule in _pcl.MANUAL_TAG_FORWARDING_TEST_RULES if _pcl else False
+    if _pcl:
+        selecting, excluding = _pcl.bazel_test_selection(
+            _bazel_test_pattern_groups, lbl, manual=manual
+        )
+        if selecting:
+            _selected_bazel_tests.add(lbl)
+        elif manual or excluding:
+            return
+    if lbl not in exported_tests[kind]:
+        exported_tests[kind].append(lbl)
 
 
 # Split a Bazel label (`@//a/b:c`, `//a/b`, or `:c`) into `(pkg_dir, target_name)`.
@@ -661,100 +667,16 @@ def _split_bazel_label(raw_lbl, default_pkg=""):
     return "", ""
 
 
-_pkg_suites_cache = {}
-
-
-# Parse `test_suite` targets in `<pkg_d>/BUILD.bazel`, mapping `suite_name` to either a list
-# of member label strings (when `tests = [...]` is set) or `None` (implicit same-package suite).
-def _bazel_pkg_test_suites(pkg_d):
-    if pkg_d in _pkg_suites_cache:
-        return _pkg_suites_cache[pkg_d]
-    suites = {}
-    bz_path = os.path.join(workdir, pkg_d, "BUILD.bazel")
-    try:
-        with open(bz_path, encoding="utf-8", errors="replace") as f:
-            tree = ast.parse(f.read())
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            fn = (
-                node.func.id
-                if isinstance(node.func, ast.Name)
-                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-            )
-            if fn != "test_suite":
-                continue
-            kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            nm = kws.get("name")
-            if not (isinstance(nm, ast.Constant) and isinstance(nm.value, str)):
-                continue
-            tests_kw = kws.get("tests")
-            if tests_kw is None:
-                suites[nm.value] = None
-            else:
-                member_list = [
-                    c.value
-                    for c in ast.walk(tests_kw)
-                    if isinstance(c, ast.Constant) and isinstance(c.value, str)
-                ]
-                suites[nm.value] = member_list if member_list else None
-    except Exception:
-        pass
-    _pkg_suites_cache[pkg_d] = suites
-    return suites
-
-
-# Expand an exported Bazel `host_tests` label to leaf host test targets in `test_dirs_set` so
-# ancestor `test_suite` aggregators never execute unrelated sibling packages' tests on RBE.
-def _expand_exported_host_test_label(raw_lbl, test_dirs_set, seen=None):
-    if seen is None:
-        seen = set()
-    pkg_d, t_name = _split_bazel_label(raw_lbl)
-    if not pkg_d or not t_name:
-        return []
-    canon_lbl = f"//{pkg_d}:{t_name}"
-    if canon_lbl in seen:
-        return []
-    seen.add(canon_lbl)
-    if (
-        pkg_d not in test_dirs_set
-        and pkg_d not in dirs
-        and not any(td.startswith(pkg_d + "/") for td in test_dirs_set)
-    ):
-        return []
-    suites = _bazel_pkg_test_suites(pkg_d)
-    if t_name in suites:
-        members = suites[t_name]
-        if members is None:
-            return [canon_lbl] if pkg_d in test_dirs_set else []
-        expanded = []
-        for m_raw in members:
-            m_pkg, m_tgt = _split_bazel_label(m_raw, default_pkg=pkg_d)
-            if not m_pkg or not m_tgt:
-                continue
-            for leaf in _expand_exported_host_test_label(
-                f"//{m_pkg}:{m_tgt}", test_dirs_set, seen
-            ):
-                if leaf not in expanded:
-                    expanded.append(leaf)
-        return expanded
-    return [canon_lbl] if pkg_d in test_dirs_set else []
-
-
 # Collect Bazel host tests defined directly in the substantively changed packages' BUILD.bazel
-# files (including tests wired into an ancestor BUILD.bazel `test_suite` rather than a local
-# `bazel_test_suite`), expanding any exported `test_suite` targets so `bazel_test_host` never
-# runs unrelated sibling packages' tests from an ancestor `test_suite`.
-BAZEL_HOST_TEST_RULES = {
-    "host_rustc_test",
-    "wrap_host_rust_test",
-    "host_go_test",
-    "host_py_test",
-    "host_test",
-    "host_cc_test",
-    "host_shac_test",
-    "golden_test",
-}
+# files. Running only these leaves (never a recursive pattern) keeps `bazel_test_host` from
+# executing unrelated sibling packages' tests on RBE.
+BAZEL_HOST_TEST_RULES = (
+    _pcl.HOST_TEST_RULES
+    if _pcl
+    else {"host_rustc_test", "wrap_host_rust_test", "host_go_test", "host_py_test", "host_test",
+          "host_cc_test", "host_shac_test", "golden_test", "python_mobly_test",
+          "driver_bind_bytecode_test", "define_and_wrap_host_rust_test"}
+)
 test_bazel_dirs_set = {d for d in bazel_dirs if _has_substantive_bazel_target_change(d)}
 host_test_targets = []
 for d in bazel_dirs:
@@ -777,16 +699,24 @@ for d in bazel_dirs:
         if not (isinstance(nm_node, ast.Constant) and isinstance(nm_node.value, str)):
             continue
         tname = nm_node.value
+        tags = kws.get("tags")
+        manual = isinstance(tags, ast.List) and any(
+            isinstance(t, ast.Constant) and t.value == "manual" for t in tags.elts
+        )
         if fn in BAZEL_HOST_TEST_RULES:
             lbl = f"//{d}:{tname}"
-            if d in test_bazel_dirs_set and lbl not in host_test_targets:
+            # python_mobly_test() is an E2E test that needs a Fuchsia device, which
+            # `bazel test --config=host --config=remote` doesn't have, so only check that
+            # it reaches tests.json.
+            if (
+                d in test_bazel_dirs_set
+                and fn != "python_mobly_test"
+                and lbl not in host_test_targets
+            ):
                 host_test_targets.append(lbl)
-            if lbl not in exported_tests["host_tests"]:
-                exported_tests["host_tests"].append(lbl)
+            _export_unless_left_out("host", lbl, fn, manual)
         elif fn in ("fx_test", "fx_unittest_package"):
-            lbl = f"//{d}:{tname}"
-            if lbl not in exported_tests["target_tests"]:
-                exported_tests["target_tests"].append(lbl)
+            _export_unless_left_out("device", f"//{d}:{tname}", fn, manual)
         elif fn in ("rustc_library", "rustc_binary", "rustc_proc_macro"):
             w_host = kws.get("with_host_unit_tests")
             w_ut = kws.get("with_unit_tests")
@@ -796,12 +726,7 @@ for d in bazel_dirs:
                 lbl = f"//{d}:{tname}_test"
                 if d in test_bazel_dirs_set and lbl not in host_test_targets:
                     host_test_targets.append(lbl)
-                if lbl not in exported_tests["host_tests"]:
-                    exported_tests["host_tests"].append(lbl)
-for lbl in exported_tests["host_tests"]:
-    for leaf_lbl in _expand_exported_host_test_label(lbl, test_bazel_dirs_set):
-        if leaf_lbl not in host_test_targets:
-            host_test_targets.append(leaf_lbl)
+                _export_unless_left_out("host", lbl, None, False)
 
 LINKED_TEMPLATES = {"executable", "test", "rustc_binary", "rustc_test", "loadable_module", "shared_library", "rustc_cdylib", "fuchsia_driver"}
 LIBRARY_TEMPLATES = {"rustc_library", "rustc_macro", "rustc_staticlib", "static_library", "source_set"}
@@ -1098,8 +1023,8 @@ def dependent_labels():
     labels = []
     missing_tool = missing_fx_test_tool()
     if missing_tool is not None and (
-        exported_tests["host_tests"]
-        or exported_tests["target_tests"]
+        exported_tests["host"]
+        or exported_tests["device"]
         or any(l.endswith(":tests") for l in own)
     ):
         labels.append(missing_tool[1])
@@ -1158,7 +1083,7 @@ def bazel_tests_export_notes():
             if lbl:
                 bazel_entries.add(lbl)
     missing = []
-    for label in exported_tests["target_tests"] + exported_tests["host_tests"]:
+    for label in exported_tests["device"] + exported_tests["host"]:
         if label not in bazel_entries:
             missing.append(label)
     if not missing:
@@ -1166,8 +1091,8 @@ def bazel_tests_export_notes():
     missing_str = " ".join(missing)
     return [
         f"Not in <build dir>/tests.json after `fx build`: {missing_str} "
-        "(normal when `args.gn` is configured without `--with-test //<dir>:tests` or "
-        "only includes leaf `:tests` groups and not the ancestor `bazel_test_suite`). "
+        "(normal when `args.gn` doesn't include the GN target that holds the "
+        "`bazel_test_suite()` selecting them). "
         f"Do NOT pass `{missing_str}` to `fx test` in `CoderReport.test_footers` or "
         "commit `Test:` footers (`fx test --dry` will fail with `missing_fx_test_target` "
         "because `<build dir>/tests.json` does not contain that label); use "
@@ -1454,7 +1379,7 @@ if substantive_host_dirs:
     steps.append(("bazel_build_host", build_bazel_step_cmd("bazel_build_host")))
 if host_test_targets:
     steps.append(("bazel_test_host", build_bazel_step_cmd("bazel_test_host")))
-if exported_tests["host_tests"] or exported_tests["target_tests"]:
+if exported_tests["host"] or exported_tests["device"]:
     steps.append(("bazel_tests_exported", None))  # Checks <build dir>/tests.json after gn_build.
 
 ERROR_LINE = re.compile(
@@ -1588,12 +1513,12 @@ REMEDIATION = {
         "commit message body."
     ),
     "bazel_test_host": (
-        "A Bazel host test exported by a GN `bazel_test_suite(host_tests = ...)` fails, so it "
+        "A Bazel host test in the migrated package fails, so it "
         "would fail on infra too. Fix its BUILD.bazel attributes (deps, data/test_data, "
         "test_args, lint/rustc flags) to match what GN ran on host. If the unit test was never "
         "wired into any parent/ancestor `BUILD.gn` `tests` group and fails to compile due to "
-        "pre-existing bitrot, omit the unit test target with a `# TODO` comment (and remove its "
-        "unreachable `bazel_test_suite` / `group(\"tests\")`) and note it in the commit message. "
+        "pre-existing bitrot, omit the unit test target with a `# TODO` comment and note it in "
+        "the commit message. "
         "If GN only ran it on Fuchsia, package it as an `fx_test` / `fx_unittest_package` instead."
     ),
 }
@@ -1788,8 +1713,8 @@ if has_local_commit and not worktree_dirty_vs_head:
                 )
             full_lbl = f"//{pkg_d}:{t_name}"
             if (
-                full_lbl in exported_tests["host_tests"]
-                or full_lbl in exported_tests["target_tests"]
+                full_lbl in exported_tests["host"]
+                or full_lbl in exported_tests["device"]
                 or re.search(r'"' + re.escape(full_lbl) + r'"', gn_txt)
             ):
                 return True
@@ -1907,8 +1832,8 @@ if has_local_commit and not worktree_dirty_vs_head:
                     "message": (
                         f"Commit `Test:` footer `{m_line.strip()}` passes non-test or "
                         f"aggregator target(s) to `fx test`: {' '.join(non_test_lbls)}. "
-                        "`fx test` requires a leaf test target (exported by "
-                        "`bazel_test_suite` or defined as a test rule in "
+                        "`fx test` requires a leaf test target (selected by a "
+                        "`bazel_test_suite` pattern or defined as a test rule in "
                         "`BUILD.bazel`/`BUILD.gn`) or a package directory with tests, "
                         "never a GN `group(\"tests\")` (`:tests`), `bazel_test_suite` "
                         "wrapper, or library target."
@@ -2412,7 +2337,7 @@ if reused is not None:
         if isinstance(rf, dict) and rf.get("category") in ("bazel_tests_note", "bazel_tests_exported"):
             continue
         findings.append(rf)
-    if exported_tests["host_tests"] or exported_tests["target_tests"]:
+    if exported_tests["host"] or exported_tests["device"]:
         for n in bazel_tests_export_notes():
             findings.append({
                 "source": "build_verification",
@@ -2433,7 +2358,7 @@ if reused is not None:
     sys.exit(0)
 
 if skip_build and not dry_run:
-    if exported_tests["host_tests"] or exported_tests["target_tests"]:
+    if exported_tests["host"] or exported_tests["device"]:
         for n in bazel_tests_export_notes():
             findings.append({
                 "source": "build_verification",
@@ -3040,9 +2965,12 @@ def _only_ext_angled_include_main_diags(output):
     return True
 
 
-# Check whether changed files wire a migrated package into a Bazel test_suite
-# or GN bazel_test_suite that executes inside `fx build` on CQ builders.
-def _changed_wires_bazel_test_suite():
+# Check whether a GN `bazel_test_suite` pattern pulls the migrated packages' Bazel tests
+# into `fx build` on presubmit builders, or the change adds a reference to one of their
+# labels (e.g. in a deprecated `host_tests`/`target_tests` list).
+def _migrated_bazel_tests_selected():
+    if _selected_bazel_tests:
+        return True
     for rel_f in changed:
         base_f = os.path.basename(rel_f)
         if base_f not in ("BUILD.bazel", "BUILD.gn"):
@@ -3121,11 +3049,11 @@ def external_repo_bazel_failure(output):
 
 
 # Return targeted remediation when gn_build fails inside an upstream external repository
-# only because the change wired a dual-built package's test into a Bazel test_suite.
+# only because a `bazel_test_suite` pattern selects a dual-built package's Bazel test.
 def wired_suite_external_repo_remediation(step_name, output):
     if step_name not in ("gn_build", "gn_build_dependents"):
         return None
-    if not _changed_wires_bazel_test_suite():
+    if not _migrated_bazel_tests_selected():
         return None
     if not external_repo_bazel_failure(output):
         return None
@@ -3137,12 +3065,9 @@ def wired_suite_external_repo_remediation(step_name, output):
     explanation = (
         "All failing compile/link actions are in upstream external repository targets under "
         "`third_party/` (outside the main repository), which were pulled into `fx build` only "
-        "because this change wired a dual-built package's test target into an ancestor "
-        "`BUILD.bazel` `test_suite` (or `BUILD.gn` `bazel_test_suite`). Because `BUILD.gn` "
-        "retains `## BAZEL2GN SENTINEL`, the generated GN test package already builds and runs "
-        "in `fx build` via GN. Revert the ancestor `BUILD.bazel` `test_suite` addition (while "
-        "keeping `visibility` entries required by existing GN callers in parent `BUILD.gn` "
-        "files). "
+        "because a GN `bazel_test_suite()` `tests` pattern selects this dual-built package's "
+        "Bazel test. Because `BUILD.gn` retains `## BAZEL2GN SENTINEL`, the generated GN test "
+        "package already builds and runs in `fx build` via GN. "
     )
     # Same verdict and remediation as cq_reachability / migration_sanity
     # (planter_check_lib.external_repo_blocked_test_remediation).
@@ -3327,7 +3252,7 @@ def unrelated_bazel_failure(output):
     checkout whose repositories are out of sync), in external repository targets whose upstream
     BUILD.bazel lacks Fuchsia target deps, or in native GN/Ninja actions whose transitive deps do
     not include any changed package, else None."""
-    if not _changed_wires_bazel_test_suite():
+    if not _migrated_bazel_tests_selected():
         ext_note = external_repo_bazel_failure(output)
         if ext_note:
             return ext_note
@@ -4588,7 +4513,7 @@ for name, cmd in steps:
                 "category": "build_dry_run",
                 "severity": "INFO",
                 "message": "PLANTER_BUILD_DRY_RUN: bazel_tests_exported would check <build dir>/tests.json for "
-                           + " ".join(exported_tests["target_tests"] + exported_tests["host_tests"]),
+                           + " ".join(exported_tests["device"] + exported_tests["host"]),
             })
             continue
         if "gn_build" in failed:

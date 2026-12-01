@@ -202,7 +202,7 @@ Bazel-Migration-Target: //<dir_path>:<target_2>
 
 ### B. Concrete Examples
 
-#### Example 1: Directory Migration with `bazel2gn` and Remaining GN `tests` Group
+#### Example 1: Directory Migration with `bazel2gn`
 
 ```none
 [bazel_migration][storage] //src/storage/lib/ptr_slice
@@ -214,11 +214,11 @@ Migrate //src/storage/lib/ptr_slice from GN to Bazel using the
   to `BUILD.bazel`.
 - Sync `ptr_slice` back to `BUILD.gn` via `bazel2gn` because reverse
   dependencies in `//src/storage` still build in GN.
-- `ptr_slice_test` is exported to GN via `bazel_test_suite` and is not
-  synced via `bazel2gn`. `group("tests")` remains in `BUILD.gn`.
+- `ptr_slice_test` is not synced via `bazel2gn`. The `//src/storage/...`
+  pattern in the area's `bazel_test_suite` already picks it up.
 
 Bug: 123456789
-Test: fx test //src/storage/lib/ptr_slice:tests
+Test: fx bazel test --config=host //src/storage/lib/ptr_slice/...
 Test: fx host-tool shac check --only verify_bazel2gn
 Bazel-Migration-Target: //src/storage/lib/ptr_slice:ptr_slice
 Bazel-Migration-Target: //src/storage/lib/ptr_slice:ptr_slice_test

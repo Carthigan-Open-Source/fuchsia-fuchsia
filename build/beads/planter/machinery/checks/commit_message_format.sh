@@ -71,6 +71,7 @@ def add(category, line, message, remediation, severity="warning"):
         "remediation": remediation,
     })
 
+
 raw_dirs = [
     d.strip().strip("/")
     for d in re.split(r"[\s,]+", target_dir)
@@ -1254,7 +1255,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         }
         # Check whether a Bazel test target is an unpackaged test binary/component
         # (such as fx_cc_test_binary / cc_test_executable) or was unwired in base
-        # BUILD.gn and remains unexported to any ancestor test_suite / bazel_test_suite
+        # BUILD.gn and no `bazel_test_suite` pattern or ancestor BUILD file selects it
         # (so fx test --dry cannot find it in tests.json).
         _, tj_lbls = load_tests_json_labels()
         def is_unwired_cutover_fx_test(pkg_p, t_name):
@@ -1294,6 +1295,39 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 + r'"\s*\)'
             )
             if not re.search(decl_pat, base_gn):
+                return False
+            try:
+                with open(os.path.join(workdir, pkg_p, "BUILD.bazel"), encoding="utf-8") as fh:
+                    bz_txt = fh.read()
+            except OSError:
+                bz_txt = ""
+            manual = False
+            try:
+                for node in ast.walk(ast.parse(bz_txt)):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                    nm = kws.get("name")
+                    if isinstance(nm, ast.Constant) and nm.value == t_name:
+                        rule = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                        tags = kws.get("tags")
+                        manual = (
+                            rule in pcl.MANUAL_TAG_FORWARDING_TEST_RULES
+                            and isinstance(tags, ast.List)
+                            and any(
+                                isinstance(t, ast.Constant) and t.value == "manual"
+                                for t in tags.elts
+                            )
+                        )
+                        break
+            except (SyntaxError, ValueError):
+                pass
+            selecting, _ = pcl.bazel_test_selection(
+                pcl.find_bazel_test_pattern_groups(workdir),
+                lbl,
+                manual=manual,
+            )
+            if selecting:
                 return False
             if not re.search(r'\bgroup\(\s*"(?:tests|hermetic_tests)"\s*\)', base_gn):
                 return False
@@ -1365,8 +1399,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                         rem_t = (
                             f"Remove `//{pkg_p}:{t_name}` from `Test: fx test` (verify unwired "
                             "cutover test packages with `fx bazel build --config=fuchsia "
-                            f"//{pkg_p}:{t_name}` instead), or wire `//{pkg_p}:{t_name}` into "
-                            "the ancestor `test_suite` / `bazel_test_suite`."
+                            f"//{pkg_p}:{t_name}` instead), or make an area `bazel_test_suite()` "
+                            f"`tests` pattern select `//{pkg_p}:{t_name}`."
                         )
                         add("test_footer_unwired_fx_test_target", ln_no, msg_t, rem_t, severity="error")
                 elif re.match(r"^[A-Za-z0-9_.+\-]+$", tok):
@@ -1386,67 +1420,22 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                         add("test_footer_non_test_target", ln_no, msg_t, rem_t, severity="error")
 
     check_fx_test_footer_targets(test_lines, changed)
-    # Test footers: prefer an ancestor test_suite() that includes the migrated tests.
-    suites, has_tests = [], False
+    has_tests = False
     for d in dirs:
         try:
             with open(f"{workdir}/{d}/BUILD.bazel") as fh:
                 own = fh.read()
-            has_tests |= bool(
-                re.search(
-                    r'with_host_unit_tests\s*=\s*True|with_unit_tests\s*=\s*"(host|both|fuchsia)"'
-                    r"|^\s*(host_\w*test|rustc_test|fx_cc_test_binary|fx_test|fx_unittest_package|test_suite)\(",
-                    own,
-                    re.M,
-                )
-            )
         except OSError:
-            pass
-        parts = d.split("/")
-        for i in range(len(parts) - 1, 0, -1):
-            anc = "/".join(parts[:i])
-            try:
-                with open(f"{workdir}/{anc}/BUILD.bazel") as fh:
-                    text = fh.read()
-            except OSError:
-                continue
-            for blk in re.findall(r"^test_suite\((.*?)^\)", text, re.M | re.S):
-                n = re.search(r'^\s*name\s*=\s*"([^"]+)"', blk, re.M)
-                if n and re.search(r'"@?//' + re.escape(d) + r'[:"]', blk):
-                    is_host_suite = "host" in n.group(1) or bool(
-                        re.search(
-                            r"HOST_OS_CONSTRAINTS|HOST_CONSTRAINTS|@platforms//os:linux",
-                            blk,
-                        )
-                    )
-                    suites.append((anc, n.group(1), is_host_suite))
-    def names_suite(l, a, n):
-        return f"//{a}:{n}" in l or (n == a.rsplit("/", 1)[-1] and re.search(r"//" + re.escape(a) + r"(?![\w/:.-])", l))
-    if suites and test_lines and not any(names_suite(l, a, n) for _, l in test_lines for a, n, _ in suites):
-        a, n, is_host_suite = suites[-1]
-        suite_cmd = (
-            f"fx bazel test --config=host @//{a}:{n}"
-            if is_host_suite
-            else f"fx bazel build --config=fuchsia_platform @//{a}:{n}"
-        )
-        add(
-            "test_footer_not_ancestor_suite",
-            test_lines[0][0],
-            f"`Test:` footers run the migrated tests directly; the ancestor "
-            f"`test_suite()` //{a}:{n} also includes them.",
-            f"When all targets in `@//{a}:{n}` pass, you may use "
-            f"`Test: {suite_cmd}` (or keep individual test footers when an "
-            f"unrelated target in `//{a}:{n}` fails or when verifying specific "
-            "`tests.json` targets with `fx test`).",
-            severity="info",
-        )
-    if dirs and has_tests and not suites:
-        add("migrated_tests_not_in_ancestor_suite", 1,
-            "No ancestor BUILD.bazel `test_suite()` includes the migrated tests.",
-            "When an ancestor directory already defines a wired `test_suite()` / `bazel_test_suite`, add the migrated "
-            "tests there. When no ancestor `bazel_test_suite` exists yet above the package, place `bazel_test_suite` "
-            "at the nearest `group(\"tests\")` boundary (do not invent a new top-level area `BUILD.bazel` suite unless "
-            "requested).", severity="info")
+            continue
+        if not re.search(
+            r'with_host_unit_tests\s*=\s*True|with_unit_tests\s*=\s*"(host|both|fuchsia)"'
+            r"|^\s*(host_\w*test|rustc_test|fx_cc_test_binary|fx_test|fx_unittest_package|test_suite)\(",
+            own,
+            re.M,
+        ):
+            continue
+        has_tests = True
+        break
     # Body: changes not specific to the migrated targets must be described.
     planter_banner = (
         "[DO NOT SUBMIT/REVIEW] waiting on uploader acknowledgement of planter findings"

@@ -73,8 +73,8 @@ Attributes mapping table for `go_binary` targets:
 
 
 ### Step 4: Host Test Integration
-1. Define a package `test_suite(name = "host_tests", tests = [":<test_target>", ...], visibility = ["//tools:__pkg__"])` (always listing explicit test targets in `tests = [...]`, never `tests = []`, and setting `visibility` to the aggregation package containing the area `host_tests` `test_suite()`; if modifying an existing `test_suite()` that had an empty `tests` attribute, add all existing test targets in the package to `tests = [...]` or start from the existing list and remove entries, and request human verification that all relevant tests have been included without allowing agents to resolve the comment) as the **first** target in the tool's `BUILD.bazel` (never annotated with `# @bazel2gn:skip`; `bazel2gn` ignores `test_suite()`).
-2. Add `"//<pkg>:host_tests"` to the area's `"host_tests"` aggregation `test_suite()` (e.g., `//tools:host_tests` in `//tools/BUILD.bazel` or `//build/tools:host_tests` in `//build/tools/BUILD.bazel`).
+1. Check that an area GN `bazel_test_suite()` already matches the package through its `tests` patterns (for example `tests = [ "//tools/..." ]` in `//tools/BUILD.gn`). If so, the new `host_go_test` needs no other wiring. If an area suite exists but its patterns don't cover the package, add a `"//<pkg>/..."` pattern or the test label to its `tests`. If no area suite exists, don't create one: ask the user (suggesting a member of //build/bazel/BAZEL_OWNERS), or in unattended Planter runs report it in `CoderReport.disputed_findings`. Don't add a package `test_suite()`.
+2. If the area suite matches a Bazel test that shouldn't run (for example, a GN/Bazel twin that only GN should run for now), list it in that suite's `exclude_tests`.
 3. **Remove migrated tests from GN:** Remove the legacy test target from the parent GN test group (e.g., `group("tests_no_e2e")` in `//tools/BUILD.gn` or `group("tests")` in `//build/tools/BUILD.gn`). Ensure unmigrated GN tests remain in GN. Exception: if `BUILD.gn` is kept because the library still has GN users, the test runs in both build systems (see [Testing libraries in both build systems](../../../../../../docs/development/build/bazel_concepts/tests.md#tests-in-both-build-systems)): `bazel2gn` generates a GN `go_test` from the `host_go_test`, so keep it listed in the GN test group as `":<name>($host_toolchain)"`.
 
 
@@ -119,9 +119,9 @@ Bazel enforces strict dependency checking for Go compile steps.
   - If all targets in original `BUILD.gn` are migrated and not referenced by targets in other GN build file (and not in `host_labels`): omit `# @bazel2gn:skip`.
   - If any migrated target in `BUILD.gn` is referenced by targets in other GN build files: add `# @bazel2gn:skip` before the binary in `BUILD.bazel`, and sync remaining targets with `bazel2gn`.
 
-### 7. Package-Level `test_suite` and Test Visibility
-- **Pitfall:** Referencing individual `host_go_test` targets directly from `//tools:host_tests` or setting `visibility` on `host_go_test`.
-- **Rule:** Keep `host_go_test` targets package-private (omit `visibility`), define `test_suite(name = "host_tests", tests = [":<test_target>", ...], visibility = ["//tools:__pkg__"])` (always listing explicit test targets in `tests = [...]`, never `tests = []`) as the first target in the package's `BUILD.bazel` (without `# @bazel2gn:skip`; `bazel2gn` ignores `test_suite()`), and add `"//<pkg>:host_tests"` to the area's `//tools:host_tests` (or `//build/tools:host_tests`) aggregation `test_suite()`.
+### 7. Test Wiring and Visibility
+- **Pitfall:** Setting `visibility` on `host_go_test`, or adding a package `test_suite()` to group tests.
+- **Rule:** Keep `host_go_test` targets package-private (omit `visibility`). The area's GN `bazel_test_suite()` finds them through its `tests` patterns (such as `"//tools/..."`), so no visibility or `test_suite()` is needed.
 
 ### 8. Test Dependencies After Library Sync (When `BUILD.gn` is Retained)
 - **Pitfall:** When `BUILD.gn` is retained and `bazel2gn` syncs `go_library` back to GN without test files, the synced GN library will not depend on test-only libraries.

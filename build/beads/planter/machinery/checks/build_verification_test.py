@@ -21,6 +21,16 @@ class BuildVerificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
             (repo / "scripts").mkdir()
             (repo / "scripts" / "fx").write_text(
                 "#!/bin/bash\n", encoding="utf-8"
@@ -326,6 +336,91 @@ class BuildVerificationTest(unittest.TestCase):
             cats_test = {f["category"] for f in out_test}
             self.assertIn(
                 "test_footer_external_repo_failure", cats_test, out_test
+            )
+
+    def test_exported_tests_follow_bazel_test_suite_patterns(self) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n", encoding="utf-8"
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "src" / "foo").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'bazel_test_suite("bazel_tests") {\n'
+                '  tests = [ "//src/..." ]\n'
+                '  exclude_tests = [ "//src/foo:excluded_test" ]\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+            (repo / "src" / "foo" / "BUILD.bazel").write_text(
+                'host_test(name = "selected_test")\n'
+                'host_test(name = "excluded_test")\n'
+                'host_test(name = "manual_test", tags = ["manual"])\n'
+                # host_rustc_test doesn't forward tags, so patterns still find it.
+                'host_rustc_test(name = "manual_rust_test", tags = ["manual"])\n'
+                'fx_test(name = "device_test")\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "[bazel_migration] //src/foo"],
+                cwd=repo,
+                check=True,
+            )
+
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)],
+                    env={
+                        k: v
+                        for k, v in os.environ.items()
+                        if not k.startswith("PLANTER_")
+                    }
+                    | {
+                        "PLANTER_WORKDIR": str(repo),
+                        "PLANTER_TARGET_DIR": "src/foo",
+                        "PLANTER_CHANGE_BASE": base_sha,
+                        "PLANTER_BUILD_DRY_RUN": "1",
+                    },
+                    text=True,
+                )
+            )
+            msgs = [
+                f["message"]
+                for f in out
+                if "bazel_tests_exported would check" in f.get("message", "")
+            ]
+            self.assertEqual(len(msgs), 1, out)
+            exported = set(msgs[0].rsplit(" for ", 1)[1].split())
+            self.assertEqual(
+                exported,
+                {
+                    "//src/foo:selected_test",
+                    "//src/foo:manual_rust_test",
+                    "//src/foo:device_test",
+                },
             )
 
 

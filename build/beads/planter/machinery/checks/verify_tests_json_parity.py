@@ -81,22 +81,23 @@ GN_HOST_ONLY_TEST_TEMPLATES = frozenset(
 )
 
 REMEDIATION = (
-    "Keep every test that ran before the migration. Expose each Bazel test in "
-    'a package `test_suite(name = "tests" | "host_tests", ...)` wired into '
-    "the area's aggregation `test_suite()` (which is exported via GN "
-    "`bazel_test_suite`; never add a per-package `bazel_test_suite()` in an "
-    "individual package's `BUILD.gn`), keep dual-build GN test copies wired "
-    'into `group("tests")`, and preserve device package names, component '
-    "names, `environments`, `log_settings.max_severity`, and `build_only`. "
-    "If no existing aggregation `test_suite()` exists for the area, define the "
-    "package `test_suite()` in `BUILD.bazel` (omitting `visibility` until the "
-    "aggregation package is known; never guess an aggregation directory) and "
-    "report the resulting `cq_reachability/unexported_bazel_test` and "
+    "Keep every test that ran before the migration. Each Bazel test reaches "
+    "tests.json when a GN `bazel_test_suite(tests = [...])` pattern (usually "
+    'the area\'s `"//<area>/..."`) matches it and no `exclude_tests` entry '
+    "does; tests need no package `test_suite()` and no `visibility` for this. "
+    "Make sure the Bazel test isn't listed in any `exclude_tests` and isn't "
+    'tagged `"manual"` (recursive patterns skip manual tests), never add a '
+    "per-package `bazel_test_suite()` in an individual package's `BUILD.gn`, "
+    'keep dual-build GN test copies wired into `group("tests")`, and preserve '
+    "device package names, component names, `environments`, "
+    "`log_settings.max_severity`, and `build_only`. If no area "
+    "`bazel_test_suite()` pattern covers the package, report the resulting "
+    "`cq_reachability/unexported_bazel_test` and "
     "`tests_json_parity/test_dropped_from_tests_json` (or "
     "`tests_json_parity/dual_build_bazel_variant_missing` in Case 2) findings in "
     "`CoderReport.disputed_findings` and `summary`, asking the reviewer which "
-    "aggregation `test_suite()` the package's `test_suite()`(s) should be "
-    "added to. Otherwise, coding agents MUST NEVER waive dropped tests via "
+    "area `bazel_test_suite()` should cover the package (in an interactive "
+    "session, ask the user instead); never guess an area directory. Otherwise, coding agents MUST NEVER waive dropped tests via "
     "`disputed_findings` or emit `Deleted-Tests:`: if a test was legitimately "
     "renamed, declare `Renamed-Tests: <old> -> <new>` (strict 1:1 bijection); "
     "if a test cannot be migrated to Bazel yet, keep it in `BUILD.gn` above "
@@ -1942,8 +1943,8 @@ def verify_parity(
                             "dual_build_bazel_variant_missing",
                             "ERROR",
                             f"Dual-build package `{pkg}` keeps only the GN "
-                            f"variant of `{canon_id}` without exporting the "
-                            "Bazel variant through `bazel_test_suite`.",
+                            f"variant of `{canon_id}`; no `bazel_test_suite` "
+                            "pattern selects the Bazel variant.",
                             remediation=REMEDIATION,
                             file=bfile,
                         )
@@ -2160,8 +2161,8 @@ def verify_parity(
                             "dual_build_bazel_variant_missing",
                             "ERROR",
                             f"Dual-build package `{pkg}` keeps only the GN "
-                            f"host test `{primary_b['name']}` without "
-                            "exporting the Bazel host test in `bazel_test_suite`.",
+                            f"host test `{primary_b['name']}`; no "
+                            "`bazel_test_suite` pattern selects the Bazel host test.",
                             remediation=REMEDIATION,
                             file=bfile,
                         )

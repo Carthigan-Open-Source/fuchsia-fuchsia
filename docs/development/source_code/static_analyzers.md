@@ -281,15 +281,14 @@ check on the test file itself (e.g. a confusing character or a bug URL) must be
 split up or escaped, e.g. `"http" + "://"` or `"\u200b"`.
 
 To add a new test file, add a `host_shac_test()` target for it in
-`//scripts/shac/tests/BUILD.bazel`, named after the file, and add it to the
-`host_tests` test suite in the same file. If the tests execute any real tools,
-also add those tools to the target's `data`. Each test runs in presubmit
+`//scripts/shac/tests/BUILD.bazel`, named after the file. If the tests execute
+any real tools, also add those tools to the target's `data`. Each test runs in presubmit
 whenever the checks it depends on or the test file itself change.
 
 To run tests locally, use any of the following:
 
 * `fx test //scripts/shac/tests:python_test` runs the tests in a single file.
-* `fx bazel test --config=host //scripts/shac/tests:host_tests` runs all tests.
+* `fx bazel test --config=host //scripts/shac/tests/...` runs all tests.
 * `fx host-tool shac test scripts/shac/tests/python_test.star`, from the root
   of the checkout, runs the tests in a single file without building anything.
   Use `--only <test_name>` to run only specific test cases.

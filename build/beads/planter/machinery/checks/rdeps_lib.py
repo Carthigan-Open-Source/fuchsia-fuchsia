@@ -248,8 +248,11 @@ _EXCLUDED_DEP_LIST_RE = re.compile(
     r"\b(?:assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[([^\]]*)\]",
     re.DOTALL,
 )
+# Entries in these bazel_test_suite() lists are test-selection patterns (`//pkg/...`) or
+# labels resolved at `fx gen` time, not GN deps, so they never make a package an rdep.
 _SUITE_LIST_RE = re.compile(
-    r"\b(?:target_tests|host_tests)\s*\+?=\s*\[[^\]]*\]", re.DOTALL
+    r"\b(?:tests|exclude_tests|target_tests|host_tests)\s*\+?=\s*\[[^\]]*\]",
+    re.DOTALL,
 )
 _BAZEL_TEST_SUITE_OPEN_RE = re.compile(
     r'\bbazel_test_suite\s*\(\s*"[^"]*"\s*\)\s*\{'
@@ -3608,81 +3611,6 @@ def get_preexisting_vis_info(workdir, rel_path, change_base="HEAD"):
         except Exception:
             continue
     return set(), set(), False
-
-
-def is_ancestor_test_suite_package(workdir, anc_pkg, child_pkg, cache=None):
-    if (
-        not anc_pkg
-        or anc_pkg == child_pkg
-        or not child_pkg.startswith(anc_pkg + "/")
-    ):
-        return False
-    if cache is None:
-        cache = {}
-    cached = cache.get(anc_pkg)
-    if cached is None:
-        has_suite = False
-        anc_bazel = os.path.join(workdir, anc_pkg, "BUILD.bazel")
-        if os.path.isfile(anc_bazel):
-            try:
-                with open(anc_bazel, "r", encoding="utf-8") as bf:
-                    anc_tree = ast.parse(bf.read(), filename=anc_bazel)
-                has_suite = any(
-                    isinstance(n, ast.Call)
-                    and (
-                        (
-                            isinstance(n.func, ast.Name)
-                            and n.func.id == "test_suite"
-                        )
-                        or (
-                            isinstance(n.func, ast.Attribute)
-                            and n.func.attr == "test_suite"
-                        )
-                    )
-                    for n in ast.walk(anc_tree)
-                )
-            except Exception:
-                has_suite = False
-        if not has_suite:
-            anc_gn = os.path.join(workdir, anc_pkg, "BUILD.gn")
-            if os.path.isfile(anc_gn):
-                try:
-                    with open(anc_gn, "r", encoding="utf-8") as gf:
-                        gn_clean = re.sub(r"#[^\n]*", "", gf.read())
-                    has_suite = bool(
-                        re.search(r"\bbazel_test_suite\s*\(", gn_clean)
-                    )
-                except Exception:
-                    has_suite = False
-        cache[anc_pkg] = has_suite
-        cached = has_suite
-    if cached:
-        return True
-    return anc_pkg == get_pkg_area(child_pkg) and os.path.isfile(
-        os.path.join(workdir, anc_pkg, "BUILD.gn")
-    )
-
-
-def is_pending_ancestor_test_suite_vis(
-    workdir,
-    caller_pkg,
-    child_pkg,
-    target_is_test_rule,
-    direct_rdeps_for_target,
-    cache=None,
-):
-    if not target_is_test_rule:
-        return False
-    if any(
-        "bazel" in kinds
-        and child_pkg != r_pkg
-        and child_pkg.startswith(r_pkg + "/")
-        for r_pkg, kinds in direct_rdeps_for_target.items()
-    ):
-        return False
-    return is_ancestor_test_suite_package(
-        workdir, caller_pkg, child_pkg, cache=cache
-    )
 
 
 def find_planter_bin():

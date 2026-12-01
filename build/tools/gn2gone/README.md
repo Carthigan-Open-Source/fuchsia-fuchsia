@@ -53,7 +53,7 @@ fx bazel run --config=host //build/tools/gn2gone -- --fuchsia_dir "$FUCHSIA_DIR"
 |---|---|
 | `READY` | Nothing in GN references the synced targets, except test groups (`group("tests")` / `group("*_tests")`) whose tests are also run through a `bazel_test_suite()`. |
 | `BLOCKED_DUAL_TESTED` | No GN consumers, but synced tests here (run by GN test groups, or synced while their GN package is still `# @bazel2gn:skip`) test code that GN still builds: a hand-written library above the sentinel here, or a synced or hand-written target in a related directory (an ancestor directory, e.g. `//lib/foo` for `//lib/foo/tests`, or a sibling or `zircon/system/ulib/<name>` pair of a test-only directory, including via an above-sentinel forwarding `group`). Directories with a synced non-private library of their own aren't checked. Per the dual-run decision, GN test copies are removed together with the GN copy of the code under test, not before. |
-| `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't reachable from any `bazel_test_suite()`, or a synced test group is how GN reaches hand-written GN tests (listed as `(GN-only, via :<group>)`). Unsyncing would silently drop them from CQ. |
+| `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't run by any `bazel_test_suite()`, or a synced test group is how GN reaches hand-written GN tests (listed as `(GN-only, via :<group>)`). Unsyncing would silently drop them from CQ. |
 | `EMPTY_SENTINEL` | Nothing is synced below the sentinel (e.g. every rule is `# @bazel2gn:skip`), so there's nothing to unsync. |
 | `BLOCKED` | GN still references synced targets. `-v` or `query` lists each reference. |
 
@@ -120,14 +120,29 @@ stripped annotation or attribute.
     repeatedly until no `READY` directories remain, or unsync `B` and run
     `scan` again.
 *   **Test wiring is approximate.** A test counts as wired if a
-    `bazel_test_suite()` reaches it through `test_suite`s and same-package
-    strings in `BUILD.bazel`. A GN test group entry naming an `alias`, or a
-    `test_suite` with a literal `tests` list and no `tags`, counts as wired
-    if everything behind it is. Host and device are checked separately: a GN
-    test group entry with `($host_toolchain)`, or in or of an
+    `bazel_test_suite()`'s `tests` covers it, and no `exclude_tests` entry of
+    the same target matches it. A recursive pattern (`//pkg/...`)
+    covers every rule in or below `pkg` except those tagged `manual`. A label
+    (`//pkg:name`) covers that rule and what it names in the same package.
+    `fx gen` only picks `host_test` and `fx_test` rules, but `gn2gone` can't
+    see rule kinds behind macros, so any covered rule counts. It also only
+    sees a literal `tags = ["manual"]` on the top-level call, and ignores it
+    on `host_rustc_test`, `host_go_test`, and `host_cc_test`: those put
+    `tags` on the inner test binary, not on their `host_test()`, so `fx gen`
+    still runs them. For a GN test group entry that runs on host (see
+    below), the covered Bazel rule must be host-only (a `host_*` /
+    `wrap_host_*` macro, `golden_test`, `python_mobly_test`, the `<name>_test`
+    that `with_host_unit_tests = True` defines, or
+    `target_compatible_with = HOST_*`), or a covered host-only rule in the
+    same package must name it. The deprecated `host_tests` /
+    `target_tests` are followed through `test_suite`s and same-package
+    strings in `BUILD.bazel`, and host and device are checked separately: a
+    GN test group entry with `($host_toolchain)`, or in or of an
     `if (is_host)` block, needs `host_tests`; any other entry needs
-    `target_tests`. A test that a reached rule only builds (e.g. lists in
-    `data`) also counts as wired, even if no `bazel test` runs it.
+    `target_tests`. A GN test group entry naming an `alias`, or a
+    `test_suite` with a literal `tests` list and no `tags`, counts as wired
+    if everything behind it is. A test that a reached rule only builds (e.g.
+    lists in `data`) also counts as wired, even if no `bazel test` runs it.
 *   **Parse errors make results incomplete.** If any GN file fails to parse,
     `scan` and `query` report it and exit non-zero, `scan --json` lists it
     under `parse_errors`, and `unsync` refuses to run.
@@ -149,7 +164,7 @@ stripped annotation or attribute.
 *   [`resolve.go`](./resolve.go): `Resolver` maps literals to sentinel
     directories and targets (`Ref`, with `How` and `Tier`).
 *   [`testwiring.go`](./testwiring.go): `TestWiring` computes which Bazel
-    targets `bazel_test_suite()`s reach.
+    targets `bazel_test_suite()`s run.
 *   [`scan.go`](./scan.go): `Index.Scan()`, `ScanAll()`, `Query()`;
     `DirReport`, `Reference`, `State`, `Mode`.
 *   [`emptygroups.go`](./emptygroups.go): `Index.EmptyGroups()`, `EmptyGroup`
@@ -162,9 +177,9 @@ stripped annotation or attribute.
 *   **No false READY over a missed reference.** When a string might name a
     synced target, it blocks. Only these are exempt: references from the
     directory's own below-sentinel section, Bazel labels (`bazel_target`,
-    `bazel_targets`, and `bazel_test_suite`'s `host_tests` / `target_tests`),
-    and entries for synced tests in hand-written test groups (not below
-    another sentinel) whose tests are wired.
+    `bazel_targets`, `bazel_test_suite`'s `tests` / `exclude_tests` /
+    `host_tests` / `target_tests`), and entries for synced tests in hand-written
+    test groups (not below another sentinel) whose tests are wired.
 *   **The same directories as bazel2gn's discovery are scanned**
     (`out/`, `prebuilt/`, `.git`, and vendored Go and Rust sources are
     skipped), so sentinel directories are exactly the ones bazel2gn syncs.
@@ -184,12 +199,14 @@ stripped annotation or attribute.
     checked, and shared test frameworks (such as gtest_main) don't count.
 *   **Never drop tests silently.** CQ catches build breaks but not lost test
     coverage, so a directory is only `READY` if every synced test its GN test
-    groups run is reachable from a `bazel_test_suite()`, and no synced test
+    groups run also runs through a `bazel_test_suite()`, and no synced test
     group it unsyncs is how GN reaches a hand-written GN target.
 *   **A `test_suite` only counts as "every test in the package"** when its
     `tests` is missing or a literal `[]` and it has no `tags` filter, and even
     then tests tagged `manual` are excluded, as in Bazel. A non-literal
-    `tests` (a variable) reaches only the labels written in it.
+    `tests` (a variable) reaches only the labels written in it. Such a suite
+    in a package that a recursive pattern covers is wired only if no exclude
+    of the same target matches anything in that package.
 *   **Sentinel handling is shared with `bazel2gn`.** The sentinel string and
     the directories skipped during discovery come from
     `//build/tools/bazel2gn:bazel2gn_lib` (`SentinelComment`,

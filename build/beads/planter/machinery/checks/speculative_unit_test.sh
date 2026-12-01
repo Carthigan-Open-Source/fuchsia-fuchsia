@@ -91,8 +91,8 @@ UNIT_TEST_TOPIC_RE = re.compile(
 REMEDIATION = """\
 The crate has no unit tests in its '.rs' sources and no wired unit test existed in GN,
 so this adds an empty test binary (and package) that tests nothing. Remove the unit test
-target / with_unit_tests, any fx_unittest_package or test_suite entry that wraps it, and
-unused loads (without adding a '# TODO' comment in BUILD.bazel), then rerun
+target / with_unit_tests, any fx_unittest_package that wraps it (and any `exclude_tests`
+entry naming it), and unused loads (without adding a '# TODO' comment in BUILD.bazel), then rerun
 `fx bazel2gn -d <dir>`. Migrate only tests that actually existed and ran in GN."""
 
 findings = []

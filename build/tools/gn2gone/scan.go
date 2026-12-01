@@ -187,14 +187,14 @@ func (idx *Index) toReference(r Ref) Reference {
 
 // IsBazelLabel reports whether `l` is assigned to an attribute whose values
 // are Bazel labels rather than GN labels, e.g. `bazel_target` of
-// `bazel_host_tool()` or `host_tests` of `bazel_test_suite()`. Such strings
+// `bazel_host_tool()` or `tests` of `bazel_test_suite()`. Such strings
 // often look exactly like GN labels of synced targets, but GN never resolves
 // them.
 func IsBazelLabel(l *Literal) bool {
 	switch l.Attr {
 	case "bazel_target", "bazel_targets":
 		return l.Target != nil
-	case "host_tests", "target_tests":
+	case "host_tests", "target_tests", "tests", "exclude_tests":
 		return l.Target != nil && l.Target.Template == "bazel_test_suite"
 	}
 	return false

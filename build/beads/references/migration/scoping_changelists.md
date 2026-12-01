@@ -123,13 +123,13 @@ Per [`commit_message/guidelines.md`](/build/beads/references/migration/commit_me
 ### B. Blanket Statements in the Body Become Inaccurate or Vague
 
 Per [`commit_message/guidelines.md` Section 4](/build/beads/references/migration/commit_message/guidelines.md), the commit body should mention what was **not** migrated, what remains defined in `BUILD.gn`, whether `bazel2gn` is used (and why), and any non-trivial conversion details. When a CL groups too many or overly diverse directories, describing these details cleanly becomes difficult:
-- **Summary bullets are not true for all directories:** A summary paragraph such as *"Sync library and binary targets to `BUILD.gn` via `bazel2gn` for remaining GN consumers; keep `bazel_test_suite` and `group("tests")` above the sentinel"* works well for a small number of uniform targets, but becomes factually inaccurate when a CL mixes diverse targets (such as a `third_party/` directory that does not use `bazel2gn` or a directory with unmigrated GN targets).
+- **Summary bullets are not true for all directories:** A summary paragraph such as *"Sync library and binary targets to `BUILD.gn` via `bazel2gn` for remaining GN consumers"* works well for a small number of uniform targets, but becomes factually inaccurate when a CL mixes diverse targets (such as a `third_party/` directory that does not use `bazel2gn` or a directory with unmigrated GN targets).
 - **Inconsistent action verbs across bullets:** Describing some directories with *"Migrate ..."* and another directory with *"Add Bazel targets in `//...` needed by ..."* indicates that the latter may not have been properly migrated and should be handled separately (or escalated to the user).
 
 ### C. `Test:` Footers Cannot Be Consolidated into `<= 3` Focused Lines
 
-Per [`determining_appropriate_test_footer.md`](/build/beads/references/migration/commit_message/determining_appropriate_test_footer.md), `Test:` footers must be consolidated to **at most 3 lines**, preferring narrow higher-level GN targets or area `test_suite()` targets while avoiding unscoped commands like bare `fx build`:
-- If the migrated directories are so scattered that no narrow higher-level target or area `test_suite()` covers them, forcing you to either chain many unrelated `//...` test labels across subsystems or fall back to an overly broad build target, the CL combines too many unrelated areas.
+Per [`determining_appropriate_test_footer.md`](/build/beads/references/migration/commit_message/determining_appropriate_test_footer.md), `Test:` footers must be consolidated to **at most 3 lines**, preferring narrow higher-level GN targets or recursive Bazel patterns while avoiding unscoped commands like bare `fx build`:
+- If the migrated directories are so scattered that no narrow higher-level target or `//<area>/...` pattern covers them, forcing you to either chain many unrelated `//...` test labels across subsystems or fall back to an overly broad build target, the CL combines too many unrelated areas.
 
 ### D. Sprawling `Bazel-Migration-Target:` Footer Block
 

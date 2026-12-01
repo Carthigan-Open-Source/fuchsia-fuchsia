@@ -2,7 +2,7 @@
 name: fuchsia-bazel-guidelines
 description: >
   Fuchsia Bazel formatting, target visibility, platform-SDK dependency
-  boundaries, language wrapper rules, host constraints, and test_suite
+  boundaries, language wrapper rules, host constraints, and test discovery
   conventions. Use for authoring, modifying, or code-reviewing BUILD.bazel,
   .bazel, and .bzl files except as noted below. Do NOT use for vendored or
   upstream third-party Bazel files, or as a standalone review orchestrator
@@ -39,8 +39,7 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
   2.  `load()` statements
   3.  `package(default_applicable_licenses = ["//:license"])` (required per
       [build_bazel_header_template.md][header-template])
-  4.  Package `test_suite()` targets (`"tests"` and/or `"host_tests"`) when used
-  5.  Production and package-private `*_test` target declarations
+  4.  Production and package-private `*_test` target declarations
 - **Keep `BUILD.bazel` DAMP and avoid top-level comprehensions:** Declare
   targets explicitly rather than generating targets with top-level `[... for
   ...]` comprehensions so engineers, `bazel query`, and `bazel2gn` can inspect
@@ -156,55 +155,39 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
     prebuilts -- and never place slashes after the colon (`//pkg:subdir/name`)
     (SHAC error).
 
-## Tests and test_suite organization
+## Tests and test discovery
 
 For platform packages (excluding SDK test packages such as
-`fuchsia_unittest_package()`), Fuchsia connects Bazel tests to the build in
-three strict layers:
+`fuchsia_unittest_package()`), Fuchsia finds Bazel tests from patterns, not from
+hand-maintained `test_suite()` rollups:
 
-1.  **Individual packages (`BUILD.bazel`):**
-    - Name all test targets ending in `_test` and keep them **package-private**
-      (omit `visibility`; never reference `*_test` targets outside their own
-      `BUILD.bazel` or place tests/`test_suite()` targets in `filegroup()`).
-    - Expose package `test_suite()` targets named `"tests"` and/or
-      `"host_tests"` as the **first targets** in `BUILD.bazel` (immediately
-      after `load()` and `package()`), with `visibility` scoped only to the
-      aggregation package(s) using `:__pkg__` (never `:__subpackages__`).
-    - When every test in the package belongs to the same platform suite (and as
-      a default in packages without tests yet), use an empty `tests` list with
-      the standard comment:
-
-      ```bazel
-      test_suite(
-          name = "tests",
-          tests = [],  # Include all tests in the package.
-          visibility = ["//src/connectivity/bluetooth:__pkg__"],
-      )
-      ```
-
-    - **Never use `tests = []` when a package defines both Fuchsia and host
-      tests:** `tests = []` captures every test in the package regardless of
-      platform, and Bazel's `tests()` `cquery` silently skips incompatible
-      members without failing `fx gen`. Define `"tests"` and `"host_tests"` with
-      explicit `tests = [":..."]` lists instead, ensuring every test in the
-      package (including macro-generated tests) belongs to a suite.
-    - **Never depend on subpackages:** Individual packages must not reference
-      tests or `test_suite()` targets in subdirectories (do not copy GN's
-      recursive `group("tests")` pattern). Avoid per-CPU test targets.
-2.  **Area aggregation packages (`BUILD.bazel`):**
-    - Group child `:tests` / `:host_tests` targets into descriptive aggregation
-      `test_suite()` targets ending in `tests` or `host_tests` (such as
-      `bluetooth_tests` and `bluetooth_host_tests` in the same aggregation
-      `BUILD.bazel`). Aggregation `BUILD.bazel` files should not define
-      production or `*_test` targets.
-3.  **GN build graph bridge (`BUILD.gn`):**
-    - Reference aggregation `test_suite()` targets from a `bazel_test_suite()`
-      in the **same directory's** `BUILD.gn` using full `"//..."` labels
-      (`host_tests` for `*_host_tests`, `target_tests` for all other `*_tests`),
-      **and add that `bazel_test_suite()` target (such as `":bazel_tests"`) to
-      `deps` of a reachable `group("tests")` in the same `BUILD.gn`**. Defining
-      `bazel_test_suite()` without wiring it into a reachable GN test group
-      silently omits the tests from `tests.json`.
+- **Package (`BUILD.bazel`):** Name test targets ending in `_test` and keep them
+  **package-private** (omit `visibility`). `fx gen` builds discovered tests as
+  top-level targets, so tests never need `visibility` to be selected. Don't
+  define package or area `test_suite()` targets for `tests.json`, and don't put
+  tests in a `filegroup()`. Avoid per-CPU test targets.
+- **Area (`BUILD.gn`):** Each area has one `bazel_test_suite("bazel_tests")` in
+  its root `BUILD.gn` with `tests = [ "//<area>/..." ]`, **added to `deps` of a
+  reachable `group("tests")` in the same `BUILD.gn`**. A `bazel_test_suite()`
+  that no reachable GN test group depends on silently omits its tests from
+  `tests.json`. Host and device tests mix freely: `fx gen` sorts `host_test()`
+  and `fx_test()` targets by rule kind. A new test in a package under an
+  existing pattern needs no other wiring.
+- **Entries:** `tests` and `exclude_tests` accept only recursive patterns
+  (`"//pkg/..."`) and full test labels (`"//pkg:name"`). Listing a
+  `test_suite()` label is an error, and `fx gen` fails if any entry matches no
+  tests. Patterns skip tests tagged `"manual"`; listing a manual test by label
+  includes it. `host_rustc_test()`, `host_go_test()` and `host_cc_test()` don't
+  forward `tags` to their `host_test()`, so use `exclude_tests` for them. Use
+  `exclude_tests` (with a comment) for tests an area shouldn't run, such as
+  tests that still run from their GN twin.
+- **Deprecated:** Don't add new entries to the `host_tests` or `target_tests`
+  arguments of `bazel_test_suite()`. (This is unrelated to the non-deprecated
+  `target_tests` and `host_tests` arguments of `product_bundle_test_group()`,
+  which find `bazel_test_suite()`s and keep their device and host tests,
+  respectively.)
+- **Running locally:** Use patterns, such as `fx bazel test --config=host
+  //src/foo/...`.
 
 ## Review severity
 
@@ -225,9 +208,9 @@ and documented SHAC exemptions:
     `@rules_fuchsia//fuchsia`), `HOST_CONSTRAINTS`, workspace-root `//:dir/foo`
     labels, and `target_compatible_with` on `test_suite()`.
   - Prohibited `//pkg:subdir/name` colon-slash labels and test-wiring bugs that
-    silently drop tests (`tests = []` in a package mixing Fuchsia and host
-    tests, `bazel_test_suite()` not wired into a reachable GN `group("tests")`,
-    or subpackage test recursion).
+    silently drop tests (`bazel_test_suite()` not wired into a reachable GN
+    `group("tests")`, a needed test left out by `exclude_tests` or a forwarded
+    `"manual"` tag, or a new package with no area `tests` pattern covering it).
   - Constraint or architectural errors (accidentally narrowing multi-platform
     libraries, or exposing internal targets across GN `assert_no_deps`
     boundaries).
@@ -274,10 +257,10 @@ fx build
 - [ ] Host tools and host-only libraries use `HOST_OS_CONSTRAINTS` (not
   `HOST_CONSTRAINTS` or `@platforms//os:linux`), and `target_compatible_with`
   does not accidentally narrow multi-platform libraries.
-- [ ] Platform `*_test` targets are package-private; `test_suite()` (`tests` /
-  `host_tests`) appears first, does not mix platforms with `tests = []`, does
-  not recurse into subpackages, and connects via `bazel_test_suite()` wired into
-  a reachable `group("tests")` in `BUILD.gn`.
+- [ ] Platform `*_test` targets are package-private, no new `test_suite()`
+  rollups exist for `tests.json`, and an area `bazel_test_suite()` `tests`
+  pattern (wired into a reachable `group("tests")` in `BUILD.gn`) covers each
+  new test.
 
 [bazel-style]: /docs/development/languages/bazel/style/README.md
 [bazel-common]: /docs/development/languages/bazel/style/common.md

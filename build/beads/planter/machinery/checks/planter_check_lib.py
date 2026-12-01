@@ -6,6 +6,7 @@
 """Shared helpers for Planter deterministic check scripts and tools."""
 
 import ast
+import dataclasses
 import fcntl
 import json
 import os
@@ -43,6 +44,34 @@ BAZEL_TEST_RULES = {
     "rust_test",
     "rustc_test",
     "wrap_host_rust_test",
+}
+
+# Rules and macros that produce the `fx_test` and `host_test` rule kinds, which
+# `fx gen` discovers from `bazel_test_suite()` patterns.
+DEVICE_TEST_RULES = {"fx_test", "fx_unittest_package"}
+HOST_TEST_RULES = {
+    "define_and_wrap_host_rust_test",
+    "driver_bind_bytecode_test",
+    "golden_test",
+    "host_cc_test",
+    "host_go_test",
+    "host_py_test",
+    "host_rustc_test",
+    "host_shac_test",
+    "host_test",
+    "python_mobly_test",
+    "wrap_host_rust_test",
+}
+# The subset that passes `tags` on to the discovered target, so that tagging them
+# "manual" keeps recursive patterns from selecting them. The other macros (e.g.
+# host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
+MANUAL_TAG_FORWARDING_TEST_RULES = {
+    "driver_bind_bytecode_test",
+    "fx_test",
+    "fx_unittest_package",
+    "host_py_test",
+    "host_test",
+    "python_mobly_test",
 }
 
 GN_NON_TARGET_KEYWORDS = {
@@ -1659,8 +1688,8 @@ def split_sentinel(gn_text):
 # Fuchsia-incompatible external Bazel repositories. migration_sanity, cq_reachability and
 # build_verification share these helpers so they give one verdict and one remediation: a
 # migrated test that reaches such a repository stays dual-built (synced below
-# `## BAZEL2GN SENTINEL`, so its generated GN copy runs in CQ) and is not exported to any
-# Bazel `test_suite` / GN `bazel_test_suite`.
+# `## BAZEL2GN SENTINEL`, so its generated GN copy runs in CQ) and is excluded from the
+# area's GN `bazel_test_suite()` patterns.
 _third_party_target_map_cache = {}
 _fuchsia_incompat_ext_repos_cache = {}
 
@@ -1888,12 +1917,206 @@ def external_repo_blocked_test_remediation(
     return (
         f"Keep {test_desc} and the other migrated targets in '{pkg}/BUILD.bazel', keep '{pkg}/BUILD.gn' "
         f"dual-built with them synced below `## BAZEL2GN SENTINEL` (re-run `fx bazel2gn -d {pkg}`) so "
-        "the generated GN test copy runs in CQ, and do not list the Bazel test in any ancestor "
-        "`BUILD.bazel` `test_suite` or GN `bazel_test_suite` (omit its ancestor-suite `visibility`) "
-        f"while {repo_txt} cannot build for `@platforms//os:fuchsia`. Name the blocking repository "
+        "the generated GN test copy runs in CQ, and keep the Bazel test out of tests.json while "
+        f"{repo_txt} cannot build for `@platforms//os:fuchsia`: list `//{pkg}:<test>` in "
+        "`exclude_tests` of the area `bazel_test_suite()` whose `tests` pattern matches it (and "
+        "don't list it in any `tests`). `fx gen` fails if a `tests` entry matches nothing after "
+        f"exclusions, so if an entry like `//{pkg}/...` only matches this test, remove that "
+        "entry instead of excluding the test. Name the blocking repository "
         "in the summary and list only exit-0 commands in `Test:` footers and "
         "`CoderReport.test_footers`."
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class BazelTestPatternGroup:
+    """One `bazel_test_suite(tests = ..., exclude_tests = ...)` in GN.
+
+    `tests` and `exclude_tests` hold the literal `//...` strings of those lists.
+    """
+
+    gn_file: str
+    line: int
+    name: str
+    tests: tuple[str, ...]
+    exclude_tests: tuple[str, ...]
+
+    @property
+    def gn_dir(self):
+        return os.path.dirname(self.gn_file)
+
+    @property
+    def gn_label(self):
+        return f"//{self.gn_dir}:{self.name}"
+
+
+_BAZEL_TEST_PATTERN_TARGET_RE = re.compile(
+    r'\bbazel_test_suite\(\s*"([^"]+)"\s*\)\s*\{'
+)
+_bazel_test_pattern_groups_cache = {}
+
+
+def normalize_bazel_test_label(label):
+    """Returns `label` without a leading `@`/`@@` and with an explicit target name."""
+    label = re.sub(r"^@@?//", "//", label.strip())
+    if label.endswith("/...") or ":" in label:
+        return label
+    return f"{label}:{os.path.basename(label.rstrip('/'))}"
+
+
+def bazel_test_pattern_matches(pattern, label):
+    """Returns whether a `tests` entry matches the test `label`.
+
+    This mirrors `_discover_tests` in //build/bazel/scripts/bazel_tests_utils.py:
+    `//foo/...` matches every label in `//foo` and its subpackages (but not
+    `//foobar`), and anything else must equal the label. Patterns aren't
+    normalized, because `fx gen` rejects shorthand like `//foo` or `@//foo:t`.
+    """
+    label = normalize_bazel_test_label(label)
+    if not pattern.endswith("/..."):
+        return label == pattern
+    package = label.split(":", 1)[0]
+    return f"{package}/".startswith(pattern[: -len("...")])
+
+
+def _gn_string_list(body, attr):
+    """`//...` strings assigned or appended to `attr` in a blanked GN block body."""
+    out = []
+    for m in re.finditer(r"\b" + re.escape(attr) + r"\s*\+?=\s*\[", body):
+        end = find_closing_delim(body, m.end() - 1, "[", "]")
+        out += re.findall(r'"(//[^"]*)"', body[m.end() : end])
+    return out
+
+
+def parse_bazel_test_pattern_groups(gn_text, gn_file):
+    """Returns the `BazelTestPatternGroup`s defined in one GN file's text.
+
+    Targets that only use the deprecated `host_tests`/`target_tests` lists are
+    skipped.
+    """
+    code = blank_comments(gn_text)
+    groups = []
+    for m in _BAZEL_TEST_PATTERN_TARGET_RE.finditer(code):
+        name = m.group(1)
+        body = code[m.end() : find_closing_delim(code, m.end() - 1)]
+        tests = _gn_string_list(body, "tests")
+        if not tests:
+            continue
+        groups.append(
+            BazelTestPatternGroup(
+                gn_file=gn_file,
+                line=code.count("\n", 0, m.start()) + 1,
+                name=name,
+                tests=tuple(tests),
+                exclude_tests=tuple(_gn_string_list(body, "exclude_tests")),
+            )
+        )
+    return groups
+
+
+def find_bazel_test_pattern_groups(workdir):
+    """Returns every `BazelTestPatternGroup` in the worktree's GN files.
+
+    Patterns can sit far from the tests they match (e.g. a product bundle
+    group under //bundles), so this scans the whole worktree once with
+    `git grep` and caches the result. fuchsia.git ignores /vendor/, so
+    vendor/google is grepped as its own repository when it's checked out.
+    """
+    wdir = os.path.abspath(workdir)
+    if wdir in _bazel_test_pattern_groups_cache:
+        return _bazel_test_pattern_groups_cache[wdir]
+    rels = []
+    for repo_rel in ("", "vendor/google"):
+        repo_dir = os.path.join(wdir, repo_rel) if repo_rel else wdir
+        if repo_rel and not os.path.exists(os.path.join(repo_dir, ".git")):
+            continue
+        try:
+            out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    repo_dir,
+                    "grep",
+                    # A migration may add a new BUILD.gn with the area suite.
+                    "--untracked",
+                    "-l",
+                    "-E",
+                    r"\bbazel_test_suite\(",
+                    "--",
+                    "*.gn",
+                    "*.gni",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=300,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        rels += [
+            os.path.join(repo_rel, r.strip()) if repo_rel else r.strip()
+            for r in out.splitlines()
+            if r.strip()
+        ]
+    groups = []
+    for rel in rels:
+        try:
+            with open(os.path.join(wdir, rel), encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        groups += parse_bazel_test_pattern_groups(text, rel)
+    _bazel_test_pattern_groups_cache[wdir] = groups
+    return groups
+
+
+def bazel_test_selection(groups, label, manual=False):
+    """Returns `(selecting, excluding)` lists of groups for one Bazel test.
+
+    A group selects the test when one of its `tests` entries matches and none
+    of its exclusions do. Like `bazel test`, recursive patterns skip tests
+    tagged "manual", so those are only selected when listed by label.
+    """
+    label = normalize_bazel_test_label(label)
+    selecting, excluding = [], []
+    for g in groups:
+        if any(bazel_test_pattern_matches(p, label) for p in g.exclude_tests):
+            excluding.append(g)
+            continue
+        if any(
+            bazel_test_pattern_matches(p, label)
+            and not (manual and p.endswith("/..."))
+            for p in g.tests
+        ):
+            selecting.append(g)
+    return selecting, excluding
+
+
+def nearest_bazel_test_suite_for_package(groups, pkg):
+    """Returns the area `bazel_test_suite` for `pkg`.
+
+    That's the deepest suite in `pkg` or an ancestor whose patterns cover
+    `pkg`, else the deepest ancestor suite, or `None` when no ancestor has one.
+    A deeper suite that doesn't cover `pkg` (e.g. one listing a few labels)
+    shouldn't win over an area suite that does.
+    """
+    pkg = pkg.strip("/")
+    probe = f"//{pkg}:_"
+    best, best_key = None, None
+    for g in groups:
+        d = g.gn_dir
+        if d and pkg != d and not pkg.startswith(d + "/"):
+            continue
+        covers = any(
+            bazel_test_pattern_matches(p, probe) for p in g.tests
+        ) and not any(
+            bazel_test_pattern_matches(p, probe) for p in g.exclude_tests
+        )
+        key = (covers, len(d.split("/")) if d else 0)
+        if best_key is None or key > best_key:
+            best, best_key = g, key
+    return best
 
 
 def find_closing_delim(code, open_idx, open_ch="{", close_ch="}"):

@@ -9,8 +9,8 @@ The Fuchsia project follows the official Bazel
 exceptions. The guidance on this page is in addition to the
 [common Bazel style guide and best practices][common-guide].
 
-For guidance on defining tests and `test_suite()` targets in `BUILD.bazel`
-files, see [Tests and test suites][tests-guide].
+For guidance on defining tests in `BUILD.bazel` files and connecting them to
+GN, see [Tests and test suites][tests-guide].
 
 This page is part of the
 [Bazel style guide and best practices][style-guide-landing-page].

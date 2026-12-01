@@ -32,7 +32,9 @@ set -euo pipefail
 #      Exception: with `build/bazel/rules/testing/fx_test.bzl` in the checkout, a
 #      GN test package (or host test) may become a `bazel_test_suite` of the same
 #      name exporting its migrated Bazel tests (C++ and Rust alike: tests move to
-#      Bazel and bazel2gn does not translate them). A GN host binary or
+#      Bazel and bazel2gn does not translate them). Usually the GN test target is
+#      just deleted because an area `bazel_test_suite` pattern covers the package,
+#      and deleted test targets are never flagged here. A GN host binary or
 #      `install_host_tools` target (`rustc_binary`, `go_binary`, `executable`,
 #      `install_host_tools`) may likewise become a `bazel_host_tool` (or a
 #      forwarding `group` in a `BUILD.gn` that defines a `bazel_host_tool`), a

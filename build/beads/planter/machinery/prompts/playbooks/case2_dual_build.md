@@ -25,30 +25,19 @@ Use when the package retains `BUILD.gn`.
   may be proposed directly for Gerrit review with `Skipped-Dual-Tests: //<dir>:<target>` and a
   numeric `Bug: <id>` footer for human `Test-Drop-Verified +1` sign-off, including when dual-running
   device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
-- **Wiring tests**: Define `test_suite(name = "tests" | "target_tests" | "host_tests",
-  tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
-  explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`, and keeping
-  individual test targets private; if modifying an existing `test_suite()` that had an empty `tests`
-  attribute, add all existing package test targets to `tests = [...]` or start from the existing
-  list and remove entries, and report `test_suite_layout/expanded_empty_test_suite` in
-  `CoderReport.disputed_findings` and `summary` requesting that a human ensure all relevant tests
-  have been included without allowing agents to resolve the comment) as the first
-  target in `BUILD.bazel`, wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the area's aggregation
-  `test_suite()` (referencing `"tests"` and `"host_tests"` from the same package in the same
-  aggregation package / `BUILD.bazel` file, adding the companion aggregation `test_suite()` there
-  and in its `BUILD.gn` `bazel_test_suite()` if only one type exists yet; never declare a
-  per-package `bazel_test_suite("bazel_tests")` in `BUILD.gn`; if
-  no existing aggregation `test_suite()` can be found, define the package `test_suite()` (omitting
-  `visibility` until the aggregation package is known) without guessing an aggregation directory,
-  and report the unresolved finding(s) in `CoderReport.disputed_findings` and `summary` asking the
-  reviewer which aggregation `test_suite()` (or where a new one, with a matching
-  `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
-  `test_suite()`(s) should be added to, suggesting asking a member of
-  //build/bazel/BAZEL_OWNERS if they do not know), and list generated GN test copies in
-  `group("tests")` above the sentinel (host copies as `:<name>($host_toolchain)`).
+- **Wiring tests**: Keep Bazel test targets private and don't add a package `test_suite()`. An area
+  GN `bazel_test_suite()` pattern (`"//<area>/..."`) usually already covers `<dir>`. If an area
+  suite exists but its patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or the test label
+  to its `tests`. If no area suite exists or you can't tell which area owns the tests, don't create
+  one: report it in `CoderReport.disputed_findings` and `summary`. Never declare a per-package
+  `bazel_test_suite("bazel_tests")` in `BUILD.gn`. Add Bazel tests that shouldn't run yet (for
+  example, twins that only GN should run for now) to the area suite's `exclude_tests`. List
+  generated GN test copies in `group("tests")` above the sentinel (host copies as
+  `:<name>($host_toolchain)`).
 - **Starnix unit tests** (`test_type = "starnix"` or `.cml` including `starnix/unit_test.shard.cml`):
   Migrate to `fx_packaged_binary` + `fx_component_manifest` (`component_name` = old GN package name)
   + `fx_test_component(test_type = "starnix", deps = [...])` + `fx_package` + `fx_test` (adding
   `"//src/starnix/kernel/vdso"` to `fx_test_component(deps)` only when the test binary transitively
-  links `//src/starnix/kernel/core`). In `BUILD.gn`, `group("tests")` gets `deps = [ ":<pkg>-package" ]`
-  and `if (!is_asan) { deps += [ ":bazel_tests" ] }`.
+  links `//src/starnix/kernel/core`). In `BUILD.gn`, `group("tests")` gets `deps = [ ":<pkg>-package" ]`.
+  The area `bazel_test_suite()`'s `tests` pattern picks up the `fx_test`; if it can't run under
+  ASan, add it to that area suite's `exclude_tests` inside `if (is_asan) { ... }`.

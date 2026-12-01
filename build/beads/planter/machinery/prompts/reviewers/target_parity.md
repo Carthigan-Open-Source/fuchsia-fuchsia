@@ -17,14 +17,10 @@ emit findings to re-litigate rules owned by passing checks:
 - **Lint config mechanics & dict reuse** (`lint_config_parity`, `shared_config_reuse`): Defer to
   checks on `rust_lint_config` wrapper detection, exported `.bzl` dict reuse, and `LINT.ThenChange`
   pairing.
-- **CQ & `tests.json` plumbing** (`cq_reachability`, `tests_json_parity`, `test_suite_layout`):
-  Defer to checks on aggregation `test_suite()` vs. `bazel_test_suite` wiring, explicit `tests = [...]`
-  lists on `test_suite()` targets, and `tests.json` reachability. When an existing `test_suite()`
-  with an empty `tests` attribute is modified to list explicit targets in `tests = [...]`, verify
-  that all existing test targets in the package are included (or in the case of removal, that it
-  started from the existing list and removed the deleted entries) and leave the
-  `test_suite_layout/expanded_empty_test_suite` dispute/comment unresolved for a human reviewer
-  (agents must never resolve that comment).
+- **CQ & `tests.json` plumbing** (`cq_reachability`, `tests_json_parity`):
+  Defer to checks on `bazel_test_suite` patterns and `tests.json` reachability. Don't ask for
+  package or area `test_suite()` targets or `visibility` on tests: area `bazel_test_suite(tests =
+  [...])` patterns find leaf tests directly.
 - **Test component template parity** (`gn_target_type_parity`, `migration_sanity`): When these
   checks pass, do not reject `fuchsia_test_component` below `## BAZEL2GN SENTINEL` replacing an
   original `testonly` `fuchsia_component` for a component listed in `fx_package(test_components = [...])`
@@ -133,10 +129,9 @@ emit findings to re-litigate rules owned by passing checks:
        `fx_cc_library` in `BUILD.bazel` carries `# @bazel2gn:skip` and its tests are synced below
        the sentinel via `fx bazel2gn`).
 2. **Case 1 (Full Removal) vs. Case 2 (Dual-Build Sentinel)**:
-   - **Case 1**: When all non-test targets have no remaining GN consumers and all tests are exposed
-     via a package `test_suite(name = "tests" | "target_tests" | "host_tests")` wired into an area's aggregation
-     `test_suite()` (with `"tests"` and `"host_tests"` from the same package referenced in the
-     same aggregation package / `BUILD.bazel` file), `BUILD.gn` is deleted (`git rm`) and callers updated.
+   - **Case 1**: When all non-test targets have no remaining GN consumers and an area
+     `bazel_test_suite()` pattern covers the package's tests, `BUILD.gn` is deleted (`git rm`) and
+     callers updated.
    - **Case 2 (`## BAZEL2GN SENTINEL`)**: When `BUILD.gn` is kept for GN consumers or GN-only
      targets, `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` separates hand-written
      GN-only constructs above from `fx bazel2gn`-generated targets below, with zero hand-edited
@@ -149,12 +144,9 @@ emit findings to re-litigate rules owned by passing checks:
      `bazel_py_host_tool`, `bazel_fuchsia_package`, `bazel_test_suite`, `sdk_atom`,
      `host_test_data`, forwarding `group`s such as `group("tests")`, or a GN-blocked
      test/library), `BUILD.gn` has nothing to generate below a sentinel and must NOT have
-     `## BAZEL2GN SENTINEL`. (When a package defines both `"tests"` and `"host_tests"`, verify they
-     are referenced in the same aggregation package / `BUILD.bazel` file; never require or suggest
-     a per-package `bazel_test_suite()` in an individual package's `BUILD.gn`; if no aggregation
-     `test_suite()` is found for the area, the human reviewer or a member of
-     `//build/bazel/BAZEL_OWNERS` determines which aggregation `test_suite()` -- or new one -- the
-     package's `test_suite()`(s) should be added to.)
+     `## BAZEL2GN SENTINEL`. (Never require or suggest a per-package `bazel_test_suite()` in an
+     individual package's `BUILD.gn`; if no area `bazel_test_suite()` covers the package, the human
+     reviewer or a member of `//build/bazel/BAZEL_OWNERS` decides which area suite should list it.)
 
 ## 2. Source, Attribute, Flag & Condition Equivalence
 1. **Sources, Subtool Macros & Go `*_test.go` Split**:
@@ -321,7 +313,7 @@ emit findings to re-litigate rules owned by passing checks:
         `host_cc_test`, `host_py_test`, `host_shac_test`, `host_test`; note `bazel2gn` skips
         `driver_bind_bytecode_test` automatically without `# @bazel2gn:skip` and omits `tests`
         from generated `driver_bind_rules`, so removing `:..._bind_test` from `group("tests")`
-        when exported via `host_tests` is required, and `rust_driver` unit tests attach via
+        is required when an area `bazel_test_suite()` pattern selects the Bazel test, and `rust_driver` unit tests attach via
         `rustc_test(crate = ":<name>_cdylib", link_deps = ["//src/devices/bin/driver_runtime"])`)
         or a `rustc_test` with cross-package `srcs`/`crate` or conflicting `rustc_env`, or the
         skip was pre-existing at `$PLANTER_CHANGE_BASE`.

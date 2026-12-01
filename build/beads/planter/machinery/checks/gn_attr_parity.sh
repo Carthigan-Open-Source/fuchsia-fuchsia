@@ -321,12 +321,23 @@ def parse_gn_target_conditions(text):
 
 # Check whether an inner `if (...)` inside a `group(...)` only gates newly added
 # `bazel_test_suite` dependencies (e.g. `if (!is_asan) { deps += [ ":bazel_tests" ] }`
-# matching `exclude_toolchain_tags` on the GN test binary, which Bazel ignores).
+# matching `exclude_toolchain_tags` on the GN test binary, which Bazel ignores),
+# or an inner `if (...)` inside an area `bazel_test_suite(...)` that only adjusts
+# its test selection (e.g. `if (is_asan) { exclude_tests += [...] }`), which is
+# how tests that can't run in some configs are kept out of the area suite.
 def is_bazel_test_suite_inner_guard(pkg, new_info, cond, cond_line, above_after):
-    if new_info.get("tmpl") != "group":
-        return False
     ibody = new_info.get("inner_bodies", {}).get((cond, cond_line), "")
     if not ibody:
+        return False
+    if new_info.get("tmpl") == "bazel_test_suite":
+        body = re.sub(r'"(?:\\.|[^"\\])*"', '""', ibody)
+        return bool(
+            re.fullmatch(
+                r'\s*(?:(?:exclude_tests|tests)\s*[+-]?=\s*\[(?:\s|,|"")*\]\s*)+',
+                body,
+            )
+        )
+    if new_info.get("tmpl") != "group":
         return False
     above_code = re.sub(r"#[^\n]*", "", above_after or "")
     bts_names = set(
