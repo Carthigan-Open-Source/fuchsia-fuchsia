@@ -88,10 +88,14 @@ hermetic_copy_until_null_byte:
     bnez    a4, .loop_copy_tail_u8s
     j       .prepare_to_return
 .loop_find_and_return_null_byte_in_aligned_u64:
-    lbu     a2, 0(a1)
-    addi    a1, a1, 1
+    // Extract bytes directly from the already-loaded word in a4 instead of
+    // re-reading 0(a1) to avoid a TOCTOU race if another thread overwrites
+    // the null byte after the 64-bit load.
+    andi    a2, a4, 0xff
     sb      a2, 0(a0)
     addi    a0, a0, 1
+    addi    a1, a1, 1
+    srli    a4, a4, 8
     bnez    a2, .loop_find_and_return_null_byte_in_aligned_u64
 .prepare_to_return:
     bnez    a3, .done

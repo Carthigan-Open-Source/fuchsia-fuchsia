@@ -50,11 +50,18 @@ inline uintptr_t hermetic_copy_common(volatile uint8_t* dest, const volatile uin
   for (; count >= kWordSize; count -= kWordSize) {
     word word_bytes = *reinterpret_cast<const volatile word*>(source);
     if (until_null && has_zeroes(word_bytes)) {
+      static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+                    "hermetic_copy_common assumes little-endian byte order");
+      // Extract bytes from the already-loaded word rather than re-reading
+      // `source` to avoid a TOCTOU race if another thread overwrites the null
+      // byte after the word load.
       uint8_t byte;
       do {
-        byte = *source++;
+        byte = static_cast<uint8_t>(word_bytes);
         *dest++ = byte;
-      } while (byte);
+        source++;
+        word_bytes >>= 8u;
+      } while (byte != 0);
       return ret_dest ? reinterpret_cast<uintptr_t>(dest) : reinterpret_cast<uintptr_t>(source);
     }
     *reinterpret_cast<volatile word*>(dest) = word_bytes;

@@ -77,10 +77,14 @@ hermetic_copy_until_null_byte:
     je      .loop_copy_tail_u8s_tail
     jmp     .done
 .loop_find_null_byte_in_aligned_u64:
-    movzbl  (%rax), %edx
-    incq    %rax
-    movb    %dl, (%rdi)
+    // Extract bytes directly from the already-loaded word in %r9 instead of
+    // re-reading (%rax) to avoid a TOCTOU race if another thread overwrites
+    // the null byte after the 64-bit load.
+    movb    %r9b, (%rdi)
     incq    %rdi
+    incq    %rax
+    movl    %r9d, %edx
+    shrq    $8, %r9
     testb   %dl, %dl
     jne     .loop_find_null_byte_in_aligned_u64
 .done:

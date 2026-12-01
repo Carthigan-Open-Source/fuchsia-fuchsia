@@ -259,14 +259,14 @@ unsafe fn do_hermetic_copy(
 
     let ret_base = if ret_dest { dest } else { source };
 
-    debug_assert!(
+    assert!(
         unread_address >= ret_base,
         "unread_address={:#x}, ret_base={:#x}",
         unread_address,
         ret_base,
     );
     let copied = unread_address - ret_base;
-    debug_assert!(
+    assert!(
         copied <= count,
         "copied={}, count={}; unread_address={:#x}, ret_base={:#x}",
         copied,
@@ -672,6 +672,7 @@ mod test {
     )]
     use super::*;
 
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use test_case::test_case;
 
     impl Usercopy {
@@ -1062,6 +1063,137 @@ mod test {
         assert_eq!(&dest[..zero_idx], &expected_copied_non_zero_bytes);
         assert_eq!(dest[zero_idx], 0);
         assert_eq!(&dest[zero_idx + 1..], &expected_uncopied);
+    }
+
+    #[test_case(false)]
+    #[test_case(true)]
+    #[::fuchsia::test]
+    fn hermetic_copy_until_null_byte_aligned_word_bytes_and_ret_dest(ret_dest: bool) {
+        const COPY_LEN: usize = 16;
+        const TOTAL_LEN: usize = 32;
+        const CANARY: u8 = 0xCC;
+
+        #[repr(C, align(8))]
+        struct AlignedBuf([u8; TOTAL_LEN]);
+
+        let mut source = AlignedBuf([0u8; TOTAL_LEN]);
+        let mut dest = AlignedBuf([CANARY; TOTAL_LEN]);
+
+        // Test every NUL position within the first two aligned 64-bit words
+        // using distinct non-zero bytes, including high-bit values
+        // (0x80..=0xFF), so aligned-word NUL detection and byte-order/shift
+        // extraction are both exercised, and place a second NUL later in the
+        // word when possible to verify the copy stops at the first NUL byte.
+        for zero_idx in 0..COPY_LEN {
+            for (i, b) in source.0.iter_mut().enumerate() {
+                *b = match i % 3 {
+                    0 => (i + 1) as u8,
+                    1 => (0x80 + i - 1) as u8,
+                    _ => (0xff - (i - 2)) as u8,
+                };
+            }
+            source.0[zero_idx] = 0;
+            if zero_idx + 2 < COPY_LEN {
+                source.0[zero_idx + 2] = 0;
+            }
+            dest.0.fill(CANARY);
+
+            // SAFETY: Both `dest.0` and `source.0` are valid, non-faulting
+            // buffers of at least `COPY_LEN` bytes.
+            let copied = unsafe {
+                do_hermetic_copy(
+                    hermetic_copy_until_null_byte,
+                    dest.0.as_mut_ptr() as usize,
+                    source.0.as_ptr() as usize,
+                    COPY_LEN,
+                    ret_dest,
+                )
+            };
+
+            assert_eq!(copied, zero_idx + 1);
+            assert_eq!(&dest.0[..zero_idx], &source.0[..zero_idx]);
+            assert_eq!(dest.0[zero_idx], 0);
+            assert!(dest.0[zero_idx + 1..].iter().all(|&b| b == CANARY));
+        }
+    }
+
+    #[test_case(3)]
+    #[test_case(7)]
+    #[::fuchsia::test]
+    fn copyin_until_null_byte_concurrent_nul_overwrite(toggle_offset: usize) {
+        const COPY_LEN: usize = 8;
+        const TOTAL_LEN: usize = 64;
+        const CANARY: u8 = 0xCC;
+        const ITERATIONS: usize = 100_000;
+
+        #[repr(C, align(8))]
+        struct AlignedBuf([u8; TOTAL_LEN]);
+
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let page_size = zx::system_get_page_size() as usize;
+        let m = MappedPageUsercopy::new(zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE);
+
+        {
+            // SAFETY: `m.addr` is a writable mapping of `page_size` bytes
+            // created by `MappedPageUsercopy::new` and has no concurrent
+            // accesses yet.
+            let slice = unsafe { std::slice::from_raw_parts_mut(m.addr as *mut u8, page_size) };
+            slice.fill(b'a');
+            // Place a sentinel NUL well past COPY_LEN (but within TOTAL_LEN) so
+            // any regression cannot run past the canary region into unrelated memory.
+            slice[COPY_LEN + 16] = 0;
+        }
+
+        let started = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let toggle_addr = m.addr + toggle_offset;
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: The initialization `&mut [u8]` slice above was dropped
+                // before spawning this thread, `toggle_addr` lies within the
+                // mapped page (`toggle_offset < COPY_LEN < page_size`), and `m`
+                // outlives this `std::thread::scope` so this thread is joined
+                // before `m` unmaps the page.
+                let target = unsafe { &*(toggle_addr as *const AtomicU8) };
+                started.store(true, Ordering::Release);
+                while !stop.load(Ordering::Relaxed) {
+                    target.store(0, Ordering::Relaxed);
+                    target.store(b'a', Ordering::Relaxed);
+                }
+            });
+
+            let _stop_guard = StopOnDrop(&stop);
+
+            while !started.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+
+            let mut buf = AlignedBuf([CANARY; TOTAL_LEN]);
+            for _ in 0..ITERATIONS {
+                buf.0.fill(CANARY);
+                let (read_bytes, unread_bytes) = m.usercopy.copyin_until_null_byte(
+                    m.addr,
+                    slice_to_maybe_uninit_mut(&mut buf.0[..COPY_LEN]),
+                );
+                let read_len = read_bytes.len();
+                assert!(read_len <= COPY_LEN);
+                assert_eq!(read_len + unread_bytes.len(), COPY_LEN);
+                if read_len == toggle_offset + 1 && read_bytes[toggle_offset] == 0 {
+                    assert!(read_bytes[..toggle_offset].iter().all(|&b| b == b'a'));
+                } else {
+                    assert_eq!(read_bytes, &[b'a'; COPY_LEN]);
+                }
+                assert!(buf.0[read_len..COPY_LEN].iter().all(|&b| b == CANARY));
+                assert_eq!(&buf.0[COPY_LEN..], &[CANARY; TOTAL_LEN - COPY_LEN]);
+            }
+        });
     }
 
     #[test_case(0..1, 0)]

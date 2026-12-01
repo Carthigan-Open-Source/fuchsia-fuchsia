@@ -70,12 +70,16 @@ hermetic_copy_until_null_byte:
     ldp     x29, x30, [sp], #16
     ret
 .detected_null_byte_in_aligned_u64:
+    // Extract bytes directly from the already-loaded word in x9 instead of
+    // re-reading [x1, x8] to avoid a TOCTOU race if another thread overwrites
+    // the null byte after the 64-bit load.
     mov     x8, xzr
 .loop_find_and_return_null_byte_in_aligned_u64:
-    ldrb    w9, [x1, x8]
     strb    w9, [x0, x8]
     add     x8, x8, #1
-    cbnz    w9, .loop_find_and_return_null_byte_in_aligned_u64
+    tst     w9, #0xff
+    lsr     x9, x9, #8
+    b.ne    .loop_find_and_return_null_byte_in_aligned_u64
     tst     w3, #0x1
     csel    x9, x0, x1, ne
     add     x0, x9, x8
