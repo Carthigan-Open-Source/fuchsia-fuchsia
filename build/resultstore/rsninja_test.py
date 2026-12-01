@@ -40,14 +40,9 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
             ],
         )
 
+        linkage = rel_inv.resolve(environ)
         self.assertEqual(child_env["NINJA_BUILD_ID"], "fake-fx-uuid-1")
-        self.assertEqual(
-            child_env[rel_inv.ENV_PARENT_BUILD_ID], "fake-fx-uuid-1"
-        )
-        self.assertEqual(
-            child_env[rel_inv.ENV_SIBLING_BUILDS_LINK],
-            "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-fx-uuid-1",
-        )
+        self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
     def test_sub_build(self) -> None:
         environ = {
@@ -79,10 +74,8 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
         )
 
         # Sub-build gets its own new UUID for NINJA_BUILD_ID
-        self.assertEqual(
-            child_env[rel_inv.ENV_PARENT_BUILD_LINK],
-            f"http://go/fake-rs/{sub_build_id}",
-        )
+        linkage = rel_inv.resolve(environ, invocation_id=sub_build_id)
+        self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
     @mock.patch.object(rs_profile, "load")
     def test_fallback_to_rs_profile_when_results_url_missing(
@@ -101,10 +94,8 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
             environ=environ,
             fuchsia_dir=Path("/fake/fuchsia"),
         )
-        self.assertEqual(
-            child_env[rel_inv.ENV_SIBLING_BUILDS_LINK],
-            "http://go/profile-rs/?q=PARENT_BUILD_ID:fake-fx-uuid-2",
-        )
+        linkage = rel_inv.resolve(environ, results_url="http://go/profile-rs")
+        self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
     @mock.patch.object(rs_profile, "load")
     def test_missing_results_url_with_rsproxy_fifo_raises(

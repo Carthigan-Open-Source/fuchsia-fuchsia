@@ -23,16 +23,16 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         self.assertEqual(
             linkage.metadata,
             {
-                rel.KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-invocation-id-1",
+                rel._KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-invocation-id-1",
             },
         )
         self.assertEqual(
             linkage.child_env,
             {
-                rel.ENV_PARENT_BUILD_ID: "fake-invocation-id-1",
+                rel._ENV_PARENT_BUILD_ID: "fake-invocation-id-1",
                 rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
-                rel.ENV_PARENT_BUILD_LINK: "http://go/fake-rs/fake-invocation-id-1",
-                rel.ENV_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-invocation-id-1",
+                rel._ENV_PARENT_BUILD_LINK: "http://go/fake-rs/fake-invocation-id-1",
+                rel._ENV_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-invocation-id-1",
             },
         )
 
@@ -47,16 +47,16 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         self.assertEqual(
             linkage.metadata,
             {
-                rel.KEY_FX_BUILD_UUID: "fake-fx-uuid-1",
-                rel.KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=FX_BUILD_UUID:fake-fx-uuid-1",
-                rel.KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-fx-uuid-1",
+                rel._KEY_FX_BUILD_UUID: "fake-fx-uuid-1",
+                rel._KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=FX_BUILD_UUID:fake-fx-uuid-1",
+                rel._KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-fx-uuid-1",
             },
         )
         self.assertEqual(
-            linkage.child_env[rel.ENV_PARENT_BUILD_ID], "fake-fx-uuid-1"
+            linkage.child_env[rel._ENV_PARENT_BUILD_ID], "fake-fx-uuid-1"
         )
         self.assertEqual(
-            linkage.child_env[rel.ENV_PARENT_BUILD_LINK],
+            linkage.child_env[rel._ENV_PARENT_BUILD_LINK],
             "http://go/fake-rs/fake-fx-uuid-1",
         )
 
@@ -70,16 +70,16 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         self.assertEqual(
             linkage.metadata,
             {
-                rel.KEY_FX_BUILD_UUID: "fake-fx-uuid-1",
-                rel.KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=FX_BUILD_UUID:fake-fx-uuid-1",
-                rel.KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:explicit-id-2",
+                rel._KEY_FX_BUILD_UUID: "fake-fx-uuid-1",
+                rel._KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=FX_BUILD_UUID:fake-fx-uuid-1",
+                rel._KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:explicit-id-2",
             },
         )
 
     def test_resolve_top_level_infra_build(self) -> None:
         env = {
             rel.ENV_BUILDBUCKET_ID: "fake-bbid-999",
-            rel.ENV_BUILDBUCKET_BUILDER: "fake-builder-name",
+            rel._ENV_BUILDBUCKET_BUILDER: "fake-builder-name",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage = rel.resolve(env, invocation_id="fake-invocation-id-3")
@@ -87,12 +87,12 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         self.assertEqual(
             linkage.metadata,
             {
-                rel.KEY_BUILDBUCKET_ID: "fake-bbid-999",
-                rel.KEY_BUILDBUCKET_BUILDER: "fake-builder-name",
-                rel.KEY_PARENT_BUILD_ID: "fake-bbid-999",
-                rel.KEY_PARENT_BUILD_LINK: "http://go/bbid/fake-bbid-999",
-                rel.KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=BUILDBUCKET_ID:fake-bbid-999",
-                rel.KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-invocation-id-3",
+                rel._KEY_BUILDBUCKET_ID: "fake-bbid-999",
+                rel._KEY_BUILDBUCKET_BUILDER: "fake-builder-name",
+                rel._KEY_PARENT_BUILD_ID: "fake-bbid-999",
+                rel._KEY_PARENT_BUILD_LINK: "http://go/bbid/fake-bbid-999",
+                rel._KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=BUILDBUCKET_ID:fake-bbid-999",
+                rel._KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-invocation-id-3",
             },
         )
 
@@ -101,21 +101,23 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         env = {
             rel.ENV_FX_BUILD_UUID: "fake-uuid-1",
             rel.ENV_BUILDBUCKET_ID: "fake-bbid-999",
-            rel.ENV_BUILDBUCKET_BUILDER: "fake-builder-name",
+            rel._ENV_BUILDBUCKET_BUILDER: "fake-builder-name",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage = rel.resolve(env, invocation_id="fake-inv-1")
         self.assertEqual(linkage.invocation_id, "fake-inv-1")
         self.assertEqual(
-            linkage.metadata[rel.KEY_PARENT_BUILD_ID], "fake-bbid-999"
+            linkage.metadata[rel._KEY_PARENT_BUILD_ID], "fake-bbid-999"
         )
         self.assertEqual(
-            linkage.metadata[rel.KEY_PARENT_BUILD_LINK],
+            linkage.metadata[rel._KEY_PARENT_BUILD_LINK],
             "http://go/bbid/fake-bbid-999",
         )
-        self.assertEqual(linkage.metadata[rel.KEY_FX_BUILD_UUID], "fake-uuid-1")
         self.assertEqual(
-            linkage.metadata[rel.KEY_BUILDBUCKET_BUILDER], "fake-builder-name"
+            linkage.metadata[rel._KEY_FX_BUILD_UUID], "fake-uuid-1"
+        )
+        self.assertEqual(
+            linkage.metadata[rel._KEY_BUILDBUCKET_BUILDER], "fake-builder-name"
         )
 
     def test_resolve_led_infra_build(self) -> None:
@@ -125,7 +127,7 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         }
         linkage = rel.resolve(env, invocation_id="fake-invocation-id-4")
         self.assertEqual(
-            linkage.metadata[rel.KEY_PARENT_BUILD_LINK],
+            linkage.metadata[rel._KEY_PARENT_BUILD_LINK],
             "http://go/lucibuild/user/led/12345/+/build.proto",
         )
 
@@ -138,15 +140,15 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
             env_no_suffix, invocation_id="fake-invocation-id-5"
         )
         self.assertEqual(
-            linkage_no_suffix.metadata[rel.KEY_PARENT_BUILD_LINK],
+            linkage_no_suffix.metadata[rel._KEY_PARENT_BUILD_LINK],
             "http://go/lucibuild/user/led/12345/+/build.proto",
         )
 
     def test_resolve_sub_build(self) -> None:
         env = {
-            rel.ENV_PARENT_BUILD_ID: "fake-parent-id-888",
-            rel.ENV_PARENT_BUILD_LINK: "http://go/fake-rs/fake-parent-id-888",
-            rel.ENV_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-parent-id-888",
+            rel._ENV_PARENT_BUILD_ID: "fake-parent-id-888",
+            rel._ENV_PARENT_BUILD_LINK: "http://go/fake-rs/fake-parent-id-888",
+            rel._ENV_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-parent-id-888",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage = rel.resolve(env, invocation_id="fake-child-id-555")
@@ -154,19 +156,19 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         self.assertEqual(
             linkage.metadata,
             {
-                rel.KEY_PARENT_BUILD_ID: "fake-parent-id-888",
-                rel.KEY_PARENT_BUILD_LINK: "http://go/fake-rs/fake-parent-id-888",
-                rel.KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-parent-id-888",
-                rel.KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-child-id-555",
+                rel._KEY_PARENT_BUILD_ID: "fake-parent-id-888",
+                rel._KEY_PARENT_BUILD_LINK: "http://go/fake-rs/fake-parent-id-888",
+                rel._KEY_SIBLING_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-parent-id-888",
+                rel._KEY_SUB_BUILDS_LINK: "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-child-id-555",
             },
         )
 
         # Check child environment generated for sub-sub-builds
         self.assertEqual(
-            linkage.child_env[rel.ENV_PARENT_BUILD_ID], "fake-child-id-555"
+            linkage.child_env[rel._ENV_PARENT_BUILD_ID], "fake-child-id-555"
         )
         self.assertEqual(
-            linkage.child_env[rel.ENV_PARENT_BUILD_LINK],
+            linkage.child_env[rel._ENV_PARENT_BUILD_LINK],
             "http://go/fake-rs/fake-child-id-555",
         )
         self.assertEqual(
@@ -174,7 +176,7 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
             _FAKE_RESULTS_URL,
         )
         self.assertEqual(
-            linkage.child_env[rel.ENV_SIBLING_BUILDS_LINK],
+            linkage.child_env[rel._ENV_SIBLING_BUILDS_LINK],
             "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-child-id-555",
         )
 

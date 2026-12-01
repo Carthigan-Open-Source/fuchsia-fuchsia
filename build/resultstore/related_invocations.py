@@ -9,10 +9,10 @@ import dataclasses
 import uuid
 from collections.abc import Mapping
 
-# Environment variable keys for related invocations.
-ENV_PARENT_BUILD_ID = "RESULTSTORE_PARENT_BUILD_ID"
-ENV_PARENT_BUILD_LINK = "RESULTSTORE_PARENT_BUILD_LINK"
-ENV_SIBLING_BUILDS_LINK = "RESULTSTORE_SIBLING_BUILDS_LINK"
+# Internal environment variables for related invocations and hierarchy propagation.
+_ENV_PARENT_BUILD_ID = "RESULTSTORE_PARENT_BUILD_ID"
+_ENV_PARENT_BUILD_LINK = "RESULTSTORE_PARENT_BUILD_LINK"
+_ENV_SIBLING_BUILDS_LINK = "RESULTSTORE_SIBLING_BUILDS_LINK"
 
 # Set by main_build.py (or inherited from developer environment).
 # LINT.IfChange(fx_build_uuid)
@@ -23,20 +23,20 @@ ENV_FX_BUILD_UUID = "FX_BUILD_UUID"
 ENV_BUILDBUCKET_ID = "BUILDBUCKET_ID"
 
 # Propagated in infra environments (LUCI/Buildbucket) to identify the builder.
-ENV_BUILDBUCKET_BUILDER = "BUILDBUCKET_BUILDER"
+_ENV_BUILDBUCKET_BUILDER = "BUILDBUCKET_BUILDER"
 
 # Exported by RsProfile in main_build.py or inherited from rs_profile configuration.
 # Directly influences the rsproxy daemon to format ResultStore web links.
 ENV_RESULTS_URL = "RS_results_url"
 
 # Build Event Service (BES) metadata key constants.
-KEY_FX_BUILD_UUID = "FX_BUILD_UUID"
-KEY_BUILDBUCKET_ID = "BUILDBUCKET_ID"
-KEY_BUILDBUCKET_BUILDER = "BUILDBUCKET_BUILDER"
-KEY_PARENT_BUILD_ID = "PARENT_BUILD_ID"
-KEY_PARENT_BUILD_LINK = "PARENT_BUILD_LINK"
-KEY_SIBLING_BUILDS_LINK = "SIBLING_BUILDS_LINK"
-KEY_SUB_BUILDS_LINK = "SUB_BUILDS_LINK"
+_KEY_FX_BUILD_UUID = "FX_BUILD_UUID"
+_KEY_BUILDBUCKET_ID = "BUILDBUCKET_ID"
+_KEY_BUILDBUCKET_BUILDER = "BUILDBUCKET_BUILDER"
+_KEY_PARENT_BUILD_ID = "PARENT_BUILD_ID"
+_KEY_PARENT_BUILD_LINK = "PARENT_BUILD_LINK"
+_KEY_SIBLING_BUILDS_LINK = "SIBLING_BUILDS_LINK"
+_KEY_SUB_BUILDS_LINK = "SUB_BUILDS_LINK"
 
 
 def _bbid_link(bbid: str) -> str:
@@ -55,7 +55,7 @@ def _parent_build_link(results_url: str, parent_build_id: str) -> str:
 
 def _sub_builds_query_link(results_url: str, invocation_id: str) -> str:
     """Formats the query web URL that searches for sub-builds of this invocation."""
-    return f"{results_url}/?q={KEY_PARENT_BUILD_ID}:{invocation_id}"
+    return f"{results_url}/?q={_KEY_PARENT_BUILD_ID}:{invocation_id}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,7 +80,7 @@ def resolve(
     """
     fx_build_uuid = env.get(ENV_FX_BUILD_UUID)
     bbid = env.get(ENV_BUILDBUCKET_ID)
-    parent_id = env.get(ENV_PARENT_BUILD_ID)
+    parent_id = env.get(_ENV_PARENT_BUILD_ID)
 
     if invocation_id:
         resolved_id = invocation_id
@@ -98,17 +98,17 @@ def resolve(
         results_url or env.get(ENV_RESULTS_URL, "")
     ).rstrip("/")
 
-    explicit_parent_link = env.get(ENV_PARENT_BUILD_LINK)
-    sibling_builds_link = env.get(ENV_SIBLING_BUILDS_LINK)
+    explicit_parent_link = env.get(_ENV_PARENT_BUILD_LINK)
+    sibling_builds_link = env.get(_ENV_SIBLING_BUILDS_LINK)
 
     # Compute sibling builds query link if not explicitly provided in the environment
     if not sibling_builds_link and effective_results_url:
         if bbid:
             sibling_builds_link = (
-                f"{effective_results_url}/?q={KEY_BUILDBUCKET_ID}:{bbid}"
+                f"{effective_results_url}/?q={_KEY_BUILDBUCKET_ID}:{bbid}"
             )
         elif fx_build_uuid:
-            sibling_builds_link = f"{effective_results_url}/?q={KEY_FX_BUILD_UUID}:{fx_build_uuid}"
+            sibling_builds_link = f"{effective_results_url}/?q={_KEY_FX_BUILD_UUID}:{fx_build_uuid}"
 
     # Compute parent link
     parent_link: str | None = None
@@ -128,33 +128,33 @@ def resolve(
 
     # Construct child environment
     child_env: dict[str, str] = {
-        ENV_PARENT_BUILD_ID: resolved_id,
+        _ENV_PARENT_BUILD_ID: resolved_id,
     }
     if effective_results_url:
         child_env[ENV_RESULTS_URL] = effective_results_url
-        child_env[ENV_PARENT_BUILD_LINK] = _parent_build_link(
+        child_env[_ENV_PARENT_BUILD_LINK] = _parent_build_link(
             effective_results_url, resolved_id
         )
     if sub_builds_link:
-        child_env[ENV_SIBLING_BUILDS_LINK] = sub_builds_link
+        child_env[_ENV_SIBLING_BUILDS_LINK] = sub_builds_link
 
     # Construct metadata
     metadata: dict[str, str] = {}
     if fx_build_uuid:
-        metadata[KEY_FX_BUILD_UUID] = fx_build_uuid
+        metadata[_KEY_FX_BUILD_UUID] = fx_build_uuid
     if bbid:
-        metadata[KEY_BUILDBUCKET_ID] = bbid
-    bb_builder = env.get(ENV_BUILDBUCKET_BUILDER)
+        metadata[_KEY_BUILDBUCKET_ID] = bbid
+    bb_builder = env.get(_ENV_BUILDBUCKET_BUILDER)
     if bb_builder:
-        metadata[KEY_BUILDBUCKET_BUILDER] = bb_builder
+        metadata[_KEY_BUILDBUCKET_BUILDER] = bb_builder
     if parent_id:
-        metadata[KEY_PARENT_BUILD_ID] = parent_id
+        metadata[_KEY_PARENT_BUILD_ID] = parent_id
     if parent_link:
-        metadata[KEY_PARENT_BUILD_LINK] = parent_link
+        metadata[_KEY_PARENT_BUILD_LINK] = parent_link
     if sibling_builds_link:
-        metadata[KEY_SIBLING_BUILDS_LINK] = sibling_builds_link
+        metadata[_KEY_SIBLING_BUILDS_LINK] = sibling_builds_link
     if sub_builds_link:
-        metadata[KEY_SUB_BUILDS_LINK] = sub_builds_link
+        metadata[_KEY_SUB_BUILDS_LINK] = sub_builds_link
 
     return InvocationLinkage(
         invocation_id=resolved_id,

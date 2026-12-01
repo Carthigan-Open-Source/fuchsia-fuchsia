@@ -26,6 +26,17 @@ def _bes_meta(key: str, value: str) -> str:
     return f"build:_bes_common --build_metadata={key}={value}"
 
 
+def _assert_linkage_propagated(
+    test: unittest.TestCase,
+    config: gen.InvocationConfig,
+    linkage: rel_inv.InvocationLinkage,
+) -> None:
+    test.assertLessEqual(linkage.child_env.items(), config.child_env.items())
+    expected_meta = {_bes_meta(k, v) for k, v in linkage.metadata.items()}
+    test.assertTrue(expected_meta)
+    test.assertLessEqual(expected_meta, set(config.bazelrc_lines))
+
+
 class MetadataOptionTest(unittest.TestCase):
     def test_key_value(self) -> None:
         opt = gen._metadata_option("FOOD", "bbq")
@@ -44,8 +55,9 @@ class MetadataBazelrcTest(unittest.TestCase):
         self.assertFalse(
             any("--build_metadata=" in line for line in config.bazelrc_lines)
         )
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_ID], config.invocation_id
+        linkage = rel_inv.resolve({}, invocation_id=config.invocation_id)
+        self.assertLessEqual(
+            linkage.child_env.items(), config.child_env.items()
         )
 
     def test_uuid_top_build(self) -> None:
@@ -56,52 +68,29 @@ class MetadataBazelrcTest(unittest.TestCase):
         }
         config = gen.generate_invocation(env)
         self.assertEqual(config.invocation_id, uuid)
-        self.assertEqual(config.child_env[rel_inv.ENV_PARENT_BUILD_ID], uuid)
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_LINK],
-            f"{_TEST_RESULTS_URL}/{uuid}",
+        linkage = rel_inv.resolve(
+            env, results_url=_TEST_RESULTS_URL, invocation_id=uuid
         )
-        rc = set(config.bazelrc_lines)
-        self.assertTrue(
-            {
-                _bes_meta(rel_inv.KEY_FX_BUILD_UUID, uuid),
-                _bes_meta(
-                    rel_inv.KEY_SIBLING_BUILDS_LINK,
-                    f"{_TEST_RESULTS_URL}/?q={rel_inv.KEY_FX_BUILD_UUID}:{uuid}",
-                ),
-                _bes_meta(
-                    rel_inv.KEY_SUB_BUILDS_LINK,
-                    f"{_TEST_RESULTS_URL}/?q={rel_inv.KEY_PARENT_BUILD_ID}:{uuid}",
-                ),
-            }.issubset(rc)
-        )
+        _assert_linkage_propagated(self, config, linkage)
 
     def test_uuid_sub_build(self) -> None:
         uuid = "fake-uuid-5678"
         parent_id = "fake-parent-id"
-        parent_link = f"go/to/{parent_id}"
-        siblings_link = f"go/search_for/?q=PARENT={parent_id}"
-        env = {
+        parent_env = {
             rel_inv.ENV_FX_BUILD_UUID: uuid,
-            rel_inv.ENV_PARENT_BUILD_ID: parent_id,
-            rel_inv.ENV_PARENT_BUILD_LINK: parent_link,
-            rel_inv.ENV_SIBLING_BUILDS_LINK: siblings_link,
             rel_inv.ENV_RESULTS_URL: _TEST_RESULTS_URL,
         }
+        parent_linkage = rel_inv.resolve(parent_env, invocation_id=parent_id)
+        env = {**parent_env, **parent_linkage.child_env}
+
         config = gen.generate_invocation(env)
         self.assertNotEqual(config.invocation_id, parent_id)
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_ID], config.invocation_id
+        linkage = rel_inv.resolve(
+            env,
+            results_url=_TEST_RESULTS_URL,
+            invocation_id=config.invocation_id,
         )
-        rc = set(config.bazelrc_lines)
-        self.assertTrue(
-            {
-                _bes_meta(rel_inv.KEY_FX_BUILD_UUID, uuid),
-                _bes_meta(rel_inv.KEY_PARENT_BUILD_ID, parent_id),
-                _bes_meta(rel_inv.KEY_PARENT_BUILD_LINK, parent_link),
-                _bes_meta(rel_inv.KEY_SIBLING_BUILDS_LINK, siblings_link),
-            }.issubset(rc)
-        )
+        _assert_linkage_propagated(self, config, linkage)
 
     def test_bbid_top_build(self) -> None:
         bbid = "fake-bbid-9988"
@@ -110,53 +99,30 @@ class MetadataBazelrcTest(unittest.TestCase):
             rel_inv.ENV_RESULTS_URL: _TEST_RESULTS_URL,
         }
         config = gen.generate_invocation(env)
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_ID], config.invocation_id
+        linkage = rel_inv.resolve(
+            env,
+            results_url=_TEST_RESULTS_URL,
+            invocation_id=config.invocation_id,
         )
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_LINK],
-            f"{_TEST_RESULTS_URL}/{config.invocation_id}",
-        )
-        rc = set(config.bazelrc_lines)
-        self.assertTrue(
-            {
-                _bes_meta(rel_inv.KEY_BUILDBUCKET_ID, bbid),
-                _bes_meta(rel_inv.KEY_PARENT_BUILD_ID, bbid),
-                _bes_meta(
-                    rel_inv.KEY_PARENT_BUILD_LINK, f"http://go/bbid/{bbid}"
-                ),
-                _bes_meta(
-                    rel_inv.KEY_SIBLING_BUILDS_LINK,
-                    f"{_TEST_RESULTS_URL}/?q={rel_inv.KEY_BUILDBUCKET_ID}:{bbid}",
-                ),
-            }.issubset(rc)
-        )
+        _assert_linkage_propagated(self, config, linkage)
 
     def test_bbid_sub_build(self) -> None:
         bbid = "fake-bbid-8877"
         parent_id = "fake-parent-id"
-        parent_link = f"go/to/{parent_id}"
-        siblings_link = f"go/search_for/?q=PARENT={parent_id}"
-        env = {
+        parent_env = {
             rel_inv.ENV_BUILDBUCKET_ID: bbid,
-            rel_inv.ENV_PARENT_BUILD_ID: parent_id,
-            rel_inv.ENV_PARENT_BUILD_LINK: parent_link,
-            rel_inv.ENV_SIBLING_BUILDS_LINK: siblings_link,
             rel_inv.ENV_RESULTS_URL: _TEST_RESULTS_URL,
         }
+        parent_linkage = rel_inv.resolve(parent_env, invocation_id=parent_id)
+        env = {**parent_env, **parent_linkage.child_env}
+
         config = gen.generate_invocation(env)
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_ID], config.invocation_id
+        linkage = rel_inv.resolve(
+            env,
+            results_url=_TEST_RESULTS_URL,
+            invocation_id=config.invocation_id,
         )
-        rc = set(config.bazelrc_lines)
-        self.assertTrue(
-            {
-                _bes_meta(rel_inv.KEY_BUILDBUCKET_ID, bbid),
-                _bes_meta(rel_inv.KEY_PARENT_BUILD_ID, parent_id),
-                _bes_meta(rel_inv.KEY_PARENT_BUILD_LINK, parent_link),
-                _bes_meta(rel_inv.KEY_SIBLING_BUILDS_LINK, siblings_link),
-            }.issubset(rc)
-        )
+        _assert_linkage_propagated(self, config, linkage)
 
 
 class JiriPrebuiltBazelrcTest(unittest.TestCase):
@@ -377,36 +343,34 @@ class GenerateInvocationTest(unittest.TestCase):
             rel_inv.ENV_RESULTS_URL: "http://go/fake-rs",
         }
         config = gen.generate_invocation(env)
-        rc = config.bazelrc_lines
-        self.assertIn(_bes_meta(rel_inv.KEY_FX_BUILD_UUID, "fake-uuid-1"), rc)
-        self.assertIn(
-            _bes_meta(
-                rel_inv.KEY_SIBLING_BUILDS_LINK,
-                "http://go/fake-rs/?q=FX_BUILD_UUID:fake-uuid-1",
-            ),
-            rc,
+        linkage = rel_inv.resolve(
+            env,
+            results_url="http://go/fake-rs",
+            invocation_id=config.invocation_id,
         )
-        self.assertIn(
-            _bes_meta(
-                rel_inv.KEY_SUB_BUILDS_LINK,
-                "http://go/fake-rs/?q=PARENT_BUILD_ID:fake-uuid-1",
-            ),
-            rc,
-        )
+        _assert_linkage_propagated(self, config, linkage)
 
     def test_explicit_invocation_id(self) -> None:
-        env = {
+        parent_env = {
             rel_inv.ENV_FX_BUILD_UUID: "parent-uuid",
-            rel_inv.ENV_PARENT_BUILD_ID: "parent-uuid",
             rel_inv.ENV_RESULTS_URL: "http://go/fake-rs",
         }
+        parent_linkage = rel_inv.resolve(
+            parent_env, invocation_id="parent-uuid"
+        )
+        env = {**parent_env, **parent_linkage.child_env}
         config = gen.generate_invocation(env, invocation_id="custom-child-id")
         self.assertEqual(config.invocation_id, "custom-child-id")
         self.assertIn(
             "build --invocation_id=custom-child-id", config.bazelrc_lines
         )
-        self.assertEqual(
-            config.child_env[rel_inv.ENV_PARENT_BUILD_ID], "custom-child-id"
+        linkage = rel_inv.resolve(
+            env,
+            results_url="http://go/fake-rs",
+            invocation_id="custom-child-id",
+        )
+        self.assertLessEqual(
+            linkage.child_env.items(), config.child_env.items()
         )
 
     def test_log_dir_options(self) -> None:
@@ -466,9 +430,8 @@ class MainEnvWrapperTest(unittest.TestCase):
                 mock_exec.call_args[0][2],
             )
             self.assertEqual(cmd, ["echo", "hello"])
-            self.assertEqual(
-                child_env[rel_inv.ENV_PARENT_BUILD_ID], "test-id-123"
-            )
+            linkage = rel_inv.resolve({}, invocation_id="test-id-123")
+            self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
     @mock.patch.object(os, "execvpe")
     def test_main_stdout_with_log_dir_saves_copy(
