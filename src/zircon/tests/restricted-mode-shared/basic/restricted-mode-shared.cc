@@ -21,7 +21,7 @@
 
 namespace {
 
-void RunRestrictedMode(zx_vaddr_t cs_addr, zx_vaddr_t stack_addr,
+void RunRestrictedMode(zx_vaddr_t cs_addr, zx_vaddr_t stack_addr, bool write_stack_from_normal_mode,
                        std::optional<zx_excp_type_t> expected_exception, zx_status_t* result) {
   // Set up the restricted state.
   zx::vmo restricted;
@@ -40,6 +40,13 @@ void RunRestrictedMode(zx_vaddr_t cs_addr, zx_vaddr_t stack_addr,
   *result = restricted.write(&state, 0, sizeof(state));
   if (*result != ZX_OK) {
     return;
+  }
+
+  if (write_stack_from_normal_mode) {
+    // Write to the slot that the restricted mode routine writes to. Unless this thread is
+    // preempted first, normal mode's translation of the stack's address is still in this CPU's
+    // TLB when restricted mode starts.
+    *reinterpret_cast<volatile uint64_t*>(stack_addr - 8) = 0;
   }
 
   // Enter restricted mode.
@@ -112,7 +119,8 @@ TEST(RestrictedModeUnified, Basic) {
   // using C++ primitives.
   auto prev_proc = thrd_set_zx_process(restricted_proc.get());
   zx_status_t result = ZX_ERR_INTERNAL;
-  std::thread restricted_thread(RunRestrictedMode, cs_addr, stack_addr, std::nullopt, &result);
+  std::thread restricted_thread(RunRestrictedMode, cs_addr, stack_addr,
+                                /*write_stack_from_normal_mode=*/false, std::nullopt, &result);
   thrd_set_zx_process(prev_proc);
 
   // Wait for the restricted thread to complete.
@@ -159,9 +167,14 @@ TEST(RestrictedModeUnified, TestRestrictedAccessToSharedRegion) {
   // etc.) but we don't want to have to do this ourselves. We accomplish this by setting the
   // current thread's process handle to the shared process' handle, and then spawning a thread
   // using C++ primitives.
+  //
+  // The thread writes to the stack from normal mode, where that is allowed, right before it enters
+  // restricted mode. The restricted mode routine's write then comes just after this CPU has cached
+  // a translation of the same address, which restricted mode must not be able to use.
   auto prev_proc = thrd_set_zx_process(restricted_proc.get());
   zx_status_t result = ZX_ERR_INTERNAL;
   std::thread restricted_thread(RunRestrictedMode, cs_addr, stack_addr,
+                                /*write_stack_from_normal_mode=*/true,
                                 std::optional<zx_excp_type_t>(ZX_EXCP_FATAL_PAGE_FAULT), &result);
   thrd_set_zx_process(prev_proc);
 
