@@ -112,6 +112,13 @@
             availability: "optional",
         },
         {
+            service: [ "fuchsia.hardware.temperature.Service" ],
+            from: "#base-drivers",
+            to: [ "#power_manager" ],
+            availability: "optional",
+            source_availability: "unknown",
+        },
+        {
             config: [
                 "fuchsia.power.manager.DisableTemperatureFilter",
                 "fuchsia.power.manager.EnableDebugService",
