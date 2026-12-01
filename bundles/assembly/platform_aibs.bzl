@@ -242,8 +242,10 @@ platform_aib_names = bringup_platform_aib_names + [
     "fake_display_stack_host",
 
     # SWD (Software Delivery)
+    "null_update_committer",
     "product_provided_update_checker",
     "omaha_client",
+    "system_update_committer",
     "system_update_configurator",
     "swd_trust_store_restricted",
     "swd_trust_store_public",

@@ -23,6 +23,13 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "meta/system_update_committer.system_update_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # `system-update-committer` is conceptually a binary, but it built as a lib here
 # so it can be aggregated into //src/sys/pkg/bin/grand-swd-binary to save disk
 # space.

@@ -66,6 +66,7 @@ forensics
 ?network-socket-proxy
 ?network-tun
 ?null-update-checker
+?null-update-committer
 ?omaha-client
 ?paver
 pkg-resolver
@@ -85,7 +86,7 @@ serial
 ?starnix
 ?stash
 ?system-recovery-config
-system-update-committer
+?system-update-committer
 ?system-update-configurator
 ?system-update-realm
 ?system-updater

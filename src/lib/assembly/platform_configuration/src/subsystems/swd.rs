@@ -93,6 +93,16 @@ impl DefineSubsystemConfiguration<(&SwdConfig, &VolumeConfig)> for SwdSubsystemC
             }
         }
 
+        match context.feature_set_level {
+            FeatureSetLevel::Standard => builder.platform_bundle("system_update_committer")?,
+            // Utility is for non-main systems such as recovery (never a slot-booted main OS),
+            // which should not commit the system, but should report the system is committed to
+            // unblock GC.
+            FeatureSetLevel::Utility => builder.platform_bundle("null_update_committer")?,
+            // Bootstrap and Embeddable have no system-update realm.
+            FeatureSetLevel::Bootstrap | FeatureSetLevel::Embeddable => {}
+        }
+
         for tuf_config in &subsystem_config.tuf_config_paths {
             let path: Utf8PathBuf = tuf_config.clone();
             let filename = path.file_name().ok_or_else(|| {
@@ -1011,6 +1021,68 @@ mod tests {
                     &mut builder,
                 )
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_system_update_committer_selection() {
+        let board_config = Default::default();
+        let tempdir = tempfile::tempdir().unwrap();
+        let gendir = Utf8PathBuf::from_path_buf(tempdir.path().to_path_buf()).unwrap();
+
+        let cases = [
+            // Standard uses the real committer with default or explicit update checker.
+            (FeatureSetLevel::Standard, SwdConfig::default(), Some("system_update_committer")),
+            (
+                FeatureSetLevel::Standard,
+                SwdConfig {
+                    update_checker: Some(UpdateChecker::ProductProvided),
+                    ..Default::default()
+                },
+                Some("system_update_committer"),
+            ),
+            // Utility uses the null committer with default or explicit update checker.
+            (FeatureSetLevel::Utility, SwdConfig::default(), Some("null_update_committer")),
+            (
+                FeatureSetLevel::Utility,
+                SwdConfig {
+                    update_checker: Some(UpdateChecker::ProductProvided),
+                    ..Default::default()
+                },
+                Some("null_update_committer"),
+            ),
+            // Bootstrap and Embeddable have no system-update realm, so include neither committer.
+            (FeatureSetLevel::Bootstrap, SwdConfig::default(), None),
+            (FeatureSetLevel::Embeddable, SwdConfig::default(), None),
+        ];
+
+        for (level, swd_config, expected_bundle) in &cases {
+            let context = ConfigurationContext {
+                feature_set_level: level,
+                build_type: &BuildType::UserDebug,
+                board_config: &board_config,
+                gendir: gendir.clone(),
+                resource_dir: Default::default(),
+                developer_only_options: Default::default(),
+            };
+            let mut builder: ConfigurationBuilderImpl = Default::default();
+            SwdSubsystemConfig::define_configuration(
+                &context,
+                &(swd_config, &VolumeConfig::Fxfs),
+                &mut builder,
+            )
+            .unwrap();
+            let completed = builder.build();
+            assert_eq!(
+                completed.bundles.contains("system_update_committer"),
+                *expected_bundle == Some("system_update_committer"),
+                "unexpected system_update_committer for {level:?}"
+            );
+            assert_eq!(
+                completed.bundles.contains("null_update_committer"),
+                *expected_bundle == Some("null_update_committer"),
+                "unexpected null_update_committer for {level:?}"
             );
         }
     }

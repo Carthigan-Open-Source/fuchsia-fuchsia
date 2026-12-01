@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -19,6 +20,13 @@ load(
 )
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/null_update_committer.system_update_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
 
 rustc_binary(
     name = "null-update-committer-bin",
@@ -34,6 +42,7 @@ rustc_binary(
         "//src/lib/fuchsia-component",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
     ],
 )
 
@@ -60,6 +69,13 @@ fx_component(
         "//src/sys/pkg/tests/isolated-ota:__pkg__",
     ],
     deps = [":null-update-committer-bin_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "null-update-committer",
+    components = [":null-update-committer"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

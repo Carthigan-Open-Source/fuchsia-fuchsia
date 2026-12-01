@@ -644,7 +644,6 @@ group("core_realm") {
     "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg",
     "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-cache",
     "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-resolver",
-    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-committer",
   ]
 }
 
@@ -1224,6 +1223,16 @@ group("product_provided_update_checker") {
 }
 
 group("no_update_checker") {
+  deps = []
+}
+
+group("system_update_committer") {
+  deps = [
+    "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-committer",
+  ]
+}
+
+group("null_update_committer") {
   deps = []
 }
 

@@ -8,6 +8,7 @@ use anyhow::{Context as _, Error};
 use fidl_fuchsia_update::{CommitStatusProviderRequest, CommitStatusProviderRequestStream};
 use fuchsia_component::server::ServiceFs;
 use futures::prelude::*;
+use log::warn;
 use std::sync::Arc;
 use zx::Peered;
 
@@ -40,15 +41,27 @@ async fn main() -> Result<(), Error> {
         p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0).context("while signalling peer")?;
     let p1 = Arc::new(p1);
 
-    while let Some(service) = fs.next().await {
-        match service {
-            IncomingServices::CommitStatusProvider(stream) => {
-                run_system_update_committer_service(stream, Arc::clone(&p1)).await?;
-            }
-        }
-    }
+    serve(fs, p1).await;
 
     Ok(())
+}
+
+/// Serves each CommitStatusProvider connection concurrently, so a long-lived client such as
+/// pkg-cache does not block other callers.
+async fn serve(services: impl Stream<Item = IncomingServices>, p1: Arc<zx::EventPair>) {
+    services
+        .for_each_concurrent(None, |service| async {
+            match service {
+                IncomingServices::CommitStatusProvider(stream) => {
+                    if let Err(err) =
+                        run_system_update_committer_service(stream, Arc::clone(&p1)).await
+                    {
+                        warn!("error handling CommitStatusProvider stream: {err:#}");
+                    }
+                }
+            }
+        })
+        .await;
 }
 
 #[cfg(test)]
@@ -75,6 +88,29 @@ mod tests {
         let result = proxy.is_current_system_committed().await.unwrap();
         assert_eq!(
             result.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST).to_result(),
+            Ok(zx::Signals::USER_0)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn serves_connections_concurrently() {
+        let (p0, p1) = zx::EventPair::create();
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let _task = fasync::Task::spawn(serve(rx, Arc::new(p1)));
+
+        // The first client stays connected and idle.
+        let (_idle, idle_stream) =
+            fidl::endpoints::create_proxy_and_stream::<CommitStatusProviderMarker>();
+        tx.unbounded_send(IncomingServices::CommitStatusProvider(idle_stream)).unwrap();
+
+        // A second client must still get an answer.
+        let (proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<CommitStatusProviderMarker>();
+        tx.unbounded_send(IncomingServices::CommitStatusProvider(stream)).unwrap();
+        let ep = proxy.is_current_system_committed().await.unwrap();
+        assert_eq!(
+            ep.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST).to_result(),
             Ok(zx::Signals::USER_0)
         );
     }

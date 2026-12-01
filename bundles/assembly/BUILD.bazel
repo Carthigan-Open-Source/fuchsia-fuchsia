@@ -1420,8 +1420,6 @@ assembly_input_bundle(
     base_packages = [
         # Software Delivery.
         "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/pkg-resolver",
-        # This is a required dependency of pkg-cache
-        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-committer",
         # Build-Information
         "//src/developer/build_info:build-info-service",
         # Developer.
@@ -3699,6 +3697,54 @@ assembly_input_bundle(
                 {
                     "component_name": "system-update-realm",
                     "shards": ["//src/sys/pkg:meta/no_update_checker.system_update_shard.cml"],
+                },
+            ],
+        },
+    ],
+)
+
+# Real system-update-committer for verifying and committing A/B slots after OTA.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "system_update_committer",
+    allowed_in = [
+        "standard",
+    ],
+    base_packages = [
+        "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-update-committer",
+    ],
+    compiled_packages = [
+        {
+            "name": "system-update-realm",
+            "components": [
+                {
+                    "component_name": "system-update-realm",
+                    "shards": ["//src/sys/pkg/bin/system-update-committer:meta/system_update_committer.system_update_shard.cml"],
+                },
+            ],
+        },
+    ],
+)
+
+# Null system-update-committer for utility builds (non-main systems such as
+# recovery; utility images must not be used as a slot-booted main OS) so
+# CommitStatusProvider is served without reading or modifying A/B boot metadata.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "null_update_committer",
+    allowed_in = [
+        "utility",
+    ],
+    base_packages = [
+        "//src/sys/pkg/bin/null-update-committer:package",
+    ],
+    compiled_packages = [
+        {
+            "name": "system-update-realm",
+            "components": [
+                {
+                    "component_name": "system-update-realm",
+                    "shards": ["//src/sys/pkg/bin/null-update-committer:meta/null_update_committer.system_update_shard.cml"],
                 },
             ],
         },
