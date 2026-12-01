@@ -206,6 +206,14 @@ void Ufs::ProcessIoSubmissions() {
       continue;
     }
 
+    const uint32_t page_size = zx_system_get_page_size();
+    if (dma_length > 0 && (dma_offset % page_size != 0 || dma_length % page_size != 0)) {
+      fdf::error("Request DMA range is not page-aligned: offset={}, length={}", dma_offset,
+                 dma_length);
+      io_cmd.request.Complete(ZX_ERR_INVALID_ARGS);
+      continue;
+    }
+
     std::span<const uint8_t> cdb = io_cmd.request.cdb();
     ScsiCommandUpiu upiu(cdb.data(), safemath::checked_cast<uint8_t>(cdb.size()), data_direction,
                          transfer_bytes);
@@ -302,6 +310,35 @@ void Ufs::ProcessIoSubmissions() {
             properties_.trim_kib.Set(total / 1024);
             break;
           }
+          default:
+            break;
+        }
+      } else if (status != ZX_ERR_IO_NOT_PRESENT && status != ZX_ERR_ACCESS_DENIED &&
+                 status != ZX_ERR_OUT_OF_RANGE && status != ZX_ERR_BAD_HANDLE) {
+        // Device block bounds and unsupported opcodes are rejected in scsi::BlockDevice, DMA
+        // alignment is validated above, and ZX_ERR_CANCELED is handled above. Excluding
+        // ZX_ERR_ACCESS_DENIED, ZX_ERR_OUT_OF_RANGE, and ZX_ERR_BAD_HANDLE filters out
+        // pre-submission client VMO pin/rights/handle errors from SendRequestUsingSlot while
+        // preserving real SCSI device errors (such as MEDIUM_ERROR and HARDWARE_ERROR) that
+        // scsi::Controller::CheckSenseData maps to ZX_ERR_NOT_SUPPORTED.
+        switch (opcode) {
+          case scsi::Opcode::READ_10:
+          case scsi::Opcode::READ_12:
+          case scsi::Opcode::READ_16:
+            properties_.read_errors.Add(1);
+            break;
+          case scsi::Opcode::WRITE_10:
+          case scsi::Opcode::WRITE_12:
+          case scsi::Opcode::WRITE_16:
+            properties_.write_errors.Add(1);
+            break;
+          case scsi::Opcode::SYNCHRONIZE_CACHE_10:
+          case scsi::Opcode::SYNCHRONIZE_CACHE_16:
+            properties_.flush_errors.Add(1);
+            break;
+          case scsi::Opcode::UNMAP:
+            properties_.trim_errors.Add(1);
+            break;
           default:
             break;
         }
@@ -900,6 +937,10 @@ zx_status_t Ufs::Init() {
     properties_.write_kib = inspect_node_.CreateUint("block.write.kib", 0);
     properties_.flush_kib = inspect_node_.CreateUint("block.flush.kib", 0);
     properties_.trim_kib = inspect_node_.CreateUint("block.trim.kib", 0);
+    properties_.read_errors = inspect_node_.CreateUint("block.read.errors", 0);
+    properties_.write_errors = inspect_node_.CreateUint("block.write.errors", 0);
+    properties_.flush_errors = inspect_node_.CreateUint("block.flush.errors", 0);
+    properties_.trim_errors = inspect_node_.CreateUint("block.trim.errors", 0);
     // Create inspect_node_ status and error counters before InitController() arms irq_handler_ so
     // Isr() never races with property creation or drops early error counts.
     properties_.power_suspended = inspect_node_.CreateBool("power_suspended", false);

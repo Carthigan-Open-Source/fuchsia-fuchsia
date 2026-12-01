@@ -829,7 +829,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             while remaining != 0 {
                 let slot = remaining.trailing_zeros() as u8;
                 remaining &= remaining - 1;
-                self.sweep_slot_locked(&mut list, slot, &mut deferred);
+                self.sweep_slot_locked(&mut list, slot, mark_stopped, &mut deferred);
             }
             if mark_stopped {
                 if disable_res.is_ok() {
@@ -1277,9 +1277,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         });
         drop(reserved);
         if let Err(e) = result
-            && let Some(completion) = completion
+            && let Some(mut completion) = completion
         {
             warn!(lun = completion.lun, err:% = e; "Failed to schedule UTP request");
+            // Pre-submission VMO preparation or shutdown rejection; not a hardware I/O error.
+            completion.io_op = None;
             self.complete_io(completion, ScsiOutcome::Fail(e));
         }
     }
@@ -1349,7 +1351,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             && let Err(e) = self.validate_transfer(transfer)
         {
             warn!(lun, err:% = e; "Failed to validate block request");
-            self.complete_io(completion, ScsiOutcome::Fail(e));
+            self.complete_io(SlotCompletion { io_op: None, ..completion }, ScsiOutcome::Fail(e));
             return;
         }
 
@@ -1362,7 +1364,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 Err(e) => {
                     drop(list);
                     warn!(lun, err:% = e; "Failed to reserve slot for block request");
-                    self.complete_io(completion, ScsiOutcome::Fail(e));
+                    self.complete_io(
+                        SlotCompletion { io_op: None, ..completion },
+                        ScsiOutcome::Fail(e),
+                    );
                     return;
                 }
             }
@@ -1388,11 +1393,13 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         );
     }
 
-    /// Delivers `outcome` to `completion`, recording its block I/O stats on success.
+    /// Delivers `outcome` to `completion`, recording its block I/O stats on completion.
     fn complete_io(&self, completion: SlotCompletion, outcome: ScsiOutcome) {
         let SlotCompletion { lun, completion, io_op } = completion;
-        if matches!(outcome, ScsiOutcome::Good) {
-            self.io_stats.record(io_op);
+        match outcome {
+            ScsiOutcome::Good => self.io_stats.record(io_op),
+            ScsiOutcome::Retry { .. } | ScsiOutcome::Fail(_) => self.io_stats.record_error(io_op),
+            ScsiOutcome::Rejected(_) => {}
         }
         match completion {
             IoCompletion::Request(request_id) => match self.io_completer.get() {
@@ -1529,11 +1536,15 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         &self,
         list: &mut RequestList,
         slot: u8,
+        clear_io_op: bool,
         deferred: &mut DeferredCompletions<'_, M>,
     ) {
         let request_slot = list.slot_mut(slot).expect("slot index out of range");
         debug_assert!(matches!(request_slot.state, SlotState::Scheduled | SlotState::Timeout));
-        let completion = request_slot.completion.take();
+        let mut completion = request_slot.completion.take();
+        if clear_io_op && let Some(ref mut c) = completion {
+            c.io_op = None;
+        }
         let (_read_back, pmt) = self.release_slot_locked(list, slot);
         if completion.is_some() || pmt.is_some() {
             deferred.push(None, pmt, completion, ScsiOutcome::Fail(UfsError::IoError));
@@ -2303,6 +2314,16 @@ mod tests {
     /// UCD byte offset of a NOP IN response.
     const NOP_RESPONSE_OFFSET: usize = CommandDescriptorLayout::NOP.response_offset();
 
+    fn error_counts<M: Mmio>(processor: &TransferRequestProcessor<M>) -> (u64, u64, u64, u64) {
+        let stats = processor.io_stats();
+        (
+            stats.read_errors.load(Ordering::Relaxed),
+            stats.write_errors.load(Ordering::Relaxed),
+            stats.flush_errors.load(Ordering::Relaxed),
+            stats.trim_errors.load(Ordering::Relaxed),
+        )
+    }
+
     #[fuchsia::test]
     async fn test_nop_out_integration() {
         let (mmio_vmo, processor) = create_test_processor();
@@ -3069,6 +3090,7 @@ mod tests {
         processor.submit_io(0, cdb, Some(unaligned), completion);
         assert_eq!(delivered(&mut rx), Err(zx::Status::INVALID_ARGS));
         assert_eq!(processor.requests().blocked_reservers(), 0);
+        assert_eq!(error_counts(&processor), (0, 0, 0, 0));
 
         let power = crate::testing::test_power(&processor);
         let mut guard = power.lock().await;
@@ -3560,6 +3582,54 @@ mod tests {
         assert_eq!(processor.io_stats.write_ops.load(Ordering::SeqCst), 0);
         assert_eq!(processor.io_stats.flush_ops.load(Ordering::SeqCst), 0);
         assert_eq!(processor.io_stats.trim_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(error_counts(&processor), (0, 0, 0, 0));
+    }
+
+    #[fuchsia::test]
+    async fn test_submit_io_error_counting_and_exclusions() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+
+        // Transient SCSI statuses (`ScsiOutcome::Retry`) are not retried for client block I/O
+        // and must increment the corresponding error counter.
+        let (completion, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 4096)),
+            completion,
+        );
+        utp.complete(0, scsi_response(0, ScsiStatus::Busy.as_u8()).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Err(zx::Status::IO));
+        assert_eq!(error_counts(&processor), (1, 0, 0, 0));
+
+        // Pre-submission BTI pin failures (e.g., read-only VMO for a Read) must not increment
+        // error counters.
+        let ro_vmo =
+            Arc::new(data_vmo.duplicate_handle(zx::Rights::READ | zx::Rights::DUPLICATE).unwrap());
+        let (completion, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(ro_vmo, 0, 4096)),
+            completion,
+        );
+        assert_eq!(delivered(&mut rx), Err(zx::Status::IO));
+        assert_eq!(error_counts(&processor), (1, 0, 0, 0));
+
+        // Submissions rejected after `close_submissions()` during shutdown must not increment
+        // error counters.
+        processor.close_submissions();
+        let (completion, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(0, 1),
+            Some(DataTransfer::write(Arc::clone(&data_vmo), 0, 4096)),
+            completion,
+        );
+        assert_eq!(delivered(&mut rx), Err(zx::Status::IO));
+        assert_eq!(error_counts(&processor), (1, 0, 0, 0));
     }
 
     #[fuchsia::test]
@@ -3701,6 +3771,7 @@ mod tests {
         assert_eq!(guard.quiesce().await, Err(UfsError::Timeout));
         assert_eq!(async_req.await, Err(UfsError::IoError));
         assert_eq!(delivered(&mut sync_rx), Err(zx::Status::IO));
+        assert_eq!(error_counts(&processor), (0, 0, 0, 0));
         assert_eq!(processor.quarantined_pmt_count(), 2);
         assert!(processor.request_list.lock().io_buffer().is_pinned());
         assert!(processor.request_list.lock().slot(0).unwrap().command_descriptor_io.is_pinned());
@@ -3749,6 +3820,7 @@ mod tests {
         assert_eq!(guard.register_access(), RegisterAccess::OffUnconfirmed);
         assert_eq!(async_req.await, Err(UfsError::IoError));
         assert_eq!(delivered(&mut sync_rx), Err(zx::Status::IO));
+        assert_eq!(error_counts(&processor), (1, 0, 0, 0));
         assert_eq!(processor.quarantined_pmt_count(), 2);
         assert_eq!(processor.busy_slot_count(), 0);
         assert!(!slot_pinned(&processor, 0) && !slot_pinned(&processor, 1));

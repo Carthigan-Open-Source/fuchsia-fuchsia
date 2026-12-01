@@ -1927,6 +1927,7 @@ mod tests {
         assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         assert!(!slot_pinned(&processor, 0));
         assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
+        assert_eq!(processor.io_stats().write_errors.load(Ordering::Relaxed), 0);
     }
 
     #[fuchsia::test]

@@ -592,6 +592,10 @@ mod tests {
                 "block.write.kib": 4u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
+                "block.read.errors": 0u64,
+                "block.write.errors": 0u64,
+                "block.flush.errors": 0u64,
+                "block.trim.errors": 0u64,
                 "client_io_gated": false,
                 "wake_needed": false,
                 "blocked_reservers": 0u64,
@@ -618,6 +622,7 @@ mod tests {
             ufs: contains {
                 "block.trim.count": 1u64,
                 "block.trim.kib": 16u64,
+                "block.trim.errors": 1u64,
             }
         });
 
@@ -812,10 +817,11 @@ mod tests {
         });
 
         // Failed 512-byte ops must not increment counts or advance sub-KiB byte accumulators
-        // across the 1024-byte threshold.
+        // across the 1024-byte threshold, while incrementing their respective error counters.
         let aborted = OverallCommandStatus::Aborted as u8;
         assert_eq!(submit_and_complete(&read(0, 1, 0), aborted), Err(Status::IO));
         assert_eq!(submit_and_complete(&write(1, 1, Fua::Off), aborted), Err(Status::IO));
+        assert_eq!(submit_and_complete(&Operation::Flush, aborted), Err(Status::IO));
         assert_eq!(submit_and_complete(&trim_one_block, aborted), Err(Status::IO));
         assert_data_tree!(inspector, root: {
             ufs: contains {
@@ -827,6 +833,10 @@ mod tests {
                 "block.write.kib": 0u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 0u64,
+                "block.read.errors": 1u64,
+                "block.write.errors": 1u64,
+                "block.flush.errors": 1u64,
+                "block.trim.errors": 1u64,
             }
         });
 

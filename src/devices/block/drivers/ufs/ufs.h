@@ -202,6 +202,10 @@ struct InspectProperties {
   inspect::UintProperty write_kib;
   inspect::UintProperty flush_kib;
   inspect::UintProperty trim_kib;
+  inspect::UintProperty read_errors;
+  inspect::UintProperty write_errors;
+  inspect::UintProperty flush_errors;
+  inspect::UintProperty trim_errors;
   std::atomic<uint64_t> total_read_bytes = 0;
   std::atomic<uint64_t> total_write_bytes = 0;
   std::atomic<uint64_t> total_trim_bytes = 0;

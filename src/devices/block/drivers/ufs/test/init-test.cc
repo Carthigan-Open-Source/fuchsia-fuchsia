@@ -136,9 +136,11 @@ TEST_F(InitTest, Inspect) {
   const auto* ufs = hierarchy.value().GetByPath({"ufs"});
   ASSERT_NE(ufs, nullptr);
 
-  for (const char* prop_name : {"bring_up_retries", "block.read.count", "block.write.count",
-                                "block.flush.count", "block.trim.count", "block.read.kib",
-                                "block.write.kib", "block.flush.kib", "block.trim.kib"}) {
+  for (const char* prop_name :
+       {"bring_up_retries", "block.read.count", "block.write.count", "block.flush.count",
+        "block.trim.count", "block.read.kib", "block.write.kib", "block.flush.kib",
+        "block.trim.kib", "block.read.errors", "block.write.errors", "block.flush.errors",
+        "block.trim.errors"}) {
     auto prop = ufs->node().get_property<inspect::UintPropertyValue>(prop_name);
     ASSERT_NE(prop, nullptr);
     EXPECT_EQ(prop->value(), 0U);

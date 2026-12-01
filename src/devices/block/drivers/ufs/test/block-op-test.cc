@@ -503,9 +503,21 @@ TEST_F(BlockOpTest, ReadPinFailureCompletesWithoutAssertion) {
 }
 
 TEST_F(BlockOpTest, InspectIoCounters) {
-  auto check_counters = [&](uint64_t read_ops, uint64_t write_ops, uint64_t flush_ops,
-                            uint64_t trim_ops, uint64_t read_kib, uint64_t write_kib,
-                            uint64_t trim_kib) {
+  struct ExpectedCounters {
+    uint64_t read_ops = 0;
+    uint64_t write_ops = 0;
+    uint64_t flush_ops = 0;
+    uint64_t trim_ops = 0;
+    uint64_t read_kib = 0;
+    uint64_t write_kib = 0;
+    uint64_t trim_kib = 0;
+    uint64_t read_errors = 0;
+    uint64_t write_errors = 0;
+    uint64_t flush_errors = 0;
+    uint64_t trim_errors = 0;
+  };
+
+  auto check_counters = [&](const ExpectedCounters& expected) {
     fpromise::result<inspect::Hierarchy> hierarchy =
         fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
     ASSERT_TRUE(hierarchy.is_ok());
@@ -518,17 +530,22 @@ TEST_F(BlockOpTest, InspectIoCounters) {
       return prop ? prop->value() : UINT64_MAX;
     };
 
-    EXPECT_EQ(get_uint("block.read.count"), read_ops);
-    EXPECT_EQ(get_uint("block.write.count"), write_ops);
-    EXPECT_EQ(get_uint("block.flush.count"), flush_ops);
-    EXPECT_EQ(get_uint("block.trim.count"), trim_ops);
-    EXPECT_EQ(get_uint("block.read.kib"), read_kib);
-    EXPECT_EQ(get_uint("block.write.kib"), write_kib);
+    EXPECT_EQ(get_uint("block.read.count"), expected.read_ops);
+    EXPECT_EQ(get_uint("block.write.count"), expected.write_ops);
+    EXPECT_EQ(get_uint("block.flush.count"), expected.flush_ops);
+    EXPECT_EQ(get_uint("block.trim.count"), expected.trim_ops);
+    EXPECT_EQ(get_uint("block.read.kib"), expected.read_kib);
+    EXPECT_EQ(get_uint("block.write.kib"), expected.write_kib);
     EXPECT_EQ(get_uint("block.flush.kib"), 0u);
-    EXPECT_EQ(get_uint("block.trim.kib"), trim_kib);
+    EXPECT_EQ(get_uint("block.trim.kib"), expected.trim_kib);
+    EXPECT_EQ(get_uint("block.read.errors"), expected.read_errors);
+    EXPECT_EQ(get_uint("block.write.errors"), expected.write_errors);
+    EXPECT_EQ(get_uint("block.flush.errors"), expected.flush_errors);
+    EXPECT_EQ(get_uint("block.trim.errors"), expected.trim_errors);
   };
 
-  ASSERT_NO_FATAL_FAILURE(check_counters(0, 0, 0, 0, 0, 0, 0));
+  ExpectedCounters expected{};
+  ASSERT_NO_FATAL_FAILURE(check_counters(expected));
 
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() {
     zx::vmo vmo;
@@ -544,8 +561,9 @@ TEST_F(BlockOpTest, InspectIoCounters) {
         .dev_offset = 0,
     };
     ASSERT_OK(client_->FifoTransaction(&write_request, 1));
-    ASSERT_NO_FATAL_FAILURE(
-        check_counters(0, 1, 0, 0, 0, (2 * ufs_mock_device::kMockBlockSize) / 1024, 0));
+    expected.write_ops = 1;
+    expected.write_kib = (2 * ufs_mock_device::kMockBlockSize) / 1024;
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
 
     BlockFifoRequest read_request = {
         .command = {.opcode = BLOCK_OPCODE_READ},
@@ -555,47 +573,130 @@ TEST_F(BlockOpTest, InspectIoCounters) {
         .dev_offset = 0,
     };
     ASSERT_OK(client_->FifoTransaction(&read_request, 1));
-    ASSERT_NO_FATAL_FAILURE(check_counters(1, 1, 0, 0, ufs_mock_device::kMockBlockSize / 1024,
-                                           (2 * ufs_mock_device::kMockBlockSize) / 1024, 0));
+    expected.read_ops = 1;
+    expected.read_kib = ufs_mock_device::kMockBlockSize / 1024;
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
 
     BlockFifoRequest flush_request = {
         .command = {.opcode = BLOCK_OPCODE_FLUSH},
         .vmoid = BLOCK_VMOID_INVALID,
-        .length = 0,
-        .vmo_offset = 0,
-        .dev_offset = 0,
     };
     ASSERT_OK(client_->FifoTransaction(&flush_request, 1));
-    ASSERT_NO_FATAL_FAILURE(check_counters(1, 1, 1, 0, ufs_mock_device::kMockBlockSize / 1024,
-                                           (2 * ufs_mock_device::kMockBlockSize) / 1024, 0));
+    expected.flush_ops = 1;
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
 
     BlockFifoRequest trim_request = {
         .command = {.opcode = BLOCK_OPCODE_TRIM},
         .vmoid = BLOCK_VMOID_INVALID,
         .length = 2,
-        .vmo_offset = 0,
-        .dev_offset = 0,
     };
     ASSERT_OK(client_->FifoTransaction(&trim_request, 1));
-    ASSERT_NO_FATAL_FAILURE(check_counters(1, 1, 1, 1, ufs_mock_device::kMockBlockSize / 1024,
-                                           (2 * ufs_mock_device::kMockBlockSize) / 1024,
-                                           (2 * ufs_mock_device::kMockBlockSize) / 1024));
+    expected.trim_ops = 1;
+    expected.trim_kib = (2 * ufs_mock_device::kMockBlockSize) / 1024;
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
 
-    // Verify failed I/O does not increment counters.
-    BlockFifoRequest bad_read_request = {
-        .command = {.opcode = BLOCK_OPCODE_READ},
-        .vmoid = owned_vmoid.get(),
-        .length = 1,
-        .vmo_offset = 0,
-        .dev_offset = static_cast<uint32_t>(info_.block_count),
-    };
+    // Verify client range errors do not increment counters or I/O error counters.
+    BlockFifoRequest bad_read_request = read_request;
+    bad_read_request.dev_offset = static_cast<uint32_t>(info_.block_count);
     EXPECT_EQ(client_->FifoTransaction(&bad_read_request, 1), ZX_ERR_OUT_OF_RANGE);
-    ASSERT_NO_FATAL_FAILURE(check_counters(1, 1, 1, 1, ufs_mock_device::kMockBlockSize / 1024,
-                                           (2 * ufs_mock_device::kMockBlockSize) / 1024,
-                                           (2 * ufs_mock_device::kMockBlockSize) / 1024));
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
 
+    // Verify pre-submission client VMO errors (e.g. VMO without read/write rights ->
+    // ZX_ERR_ACCESS_DENIED in SendRequestUsingSlot) do not increment I/O error counters.
+    zx::vmo no_rw_vmo;
+    ASSERT_OK(vmo.duplicate(ZX_RIGHT_TRANSFER | ZX_RIGHT_DUPLICATE, &no_rw_vmo));
+    storage::Vmoid no_rw_vmoid;
+    ASSERT_OK(client_->BlockAttachVmo(no_rw_vmo, &no_rw_vmoid));
+    BlockFifoRequest no_rw_read = read_request;
+    no_rw_read.vmoid = no_rw_vmoid.get();
+    EXPECT_EQ(client_->FifoTransaction(&no_rw_read, 1), ZX_ERR_ACCESS_DENIED);
+    ASSERT_OK(client_->BlockDetachVmo(std::move(no_rw_vmoid)));
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
+
+    // Verify hardware I/O errors (MEDIUM_ERROR -> ZX_ERR_NOT_SUPPORTED via CheckSenseData)
+    // increment the corresponding error counters.
+    auto fail_io = [](ufs_mock_device::UfsMockDevice& mock_device, CommandUpiuData& command_upiu,
+                      ResponseUpiuData& response_upiu,
+                      cpp20::span<PhysicalRegionDescriptionTableEntry>& prdt_upius) {
+      auto* sense_data =
+          reinterpret_cast<scsi::FixedFormatSenseDataHeader*>(response_upiu.sense_data);
+      sense_data->set_sense_key(scsi::SenseKey::MEDIUM_ERROR);
+      return zx::error(ZX_ERR_IO);
+    };
+    mock_device_.GetScsiCommandProcessor().SetHook(scsi::Opcode::READ_10, fail_io);
+    mock_device_.GetScsiCommandProcessor().SetHook(scsi::Opcode::WRITE_10, fail_io);
+    mock_device_.GetScsiCommandProcessor().SetHook(scsi::Opcode::SYNCHRONIZE_CACHE_10, fail_io);
+    mock_device_.GetScsiCommandProcessor().SetHook(scsi::Opcode::UNMAP, fail_io);
+
+    for (BlockFifoRequest* req : {&read_request, &write_request, &flush_request, &trim_request}) {
+      EXPECT_EQ(client_->FifoTransaction(req, 1), ZX_ERR_NOT_SUPPORTED);
+    }
+    expected.read_errors = 1;
+    expected.write_errors = 1;
+    expected.flush_errors = 1;
+    expected.trim_errors = 1;
+    ASSERT_NO_FATAL_FAILURE(check_counters(expected));
+
+    mock_device_.GetScsiCommandProcessor().Reset();
     ASSERT_OK(client_->BlockDetachVmo(std::move(owned_vmoid)));
   }));
+}
+
+TEST_F(BlockOpTest, StopWithInflightRequestDoesNotCountError) {
+  // Returning ZX_ERR_TIMED_OUT makes the mock device leave UTRLDBR[slot] set without firing a
+  // completion interrupt, keeping the request in-flight until Ufs::Stop() aborts it with
+  // ZX_ERR_IO_NOT_PRESENT.
+  mock_device_.GetScsiCommandProcessor().SetHook(
+      scsi::Opcode::READ_10, [](ufs_mock_device::UfsMockDevice& mock_device,
+                                CommandUpiuData& command_upiu, ResponseUpiuData& response_upiu,
+                                cpp20::span<PhysicalRegionDescriptionTableEntry>& prdt_upius) {
+        return zx::error(ZX_ERR_TIMED_OUT);
+      });
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(ufs_mock_device::kMockBlockSize, 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
+      [&]() { ASSERT_OK(client_->BlockAttachVmo(vmo, &owned_vmoid)); }));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_READ},
+      .vmoid = owned_vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  std::future<zx_status_t> tx_future =
+      std::async(std::launch::async, [&]() { return client_->FifoTransaction(&request, 1); });
+
+  while (true) {
+    bool scheduled = false;
+    {
+      std::lock_guard<std::mutex> lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+      scheduled = dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(0).state ==
+                  SlotState::kScheduled;
+    }
+    if (scheduled) {
+      break;
+    }
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+
+  driver_stopped_ = true;
+  EXPECT_OK(driver_test().StopDriver());
+  EXPECT_EQ(tx_future.get(), ZX_ERR_IO_NOT_PRESENT);
+  mock_device_.GetScsiCommandProcessor().Reset();
+  (void)owned_vmoid.TakeId();
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* ufs = hierarchy.value().GetByPath({"ufs"});
+  ASSERT_NE(ufs, nullptr);
+  const auto* read_errors =
+      ufs->node().get_property<inspect::UintPropertyValue>("block.read.errors");
+  ASSERT_NE(read_errors, nullptr);
+  EXPECT_EQ(read_errors->value(), 0u);
 }
 
 TEST_F(BlockOpTest, StopWithPendingRequest) {

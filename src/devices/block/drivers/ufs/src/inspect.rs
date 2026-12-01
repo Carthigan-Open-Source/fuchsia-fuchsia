@@ -93,6 +93,10 @@ pub struct BlockIoStats {
     pub read_bytes: AtomicU64,
     pub write_bytes: AtomicU64,
     pub trim_bytes: AtomicU64,
+    pub read_errors: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub flush_errors: AtomicU64,
+    pub trim_errors: AtomicU64,
     /// Monotonic timestamp (ns) of the most recent doorbell, or [`NO_DOORBELL_NS`] before the
     /// first.
     last_doorbell_ns: AtomicU64,
@@ -114,6 +118,10 @@ impl Default for BlockIoStats {
             read_bytes: AtomicU64::new(0),
             write_bytes: AtomicU64::new(0),
             trim_bytes: AtomicU64::new(0),
+            read_errors: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            flush_errors: AtomicU64::new(0),
+            trim_errors: AtomicU64::new(0),
             last_doorbell_ns: AtomicU64::new(NO_DOORBELL_NS),
             request_gap_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -142,6 +150,24 @@ impl BlockIoStats {
         }
     }
 
+    pub fn record_error(&self, op: Option<BlockIoOp>) {
+        match op {
+            Some(BlockIoOp::Read(_)) => {
+                self.read_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(BlockIoOp::Write(_)) => {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(BlockIoOp::Flush) => {
+                self.flush_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(BlockIoOp::Trim(_)) => {
+                self.trim_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+    }
+
     /// Records inter-request timing in `request_gap_buckets` when a command is submitted.
     pub fn on_request_submitted(&self, now: zx::MonotonicInstant) {
         let now_ns = u64::try_from(now.into_nanos()).unwrap_or(0);
@@ -165,6 +191,10 @@ impl BlockIoStats {
         node.record_uint("block.write.kib", self.write_bytes.load(Ordering::Relaxed) / 1024);
         node.record_uint("block.flush.kib", 0);
         node.record_uint("block.trim.kib", self.trim_bytes.load(Ordering::Relaxed) / 1024);
+        node.record_uint("block.read.errors", self.read_errors.load(Ordering::Relaxed));
+        node.record_uint("block.write.errors", self.write_errors.load(Ordering::Relaxed));
+        node.record_uint("block.flush.errors", self.flush_errors.load(Ordering::Relaxed));
+        node.record_uint("block.trim.errors", self.trim_errors.load(Ordering::Relaxed));
         let request_gap_us = node.create_uint_exponential_histogram(
             "request_gap_us",
             inspect::ExponentialHistogramParams {
@@ -855,6 +885,10 @@ mod tests {
                 "block.write.kib": 4u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
+                "block.read.errors": 0u64,
+                "block.write.errors": 0u64,
+                "block.flush.errors": 0u64,
+                "block.trim.errors": 0u64,
                 client_io_gated: false,
                 wake_needed: false,
                 blocked_reservers: 0u64,
