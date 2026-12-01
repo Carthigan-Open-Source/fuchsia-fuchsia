@@ -34,14 +34,6 @@ template("fuchsia_driver_dml") {
     _disable_autobind = invoker.disable_autobind
   }
 
-  # TODO(https://fxbug.dev/584335219): Remove once callers stop passing
-  # golden_cml and golden_bind.
-  not_needed(invoker,
-             [
-               "golden_cml",
-               "golden_bind",
-             ])
-
   compiled_action(_action_target) {
     forward_variables_from(invoker,
                            [
@@ -204,14 +196,6 @@ template("fuchsia_board_dml") {
 
   _action_target = target_name
   _board_name = invoker.board_name
-
-  # TODO(https://fxbug.dev/584335219): Remove once callers stop passing
-  # golden_cml and golden_bind.
-  not_needed(invoker,
-             [
-               "golden_cml",
-               "golden_bind",
-             ])
 
   compiled_action(_action_target) {
     forward_variables_from(invoker,
