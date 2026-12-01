@@ -36,9 +36,11 @@ std::deque<std::string> GetPreviousBootFiles(const std::optional<std::string>& p
   }
 
   std::deque<std::string> paths;
-  for (const uint64_t seq : GetNumberedEntries(*previous_logs_dir, EntryType::kDirectory)) {
+  for (const uint64_t seq :
+       GetNumberedEntries(*previous_logs_dir, EntryType::kDirectory, SortOrder::kAscending)) {
     const std::string boot_dir = files::JoinPath(*previous_logs_dir, std::to_string(seq));
-    for (const uint64_t file_num : GetNumberedEntries(boot_dir, EntryType::kFile)) {
+    for (const uint64_t file_num :
+         GetNumberedEntries(boot_dir, EntryType::kFile, SortOrder::kAscending)) {
       paths.push_back(files::JoinPath(boot_dir, std::to_string(file_num)));
     }
   }
@@ -68,7 +70,8 @@ SystemLogWriter::SystemLogWriter(const std::string& logs_dir, const size_t max_n
 
   // Get the numbers the previous writer assigned to the files, sorted such that the oldest files
   // will be deleted first. There should only be previous files in case of a component restart.
-  for (const uint64_t file_num : GetNumberedEntries(logs_dir_, EntryType::kFile)) {
+  for (const uint64_t file_num :
+       GetNumberedEntries(logs_dir_, EntryType::kFile, SortOrder::kAscending)) {
     file_queue_.push_back(file_num);
   }
 

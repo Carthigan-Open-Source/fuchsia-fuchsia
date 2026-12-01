@@ -34,12 +34,22 @@ class NumberedEntriesTest : public ::testing::Test {
   files::ScopedTempDir temp_dir_;
 };
 
-TEST_F(NumberedEntriesTest, SortsNumerically) {
+TEST_F(NumberedEntriesTest, SortsAscending) {
   WriteFile("10");
   WriteFile("2");
   WriteFile("0");
 
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile), ElementsAre(0u, 2u, 10u));
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile, SortOrder::kAscending),
+              ElementsAre(0u, 2u, 10u));
+}
+
+TEST_F(NumberedEntriesTest, SortsDescending) {
+  WriteFile("10");
+  WriteFile("2");
+  WriteFile("0");
+
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile, SortOrder::kDescending),
+              ElementsAre(10u, 2u, 0u));
 }
 
 TEST_F(NumberedEntriesTest, SkipsNonNumericNames) {
@@ -50,7 +60,7 @@ TEST_F(NumberedEntriesTest, SkipsNonNumericNames) {
   WriteFile("1a");
   WriteFile("18446744073709551616");
 
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile), ElementsAre(1u));
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile, SortOrder::kAscending), ElementsAre(1u));
 }
 
 TEST_F(NumberedEntriesTest, SkipsNamesWithLeadingZeros) {
@@ -58,30 +68,34 @@ TEST_F(NumberedEntriesTest, SkipsNamesWithLeadingZeros) {
   WriteFile("01");
   WriteFile("00");
 
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile), ElementsAre(1u));
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile, SortOrder::kAscending), ElementsAre(1u));
 }
 
 TEST_F(NumberedEntriesTest, SkipsDirectoryNamesWithLeadingZeros) {
   CreateDirectory("1");
   CreateDirectory("01");
 
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kDirectory), ElementsAre(1u));
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kDirectory, SortOrder::kAscending),
+              ElementsAre(1u));
 }
 
 TEST_F(NumberedEntriesTest, FiltersByType) {
   WriteFile("1");
   CreateDirectory("2");
 
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile), ElementsAre(1u));
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kDirectory), ElementsAre(2u));
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile, SortOrder::kAscending), ElementsAre(1u));
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kDirectory, SortOrder::kAscending),
+              ElementsAre(2u));
 }
 
 TEST_F(NumberedEntriesTest, EmptyDirectory) {
-  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile), IsEmpty());
+  EXPECT_THAT(GetNumberedEntries(Dir(), EntryType::kFile, SortOrder::kAscending), IsEmpty());
 }
 
 TEST_F(NumberedEntriesTest, MissingDirectory) {
-  EXPECT_THAT(GetNumberedEntries(files::JoinPath(Dir(), "missing"), EntryType::kFile), IsEmpty());
+  EXPECT_THAT(GetNumberedEntries(files::JoinPath(Dir(), "missing"), EntryType::kFile,
+                                 SortOrder::kAscending),
+              IsEmpty());
 }
 
 }  // namespace

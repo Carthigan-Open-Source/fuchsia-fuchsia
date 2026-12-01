@@ -5,6 +5,7 @@
 #include "src/developer/forensics/utils/numbered_entries.h"
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 
 #include "src/lib/files/directory.h"
@@ -28,7 +29,8 @@ std::optional<uint64_t> ParseEntryNumber(const std::string& name) {
 
 }  // namespace
 
-std::vector<uint64_t> GetNumberedEntries(const std::string& dir, const EntryType type) {
+std::vector<uint64_t> GetNumberedEntries(const std::string& dir, const EntryType type,
+                                         const SortOrder order) {
   std::vector<std::string> names;
   if (!files::ReadDirContents(dir, &names)) {
     return {};
@@ -49,7 +51,15 @@ std::vector<uint64_t> GetNumberedEntries(const std::string& dir, const EntryType
     }
   }
 
-  std::ranges::sort(numbers);
+  switch (order) {
+    case SortOrder::kAscending:
+      std::ranges::sort(numbers);
+      break;
+    case SortOrder::kDescending:
+      std::ranges::sort(numbers, std::greater<>{});
+      break;
+  }
+
   return numbers;
 }
 

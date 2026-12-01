@@ -8,7 +8,6 @@
 #include <lib/fpromise/promise.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -75,11 +74,9 @@ void MultiPreviousBootLogs::ForceCompletion(const uint64_t ticket, const Error e
 
 std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
     const zx::time_boot now) {
-  std::vector<uint64_t> seqs = GetNumberedEntries(previous_logs_dir_, EntryType::kDirectory);
-
-  // GetNumberedEntries returns sequence numbers oldest-first; reverse so we walk newest-first to
-  // keep the most recent boots and accumulate prior-boot uptime as we go.
-  std::ranges::reverse(seqs);
+  // Walk newest-first to keep the most recent boots and accumulate prior-boot uptime as we go.
+  const std::vector<uint64_t> seqs =
+      GetNumberedEntries(previous_logs_dir_, EntryType::kDirectory, SortOrder::kDescending);
 
   zx::duration prior_uptime_sum = zx::sec(0);
   std::vector<RetainedBoot> boots;
@@ -131,7 +128,8 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
   // no log files left. A log-less boot in the middle must stay so its boot_info.json uptime keeps
   // the age chain intact for older boots that still have logs.
   if (deleted_all_invalid) {
-    while (!boots.empty() && GetNumberedEntries(boots.back().dir, EntryType::kFile).empty()) {
+    while (!boots.empty() &&
+           GetNumberedEntries(boots.back().dir, EntryType::kFile, SortOrder::kAscending).empty()) {
       if (!DeleteBootDir(boots.back().dir)) {
         break;
       }
