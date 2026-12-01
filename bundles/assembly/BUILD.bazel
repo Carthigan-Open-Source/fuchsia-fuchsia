@@ -264,7 +264,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/spi/drivers/spi:package",
+            "package_target": "//src/devices/spi/drivers/spi:package",
             "driver_components": ["meta/spi.cm"],
         },
     ],
