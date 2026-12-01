@@ -6,26 +6,18 @@ import argparse
 import csv
 import hashlib
 import io
-import itertools
 import json
 import os
 import pathlib
 import statistics
 import subprocess
 import tempfile
-import threading
 import unittest
 import unittest.mock
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import local_workflow
 import perfcompare
-
-Behavior = Union[
-    str,
-    Callable[[List[str]], subprocess.CompletedProcess[str]],
-    Exception,
-]
 
 InstanceDigestPair = Tuple[str, str]
 
@@ -51,6 +43,22 @@ def _cas_digest(content: str) -> str:
     return f"{hashlib.sha256(content_bytes).hexdigest()}/{len(content_bytes)}"
 
 
+def _make_perf_dataset(values: List[float]) -> Dict[str, str]:
+    return {
+        f"by_boot/boot{idx:06d}/test.fuchsiaperf.json": json.dumps(
+            [
+                {
+                    "test_suite": "fuchsia.test",
+                    "label": "metric1",
+                    "unit": "ms",
+                    "values": [value],
+                }
+            ]
+        )
+        for idx, value in enumerate(values)
+    }
+
+
 class FakeInfra:
     """In-memory fake for LUCI Infra tools (bb and cas)."""
 
@@ -60,6 +68,8 @@ class FakeInfra:
             InstanceDigestPair, Dict[str, InstanceDigestPair]
         ] = {}
         self.cas_files: Dict[InstanceDigestPair, str] = {}
+        self._next_build_id = 5001
+        self.next_try_build_perf_dataset: Optional[Dict[str, str]] = None
 
     def patch_subprocess_run(self) -> Any:
         return unittest.mock.patch.object(
@@ -139,9 +149,83 @@ class FakeInfra:
             return subprocess.CompletedProcess(
                 argv, 0, stdout="auth ok", stderr=""
             )
+        if subcommand == "add":
+            return self._handle_bb_add(argv[1:])
+        if subcommand == "collect":
+            return self._handle_bb_collect(argv[1:])
         if subcommand == "get":
             return self._handle_bb_get(argv[1:])
         raise AssertionError(f"Unexpected bb subcommand: {subcommand}")
+
+    def _handle_bb_add(
+        self, argv: List[str]
+    ) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(
+            exit_on_error=False, allow_abbrev=False
+        )
+        parser.add_argument("-json", action="store_true", required=True)
+        parser.add_argument("-cl", required=True)
+        parser.add_argument("-commit", required=True)
+        parser.add_argument("-t", action="append", default=[])
+        parser.add_argument("-p", action="append", default=[])
+        parser.add_argument("builder")
+        args = parser.parse_args(argv)
+        if len(args.builder.split("/")) != 3:
+            raise AssertionError(
+                f"Expected project/bucket/builder, got: {args.builder}"
+            )
+        properties: Dict[str, Any] = {}
+        for prop in args.p:
+            if "=" not in prop:
+                raise AssertionError(f"Expected key=value for -p, got: {prop}")
+            key, raw_value = prop.split("=", 1)
+            properties[key] = json.loads(raw_value)
+
+        build_id = str(self._next_build_id)
+        self._next_build_id += 1
+        perf_dataset = self.next_try_build_perf_dataset
+        if perf_dataset is None:
+            raise AssertionError("next_try_build_perf_dataset must be set")
+        self.add_build(build_id, status="SCHEDULED", perf_dataset=perf_dataset)
+        self.builds[build_id]["builder"] = args.builder
+        self.builds[build_id]["cl"] = args.cl
+        self.builds[build_id]["commit"] = args.commit
+        self.builds[build_id]["tags"] = args.t
+        self.builds[build_id]["input_properties"] = properties
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps({"id": build_id, "status": "SCHEDULED"}),
+            stderr="",
+        )
+
+    def _handle_bb_collect(
+        self, argv: List[str]
+    ) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(
+            exit_on_error=False, allow_abbrev=False
+        )
+        parser.add_argument("-json", action="store_true", required=True)
+        parser.add_argument("-interval", required=True)
+        parser.add_argument("build_id")
+        args = parser.parse_args(argv)
+        if args.build_id.lower().startswith("b"):
+            raise AssertionError(
+                f"bb CLI rejects 'b' prefix in build ID: {args.build_id}"
+            )
+        if args.build_id not in self.builds:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"Build {args.build_id} not found"
+            )
+        build = self.builds[args.build_id]
+        if build["status"] == "SCHEDULED":
+            build["status"] = "SUCCESS"
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps({"id": build["id"], "status": build["status"]}),
+            stderr="",
+        )
 
     def _handle_bb_get(
         self, argv: List[str]
@@ -299,36 +383,6 @@ class LocalWorkflowTest(TempDirTestCase):
                 lambda: pathlib.Path("cas_for_testing"),
             )
         )
-
-    @staticmethod
-    def _make_bb_cas_fake(
-        mapping: Dict[Tuple[str, ...], Behavior]
-    ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
-        lock = threading.Lock()
-
-        def side_effect(
-            cmd: List[str], **kwargs: Any
-        ) -> subprocess.CompletedProcess[str]:
-            for patterns, behavior in mapping.items():
-                if all(p in cmd for p in patterns):
-                    if callable(behavior):
-                        # The code under test runs `cas` commands from
-                        # multiple threads.
-                        with lock:
-                            return behavior(cmd)
-                    elif isinstance(behavior, Exception):
-                        raise behavior
-                    elif isinstance(behavior, str):
-                        return subprocess.CompletedProcess(
-                            cmd, 0, stdout=behavior, stderr=""
-                        )
-                    else:
-                        raise ValueError(
-                            f"Unexpected behavior type: {type(behavior)}"
-                        )
-            raise RuntimeError(f"No match found for command: {cmd}")
-
-        return side_effect
 
     @staticmethod
     def _task_step(instance: str, digest: str) -> Dict[str, str]:
@@ -876,54 +930,30 @@ class LocalWorkflowTest(TempDirTestCase):
             )
         self.assertIn("Malformed JSON", str(cm.exception))
 
-    @unittest.mock.patch("local_workflow._download_metrics")
-    @unittest.mock.patch("perfcompare.ComparePerf")
-    @unittest.mock.patch("subprocess.run")
-    def test_compare_builds_success(
-        self,
-        mock_run: unittest.mock.Mock,
-        mock_compare_perf: unittest.mock.Mock,
-        mock_download: unittest.mock.Mock,
-    ):
-        mock_run.return_value = subprocess.CompletedProcess(
-            [], 0, stdout="", stderr=""
-        )
+    def test_compare_builds_success(self):
+        infra = FakeInfra()
+        infra.add_build("1001", perf_dataset=_make_perf_dataset([10.0, 10.1]))
+        infra.add_build("1002", perf_dataset=_make_perf_dataset([20.0, 20.1]))
+        self.enterContext(infra.patch_subprocess_run())
         stdout = io.StringIO()
         perfcompare.Main(["compare_builds", "1001", "1002"], stdout)
 
-        self.assertEqual(mock_download.call_count, 2)
-        self.assertEqual(mock_download.call_args_list[0].args[1], "1001")
-        self.assertEqual(mock_download.call_args_list[1].args[1], "1002")
-
-        mock_compare_perf.assert_called_once()
-        args, _ = mock_compare_perf.call_args
-        results_dirs = args[0]
-        self.assertEqual(len(results_dirs), 2)
-        self.assertTrue(results_dirs[0].endswith("build_1001"))
-        self.assertTrue(results_dirs[1].endswith("build_1002"))
-        self.assertIn("Comparing performance results:", stdout.getvalue())
-
-        # Check that the same results dirs were used for both the
-        # download and the comparison.
-        self.assertEqual(
-            mock_download.call_args_list[0].args[2], results_dirs[0]
-        )
-        self.assertEqual(
-            mock_download.call_args_list[1].args[2], results_dirs[1]
+        output = stdout.getvalue()
+        self.assertIn("Downloading results from build 1001 into", output)
+        self.assertIn("Downloading results from build 1002 into", output)
+        self.assertIn("Comparing performance results:", output)
+        self.assertRegex(
+            output,
+            r"fuchsia\.test: metric1 +regressed +1\.275-3\.383 +10\.1 \+/- 3\.2 ms +20\.1 \+/- 3\.2 ms",
         )
 
-    @unittest.mock.patch("local_workflow._download_metrics")
-    @unittest.mock.patch("perfcompare.ComparePerf")
-    @unittest.mock.patch("subprocess.run")
-    def test_compare_builds_with_dest(
-        self,
-        mock_run: unittest.mock.Mock,
-        mock_compare_perf: unittest.mock.Mock,
-        mock_download: unittest.mock.Mock,
-    ):
-        mock_run.return_value = subprocess.CompletedProcess(
-            [], 0, stdout="", stderr=""
-        )
+    def test_compare_builds_with_dest(self):
+        infra = FakeInfra()
+        dataset1 = _make_perf_dataset([10.0, 10.1])
+        dataset2 = _make_perf_dataset([20.0, 20.1])
+        infra.add_build("1001", perf_dataset=dataset1)
+        infra.add_build("1002", perf_dataset=dataset2)
+        self.enterContext(infra.patch_subprocess_run())
         dest_dir = self.MakeTempDir()
         stdout = io.StringIO()
         perfcompare.Main(
@@ -937,25 +967,19 @@ class LocalWorkflowTest(TempDirTestCase):
             stdout,
         )
 
-        self.assertEqual(mock_download.call_count, 2)
-        self.assertEqual(mock_download.call_args_list[0].args[1], "1001")
-        self.assertEqual(mock_download.call_args_list[1].args[1], "1002")
-
-        mock_compare_perf.assert_called_once()
-        args, _ = mock_compare_perf.call_args
-        results_dirs = [
-            os.path.join(dest_dir, "build_1001"),
-            os.path.join(dest_dir, "build_1002"),
-        ]
-        self.assertEqual(args[0], results_dirs)
-
-        # Check that the same results dirs were used for both the
-        # download and the comparison.
         self.assertEqual(
-            mock_download.call_args_list[0].args[2], results_dirs[0]
+            self._read_dir_tree(os.path.join(dest_dir, "build_1001")),
+            dataset1,
         )
         self.assertEqual(
-            mock_download.call_args_list[1].args[2], results_dirs[1]
+            self._read_dir_tree(os.path.join(dest_dir, "build_1002")),
+            dataset2,
+        )
+        output = stdout.getvalue()
+        self.assertIn("Comparing performance results:", output)
+        self.assertRegex(
+            output,
+            r"fuchsia\.test: metric1 +regressed +1\.275-3\.383 +10\.1 \+/- 3\.2 ms +20\.1 \+/- 3\.2 ms",
         )
 
     def test_perfcompare_cl_dry_run(self):
@@ -974,16 +998,12 @@ class LocalWorkflowTest(TempDirTestCase):
             ),
         ]
         for project, revision, host, builder_target in cases:
+            infra = FakeInfra()
+            infra.add_build("1003", status="SUCCESS")
             with (
                 self.subTest(project=project),
-                unittest.mock.patch("subprocess.run") as mock_run,
+                infra.patch_subprocess_run(),
             ):
-                mock_run.side_effect = self._make_bb_cas_fake(
-                    {
-                        ("auth-info",): "auth ok",
-                        ("get",): json.dumps({"status": "SUCCESS"}),
-                    }
-                )
                 stdout = io.StringIO()
                 perfcompare.Main(
                     [
@@ -1000,6 +1020,8 @@ class LocalWorkflowTest(TempDirTestCase):
                     stdout,
                 )
 
+                # Assert that no other builds were triggered.
+                self.assertEqual(infra.builds.keys(), {"1003"})
                 output = stdout.getvalue()
                 self.assertIn(
                     f"Using sample build 1003 with revision {revision} as baseline.",
@@ -1021,27 +1043,17 @@ class LocalWorkflowTest(TempDirTestCase):
 
     def test_perfcompare_cl_success(self):
         for dest_dir in (None, self.MakeTempDir()):
+            infra = FakeInfra()
+            baseline_dataset = _make_perf_dataset([10.0, 10.1])
+            try_dataset = _make_perf_dataset([20.0, 20.1])
+            infra.add_build(
+                "1003", status="SUCCESS", perf_dataset=baseline_dataset
+            )
+            infra.next_try_build_perf_dataset = try_dataset
             with (
                 self.subTest(dest_dir=dest_dir),
-                unittest.mock.patch(
-                    "local_workflow._download_metrics"
-                ) as mock_download,
-                unittest.mock.patch(
-                    "perfcompare.ComparePerf"
-                ) as mock_compare_perf,
-                unittest.mock.patch("subprocess.run") as mock_run,
+                infra.patch_subprocess_run(),
             ):
-                mock_run.side_effect = self._make_bb_cas_fake(
-                    {
-                        ("auth-info",): "auth ok",
-                        ("get",): json.dumps({"status": "SUCCESS"}),
-                        ("add",): json.dumps({"id": 5001}),
-                        ("collect",): json.dumps(
-                            {"id": 5001, "status": "SUCCESS"}
-                        ),
-                    }
-                )
-
                 cmd_args = [
                     "perfcompare_cl",
                     "--builder",
@@ -1060,57 +1072,33 @@ class LocalWorkflowTest(TempDirTestCase):
                 stdout = io.StringIO()
                 perfcompare.Main(cmd_args, stdout)
 
-                # Verify `bb add` args.
-                add_cmds = [
-                    call.args[0]
-                    for call in mock_run.call_args_list
-                    if "add" in call.args[0]
-                ]
-                self.assertEqual(len(add_cmds), 1)
-                add_cmd_recorded = add_cmds[0]
-                add_pairs = list(itertools.pairwise(add_cmd_recorded))
-                self.assertIn("-json", add_cmd_recorded)
-                self.assertIn(
-                    (
-                        "-cl",
-                        "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
-                    ),
-                    add_pairs,
-                )
-                self.assertIn(
-                    (
-                        "-commit",
-                        "https://turquoise-internal.googlesource.com/integration/+/commit2",
-                    ),
-                    add_pairs,
-                )
-                self.assertIn(("-t", "perfcompare_with_cl:"), add_pairs)
-                self.assertIn(("-p", "runs_per_shard=5"), add_pairs)
-                self.assertIn(
-                    (
-                        "-p",
-                        '$fuchsia/checkout={"cherry_pick_patches": true, "respect_gitiles_commit_with_gerrit_change": true}',
-                    ),
-                    add_pairs,
-                )
-                self.assertIn("turquoise/global.try/builder2", add_cmd_recorded)
-
-                # Verify `bb collect` args.
-                collect_cmds = [
-                    call.args[0]
-                    for call in mock_run.call_args_list
-                    if "collect" in call.args[0]
-                ]
-                self.assertEqual(len(collect_cmds), 1)
-                self.assertIn("5001", collect_cmds[0])
-
-                # Verify downloads for baseline and try build.
-                self.assertEqual(mock_download.call_count, 2)
+                # Assert that no other builds were triggered.
+                self.assertEqual(infra.builds.keys(), {"1003", "5001"})
+                # Verify the triggered try build in FakeInfra.
                 self.assertEqual(
-                    mock_download.call_args_list[0].args[1], "1003"
-                )
-                self.assertEqual(
-                    mock_download.call_args_list[1].args[1], "5001"
+                    infra.builds["5001"],
+                    {
+                        "id": "5001",
+                        "status": "SUCCESS",
+                        "output": {
+                            "properties": {
+                                "cas_instance": "chromium_swarm",
+                                "perf_dataset_digest": "digest_5001/82",
+                            }
+                        },
+                        "steps": [],
+                        "builder": "turquoise/global.try/builder2",
+                        "cl": "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+                        "commit": "https://turquoise-internal.googlesource.com/integration/+/commit2",
+                        "tags": ["perfcompare_with_cl:"],
+                        "input_properties": {
+                            "runs_per_shard": 5,
+                            "$fuchsia/checkout": {
+                                "cherry_pick_patches": True,
+                                "respect_gitiles_commit_with_gerrit_change": True,
+                            },
+                        },
+                    },
                 )
 
                 output = stdout.getvalue()
@@ -1119,39 +1107,28 @@ class LocalWorkflowTest(TempDirTestCase):
                     "python3 src/testing/perfcompare/perfcompare.py compare_builds 1003 5001",
                     output,
                 )
+                self.assertIn("Comparing performance results:", output)
+                self.assertRegex(
+                    output,
+                    r"fuchsia\.test: metric1 +regressed +1\.275-3\.383 +10\.1 \+/- 3\.2 ms +20\.1 \+/- 3\.2 ms",
+                )
 
-                mock_compare_perf.assert_called_once()
-                args, _ = mock_compare_perf.call_args
-                results_dirs = args[0]
                 if dest_dir is not None:
                     self.assertEqual(
-                        results_dirs,
-                        [
-                            os.path.join(dest_dir, "without_cl"),
-                            os.path.join(dest_dir, "with_cl"),
-                        ],
+                        self._read_dir_tree(
+                            os.path.join(dest_dir, "without_cl")
+                        ),
+                        baseline_dataset,
                     )
-                else:
-                    self.assertEqual(len(results_dirs), 2)
-                    self.assertTrue(results_dirs[0].endswith("without_cl"))
-                    self.assertTrue(results_dirs[1].endswith("with_cl"))
-                self.assertEqual(
-                    mock_download.call_args_list[0].args[2], results_dirs[0]
-                )
-                self.assertEqual(
-                    mock_download.call_args_list[1].args[2], results_dirs[1]
-                )
+                    self.assertEqual(
+                        self._read_dir_tree(os.path.join(dest_dir, "with_cl")),
+                        try_dataset,
+                    )
 
-    @unittest.mock.patch("subprocess.run")
-    def test_perfcompare_cl_no_successful_sample_build(
-        self, mock_run: unittest.mock.Mock
-    ):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get",): json.dumps({"status": "FAILURE"}),
-            }
-        )
+    def test_perfcompare_cl_no_successful_sample_build(self):
+        infra = FakeInfra()
+        infra.add_build("1003", status="FAILURE")
+        self.enterContext(infra.patch_subprocess_run())
         with self.assertRaisesRegex(
             RuntimeError,
             "No successful sample build found for builder 'builder2' in project 'turquoise'",
@@ -1170,22 +1147,16 @@ class LocalWorkflowTest(TempDirTestCase):
                 io.StringIO(),
             )
 
-    @unittest.mock.patch("subprocess.run")
-    def test_perfcompare_cl_missing_commit_id(
-        self, mock_run: unittest.mock.Mock
-    ):
+    def test_perfcompare_cl_missing_commit_id(self):
         state_file = os.path.join(self.MakeTempDir(), "state.json")
         WriteJsonFile(
             state_file,
             {"2026-04-10": {"launched": {"builder1": {"build_id": "1001"}}}},
         )
 
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get",): json.dumps({"status": "SUCCESS"}),
-            }
-        )
+        infra = FakeInfra()
+        infra.add_build("1001", status="SUCCESS")
+        self.enterContext(infra.patch_subprocess_run())
         with self.assertRaisesRegex(
             RuntimeError,
             "Sample build 1001 does not have a commit ID in state file",
