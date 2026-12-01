@@ -21,7 +21,7 @@ const FILE_ABILITIES: fio::Operations =
 #[derive(Debug)]
 pub struct RemoteFile {
     handle: StoreObjectHandle<RemoteObjectStore>,
-    /// The file's data. Reads use `read_at`, so the seek position is unused.
+    /// The file's data. Reads use `read_at`, so the seek position is available for `content_size`.
     stream: zx::Stream,
     /// The connection to the file in Fxfs, used for `get_backing_memory`.
     file: fio::FileSynchronousProxy,
@@ -154,9 +154,7 @@ impl RemoteFile {
             Immutable {
                 protocols: fio::NodeProtocolKinds::FILE,
                 abilities: FILE_ABILITIES,
-                // TODO(https://fxbug.dev/570053552): Read content_size from the paged VMO once
-                // files are backed by one.
-                content_size: 0,
+                content_size: self.content_size()?,
                 storage_size: allocated_size,
                 // TODO(https://fxbug.dev/570053552): Report 0 for open unlinked or unnamed
                 // temporary files (like `FxFile`'s `to_be_purged` check) once write/unlink support
@@ -167,6 +165,14 @@ impl RemoteFile {
                 verity_enabled: verity_enabled,
             }
         ))
+    }
+
+    /// Returns the size of the file's contents, which is the content size of Fxfs's VMO, like
+    /// `FxFile` reports.
+    fn content_size(&self) -> Result<u64, zx::Status> {
+        // Seeking to the end returns the content size. Reads use `read_at`, so moving the seek
+        // position doesn't affect them.
+        self.stream.seek(std::io::SeekFrom::End(0))
     }
 
     /// Returns whether fsverity is enabled, which the kind of the data attribute record shows.

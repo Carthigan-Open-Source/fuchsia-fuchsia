@@ -776,8 +776,9 @@ mod tests {
         READDIR_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH, SUBDIR_SELINUX_CONTEXT, SUBDIR_UID,
         SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE, SYMLINK_GID, SYMLINK_MODE, SYMLINK_PATH,
         SYMLINK_SELINUX_CONTEXT, SYMLINK_TARGET, SYMLINK_UID, SYMLINK_XATTR_NAME,
-        SYMLINK_XATTR_VALUE, TestVolume, VERITY_FILE_PATH, corrupt_readdir_volume,
-        large_file_contents, many_dir_deleted_names, many_dir_names, multi_layer_readdir_volume,
+        SYMLINK_XATTR_VALUE, TestVolume, VERITY_FILE_CONTENTS, VERITY_FILE_PATH,
+        corrupt_readdir_volume, large_file_contents, many_dir_deleted_names, many_dir_names,
+        multi_layer_readdir_volume,
     };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
@@ -904,7 +905,11 @@ mod tests {
         io.open(path, flags, None, BASIC_ATTRIBUTES, TestFactory)
     }
 
-    fn file_attributes(id: u64, posix_attributes: Option<PosixAttributes>) -> fio::NodeAttributes2 {
+    fn file_attributes(
+        id: u64,
+        content_len: usize,
+        posix_attributes: Option<PosixAttributes>,
+    ) -> fio::NodeAttributes2 {
         fio::NodeAttributes2 {
             mutable_attributes: fio::MutableNodeAttributes {
                 mode: posix_attributes.map(|a| a.mode),
@@ -915,7 +920,7 @@ mod tests {
             immutable_attributes: fio::ImmutableNodeAttributes {
                 protocols: Some(fio::NodeProtocolKinds::FILE),
                 abilities: Some(fio::Operations::GET_ATTRIBUTES | fio::Operations::READ_BYTES),
-                content_size: Some(0),
+                content_size: Some(content_len as u64),
                 link_count: Some(1),
                 id: Some(id),
                 ..Default::default()
@@ -1118,6 +1123,7 @@ mod tests {
             opened.attributes(),
             Some(&file_attributes(
                 test_volume.file_object_id(),
+                FILE_CONTENTS.len(),
                 Some(PosixAttributes {
                     mode: FILE_MODE,
                     uid: FILE_UID,
@@ -1135,7 +1141,7 @@ mod tests {
         let opened = open(&root, EMPTY_FILE_PATH).expect("open failed").expect_file();
         assert_eq!(
             opened.attributes(),
-            Some(&file_attributes(test_volume.empty_file_object_id(), None))
+            Some(&file_attributes(test_volume.empty_file_object_id(), 0, None))
         );
     }
 
@@ -1164,7 +1170,8 @@ mod tests {
     fn open_nested_file() {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
-        let expected = file_attributes(test_volume.nested_file_object_id(), None);
+        let expected =
+            file_attributes(test_volume.nested_file_object_id(), NESTED_FILE_CONTENTS.len(), None);
         for path in
             [NESTED_FILE_PATH.to_string(), format!("/{NESTED_FILE_PATH}"), "dir/NESTED".to_string()]
         {
@@ -1511,6 +1518,7 @@ mod tests {
         );
         let expected = file_attributes(
             test_volume.file_object_id(),
+            FILE_CONTENTS.len(),
             Some(PosixAttributes {
                 mode: FILE_MODE,
                 uid: FILE_UID,
@@ -1550,7 +1558,8 @@ mod tests {
             .open(VERITY_FILE_PATH, fio::PERM_READABLE, None, query, TestFactory)
             .expect("open failed")
             .expect_file();
-        let mut expected = file_attributes(test_volume.verity_file_object_id(), None);
+        let mut expected =
+            file_attributes(test_volume.verity_file_object_id(), VERITY_FILE_CONTENTS.len(), None);
         expected.immutable_attributes.verity_enabled = Some(true);
         assert_eq!(file.attributes(), Some(&expected));
         assert_eq!(
@@ -2509,6 +2518,28 @@ mod tests {
         let tail = contents.len() - 150;
         assert_eq!(readv(file.io(), tail as u64, &[100, 100]), Ok(contents[tail..].to_vec()));
         assert_eq!(readv(file.io(), contents.len() as u64, &[100]), Ok(Vec::new()));
+    }
+
+    #[fuchsia::test]
+    fn attr_get_content_size() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for (path, contents) in files_with_contents() {
+            let file = open(&root, path).expect("open failed");
+            let content_size = || {
+                file.io()
+                    .attr_get(fio::NodeAttributesQuery::CONTENT_SIZE)
+                    .map(|(_, immutable)| immutable.content_size)
+            };
+            assert_eq!(content_size(), Ok(Some(contents.len() as u64)), "{path}");
+            // Getting the size and reading don't affect each other.
+            assert_eq!(
+                file.io().read_partial(0, contents.len() + 1),
+                Ok((contents.clone(), true)),
+                "{path}"
+            );
+            assert_eq!(content_size(), Ok(Some(contents.len() as u64)), "{path}");
+        }
     }
 
     #[fuchsia::test]
