@@ -100,6 +100,9 @@ class TestableStackImpl : public StackImpl {
     map_[endpoint_id] = std::move(result);
   }
 
+  // Make future LookupHostPorts calls for |endpoint_id| fail
+  void ClearLookupResult(uint64_t endpoint_id) { map_.erase(endpoint_id); }
+
   // Set the result and expected argument to OnResetConfig
   void SetExpectedResetConfigCall(uint16_t argument, WEAVE_ERROR result) {
     expected_reset_config_flags_ = argument;
@@ -403,6 +406,49 @@ TEST_F(StackImplTest, GetSvcDirectoryWatcherInvalidEndpoint) {
   EXPECT_FALSE(callback_triggered) << "Callback triggered on invalid value.";
   EXPECT_TRUE(error_handler_triggered);
   EXPECT_EQ(error_status, ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(StackImplTest, NotifySvcDirectoryAfterWatcherClosed) {
+  constexpr uint64_t kFailingEndpointId = 1337;
+  constexpr uint64_t kValidEndpointId1 = 1338;
+  constexpr uint64_t kValidEndpointId2 = 1339;
+  SvcDirectoryWatcherPtr failing_watcher;
+  SvcDirectoryWatcherPtr valid_watcher_1;
+  SvcDirectoryWatcherPtr valid_watcher_2;
+  zx_status_t failing_watcher_status = ZX_OK;
+  bool valid_callback_1_triggered = false;
+  bool valid_callback_2_triggered = false;
+
+  stack_impl_->SetLookupResult(kFailingEndpointId, {});
+  stack_impl_->SetLookupResult(kValidEndpointId1, {});
+  stack_impl_->SetLookupResult(kValidEndpointId2, {});
+  failing_watcher.set_error_handler([&](zx_status_t status) { failing_watcher_status = status; });
+
+  // Register the failing watcher first so its binding is erased while the
+  // remaining watchers still need to be notified.
+  weave_stack_->GetSvcDirectoryWatcher(kFailingEndpointId, failing_watcher.NewRequest());
+  weave_stack_->GetSvcDirectoryWatcher(kValidEndpointId1, valid_watcher_1.NewRequest());
+  weave_stack_->GetSvcDirectoryWatcher(kValidEndpointId2, valid_watcher_2.NewRequest());
+  failing_watcher->WatchServiceDirectory([](std::vector<HostPort> result) {});
+  valid_watcher_1->WatchServiceDirectory([](std::vector<HostPort> result) {});
+  valid_watcher_2->WatchServiceDirectory([](std::vector<HostPort> result) {});
+  RunLoopUntilIdle();
+
+  // Arm hanging gets on all watchers, then make the first watcher's lookup fail.
+  failing_watcher->WatchServiceDirectory([](std::vector<HostPort> result) {});
+  valid_watcher_1->WatchServiceDirectory(
+      [&](std::vector<HostPort> result) { valid_callback_1_triggered = true; });
+  valid_watcher_2->WatchServiceDirectory(
+      [&](std::vector<HostPort> result) { valid_callback_2_triggered = true; });
+  RunLoopUntilIdle();
+  stack_impl_->ClearLookupResult(kFailingEndpointId);
+
+  stack_impl_->NotifySvcDirectory();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(failing_watcher_status, ZX_ERR_INVALID_ARGS);
+  EXPECT_TRUE(valid_callback_1_triggered);
+  EXPECT_TRUE(valid_callback_2_triggered);
 }
 
 TEST_F(StackImplTest, GetQrCode) {

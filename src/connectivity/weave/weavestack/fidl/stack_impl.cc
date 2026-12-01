@@ -9,6 +9,7 @@
 #include <zircon/types.h>
 
 #include <string>
+#include <vector>
 
 // clang-format off
 #pragma GCC diagnostic push
@@ -192,14 +193,28 @@ void StackImpl::ResetConfig(ResetConfigFlags flags, ResetConfigCallback callback
 
 void StackImpl::NotifyPairingState() {
   last_pairing_state_ = std::make_unique<PairingState>(CurrentPairingState());
-  for (auto& binding : pairing_state_watchers_.bindings()) {
-    binding->impl()->Notify();
+  // Snapshot the watchers first, as Notify() may close its own binding and
+  // erase it from the binding set.
+  std::vector<PairingStateWatcherImpl*> watchers;
+  watchers.reserve(pairing_state_watchers_.size());
+  for (const auto& binding : pairing_state_watchers_.bindings()) {
+    watchers.push_back(binding->impl().get());
+  }
+  for (PairingStateWatcherImpl* watcher : watchers) {
+    watcher->Notify();
   }
 }
 
 void StackImpl::NotifySvcDirectory() {
-  for (auto& binding : svc_directory_watchers_.bindings()) {
-    binding->impl()->Notify();
+  // Snapshot the watchers first, as Notify() may close its own binding and
+  // erase it from the binding set.
+  std::vector<SvcDirectoryWatcherImpl*> watchers;
+  watchers.reserve(svc_directory_watchers_.size());
+  for (const auto& binding : svc_directory_watchers_.bindings()) {
+    watchers.push_back(binding->impl().get());
+  }
+  for (SvcDirectoryWatcherImpl* watcher : watchers) {
+    watcher->Notify();
   }
 }
 
