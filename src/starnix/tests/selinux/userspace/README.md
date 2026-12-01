@@ -1,7 +1,7 @@
 ## Userspace tests for SEStarnix
 
-These tests run as userspace programs in a minimal Starnix container. The tests
-can also run on Linux but the Linux version is not tested in CQ.
+These tests run as userspace programs in a minimal Starnix container and on
+Linux; both are tested in CQ.
 
 ### Running the tests
 
