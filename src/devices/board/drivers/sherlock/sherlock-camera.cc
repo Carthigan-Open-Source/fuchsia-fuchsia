@@ -13,7 +13,6 @@
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/amlogic/platform/meson/cpp/bind.h>
-#include <bind/fuchsia/amlogic/platform/t931/cpp/bind.h>
 #include <bind/fuchsia/arm/platform/cpp/bind.h>
 #include <bind/fuchsia/camera/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
@@ -293,8 +292,7 @@ zx_status_t Sherlock::CameraInit() {
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                                      bind_fuchsia_amlogic_platform_t931::GPIOZ_PIN_ID_PIN_0),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_CAM_RESET)),
           },
       .properties =
           {
@@ -307,8 +305,7 @@ zx_status_t Sherlock::CameraInit() {
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                                      bind_fuchsia_amlogic_platform_t931::GPIOA_PIN_ID_PIN_6),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_VANA_ENABLE)),
           },
       .properties =
           {
@@ -321,8 +318,7 @@ zx_status_t Sherlock::CameraInit() {
       .bind_rules =
           {
               fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                                      bind_fuchsia_amlogic_platform_t931::GPIOZ_PIN_ID_PIN_12),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_VDIG_ENABLE)),
           },
       .properties =
           {

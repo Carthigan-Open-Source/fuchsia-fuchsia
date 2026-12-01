@@ -9,9 +9,9 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/t931/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
+#include <soc/aml-t931/t931-gpio.h>
 
 #include "src/devices/board/drivers/sherlock/post-init/post-init.h"
 
@@ -30,8 +30,7 @@ const std::vector kI2cProperties = std::vector{
 
 const std::vector kInterruptRules = std::vector{
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                            bind_fuchsia_amlogic_platform_t931::GPIOZ_PIN_ID_PIN_1),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(T931_GPIOZ(1))),
 };
 
 const std::vector kInterruptProperties = std::vector{
@@ -41,8 +40,7 @@ const std::vector kInterruptProperties = std::vector{
 
 const std::vector kResetRules = {
     fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-    fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                            bind_fuchsia_amlogic_platform_t931::GPIOZ_PIN_ID_PIN_9),
+    fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(T931_GPIOZ(9))),
 };
 
 const std::vector kResetProperties = std::vector{

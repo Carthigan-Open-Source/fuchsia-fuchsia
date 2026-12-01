@@ -20,7 +20,6 @@
 
 #include <array>
 
-#include <bind/fuchsia/amlogic/platform/t931/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/google/platform/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
@@ -234,15 +233,19 @@ void Sherlock::DdkRelease() { delete this; }
 zx_status_t Sherlock::AddPostInitDevice() {
   constexpr uint64_t kAmlogicAltFunctionGpio = 0;
 
-  constexpr std::array<uint32_t, 7> kPostInitGpios{
-      bind_fuchsia_amlogic_platform_t931::GPIOA_PIN_ID_PIN_11,
-      bind_fuchsia_amlogic_platform_t931::GPIOA_PIN_ID_PIN_12,
-      bind_fuchsia_amlogic_platform_t931::GPIOC_PIN_ID_PIN_4,
-      bind_fuchsia_amlogic_platform_t931::GPIOC_PIN_ID_PIN_5,
-      bind_fuchsia_amlogic_platform_t931::GPIOC_PIN_ID_PIN_6,
-      bind_fuchsia_amlogic_platform_t931::GPIOH_PIN_ID_PIN_0,
-      bind_fuchsia_amlogic_platform_t931::GPIOH_PIN_ID_PIN_2,
+  struct PostInitGpio {
+    uint32_t pin;
+    const char* name;
   };
+  constexpr std::array<PostInitGpio, 7> kPostInitGpios{{
+      {GPIO_HW_ID0, "hw-id-0"},
+      {GPIO_HW_ID1, "hw-id-1"},
+      {GPIO_HW_ID3, "hw-id-3"},
+      {GPIO_HW_ID4, "hw-id-4"},
+      {GPIO_HW_ID2, "hw-id-2"},
+      {GPIO_PANEL_DETECT, "disp-soc-id1"},
+      {GPIO_DDIC_DETECT, "disp-soc-id2"},
+  }};
 
   const ddk::BindRule post_init_rules[] = {
       ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.bus.Service"),
@@ -270,14 +273,14 @@ zx_status_t Sherlock::AddPostInitDevice() {
   };
   spec.AddParentSpec(gpio_init_rules, gpio_init_properties);
 
-  for (const uint32_t pin : kPostInitGpios) {
+  for (const auto& [pin, name] : kPostInitGpios) {
     const ddk::BindRule gpio_rules[] = {
         ddk::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
         ddk::MakeAcceptBindRule(bind_fuchsia::ID, pin),
     };
     const device_bind_prop_t gpio_properties[] = {
         ddk::MakeProperty(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-        ddk::MakeProperty(bind_fuchsia::ID, pin),
+        ddk::MakeProperty(bind_fuchsia::NAME, name),
     };
     spec.AddParentSpec(gpio_rules, gpio_properties);
 

@@ -15,7 +15,6 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <zircon/compiler.h>
 
-#include <bind/fuchsia/amlogic/platform/t931/cpp/bind.h>
 #include <bind/fuchsia/ams/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
@@ -79,8 +78,7 @@ zx_status_t Sherlock::LightInit() {
 
   const auto kGpioLightInterruptRules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_t931::GPIOAO_PIN_ID_PIN_5),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_LIGHT_INTERRUPT)),
   };
   const auto kGpioLightInterruptProperties = std::vector{
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
@@ -173,8 +171,7 @@ zx_status_t Sherlock::LightInit() {
 
   auto amber_led_gpio_bind_rules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_t931::GPIOAO_PIN_ID_PIN_11),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_AMBER_LED)),
   };
 
   auto amber_led_gpio_properties = std::vector{
@@ -184,7 +181,7 @@ zx_status_t Sherlock::LightInit() {
 
   auto amber_led_pwm_bind_rules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pwm.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID, bind_fuchsia_amlogic_platform_t931::ID_PWM_AO_A),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(T931_PWM_AO_A)),
   };
 
   auto amber_led_pwm_properties = std::vector{
@@ -194,8 +191,7 @@ zx_status_t Sherlock::LightInit() {
 
   auto green_led_gpio_bind_rules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_t931::GPIOH_PIN_ID_PIN_5),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(GPIO_GREEN_LED)),
   };
 
   auto green_led_gpio_properties = std::vector{
@@ -205,7 +201,7 @@ zx_status_t Sherlock::LightInit() {
 
   auto green_led_pwm_bind_rules = std::vector{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pwm.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID, bind_fuchsia_amlogic_platform_t931::ID_PWM_F),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(T931_PWM_F)),
   };
 
   auto green_led_pwm_properties = std::vector{

@@ -10,7 +10,6 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
-#include <bind/fuchsia/amlogic/platform/t931/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/gpio/cpp/bind.h>
 #include <ddk/metadata/display.h>
@@ -127,8 +126,7 @@ zx::result<> PostInit::InitDisplay() {
 
   std::vector<fuchsia_driver_framework::BindRule2> gpio_bind_rules{
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.gpio.Service"),
-      fdf::MakeAcceptBindRule(bind_fuchsia::ID,
-                              bind_fuchsia_amlogic_platform_t931::GPIOH_PIN_ID_PIN_6),
+      fdf::MakeAcceptBindRule(bind_fuchsia::ID, static_cast<uint32_t>(T931_GPIOH(6))),
   };
 
   std::vector<fuchsia_driver_framework::NodeProperty2> gpio_properties{
