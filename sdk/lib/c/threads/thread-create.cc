@@ -8,6 +8,7 @@
 #include <zircon/sanitizer.h>
 
 #include "../weak.h"
+#include "libc.h"
 #include "thread-list.h"
 #include "thread-storage.h"
 #include "thread.h"
@@ -108,6 +109,10 @@ zx::result<CreatedThread> ThreadCreate(ThreadAttributes attrs) {
   // This is inherited from the creating thread, but might be changed with
   // thrd_set_zx_create_handles() or thrd_set_zx_process().
   thread->create_handles = self.create_handles;
+
+  // Each new thread starts using the global locale, rather than inheriting any
+  // thread-local locale set via uselocale() in the creating thread.
+  thread->locale = &__libc.global_locale;
 
   // The user callback supplies the void* given to the next user callback.
   const std::span stack = ThreadStorage::ThreadMachineStack(*thread);

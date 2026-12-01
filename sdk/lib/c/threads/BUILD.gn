@@ -285,7 +285,8 @@ libc_source_set("thread-create") {
 }
 
 libc_test("thread-create.unittests") {
-  sources = []
+  sources = [ "thread-create-tests.cc" ]
+  deps = [ "//sdk/lib/fit" ]
 }
 
 libc_source_set("thread-detach") {
