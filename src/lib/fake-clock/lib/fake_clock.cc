@@ -70,8 +70,8 @@ fidl::UnownedClientEnd<fake_clock::FakeClock> GetService() {
     if (!fake_clock.is_valid()) {
       zx::result result = component::Connect<fake_clock::FakeClock>();
       if (result.is_error()) {
-        FX_PLOGS(ERROR, result.status_value())
-            << "Failed to connect to fuchsia.testing.FakeClock service";
+        ZX_PANIC("Failed to connect to fuchsia.testing.FakeClock service: %s",
+                 result.status_string());
       }
       fake_clock = std::move(result.value());
     }
@@ -185,6 +185,14 @@ __EXPORT zx_time_t zx_clock_get_boot() {
 }
 
 __EXPORT zx_time_t zx_deadline_after(zx_duration_t duration) {
+  // An infinite duration needs no clock read. Skipping the read also keeps
+  // ZX_PANIC in GetService() from re-entering GetService(): fdio computes
+  // the deadline of each read and write, including ZX_PANIC's write to
+  // stderr, by passing this function the fd's timeout, which is infinite
+  // by default.
+  if (duration == ZX_TIME_INFINITE) {
+    return ZX_TIME_INFINITE;
+  }
   return zx_time_add_duration(zx_clock_get_monotonic(), duration);
 }
 

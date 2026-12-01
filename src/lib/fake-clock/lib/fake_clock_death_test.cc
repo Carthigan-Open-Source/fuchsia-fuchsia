@@ -12,6 +12,8 @@
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "zircon/syscalls/object.h"
 
+namespace {
+
 class FakeClockDeathTest : public gtest::RealLoopFixture {};
 
 TEST_F(FakeClockDeathTest, CrashWhenGettingUTCClock) {
@@ -37,3 +39,25 @@ TEST_F(FakeClockDeathTest, CrashWhenGettingUTCClock) {
   // Crashed.
   ASSERT_EQ(proc_info.return_code, ZX_TASK_RETCODE_EXCEPTION_KILL);
 }
+
+TEST_F(FakeClockDeathTest, CrashWhenFakeClockServiceIsUnavailable) {
+  // Without a namespace, and so without /svc, the spawned process cannot
+  // connect to fuchsia.testing.FakeClock when it first reads the clock.
+  const char* argv[] = {"/pkg/bin/death_bin", "get_monotonic", nullptr};
+
+  zx::process process;
+  char err_msg[FDIO_SPAWN_ERR_MSG_MAX_LENGTH];
+  ASSERT_EQ(ZX_OK, fdio_spawn_etc(ZX_HANDLE_INVALID,
+                                  FDIO_SPAWN_CLONE_ALL & ~FDIO_SPAWN_CLONE_NAMESPACE, argv[0], argv,
+                                  nullptr, 0, nullptr, process.reset_and_get_address(), err_msg));
+
+  ASSERT_EQ(ZX_OK, process.wait_one(ZX_TASK_TERMINATED, zx::time::infinite(), nullptr));
+
+  zx_info_process_t proc_info;
+  ASSERT_EQ(ZX_OK,
+            process.get_info(ZX_INFO_PROCESS, &proc_info, sizeof(proc_info), nullptr, nullptr));
+  // Crashed, rather than deadlocking.
+  ASSERT_EQ(proc_info.return_code, ZX_TASK_RETCODE_EXCEPTION_KILL);
+}
+
+}  // namespace
