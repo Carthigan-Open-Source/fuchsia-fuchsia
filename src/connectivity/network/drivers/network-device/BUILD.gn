@@ -16,10 +16,7 @@ driver_bind_rules("network-device_bind") {
   dml_label = ":network-device-dml"
   bind_output = "network-device.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.network",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("src") {

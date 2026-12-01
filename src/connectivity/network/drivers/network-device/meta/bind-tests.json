@@ -1,16 +1,16 @@
 [
-  {
-    "name": "Protocol Match",
-    "expected": "match",
-    "device": {
-      "fuchsia.BIND_PROTOCOL": "fuchsia.network.BIND_PROTOCOL.IMPL"
+    {
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.network.driver.Service\""
+        },
+        "expected": "match",
+        "name": "Service Match"
+    },
+    {
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.network.Service\""
+        },
+        "expected": "abort",
+        "name": "Service Mismatch"
     }
-  },
-  {
-    "name": "Protocol Mismatch",
-    "expected": "abort",
-    "device": {
-      "fuchsia.BIND_PROTOCOL": "fuchsia.network.BIND_PROTOCOL.DEVICE"
-    }
-  }
 ]

@@ -1219,10 +1219,8 @@ zx_status_t NetworkFunction::Add(const char* name, fdf_dispatcher_t* dispatcher,
   fdf::Arena arena(0u);
   std::array offers{netdev::Service::Name};
 
-  auto args = ddk::DeviceAddArgs(name)
-                  .set_fidl_service_offers(offers)
-                  .set_outgoing_dir(client.TakeChannel())
-                  .set_proto_id(ZX_PROTOCOL_NETWORK_DEVICE_IMPL);
+  auto args = ddk::DeviceAddArgs(name).set_fidl_service_offers(offers).set_outgoing_dir(
+      client.TakeChannel());
 
   if (zx_status_t status = DdkAdd(args); status != ZX_OK) {
     zxlogf(ERROR, "Failed to add network function device: %s", zx_status_get_string(status));

@@ -11,12 +11,7 @@
             "fuchsia.devices.network.core.rx",
             "fuchsia.devices.network.core.tx",
         ],
-        bind: {
-            one_of: [
-                { protocol: "fuchsia.network.BIND_PROTOCOL.IMPL" },
-                { service: "fuchsia.hardware.network.driver.Service" },
-            ],
-        },
+        bind: { service: "fuchsia.hardware.network.driver.Service" },
     },
     capabilities: [
         { service: "fuchsia.hardware.network.Service" },
