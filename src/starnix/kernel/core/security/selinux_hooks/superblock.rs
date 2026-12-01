@@ -5,8 +5,9 @@
 use super::audit::Auditable;
 use super::fs_node::fs_node_init_with_dentry;
 use super::{
-    FileSystemLabel, FileSystemState, FsNodeSidAndClass, NonPrivateDirEntry, NonPrivateFsNode,
-    check_permission, check_permissions, current_task_state, fs_node_effective_sid_and_class,
+    FileSystemLabel, FileSystemLabelingScheme, FileSystemState, FsNodeSidAndClass,
+    NonPrivateDirEntry, NonPrivateFsNode, check_permission, check_permissions, current_task_state,
+    fs_node_effective_sid_and_class,
 };
 
 use crate::task::CurrentTask;
@@ -63,13 +64,6 @@ pub(in crate::security) fn file_system_resolve_security(
             file_system.name(),
         )?;
 
-        let default_label = label_from_mount_options_and_name(
-            security_server,
-            current_task,
-            &FileSystemMountOptions::default(),
-            file_system.name(),
-        )?;
-
         let permission_check = super::build_permission_check(current_task, security_server);
         let source_sid = current_task_state(current_task).current_sid;
         let audit_context = [current_task.into(), file_system.as_ref().into()];
@@ -81,6 +75,13 @@ pub(in crate::security) fn file_system_resolve_security(
         // being supplied rather than on the label actually changing. This means that relabeling
         // with the current label still requires both permission checks.
         if mount_sids.fs_context.is_some() || mount_sids.context.is_some() {
+            let default_label = label_from_mount_options_and_name(
+                security_server,
+                current_task,
+                &FileSystemMountOptions::default(),
+                file_system.name(),
+            )?;
+
             check_permission(
                 &permission_check,
                 current_task,
@@ -189,23 +190,23 @@ pub(super) fn label_from_mount_options_and_name(
     mount_options: &FileSystemMountOptions,
     fs_name: &'static FsStr,
 ) -> Result<FileSystemLabel, Errno> {
-    // TODO: https://fxbug.dev/361297862 - Replace this workaround with more
-    // general handling of these special Fuchsia filesystems.
-    let effective_name: &FsStr =
+    let mut result = security_server.resolve_fs_label(fs_name.into(), mount_options);
+    if let Ok(FileSystemLabel { scheme: FileSystemLabelingScheme::None, .. }) = &result {
+        // TODO: https://fxbug.dev/361297862 - Replace this workaround with more
+        // general handling of these special Fuchsia filesystems.
         if *fs_name == "remotefs" || *fs_name == "remote_bundle" || *fs_name == "remotevol" {
             track_stub!(
                 TODO("https://fxbug.dev/361297862"),
                 "Applying ext4 labeling configuration to remote filesystems"
             );
-            "ext4".into()
-        } else {
-            fs_name
-        };
-    match security_server.resolve_fs_label(effective_name.into(), mount_options) {
+            result = security_server.resolve_fs_label("ext4".into(), mount_options);
+        }
+    }
+    match result {
         Err(e) => {
             let audit_logger = current_task.kernel().audit_logger();
             audit_logger.audit_log(AUDIT_SELINUX_ERR as u16, || {
-                format!("Failed to initialize {fs_name} (as {effective_name}): {e:?}")
+                format!("Failed to initialize {fs_name}: {e:?}")
             });
             error!(EINVAL)
         }

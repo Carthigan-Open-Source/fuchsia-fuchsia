@@ -377,6 +377,55 @@ TEST(MountTest, UnmountOvermountedNonRootCwdAllowed) {
   EXPECT_TRUE(MountOptionsFor(mount_dir.path()).empty());
 }
 
+// Verifies that when the loaded policy defines an explicit rule for Starnix's `remotefs`, it
+// takes precedence over the `ext4` fallback (`unconfined_t` in `filesystems.conf`).
+TEST(MountTest, RemotefsExplicitPolicyRuleOverridesExt4Fallback) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "remotefs is Starnix-specific";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // `test_mount_remotefs_allowed_t` holds `mount` on `test_mount_remotefs_t` and is `neverallow`ed
+  // `mount` on `unconfined_t` (`ext4`).
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mount_remotefs_allowed_t:s0", [&] {
+    ASSERT_THAT(mount("/pkg/data/bin", mount_dir.path().c_str(), "remotefs", MS_RDONLY,
+                      /* data = */ nullptr),
+                SyscallSucceeds());
+  }));
+
+  EXPECT_TRUE(cpp23::contains(MountOptionsFor(mount_dir.path()), "seclabel"));
+  EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:file_r:file_t:s0"));
+}
+
+// Verifies that when the loaded policy has no explicit rule for `remotefs` (`minimal_policy`), it
+// falls back to `ext4`'s `fs_use_xattr` configuration.
+TEST(MountTest, RemotefsFallsBackToExt4WhenUnspecified) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "remotefs is Starnix-specific";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  auto mount_policy = ReadFile("data/policies/mount_policy");
+  ASSERT_THAT(mount_policy, SyscallResultIsOk());
+  auto minimal_policy = ReadFile("data/policies/minimal_policy");
+  ASSERT_THAT(minimal_policy, SyscallResultIsOk());
+
+  auto restore_policy = fit::defer([&] {
+    EXPECT_THAT(WriteExistingFile("/sys/fs/selinux/load", mount_policy.value()),
+                SyscallResultIsOk());
+  });
+  ASSERT_THAT(WriteExistingFile("/sys/fs/selinux/load", minimal_policy.value()),
+              SyscallResultIsOk());
+
+  ASSERT_THAT(mount("/pkg/data/bin", mount_dir.path().c_str(), "remotefs", MS_RDONLY,
+                    /* data = */ nullptr),
+              SyscallSucceeds());
+  EXPECT_TRUE(cpp23::contains(MountOptionsFor(mount_dir.path()), "seclabel"));
+  EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:file_r:file_t:s0"));
+}
+
 }  // namespace
 
 extern std::string GetTestPolicyName() { return "mount_policy"; }
