@@ -84,7 +84,7 @@ use fxfs_crypto::{Crypt, UnwrappedKey, WrappedKey};
 use serde::{Deserialize, Serialize};
 use static_assertions::const_assert;
 use std::cmp::Ordering;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -1484,10 +1484,13 @@ pub struct PersistentLayerWriter<W: WriteBytes, K: Key, V: LayerValue> {
     writer: W,
     version: Version,
     block_size: BlockSize,
+    /// Buffer for serializing blocks. While accumulating data block items, the leading
+    /// `PER_DATA_BLOCK_HEADER_SIZE` bytes are reserved for the item count so items serialize
+    /// directly at their final block offsets without shifting on flush.
     buf: Vec<u8>,
     buf_item_count: LayerWriterBufItemCount,
     item_count: usize,
-    block_offsets: Vec<u16>,
+    block_offsets: Vec<[u8; PER_DATA_BLOCK_SEEK_ENTRY_SIZE]>,
     block_keys: Vec<u64>,
     bloom_filter: Option<BloomFilterWriter<K>>,
     _value: PhantomData<V>,
@@ -1522,6 +1525,7 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
             header.serialize_into(&mut cursor)?;
         }
         writer.write_bytes(&buf[..]).await?;
+        buf.truncate(PER_DATA_BLOCK_HEADER_SIZE);
 
         let bloom_filter = match bloom_filter_options {
             Some(options) if options.num_items > 0 => {
@@ -1533,7 +1537,7 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
             writer,
             version,
             block_size,
-            buf: Vec::new(),
+            buf,
             buf_item_count: LayerWriterBufItemCount(0),
             item_count: 0,
             block_offsets: Vec::new(),
@@ -1552,21 +1556,23 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
             return Ok(());
         }
         let seek_table_size = self.block_offsets.len() * PER_DATA_BLOCK_SEEK_ENTRY_SIZE;
+        let block_size = self.block_size.get() as usize;
         assert!(
-            PER_DATA_BLOCK_HEADER_SIZE + seek_table_size + self.buf.len()
-                <= self.block_size.get() as usize
+            self.buf.len() >= PER_DATA_BLOCK_HEADER_SIZE
+                && self.buf.len() + seek_table_size <= block_size
         );
-        let mut cursor = std::io::Cursor::new(vec![0u8; self.block_size.get() as usize]);
-        cursor.write_u16::<LittleEndian>(*self.buf_item_count)?;
-        cursor.write_all(&self.buf)?;
-        cursor.set_position(self.block_size - seek_table_size as u64);
+        let data_len = self.buf.len() - PER_DATA_BLOCK_HEADER_SIZE;
+        *self
+            .buf
+            .first_chunk_mut::<PER_DATA_BLOCK_HEADER_SIZE>()
+            .expect("buf.len() >= PER_DATA_BLOCK_HEADER_SIZE") = self.buf_item_count.to_le_bytes();
+        // Zero-pad dead space between serialized items and the trailing seek table.
+        self.buf.resize(block_size - seek_table_size, 0);
         // Write the seek table. Entries are 2 bytes each and items are always at least 10.
-        for &offset in &self.block_offsets {
-            cursor.write_u16::<LittleEndian>(offset)?;
-        }
-        self.writer.write_bytes(cursor.get_ref()).await?;
-        debug!(item_count = *self.buf_item_count, byte_count = self.buf.len(); "wrote items");
-        self.buf.clear();
+        self.buf.extend_from_slice(self.block_offsets.as_flattened());
+        self.writer.write_bytes(&self.buf).await?;
+        debug!(item_count = *self.buf_item_count, byte_count = data_len; "wrote items");
+        self.buf.truncate(PER_DATA_BLOCK_HEADER_SIZE);
         *self.buf_item_count = 0;
         self.block_offsets.clear();
         Ok(())
@@ -1649,9 +1655,10 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
         // TODO(https://fxbug.dev/323571978): Avoid bounce-buffering.
         let serialized_size = bloom_filter.serialized_size();
         let size = self.block_size.align_up(serialized_size as u64).unwrap() as usize;
+        self.buf.clear();
+        self.buf.reserve(size);
+        bloom_filter.write(&mut self.buf)?;
         self.buf.resize(size, 0);
-        let mut cursor = std::io::Cursor::new(&mut self.buf);
-        bloom_filter.write(&mut cursor)?;
         self.writer.write_bytes(&self.buf).await?;
         Ok(serialized_size)
     }
@@ -1695,15 +1702,13 @@ impl<W: WriteBytes + Send, K: Key, V: LayerValue> LayerWriter<K, V>
         let mut added_offset = false;
         // Never record the first item. The offset is always the same.
         if *self.buf_item_count > 0 {
-            self.block_offsets.push(u16::try_from(len + PER_DATA_BLOCK_HEADER_SIZE).unwrap());
+            self.block_offsets.push(u16::try_from(len).unwrap().to_le_bytes());
             added_offset = true;
         }
 
         // If writing the item took us over a block, flush the bytes in the buffer prior to this
         // item.
-        if PER_DATA_BLOCK_HEADER_SIZE
-            + self.buf.len()
-            + (self.block_offsets.len() * PER_DATA_BLOCK_SEEK_ENTRY_SIZE)
+        if self.buf.len() + (self.block_offsets.len() * PER_DATA_BLOCK_SEEK_ENTRY_SIZE)
             > self.block_size.get() as usize - 1
         {
             if added_offset {
