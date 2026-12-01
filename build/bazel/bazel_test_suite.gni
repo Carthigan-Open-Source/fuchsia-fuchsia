@@ -28,11 +28,14 @@
 #         tagged "manual".
 #       - Test labels, like "//src/foo:bar_test". These must not be
 #         `test_suite()`s.
-#       `fx gen` fails if any entry matches no tests.
+#       `fx gen` fails if any entry matches no tests. Every entry must be in
+#       or below this target's directory, so that each test belongs to the
+#       suite in its own directory or a parent directory.
 #
 #   exclude_tests: A string list of recursive patterns and test labels, like
 #       in `tests`, for tests that `tests` matches but that shouldn't run.
 #       `fx gen` fails if any entry matches no tests. Only valid with `tests`.
+#       Like `tests`, every entry must be in or below this target's directory.
 #
 #   host_tests: DEPRECATED, use `tests`. A string list, where each item is a
 #       Bazel label (starting with `//`) to a test_suite() of host tests.
@@ -54,6 +57,27 @@ template("bazel_test_suite") {
          "tests must not be empty")
   assert(!defined(invoker.exclude_tests) || defined(invoker.tests),
          "exclude_tests requires tests")
+
+  if (defined(invoker.tests)) {
+    _dir = get_label_info(":$target_name", "dir")
+    assert(_dir != "//.",
+           "bazel_test_suite() belongs in an area's BUILD.gn, not //BUILD.gn")
+    _own_dir_patterns = [
+      _dir,
+      "$_dir:*",
+      "$_dir/*",
+    ]
+    _outside = filter_exclude(invoker.tests, _own_dir_patterns)
+    assert(_outside == [],
+           "$_dir:$target_name: tests may only list tests in or below " +
+               "$_dir, but lists $_outside")
+    if (defined(invoker.exclude_tests)) {
+      _outside = filter_exclude(invoker.exclude_tests, _own_dir_patterns)
+      assert(_outside == [],
+             "$_dir:$target_name: exclude_tests may only list tests in or " +
+                 "below $_dir, but lists $_outside")
+    }
+  }
 
   group(target_name) {
     forward_variables_from(invoker, [ "visibility" ])
