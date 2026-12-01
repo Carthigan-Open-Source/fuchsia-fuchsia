@@ -34,3 +34,21 @@ notes.
   `LockGuarded<T, S>` field alongside `LockDepRwLock`-protected state, perform
   the `field.write(&guard)` update while still holding `LockDepWriteGuard`,
   before downgrading -- never mutate after downgrading.
+
+## Linux UAPI & Source References
+
+- **Do not reference Linux kernel files outside `include/uapi/`,
+  `arch/*/include/uapi/`, and `Documentation/`**: Do not cite GPL kernel
+  implementation paths or kernel-internal headers (such as `fs/*.c`, `net/*.c`,
+  or non-UAPI `include/linux/*.h`) in comments, docstrings, or commit messages.
+  Cite only UAPI headers (`include/uapi/`, `arch/*/include/uapi/`, or in-tree
+  `third_party/android/platform/bionic/libc/kernel/uapi/`), `Documentation/`,
+  manpages, or observable Linux behavior.
+- **Use `//src/starnix/lib/linux_uapi` for Linux UAPI types and constants**: Do
+  not hand-define Linux UAPI constants or structs in `starnix_uapi` or
+  kernel/module crates, and do not hand-edit the generated
+  `src/starnix/lib/linux_uapi/src/{arm,arm64,riscv64,x86_64}.rs` files. Add
+  missing `<linux/...>` headers to `src/starnix/lib/linux_uapi/wrapper.h` and
+  regenerate via `./src/starnix/lib/linux_uapi/generate.py` from the checkout
+  root (see `src/starnix/lib/linux_uapi/README.md`), in a dedicated preliminary
+  CL before consumer CLs.
