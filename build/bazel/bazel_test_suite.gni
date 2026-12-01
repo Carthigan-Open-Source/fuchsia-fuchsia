@@ -13,13 +13,11 @@
 #
 # See //docs/development/build/bazel_concepts/tests.md and
 # //docs/development/languages/bazel/style/tests.md for details. In a
-# nutshell, this template is used to add Bazel aggregation `test_suite()`
-# targets (see
-# https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#aggregation-test-suite-targets)
-# to the GN tests build graph. Use it as follows:
+# nutshell, each area has one bazel_test_suite() whose `tests` list holds a
+# recursive pattern, like "//src/foo/...", that covers the area. Use it as
+# follows:
 #
-# - Add a GN bazel_test_suite() target referencing the aggregation Bazel
-#   test_suite() targets in the same directory.
+# - Add a GN bazel_test_suite() target in the area's root BUILD.gn.
 # - Add it to `group("tests")` in the same BUILD.gn, so the existing GN
 #   test groups make it reachable from builders.
 #
@@ -31,22 +29,19 @@
 #       - Test labels, like "//src/foo:bar_test". These must not be
 #         `test_suite()`s.
 #       `fx gen` fails if any entry matches no tests.
-#       Prefer this over `host_tests` and `target_tests`.
 #
 #   exclude_tests: A string list of recursive patterns and test labels, like
 #       in `tests`, for tests that `tests` matches but that shouldn't run.
 #       `fx gen` fails if any entry matches no tests. Only valid with `tests`.
 #
-#   host_tests: A string list, where each item is a Bazel label (starting with
-#       `//`) to an aggregation test_suite() target (see
-#       //docs/development/languages/bazel/style/tests.md).
+#   host_tests: DEPRECATED, use `tests`. A string list, where each item is a
+#       Bazel label (starting with `//`) to a test_suite() of host tests.
 #       Labels do not have to start with @ here or match any target in
 #       the GN graph.
 #
-#   target_tests: A string list, where each item is a Bazel label (starting with
-#       `//`) to an aggregation test_suite() target (see
-#       //docs/development/languages/bazel/style/tests.md).
-#       These tests run on a Fuchsia device or emulator, and are built in the
+#   target_tests: DEPRECATED, use `tests`. A string list, where each item is a
+#       Bazel label (starting with `//`) to a test_suite() of tests that run
+#       on a Fuchsia device or emulator, and are built in the
 #       `fuchsia_platform` Bazel configuration.
 #
 #   visibility: Usual meaning.

@@ -51,6 +51,13 @@ group("tests") {
 
 # Diagnostics tests defined in Bazel. See //src/diagnostics/BUILD.bazel.
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/diagnostics/..." ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//src/diagnostics:host_tests" ]
   target_tests = [ "//src/diagnostics:target_tests" ]
 }

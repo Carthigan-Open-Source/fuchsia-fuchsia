@@ -264,8 +264,8 @@ host_py_test(
 )
 ```
 
-All test targets are listed in the `host_tests` test suite. See
-[`tools/agents/BUILD.bazel`](BUILD.bazel) for the full list of library sources and test targets.
+See [`tools/agents/BUILD.bazel`](BUILD.bazel) for the full list of library sources and test
+targets.
 
 ### Test Infrastructure & Common Fixtures (`agents_testing`)
 
@@ -303,12 +303,12 @@ The standard, golden path workflow for configuring and running the test suite:
    ```
 
 > **Note**: `//tools:bazel_tests` is the GN target that includes all Bazel host tests under
-> `//tools`, including `//tools/agents:host_tests`. For running tests with `fx test`, provide the
+> `//tools`, including those in `//tools/agents`. For running tests with `fx test`, provide the
 > directory path `//tools/agents` (or `tools/agents`), which matches all test target labels
 > declared under that directory. To run the tests directly with Bazel, without editing `args.gn`:
 >
 > ```bash
-> fx bazel test --config=host //tools/agents:host_tests
+> fx bazel test --config=host //tools/agents/...
 > ```
 
 ### Running Individual Sub-Tests
@@ -397,5 +397,5 @@ To add a new subcommand `fx agents <subcommand>`:
 4. **Update `BUILD.bazel`**: Add `"commands/<subcommand>.py"` to the `srcs` of `agents_lib` in
    `tools/agents/BUILD.bazel`.
 5. **Add Tests**: Create `tools/agents/tests/<subcommand>_test.py`, declare
-   `host_py_test(name = "agents_<subcommand>_test")` in `BUILD.bazel`, and add it to the
-   `host_tests` test suite.
+   `host_py_test(name = "agents_<subcommand>_test")` in `BUILD.bazel`. The `bazel_test_suite()` in
+   `//tools/BUILD.gn` picks it up automatically.

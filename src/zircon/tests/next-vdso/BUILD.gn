@@ -6,6 +6,13 @@ import("//build/bazel/bazel_test_suite.gni")
 import("//zircon/vdso/vdso.gni")
 
 bazel_test_suite("next-vdso-test-pkg") {
+  tests = [ "//src/zircon/tests/next-vdso/..." ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   target_tests = [ "//src/zircon/tests/next-vdso:next-vdso-test-pkg" ]
 }
 

@@ -51,5 +51,24 @@ standardized_test_groups("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/lib/assembly/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/lib/assembly/api:api_test",
+    "//src/lib/assembly/cli_args:cli_args_test",
+    "//src/lib/assembly/fvm:fvm_test",
+    "//src/lib/assembly/memory_buckets:memory_buckets_test",
+    "//src/lib/assembly/tool:tool_test",
+    "//src/lib/assembly/util:util_test",
+    "//src/lib/assembly/validate_util:validate_util_test",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   host_tests = [ "//src/lib/assembly:host_tests" ]
 }

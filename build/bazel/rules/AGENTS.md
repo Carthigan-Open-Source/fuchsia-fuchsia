@@ -46,4 +46,4 @@ this directory tree, read:
   `attr.label(executable = True, cfg = "exec")`.
 - **Verification**: Run `fx format-code`, `fx lint`,
   `fx build //build/bazel/rules/tests:quick_tests`, and
-  `fx bazel test --config=host //build/bazel/rules/tests:host_tests`.
+  `fx bazel test --config=host //build/bazel/rules/... //build/bazel/aspects/...`.

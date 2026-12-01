@@ -24,6 +24,36 @@ group("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/sys/pkg/..." ]
+  exclude_tests = [
+    # Run by their own suites, which //bundles/buildbot/core:no_e2e_dep
+    # doesn't include, unlike this suite.
+    "//src/sys/pkg/bin/...",
+    "//src/sys/pkg/lib/context-authenticator/...",
+    "//src/sys/pkg/testing/mock-crash-reporter/...",
+    "//src/sys/pkg/testing/mock-health-verification/...",
+    "//src/sys/pkg/testing/mock-installer/...",
+    "//src/sys/pkg/testing/mock-metrics/...",
+    "//src/sys/pkg/testing/mock-paver/...",
+    "//src/sys/pkg/testing/mock-reboot/...",
+    "//src/sys/pkg/testing/mock-resolver/...",
+    "//src/sys/pkg/testing/mock-space/...",
+    "//src/sys/pkg/tests/far/...",
+
+    # Host tests, run by :bazel_host_tests instead.
+    "//src/sys/pkg/lib/fuchsia-repo/...",
+
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/sys/pkg/testing/fake-omaha-client/...",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   target_tests = [ "//src/sys/pkg:tests" ]
 }
 
@@ -51,6 +81,18 @@ if (is_fuchsia) {
 
 if (is_host) {
   bazel_test_suite("bazel_host_tests") {
+    tests = [
+      "//src/sys/pkg/bin/package-tool/...",
+      "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle_host_test",
+      "//src/sys/pkg/lib/fuchsia-merkle/verification/...",
+      "//src/sys/pkg/lib/fuchsia-repo/...",
+    ]
+
+    # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
+    # favor of `tests`, which already finds every test it runs. Until it's
+    # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+    # but do update or remove its entries if you rename or delete one of those
+    # tests.
     host_tests = [ "//src/sys/pkg:host_tests" ]
   }
 

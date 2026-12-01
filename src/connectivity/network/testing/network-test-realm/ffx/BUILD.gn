@@ -22,6 +22,13 @@ host_test_data("ffx_net_test_realm_tool_test_data") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/connectivity/network/testing/network-test-realm/ffx/..." ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   host_tests = [ "//src/connectivity/network/testing/network-test-realm/ffx:ffx_net_test_realm_test" ]
 }
 

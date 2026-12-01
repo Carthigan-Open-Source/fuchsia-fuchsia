@@ -86,6 +86,13 @@ config("osslconf") {
 }
 
 bazel_test_suite("bssl-crypto-tests") {
+  tests = [ "//third_party/boringssl/rust/..." ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   host_tests = [ "//third_party/boringssl/rust:bssl-crypto.lib_test" ]
 }
 

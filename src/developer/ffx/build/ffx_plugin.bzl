@@ -252,7 +252,7 @@ implementation details and should not be depended on.
 
 Unit tests for `:{name}` and `:{name}_args` are defined via standalone
 `host_rustc_test(crate = ":{name}")` and `host_rustc_test(crate = ":{name}_args")` targets
-and registered in `//src/developer/ffx:tests`.
+and found by the `bazel_test_suite()` whose patterns cover their package.
 """,
     implementation = _ffx_plugin_impl,
     attrs = {

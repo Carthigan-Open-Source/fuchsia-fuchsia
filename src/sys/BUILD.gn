@@ -36,6 +36,39 @@ group("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/sys/..." ]
+  exclude_tests = [
+    # Run by their own suites, which //bundles/buildbot/core:no_e2e_dep
+    # doesn't include, unlike this suite.
+    "//src/sys/pkg/bin/...",
+    "//src/sys/pkg/lib/context-authenticator/...",
+    "//src/sys/pkg/lib/fuchsia-repo/...",
+    "//src/sys/pkg/scripts/...",
+    "//src/sys/pkg/testing/mock-crash-reporter/...",
+    "//src/sys/pkg/testing/mock-health-verification/...",
+    "//src/sys/pkg/testing/mock-installer/...",
+    "//src/sys/pkg/testing/mock-metrics/...",
+    "//src/sys/pkg/testing/mock-paver/...",
+    "//src/sys/pkg/testing/mock-reboot/...",
+    "//src/sys/pkg/testing/mock-resolver/...",
+    "//src/sys/pkg/testing/mock-space/...",
+    "//src/sys/pkg/tests/far/...",
+
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/sys/lib/fuchsia-zbi/...",
+    "//src/sys/component_manager/tests/introspector:use-introspector-disallowed-test",
+    "//src/sys/lib/fuchsia_backoff:fuchsia_backoff_test",
+    "//src/sys/lib/notify-batch-watcher:notify-batch-watcher_test",
+    "//src/sys/pkg/testing/fake-omaha-client/...",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//src/sys:host_tests" ]
   target_tests = [ "//src/sys:target_tests" ]
 }

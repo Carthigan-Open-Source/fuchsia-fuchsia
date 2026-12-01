@@ -62,6 +62,20 @@ group("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/devices/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/devices/bin/driver_runtime:driver_runtime_dispatcher_death_tests",
+    "//src/devices/lib/parsed_board_dump:parsed_board_dump_test",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//src/devices:host_tests" ]
   target_tests = [ "//src/devices:target_tests" ]
 }

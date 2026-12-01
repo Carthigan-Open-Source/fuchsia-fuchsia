@@ -7,6 +7,24 @@ import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/fonts/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/fonts:font_provider_unit_tests_test",
+    "//src/fonts/char_set/...",
+    "//src/fonts/font_info/...",
+    "//src/fonts/manifest/...",
+    "//src/fonts/offset_string/...",
+    "//src/fonts/tools/manifest_generator:font_manifest_generator_integration_host_tests",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//src/fonts:fonts_host_tests" ]
   target_tests = [ "//src/fonts:fonts_tests" ]
 }

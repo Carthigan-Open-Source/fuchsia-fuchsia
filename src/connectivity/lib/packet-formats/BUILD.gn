@@ -7,6 +7,12 @@ import("//build/fuzz.gni")
 import("//build/rust/rustc_fuzzer.gni")
 
 bazel_test_suite("packet-formats-test-package") {
+  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
+  # deps on it. `host_tests` and `target_tests` are deprecated in favor of
+  # `tests`, and the `tests` pattern of a bazel_test_suite() in a parent
+  # directory already finds every test they run. Until then, don't add new tests
+  # to them or to the Bazel test_suite()s they list, but do update or remove
+  # their entries if you rename or delete one of those tests.
   target_tests = [ "//src/connectivity/lib/packet-formats:target_tests" ]
   host_tests =
       [ "//src/connectivity/lib/packet-formats:packet-formats_host_test" ]

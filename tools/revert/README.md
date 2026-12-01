@@ -169,5 +169,5 @@ fx revert <gerrit_url> \
 Run unit tests via `fx bazel test`:
 
 ```bash
-fx bazel test --config=host //tools/revert:host_tests
+fx bazel test --config=host //tools/revert/...
 ```

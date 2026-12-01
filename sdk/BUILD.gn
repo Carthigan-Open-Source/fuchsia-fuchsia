@@ -328,6 +328,26 @@ sdk_molecule("fuchsia_idk_atoms_host_tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//sdk/..." ]
+  exclude_tests = [
+    # Run by its own suite, which minimal.x64 builds don't include, unlike
+    # this suite.
+    "//sdk/ctf/tests/pkg/fidl/cpp/...",
+
+    # Run by its own suite through //src/media:tests, which minimal.x64
+    # builds don't include.
+    "//sdk/lib/media/audio/cpp/...",
+
+    # Needs builders that resolve fdio-spawn-tests by its absolute URL. Only
+    # the CTF builders do, and they run the GN copy.
+    "//sdk/ctf/tests/pkg/fdio:fdio-spawn-tests-package_test",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//sdk:host_tests" ]
   target_tests = [ "//sdk:target_tests" ]
 }

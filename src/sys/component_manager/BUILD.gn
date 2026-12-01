@@ -355,6 +355,23 @@ group("tests") {
 
 # Included in //src/sys:tests via group("tests") above.
 bazel_test_suite("bazel_tests") {
+  tests = [
+    "//src/sys/component_manager/lib/...",
+    "//src/sys/component_manager/tests/bootfs/...",
+    "//src/sys/component_manager/tests/capability_provider_vfs_compliance/...",
+    "//src/sys/component_manager/tests/fuchsia_io/...",
+    "//src/sys/component_manager/tests/job_with_available_exception_channel/...",
+    "//src/sys/component_manager/tests/security_policy/ambient_mark_vmo_exec/...",
+    "//src/sys/component_manager/tests/security_policy/create_raw_processes/...",
+    "//src/sys/component_manager/tests/security_policy/main_process_critical/...",
+    "//src/sys/component_manager/tests/structured_config/capabilities/same_cml/...",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   target_tests =
       [ "//src/sys/component_manager:component_manager_target_tests" ]
 }
@@ -362,6 +379,30 @@ bazel_test_suite("bazel_tests") {
 # Included in //src/sys:tests (via group("tests") -> group("hermetic_tests"))
 # and in //bundles/buildbot/target_tests.gni (minimal_hermetic_target_tests).
 bazel_test_suite("bazel_hermetic_tests") {
+  tests = [ "//src/sys/component_manager/..." ]
+  exclude_tests = [
+    # Non-hermetic tests, run by :bazel_tests.
+    "//src/sys/component_manager/lib/...",
+    "//src/sys/component_manager/tests/bootfs/...",
+    "//src/sys/component_manager/tests/capability_provider_vfs_compliance/...",
+    "//src/sys/component_manager/tests/fuchsia_io/...",
+    "//src/sys/component_manager/tests/job_with_available_exception_channel/...",
+    "//src/sys/component_manager/tests/security_policy/ambient_mark_vmo_exec/...",
+    "//src/sys/component_manager/tests/security_policy/create_raw_processes/...",
+    "//src/sys/component_manager/tests/security_policy/main_process_critical/...",
+    "//src/sys/component_manager/tests/structured_config/capabilities/same_cml/...",
+
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/sys/component_manager/tests/introspector:use-introspector-disallowed-test",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   target_tests =
       [ "//src/sys/component_manager:component_manager_hermetic_target_tests" ]
 }

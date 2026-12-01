@@ -43,6 +43,39 @@ group("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/developer/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/developer/ffx/lib/diagnostics/formatting/...",
+    "//src/developer/ffx/command:lib_test",
+    "//src/developer/ffx/command/error:lib_test",
+    "//src/developer/ffx/config:lib_test",
+    "//src/developer/ffx/config/domain:lib_test",
+    "//src/developer/ffx/core/macro:ffx_core_impl_test",
+    "//src/developer/ffx/lib/addr:lib_test",
+    "//src/developer/ffx/lib/diagnostics:lib_test",
+    "//src/developer/ffx/lib/emulator_instance:lib_test",
+    "//src/developer/ffx/lib/executor:lib_test",
+    "//src/developer/ffx/lib/fastboot/transport/interface:lib_test",
+    "//src/developer/ffx/lib/fastboot_file_discovery:lib_test",
+    "//src/developer/ffx/lib/fho:lib_test",
+    "//src/developer/ffx/lib/fho/macro:lib_test",
+    "//src/developer/ffx/lib/fho/metadata:lib_test",
+    "//src/developer/ffx/lib/rcs:lib_test",
+    "//src/developer/ffx/lib/sdk:lib_test",
+    "//src/developer/ffx/lib/timeout:lib_test",
+    "//src/developer/ffx/lib/usb_driver_api:lib_test",
+    "//src/developer/ffx/lib/writer:lib_test",
+    "//src/developer/lib/writer:lib_test",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//src/developer:developer_host_tests" ]
   target_tests = [
     "//src/developer:developer_target_tests",

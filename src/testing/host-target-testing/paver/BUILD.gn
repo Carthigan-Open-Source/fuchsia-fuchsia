@@ -5,6 +5,13 @@
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("host-target-testing-paver-test") {
+  tests = [ "//src/testing/host-target-testing/paver/..." ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   host_tests = [
     "//src/testing/host-target-testing/paver:host-target-testing-paver-test",
   ]

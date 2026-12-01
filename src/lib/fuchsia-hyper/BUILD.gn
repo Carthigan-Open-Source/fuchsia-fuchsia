@@ -25,6 +25,13 @@ fuchsia_test_package("fuchsia-hyper-tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/lib/fuchsia-hyper/..." ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `host_tests` and `target_tests`.
+  # They're deprecated in favor of `tests`, which already finds every test they
+  # run. Until they're deleted, don't add new tests to them or to the Bazel
+  # test_suite()s they list, but do update or remove their entries if you rename
+  # or delete one of those tests.
   host_tests = [ "//src/lib/fuchsia-hyper:fuchsia-hyper_host_test" ]
   target_tests = [ "//src/lib/fuchsia-hyper:fuchsia-hyper-tests" ]
 }

@@ -10,6 +10,12 @@ import("//build/rust/rustc_library.gni")
 import("//build/rust/rustc_test.gni")
 
 bazel_test_suite("bazel_tests") {
+  # TODO(https://fxbug.dev/585649932): Delete this bazel_test_suite() and the GN
+  # deps on it. `host_tests` and `target_tests` are deprecated in favor of
+  # `tests`, and the `tests` pattern of a bazel_test_suite() in a parent
+  # directory already finds every test they run. Until then, don't add new tests
+  # to them or to the Bazel test_suite()s they list, but do update or remove
+  # their entries if you rename or delete one of those tests.
   target_tests =
       [ "//src/lib/fidl/rust_next/fidl_next_util:fidl_next_util_test_package" ]
   host_tests =

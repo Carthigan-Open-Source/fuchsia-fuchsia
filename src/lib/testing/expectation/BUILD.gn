@@ -5,6 +5,20 @@
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
+  tests = [ "//src/lib/testing/expectation/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/585649932): No test suite ran these before
+    # tests were found from patterns. Run them, or tag them "manual"
+    # if they can't run.
+    "//src/lib/testing/expectation/rules/tests:expectation-example-direct-component-package",
+    "//src/lib/testing/expectation/ser:ser_test",
+  ]
+
+  # TODO(https://fxbug.dev/585649932): Delete `target_tests`. It's deprecated in
+  # favor of `tests`, which already finds every test it runs. Until it's
+  # deleted, don't add new tests to it or to the Bazel test_suite()s it lists,
+  # but do update or remove its entries if you rename or delete one of those
+  # tests.
   target_tests = [
     "//src/lib/testing/expectation:expectation-example-package",
     "//src/lib/testing/expectation:expectation-example-package-generated",
