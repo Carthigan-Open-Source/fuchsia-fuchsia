@@ -14,7 +14,6 @@
 #include <cstdint>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <gtest/gtest.h>
 namespace usb_phy_visitor_dt {
 
@@ -49,24 +48,15 @@ TEST(UsbVisitorTest, TestMetadataAndBindProperty) {
 
   // 1st parent is pdev. Skip that.
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
-      {{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_VID,
-                                bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_PID,
-                                bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-        fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID,
-                                bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_XHCI)}},
+      {{
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, "xhci"),
+      }},
       (*mgr_request.parents2())[1].bind_rules(), false));
   EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
       {{
           fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
           fdf::MakeProperty2(bind_fuchsia::NAME, "xhci"),
-          fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                             bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC),
-          fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                             bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-          fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID,
-                             bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_XHCI),
       }},
       (*mgr_request.parents2())[1].properties(), false));
 

@@ -10,8 +10,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/designware/platform/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 namespace usb_phy_visitor_dt {
 
@@ -89,35 +87,10 @@ zx::result<> UsbPhyVisitor::AddChildNodeSpec(fdf_devicetree::Node& child,
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
   };
 
-  std::optional<uint32_t> did;
-  if (phy_name == "xhci-phy" || phy_name == "xhci") {
-    did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_XHCI;
-  } else if (phy_name == "dwc2-phy") {
-    did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_USB_DWC2;
-  } else if (phy_name == "dwc3-phy") {
-    did = bind_fuchsia_designware_platform::BIND_PLATFORM_DEV_DID_DWC3;
-  } else if (!phy_name.empty()) {
-    bind_rules.emplace_back(fdf::MakeAcceptBindRule(bind_fuchsia::NAME, phy_name));
-    bind_properties.emplace_back(fdf::MakeProperty2(bind_fuchsia::NAME, phy_name));
-  }
-
-  if (did) {
-    std::string_view parent_name = phy_name;
-    if (phy_name == "xhci-phy") {
-      parent_name = "xhci";
-    }
-    bind_rules.emplace_back(fdf::MakeAcceptBindRule(
-        bind_fuchsia::PLATFORM_DEV_VID, bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC));
-    bind_rules.emplace_back(fdf::MakeAcceptBindRule(
-        bind_fuchsia::PLATFORM_DEV_PID, bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC));
-    bind_rules.emplace_back(fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID, *did));
-
+  if (!phy_name.empty()) {
+    std::string_view parent_name = (phy_name == "xhci-phy") ? "xhci" : phy_name;
+    bind_rules.emplace_back(fdf::MakeAcceptBindRule(bind_fuchsia::NAME, parent_name));
     bind_properties.emplace_back(fdf::MakeProperty2(bind_fuchsia::NAME, parent_name));
-    bind_properties.emplace_back(fdf::MakeProperty2(
-        bind_fuchsia::PLATFORM_DEV_VID, bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC));
-    bind_properties.emplace_back(fdf::MakeProperty2(
-        bind_fuchsia::PLATFORM_DEV_PID, bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC));
-    bind_properties.emplace_back(fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, *did));
   }
 
   auto phy_node = fuchsia_driver_framework::ParentSpec2{{bind_rules, bind_properties}};

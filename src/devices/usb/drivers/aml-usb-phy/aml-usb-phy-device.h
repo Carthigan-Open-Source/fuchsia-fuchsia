@@ -7,7 +7,6 @@
 
 #include <fidl/fuchsia.driver.framework/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
-#include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
@@ -23,8 +22,8 @@ class AmlUsbPhyDevice : public fdf::DriverBase2 {
  public:
   class ChildNode : public fidl::WireAsyncEventHandler<fuchsia_driver_framework::NodeController> {
    public:
-    explicit ChildNode(AmlUsbPhyDevice* parent, std::string_view name, uint32_t property_did)
-        : parent_(parent), name_(name), property_did_(property_did) {}
+    explicit ChildNode(AmlUsbPhyDevice* parent, std::string_view name)
+        : parent_(parent), name_(name) {}
 
     zx::result<> Publish();
     using UnPublishCompleter = fit::callback<void(zx::result<>)>;
@@ -48,7 +47,6 @@ class AmlUsbPhyDevice : public fdf::DriverBase2 {
    private:
     AmlUsbPhyDevice* parent_;
     const std::string_view name_;
-    const uint32_t property_did_;
 
     std::mutex lock_;
     fidl::WireClient<fuchsia_driver_framework::NodeController> child_controller_
@@ -67,8 +65,8 @@ class AmlUsbPhyDevice : public fdf::DriverBase2 {
   // Unbind from parent node when a fatal failure occurs.
   void UnbindOnFailure();
 
-  ChildNode xhci_{this, "xhci", PDEV_DID_USB_XHCI_COMPOSITE};
-  ChildNode dwc2_{this, "dwc2-phy", PDEV_DID_USB_DWC2};
+  ChildNode xhci_{this, "xhci"};
+  ChildNode dwc2_{this, "dwc2-phy"};
 
   // For testing.
   std::unique_ptr<AmlUsbPhy>& device() { return device_; }

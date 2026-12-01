@@ -13,7 +13,6 @@
 #include <mutex>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "src/devices/usb/drivers/aml-usb-phy/aml-usb-phy.h"
 #include "src/devices/usb/drivers/aml-usb-phy/aml-usb-phy_parser.h"
@@ -385,11 +384,6 @@ zx::result<> AmlUsbPhyDevice::ChildNode::Publish() {
       fdf::MakeOffer2<fuchsia_hardware_usb_phy::Service>(name_)};
   auto properties = std::vector{
       fdf::MakeProperty2(bind_fuchsia::NAME, name_),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID,
-                         bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID,
-                         bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC),
-      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, property_did_),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.usb.phy.Service"),
   };
   if (global_id_.has_value()) {
