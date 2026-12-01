@@ -529,15 +529,10 @@ impl TestVector {
 fn vector_filter(vector: &TestVector) -> bool {
     // check to make sure the generated message is small enough
     let record = utils::fidl_to_record(vector.record());
-    // TODO(https://fxbug.dev/42145630) avoid this overallocation by supporting growth of the vec
-    let mut buf = Cursor::new(vec![0; 1_000_000]);
-    {
-        diagnostics_log_encoding::encode::Encoder::new(&mut buf, EncoderOpts::default())
-            .write_record(record)
-            .unwrap();
-    }
-
-    buf.position() < MAX_DATAGRAM_LEN_BYTES as u64
+    let buf = Cursor::new(vec![0; MAX_DATAGRAM_LEN_BYTES as usize]);
+    diagnostics_log_encoding::encode::Encoder::new(buf, EncoderOpts::default())
+        .write_record(record)
+        .is_ok()
 }
 
 fn severity_strategy() -> impl Strategy<Value = Severity> {

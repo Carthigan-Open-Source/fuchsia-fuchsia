@@ -391,7 +391,8 @@ bitfield! {
     pub u8, raw_type, set_type: 3, 0;
 
     /// Record size as a multiple of 8 bytes.
-    pub u16, size_words, set_size_words: 15, 4;
+    pub u16, size_words, _: 15, 4;
+    u16, _, set_size_words_raw: 15, 4;
 
     /// String ref for the associated name, if any.
     u16, name_ref, set_name_ref: 31, 16;
@@ -410,10 +411,35 @@ bitfield! {
 }
 
 impl Header {
-    /// Sets the length of the item the header refers to. Panics if not 8-byte aligned.
-    pub fn set_len(&mut self, new_len: usize) {
-        assert_eq!(new_len % 8, 0, "encoded message must be 8-byte aligned");
-        self.set_size_words((new_len / 8) as u16 + u16::from(!new_len.is_multiple_of(8)))
+    /// Sets the record size as a multiple of 8 bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size_words` exceeds [`MAX_SIZE_WORDS`].
+    pub fn set_size_words(&mut self, size_words: u16) {
+        assert!(
+            size_words <= MAX_SIZE_WORDS,
+            "size_words {size_words} exceeds maximum {MAX_SIZE_WORDS}"
+        );
+        self.set_size_words_raw(size_words);
+    }
+
+    /// Sets the length of the item the header refers to.
+    ///
+    /// Returns [`encode::EncodingError::MaxSizeExceeded`] if `new_len` exceeds the maximum FXT
+    /// record or argument size (`MAX_SIZE_WORDS * 8` bytes).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_len` is not 8-byte aligned.
+    pub fn set_len(&mut self, new_len: usize) -> Result<(), encode::EncodingError> {
+        assert!(new_len.is_multiple_of(8), "encoded message must be 8-byte aligned");
+        let size_words = new_len / 8;
+        if size_words > usize::from(MAX_SIZE_WORDS) {
+            return Err(encode::EncodingError::MaxSizeExceeded);
+        }
+        self.set_size_words(size_words as u16);
+        Ok(())
     }
 }
 
@@ -642,5 +668,41 @@ mod tests {
         encoder.buf.put_i64_le(zx::BootInstant::get().into_nanos()).unwrap();
         encoder.write_argument(Argument::other("msg", "test message one")).unwrap();
         assert!(crate::parse::parse_record(encoder.buf.get_ref()).is_err());
+    }
+
+    #[fuchsia::test]
+    fn header_set_len_bounds() {
+        let mut header = Header(0);
+        header.set_len(0).unwrap();
+        assert_eq!(header.size_words(), 0);
+
+        let max_len = usize::from(MAX_SIZE_WORDS) * 8;
+        header.set_len(max_len).unwrap();
+        assert_eq!(header.size_words(), MAX_SIZE_WORDS);
+
+        assert!(matches!(header.set_len(max_len + 8), Err(EncodingError::MaxSizeExceeded)));
+        assert_eq!(header.size_words(), MAX_SIZE_WORDS);
+
+        // A word count that is zero when cast to `u16` must be rejected as well.
+        let wraps_to_zero = (usize::from(u16::MAX) + 1) * 8;
+        assert!(matches!(header.set_len(wraps_to_zero), Err(EncodingError::MaxSizeExceeded)));
+        assert_eq!(header.size_words(), MAX_SIZE_WORDS);
+
+        assert!(matches!(header.set_len(usize::MAX - 7), Err(EncodingError::MaxSizeExceeded)));
+        assert_eq!(header.size_words(), MAX_SIZE_WORDS);
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "8-byte aligned")]
+    fn header_set_len_unaligned_panics() {
+        let mut header = Header(0);
+        let _ = header.set_len(1);
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn header_set_size_words_overflow_panics() {
+        let mut header = Header(0);
+        header.set_size_words(MAX_SIZE_WORDS + 1);
     }
 }

@@ -287,7 +287,7 @@ mod tests {
     use super::*;
     use crate::{increment_clock, log_every_n_seconds};
     use diagnostics_log_encoding::parse::parse_record;
-    use diagnostics_log_encoding::{Argument, Record};
+    use diagnostics_log_encoding::{Argument, MAX_SIZE_WORDS, Record};
     use diagnostics_log_types::Severity;
     use fuchsia_sync::Mutex;
     use futures::FutureExt;
@@ -724,6 +724,76 @@ mod tests {
                 }
             }
             assert_eq!(found, 3);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn buffered_sink_max_and_oversized_record() {
+        let ring_buffer_size =
+            ring_buffer::MAX_MESSAGE_SIZE.next_multiple_of(zx::system_get_page_size() as usize);
+
+        // Fresh BufferedSink with SinkConfig::default() and Level::Info emits:
+        //   Header (1) + Timestamp (1) + Pid (3) + Tid (3) + Message (2 + msg_words)
+        //   = 10 + msg_words words.
+        // A 32,680-byte (4085 * 8) message yields an exact 4095-word (32,760-byte) record.
+        {
+            let sink = BufferedSink::new(SinkConfig::default());
+            let max_msg = "a".repeat(4085 * 8);
+            sink.record_log(
+                &log::Record::builder()
+                    .level(log::Level::Info)
+                    .args(format_args!("{max_msg}"))
+                    .build(),
+            );
+            assert_eq!(sink.num_events_dropped().load(Ordering::Relaxed), 0);
+
+            let mut ring_buffer = RingBuffer::create(ring_buffer_size);
+            sink.set_buffer(ring_buffer.new_iob_writer(0).unwrap().0);
+
+            let (_tag, buf) = ring_buffer.read_message().await.unwrap();
+            assert_eq!(buf.len(), usize::from(MAX_SIZE_WORDS) * 8);
+            let (record, remaining) = parse_record(&buf).unwrap();
+            assert!(remaining.is_empty());
+            let mut expected_args = arg_prefix();
+            expected_args.push(Argument::message(max_msg.as_str()));
+            assert_eq!(record.severity, Severity::Info as u8);
+            assert_eq!(record.arguments, expected_args);
+        }
+
+        // A 32,688-byte (4086 * 8) message would yield a 4096-word (32,768-byte ==
+        // MAX_DATAGRAM_LEN_BYTES) record, which exceeds MAX_SIZE_WORDS (4095). It must be
+        // dropped during encoding without queuing a 0-word header that panics forward_queue.
+        {
+            let sink = BufferedSink::new(SinkConfig::default());
+            let oversized_msg = "b".repeat(4086 * 8);
+            sink.record_log(
+                &log::Record::builder()
+                    .level(log::Level::Info)
+                    .args(format_args!("{oversized_msg}"))
+                    .build(),
+            );
+            assert_eq!(sink.num_events_dropped().load(Ordering::Relaxed), 1);
+
+            let mut ring_buffer = RingBuffer::create(ring_buffer_size);
+            sink.set_buffer(ring_buffer.new_iob_writer(0).unwrap().0);
+            assert_eq!(ring_buffer.head(), ring_buffer.tail(), "oversized record must be dropped");
+            assert_eq!(sink.num_events_dropped().load(Ordering::Relaxed), 1);
+
+            // Subsequent valid log should report the dropped count cleanly.
+            sink.record_log(
+                &log::Record::builder()
+                    .level(log::Level::Info)
+                    .args(format_args!("after oversized"))
+                    .build(),
+            );
+            let (_tag, buf) = ring_buffer.read_message().await.unwrap();
+            let (record, remaining) = parse_record(&buf).unwrap();
+            assert!(remaining.is_empty());
+            let mut expected_args = arg_prefix();
+            expected_args.push(Argument::dropped(1));
+            expected_args.push(Argument::message("after oversized"));
+            assert_eq!(record.severity, Severity::Info as u8);
+            assert_eq!(record.arguments, expected_args);
         }
     }
 }

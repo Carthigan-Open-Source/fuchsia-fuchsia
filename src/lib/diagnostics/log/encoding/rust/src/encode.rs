@@ -150,9 +150,8 @@ where
         header.set_severity(severity);
 
         let length = self.buf.cursor() - starting_idx;
-        header.set_len(length);
+        header.set_len(length)?;
 
-        assert_eq!(length % 8, 0, "all records must be written 8-byte aligned");
         self.buf.fill_slot(header_slot, &header.0.to_le_bytes());
         Ok(())
     }
@@ -188,8 +187,8 @@ where
         header: &mut Header,
         name: &str,
     ) -> Result<(), EncodingError> {
+        header.set_name_ref(try_string_mask(name)?);
         self.write_string(name)?;
-        header.set_name_ref(string_mask(name));
         Ok(())
     }
 
@@ -204,9 +203,8 @@ where
         cb(&mut header, self)?;
 
         let record_len = self.buf.cursor() - starting_idx;
-        assert_eq!(record_len % 8, 0, "arguments must be 8-byte aligned");
+        header.set_len(record_len)?;
 
-        header.set_size_words((record_len / 8) as u16);
         self.buf.fill_slot(header_slot, &header.0.to_le_bytes());
 
         Ok(())
@@ -235,10 +233,15 @@ where
     /// Write bytes padded to 8-byte alignment.
     #[doc(hidden)]
     pub fn write_bytes(&mut self, src: &[u8]) -> Result<(), EncodingError> {
+        let align = std::mem::size_of::<u64>();
+        let total_len =
+            src.len().checked_next_multiple_of(align).ok_or(EncodingError::BufferTooSmall)?;
+        if !self.buf.has_remaining(total_len) {
+            return Err(EncodingError::BufferTooSmall);
+        }
         self.buf.put_slice(src).map_err(|_| EncodingError::BufferTooSmall)?;
+        let num_padding_bytes = total_len - src.len();
         unsafe {
-            let align = std::mem::size_of::<u64>();
-            let num_padding_bytes = (align - src.len() % align) % align;
             // TODO(https://fxbug.dev/42138122) need to enforce that the buffer is zeroed
             self.buf.advance_cursor(num_padding_bytes);
         }
@@ -340,7 +343,7 @@ impl<B: MutableBuffer> WriteArgumentValue<B> for &str {
         encoder: &mut Encoder<B>,
     ) -> Result<(), EncodingError> {
         header.set_type(ArgType::String as u8);
-        header.set_value_ref(string_mask(self));
+        header.set_value_ref(try_string_mask(self)?);
         encoder.write_string(self)
     }
 }
@@ -381,8 +384,22 @@ impl<B: MutableBuffer> WriteArgumentValue<B> for Value<'_> {
     }
 }
 
+const MAX_STRING_REF_LEN: usize = (1 << 15) - 1;
+
+const fn try_string_mask(s: &str) -> Result<u16, EncodingError> {
+    let len = s.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    if len > MAX_STRING_REF_LEN {
+        return Err(EncodingError::MaxSizeExceeded);
+    }
+    Ok((len as u16) | (1 << 15))
+}
+
 const fn string_mask(s: &str) -> u16 {
     let len = s.len();
+    assert!(len <= MAX_STRING_REF_LEN, "string exceeds maximum inline string ref length");
     if len == 0 {
         return 0;
     }
@@ -779,7 +796,7 @@ impl<T: MutableBuffer + ?Sized> MutableBuffer for Box<T> {
 
 impl MutableBuffer for Cursor<Vec<u8>> {
     fn has_remaining(&self, num_bytes: usize) -> bool {
-        (self.cursor() + num_bytes) <= self.capacity()
+        self.cursor().checked_add(num_bytes).is_some_and(|n| n <= self.capacity())
     }
 
     fn capacity(&self) -> usize {
@@ -802,7 +819,7 @@ impl MutableBuffer for Cursor<Vec<u8>> {
 
 impl MutableBuffer for Cursor<&mut [u8]> {
     fn has_remaining(&self, num_bytes: usize) -> bool {
-        (self.cursor() + num_bytes) <= self.capacity()
+        self.cursor().checked_add(num_bytes).is_some_and(|n| n <= self.capacity())
     }
 
     fn capacity(&self) -> usize {
@@ -825,7 +842,7 @@ impl MutableBuffer for Cursor<&mut [u8]> {
 
 impl<const N: usize> MutableBuffer for Cursor<[u8; N]> {
     fn has_remaining(&self, num_bytes: usize) -> bool {
-        (self.cursor() + num_bytes) <= self.capacity()
+        self.cursor().checked_add(num_bytes).is_some_and(|n| n <= self.capacity())
     }
     fn capacity(&self) -> usize {
         self.get_ref().len()
@@ -851,6 +868,10 @@ pub enum EncodingError {
     /// The provided buffer is too small.
     #[error("buffer is too small")]
     BufferTooSmall,
+
+    /// The encoded item exceeds the maximum size representable in the Fuchsia Tracing format.
+    #[error("encoded item exceeds maximum size")]
+    MaxSizeExceeded,
 
     /// We attempted to encode values which are not yet supported by this implementation of
     /// the Fuchsia Tracing format.
@@ -1350,5 +1371,177 @@ mod tests {
         message.extend(arg_header.0.as_bytes());
         message.resize(4095 * 8, 0);
         assert!(!add_dropped_count(&mut message, 5));
+    }
+
+    #[test]
+    fn record_exact_max_size_roundtrips() {
+        // Header (1) + Timestamp (1) + Message arg (header 1 + "message" 1 + 4091 words) = 4095.
+        let msg = "a".repeat(4091 * 8);
+        let record = Record {
+            timestamp: zx::BootInstant::from_nanos(12345),
+            severity: Severity::Info.into_primitive(),
+            arguments: vec![Argument::message(msg)],
+        };
+        let mut encoder = Encoder::new(
+            Cursor::new(vec![0; usize::from(MAX_SIZE_WORDS) * 8]),
+            EncoderOpts::default(),
+        );
+        encoder.write_record(&record).expect("max-size record should encode");
+        assert_eq!(encoder.inner().cursor(), usize::from(MAX_SIZE_WORDS) * 8);
+
+        let bytes = &encoder.inner().get_ref()[..encoder.inner().cursor()];
+        let (parsed, remaining) = parse_record(bytes).expect("max-size record should parse");
+        assert!(remaining.is_empty());
+        assert_eq!(parsed, record);
+    }
+
+    #[test]
+    fn record_exceeding_max_size_returns_error() {
+        // Header (1) + Timestamp (1) + Message arg (header 1 + "message" 1 + 4092 words) = 4096
+        // words (32,768 bytes == MAX_DATAGRAM_LEN_BYTES), which overflows the 12-bit size_words.
+        let msg = "a".repeat(4092 * 8);
+        let record = Record {
+            timestamp: zx::BootInstant::from_nanos(12345),
+            severity: Severity::Info.into_primitive(),
+            arguments: vec![Argument::message(msg)],
+        };
+        let mut encoder = Encoder::new(
+            Cursor::new(vec![0; (usize::from(MAX_SIZE_WORDS) + 1) * 8]),
+            EncoderOpts::default(),
+        );
+        assert!(matches!(encoder.write_record(record), Err(EncodingError::MaxSizeExceeded)));
+    }
+
+    #[test]
+    fn record_oversized_reproducer_returns_max_size_exceeded() {
+        // Reproducer from https://fxbug.dev/373759842: a 32,767-byte message with pid and tid is
+        // 4106 words.
+        let record = Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info.into_primitive(),
+            arguments: vec![
+                Argument::pid(zx::Koid::from_raw(1)),
+                Argument::tid(zx::Koid::from_raw(2)),
+                Argument::message("a".repeat(32_767)),
+            ],
+        };
+
+        let mut encoder = Encoder::new(Cursor::new(vec![0; 65_536]), EncoderOpts::default());
+        assert!(matches!(encoder.write_record(&record), Err(EncodingError::MaxSizeExceeded)));
+
+        let mut resizable_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        assert!(matches!(
+            resizable_encoder.write_record(&record),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+    }
+
+    #[test]
+    fn argument_exceeding_max_size_returns_error() {
+        // Header (1) + "a" (1) + 4093 words = 4095 words (exact maximum argument size).
+        let max_arg = Argument::other("a", "b".repeat(4093 * 8));
+        let mut encoder = Encoder::new(Cursor::new(vec![0; 65_536]), EncoderOpts::default());
+        encoder.write_argument(max_arg).expect("4095-word argument should encode");
+        assert_eq!(encoder.inner().cursor(), usize::from(MAX_SIZE_WORDS) * 8);
+
+        // Header (1) + "a" (1) + 4094 words = 4096 words (exceeds MAX_SIZE_WORDS).
+        let oversized_arg = Argument::other("a", "b".repeat(4094 * 8));
+        let mut fixed_encoder = Encoder::new(Cursor::new(vec![0; 65_536]), EncoderOpts::default());
+        assert!(matches!(
+            fixed_encoder.write_argument(&oversized_arg),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+
+        let mut resizable_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        assert!(matches!(
+            resizable_encoder.write_argument(&oversized_arg),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+    }
+
+    #[test]
+    fn oversized_string_ref_rejected_without_writing_payload() {
+        let oversized = "a".repeat(MAX_STRING_REF_LEN + 1);
+
+        // Oversized string name fails before writing payload; cursor stays at 8-byte header slot.
+        let mut name_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        assert!(matches!(
+            name_encoder.write_argument(Argument::other(oversized.as_str(), 0u64)),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+        assert_eq!(name_encoder.inner().cursor(), std::mem::size_of::<Header>());
+
+        // Oversized string value with empty name fails before writing payload; cursor stays at
+        // 8-byte header slot.
+        let mut empty_name_val_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        assert!(matches!(
+            empty_name_val_encoder.write_argument(Argument::other("", oversized.as_str())),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+        assert_eq!(empty_name_val_encoder.inner().cursor(), std::mem::size_of::<Header>());
+
+        // Oversized string value with short name fails before writing value payload; cursor only
+        // reflects the 8-byte header slot + 8-byte padded name.
+        let mut named_val_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        assert!(matches!(
+            named_val_encoder.write_argument(Argument::other("k", oversized.as_str())),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+        assert_eq!(named_val_encoder.inner().cursor(), std::mem::size_of::<Header>() + 8);
+    }
+
+    #[test]
+    fn many_small_arguments_exceeding_max_size_returns_error() {
+        // Record header (1) + Timestamp (1) + N * (header 1 + "a" 1 + u64 1) = 2 + 3N words.
+        // N = 1364 => 4094 words (fits); N = 1365 => 4097 words (exceeds MAX_SIZE_WORDS).
+        let ok_record = Record {
+            timestamp: zx::BootInstant::from_nanos(12345),
+            severity: Severity::Info.into_primitive(),
+            arguments: vec![Argument::other("a", 1u64); 1364],
+        };
+        let mut ok_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        ok_encoder.write_record(ok_record).expect("4094-word record should encode");
+        assert_eq!(ok_encoder.inner().cursor(), 4094 * 8);
+
+        let oversized_record = Record {
+            timestamp: zx::BootInstant::from_nanos(12345),
+            severity: Severity::Info.into_primitive(),
+            arguments: vec![Argument::other("a", 1u64); 1365],
+        };
+        let mut oversized_encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        assert!(matches!(
+            oversized_encoder.write_record(oversized_record),
+            Err(EncodingError::MaxSizeExceeded)
+        ));
+    }
+
+    #[test]
+    fn write_bytes_padding_overflow_returns_buffer_too_small() {
+        // 3 bytes fit in a 5-byte buffer, but 8-byte alignment padding requires 8 bytes.
+        let mut encoder = Encoder::new(Cursor::new([0u8; 5]), EncoderOpts::default());
+        assert!(matches!(encoder.write_bytes(b"abc"), Err(EncodingError::BufferTooSmall)));
+        assert_eq!(encoder.inner().cursor(), 0);
+
+        // Verify overflow-safe has_remaining across fixed-capacity Cursor implementations. The
+        // position is not zero, so adding usize::MAX to it overflows.
+        let mut array_buf = Cursor::new([0u8; 8]);
+        array_buf.set_position(1);
+        assert!(!array_buf.has_remaining(usize::MAX));
+
+        let mut vec_buf = Cursor::new(vec![0u8; 8]);
+        vec_buf.set_position(1);
+        assert!(!vec_buf.has_remaining(usize::MAX));
+
+        let mut backing = [0u8; 8];
+        let mut slice_buf = Cursor::new(&mut backing[..]);
+        slice_buf.set_position(1);
+        assert!(!slice_buf.has_remaining(usize::MAX));
     }
 }
