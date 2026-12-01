@@ -22,6 +22,7 @@ import fidl_fuchsia_io as f_io
 import fuchsia_inspect
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 from honeydew import affordances_capable, errors
+from honeydew.affordances.component import component
 from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
@@ -781,6 +782,13 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.fd_fc_obj.__dict__.pop("tracing", None)
             self.fd_fc_obj._config = original_config
+
+    def test_component(self) -> None:
+        """Test case to make sure fuchsia_device supports component affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.component,
+            component.Component,
+        )
 
     @mock.patch.object(
         ffx_impl.FfxImpl,

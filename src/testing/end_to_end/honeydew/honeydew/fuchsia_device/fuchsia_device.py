@@ -24,6 +24,7 @@ import fidl_fuchsia_io as f_io
 import fuchsia_controller_py as fcp
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
+from honeydew.affordances.component import component as component_affordance
 from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.bluetooth.le import le
 from honeydew.affordances.connectivity.netstack import netstack
@@ -674,6 +675,18 @@ class FuchsiaDevice(
             reboot_affordance=self,
             fuchsia_device_close=self,
             suspend_resume_affordance=self,
+        )
+
+    @properties.Affordance
+    def component(self) -> component_affordance.Component:
+        """Returns a component affordance object.
+
+        Returns:
+            component_affordance.Component object
+        """
+        return component_affordance.Component(
+            device_name=self.device_name,
+            ffx=self.ffx,
         )
 
     @properties.Affordance
