@@ -2,32 +2,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+# LINT.IfChange
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-executable("bin") {
-  output_name = "state_recorder_cpp_example"
-  sources = [ "main.cc" ]
-  deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/inspect/component/cpp",
-    "//sdk/lib/power/state_recorder/cpp",
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//zircon/system/ulib/trace-provider",
-  ]
+# //examples/power/state_recorder still builds this package from GN.
+bazel_fuchsia_package("state_recorder_cpp_example") {
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_component("component") {
-  component_name = "state_recorder_cpp_example"
-  manifest = "meta/example.cml"
-  deps = [ ":bin" ]
-}
-
-fuchsia_package("state_recorder_cpp_example") {
-  package_name = "state_recorder_cpp_example"
-  deps = [ ":component" ]
-}
+# LINT.ThenChange(BUILD.bazel)
 
 group("cpp") {
   testonly = true
