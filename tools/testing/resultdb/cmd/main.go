@@ -6,12 +6,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	resultpb "go.chromium.org/luci/resultdb/proto/v1"
 
@@ -19,22 +24,26 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/testing/resultdb"
 )
 
+const maxConcurrentStreams = 25
+
 var (
 	summaries           flagmisc.StringsValue
 	tags                flagmisc.StringsValue
 	outputRoot          string
 	invocationArtifacts flagmisc.StringsValue
 	isPost              bool
+	outputMu            sync.Mutex
 
 	// runRdbStream executes an rdb stream sub-invocation.
 	// Exposed as a variable so unit tests can mock sub-invocation dispatch
 	// without spawning external processes.
-	runRdbStream = func(targetRealm, moduleName, scheme string, payload []byte) error {
+	runRdbStream = func(ctx context.Context, targetRealm, moduleName, scheme string, payload []byte) error {
 		selfExe, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("failed to get self executable path: %w", err)
 		}
-		cmd := exec.Command("rdb", "stream",
+		cmd := exec.CommandContext(ctx, "rdb",
+			"stream",
 			"-new",
 			"-include",
 			"-inherit-sources",
@@ -46,20 +55,33 @@ var (
 			selfExe,
 			"-post",
 		)
+		// Send SIGINT on cancellation so `rdb stream` runs its deferred
+		// finalization instead of leaving the sub-invocation ACTIVE. If the
+		// process does not exit within WaitDelay, os/exec sends SIGKILL.
+		cmd.Cancel = func() error {
+			return cmd.Process.Signal(os.Interrupt)
+		}
+		cmd.WaitDelay = 10 * time.Second
 		cmd.Stdin = bytes.NewReader(payload)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err = cmd.Run()
+		if stdout.Len() > 0 || stderr.Len() > 0 {
+			outputMu.Lock()
+			if stdout.Len() > 0 {
+				fmt.Fprintf(os.Stdout, "[%s]\n%s\n", moduleName, stdout.Bytes())
+			}
+			if stderr.Len() > 0 {
+				fmt.Fprintf(os.Stderr, "[%s]\n%s\n", moduleName, stderr.Bytes())
+			}
+			outputMu.Unlock()
+		}
+		if err != nil {
 			return fmt.Errorf("rdb stream failed for module %s (scheme %s): %w", moduleName, scheme, err)
 		}
 		return nil
 	}
-
-	// These functions and variables are currently unused in this base change, but
-	// will be used when sub-invocations are created, e.g. https://fxrev.dev/1878106
-	// or https://fxrev.dev/1842967.
-	_ = runRdbStream
-	_ = readRealmFromLUCIContext
 )
 
 func main() {
@@ -137,6 +159,11 @@ func runParent() error {
 		return err
 	}
 
+	targetRealm, err := readRealmFromLUCIContext()
+	if err != nil {
+		return err
+	}
+
 	client, err := resultdb.NewClient()
 	if err != nil {
 		return err
@@ -149,9 +176,56 @@ func runParent() error {
 		return err
 	}
 
-	allTestsSkipped, err := client.ReportSummaries(summaries, tagPairs, outputRoot)
-	if err != nil {
-		return err
+	var allTestsSkipped []string
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g, ctx := errgroup.WithContext(baseCtx)
+	// Cap per-process concurrency at 25: each active stream spawns `rdb` +
+	// `resultdb -post` (~30-50 MB RSS combined), and recipes run multiple
+	// shards' `upload to resultdb` steps in parallel on the same builder VM.
+	g.SetLimit(maxConcurrentStreams)
+
+	var streamErr error
+	for _, summaryFile := range summaries {
+		skipped, err := resultdb.UploadSummaryRequest(summaryFile, tagPairs, outputRoot, invocationArtifacts, func(testName, scheme string, payload []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			g.Go(func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return runRdbStream(ctx, targetRealm, testName, scheme, payload)
+			})
+			return nil
+		}, func(data []byte, endpoint string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			g.Go(func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return client.SendData(data, endpoint)
+			})
+			return nil
+		})
+		if err != nil {
+			if ctx.Err() == nil {
+				streamErr = fmt.Errorf("failed processing summary %s: %w", summaryFile, err)
+				cancel()
+			}
+			break
+		}
+		allTestsSkipped = append(allTestsSkipped, skipped...)
+	}
+
+	waitErr := g.Wait()
+	if streamErr != nil {
+		return streamErr
+	}
+	if waitErr != nil {
+		return waitErr
 	}
 
 	if len(allTestsSkipped) > 0 {

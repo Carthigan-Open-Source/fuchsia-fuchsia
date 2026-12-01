@@ -27,7 +27,7 @@ func intPtr(i int) *int    { return &i }
 // synthesizeFixtureResult derives the *fixture's fine_name.
 func testCaseResults(t *testing.T, detail *runtests.TestDetails) []*sinkpb.TestResult {
 	t.Helper()
-	results, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+	results, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineScheme(detail), t.TempDir())
 	return results
 }
 
@@ -199,7 +199,7 @@ func TestSynthesizeFixtureResult_NoFixture(t *testing.T) {
 			},
 		},
 	} {
-		if got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail); got != nil || skipped != "" {
+		if got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail)); got != nil || skipped != "" {
 			t.Errorf("%s: synthesizeFixtureResult() = %v, %q, want nil, \"\"", name, got, skipped)
 		}
 	}
@@ -342,7 +342,7 @@ func TestSynthesizeFixtureResult_FineNameAndTestID(t *testing.T) {
 				detail.Cases[i].Status = runtests.TestSkipped
 			}
 
-			r, skipped := synthesizeFixtureResult(testCaseResults(t, &detail), &detail)
+			r, skipped := synthesizeFixtureResult(testCaseResults(t, &detail), &detail, DetermineScheme(&detail))
 			if r == nil || skipped != "" {
 				t.Fatalf("synthesizeFixtureResult() = %v, %q, want a fixture", r, skipped)
 			}
@@ -375,11 +375,11 @@ func TestSynthesizeFixtureResult_FineNameMatchesTestCases(t *testing.T) {
 			},
 		},
 	}
-	f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+	f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail))
 	if f == nil {
 		t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 	}
-	caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+	caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineScheme(detail), t.TempDir())
 	if len(caseResults) != 1 {
 		t.Fatalf("got %d case results, want 1", len(caseResults))
 	}
@@ -401,7 +401,7 @@ func TestSynthesizeFixtureResult_TestIDTooLong(t *testing.T) {
 			Cases:          []runtests.TestCaseResult{{SuiteName: "Suite", CaseName: "Case", Format: "GoogleTest"}},
 		},
 	}
-	got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+	got, skipped := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail))
 	if got != nil {
 		t.Errorf("synthesizeFixtureResult() = %v, want nil", got)
 	}
@@ -445,7 +445,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 				},
 			}
 
-			f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+			f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail))
 			if f == nil {
 				t.Fatalf("%s: synthesizeFixtureResult() = nil, want a fixture", tc.status)
 			}
@@ -462,7 +462,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 				t.Errorf("%s: fixture SummaryHtml = %q, want empty for PASSED", tc.status, f.SummaryHtml)
 			}
 
-			caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+			caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineScheme(detail), t.TempDir())
 			if len(caseResults) != 1 {
 				t.Fatalf("%s: got %d case results, want 1", tc.status, len(caseResults))
 			}
@@ -507,7 +507,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -524,7 +524,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 
 		// Test cases keep the status reported by the test runner. An
 		// intentionally skipped test case stays SKIPPED.
-		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, outputRoot)
+		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineScheme(detail), outputRoot)
 		if len(caseResults) != 2 {
 			t.Fatalf("got %d case results, want 2", len(caseResults))
 		}
@@ -570,7 +570,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -585,7 +585,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			t.Errorf("fixture FailureReason.Errors = %v, want exact teardown failure message", errs)
 		}
 
-		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, t.TempDir())
+		caseResults, _, _ := testCaseToResultSink(detail.Cases, nil, detail, DetermineScheme(detail), t.TempDir())
 		if len(caseResults) != 2 {
 			t.Fatalf("got %d case results, want 2", len(caseResults))
 		}
@@ -618,7 +618,7 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 			},
 		}
 
-		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail, DetermineScheme(detail))
 		if f == nil {
 			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
 		}
@@ -763,7 +763,7 @@ func TestTestToResultSink_FixtureNotDuplicated(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			results, _, _ := testToResultSink(tc.detail, nil, t.TempDir())
+			results, _, _, _ := testToResultSink(tc.detail, nil, t.TempDir())
 			var fixtureIDs []string
 			for _, r := range results {
 				if slices.Equal(r.GetTestIdStructured().GetCaseNameComponents(), []string{FixtureCaseName}) {

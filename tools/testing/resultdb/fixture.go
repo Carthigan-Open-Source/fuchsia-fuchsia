@@ -87,8 +87,8 @@ func hasFixture(results []*sinkpb.TestResult, fineName string) bool {
 // results, or its test ID to skipped if the ID exceeds MaxTestIDLength.
 // results must already hold all of test's other results, so that the *fixture
 // shares their fine_name and is not reported twice under the same fine_name.
-func appendFixtureResult(results []*sinkpb.TestResult, skipped []string, test *runtests.TestDetails) ([]*sinkpb.TestResult, []string) {
-	fixture, testID := synthesizeFixtureResult(results, test)
+func appendFixtureResult(results []*sinkpb.TestResult, skipped []string, test *runtests.TestDetails, scheme string) ([]*sinkpb.TestResult, []string) {
+	fixture, testID := synthesizeFixtureResult(results, test, scheme)
 	switch {
 	case fixture != nil:
 		if !hasFixture(results, fixture.TestIdStructured.GetFineName()) {
@@ -151,7 +151,7 @@ func fixtureFineName(scheme string, results []*sinkpb.TestResult) string {
 // a scheme-dependent fine_name otherwise (see fixtureFineName). Callers must
 // not report it if another result already reports a *fixture under the same
 // fine_name (see hasFixture).
-func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.TestDetails) (*sinkpb.TestResult, string) {
+func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.TestDetails, scheme string) (*sinkpb.TestResult, string) {
 	if testDetail.IsTestingFailureMode {
 		return nil, ""
 	}
@@ -161,7 +161,7 @@ func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.
 		return nil, ""
 	}
 
-	fineName := fixtureFineName(DetermineScheme(testDetail), results)
+	fineName := fixtureFineName(scheme, results)
 	testID := fmt.Sprintf("%s/%s:%s", testDetail.Name, fineName, FixtureCaseName)
 	if len(testID) > MaxTestIDLength {
 		log.Printf("[ERROR] Skip uploading *fixture to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testID)

@@ -5,6 +5,7 @@
 package resultdb
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,7 +64,7 @@ func TestSetTestDetailsToResultSink(t *testing.T) {
 	extraTags := []*resultpb.StringPair{
 		{Key: "key1", Value: "value1"},
 	}
-	result, _, _, err := testDetailsToResultSink(extraTags, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink(extraTags, detail, DetermineScheme(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Cannot parse test detail. got %s", err)
 	}
@@ -130,7 +131,7 @@ func TestSetTestDetailsToResultSink_FailureReason_ExceedsMaxSize(t *testing.T) {
 	extraTags := []*resultpb.StringPair{
 		{Key: "key1", Value: "value1"},
 	}
-	result, _, _, err := testDetailsToResultSink(extraTags, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink(extraTags, detail, DetermineScheme(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Cannot parse test detail. got %s", err)
 	}
@@ -221,7 +222,7 @@ func TestSetTestDetailsToResultSink_NonSuccessCases(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			extraTags := []*resultpb.StringPair{}
-			result, _, _, err := testDetailsToResultSink(extraTags, &tc.detail, outputRoot)
+			result, _, _, err := testDetailsToResultSink(extraTags, &tc.detail, DetermineScheme(&tc.detail), outputRoot)
 			if err != nil {
 				t.Fatalf("Cannot parse test detail: %s", err)
 			}
@@ -261,7 +262,7 @@ func TestSetTestCaseToResultSink(t *testing.T) {
 		},
 		ComponentID: 1478143,
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 5 {
 		t.Errorf("Got %d test case results, want 5", len(results))
 	}
@@ -338,7 +339,7 @@ func TestSetTestCaseToResultSink_WithFailureReason(t *testing.T) {
 		},
 	}
 
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("Got %d test case results, want 1", len(results))
 	}
@@ -387,7 +388,7 @@ func TestSetTestCaseToResultSink_WithFailureReason_DefaultKind(t *testing.T) {
 		},
 	}
 
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 2 {
 		t.Fatalf("Got %d test case results, want 2", len(results))
 	}
@@ -437,7 +438,7 @@ func TestTestDetailsToResultSink_PanicsOnNilErrorsInCases(t *testing.T) {
 		},
 	}
 
-	_, _, _, _ = testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	_, _, _, _ = testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 }
 
 func TestToResultDBFailureReason_PanicsOnNilError(t *testing.T) {
@@ -711,6 +712,8 @@ func TestPropertiesFreeFormTags(t *testing.T) {
 		Tags: []build.TestTag{
 			{Key: "test_outcome", Value: "PASSED"},
 			{Key: "test_outcome", Value: "FAILED"},
+			{Key: "cpu", Value: "x64"},
+			{Key: "os", Value: "fuchsia"},
 			{Key: "", Value: "tag without a key"},
 		},
 	}
@@ -724,7 +727,7 @@ func TestPropertiesFreeFormTags(t *testing.T) {
 		"source_label": "",
 		"test_case_count": 0,
 		"affected": false,
-		"tags": {"test_outcome": "FAILED"}
+		"tags": {"cpu": "x64", "os": "fuchsia", "test_outcome": "FAILED"}
 	}`)
 	if diff := cmp.Diff(want, properties, protocmp.Transform()); diff != "" {
 		t.Errorf("Properties differ (-want +got):\n%s", diff)
@@ -741,6 +744,8 @@ func TestPropertiesFreeFormTags(t *testing.T) {
 		{Key: "affected", Value: "false"},
 		{Key: "test_outcome", Value: "PASSED"},
 		{Key: "test_outcome", Value: "FAILED"},
+		{Key: "cpu", Value: "x64"},
+		{Key: "os", Value: "fuchsia"},
 	}
 	sortTags := cmpopts.SortSlices(func(a, b *resultpb.StringPair) bool {
 		if a.Key != b.Key {
@@ -844,7 +849,7 @@ func TestPropertiesReportedInResults(t *testing.T) {
 		t.Errorf("Got tags %v, want a %q tag", result.Tags, key)
 	}
 
-	result, _, _, err := testDetailsToResultSink(buildTags, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink(buildTags, detail, DetermineScheme(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Cannot parse test detail. got %s", err)
 	}
@@ -854,7 +859,7 @@ func TestPropertiesReportedInResults(t *testing.T) {
 	}
 	assertBuilderReported(t, result)
 
-	caseResults, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, outputRoot)
+	caseResults, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, DetermineScheme(detail), outputRoot)
 	if len(caseResults) != 1 {
 		t.Fatalf("Got %d test case results, want 1", len(caseResults))
 	}
@@ -1096,7 +1101,7 @@ func TestExoneratedTestCase(t *testing.T) {
 		},
 	}
 
-	results, exonerations, skipped := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, exonerations, skipped := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 
 	if len(results) != 2 {
 		t.Fatalf("Got %d test case results, want 2", len(results))
@@ -1149,7 +1154,7 @@ func TestExoneratedTestCase(t *testing.T) {
 
 	// Custom ExonerationExplanation overrides the default and is HTML-escaped.
 	detail.Cases[0].ExonerationExplanation = "Exonerated by LUCI Analysis <flake_rate & failure_rate>."
-	_, customExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	_, customExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(customExonerations) != 1 {
 		t.Fatalf("Got %d custom exonerations, want 1", len(customExonerations))
 	}
@@ -1160,7 +1165,7 @@ func TestExoneratedTestCase(t *testing.T) {
 
 	// Oversized ExonerationExplanation is truncated to MaxExplanationHTMLLength without splitting HTML entities.
 	detail.Cases[0].ExonerationExplanation = strings.Repeat("a", MaxExplanationHTMLLength-5) + "<<<<"
-	_, truncatedExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	_, truncatedExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(truncatedExonerations) != 1 {
 		t.Fatalf("Got %d truncated exonerations, want 1", len(truncatedExonerations))
 	}
@@ -1182,7 +1187,7 @@ func TestExoneratedTestDetail(t *testing.T) {
 		DurationMillis: 500,
 	}
 
-	result, exoneration, skipped, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	result, exoneration, skipped, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Unexpected error mapping details: %v", err)
 	}
@@ -1217,7 +1222,7 @@ func TestExoneratedTestDetail(t *testing.T) {
 
 	// Custom ExonerationExplanation overrides the default and is HTML-escaped.
 	detail.ExonerationExplanation = "Exonerated by LUCI Analysis (met failure_rate <threshold>)."
-	_, customExoneration, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	_, customExoneration, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Unexpected error mapping details with custom explanation: %v", err)
 	}
@@ -1261,11 +1266,11 @@ func TestExoneratedSummaryToResultSink(t *testing.T) {
 	results, exonerations, skipped := SummaryToResultSink(summary, []*resultpb.StringPair{}, "")
 
 	// test_exonerated_target reports 1 result (itself) and 1 target exoneration.
-	// test_exonerated_case reports 2 results (the case and the target details) and 1 case exoneration.
+	// test_exonerated_case reports 1 result (the case) and 1 case exoneration (the target details result is omitted).
 	// test_passed reports 1 result (itself).
-	// Total expected results: 1 (target) + 1 (case) + 1 (details of target) + 1 (passed target) = 4
-	if len(results) != 4 {
-		t.Errorf("Got %d results, want 4", len(results))
+	// Total expected results: 1 (target) + 1 (case) + 1 (passed target) = 3
+	if len(results) != 3 {
+		t.Errorf("Got %d results, want 3", len(results))
 	}
 	if len(exonerations) != 2 {
 		t.Fatalf("Got %d exonerations, want 2", len(exonerations))
@@ -1674,7 +1679,7 @@ func TestTestDetailsToResultSink_Location(t *testing.T) {
 		Status:      runtests.TestSuccess,
 		StartTime:   time.Now(),
 	}
-	result, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("testDetailsToResultSink failed: %v", err)
 	}
@@ -1708,7 +1713,7 @@ func TestTestCaseToResultSink_Location(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1743,7 +1748,7 @@ func TestTestCaseToResultSink_StructuredTestID_TargetTest(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1825,10 +1830,11 @@ func TestTestCaseToResultSink_StructuredTestID_RunnerDerived(t *testing.T) {
 					},
 				},
 			}
-			if got := DetermineScheme(detail); got != tc.wantScheme {
-				t.Errorf("DetermineScheme() = %q, want %q", got, tc.wantScheme)
+			scheme := DetermineScheme(detail)
+			if scheme != tc.wantScheme {
+				t.Errorf("DetermineScheme() = %q, want %q", scheme, tc.wantScheme)
 			}
-			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, t.TempDir())
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, scheme, t.TempDir())
 			if len(results) != 1 {
 				t.Fatalf("expected 1 result, got %d", len(results))
 			}
@@ -1864,7 +1870,7 @@ func TestTestCaseToResultSink_StructuredTestID_HostTest(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1902,7 +1908,7 @@ func TestTestCaseToResultSink_StructuredTestID_RustEmptySuiteName(t *testing.T) 
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1997,7 +2003,7 @@ func TestGoPackageName(t *testing.T) {
 					Status:   runtests.TestSuccess,
 				},
 			}
-			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, &detail, "")
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, &detail, DetermineScheme(&detail), "")
 			if len(results) == 0 || results[0].TestIdStructured == nil {
 				t.Fatalf("expected structured test result")
 			}
@@ -2068,7 +2074,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 7 {
 		t.Fatalf("expected 7 results, got %d", len(results))
 	}
@@ -2155,7 +2161,7 @@ func TestTestCaseToResultSink_StructuredTestID_Exoneration(t *testing.T) {
 			},
 		},
 	}
-	_, exonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	_, exonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(exonerations) != 1 {
 		t.Fatalf("expected 1 exoneration, got %d", len(exonerations))
 	}
@@ -2184,7 +2190,7 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 			Status:    runtests.TestExonerated,
 			StartTime: time.Now(),
 		}
-		res, exon, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, exon, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2208,7 +2214,7 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 			Status:    runtests.TestSuccess,
 			StartTime: time.Now(),
 		}
-		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2235,7 +2241,7 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 				},
 			},
 		}
-		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2342,7 +2348,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 					},
 				},
 			}
-			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 			if len(results) != 1 {
 				t.Fatalf("expected 1 result, got %d", len(results))
 			}
@@ -2395,7 +2401,7 @@ func TestTestCaseToResultSink_StructuredTestID_FlatScheme(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineScheme(detail), outputRoot)
 	if len(results) != 3 {
 		t.Fatalf("expected 3 results, got %d", len(results))
 	}
@@ -2589,9 +2595,12 @@ func TestTestToUploadRequests(t *testing.T) {
 		},
 	}
 
-	reqs, skipped, err := TestToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, nil)
+	reqs, scheme, skipped, err := testToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, nil)
 	if err != nil {
-		t.Fatalf("TestToUploadRequests failed: %v", err)
+		t.Fatalf("testToUploadRequests failed: %s", err)
+	}
+	if scheme != "rust" {
+		t.Errorf("testToUploadRequests scheme = %q, want rust", scheme)
 	}
 	if len(skipped) != 0 {
 		t.Errorf("Unexpected skipped tests: %v", skipped)
@@ -2605,11 +2614,11 @@ func TestTestToUploadRequests(t *testing.T) {
 	}
 	var testResultsReq sinkpb.ReportTestResultsRequest
 	if err := protojson.Unmarshal(reqs[0].Data, &testResultsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportTestResultsRequest: %v", err)
+		t.Fatalf("Failed to unmarshal ReportTestResultsRequest: %s", err)
 	}
-	if len(testResultsReq.TestResults) != 3 {
-		// 2 test cases + 1 suite-level test detail (suite-level results are omitted in stacked CL per b/527958757)
-		t.Errorf("Got %d test results in request, want 3", len(testResultsReq.TestResults))
+	if len(testResultsReq.TestResults) != 2 {
+		// 2 test cases (suite-level test detail is omitted per b/527958757)
+		t.Errorf("Got %d test results in request, want 2", len(testResultsReq.TestResults))
 	}
 
 	if reqs[1].Endpoint != "ReportTestExonerations" {
@@ -2617,7 +2626,7 @@ func TestTestToUploadRequests(t *testing.T) {
 	}
 	var testExonerationsReq sinkpb.ReportTestExonerationsRequest
 	if err := protojson.Unmarshal(reqs[1].Data, &testExonerationsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportTestExonerationsRequest: %v", err)
+		t.Fatalf("Failed to unmarshal ReportTestExonerationsRequest: %s", err)
 	}
 	if len(testExonerationsReq.TestExonerations) != 1 {
 		t.Errorf("Got %d test exonerations in request, want 1", len(testExonerationsReq.TestExonerations))
@@ -2635,9 +2644,9 @@ func TestTestToUploadRequests(t *testing.T) {
 	detail.OutputDir = outputDir
 	detail.OutputFiles = []string{"stdout-and-stderr.txt"}
 
-	reqsWithArtifacts, skipped, err := TestToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, nil)
+	reqsWithArtifacts, _, skipped, err := testToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, nil)
 	if err != nil {
-		t.Fatalf("TestToUploadRequests with artifacts failed: %v", err)
+		t.Fatalf("testToUploadRequests with artifacts failed: %s", err)
 	}
 	if len(skipped) != 0 {
 		t.Errorf("Unexpected skipped tests: %v", skipped)
@@ -2650,7 +2659,7 @@ func TestTestToUploadRequests(t *testing.T) {
 	}
 	var invArtifactsReq sinkpb.ReportInvocationLevelArtifactsRequest
 	if err := protojson.Unmarshal(reqsWithArtifacts[2].Data, &invArtifactsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportInvocationLevelArtifactsRequest: %v", err)
+		t.Fatalf("Failed to unmarshal ReportInvocationLevelArtifactsRequest: %s", err)
 	}
 	if len(invArtifactsReq.Artifacts) != 1 {
 		t.Errorf("Got %d artifacts in request, want 1", len(invArtifactsReq.Artifacts))
@@ -2666,9 +2675,9 @@ func TestTestToUploadRequests(t *testing.T) {
 	if err := os.WriteFile(parentLogFile, []byte("parent log content"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	reqsWithParent, skipped, err := TestToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, []string{"infra_and_test_std_and_klog.txt"})
+	reqsWithParent, _, skipped, err := testToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, parentInvocationLevelArtifacts(outputRoot, []string{"infra_and_test_std_and_klog.txt"}))
 	if err != nil {
-		t.Fatalf("TestToUploadRequests with parent artifacts failed: %v", err)
+		t.Fatalf("testToUploadRequests with parent artifacts failed: %s", err)
 	}
 	if len(skipped) != 0 {
 		t.Errorf("Unexpected skipped tests: %v", skipped)
@@ -2678,15 +2687,388 @@ func TestTestToUploadRequests(t *testing.T) {
 	}
 	var parentInvArtifactsReq sinkpb.ReportInvocationLevelArtifactsRequest
 	if err := protojson.Unmarshal(reqsWithParent[2].Data, &parentInvArtifactsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportInvocationLevelArtifactsRequest: %v", err)
+		t.Fatalf("Failed to unmarshal ReportInvocationLevelArtifactsRequest: %s", err)
 	}
 	if len(parentInvArtifactsReq.Artifacts) != 2 {
 		t.Errorf("Got %d artifacts in request, want 2", len(parentInvArtifactsReq.Artifacts))
 	}
+	if _, ok := parentInvArtifactsReq.Artifacts["stdout-and-stderr.txt"]; !ok {
+		t.Errorf("Artifact stdout-and-stderr.txt not found in request: %+v", parentInvArtifactsReq.Artifacts)
+	}
 	if artifact, ok := parentInvArtifactsReq.Artifacts["parent/infra_and_test_std_and_klog.txt"]; !ok {
-		t.Errorf("parent/infra_and_test_std_and_klog.txt not found in request: %+v", parentInvArtifactsReq.Artifacts)
+		t.Errorf("Artifact parent/infra_and_test_std_and_klog.txt not found in request: %+v", parentInvArtifactsReq.Artifacts)
 	} else if artifact.GetFilePath() != parentLogFile {
-		t.Errorf("parent artifact FilePath = %q, want %q", artifact.GetFilePath(), parentLogFile)
+		t.Errorf("Artifact FilePath = %q, want %q", artifact.GetFilePath(), parentLogFile)
+	}
+
+	// 4. Skipped test (exceeding MaxTestIDLength) returns no upload requests even with parent artifacts.
+	longName := strings.Repeat("a", MaxTestIDLength+1)
+	skippedDetail := &runtests.TestDetails{
+		Name:   longName,
+		Status: runtests.TestSuccess,
+	}
+	reqsSkipped, schemeSkipped, skippedList, err := testToUploadRequests(skippedDetail, []*resultpb.StringPair{}, outputRoot, parentInvocationLevelArtifacts(outputRoot, []string{"infra_and_test_std_and_klog.txt"}))
+	if err != nil {
+		t.Fatalf("testToUploadRequests for skipped test failed: %s", err)
+	}
+	if len(reqsSkipped) != 0 {
+		t.Errorf("Got %d upload requests for skipped test, want 0", len(reqsSkipped))
+	}
+	if schemeSkipped != "" {
+		t.Errorf("Got scheme %q for skipped test, want empty", schemeSkipped)
+	}
+	if diff := cmp.Diff(skippedList, []string{longName}); diff != "" {
+		t.Errorf("skippedList diff (-got +want):\n%s", diff)
+	}
+}
+
+func TestTestToUploadRequestsBatching(t *testing.T) {
+	const caseCount = MaxBatchSize*2 + 10
+	cases := make([]runtests.TestCaseResult, caseCount)
+	for i := range cases {
+		cases[i] = runtests.TestCaseResult{
+			DisplayName: fmt.Sprintf("suite/case_%d", i),
+			SuiteName:   "suite",
+			CaseName:    fmt.Sprintf("case_%d", i),
+			Status:      runtests.TestExonerated,
+			Format:      "Rust",
+		}
+	}
+	detail := &runtests.TestDetails{
+		Name:        "host_x64/multiplied_test",
+		SourceLabel: "//src/foo:multiplied_test",
+		Status:      runtests.TestFailure,
+		StartTime:   time.Unix(1700000000, 0),
+		TestResult:  runtests.TestResult{Cases: cases},
+	}
+
+	reqs, scheme, skipped, err := testToUploadRequests(detail, []*resultpb.StringPair{}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("testToUploadRequests failed: %s", err)
+	}
+	if scheme != "rust" {
+		t.Errorf("scheme = %q, want rust", scheme)
+	}
+	if len(skipped) != 0 {
+		t.Errorf("got skipped %v, want empty", skipped)
+	}
+
+	var resultBatchSizes []int
+	var exonerationBatchSizes []int
+	for _, req := range reqs {
+		switch req.Endpoint {
+		case "ReportTestResults":
+			var r sinkpb.ReportTestResultsRequest
+			if err := protojson.Unmarshal(req.Data, &r); err != nil {
+				t.Fatalf("Failed to unmarshal ReportTestResultsRequest: %s", err)
+			}
+			resultBatchSizes = append(resultBatchSizes, len(r.TestResults))
+		case "ReportTestExonerations":
+			var r sinkpb.ReportTestExonerationsRequest
+			if err := protojson.Unmarshal(req.Data, &r); err != nil {
+				t.Fatalf("Failed to unmarshal ReportTestExonerationsRequest: %s", err)
+			}
+			exonerationBatchSizes = append(exonerationBatchSizes, len(r.TestExonerations))
+		default:
+			t.Errorf("unexpected endpoint %q", req.Endpoint)
+		}
+	}
+
+	wantBatchSizes := []int{MaxBatchSize, MaxBatchSize, 10}
+	if diff := cmp.Diff(resultBatchSizes, wantBatchSizes); diff != "" {
+		t.Errorf("result batch sizes diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(exonerationBatchSizes, wantBatchSizes); diff != "" {
+		t.Errorf("exoneration batch sizes diff (-got +want):\n%s", diff)
+	}
+}
+
+func TestUploadSummaryRequest(t *testing.T) {
+	summaryFile := filepath.Join(t.TempDir(), "summary.json")
+	if err := os.WriteFile(summaryFile, []byte(`{
+		"tests": [
+			{
+				"name": "fuchsia-pkg://fuchsia.com/my-pkg#meta/rust-test.cm",
+				"result": "PASS",
+				"tags": [
+					{"key": "cpu", "value": "arm64"},
+					{"key": "cpu", "value": "x64"},
+					{"key": "os", "value": "fuchsia"},
+					{"key": "scope", "value": "hermetic"}
+				],
+				"cases": [
+					{
+						"suite_name": "SuiteA",
+						"case_name": "CaseA",
+						"status": "PASS",
+						"format": "Rust"
+					}
+				]
+			},
+			{
+				"name": "host_x64/gtest_test",
+				"result": "PASS",
+				"cases": [
+					{
+						"suite_name": "SuiteB",
+						"case_name": "CaseB",
+						"status": "PASS",
+						"format": "GoogleTest"
+					}
+				]
+			}
+		]
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var testsSeen []string
+	var schemesSeen []string
+	skipped, err := UploadSummaryRequest(summaryFile, []*resultpb.StringPair{}, "", nil, func(testName, scheme string, payload []byte) error {
+		testsSeen = append(testsSeen, testName)
+		schemesSeen = append(schemesSeen, scheme)
+		var reqs []UploadRequest
+		if err := json.Unmarshal(payload, &reqs); err != nil {
+			return err
+		}
+		if len(reqs) != 1 || reqs[0].Endpoint != "ReportTestResults" {
+			t.Errorf("unexpected payload for %s: %+v", testName, reqs)
+		}
+		return nil
+	}, func(data []byte, endpoint string) error {
+		t.Errorf("unexpected bulk report to %s", endpoint)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UploadSummaryRequest failed: %s", err)
+	}
+	if len(skipped) != 0 {
+		t.Errorf("unexpected skipped tests: %v", skipped)
+	}
+	if diff := cmp.Diff(testsSeen, []string{
+		"fuchsia-pkg://fuchsia.com/my-pkg#meta/rust-test.cm",
+		"host_x64/gtest_test",
+	}); diff != "" {
+		t.Errorf("testsSeen diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(schemesSeen, []string{"rust", "gtest"}); diff != "" {
+		t.Errorf("schemesSeen diff (-got +want):\n%s", diff)
+	}
+}
+
+func TestUploadSummaryRequestSkipsLongTestNameWithParentArtifacts(t *testing.T) {
+	outputRoot := t.TempDir()
+	parentLogFile := filepath.Join(outputRoot, "infra_and_test_std_and_klog.txt")
+	if err := os.WriteFile(parentLogFile, []byte("parent log"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	longName := strings.Repeat("x", MaxTestIDLength+1)
+	summaryFile := filepath.Join(outputRoot, "summary.json")
+	if err := os.WriteFile(summaryFile, []byte(fmt.Sprintf(`{
+		"tests": [
+			{
+				"name": %q,
+				"result": "PASS"
+			},
+			{
+				"name": "host_x64/valid_test",
+				"result": "PASS"
+			}
+		]
+	}`, longName)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var testsSeen []string
+	skipped, err := UploadSummaryRequest(summaryFile, []*resultpb.StringPair{}, outputRoot, []string{"infra_and_test_std_and_klog.txt"}, func(testName, scheme string, payload []byte) error {
+		testsSeen = append(testsSeen, testName)
+		return nil
+	}, func(data []byte, endpoint string) error {
+		t.Errorf("unexpected bulk report to %s", endpoint)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UploadSummaryRequest failed: %s", err)
+	}
+	if diff := cmp.Diff(skipped, []string{longName}); diff != "" {
+		t.Errorf("skipped diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(testsSeen, []string{"host_x64/valid_test"}); diff != "" {
+		t.Errorf("testsSeen diff (-got +want):\n%s", diff)
+	}
+}
+
+func TestUploadSummaryRequestBulkSkippedBatching(t *testing.T) {
+	totalTests := MaxBatchSize + 5
+	tests := make([]runtests.TestDetails, totalTests)
+	wantTestIDs := make([]string, totalTests)
+	for i := 0; i < totalTests; i++ {
+		name := fmt.Sprintf("fuchsia-pkg://fuchsia.com/pkg#meta/skipped_%d.cm", i)
+		tests[i] = runtests.TestDetails{
+			Name:   name,
+			Status: runtests.TestSkipped,
+		}
+		wantTestIDs[i] = name
+	}
+
+	summaryBytes, err := json.Marshal(runtests.TestSummary{Tests: tests})
+	if err != nil {
+		t.Fatalf("failed to marshal summary: %s", err)
+	}
+	summaryFile := filepath.Join(t.TempDir(), "summary.json")
+	if err := os.WriteFile(summaryFile, summaryBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var batchSizes []int
+	var gotTestIDs []string
+	wantReason := &resultpb.SkippedReason{
+		Kind:          resultpb.SkippedReason_OTHER,
+		ReasonMessage: "skipped because unaffected",
+	}
+
+	skipped, err := UploadSummaryRequest(summaryFile, nil, t.TempDir(), nil, func(testName, scheme string, payload []byte) error {
+		t.Errorf("unexpected onSubInvocation call for %s", testName)
+		return nil
+	}, func(data []byte, endpoint string) error {
+		if endpoint != "ReportTestResults" {
+			t.Errorf("endpoint = %q, want ReportTestResults", endpoint)
+		}
+		var req sinkpb.ReportTestResultsRequest
+		if err := protojson.Unmarshal(data, &req); err != nil {
+			return fmt.Errorf("failed to unmarshal bulk request: %w", err)
+		}
+		batchSizes = append(batchSizes, len(req.TestResults))
+		for _, tr := range req.TestResults {
+			if tr.TestIdStructured != nil {
+				t.Errorf("test %q TestIdStructured = %v, want nil", tr.TestId, tr.TestIdStructured)
+			}
+			if tr.StatusV2 != resultpb.TestResult_SKIPPED {
+				t.Errorf("test %q StatusV2 = %v, want %v", tr.TestId, tr.StatusV2, resultpb.TestResult_SKIPPED)
+			}
+			if diff := cmp.Diff(tr.SkippedReason, wantReason, protocmp.Transform()); diff != "" {
+				t.Errorf("test %q SkippedReason diff (-got +want):\n%s", tr.TestId, diff)
+			}
+			gotTestIDs = append(gotTestIDs, tr.TestId)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UploadSummaryRequest failed: %s", err)
+	}
+	if len(skipped) != 0 {
+		t.Errorf("unexpected skipped tests: %v", skipped)
+	}
+	if diff := cmp.Diff(batchSizes, []int{MaxBatchSize, 5}); diff != "" {
+		t.Errorf("batchSizes diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(gotTestIDs, wantTestIDs); diff != "" {
+		t.Errorf("gotTestIDs diff (-got +want):\n%s", diff)
+	}
+}
+
+func TestUploadSummaryRequestMixedSkippedAndExecuted(t *testing.T) {
+	longSkippedName := strings.Repeat("s", MaxTestIDLength+1)
+	summary := runtests.TestSummary{
+		Tests: []runtests.TestDetails{
+			{
+				Name:   "host_x64/exec_caseless",
+				Status: runtests.TestSuccess,
+			},
+			{
+				Name:   "fuchsia-pkg://fuchsia.com/my-pkg#meta/rust-test.cm",
+				Status: runtests.TestSuccess,
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{
+							SuiteName: "SuiteA",
+							CaseName:  "CaseA",
+							Status:    runtests.TestSuccess,
+							Format:    "Rust",
+						},
+					},
+				},
+			},
+			{
+				Name:   "fuchsia-pkg://fuchsia.com/my-pkg#meta/skipped-with-cases.cm",
+				Status: runtests.TestSkipped,
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{
+						{
+							CaseName: "CaseSkipped",
+							Status:   runtests.TestSkipped,
+							Format:   "flat",
+						},
+					},
+				},
+			},
+			{
+				Name:   "fuchsia-pkg://fuchsia.com/my-pkg#meta/skipped_1.cm",
+				Status: runtests.TestSkipped,
+			},
+			{
+				Name:   longSkippedName,
+				Status: runtests.TestSkipped,
+			},
+			{
+				Name:   "host_x64/skipped_2",
+				Status: runtests.TestSkipped,
+			},
+		},
+	}
+
+	summaryBytes, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("failed to marshal summary: %s", err)
+	}
+	summaryFile := filepath.Join(t.TempDir(), "summary.json")
+	if err := os.WriteFile(summaryFile, summaryBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var subInvTests []string
+	var bulkTestIDs []string
+	skipped, err := UploadSummaryRequest(summaryFile, nil, t.TempDir(), nil, func(testName, scheme string, payload []byte) error {
+		subInvTests = append(subInvTests, testName)
+		return nil
+	}, func(data []byte, endpoint string) error {
+		if endpoint != "ReportTestResults" {
+			t.Errorf("endpoint = %q, want ReportTestResults", endpoint)
+		}
+		var req sinkpb.ReportTestResultsRequest
+		if err := protojson.Unmarshal(data, &req); err != nil {
+			return fmt.Errorf("failed to unmarshal bulk request: %w", err)
+		}
+		for _, tr := range req.TestResults {
+			if tr.TestIdStructured != nil {
+				t.Errorf("test %q TestIdStructured = %v, want nil", tr.TestId, tr.TestIdStructured)
+			}
+			if tr.StatusV2 != resultpb.TestResult_SKIPPED {
+				t.Errorf("test %q StatusV2 = %v, want %v", tr.TestId, tr.StatusV2, resultpb.TestResult_SKIPPED)
+			}
+			bulkTestIDs = append(bulkTestIDs, tr.TestId)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UploadSummaryRequest failed: %s", err)
+	}
+	if diff := cmp.Diff(skipped, []string{longSkippedName}); diff != "" {
+		t.Errorf("skipped diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(subInvTests, []string{
+		"host_x64/exec_caseless",
+		"fuchsia-pkg://fuchsia.com/my-pkg#meta/rust-test.cm",
+		"fuchsia-pkg://fuchsia.com/my-pkg#meta/skipped-with-cases.cm",
+	}); diff != "" {
+		t.Errorf("subInvTests diff (-got +want):\n%s", diff)
+	}
+	if diff := cmp.Diff(bulkTestIDs, []string{
+		"fuchsia-pkg://fuchsia.com/my-pkg#meta/skipped_1.cm",
+		"host_x64/skipped_2",
+	}); diff != "" {
+		t.Errorf("bulkTestIDs diff (-got +want):\n%s", diff)
 	}
 }
 
@@ -2719,7 +3101,7 @@ func TestCasePropertyCacheWithTags(t *testing.T) {
 	}
 	buildTags := []*resultpb.StringPair{{Key: "builder", Value: "core.x64-release"}}
 
-	results, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, t.TempDir())
+	results, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, DetermineScheme(detail), t.TempDir())
 	if len(results) != len(detail.Cases) {
 		t.Fatalf("got %d results, want %d", len(results), len(detail.Cases))
 	}

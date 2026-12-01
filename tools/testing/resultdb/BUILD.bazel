@@ -42,6 +42,7 @@ go_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":lib",
+        "//third_party/golibs:golang.org/x/sync/errgroup",
         "//third_party/luci-go/resultdb/proto/v1:resultdb_proto_go",
         "//tools/lib/flagmisc",
     ],
