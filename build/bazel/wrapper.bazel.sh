@@ -382,10 +382,16 @@ function wait-ignoring-signals {
 # through to the raw Bazel command when inactive.
 readonly _BAZEL_BESPROXY_WRAP="${_SRCDIR}/scripts/bazel_besproxy_wrap.py"
 
+_besproxy_wrap_env=(
+  "PYTHONPATH=${_FUCHSIA_DIR}"
+  "USER=${_user}"
+  # LINT.IfChange(resultstore_invocation_id)
+  "RESULTSTORE_INVOCATION_ID=${RESULTSTORE_invocation_id:-}"
+  # LINT.ThenChange(//build/bazel/scripts/bazel_besproxy_wrap.py:resultstore_invocation_id)
+)
+
 cd "${_BAZEL_WORKSPACE}" && wait-ignoring-signals \
-  env "PYTHONPATH=${_FUCHSIA_DIR}" \
-      "USER=${_user}" \
-      "RESULTSTORE_PARENT_BUILD_ID=${RESULTSTORE_invocation_id:-}" \
+  env "${_besproxy_wrap_env[@]}" \
   "${_PREBUILT_PYTHON3}" -S "${_BAZEL_BESPROXY_WRAP}" \
   --fuchsia-dir="${_FUCHSIA_DIR}" \
   --log-dir="${_BAZEL_INVOCATION_LOG_DIR}" \

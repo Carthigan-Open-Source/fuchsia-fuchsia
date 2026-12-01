@@ -9,8 +9,11 @@ import argparse
 import dataclasses
 import datetime
 import json
+import os
 import sys
+import tempfile
 import typing as T
+import uuid
 from pathlib import Path
 
 # LINT.IfChange(imports)
@@ -35,11 +38,18 @@ from build.bazel.scripts.workspace_utils import (
     record_gn_targets_dir_from_entries,
 )
 from build.python.modules.depfile.depfile import DepFile
+from build.resultstore import related_invocations as rel_inv
+from build.resultstore import rsclient
 
 # LINT.ThenChange(
 #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
 #   //build/bazel/scripts/BUILD.gn:delayed_action_imports,
 # )
+
+# LINT.IfChange(fx_build_logdir)
+# Environment variable set by main_build.py identifying the top-level build log directory.
+_ENV_FX_BUILD_LOGDIR = "FX_BUILD_LOGDIR"
+# LINT.ThenChange(//build/scripts/main_build.py:fx_build_logdir)
 
 # Set this to True to debug operations locally in this script.
 # IMPORTANT: Setting this to True will result in Ninja timeouts in CQ
@@ -481,6 +491,55 @@ def should_update_stamp(
     return any(Path(output) in updated_outputs for output in declared_outputs)
 
 
+def record_parent_action_ids_file(
+    actions: T.Sequence[DelayedAction],
+    platform_config: str,
+    logdir: str | None = None,
+) -> Path:
+    """Collects and writes primary Ninja outputs for batch actions to a persistent file.
+
+    Buildminder uses this file to fold failed parent Ninja actions into the child
+    Bazel invocation's failure provenance. The file is placed in a session-persistent
+    directory and left intact on exit so Buildminder can read it asynchronously.
+
+    Args:
+        actions: Sequence of DelayedAction requests waiting on this batch.
+        platform_config: Platform configuration name used to name the output file.
+        logdir: Optional path to the build log directory (e.g. FX_BUILD_LOGDIR). If
+            provided, the file is written under logdir/parent_action_ids; otherwise
+            a temporary file is created.
+
+    Returns:
+        The Path to the newly written parent action IDs file.
+    """
+    parent_action_ids: list[str] = [
+        action.ninja_outputs[0] for action in actions if action.ninja_outputs
+    ]
+    parent_action_ids = list(dict.fromkeys(parent_action_ids))
+
+    if logdir:
+        parent_actions_dir = Path(logdir) / "parent_action_ids"
+        parent_actions_dir.mkdir(parents=True, exist_ok=True)
+        parent_actions_file = (
+            parent_actions_dir
+            / f"batch_{platform_config}_{uuid.uuid4().hex[:8]}.txt"
+        )
+        parent_actions_file.write_text(
+            "\n".join(parent_action_ids) + "\n", encoding="utf-8"
+        )
+        return parent_actions_file
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        prefix=f"parent_actions_{platform_config}_",
+        suffix=".txt",
+        encoding="utf-8",
+        delete=False,
+    ) as f:
+        f.write("\n".join(parent_action_ids) + "\n")
+        return Path(f.name)
+
+
 def main() -> int:
     time_profile = build_utils.TimeProfile()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -710,28 +769,51 @@ def main() -> int:
                 for target_info in platform_target_infos
             }
 
+            # Record parent action IDs file for besproxy/Buildminder lineage tracking
+            # when besproxy is enabled, and clean up the file once the batch finishes.
+            extra_env: dict[str, str] = {}
+            parent_actions_file: Path | None = None
+            if os.environ.get(rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY) not in (
+                "0",
+                "",
+                None,
+            ):
+                parent_actions_file = record_parent_action_ids_file(
+                    actions=ninja_request.actions,
+                    platform_config=platform_config,
+                    logdir=os.environ.get(_ENV_FX_BUILD_LOGDIR),
+                )
+                extra_env = rel_inv.ParentLineage(
+                    parent_action_ids_file=str(parent_actions_file.resolve())
+                ).to_environ(clear_unset_actions=True)
+
             action_result: bazel_action_impl.BazelActionResult | None = None
             build_exception: bazel_action_impl.BazelActionError | None = None
             successful_targets: set[str] = set()
             failed_targets: set[str] = set()
             try:
-                action_result = bazel_action_runner.run(
-                    command="build",
-                    platform_config=platform_config,
-                    platform_label=platform_label,
-                    action_target_groups=action_target_groups,
-                    outputs=outputs,
-                    time_profile=time_profile,
-                    target_infos=platform_target_infos,
-                )
-                successful_targets = action_result.successful_targets
-            except bazel_action_impl.BazelActionError as e:
-                action_result = e.partial_action_result
-                successful_targets = e.successful_targets
-                failed_targets = e.failed_targets
-                build_exception = e
-                if action_result is None:
-                    raise
+                try:
+                    action_result = bazel_action_runner.run(
+                        command="build",
+                        platform_config=platform_config,
+                        platform_label=platform_label,
+                        action_target_groups=action_target_groups,
+                        outputs=outputs,
+                        time_profile=time_profile,
+                        target_infos=platform_target_infos,
+                        extra_env=extra_env,
+                    )
+                    successful_targets = action_result.successful_targets
+                except bazel_action_impl.BazelActionError as e:
+                    action_result = e.partial_action_result
+                    successful_targets = e.successful_targets
+                    failed_targets = e.failed_targets
+                    build_exception = e
+                    if action_result is None:
+                        raise
+            finally:
+                if parent_actions_file:
+                    parent_actions_file.unlink(missing_ok=True)
 
             if global_bazel_args.auto_refresh_compdb:
                 compdb_file = (

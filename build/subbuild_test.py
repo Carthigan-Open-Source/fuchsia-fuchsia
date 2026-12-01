@@ -303,6 +303,29 @@ class SubbuildExecutionTest(unittest.TestCase):
             (self.output_build_dir / "args.gn").read_text(),
         )
 
+    @mock.patch.object(
+        subbuild,
+        "_run_command",
+        return_value=mock.Mock(
+            spec=subprocess.CompletedProcess, returncode=0, stdout="", stderr=""
+        ),
+    )
+    @mock.patch.object(subbuild, "_run_checked_command", return_value=True)
+    def test_build_sets_parent_action_id_from_stamp_file(
+        self, mock_checked: mock.Mock, mock_run: mock.Mock
+    ) -> None:
+        stamp_file = str(self.output_build_dir / "subbuild.stamp")
+        exit_code = subbuild.main(
+            [*self.base_args, "--stamp-file", stamp_file], {}
+        )
+
+        self.assertEqual(exit_code, 0)
+        child_env = mock_checked.call_args_list[1].kwargs["env"]
+        self.assertEqual(
+            child_env.get(subbuild._ENV_PARENT_ACTION_ID),
+            stamp_file,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

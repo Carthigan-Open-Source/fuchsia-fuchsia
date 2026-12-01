@@ -19,10 +19,21 @@ from pathlib import Path
 
 logger = logging.getLogger("subbuild.py")
 
+# Note on in-tree imports: subbuild.py is invoked directly as a GN action()
+# rule with `python3 -S` without PYTHONPATH set, so importing in-tree modules
+# (e.g. from build.resultstore) would require mutating sys.path. We intentionally
+# avoid in-tree module dependencies here to keep subbuild execution hermetic,
+# lightweight, and free from circular build graph dependencies.
+
 # Relative paths to ResultStore wrappers that work together to manage the
 # proxy daemon and stream Ninja build events to ResultStore.
 _FUCHSIA_RSPROXY_WRAP: Path = Path("build/resultstore/fuchsia-rsproxy-wrap.sh")
 _RSNINJA_SH: Path = Path("build/resultstore/rsninja.sh")
+
+# Internal environment variable for parent action lineage propagation.
+# LINT.IfChange(parent_action_id)
+_ENV_PARENT_ACTION_ID = "RESULTSTORE_PARENT_ACTION_ID"
+# LINT.ThenChange(//build/resultstore/related_invocations.py:parent_action_id)
 
 _ARGS_GN_TEMPLATE = r"""# Auto-generated - DO NOT EDIT
 target_cpu = "{cpu}"
@@ -500,6 +511,11 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             str(rsninja_sh),
             *ninja_cmd,
         ]
+
+        # Forward the parent wrapper's stamp output as parent action lineage
+        # so Buildminder folds this outer subbuild action into inner Ninja build failures.
+        if args.stamp_file:
+            ninja_env[_ENV_PARENT_ACTION_ID] = args.stamp_file
 
         if not _run_checked_command(
             full_cmd,

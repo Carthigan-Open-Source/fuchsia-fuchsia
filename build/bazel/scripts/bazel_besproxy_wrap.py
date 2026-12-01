@@ -12,13 +12,19 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from build.auth import auth_env
+from build.bazel.scripts import bazel_invocation, build_utils
+from build.resultstore import related_invocations as rel_inv
+from build.resultstore import rsclient
+
 _DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
 
 _BESPROXY_LOG_SUBDIR = Path("besproxy")
 
-from build.auth import auth_env
-from build.bazel.scripts import bazel_invocation, build_utils
-from build.resultstore import rsclient
+# LINT.IfChange(resultstore_invocation_id)
+# Passed by wrapper.bazel.sh to identify this Bazel invocation.
+_ENV_RESULTSTORE_INVOCATION_ID = "RESULTSTORE_INVOCATION_ID"
+# LINT.ThenChange(//build/bazel/wrapper.bazel.sh:resultstore_invocation_id)
 
 
 def should_wrap_with_besproxy(env: Mapping[str, str]) -> bool:
@@ -67,6 +73,10 @@ def _generate_besproxy_prefix(
         besproxy_opts.append(
             "--cas_tls_server_name=remotebuildexecution.googleapis.com"
         )
+
+    # Lineage options: Link child Bazel invocation to parent invocation/action(s) for Buildminder.
+    lineage = rel_inv.ParentLineage.from_environ(env)
+    besproxy_opts.extend(lineage.to_proxy_cli_options())
 
     # 2. Upstream Authentication: Mirror rsproxy / Bazel authentication.
     resolved_auth = auth_env.resolve_build_auth_type(
@@ -151,7 +161,9 @@ def compose_besproxy_command(
     Returns:
         A WrappedCommand containing the command list and child environment.
     """
-    child_env = dict(env)
+    child_env = rel_inv.sanitize_child_environ(
+        env, child_invocation_id=env.get(_ENV_RESULTSTORE_INVOCATION_ID)
+    )
     # Remove PYTHONPATH from the child environment so Bazel actions are not
     # contaminated by the in-tree Python path used to invoke this wrapper script.
     child_env.pop("PYTHONPATH", None)

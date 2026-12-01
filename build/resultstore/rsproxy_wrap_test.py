@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from build.auth import auth_env, select_auth_method
-from build.resultstore import rs_profile, rsproxy_wrap
+from build.resultstore import related_invocations, rs_profile, rsproxy_wrap
 
 
 class IsResultstoreEnabledTest(unittest.TestCase):
@@ -279,6 +279,26 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         self.assertIn("--log-dir", prefix)
         self.assertIn(str(self.log_dir), prefix)
         self.assertEqual(prefix[-1], "--")
+
+    def test_lineage_options_forwarded(self) -> None:
+        lineage = related_invocations.ParentLineage(
+            parent_invocation_id="parent-123",
+            parent_action_id="action-456",
+            parent_action_ids_file="/path/to/actions.txt",
+        )
+        env = lineage.to_environ()
+        prefix = list(
+            rsproxy_wrap.generate_rsproxy_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                env=env,
+                log_dir=self.log_dir,
+                auth_type=auth_env.AuthType.NONE,
+                host_tag="test-platform",
+            )
+        )
+        self.assertIn("--parent_invocation_id=parent-123", prefix)
+        self.assertIn("--parent_action_id=action-456", prefix)
+        self.assertIn("--parent_action_ids_file=/path/to/actions.txt", prefix)
 
     def test_loas_prefix(self) -> None:
         prefix = list(

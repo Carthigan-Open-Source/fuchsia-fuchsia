@@ -64,6 +64,7 @@ if (is_host) {
   python_library("rsproxy_wrap") {
     sources = [ "rsproxy_wrap.py" ]
     library_deps = [
+      ":related_invocations",
       ":rs_profile",
       ":rsclient",
       "//build/auth:auth_env",

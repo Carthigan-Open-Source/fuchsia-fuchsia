@@ -18,7 +18,7 @@ _SCRIPT_DIR = _SCRIPT_PATH.parent
 _DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent
 
 from build.auth import auth_env
-from build.resultstore import rs_profile, rsclient
+from build.resultstore import related_invocations, rs_profile, rsclient
 
 LOGS_SUBDIR: str = "rsproxy_logs"
 INFO_LOG_NAME: str = "rsproxy.INFO"
@@ -175,6 +175,10 @@ def generate_rsproxy_prefix(
         rsproxy_options.extend(["--pre_build_uploads", str(upload)])
     for upload in post_build_uploads:
         rsproxy_options.extend(["--post_build_uploads", str(upload)])
+
+    # Lineage options: Forward parent build and action lineage for Buildminder.
+    lineage = related_invocations.ParentLineage.from_environ(env)
+    rsproxy_options.extend(lineage.to_proxy_cli_options())
 
     yield "--rsproxy_options"
     yield from rsproxy_options

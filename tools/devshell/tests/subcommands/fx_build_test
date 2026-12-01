@@ -26,6 +26,7 @@ BT_FILE_DEPS=(
     "build/scripts/python_forkserver/forkserver_wrap.py"
     "build/scripts/service_profile.py"
     "build/tui/build_tui_wrap.py"
+    "build/resultstore/related_invocations.py"
     "build/resultstore/rsclient.py"
     "build/resultstore/rsproxy_wrap.py"
     "build/rbe/reproxy_wrap.py"

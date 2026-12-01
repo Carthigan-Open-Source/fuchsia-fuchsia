@@ -21,7 +21,9 @@ from build.bazel.scripts import (
     bazel_build_events,
     build_utils,
 )
-from build.bazel.scripts.bazel_action_utils import BazelTargetInfosMap
+from build.bazel.scripts.bazel_action_utils import (
+    BazelTargetInfosMap,
+)
 from build.bazel.scripts.bazel_ninja_delayed_actions import (
     DelayedAction,
     DelayedActionsResponse,
@@ -33,6 +35,7 @@ from build.bazel.scripts.bazel_ninja_delayed_actions import (
     compute_sources_by_owner,
     find_failed_action_ids,
     read_extra_bazel_targets,
+    record_parent_action_ids_file,
     should_update_stamp,
     validate_export_test_packages_owners,
     validate_extra_bazel_targets,
@@ -2492,6 +2495,53 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
             ctx.exception.bazel_output,
             "ERROR: launcher failed before writing command.log\n",
         )
+
+
+class RecordParentActionIdsFileTest(unittest.TestCase):
+    def test_record_parent_action_ids_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            logdir = tmp_path / "logs"
+
+            req1 = DelayedAction(
+                action_id=1,
+                command="echo 1",
+                description="desc 1",
+                ninja_outputs=["obj/src/target1.stamp", "obj/src/target1.d"],
+                ninja_depfile=Path("obj/src/target1.d"),
+            )
+            req2 = DelayedAction(
+                action_id=2,
+                command="echo 2",
+                description="desc 2",
+                ninja_outputs=["obj/src/target2.stamp"],
+                ninja_depfile=Path("obj/src/target2.d"),
+            )
+
+            path = record_parent_action_ids_file(
+                actions=[req1, req2],
+                platform_config="fuchsia_x64",
+                logdir=str(logdir),
+            )
+
+            self.assertTrue(path.is_file())
+            content = path.read_text(encoding="utf-8")
+            self.assertEqual(
+                content,
+                "obj/src/target1.stamp\nobj/src/target2.stamp\n",
+            )
+
+            # When logdir is None, a temporary file is created.
+            path_tmp = record_parent_action_ids_file(
+                actions=[req1, req2],
+                platform_config="fuchsia_x64",
+                logdir=None,
+            )
+            try:
+                self.assertTrue(path_tmp.is_file())
+                self.assertEqual(path_tmp.read_text(encoding="utf-8"), content)
+            finally:
+                path_tmp.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

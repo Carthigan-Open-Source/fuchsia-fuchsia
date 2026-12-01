@@ -17,6 +17,7 @@ from build.bazel.scripts import (
     bazel_invocation,
     build_utils,
 )
+from build.resultstore import related_invocations as rel_inv
 from build.resultstore import rsclient
 
 
@@ -374,6 +375,51 @@ class MainTest(unittest.TestCase):
         mock_execvpe.assert_called_once()
         called_cmd = mock_execvpe.call_args[0][1]
         self.assertIn("besproxy-wrap.sh", called_cmd[0])
+
+    def test_lineage_options_forwarded_to_besproxy(self) -> None:
+        lineage = rel_inv.ParentLineage(
+            parent_invocation_id="parent-123",
+            parent_action_id="action-456",
+            parent_action_ids_file="/path/to/actions.txt",
+        )
+        env = {
+            rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "1",
+            auth_env.ENV_RS_AUTH_TYPE: "none",
+            **lineage.to_environ(),
+        }
+        wrapped = bazel_besproxy_wrap.compose_besproxy_command(
+            ["bazel", "build", "//..."],
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+        )
+        cmd_str = " ".join(wrapped.command)
+        self.assertIn("--parent_invocation_id=parent-123", cmd_str)
+        self.assertIn("--parent_action_id=action-456", cmd_str)
+        self.assertIn("--parent_action_ids_file=/path/to/actions.txt", cmd_str)
+
+    def test_child_env_sets_parent_build_id_and_clears_action_ids(self) -> None:
+        lineage = rel_inv.ParentLineage(
+            parent_invocation_id="old-parent-123",
+            parent_action_id="action-456",
+            parent_action_ids_file="/path/to/actions.txt",
+        )
+        env = {
+            rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "1",
+            auth_env.ENV_RS_AUTH_TYPE: "none",
+            bazel_besproxy_wrap._ENV_RESULTSTORE_INVOCATION_ID: "this-bazel-invocation-999",
+            **lineage.to_environ(),
+        }
+        wrapped = bazel_besproxy_wrap.compose_besproxy_command(
+            ["bazel", "build", "//..."],
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+        )
+        child_lineage = rel_inv.ParentLineage.from_environ(wrapped.env)
+        self.assertEqual(
+            child_lineage.parent_invocation_id, "this-bazel-invocation-999"
+        )
+        self.assertIsNone(child_lineage.parent_action_id)
+        self.assertIsNone(child_lineage.parent_action_ids_file)
 
 
 if __name__ == "__main__":

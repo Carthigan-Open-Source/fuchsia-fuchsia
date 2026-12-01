@@ -449,6 +449,7 @@ class BazelActionRunner(object):
         outputs: BazelActionOutputs,
         time_profile: build_utils.TimeProfile,
         target_infos: list[bazel_action_utils.BazelTargetInfo] | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> BazelActionResult:
         """Run a bazel command for a batch of actions sharing a platform.
 
@@ -625,6 +626,7 @@ class BazelActionRunner(object):
                         targets,
                         cmd,
                         time_profile,
+                        extra_env=extra_env,
                     )
                 )
                 successful_targets = set(targets)
@@ -1278,6 +1280,7 @@ class BazelActionRunner(object):
         targets: Sequence[str],
         cmd_args: list[str],
         time_profile: build_utils.TimeProfile,
+        extra_env: Mapping[str, str] | None = None,
     ) -> bazel_action_utils.AspectManifestOutputs:
         """A helper function to handle the invocation of Bazel and extract aspect manifests.
 
@@ -1288,6 +1291,7 @@ class BazelActionRunner(object):
             targets: List of Bazel target labels to build.
             cmd_args: Additional arguments to pass to Bazel.
             time_profile: Time profile to use for timing.
+            extra_env: Optional environment variables to forward to the Bazel command.
 
         Returns:
             An AspectManifestOutputs instance.
@@ -1313,6 +1317,9 @@ class BazelActionRunner(object):
         command_log = self.paths.output_base / "command.log"
         command_log.unlink(missing_ok=True)
 
+        merged_env = dict(os.environ)
+        if extra_env:
+            merged_env.update(extra_env)
         time_profile.start("run_bazel_command", "Run the Bazel command.")
         if self.global_args.quiet:
             # Still capture output to print its content if there is an error
@@ -1327,6 +1334,7 @@ class BazelActionRunner(object):
                     cmd_args,
                     stdout=pipe_sink.get_write_fd(),
                     stderr=pipe_sink.get_write_fd(),
+                    env=merged_env,
                 )
         else:
             # Inherit regular stdout / stderr directly from the parent process.
@@ -1334,6 +1342,7 @@ class BazelActionRunner(object):
                 cmd_args,
                 stdout=None,
                 stderr=None,
+                env=merged_env,
             )
 
         aspect_manifest_outputs: (

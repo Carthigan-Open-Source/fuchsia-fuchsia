@@ -732,6 +732,8 @@ template("bazel_action") {
         "//build/bazel/scripts/stdio_redirection.py",
         "//build/bazel/scripts/thread_pool_helpers.py",
         "//build/bazel/scripts/workspace_utils.py",
+        "//build/resultstore/related_invocations.py",
+        "//build/resultstore/rsclient.py",
         "//build/python/modules/depfile/depfile.py",
 
         # LINT.ThenChange(

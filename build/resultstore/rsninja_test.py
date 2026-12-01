@@ -77,6 +77,25 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
         linkage = rel_inv.resolve(environ, invocation_id=sub_build_id)
         self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
+    def test_parent_action_lineage(self) -> None:
+        lineage = rel_inv.ParentLineage(
+            parent_invocation_id="fake-parent-id",
+            parent_action_id="obj/subbuild.stamp",
+        )
+        environ = {
+            rel_inv.ENV_RESULTS_URL: "http://go/fake-rs",
+            **lineage.to_environ(),
+        }
+        cmd, child_env = rsninja.prepare_ninja_invocation(
+            wrapper="/path/to/rs-ninja.sh",
+            ninja_bin="/path/to/ninja",
+            ninja_args=["target"],
+            environ=environ,
+        )
+
+        child_lineage = rel_inv.ParentLineage.from_environ(child_env)
+        self.assertIsNone(child_lineage.parent_action_id)
+
     @mock.patch.object(rs_profile, "load")
     def test_fallback_to_rs_profile_when_results_url_missing(
         self, mock_load: mock.MagicMock

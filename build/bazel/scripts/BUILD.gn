@@ -227,6 +227,8 @@ if (is_host) {
       ":build_utils",
       ":workspace_utils",
       "//build/python/modules/depfile",
+      "//build/resultstore:related_invocations",
+      "//build/resultstore:rsclient",
     ]
 
     # LINT.ThenChange(
@@ -256,6 +258,7 @@ if (is_host) {
       ":bazel_invocation",
       ":build_utils",
       "//build/auth:auth_env",
+      "//build/resultstore:related_invocations",
       "//build/resultstore:rsclient",
     ]
   }
