@@ -10,7 +10,7 @@ use anyhow::Context;
 use dml_config as fbdc;
 use fidl_fuchsia_driver_metadata_common as fdr;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -288,14 +288,23 @@ fn build_generic_metadata_value(
         Value::Number(provider_id.into()),
     );
 
+    let mut seen_pairs = HashSet::<(&str, &str)>::new();
+    let mut unique_aggregations = Vec::new();
+    let mut field_order = Vec::<String>::new();
+    let mut field_arrays = HashMap::<String, Vec<Value>>::new();
+
     for agg in &mapping.aggregations {
-        root_obj.insert(agg.field.clone(), Value::Array(Vec::new()));
+        if seen_pairs.insert((agg.service.as_str(), agg.field.as_str())) {
+            unique_aggregations.push(agg);
+        }
+        if !field_arrays.contains_key(&agg.field) {
+            field_order.push(agg.field.clone());
+            field_arrays.insert(agg.field.clone(), Vec::new());
+        }
     }
 
-    for agg in &mapping.aggregations {
-        let mut arr = Vec::new();
-
-        for res in resources {
+    for res in resources {
+        for agg in &unique_aggregations {
             if res.service == agg.service {
                 let mut val = res.constraint.clone();
 
@@ -309,11 +318,18 @@ fn build_generic_metadata_value(
                         obj.insert("name".to_string(), Value::String(name_to_insert.to_string()));
                     }
                 }
-                arr.push(val);
+                field_arrays
+                    .get_mut(&agg.field)
+                    .expect("aggregation field was pre-initialized")
+                    .push(val);
             }
         }
+    }
+
+    for field in field_order {
+        let mut arr = field_arrays.remove(&field).expect("aggregation field was pre-initialized");
         crate::workarounds::deduplicate_metadata_resources(&mapping.metadata_id, &mut arr);
-        root_obj.insert(agg.field.clone(), Value::Array(arr));
+        root_obj.insert(field, Value::Array(arr));
     }
 
     Ok(Value::Object(root_obj))
@@ -3550,5 +3566,290 @@ mod tests {
             "Expected both types error, got: {}",
             err_msg
         );
+    }
+
+    #[test]
+    fn test_build_generic_metadata_value_merges_same_field_aggregations() {
+        let mapping = MetadataMapping {
+            metadata_id: "fuchsia.hardware.pinimpl.Metadata".to_string(),
+            aggregations: vec![
+                MetadataAggregationDef {
+                    service: "fuchsia.hardware.gpio.Service".to_string(),
+                    field: "pins".to_string(),
+                    use_node_name: false,
+                    auto_increment: None,
+                },
+                MetadataAggregationDef {
+                    service: "fuchsia.hardware.pin.Service".to_string(),
+                    field: "pins".to_string(),
+                    use_node_name: false,
+                    auto_increment: None,
+                },
+                MetadataAggregationDef {
+                    service: "fuchsia.hardware.pin.PinStatesService".to_string(),
+                    field: "device_pin_states".to_string(),
+                    use_node_name: true,
+                    auto_increment: None,
+                },
+            ],
+        };
+
+        // 1. Only gpio.Service offers: pins must not be overwritten by empty pin.Service,
+        // and key insertion order must match first-seen aggregation field order.
+        let gpio_only = vec![LocalResourceEntry {
+            node: "consumer_a".to_string(),
+            constraint: serde_json::json!({ "pin": 10 }),
+            name: Some("gpio-10".to_string()),
+            service: "fuchsia.hardware.gpio.Service".to_string(),
+        }];
+        let val = build_generic_metadata_value(&mapping, 1, &gpio_only).unwrap();
+        assert_eq!(
+            val.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["provider", "pins", "device_pin_states"]
+        );
+        assert_eq!(
+            val.get("pins").unwrap(),
+            &serde_json::json!([{ "pin": 10, "name": "gpio-10" }])
+        );
+        assert_eq!(val.get("device_pin_states").unwrap(), &serde_json::json!([]));
+
+        // 2. Only pin.Service offers: pins is populated from the second aggregation.
+        let pin_only = vec![LocalResourceEntry {
+            node: "consumer_b".to_string(),
+            constraint: serde_json::json!({ "pin": 20 }),
+            name: Some("pin-20".to_string()),
+            service: "fuchsia.hardware.pin.Service".to_string(),
+        }];
+        let val = build_generic_metadata_value(&mapping, 2, &pin_only).unwrap();
+        assert_eq!(val.get("pins").unwrap(), &serde_json::json!([{ "pin": 20, "name": "pin-20" }]));
+
+        // 3. Both gpio.Service and pin.Service offers: merged in resource order and deduplicated
+        // across the combined pins array.
+        let both = vec![
+            LocalResourceEntry {
+                node: "consumer_b".to_string(),
+                constraint: serde_json::json!({ "pin": 20 }),
+                name: Some("pin-20".to_string()),
+                service: "fuchsia.hardware.pin.Service".to_string(),
+            },
+            LocalResourceEntry {
+                node: "consumer_a".to_string(),
+                constraint: serde_json::json!({ "pin": 10 }),
+                name: Some("gpio-10".to_string()),
+                service: "fuchsia.hardware.gpio.Service".to_string(),
+            },
+            LocalResourceEntry {
+                node: "consumer_dup".to_string(),
+                constraint: serde_json::json!({ "pin": 20 }),
+                name: Some("gpio-20-dup".to_string()),
+                service: "fuchsia.hardware.gpio.Service".to_string(),
+            },
+            LocalResourceEntry {
+                node: "consumer_c".to_string(),
+                constraint: serde_json::json!({ "pin": 30 }),
+                name: Some("pin-30".to_string()),
+                service: "fuchsia.hardware.pin.Service".to_string(),
+            },
+        ];
+        let val = build_generic_metadata_value(&mapping, 3, &both).unwrap();
+        assert_eq!(
+            val.get("pins").unwrap(),
+            &serde_json::json!([
+                { "pin": 20, "name": "pin-20" },
+                { "pin": 10, "name": "gpio-10" },
+                { "pin": 30, "name": "pin-30" },
+            ])
+        );
+
+        // 4. No matching resources: empty array is preserved for each declared field in order.
+        let val = build_generic_metadata_value(&mapping, 4, &[]).unwrap();
+        assert_eq!(
+            val.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["provider", "pins", "device_pin_states"]
+        );
+        assert_eq!(val.get("pins").unwrap(), &serde_json::json!([]));
+        assert_eq!(val.get("device_pin_states").unwrap(), &serde_json::json!([]));
+
+        // 5. Duplicate (service, field) pairs are skipped, while the same service targeting two
+        // distinct fields populates both in declaration order.
+        let dup_mapping = MetadataMapping {
+            metadata_id: "fuchsia.test.Metadata".to_string(),
+            aggregations: vec![
+                MetadataAggregationDef {
+                    service: "fuchsia.test.Service".to_string(),
+                    field: "z_field".to_string(),
+                    use_node_name: false,
+                    auto_increment: None,
+                },
+                MetadataAggregationDef {
+                    service: "fuchsia.test.Service".to_string(),
+                    field: "z_field".to_string(),
+                    use_node_name: false,
+                    auto_increment: None,
+                },
+                MetadataAggregationDef {
+                    service: "fuchsia.test.Service".to_string(),
+                    field: "a_field".to_string(),
+                    use_node_name: true,
+                    auto_increment: None,
+                },
+            ],
+        };
+        let dup_resources = vec![LocalResourceEntry {
+            node: "consumer_x".to_string(),
+            constraint: serde_json::json!({ "id": 7 }),
+            name: Some("entry-7".to_string()),
+            service: "fuchsia.test.Service".to_string(),
+        }];
+        let val = build_generic_metadata_value(&dup_mapping, 5, &dup_resources).unwrap();
+        assert_eq!(
+            val.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["provider", "z_field", "a_field"]
+        );
+        assert_eq!(
+            val.get("z_field").unwrap(),
+            &serde_json::json!([{ "id": 7, "name": "entry-7" }])
+        );
+        assert_eq!(
+            val.get("a_field").unwrap(),
+            &serde_json::json!([{ "id": 7, "name": "consumer_x" }])
+        );
+    }
+
+    #[test]
+    fn test_compile_board_merges_same_field_metadata_aggregations() {
+        let temp_dir = std::env::temp_dir().join("test_temp_merge_same_field_aggregations");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let main_file = temp_dir.join("main.dml");
+        fs::write(
+            &main_file,
+            r##"{
+                "name": "test_board",
+                "children": [
+                    { "name": "gpio_only_ctrl" },
+                    { "name": "pin_only_ctrl" },
+                    { "name": "mixed_ctrl" },
+                    { "name": "consumer_a" },
+                    { "name": "consumer_b" }
+                ],
+                "offers": [
+                    {
+                        "from": "#gpio_only_ctrl",
+                        "to": "#consumer_a",
+                        "service": "fuchsia.hardware.gpio.Service",
+                        "name": "gpio-only-pin",
+                        "constraints": { "pin": 1 }
+                    },
+                    {
+                        "from": "#pin_only_ctrl",
+                        "to": "#consumer_a",
+                        "service": "fuchsia.hardware.pin.Service",
+                        "name": "pin-only-pin",
+                        "constraints": { "pin": 2 }
+                    },
+                    {
+                        "from": "#mixed_ctrl",
+                        "to": "#consumer_a",
+                        "service": "fuchsia.hardware.gpio.Service",
+                        "name": "mixed-gpio-pin",
+                        "constraints": { "pin": 10 }
+                    },
+                    {
+                        "from": "#mixed_ctrl",
+                        "to": "#consumer_b",
+                        "service": "fuchsia.hardware.pin.Service",
+                        "name": "mixed-pin-dup",
+                        "constraints": { "pin": 10 }
+                    },
+                    {
+                        "from": "#mixed_ctrl",
+                        "to": "#consumer_b",
+                        "service": "fuchsia.hardware.pin.Service",
+                        "name": "mixed-pin-unique",
+                        "constraints": { "pin": 11 }
+                    }
+                ],
+                "metadata_mappings": [
+                    {
+                        "metadata_id": "fuchsia.hardware.pinimpl.Metadata",
+                        "aggregations": [
+                            {
+                                "service": "fuchsia.hardware.gpio.Service",
+                                "field": "pins"
+                            },
+                            {
+                                "service": "fuchsia.hardware.pin.Service",
+                                "field": "pins"
+                            }
+                        ]
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        let fidl_out = temp_dir.join("board-config.fidl");
+        let bind_out = temp_dir.join("board.bind");
+        let cml_out = temp_dir.join("board.cml");
+
+        let args = CompileBoardArgs {
+            input_file: main_file.to_str().unwrap().to_string(),
+            out_dir: None,
+            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
+            bind_output: Some(bind_out.to_str().unwrap().to_string()),
+            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+        };
+
+        compile_board(&args, "2026").unwrap();
+
+        let fidl_bytes = fs::read(&fidl_out).unwrap();
+        let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
+        let devices = board_config.devices.as_ref().unwrap();
+
+        let get_pinimpl_entries = |dev_name: &str| -> BTreeMap<String, fdr::DictionaryValue> {
+            let dev = devices.iter().find(|d| d.name.as_deref() == Some(dev_name)).unwrap();
+            let meta = dev
+                .metadata
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|m| m.id.as_deref() == Some("fuchsia.hardware.pinimpl.Metadata"))
+                .unwrap();
+            let dict: fdr::Dictionary = fidl::unpersist(meta.data.as_ref().unwrap()).unwrap();
+            dict.entries.unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+        };
+
+        let gpio_only = get_pinimpl_entries("gpio_only_ctrl");
+        assert_eq!(gpio_only.get("pins._count"), Some(&fdr::DictionaryValue::Int64(1)));
+        assert_eq!(gpio_only.get("pins.0.pin"), Some(&fdr::DictionaryValue::Int64(1)));
+        assert_eq!(
+            gpio_only.get("pins.0.name"),
+            Some(&fdr::DictionaryValue::Str("gpio-only-pin".to_string()))
+        );
+
+        let pin_only = get_pinimpl_entries("pin_only_ctrl");
+        assert_eq!(pin_only.get("pins._count"), Some(&fdr::DictionaryValue::Int64(1)));
+        assert_eq!(pin_only.get("pins.0.pin"), Some(&fdr::DictionaryValue::Int64(2)));
+        assert_eq!(
+            pin_only.get("pins.0.name"),
+            Some(&fdr::DictionaryValue::Str("pin-only-pin".to_string()))
+        );
+
+        let mixed = get_pinimpl_entries("mixed_ctrl");
+        assert_eq!(mixed.get("pins._count"), Some(&fdr::DictionaryValue::Int64(2)));
+        assert_eq!(mixed.get("pins.0.pin"), Some(&fdr::DictionaryValue::Int64(10)));
+        assert_eq!(
+            mixed.get("pins.0.name"),
+            Some(&fdr::DictionaryValue::Str("mixed-gpio-pin".to_string()))
+        );
+        assert_eq!(mixed.get("pins.1.pin"), Some(&fdr::DictionaryValue::Int64(11)));
+        assert_eq!(
+            mixed.get("pins.1.name"),
+            Some(&fdr::DictionaryValue::Str("mixed-pin-unique".to_string()))
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
