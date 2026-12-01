@@ -235,6 +235,7 @@ cc_test_executable("vmm_unittests") {
     "arch/arm64/pl011_unittest.cc",
     "dev_mem_unittest.cc",
     "guest_unittest.cc",
+    "linux_unittest.cc",
     "pci_unittest.cc",
     "phys_mem_fake.h",
     "vmm_controller_unittest.cc",

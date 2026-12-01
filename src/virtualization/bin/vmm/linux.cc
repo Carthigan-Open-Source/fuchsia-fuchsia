@@ -10,6 +10,8 @@
 #include <lib/zircon-internal/e820.h>
 #include <sys/stat.h>
 
+#include <algorithm>
+
 #include <fbl/unique_fd.h>
 
 #include "src/lib/fxl/strings/string_printf.h"
@@ -113,12 +115,12 @@ static uint8_t read_bp(const PhysMem& phys_mem, Bp8 off) {
   return phys_mem.read<uint8_t>(kKernelOffset + off);
 }
 
-static uint16_t read_bp(const PhysMem& phys_mem, Bp16 off) {
-  return phys_mem.read<uint16_t>(kKernelOffset + off);
+static uint16_t read_bp(const PhysMem& phys_mem, Bp16 off, uintptr_t kernel_off = kKernelOffset) {
+  return phys_mem.read<uint16_t>(kernel_off + off);
 }
 
-static uint32_t read_bp(const PhysMem& phys_mem, Bp32 off) {
-  return phys_mem.read<uint32_t>(kKernelOffset + off);
+static uint32_t read_bp(const PhysMem& phys_mem, Bp32 off, uintptr_t kernel_off = kKernelOffset) {
+  return phys_mem.read<uint32_t>(kernel_off + off);
 }
 
 [[maybe_unused]] static uint64_t read_bp(const PhysMem& phys_mem, Bp64 off) {
@@ -141,8 +143,9 @@ static void write_bp(const PhysMem& phys_mem, Bp64 off, uint64_t data) {
   phys_mem.write<uint64_t>(kKernelOffset + off, data);
 }
 
-static bool is_boot_params(const PhysMem& phys_mem) {
-  return read_bp(phys_mem, BOOTFLAG) == kBootFlagMagic && read_bp(phys_mem, HEADER) == kHeaderMagic;
+static bool is_boot_params(const PhysMem& phys_mem, uintptr_t kernel_off = kKernelOffset) {
+  return read_bp(phys_mem, BOOTFLAG, kernel_off) == kBootFlagMagic &&
+         read_bp(phys_mem, HEADER, kernel_off) == kHeaderMagic;
 }
 
 // Header used to boot ARM64 kernels.
@@ -160,14 +163,19 @@ struct Arm64ImageHeader {
   uint32_t magic;
   uint32_t pe_off;
 } __PACKED;
-static_assert(sizeof(Arm64ImageHeader) == 64, "");
+static_assert(sizeof(Arm64ImageHeader) == 64);
+
+// The size of the start of a kernel image, from which load_kernel() and
+// setup_linux() read the image's headers.
+static constexpr size_t kKernelHeadersSize = INIT_SIZE + sizeof(uint32_t);
+static_assert(kKernelHeadersSize >= sizeof(Arm64ImageHeader));
 
 static bool is_arm64_image(const Arm64ImageHeader* header) {
   return header->kernel_len > sizeof(Arm64ImageHeader) && header->magic == kArm64ImageMagic;
 }
 
 static inline bool is_within(uintptr_t x, uintptr_t addr, uintptr_t size) {
-  return x >= addr && x < addr + size;
+  return x >= addr && (x - addr) < size;
 }
 
 static zx_status_t read_fd(const int fd, const PhysMem& phys_mem, const uintptr_t off,
@@ -181,7 +189,7 @@ static zx_status_t read_fd(const int fd, const PhysMem& phys_mem, const uintptr_
   }
 
   // Ensure it will fit in guest memory.
-  if (static_cast<size_t>(stat.st_size) > phys_mem.size() - off) {
+  if (off > phys_mem.size() || static_cast<size_t>(stat.st_size) > phys_mem.size() - off) {
     FX_LOGS(ERROR) << "File too large for guest memory. File size: " << stat.st_size
                    << " byte(s), guest physical memory size: " << phys_mem.size()
                    << " byte(s), load offset: " << off;
@@ -198,14 +206,16 @@ static zx_status_t read_fd(const int fd, const PhysMem& phys_mem, const uintptr_
   return ZX_OK;
 }
 
-static size_t GetKernelMemorySize(const PhysMem& phys_mem, size_t file_size) {
+// Returns the size of the memory that the kernel image of `file_size` bytes at
+// `kernel_off` reports needing from there, or else the image's size.
+static size_t GetKernelMemorySize(const PhysMem& phys_mem, uintptr_t kernel_off, size_t file_size) {
   // Modern x86 kernels report the amount of memory they need for initialization.
-  if (is_boot_params(phys_mem) && read_bp(phys_mem, VERSION) >= 0x210) {
-    return read_bp(phys_mem, INIT_SIZE);
+  if (is_boot_params(phys_mem, kernel_off) && read_bp(phys_mem, VERSION, kernel_off) >= 0x210) {
+    return read_bp(phys_mem, INIT_SIZE, kernel_off);
   }
 
   // ARM64 kernels store the effective image size in the header.
-  Arm64ImageHeader image_header = phys_mem.read<Arm64ImageHeader>(kKernelOffset);
+  Arm64ImageHeader image_header = phys_mem.read<Arm64ImageHeader>(kernel_off);
   if (is_arm64_image(&image_header)) {
     return image_header.kernel_len;
   }
@@ -214,15 +224,25 @@ static size_t GetKernelMemorySize(const PhysMem& phys_mem, size_t file_size) {
 }
 
 zx_status_t load_kernel(fbl::unique_fd kernel_fd, const PhysMem& phys_mem,
-                        const uintptr_t kernel_off) {
+                        const uintptr_t kernel_off, const uintptr_t dtb_overlay_off) {
   size_t file_size;
   zx_status_t status = read_fd(kernel_fd.get(), phys_mem, kernel_off, &file_size);
   if (status != ZX_OK) {
     FX_LOGS(ERROR) << "Failed to read kernel image";
     return status;
   }
-  size_t kernel_size = GetKernelMemorySize(phys_mem, file_size);
-  if (is_within(DtbOverlayOffset(), kernel_off, kernel_size)) {
+  // read_fd() checked that kernel_off is within guest physical memory.
+  if (kKernelHeadersSize > phys_mem.size() - kernel_off) {
+    FX_LOGS(ERROR) << "Kernel image headers exceed guest physical memory";
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  // The kernel needs at least the memory that its image already occupies.
+  size_t kernel_size = std::max(file_size, GetKernelMemorySize(phys_mem, kernel_off, file_size));
+  if (kernel_size > phys_mem.size() - kernel_off) {
+    FX_LOGS(ERROR) << "Kernel size exceeds guest physical memory";
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  if (is_within(dtb_overlay_off, kernel_off, kernel_size)) {
     FX_LOGS(ERROR) << "Kernel size would clobber DTB memory, consider adjusting offsets.";
     return ZX_ERR_OUT_OF_RANGE;
   }
@@ -526,7 +546,7 @@ zx_status_t setup_linux(fuchsia::virtualization::GuestConfig* cfg, const PhysMem
     FX_LOGS(ERROR) << "Failed to open kernel image";
     return status;
   }
-  status = load_kernel(std::move(kernel_fd), phys_mem, kKernelOffset);
+  status = load_kernel(std::move(kernel_fd), phys_mem, kKernelOffset, DtbOverlayOffset());
   if (status != ZX_OK) {
     return status;
   }
