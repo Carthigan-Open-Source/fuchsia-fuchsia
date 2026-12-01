@@ -411,10 +411,6 @@ $ ffx driver node show virtual-audio
                     fuchsia.BIND_PLATFORM_DEV_DID             57
                     fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID     0
                     fuchsia.BIND_PROTOCOL                     85
-                    fuchsia.resource.MMIO_COUNT               0
-                    fuchsia.resource.INTERRUPT_COUNT          0
-                    fuchsia.resource.BTI_COUNT                0
-                    fuchsia.resource.SMC_COUNT                0
                     fuchsia.Service                           fuchsia.hardware.platform.device.Service
 
   Node Offers:  Service                                   Source  Instances

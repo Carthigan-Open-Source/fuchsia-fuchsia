@@ -7,13 +7,7 @@
         compat: "driver/test-bti.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         host_restart_on_crash: "true",
-        bind: {
-            compat: "fuchsia,test-bti",
-            rules: {
-                "fuchsia.resource.BTI_0": "bti-0",
-                "fuchsia.resource.BTI_COUNT": 1,
-            },
-        },
+        bind: { compat: "fuchsia,test-bti" },
     },
     use: [
         { service: "fuchsia.hardware.platform.device.Service" },

@@ -392,10 +392,7 @@ driver_bind_rules("test-bti-bind") {
   bind_output = "test-bti.bindbc"
   testonly = true
   dml_label = ":test-bti-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.resource",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_cc_driver("test-bti-driver") {

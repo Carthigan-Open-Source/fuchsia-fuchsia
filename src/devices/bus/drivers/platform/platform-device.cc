@@ -23,7 +23,6 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
-#include <bind/fuchsia/resource/cpp/bind.h>
 #include <fbl/algorithm.h>
 
 #include "src/devices/bus/drivers/platform/node-util.h"
@@ -348,25 +347,6 @@ zx::result<> PlatformDevice::CreateNode() {
   if (const auto& node_props = node_.properties(); node_props.has_value()) {
     props.append_range(*node_props);
   }
-
-  auto add_props = [&props](const auto& resource, const std::string& count_key,
-                            const char* resource_key_prefix) {
-    const uint32_t count =
-        resource.transform([](const auto& r) { return static_cast<uint32_t>(r.size()); })
-            .value_or(0u);
-    props.emplace_back(fdf::MakeProperty2(count_key, count));
-
-    for (uint32_t i = 0; i < count; i++) {
-      const auto& name = resource.value()[i].name();
-      const std::string key = resource_key_prefix + std::to_string(i);
-      const std::string value = name.has_value() ? name.value() : "unknown";
-      props.emplace_back(fdf::MakeProperty2(key, value));
-    }
-  };
-  add_props(node_.mmio(), bind_fuchsia_resource::MMIO_COUNT, "fuchsia.resource.MMIO_");
-  add_props(node_.irq(), bind_fuchsia_resource::INTERRUPT_COUNT, "fuchsia.resource.INTERRUPT_");
-  add_props(node_.bti(), bind_fuchsia_resource::BTI_COUNT, "fuchsia.resource.BTI_");
-  add_props(node_.smc(), bind_fuchsia_resource::SMC_COUNT, "fuchsia.resource.SMC_");
 
   std::vector offers = {
       fdf::MakeOffer2<fuchsia_hardware_platform_device::Service>(name_),
