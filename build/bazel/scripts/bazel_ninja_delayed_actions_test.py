@@ -5,6 +5,7 @@
 
 import dataclasses
 import json
+import os
 import shutil
 import struct
 import tempfile
@@ -26,9 +27,11 @@ from build.bazel.scripts.bazel_ninja_delayed_actions import (
     DelayedActionsResponse,
     DelayedActionStatus,
     TargetWithPlatform,
+    _format_bazel_action_error,
     compute_debug_symbols_by_owner,
     compute_per_action_statuses,
     compute_sources_by_owner,
+    find_failed_action_ids,
     read_extra_bazel_targets,
     should_update_stamp,
     validate_export_test_packages_owners,
@@ -1494,6 +1497,215 @@ class ComputePerActionStatusesTest(unittest.TestCase):
             self.assertIn("missing output files", statuses[0].output)
             self.assertIn("expected_output.txt", statuses[0].output)
 
+    def test_failure_output_attached_only_to_primary_failed_action(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = Path(td)
+            (build_dir / "a1.stamp").write_text("ok")
+
+            actions = [
+                DelayedAction(
+                    action_id=i,
+                    command=f"cmd{i}",
+                    description=f"desc{i}",
+                    ninja_outputs=[f"a{i}.stamp"],
+                    ninja_depfile=Path(f"a{i}.d"),
+                )
+                for i in (1, 2, 3, 4)
+            ]
+            statuses = compute_per_action_statuses(
+                actions,
+                build_dir,
+                completed_action_ids={1},
+                failure_output="ERROR: boom\n",
+                failed_action_ids={3},
+            )
+            self.assertEqual(
+                statuses,
+                [
+                    DelayedActionStatus(action_id=1, status=0, output=""),
+                    DelayedActionStatus(action_id=2, status=1, output=""),
+                    DelayedActionStatus(
+                        action_id=3, status=1, output="ERROR: boom\n"
+                    ),
+                    DelayedActionStatus(action_id=4, status=1, output=""),
+                ],
+            )
+
+    def test_failure_output_falls_back_to_first_uncompleted_action(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = Path(td)
+            (build_dir / "a1.stamp").write_text("ok")
+
+            actions = [
+                DelayedAction(
+                    action_id=i,
+                    command=f"cmd{i}",
+                    description=f"desc{i}",
+                    ninja_outputs=[f"a{i}.stamp"],
+                    ninja_depfile=Path(f"a{i}.d"),
+                )
+                for i in (1, 2, 3)
+            ]
+            statuses = compute_per_action_statuses(
+                actions,
+                build_dir,
+                completed_action_ids={1},
+                failure_output="ERROR: analysis failed\n",
+                failed_action_ids=set(),
+            )
+            self.assertEqual(
+                statuses,
+                [
+                    DelayedActionStatus(action_id=1, status=0, output=""),
+                    DelayedActionStatus(
+                        action_id=2,
+                        status=1,
+                        output="ERROR: analysis failed\n",
+                    ),
+                    DelayedActionStatus(action_id=3, status=1, output=""),
+                ],
+            )
+
+    def test_empty_failure_output_attaches_placeholder_only_to_first_uncompleted(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = Path(td)
+            actions = [
+                DelayedAction(
+                    action_id=i,
+                    command=f"cmd{i}",
+                    description=f"desc{i}",
+                    ninja_outputs=[f"a{i}.stamp"],
+                    ninja_depfile=Path(f"a{i}.d"),
+                )
+                for i in (1, 2)
+            ]
+            statuses = compute_per_action_statuses(
+                actions, build_dir, completed_action_ids=set()
+            )
+            self.assertEqual(statuses[0].status, 1)
+            self.assertIn(
+                "target failed or was not completed by Bazel",
+                statuses[0].output,
+            )
+            self.assertEqual(
+                statuses[1],
+                DelayedActionStatus(action_id=2, status=1, output=""),
+            )
+
+
+class FindFailedActionIdsTest(unittest.TestCase):
+    def _make_batch(
+        self, targets: list[str]
+    ) -> tuple[
+        dict[str, bazel_action_utils.BazelTargetInfo],
+        dict[TargetWithPlatform, tuple[DelayedAction, Path]],
+    ]:
+        infos_map = _target_infos(*((t, _HOST) for t in targets))
+        platform_targets: dict[str, bazel_action_utils.BazelTargetInfo] = {}
+        target_request_map: dict[
+            TargetWithPlatform, tuple[DelayedAction, Path]
+        ] = {}
+        for idx, info in enumerate(infos_map.all_infos(), start=1):
+            platform_targets[info.bazel_target] = info
+            action = DelayedAction(
+                action_id=idx,
+                command=f"cmd{idx}",
+                description=f"desc{idx}",
+                ninja_outputs=[info.stamp_path],
+                ninja_depfile=Path(info.ninja_depfile),
+            )
+            target_request_map[TargetWithPlatform(info.bazel_target, _HOST)] = (
+                action,
+                Path(info.stamp_path),
+            )
+        return platform_targets, target_request_map
+
+    def test_matches_direct_failed_target(self) -> None:
+        platform_targets, target_request_map = self._make_batch(
+            ["//pkg:a", "//pkg:b"]
+        )
+        failed = find_failed_action_ids(
+            _HOST,
+            platform_targets,
+            target_request_map,
+            extra_targets_by_owner={},
+            failed_targets={"@@//pkg:b"},
+        )
+        self.assertEqual(failed, {2})
+
+    def test_matches_expanded_test_suite_member_to_extras_owner(self) -> None:
+        platform_targets, target_request_map = self._make_batch(
+            ["//tools:pkgstats", "//build/bazel/host_tests:host_tests_stamp"]
+        )
+        extra_targets_by_owner = {
+            TargetWithPlatform(
+                "//build/bazel/host_tests:host_tests_stamp", _HOST
+            ): ["//build/bazel/host_tests:host_tests"]
+        }
+        failed = find_failed_action_ids(
+            _HOST,
+            platform_targets,
+            target_request_map,
+            extra_targets_by_owner=extra_targets_by_owner,
+            failed_targets={"@@//tools/devshell/contrib:min_owners_test_bin"},
+        )
+        self.assertEqual(failed, {2})
+
+    def test_falls_back_to_all_platform_actions_when_no_bep_failures(
+        self,
+    ) -> None:
+        platform_targets, target_request_map = self._make_batch(
+            ["//pkg:a", "//pkg:b"]
+        )
+        failed = find_failed_action_ids(
+            _HOST,
+            platform_targets,
+            target_request_map,
+            extra_targets_by_owner={},
+            failed_targets=set(),
+        )
+        self.assertEqual(failed, {1, 2})
+
+
+class FormatBazelActionErrorTest(unittest.TestCase):
+    def test_both_bazel_output_and_message(self) -> None:
+        err = bazel_action_impl.BazelActionError(
+            "missing @gn_targets dep",
+            bazel_output="ERROR: build failed\n\n",
+        )
+        self.assertEqual(
+            _format_bazel_action_error(err),
+            "ERROR: build failed\n\nmissing @gn_targets dep\n",
+        )
+
+    def test_bazel_output_only(self) -> None:
+        err = bazel_action_impl.BazelActionError(
+            "", bazel_output="ERROR: build failed"
+        )
+        self.assertEqual(
+            _format_bazel_action_error(err), "ERROR: build failed\n"
+        )
+
+    def test_message_only(self) -> None:
+        err = bazel_action_impl.BazelActionError("script error")
+        self.assertEqual(_format_bazel_action_error(err), "script error\n")
+
+    def test_whitespace_only_bazel_output_ignored(self) -> None:
+        err = bazel_action_impl.BazelActionError("", bazel_output="   \n\t\n")
+        self.assertEqual(_format_bazel_action_error(err), "")
+        err_with_msg = bazel_action_impl.BazelActionError(
+            "script error", bazel_output="\n"
+        )
+        self.assertEqual(
+            _format_bazel_action_error(err_with_msg), "script error\n"
+        )
+
 
 class ExtractCompletedTargetsTest(unittest.TestCase):
     def test_extract_completed_targets_filtering(self) -> None:
@@ -1518,6 +1730,12 @@ class ExtractCompletedTargetsTest(unittest.TestCase):
                 "id": {"targetCompleted": {"label": "//pkg:target_failed"}},
                 "completed": {"success": False},
             },
+            # Aborted/skipped target (no "completed" field) -> must not be
+            # treated as a failed target
+            {
+                "id": {"targetCompleted": {"label": "//pkg:target_aborted"}},
+                "aborted": {"reason": "SKIPPED"},
+            },
         ]
         stream = bazel_build_events.BuildEventStream.from_events(events)
         successful, failed = bazel_action_impl.extract_completed_targets(stream)
@@ -1529,6 +1747,9 @@ class ExtractCompletedTargetsTest(unittest.TestCase):
         # Verify failed target is in failed
         self.assertIn("//pkg:target_failed", failed)
         self.assertNotIn("//pkg:target_failed", successful)
+        # Verify aborted target is in neither successful nor failed
+        self.assertNotIn("//pkg:target_aborted", successful)
+        self.assertNotIn("//pkg:target_aborted", failed)
 
     def test_extract_completed_targets_filters_genqueries_and_disjoint(
         self,
@@ -1881,10 +2102,13 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
         return events
 
     def _mock_failed_bazel_run(
-        self, events: list[dict[str, T.Any]]
+        self,
+        events: list[dict[str, T.Any]],
+        command_log_text: str | None = None,
+        stderr_bytes: bytes = b"",
     ) -> T.Callable[..., build_utils.CommandResult]:
         def _fake_run(
-            cmd_args: list[str], **_kwargs: T.Any
+            cmd_args: list[str], **kwargs: T.Any
         ) -> build_utils.CommandResult:
             for arg in cmd_args:
                 if arg.startswith("--build_event_json_file="):
@@ -1892,6 +2116,13 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
                     bep_path.write_text(
                         "\n".join(json.dumps(e) for e in events) + "\n"
                     )
+            if command_log_text is not None:
+                (self.bazel_paths.output_base / "command.log").write_text(
+                    command_log_text
+                )
+            stderr_fd = kwargs.get("stderr")
+            if stderr_bytes and isinstance(stderr_fd, int):
+                os.write(stderr_fd, stderr_bytes)
             return build_utils.CommandResult(returncode=1)
 
         return _fake_run
@@ -1975,7 +2206,10 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
             self.runner.launcher,
             "run_bazel_command",
             autospec=True,
-            side_effect=self._mock_failed_bazel_run(events),
+            side_effect=self._mock_failed_bazel_run(
+                events,
+                command_log_text="INFO: Invocation ID: 1234\nERROR: //pkg:bad failed\n",
+            ),
         ):
             with self.assertRaises(bazel_action_impl.BazelActionError) as ctx:
                 self.runner.run(
@@ -1992,6 +2226,7 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
                 )
 
         err = ctx.exception
+        self.assertIn("ERROR: //pkg:bad failed", err.bazel_output)
         self.assertIsNotNone(err.partial_action_result)
         assert err.partial_action_result is not None
         self.assertTrue(good_dst.is_file())
@@ -2193,6 +2428,69 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
         self.assertNotIn(
             "//build/bazel/target_tests:target_tests_stamp",
             err.successful_targets,
+        )
+
+    def test_stale_command_log_unlinked_and_quiet_mode_uses_captured_output(
+        self,
+    ) -> None:
+        self._write_source("pkg/BUILD.bazel")
+        self._write_source("pkg/bad.rs")
+        target_infos = list(_target_infos(("//pkg:bad", _HOST)).all_infos())
+        merged_outputs, _ = bazel_action_impl.merge_target_info_outputs(
+            target_infos
+        )
+
+        # Write a stale command.log from an earlier invocation; it must be
+        # removed before the next Bazel invocation starts.
+        command_log = self.bazel_paths.output_base / "command.log"
+        command_log.write_text("INFO: Build completed successfully\n")
+
+        with mock.patch.object(
+            self.runner.launcher,
+            "run_bazel_command",
+            autospec=True,
+            side_effect=self._mock_failed_bazel_run(events=[]),
+        ):
+            with self.assertRaises(bazel_action_impl.BazelActionError) as ctx:
+                self.runner.run(
+                    command="build",
+                    platform_config="host",
+                    platform_label=_HOST,
+                    action_target_groups={"//pkg:bad": ("//pkg:bad",)},
+                    outputs=merged_outputs,
+                    time_profile=build_utils.TimeProfile(),
+                    target_infos=target_infos,
+                )
+        self.assertEqual(ctx.exception.bazel_output, "")
+        self.assertFalse(command_log.exists())
+
+        # In quiet mode, captured subprocess output is returned even if
+        # command.log is absent.
+        self.runner.global_args = dataclasses.replace(
+            self.runner.global_args, quiet=True
+        )
+        with mock.patch.object(
+            self.runner.launcher,
+            "run_bazel_command",
+            autospec=True,
+            side_effect=self._mock_failed_bazel_run(
+                events=[],
+                stderr_bytes=b"ERROR: launcher failed before writing command.log\n",
+            ),
+        ):
+            with self.assertRaises(bazel_action_impl.BazelActionError) as ctx:
+                self.runner.run(
+                    command="build",
+                    platform_config="host",
+                    platform_label=_HOST,
+                    action_target_groups={"//pkg:bad": ("//pkg:bad",)},
+                    outputs=merged_outputs,
+                    time_profile=build_utils.TimeProfile(),
+                    target_infos=target_infos,
+                )
+        self.assertEqual(
+            ctx.exception.bazel_output,
+            "ERROR: launcher failed before writing command.log\n",
         )
 
 

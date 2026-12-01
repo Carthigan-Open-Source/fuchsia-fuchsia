@@ -90,6 +90,85 @@ def _qualify_bazel_label(label: str) -> str:
     return normalized
 
 
+def _is_target_in(target_label: str, target_set: set[str]) -> bool:
+    """Return True if any normalized/canonicalized form of `target_label` is in `target_set`."""
+    return (
+        target_label in target_set
+        or build_utils.canonicalize_label(target_label) in target_set
+        or build_utils.normalize_label(target_label) in target_set
+        or _qualify_bazel_label(target_label) in target_set
+    )
+
+
+def find_failed_action_ids(
+    platform_label: str,
+    platform_targets: T.Mapping[str, BazelTargetInfo],
+    target_request_map: T.Mapping[
+        TargetWithPlatform, tuple["DelayedAction", Path]
+    ],
+    extra_targets_by_owner: T.Mapping[TargetWithPlatform, list[str]],
+    failed_targets: set[str],
+) -> set[int]:
+    """Identify which Ninja delayed actions in a platform batch caused a failure.
+
+    Matches Bazel BEP `failed_targets` back to their owning Ninja action. Falls
+    back to the platform's extra-targets owner when a leaf target expanded from
+    a `test_suite()` failed, and to all actions in the failing platform batch
+    when Bazel failed before emitting any target completion events (e.g. a
+    loading or analysis error).
+
+    Args:
+        platform_label: Bazel platform label for the failing batch.
+        platform_targets: Mapping from Bazel target label to its BazelTargetInfo
+            for actions in this platform batch.
+        target_request_map: Mapping from TargetWithPlatform to the originating
+            (DelayedAction, stamp_path) pair in the Ninja request.
+        extra_targets_by_owner: Mapping from TargetWithPlatform to any extra
+            Bazel target labels (such as test_suite() targets) built by that
+            action.
+        failed_targets: Set of Bazel target labels reported as failed in BEP.
+
+    Returns:
+        Set of Ninja `DelayedAction.action_id`s to attribute the failure to.
+    """
+    direct_matches: set[int] = set()
+    extras_owners: set[int] = set()
+    all_platform_actions: set[int] = set()
+
+    for target_label in platform_targets:
+        owner = TargetWithPlatform(target_label, platform_label)
+        action, _ = target_request_map[owner]
+        all_platform_actions.add(action.action_id)
+
+        owner_extras = extra_targets_by_owner.get(owner, ())
+        if owner_extras:
+            extras_owners.add(action.action_id)
+
+        if _is_target_in(target_label, failed_targets) or any(
+            _is_target_in(extra, failed_targets) for extra in owner_extras
+        ):
+            direct_matches.add(action.action_id)
+
+    if direct_matches:
+        return direct_matches
+    if failed_targets and extras_owners:
+        return extras_owners
+    return all_platform_actions
+
+
+def _format_bazel_action_error(err: bazel_action_impl.BazelActionError) -> str:
+    """Combine Bazel's console output and any script diagnostic into one message."""
+    bazel_output = err.bazel_output.rstrip()
+    msg = str(err).strip()
+    if bazel_output.strip() and msg:
+        return f"{bazel_output}\n\n{msg}\n"
+    if bazel_output.strip():
+        return f"{bazel_output}\n"
+    if msg:
+        return f"{msg}\n"
+    return ""
+
+
 def validate_extra_bazel_targets(
     extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
     bazel_target_infos_map: BazelTargetInfosMap,
@@ -549,10 +628,14 @@ def main() -> int:
     )
     # Track actions completed across all platforms in this batch.
     completed_action_ids: set[int] = set()
+    failure_output = ""
+    failed_action_ids: set[int] = set()
+    current_platform_label: str | None = None
 
     # This will raise an exception on failure.
     try:
         for platform_label, platform_targets in targets_by_platform.items():
+            current_platform_label = platform_label
             time_profile.start("merging_bazel_target_infos")
 
             print(
@@ -757,19 +840,6 @@ def main() -> int:
                 raise bazel_action_impl.BazelActionError(str(e)) from e
 
             for owner, sources in sources_by_owner.items():
-
-                def is_target_in(
-                    target_label: str, target_set: set[str]
-                ) -> bool:
-                    return (
-                        target_label in target_set
-                        or build_utils.canonicalize_label(target_label)
-                        in target_set
-                        or build_utils.normalize_label(target_label)
-                        in target_set
-                        or _qualify_bazel_label(target_label) in target_set
-                    )
-
                 owner_extra_targets = extra_targets_by_owner.get(owner)
                 if owner_extra_targets:
                     # Bazel expands test_suite() rules into constituent test targets under
@@ -784,18 +854,18 @@ def main() -> int:
                     # so Ninja never records a false-green stamp or skips unbuilt tests on incremental rebuilds.
                     if build_exception is not None:
                         is_owner_successful = False
-                    elif is_target_in(owner.target, failed_targets):
+                    elif _is_target_in(owner.target, failed_targets):
                         is_owner_successful = False
                     else:
                         is_owner_successful = all(
-                            is_target_in(t, successful_targets)
-                            and not is_target_in(t, failed_targets)
+                            _is_target_in(t, successful_targets)
+                            and not _is_target_in(t, failed_targets)
                             for t in owner_extra_targets
                         )
                 else:
-                    is_owner_successful = is_target_in(
+                    is_owner_successful = _is_target_in(
                         owner.target, successful_targets
-                    ) and not is_target_in(owner.target, failed_targets)
+                    ) and not _is_target_in(owner.target, failed_targets)
 
                 if not is_owner_successful:
                     # Do not write depfile or stamp for targets that failed or were unreached.
@@ -882,7 +952,17 @@ def main() -> int:
 
     except bazel_action_impl.BazelActionError as e:
         rc = 1
-        print(str(e), file=sys.stderr)
+        if str(e):
+            print(str(e), file=sys.stderr)
+        failure_output = _format_bazel_action_error(e)
+        if current_platform_label is not None:
+            failed_action_ids = find_failed_action_ids(
+                current_platform_label,
+                targets_by_platform[current_platform_label],
+                target_request_map,
+                extra_targets_by_owner,
+                e.failed_targets,
+            )
 
     time_profile.stop()
     if _DEBUG_TIME_PROFILE:
@@ -893,19 +973,25 @@ def main() -> int:
         ninja_request.actions,
         bazel_paths.ninja_build_dir,
         completed_action_ids=completed_action_ids if rc != 0 else None,
+        failure_output=failure_output,
+        failed_action_ids=failed_action_ids,
     )
 
     if rc != 0 and all(s.status == 0 for s in per_action_statuses):
         # Guard against false green builds: Bazel exited with a non-zero exit code,
         # but every action in the batch happened to evaluate to status 0.
         # Force status 1 for all actions so Ninja fails the build appropriately.
+        fallback_output = (
+            failure_output
+            or "Ninja delayed action failed: Bazel invocation failed but no specific action failure was identified.\n"
+        )
         per_action_statuses = [
             DelayedActionStatus(
                 action_id=action.action_id,
                 status=1,
-                output="Ninja delayed action failed: Bazel invocation failed but no specific action failure was identified.\n",
+                output=fallback_output if i == 0 else "",
             )
-            for action in ninja_request.actions
+            for i, action in enumerate(ninja_request.actions)
         ]
 
     response = DelayedActionsResponse(
@@ -923,6 +1009,8 @@ def compute_per_action_statuses(
     actions: list["DelayedAction"],
     ninja_build_dir: Path,
     completed_action_ids: set[int] | None = None,
+    failure_output: str = "",
+    failed_action_ids: set[int] | None = None,
 ) -> list["DelayedActionStatus"]:
     """Compute per-action status for a batch under Response Protocol v2.
 
@@ -934,9 +1022,28 @@ def compute_per_action_statuses(
     Ninja records .ninja_log, .ninja_deps, and unblocks unaffected downstream edges under -k.
 
     Failed actions: Target failed or was unreached, or output files are missing on disk.
-    These receive status 1 along with a descriptive error message listing the missing
-    outputs, isolating the failure strictly to the true culprits.
+    Only one primary uncompleted action receives `failure_output` (or the fallback
+    message). IMPORTANT: Do not attach non-empty output to collateral uncompleted
+    actions; `tools/integration/fint/fint_build.py`'s `format_ninja_failures()`
+    relies on empty output to filter collateral batch failures out of build
+    summaries.
     """
+    uncompleted_ids = [
+        action.action_id
+        for action in actions
+        if completed_action_ids is not None
+        and action.action_id not in completed_action_ids
+    ]
+    primary_failed_action_id: int | None = None
+    if uncompleted_ids:
+        if failed_action_ids:
+            primary_failed_action_id = next(
+                (aid for aid in uncompleted_ids if aid in failed_action_ids),
+                uncompleted_ids[0],
+            )
+        else:
+            primary_failed_action_id = uncompleted_ids[0]
+
     statuses: list[DelayedActionStatus] = []
     for action in actions:
         is_completed = (
@@ -961,11 +1068,15 @@ def compute_per_action_statuses(
             )
         else:
             if not is_completed:
-                err_msg = "Ninja delayed action failed: target failed or was not completed by Bazel\n"
-            elif missing_outputs:
-                err_msg = f"Ninja delayed action failed: missing output files (relative to {ninja_build_dir}): {', '.join(missing_outputs)}\n"
+                if action.action_id == primary_failed_action_id:
+                    err_msg = (
+                        failure_output
+                        or "Ninja delayed action failed: target failed or was not completed by Bazel\n"
+                    )
+                else:
+                    err_msg = ""
             else:
-                err_msg = "Ninja delayed action failed: target failed or was not completed by Bazel\n"
+                err_msg = f"Ninja delayed action failed: missing output files (relative to {ninja_build_dir}): {', '.join(missing_outputs)}\n"
             statuses.append(
                 DelayedActionStatus(
                     action_id=action.action_id,

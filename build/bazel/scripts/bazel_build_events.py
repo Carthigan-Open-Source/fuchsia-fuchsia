@@ -143,11 +143,16 @@ class TargetCompleted:
     label: str
     aspect: str = ""
     success: bool = False
+    aborted: bool = False
     output_groups: tuple[OutputGroup, ...] = ()
 
     @classmethod
     def from_json(
-        cls, tc_id: JSONObject, completed: JSONObject
+        cls,
+        tc_id: JSONObject,
+        completed: JSONObject,
+        *,
+        aborted: bool = False,
     ) -> "TargetCompleted":
         label = tc_id.get("label", "")
         aspect = tc_id.get("aspect", "")
@@ -159,6 +164,7 @@ class TargetCompleted:
             label=label,
             aspect=aspect,
             success=success,
+            aborted=aborted,
             output_groups=output_groups,
         )
 
@@ -256,6 +262,7 @@ class BuildEventStream:
                     TargetCompleted.from_json(
                         event_id["targetCompleted"],
                         event.get("completed", {}),
+                        aborted="aborted" in event,
                     )
                 )
 

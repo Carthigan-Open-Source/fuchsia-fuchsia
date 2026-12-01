@@ -157,6 +157,8 @@ class BazelActionError(Exception):
             targets that completed with success in this invocation.
         failed_targets: Set of normalized and canonicalized Bazel labels for
             targets that failed in this invocation.
+        bazel_output: Raw console output from the failed Bazel invocation
+            (e.g. from command.log), if available.
     """
 
     def __init__(
@@ -166,12 +168,14 @@ class BazelActionError(Exception):
         partial_outputs: bazel_action_utils.AspectManifestOutputs | None = None,
         successful_targets: set[str] | None = None,
         failed_targets: set[str] | None = None,
+        bazel_output: str = "",
     ):
         super().__init__(msg)
         self.partial_action_result = partial_action_result
         self.partial_outputs = partial_outputs
         self.successful_targets: set[str] = successful_targets or set()
         self.failed_targets: set[str] = failed_targets or set()
+        self.bazel_output: str = bazel_output
 
 
 class BazelActionScriptError(BazelActionError):
@@ -990,6 +994,7 @@ class BazelActionRunner(object):
                 partial_action_result=result,
                 successful_targets=successful_targets,
                 failed_targets=failed_targets,
+                bazel_output=invocation_error.bazel_output,
             )
 
         return result
@@ -1302,6 +1307,12 @@ class BazelActionRunner(object):
             "--output_groups=+debug_symbol_manifest",
         ]
 
+        # Remove any stale command.log from a previous invocation so a failure
+        # before Bazel writes a new log (e.g. startup or launcher error) cannot
+        # surface an unrelated earlier invocation's output.
+        command_log = self.paths.output_base / "command.log"
+        command_log.unlink(missing_ok=True)
+
         time_profile.start("run_bazel_command", "Run the Bazel command.")
         if self.global_args.quiet:
             # Still capture output to print its content if there is an error
@@ -1359,11 +1370,15 @@ class BazelActionRunner(object):
             bep_json_path.unlink(missing_ok=True)
 
         if ret.returncode != 0:
+            captured_output = ""
             if self.global_args.quiet:
                 # Print the captured outputs in quiet mode to help debugging build errors.
                 if output_sink.data:
                     sys.stderr.buffer.write(output_sink.data)
                     sys.stderr.flush()
+                    captured_output = output_sink.data.decode(
+                        "utf-8", errors="replace"
+                    )
 
             # Detect the error message corresponding to a Bazel target
             # referencing a @gn_targets//<dir>:<name> label
@@ -1373,20 +1388,30 @@ class BazelActionRunner(object):
             #
             # NOTE: Path to command.log should be stable, because we explicitly set
             # output_base. See https://bazel.build/run/scripts#command-log.
-            command_log = self.paths.output_base / "command.log"
+            try:
+                command_log_text = command_log.read_text(errors="replace")
+            except FileNotFoundError:
+                command_log_text = ""
+
             verify_error_msg = (
                 verify_unknown_gn_targets(
-                    command_log.read_text().splitlines(),
+                    command_log_text.splitlines(),
                     targets,
                 )
-                if command_log.is_file()
+                if command_log_text
                 else ""
+            )
+            bazel_output = (
+                captured_output
+                if captured_output.strip()
+                else (command_log_text if command_log_text.strip() else "")
             )
             raise BazelActionError(
                 verify_error_msg or "",
                 partial_outputs=aspect_manifest_outputs,
                 successful_targets=successful_targets,
                 failed_targets=failed_targets,
+                bazel_output=bazel_output,
             )
 
         if aspect_manifest_outputs is None:
@@ -1516,6 +1541,8 @@ def extract_completed_targets(
     successful_targets: set[str] = set()
     failed_targets: set[str] = set()
     for tc in stream.targets_completed:
+        if tc.aborted:
+            continue
         if tc.aspect or tc.label.startswith(
             (
                 "//buildfiles_genquery",
