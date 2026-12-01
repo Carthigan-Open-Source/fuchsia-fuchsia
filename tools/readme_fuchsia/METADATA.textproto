@@ -1,0 +1,19 @@
+# proto-file: tools/metadata/proto/metadata.proto
+# proto-message: Metadata
+# https://fuchsia.dev/fuchsia-src/development/source_code/metadata
+
+name: "readme_fuchsia"
+description: "Parser, schema validator, canonical formatter, and CLI for Fuchsia README.fuchsia metadata files."
+url: "https://fuchsia.googlesource.com/fuchsia/+/HEAD/tools/readme_fuchsia/README.md"
+
+last_reviewed_date: {
+  year: 2026
+  month: 11
+  day: 19
+}
+
+trackers: {
+  issue_tracker: {
+    component_id: 1478402
+  }
+}

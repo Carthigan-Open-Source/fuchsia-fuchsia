@@ -1,0 +1,194 @@
+# `readme_fuchsia` System Architecture & Package Guide
+
+`//tools/readme_fuchsia` implements Fuchsia's standalone Go library and host CLI
+for parsing, validating, mutating, and formatting `README.fuchsia` files. For
+canonical domain definitions (`Metadata File`, `Project Block`, `Directive`,
+`Alias`, `Unknown Field`, `Finding`, `Virtual README`, `Project Root`), see
+[Ontology & Conceptual Model](ontology.md).
+
+## 1. System Overview & Dependency Boundaries
+
+`readme_fuchsia` sits at the base of Fuchsia's third-party metadata toolchain.
+All consumers depend inward on `//tools/readme_fuchsia`; `readme_fuchsia` itself
+depends only on the Go standard library.
+
+-   **Directed package and integration dependencies**:
+    -   `//tools/readme_fuchsia:readme_fuchsia_lib` (`package readme_fuchsia`):
+        Go standard library only. Visible solely to
+        `//tools/check-licenses:__pkg__` and package-local targets.
+    -   `//tools/readme_fuchsia:main` (`package main` in `cmd/main.go`) and
+        `//tools/readme_fuchsia:readme_fuchsia_bin`: Depends on
+        `:readme_fuchsia_lib` and Go stdlib.
+    -   `//tools/readme_fuchsia:readme_fuchsia` (`BUILD.gn` `bazel_host_tool`):
+        Exposes `:readme_fuchsia_bin` as an installed host tool for GN and
+        `fx`.
+    -   `//tools/devshell/contrib/readme_fuchsia`: Thin bash wrapper executing
+        `$(get_host_tools_dir)/readme_fuchsia` via `fx readme_fuchsia`.
+    -   `//scripts/shac/readme_fuchsia.star`: SHAC presubmit check filtering
+        affected `README.fuchsia` files against `assets/allowlist.json` and
+        invoking `readme_fuchsia validate -findings_file <tmp> <file>`.
+    -   `//tools/check-licenses/readme`: Imports
+        `go.fuchsia.dev/fuchsia/tools/readme_fuchsia` as a library, aliasing
+        `Readme` and `UnknownField` and layering repository-wide discovery,
+        policy config lookup, and language-specific generators on top.
+-   **Zero external Go dependencies**: Neither the library nor the CLI imports
+    third-party Go modules, keeping host builds fast and hermetic.
+
+## 2. Package Structure & File Inventory
+
+-   **`types.go`**: Defines `LineSpan`, `Finding` (implementing `error` with
+    JSON tags matching SHAC's finding schema), `Readme` (the authoritative
+    reflection-tagged schema struct), and `UnknownField`.
+-   **`parser.go`**: Builds the package-level `directiveMap` at `init()` from
+    `Readme`'s struct tags, implements `Parse([]byte)` and `ParseFile(path)`,
+    splits multi-block files on `dependencyDivider`, tracks 1-indexed `Spans`,
+    skips legacy ignored keys (`License Type`, `License File URL`,
+    `License Reference`, `Non-License File Explanation`, `Notes`,
+    `Source File`), captures unrecognized directives into `UnknownFields`, and
+    canonically deduplicates and sorts slice directives.
+-   **`formatter.go`**: Implements `Format([]*Readme)` and `formatSingle`,
+    iterating `Readme` fields via reflection in exact struct-definition order,
+    printing `License` comma-separated on one line and other list directives
+    (`License File`, `Generated Notice File`, `Non-License File`) as repeated
+    lines, indenting multiline values by two spaces, preserving `UnknownFields`,
+    and joining multiple blocks with `dependencyDivider`.
+-   **`fields.go`**: Implements dynamic field accessors on `*Readme`
+    (`GetField`, `SetField`, `AddField`) supporting canonical keys, aliases,
+    comma-separated slice splitting/sorting/deduplication, multiline
+    concatenation, and unknown-field fallback.
+-   **`validate.go`**: Implements `Validate(projectRoot, readmes)`,
+    `ResolveProjectRoot(projectRoot, readmePath)`, and
+    `FindFuchsiaDir(paths...)`. Checks unknown fields, optional `First Party`
+    (`yes` or `no`, with `yes` exempting third-party required fields), required
+    fields (`Name`, `URL`+`Revision` or `CPEPrefix`+`Version`,
+    `Security Critical`, `License`, `License File`, sub-project `Location`),
+    missing-license policy exceptions, and on-disk existence of referenced
+    license, non-license, and generated notice files.
+-   **`cmd/main.go`**: Standalone CLI entrypoint implementing `validate`,
+    `format`, `get`, `set`, `add`, and `help`, `//`-prefixed Fuchsia path
+    resolution, `--block` selection/creation, and `--findings_file` JSON output.
+-   **`assets/allowlist.json`**: Public SHAC exclusion list (`ignored_prefixes`
+    and `ignored_files`) read by `//scripts/shac/readme_fuchsia.star`.
+-   **`README.fuchsia.template`**: Annotated starter template for authors
+    creating new `README.fuchsia` files.
+-   **`BUILD.bazel` & `BUILD.gn`**: Bazel definitions (`readme_fuchsia_lib`,
+    `main`, `readme_fuchsia_bin`, `readme_fuchsia_test`, `main_test`, and
+    `tests` exported to `//tools:host_tests`) plus the GN `bazel_host_tool`
+    bridge.
+
+## 3. Reflection-Driven Schema Mechanics
+
+The parser, dynamic field accessors, and formatter are driven by Go reflection
+over `Readme` in [`types.go`](../types.go). Most scalar and multiline directives
+can be added or removed in `types.go` without editing `parser.go`, `fields.go`,
+or `formatter.go`.
+
+-   **When edits outside `types.go` are still required**:
+    -   `formatter.go` directly references `Licenses`, `LicenseFiles`,
+        `GeneratedNoticeFiles`, and `NonLicenseFiles` (for inserting the blank
+        line before the license block) and special-cases `"License"` for
+        single-line comma-separated output. Adding a new license-group or
+        comma-separated list directive, or renaming/removing those fields,
+        requires updating `formatter.go`.
+    -   `validate.go` must be updated if the directive is required, has allowed
+        values, or references files on disk.
+    -   `README.fuchsia.template` must stay in exact lockstep with the canonical
+        directive order in `types.go`.
+-   **Struct field order defines canonical output order**: `formatter.go`
+    iterates fields in exact declaration order. To place a new directive below
+    `Security Critical`, declare its struct field directly below
+    `SecurityCritical` in `types.go`.
+-   **Struct tags**:
+    -   `readme:"<Canonical>[,<Alias>...]"`: Comma-separated directive names
+        accepted on input; the **first** entry is the canonical key emitted by
+        `Format`.
+    -   `readme:"-"`: Excluded from reflection (used for internal metadata such
+        as `FilePath`, `BlockIndex`, `BlockSpan`, `Spans`, and `UnknownFields`).
+    -   `multiline:"true"`: Allows values to span multiple lines; `Parse`
+        collects indented continuation lines (stripping up to 2 leading spaces)
+        and `Format` writes the key on its own line followed by 2-space-indented
+        content.
+    -   `separator:","`: Applied to `[]string` slice directives; splits values
+        on commas, trims items, deduplicates, and sorts lexicographically.
+-   **Slice formatting convention**: `License` prints as a single
+    comma-separated line (`License: Apache-2.0, MIT`), whereas file-path list
+    directives (`License File`, `Generated Notice File`, `Non-License File`)
+    print one repeated `Key: <path>` line per entry.
+-   **Unrecognized directives**: Captured in `UnknownFields` during parsing and
+    re-emitted by `Format` so formatting never silently discards data, while
+    `Validate` emits an error finding for every entry in `UnknownFields`.
+
+## 4. Cross-Cutting Flows
+
+### 4.1 SHAC Static Analysis Integration
+
+1.  `//scripts/shac/readme_fuchsia.star` collects affected `README.fuchsia`
+    files and filters out paths matching `assets/allowlist.json`.
+2.  For each remaining file, SHAC executes
+    `readme_fuchsia validate -findings_file <tempfile> <file>`.
+3.  `cmd/main.go` runs `ParseFile` -> `ResolveProjectRoot` -> `Validate` and
+    serializes all returned `Finding` values as a JSON array to `<tempfile>`.
+4.  SHAC decodes each `Finding` (`filepath`, `line`, `end_line`, `col`,
+    `end_col`, `level`, `message`, `replacements`) and emits inline Gerrit
+    findings with optional auto-fix suggestions.
+
+### 4.2 Virtual README & Project Root Resolution
+
+-   When `projectRoot` is empty, `ResolveProjectRoot` checks whether
+    `readmePath` contains `tools/check-licenses/assets/readmes/`. If so, it
+    maps the suffix onto `<FUCHSIA_DIR>/<logical-path>` (locating `FUCHSIA_DIR`
+    from the environment or by walking upward to `tools/check-licenses/config.json`).
+-   For `License File` and `Non-License File`, paths resolve relative to the
+    block's physical `Project Root` (`<root>/<Location>` for sub-project
+    blocks).
+-   For `Generated Notice File`, paths resolve relative to the directory
+    containing `README.fuchsia` itself (plus `Location` when present on disk)
+    so generated notices can live alongside Virtual READMEs.
+
+### 4.3 Missing-License Policy Exceptions
+
+-   During `Validate`, non-first-party blocks missing `License` or
+    `License File` check `AllProjectsMustHaveALicense` exception JSON files
+    under `tools/check-licenses/assets/configs/policy_exceptions/` (and any
+    `vendor/*/tools/check-licenses/...` overlay).
+-   Exempt paths suppress missing-license findings; non-exempt paths emit
+    actionable findings including the exact `fx check-licenses policy add`
+    remediation command.
+
+## 5. Which Concerns Live Here vs. Elsewhere
+
+-   **`//tools/readme_fuchsia` owns**:
+    -   `README.fuchsia` file syntax parsing and canonical formatting.
+    -   Single-file schema validation, line-span tracking, and structured SHAC
+        `Finding` serialization.
+    -   Standalone CLI commands (`validate`, `format`, `get`, `set`, `add`).
+    -   The public SHAC exclusion list (`assets/allowlist.json`).
+-   **`//tools/check-licenses` owns**:
+    -   Repository-wide project discovery, pruning, and boundary analysis.
+    -   License text classification, notice collection, and SPDX generation.
+    -   Policy exception management (`fx check-licenses policy add`) and
+        ecosystem-specific `README.fuchsia` generation (`rust.go`, `dart.go`,
+        `golib.go`).
+-   **`//scripts/shac/readme_fuchsia.star` owns**:
+    -   SCM affected-file discovery, allowlist filtering, and SHAC finding
+        emission.
+-   **`//docs/development/source_code/third-party-metadata.md` owns**:
+    -   Public Fuchsia contributor policy and prose documentation of directive
+        meanings.
+
+## 6. Testing
+
+-   **Library unit tests (`readme_fuchsia_test`)**: `fields_test.go`,
+    `formatter_test.go`, `parser_test.go`, `validate_test.go`.
+-   **CLI tests (`main_test`)**: `cmd/main_test.go` (covering `validate`
+    success/failure messages, `--findings_file` JSON output, `set`/`add`/`get`
+    single- and multi-block flows, `//` path resolution, and policy-exception
+    handling).
+-   **Suite registration**: Both test targets are grouped in `:tests` and
+    registered in `//tools:host_tests`.
+
+Run all tests with:
+
+```bash
+fx bazel test --config=host //tools/readme_fuchsia:tests
+```
