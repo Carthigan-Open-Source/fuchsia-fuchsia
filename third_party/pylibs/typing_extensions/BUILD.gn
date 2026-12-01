@@ -35,7 +35,7 @@ if (is_host) {
     imports = [ "src/src" ]
     visibility = [
       ":*",
-      "//prebuilt/third_party/pydantic-core:*",
+      "//build/prebuilt/third_party/pydantic-core:*",
       "//third_party/pylibs/pydantic:*",
     ]
     enable_mypy = false

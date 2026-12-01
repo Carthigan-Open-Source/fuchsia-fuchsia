@@ -47,7 +47,7 @@ if (is_host) {
     main_source = "tests/dap_framework_test.py"
     deps = [
       ":dap_test_framework",
-      "//prebuilt/third_party/pydantic-core:test_data",
+      "//build/prebuilt/third_party/pydantic-core:test_data",
       "//src/lib/debug/dap/python:lib",
     ]
   }
@@ -123,7 +123,7 @@ if (is_host && has_board) {
       test_data_deps = [
         ":dap_e2e_symbols",
         ":zxdb_test_data",
-        "//prebuilt/third_party/pydantic-core:test_data",
+        "//build/prebuilt/third_party/pydantic-core:test_data",
         "//src/developer/ffx:test_data",
         "//src/developer/ffx/plugins/debug:ffx_debug_plugin_tool_test_data",
       ]

@@ -1,0 +1,83 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_license//rules:license.bzl", "license")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory")
+load(":extract_pydantic_core.bzl", "extract_pydantic_core")
+
+package(default_applicable_licenses = ["//:license"])
+
+license(
+    name = "license",
+    package_name = "pydantic_core",
+    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+    license_text = "//third_party/pylibs/pydantic:pydantic_core_license_text",
+    visibility = [":__pkg__"],
+)
+
+py_binary(
+    name = "extract_pydantic_core_tool",
+    srcs = ["extract_pydantic_core.py"],
+    main = "extract_pydantic_core.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# The wheel only contains an x86_64 Linux DSO.
+_LINUX_X64_CONSTRAINTS = [
+    "@platforms//cpu:x86_64",
+    "@platforms//os:linux",
+]
+
+cipd_prebuilt_directory(
+    name = "pydantic-core-wheel",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/pydantic-core-wheel",
+    target_compatible_with = _LINUX_X64_CONSTRAINTS,
+)
+
+extract_pydantic_core(
+    name = "extract_pydantic_core",
+    applicable_licenses = [":license"],
+    shlib_dir = "host_x64/gen/build/prebuilt/third_party/pydantic-core/pydantic_core",
+    target_compatible_with = _LINUX_X64_CONSTRAINTS,
+    wheel_dir = ":pydantic-core-wheel",
+)
+
+filegroup(
+    name = "pydantic_core_srcs",
+    srcs = [":extract_pydantic_core"],
+    applicable_licenses = [":license"],
+    output_group = "py_srcs",
+    target_compatible_with = _LINUX_X64_CONSTRAINTS,
+)
+
+filegroup(
+    name = "pydantic_core_so",
+    srcs = [":extract_pydantic_core"],
+    applicable_licenses = [":license"],
+    output_group = "shared_library",
+    target_compatible_with = _LINUX_X64_CONSTRAINTS,
+)
+
+# For non-zipped Bazel Python targets (such as host_py_test), _pydantic_core.so
+# stays next to pydantic_core/__init__.py in runfiles and loads from
+# Path(__file__).parent. For Bazel py_zipapp_binary() zipapps (such as
+# //scripts/debug/zxdb_cli/daemon:daemon_bin), which cannot bundle native DSOs,
+# the patched __init__.py falls back to `shlib_dir` staged by GN.
+py_library(
+    name = "pydantic_core",
+    srcs = [":pydantic_core_srcs"],
+    applicable_licenses = [":license"],
+    data = [":pydantic_core_so"],
+    imports = ["."],
+    # Third-party prebuilt wheel sources are not checked by Pyrefly (mirrors
+    # `enable_mypy = false` in BUILD.gn).
+    tags = ["no-pyrefly"],
+    target_compatible_with = _LINUX_X64_CONSTRAINTS,
+    visibility = ["//third_party/pylibs/pydantic:__pkg__"],
+    deps = ["//third_party/pylibs/typing_extensions"],
+)

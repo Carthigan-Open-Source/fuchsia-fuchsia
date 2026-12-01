@@ -24,9 +24,6 @@
     <hook name="install-protobuf-py3"
           project="fuchsia"
           action="tools/build/scripts/extract_protobuf_py3_wheel.sh"/>
-    <hook name="install-pydantic-core"
-          project="fuchsia"
-          action="tools/build/scripts/extract_pydantic_core_wheel.sh"/>
   </hooks>
   <!-- LINT.ThenChange(//tools/devshell/sync:platform_hooks) -->
 </manifest>

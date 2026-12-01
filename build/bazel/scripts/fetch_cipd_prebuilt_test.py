@@ -120,6 +120,172 @@ exit {exit_code}
             Path("driver.far"),
         )
 
+    def test_directory_output_dereferences_external_symlinks(self) -> None:
+        # Simulate CIPD `install_mode=symlink` where entries under `prebuilt/`
+        # are relative symlinks pointing into `<fuchsia_dir>/.cipd/pkgs/...`.
+        cipd_pkg_dir = self.fuchsia_dir / ".cipd" / "pkgs" / "0" / "abc123"
+        (cipd_pkg_dir / "nested").mkdir(parents=True, exist_ok=True)
+        wheel_target = cipd_pkg_dir / "pkg-1.0.whl"
+        wheel_target.write_text("wheel-bytes")
+        (cipd_pkg_dir / "nested" / "data.txt").write_text("nested-data")
+        (cipd_pkg_dir / "nested" / "data_link.txt").symlink_to("data.txt")
+
+        prebuilt_dir = (
+            self.fuchsia_dir / "prebuilt" / "third_party" / "wheel-pkg"
+        )
+        prebuilt_dir.mkdir(parents=True, exist_ok=True)
+        (prebuilt_dir / "pkg-1.0.whl").symlink_to(
+            "../../../.cipd/pkgs/0/abc123/pkg-1.0.whl"
+        )
+        (prebuilt_dir / "nested").symlink_to(
+            "../../../.cipd/pkgs/0/abc123/nested"
+        )
+
+        out_dir = self.root / "bazel-out" / "deep" / "path" / "wheel-pkg"
+        rc = fetch_cipd_prebuilt.main(
+            (
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(Path("prebuilt") / "third_party" / "wheel-pkg"),
+                "--output-dir",
+                str(out_dir),
+            ),
+            {},
+        )
+        self.assertEqual(rc, 0)
+        out_wheel = out_dir / "pkg-1.0.whl"
+        self.assertFalse(out_wheel.is_symlink())
+        self.assertTrue(out_wheel.is_file())
+        self.assertEqual(out_wheel.read_text(), "wheel-bytes")
+        out_nested = out_dir / "nested"
+        self.assertFalse(out_nested.is_symlink())
+        self.assertEqual((out_nested / "data.txt").read_text(), "nested-data")
+        self.assertTrue((out_nested / "data_link.txt").is_symlink())
+        self.assertEqual(
+            (out_nested / "data_link.txt").readlink(), Path("data.txt")
+        )
+
+    def test_single_file_output_allows_jiri_packages_cipd_symlink(
+        self,
+    ) -> None:
+        # Simulate Jiri's `.jiri_root/packages/.cipd/pkgs/...` symlink store.
+        cipd_target = (
+            self.fuchsia_dir
+            / ".jiri_root"
+            / "packages"
+            / ".cipd"
+            / "pkgs"
+            / "222"
+            / "abc123"
+            / "system.img"
+        )
+        cipd_target.parent.mkdir(parents=True, exist_ok=True)
+        cipd_target.write_text("img-bytes")
+
+        prebuilt_file = self.fuchsia_dir / "prebuilt" / "starnix" / "system.img"
+        prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_file.symlink_to(
+            "../../.jiri_root/packages/.cipd/pkgs/222/abc123/system.img"
+        )
+
+        out_file = self.root / "bazel-out" / "system.img"
+        rc = fetch_cipd_prebuilt.main(
+            (
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(Path("prebuilt") / "starnix" / "system.img"),
+                "--output-file",
+                str(out_file),
+            ),
+            {},
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out_file.is_file())
+        self.assertEqual(out_file.read_text(), "img-bytes")
+
+    def test_directory_output_rejects_symlink_outside_allowed_roots(
+        self,
+    ) -> None:
+        secret_file = self.root / "outside_secret.txt"
+        secret_file.write_text("do-not-exfiltrate")
+
+        prebuilt_dir = (
+            self.fuchsia_dir / "prebuilt" / "third_party" / "malicious-pkg"
+        )
+        prebuilt_dir.mkdir(parents=True, exist_ok=True)
+        (prebuilt_dir / "escape.txt").symlink_to(secret_file)
+
+        out_dir = self.root / "bazel-out" / "malicious-pkg"
+        rc = fetch_cipd_prebuilt.main(
+            (
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(Path("prebuilt") / "third_party" / "malicious-pkg"),
+                "--output-dir",
+                str(out_dir),
+            ),
+            {},
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse((out_dir / "escape.txt").exists())
+
+    def test_directory_output_rejects_circular_symlinks(self) -> None:
+        cipd_base = self.fuchsia_dir / ".cipd" / "pkgs" / "0"
+        dir_a = cipd_base / "dir_a"
+        dir_b = cipd_base / "dir_b"
+        dir_a.mkdir(parents=True, exist_ok=True)
+        dir_b.mkdir(parents=True, exist_ok=True)
+        (dir_a / "to_b").symlink_to("../dir_b")
+        (dir_b / "to_a").symlink_to("../dir_a")
+
+        prebuilt_dir = (
+            self.fuchsia_dir / "prebuilt" / "third_party" / "cycle-pkg"
+        )
+        prebuilt_dir.mkdir(parents=True, exist_ok=True)
+        (prebuilt_dir / "entry").symlink_to("../../../.cipd/pkgs/0/dir_a")
+
+        out_dir = self.root / "bazel-out" / "cycle-pkg"
+        rc = fetch_cipd_prebuilt.main(
+            (
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(Path("prebuilt") / "third_party" / "cycle-pkg"),
+                "--output-dir",
+                str(out_dir),
+            ),
+            {},
+        )
+        self.assertEqual(rc, 1)
+
+    def test_single_file_output_rejects_symlink_outside_allowed_roots(
+        self,
+    ) -> None:
+        secret_file = self.root / "outside_secret.txt"
+        secret_file.write_text("do-not-exfiltrate")
+
+        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "escape.bin"
+        prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_file.symlink_to(secret_file)
+
+        out_file = self.root / "bazel-out" / "escape.bin"
+        rc = fetch_cipd_prebuilt.main(
+            (
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(Path("prebuilt") / "foo" / "escape.bin"),
+                "--output-file",
+                str(out_file),
+            ),
+            {},
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(out_file.exists())
+
     def test_invalid_path_rejected(self) -> None:
         out_file = self.root / "bazel-out" / "bar.bin"
         rc = fetch_cipd_prebuilt.main(

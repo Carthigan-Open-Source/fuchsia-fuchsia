@@ -62,7 +62,7 @@ group("tests") {
 if (is_host) {
   group("pydantic_test_data") {
     testonly = true
-    public_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
+    public_deps = [ "//build/prebuilt/third_party/pydantic-core:test_data" ]
   }
 
   # Keep the GN host tests above the sentinel because bazel2gn does not

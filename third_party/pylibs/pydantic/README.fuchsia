@@ -13,4 +13,4 @@ https://chrome-infra-packages.appspot.com/p/infra/python/wheels/pydantic_core.
 This package is pinned to a particular version in //manifests/third_party/pylibs/requirements.in and
 then running //manifests/third_party/pylibs/update-pylibs.sh. pydantic_core must then also be
 updated in //manifests/prebuilts to a compatible version. See
-//prebuilt/third_party/pydantic-core/README.fuchsia for details about updating pydantic_core.
+//build/prebuilt/third_party/pydantic-core/BUILD.gn for details about updating pydantic_core.

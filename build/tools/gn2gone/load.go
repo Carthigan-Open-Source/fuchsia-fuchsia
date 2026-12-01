@@ -42,7 +42,7 @@ type Stats struct {
 // (bazel2gn.SkipDiscovery) and doesn't follow symlinks.
 //
 // That includes prebuilt/. GN does load a few BUILD.gn files there (e.g.
-// //prebuilt/third_party/pydantic-core), but they come from CIPD packages,
+// //prebuilt/third_party/protobuf-py3), but they come from CIPD packages,
 // and none references a synced target. The only references to sentinel
 // directories under prebuilt/ are in the Go toolchain's copy of Fuchsia
 // BUILD.gn files, which GN never loads; scanning them only added false

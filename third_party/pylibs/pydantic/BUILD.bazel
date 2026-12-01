@@ -16,6 +16,14 @@ license(
     license_text = "src/LICENSE",
 )
 
+# Exposed for //build/prebuilt/third_party/pydantic-core:license.
+# @bazel2gn:skip
+filegroup(
+    name = "pydantic_core_license_text",
+    srcs = ["src/pydantic-core/LICENSE"],
+    visibility = ["//build/prebuilt/third_party/pydantic-core:__pkg__"],
+)
+
 # GN python_library() lists py.typed in sources rather than data.
 # @bazel2gn:raw_attribute:sources += [ "src/pydantic/py.typed" ]
 py_library(
@@ -111,7 +119,7 @@ py_library(
         "//src/lib/debug/dap/python:__pkg__",
     ],
     deps = [
-        "//prebuilt/third_party/pydantic-core:pydantic_core",
+        "//build/prebuilt/third_party/pydantic-core:pydantic_core",
         "//third_party/pylibs/annotated_types",
         "//third_party/pylibs/typing_extensions",
         "//third_party/pylibs/typing_inspection",
