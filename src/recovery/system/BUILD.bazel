@@ -65,6 +65,7 @@ rustc_test(
     name = "fdr_lib_test",
     crate = ":fdr_lib",
     edition = "2024",
+    tags = ["manual"],
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fuchsia",
@@ -105,6 +106,7 @@ rustc_test(
     name = "system_recovery_fdr_bin_test",
     crate = ":bin_fdr",
     edition = "2024",
+    tags = ["manual"],
     deps = [
         "//src/lib/fuchsia",
     ],
@@ -212,6 +214,7 @@ rustc_test(
     name = "ota_lib_test",
     crate = ":ota_lib",
     edition = "2024",
+    tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
         "//src/lib/fuchsia",

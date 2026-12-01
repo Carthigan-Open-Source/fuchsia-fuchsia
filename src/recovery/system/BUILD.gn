@@ -6,8 +6,6 @@ import("//build/bazel/bazel_test_suite.gni")
 import("//build/board.gni")
 import("//build/components.gni")
 import("//build/dist/resource.gni")
-import("//build/rust/rustc_binary.gni")
-import("//build/rust/rustc_library.gni")
 import("//build/testing/environments.gni")
 
 group("fdr") {
