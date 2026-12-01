@@ -2,12 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load(
-    "//build/bazel/rules/rust:defs.bzl",
-    "rustc_library",
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
 )
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":moniker-tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
 
 rustc_library(
     name = "moniker",
@@ -47,4 +54,9 @@ rustc_library(
         ],
         "//conditions:default": [],
     }),
+)
+
+fx_unittest_package(
+    name = "moniker-tests",
+    unit_tests = [":moniker_test"],
 )

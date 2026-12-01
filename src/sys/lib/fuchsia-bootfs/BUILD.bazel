@@ -9,7 +9,12 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
+test_suite(
+    name = "tests",
+    tests = [":fuchsia-bootfs-tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
+
 resource(
     name = "testdata_bootfs",
     src = "testdata/basic.bootfs.uncompressed",
@@ -17,7 +22,6 @@ resource(
     visibility = ["//src/sys/component_manager:__pkg__"],
 )
 
-# @bazel2gn:skip
 fuchsia_package_resource_group(
     name = "testdata_golden_subdir",
     srcs = [
@@ -29,7 +33,6 @@ fuchsia_package_resource_group(
     dest = "data/golden/dir",
 )
 
-# @bazel2gn:skip
 fuchsia_package_resource_group(
     name = "testdata_golden_root",
     srcs = [
@@ -69,7 +72,6 @@ rustc_test(
     deps = ["//third_party/rust_crates/vendor:anyhow"],
 )
 
-# @bazel2gn:skip
 fx_unittest_package(
     name = "fuchsia-bootfs-tests",
     resources = [

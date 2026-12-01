@@ -59,7 +59,6 @@ bazel_test_suite("bazel_tests") {
     # if they can't run.
     "//src/sys/lib/fuchsia-zbi/...",
     "//src/sys/component_manager/tests/introspector:use-introspector-disallowed-test",
-    "//src/sys/lib/fuchsia_backoff:fuchsia_backoff_test",
     "//src/sys/lib/notify-batch-watcher:notify-batch-watcher_test",
     "//src/sys/pkg/testing/fake-omaha-client/...",
   ]

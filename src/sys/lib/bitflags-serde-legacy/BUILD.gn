@@ -2,13 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
-fuchsia_unittest_package("bitflags-serde-legacy-tests") {
-  deps = [ ":bitflags-serde-legacy_test" ]
-}
-
 group("tests") {
   testonly = true
 
@@ -62,4 +55,10 @@ rustc_library("bitflags-serde-legacy") {
     "//src/sys/lib/cm_rust:*",
   ]
   with_unit_tests = true
+}
+
+fuchsia_unittest_package("bitflags-serde-legacy-tests") {
+  package_name = "bitflags-serde-legacy-tests-gn"
+  component_name = "bitflags-serde-legacy-tests"
+  deps = [ ":bitflags-serde-legacy_test" ]
 }

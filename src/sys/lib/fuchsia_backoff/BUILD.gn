@@ -2,13 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
-fuchsia_unittest_package("fuchsia_backoff_tests") {
-  deps = [ ":fuchsia_backoff_test" ]
-}
-
 group("tests") {
   testonly = true
   public_deps = [
@@ -52,4 +45,10 @@ rustc_library("fuchsia_backoff") {
     "//src/lib/fuchsia-async",
     "//third_party/rust_crates:futures",
   ]
+}
+
+fuchsia_unittest_package("fuchsia_backoff_tests") {
+  package_name = "fuchsia_backoff_tests-gn"
+  component_name = "fuchsia_backoff_tests"
+  deps = [ ":fuchsia_backoff_test" ]
 }
