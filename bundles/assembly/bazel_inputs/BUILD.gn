@@ -261,7 +261,7 @@ group("usb_rndis_function") {
 }
 
 group("usb_ums_function") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ums-function:package" ]
+  deps = []
 }
 
 group("embeddable_userdebug") {

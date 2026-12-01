@@ -14,6 +14,7 @@ test_suite(
         "//src/devices/block/drivers/nvme:host_tests",
         "//src/devices/block/drivers/ramdisk:host_tests",
         "//src/devices/block/drivers/sdhci:host_tests",
+        "//src/devices/block/drivers/ums-function:host_tests",
         "//src/devices/board/drivers/astro/post-init:host_tests",
         "//src/devices/board/drivers/nelson/post-init:host_tests",
         "//src/devices/board/drivers/sherlock/post-init:host_tests",

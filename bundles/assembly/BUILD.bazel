@@ -585,7 +585,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ums-function:package",
+            "package_target": "//src/devices/block/drivers/ums-function:package",
             "driver_components": ["meta/ums-function.cm"],
         },
     ],
