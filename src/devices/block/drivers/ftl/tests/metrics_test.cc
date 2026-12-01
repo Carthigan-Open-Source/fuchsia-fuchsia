@@ -69,6 +69,9 @@ TEST(MetricsTest, MetricsMappedCorrectly) {
   metrics.read().kib.Set(200);
   expected_uint_values["block.read.kib"] = 200;
 
+  metrics.read().errors.Set(201);
+  expected_uint_values["block.read.errors"] = 201;
+
   metrics.read().all.count.Set(3);
   expected_uint_values["block.read.issued_nand_operation.count"] = 3;
 
@@ -98,6 +101,9 @@ TEST(MetricsTest, MetricsMappedCorrectly) {
 
   metrics.write().kib.Set(300);
   expected_uint_values["block.write.kib"] = 300;
+
+  metrics.write().errors.Set(301);
+  expected_uint_values["block.write.errors"] = 301;
 
   metrics.write().all.count.Set(12);
   expected_uint_values["block.write.issued_nand_operation.count"] = 12;
@@ -129,6 +135,9 @@ TEST(MetricsTest, MetricsMappedCorrectly) {
   metrics.trim().kib.Set(400);
   expected_uint_values["block.trim.kib"] = 400;
 
+  metrics.trim().errors.Set(401);
+  expected_uint_values["block.trim.errors"] = 401;
+
   metrics.trim().all.count.Set(21);
   expected_uint_values["block.trim.issued_nand_operation.count"] = 21;
 
@@ -158,6 +167,9 @@ TEST(MetricsTest, MetricsMappedCorrectly) {
 
   metrics.flush().kib.Set(500);
   expected_uint_values["block.flush.kib"] = 500;
+
+  metrics.flush().errors.Set(501);
+  expected_uint_values["block.flush.errors"] = 501;
 
   metrics.flush().all.count.Set(28);
   expected_uint_values["block.flush.issued_nand_operation.count"] = 28;

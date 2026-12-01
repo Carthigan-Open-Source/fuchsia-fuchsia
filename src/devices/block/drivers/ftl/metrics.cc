@@ -68,6 +68,11 @@ std::string GetKibPropertyName(BlockOperationType operation_type) {
   return name + ".kib";
 }
 
+std::string GetErrorPropertyName(BlockOperationType operation_type) {
+  auto name = GetName(operation_type);
+  return name + ".errors";
+}
+
 std::string GetCounterPropertyName(BlockOperationType operation_type,
                                    NandOperationType nand_operation) {
   auto name = GetName(operation_type);
@@ -92,6 +97,7 @@ BlockOperationProperties MakePropertyForBlockOperation(inspect::Node& root,
                                                        BlockOperationType block_operation) {
   auto count = root.CreateUint(GetCounterPropertyName(block_operation), 0);
   auto kib = root.CreateUint(GetKibPropertyName(block_operation), 0);
+  auto errors = root.CreateUint(GetErrorPropertyName(block_operation), 0);
   auto all_nand = NestedNandOperationProperties(
       root.CreateUint(GetCounterPropertyName(block_operation, NandOperationType::kAll), 0),
       root.CreateDouble(GetRatePropertyName(block_operation, NandOperationType::kAll), 0));
@@ -107,6 +113,7 @@ BlockOperationProperties MakePropertyForBlockOperation(inspect::Node& root,
 
   return BlockOperationProperties{.count = std::move(count),
                                   .kib = std::move(kib),
+                                  .errors = std::move(errors),
                                   .all = std::move(all_nand),
                                   .page_read = std::move(nand_page_read),
                                   .page_write = std::move(nand_page_write),
@@ -121,6 +128,7 @@ std::vector<std::string> Metrics::GetPropertyNames<inspect::UintProperty>() {
   for (auto block_op : kAllBlockOps) {
     property_names.push_back(GetCounterPropertyName(block_op));
     property_names.push_back(GetKibPropertyName(block_op));
+    property_names.push_back(GetErrorPropertyName(block_op));
     for (auto nand_op : kAllNandOps) {
       property_names.push_back(GetCounterPropertyName(block_op, nand_op));
     }

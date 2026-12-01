@@ -72,6 +72,8 @@ class BlockDevice : public fdf::DriverBase2,
 
   void SetNandParentForTest(const nand_protocol_t& nand) { parent_ = nand; }
 
+  void DoBackgroundFlushForTest() { DoBackgroundFlush(); }
+
  private:
   bool InitFtl(const fdf::Namespace& incoming);
 
@@ -94,7 +96,8 @@ class BlockDevice : public fdf::DriverBase2,
 
   std::optional<block_server::BlockServer> block_server_ __TA_GUARDED(mutex_);
   bool shutdown_ __TA_GUARDED(mutex_) = false;
-  void DoBackgroundFlush();
+  // Returns true if background flushing should remain scheduled (i.e., not shut down).
+  bool DoBackgroundFlush();
   void ScheduleFlush();
   // Refreshes wear-lag Inspect metrics. This scans all FTL blocks, so it is only called at init
   // and from the background flush rather than on every block operation.

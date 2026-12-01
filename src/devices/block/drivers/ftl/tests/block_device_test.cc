@@ -97,6 +97,9 @@ class FakeVolume final : public ftl::Volume {
   const char* ReAttach() final { return nullptr; }
   zx_status_t Read(uint32_t first_page, int num_pages, void* buffer) final {
     OnOperation();
+    if (op_status_ != ZX_OK) {
+      return op_status_;
+    }
     first_page_ = first_page;
     num_pages_ = num_pages;
     memcpy(buffer, data_.data() + (static_cast<size_t>(first_page) * kPageSize),
@@ -105,6 +108,9 @@ class FakeVolume final : public ftl::Volume {
   }
   zx_status_t Write(uint32_t first_page, int num_pages, const void* buffer) final {
     OnOperation();
+    if (op_status_ != ZX_OK) {
+      return op_status_;
+    }
     first_page_ = first_page;
     num_pages_ = num_pages;
     written_ = true;
@@ -124,11 +130,17 @@ class FakeVolume final : public ftl::Volume {
   zx_status_t Unmount() final { return ZX_OK; }
   zx_status_t Flush() final {
     OnOperation();
+    if (op_status_ != ZX_OK) {
+      return op_status_;
+    }
     flushed_ = true;
     return ZX_OK;
   }
   zx_status_t Trim(uint32_t first_page, uint32_t num_pages) final {
     OnOperation();
+    if (op_status_ != ZX_OK) {
+      return op_status_;
+    }
     trimmed_ = true;
     first_page_ = first_page;
     num_pages_ = num_pages;
@@ -181,6 +193,7 @@ class FakeVolume final : public ftl::Volume {
   }
 
   void SetOnOperation(fit::function<void()> callback) { on_operation_ = std::move(callback); }
+  void SetOperationStatus(zx_status_t status) { op_status_ = status; }
 
  private:
   void OnOperation() {
@@ -199,6 +212,7 @@ class FakeVolume final : public ftl::Volume {
   uint32_t running_bad_blocks_ = kRunningBadBlocks;
   uint32_t worn_blocks_detected_ = 0;
   uint32_t wear_lag_ge_255_blocks_ = kWearLagGe255Blocks;
+  zx_status_t op_status_ = ZX_OK;
   fit::function<void()> on_operation_;
   bool written_ = false;
   bool flushed_ = false;
@@ -337,6 +351,8 @@ class BlockDeviceTest : public zxtest::Test {
     requests[0].dev_offset = 3;
     ASSERT_OK(client_->FifoTransaction(requests, 1));
   }
+
+  std::map<std::string, uint64_t> ReadCounters();
 
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
 
@@ -659,23 +675,84 @@ TEST_F(BlockDeviceTest, InspectFlushMetricsUpdatedCorrectly) {
       [&]() { Flush(); });
 }
 
-TEST_F(BlockDeviceTest, InspectFailedOpsNotCounted) {
-  BlockFifoRequest requests[1] = {};
-  requests[0].command = {.opcode = BLOCK_OPCODE_TRIM, .flags = 0};
-  requests[0].length = 2;
-  requests[0].dev_offset = kNumPages;
-  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, client_->FifoTransaction(requests, 1));
-
+std::map<std::string, uint64_t> BlockDeviceTest::ReadCounters() {
   zx::vmo vmo;
   driver_test_.RunInDriverContext([&vmo](TestFtlBlockDevice& driver) {
     vmo = static_cast<ftl::BlockDevice&>(driver).DuplicateInspectVmo();
   });
-
   std::map<std::string, uint64_t> counters;
   std::map<std::string, double> rates;
   ReadProperties(vmo, counters, rates);
+  return counters;
+}
+
+TEST_F(BlockDeviceTest, InspectFailedOpsNotCounted) {
+  BlockFifoRequest oob_trim = {
+      .command = {.opcode = BLOCK_OPCODE_TRIM, .flags = 0},
+      .length = 2,
+      .dev_offset = kNumPages,
+  };
+  ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, client_->FifoTransaction(&oob_trim, 1));
+
+  // Excluded statuses from the underlying volume should not increment I/O error counters.
+  driver_test_.RunInDriverContext(
+      [](TestFtlBlockDevice& driver) { driver.volume()->SetOperationStatus(ZX_ERR_CANCELED); });
+  BlockFifoRequest canceled_flush = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH, .flags = 0},
+  };
+  ASSERT_EQ(ZX_ERR_CANCELED, client_->FifoTransaction(&canceled_flush, 1));
+
+  auto counters = ReadCounters();
   EXPECT_EQ(counters["block.trim.count"], 0);
   EXPECT_EQ(counters["block.trim.kib"], 0);
+  EXPECT_EQ(counters["block.trim.errors"], 0);
+  EXPECT_EQ(counters["block.flush.count"], 0);
+  EXPECT_EQ(counters["block.flush.errors"], 0);
+}
+
+TEST_F(BlockDeviceTest, InspectIoErrorsCounted) {
+  driver_test_.RunInDriverContext(
+      [](TestFtlBlockDevice& driver) { driver.volume()->SetOperationStatus(ZX_ERR_IO); });
+
+  block_client::ReaderWriter rw(*client_);
+  char buf[kPageSize] = {};
+  EXPECT_EQ(ZX_ERR_IO, rw.Read(0, sizeof(buf), buf));
+  EXPECT_EQ(ZX_ERR_IO, rw.Write(0, sizeof(buf), buf));
+
+  BlockFifoRequest trim_req = {
+      .command = {.opcode = BLOCK_OPCODE_TRIM},
+      .length = 1,
+      .dev_offset = 0,
+  };
+  EXPECT_EQ(ZX_ERR_IO, client_->FifoTransaction(&trim_req, 1));
+
+  BlockFifoRequest flush_req = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH},
+  };
+  EXPECT_EQ(ZX_ERR_IO, client_->FifoTransaction(&flush_req, 1));
+
+  auto counters = ReadCounters();
+  EXPECT_EQ(counters["block.read.count"], 0);
+  EXPECT_EQ(counters["block.write.count"], 0);
+  EXPECT_EQ(counters["block.trim.count"], 0);
+  EXPECT_EQ(counters["block.flush.count"], 0);
+  EXPECT_EQ(counters["block.read.errors"], 1);
+  EXPECT_EQ(counters["block.write.errors"], 1);
+  EXPECT_EQ(counters["block.trim.errors"], 1);
+  EXPECT_EQ(counters["block.flush.errors"], 1);
+}
+
+TEST_F(BlockDeviceTest, InspectBackgroundFlushErrorCounted) {
+  Write();
+
+  driver_test_.RunInDriverContext([](TestFtlBlockDevice& driver) {
+    driver.volume()->SetOperationStatus(ZX_ERR_BAD_STATE);
+    static_cast<ftl::BlockDevice&>(driver).DoBackgroundFlushForTest();
+  });
+
+  auto counters = ReadCounters();
+  EXPECT_EQ(counters["block.flush.count"], 0);
+  EXPECT_EQ(counters["block.flush.errors"], 1);
 }
 
 TEST_F(BlockDeviceTest, InspectBadBlockMetricsPopulation) {

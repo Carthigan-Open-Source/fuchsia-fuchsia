@@ -75,6 +75,9 @@ struct BlockOperationProperties {
   // Number of KiB processed by block operations of a given type.
   inspect::UintProperty kib;
 
+  // Number of failed block operations of a given type.
+  inspect::UintProperty errors;
+
   uint64_t total_bytes = 0;
 
   // Operation stats per nand operation type for operation issued for this block operation type.

@@ -121,6 +121,7 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
       continue;
     }
     zx_status_t status = ZX_OK;
+    bool issued_op = false;
     ftl::BlockOperationProperties* op_stats = nullptr;
     uint64_t op_bytes = 0;
     nand_counters_.Reset();
@@ -164,6 +165,7 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
         if (status != ZX_OK) {
           break;
         }
+        issued_op = true;
         if (request.operation.tag == block_server::Operation::Tag::Write) {
           status = volume_->Write(dev_offset, static_cast<int>(length), mapper.start());
         } else {
@@ -178,12 +180,14 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
           break;
         }
         op_bytes = static_cast<uint64_t>(request.operation.trim.block_count) * params_.page_size;
+        issued_op = true;
         status = volume_->Trim(request.operation.trim.device_block_offset,
                                request.operation.trim.block_count);
         break;
       }
       case block_server::Operation::Tag::Flush: {
         op_stats = &metrics_->flush();
+        issued_op = true;
         status = volume_->Flush();
         pending_flush_ = false;
         break;
@@ -199,6 +203,8 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
       if (status == ZX_OK) {
         op_stats->count.Add(1);
         op_stats->AddBytes(op_bytes);
+      } else if (issued_op && block_server::IsBlockIoError(status)) {
+        op_stats->errors.Add(1);
       }
       op_stats->all.count.Add(nand_counters_.GetSum());
       op_stats->all.rate.Add(nand_counters_.GetSum());
@@ -228,16 +234,19 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
   }
 }
 
-void BlockDevice::DoBackgroundFlush() {
+bool BlockDevice::DoBackgroundFlush() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (shutdown_) {
-    return;
+    return false;
   }
   if (pending_flush_) {
     nand_counters_.Reset();
     zx_status_t status = volume_->Flush();
     if (status != ZX_OK) {
       FDF_LOG(ERROR, "FTL: background flush failed: %s", zx_status_get_string(status));
+      if (block_server::IsBlockIoError(status)) {
+        metrics_->flush().errors.Add(1);
+      }
     }
     pending_flush_ = false;
     auto& op_stats = metrics_->flush();
@@ -263,7 +272,7 @@ void BlockDevice::DoBackgroundFlush() {
     }
     UpdateWearLagMetrics();
   }
-  ScheduleFlush();
+  return true;
 }
 
 void BlockDevice::UpdateWearLagMetrics() {
@@ -275,7 +284,12 @@ void BlockDevice::UpdateWearLagMetrics() {
 
 void BlockDevice::ScheduleFlush() {
   async::PostDelayedTask(
-      fdf::Dispatcher::GetCurrent()->async_dispatcher(), [this]() { DoBackgroundFlush(); },
+      fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+      [this]() {
+        if (DoBackgroundFlush()) {
+          ScheduleFlush();
+        }
+      },
       zx::sec(15));
 }
 
