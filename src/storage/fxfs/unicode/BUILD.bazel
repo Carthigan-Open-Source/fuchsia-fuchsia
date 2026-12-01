@@ -49,14 +49,16 @@ rustc_library(
     deps = [":types"],
 )
 
-# This rule is for executing unicode_gen_builder.
+# This rule is for executing unicode_gen_builder. Kept above the bazel2gn
+# sentinel in BUILD.gn because bazel2gn does not translate cipd_prebuilt_file().
+# @bazel2gn:skip
 compiled_action(
     name = "generate_unicode_gen",
-    srcs = ["//:prebuilt/third_party/ucd/UCD.zip"],
+    srcs = ["//build/prebuilt/third_party/ucd:ucd_zip"],
     outs = ["unicode_gen.rs"],
     args = [
-        "$(location //:prebuilt/third_party/ucd/UCD.zip)",
-        "$(location :unicode_gen.rs)",
+        "$(execpath //build/prebuilt/third_party/ucd:ucd_zip)",
+        "$(execpath :unicode_gen.rs)",
     ],
     tool = ":unicode_gen_builder",
 )
@@ -69,12 +71,12 @@ rustc_test(
         "src/nfd.rs",
     ],
     data = [
-        "//:prebuilt/third_party/ucd/UCD.zip",
+        "//build/prebuilt/third_party/ucd:ucd_zip",
     ],  # @bazel2gn:raw_overwrite:[ ":ucd_zip" ]
     edition = "2024",
     rustc_env = {
-        "UCD_ZIP": "prebuilt/third_party/ucd/UCD.zip",
-    },  # @bazel2gn:raw_overwrite:[ "UCD_ZIP=" + rebase_path("//prebuilt/third_party/ucd/UCD.zip", root_build_dir) ]
+        "UCD_ZIP": "$(rootpath //build/prebuilt/third_party/ucd:ucd_zip)",
+    },  # @bazel2gn:raw_overwrite:[ "UCD_ZIP=" + rebase_path("${cipd_prebuilt_root}/prebuilt/third_party/ucd/UCD.zip", root_build_dir) ]
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":types",
