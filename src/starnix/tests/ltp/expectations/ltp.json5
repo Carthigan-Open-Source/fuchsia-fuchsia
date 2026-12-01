@@ -363,6 +363,10 @@
                 // TODO(https://fxbug.dev/588318985): Starnix merges adjacent anonymous private
                 // VMAs across fork().
                 "vma01",
+
+                // TODO(https://fxbug.dev/322907749): /sys/block/<dev>/queue/scheduler is an empty
+                // stub.
+                "sys_block_queue01",
             ],
         },
         {
